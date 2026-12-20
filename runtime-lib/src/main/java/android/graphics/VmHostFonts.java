@@ -11,6 +11,9 @@ public final class VmHostFonts {
 
     public static native long createFromFile(String path, int style);
 
+    /** 把 guest APK 的字体资产落盘并返回宿主可读的绝对路径（失败返回空串）。 */
+    public static native String materializeAssetFont(String assetPath);
+
     public static native long restyle(long baseHandle, int style);
 
     public static native long createFromResource(int resourceId, int style);

@@ -67,6 +67,7 @@ inline void DexCacheStore(T*& slot, T* value) {
 class ClassLinker {
  public:
   ClassLinker(mem::Heap* heap, InternTable* intern);
+  ~ClassLinker();
 
   // M1 兼容入口：boot（runtime-libs + 内置类）与 app（默认 loader）DexFile
   void AddBootDexFile(dex::DexFile* dex);

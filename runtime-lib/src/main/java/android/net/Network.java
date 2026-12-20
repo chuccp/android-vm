@@ -22,6 +22,11 @@ public class Network {
         this.networkHandle = netId;
     }
 
+    /** AOSP API 23 公开方法：返回网络标识句柄（供 netd/ConnectivityManager 调用）。 */
+    public long getNetworkHandle() {
+        return networkHandle;
+    }
+
     @Override
     public int hashCode() {
         long h = networkHandle;

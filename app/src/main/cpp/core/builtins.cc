@@ -13,6 +13,7 @@
 // builtins_thread.cc 读 pump）不在本次改造范围内，钩子只在会话初始化期装配。
 
 #include "core/builtins.h"
+#include "core/session_data.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -770,12 +771,21 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/net/VmInet6AddressImpl;", "isReachable0",
        {"Ljava/net/Inet6AddressImpl;", "[B", "I", "I", "[B", "I", "I"}, "Z",
        ForwardInstanceIntrinsic<NetIsReachable0V6>},
+      {"Ljava/net/VmDatagramPacket;", "init", {}, "V", NoopClinit},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "init", {}, "V", NoopClinit},
+      {"Ljava/net/VmAbstractPlainDatagramSocketImpl;", "isReusePortAvailable0", {}, "Z",
+       NetIsReusePortAvailable0},
       {"Ljava/net/VmInetAddress;", "init", {}, "V", NoopClinit},
       {"Ljava/net/VmInetAddress;", "isIPv6Supported", {}, "Z", NetIsIPv6Supported},
       {"Ljava/net/VmInet4Address;", "init", {}, "V", NoopClinit},
       {"Ljava/net/VmInet6Address;", "init", {}, "V", NoopClinit},
       // java.lang.StringUTF16 字节序探测（<clinit> HI/LO_BYTE_SHIFT 消费）
       {"Ljava/lang/StringUTF16;", "isBigEndian", {}, "Z", StringUTF16IsBigEndian},
+      // java.nio.VmBuffer: bulk direct-buffer <-> byte[] transfers.
+      {"Ljava/nio/VmBuffer;", "copyFromAddress", {"J", "[B", "I", "I"}, "V",
+       VmBufferCopyFromAddress},
+      {"Ljava/nio/VmBuffer;", "copyToAddress", {"J", "[B", "I", "I"}, "V",
+       VmBufferCopyToAddress},
       // java.util.zip.Inflater native 面（zlib 直通；OkHttp 透明 gzip /
       // GZIPInputStream 响应解码必需）
       {"Ljava/util/zip/VmInflater;", "init", {"Z"}, "J", InflaterInit},
@@ -996,6 +1006,8 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljavax/net/ssl/VmTls;", "write", {"J", "[B", "I", "I"}, "V", TlsNativeWrite},
       {"Ljavax/net/ssl/VmTls;", "read", {"J", "I", "I"}, "[B", TlsNativeRead},
       {"Ljavax/net/ssl/VmTls;", "close", {"J"}, "V", TlsNativeClose},
+      {"Ljavax/net/ssl/VmTls;", "trustAnchors", {}, "Ljava/lang/String;",
+       TlsNativeTrustAnchors},
       // Guest Java primitive facades. Public lifecycle and validation stay in
       // runtime-lib/src/main/java/java/lang; C++ owns only the native handle and backend.
       {"Ljava/lang/VmFence;", "acquire", {}, "V", VmFenceAcquire},
@@ -1075,6 +1087,7 @@ void BindWellKnownNatives(VClass* klass) {
        "Landroid/os/Looper;", VmLooperPrepareForThread},
       {"Landroid/os/VmLooper;", "uptimeMillis", {}, "J", VmLooperUptimeMillis},
       {"Landroid/os/VmLooper;", "noteIdleRun", {}, "V", VmLooperNoteIdleRun},
+      {"Landroid/os/VmLooper;", "wake", {}, "V", VmLooperWake},
       {"Landroid/os/VmClock;", "uptimeMillis", {}, "J", SCUptimeMillis},
       {"Landroid/os/VmClock;", "elapsedRealtime", {}, "J", SCElapsedRealtime},
       {"Landroid/os/VmClock;", "elapsedRealtimeNanos", {}, "J",
@@ -1183,6 +1196,8 @@ void BindWellKnownNatives(VClass* klass) {
       // 窗口系统归桥接层：decor View 由 VM 承接（Activity.getWindow 落点）
       if (m.name == "getDecorView" && m.return_type == "Landroid/view/View;") {
         fn = WindowGetDecorView;
+      } else if (m.name == "peekDecorView" && m.return_type == "Landroid/view/View;") {
+        fn = WindowPeekDecorView;
       } else if (m.name == "setContentView" && m.return_type == "V") {
         fn = WindowSetContentView;
       } else if (m.name == "getCallback" &&
@@ -1906,6 +1921,8 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(cl, "<init>", {"Ljava/lang/ClassLoader;"}, "V", ctor, CLInit);
       AddIntrinsicMethod(cl, "loadClass", {"Ljava/lang/String;"}, "Ljava/lang/Class;",
                          kAccPublic, CLLoadClass);
+      AddIntrinsicMethod(cl, "loadClass", {"Ljava/lang/String;", "Z"}, "Ljava/lang/Class;",
+                         kAccProtected, CLLoadClassWithResolve);
       AddIntrinsicMethod(cl, "findClass", {"Ljava/lang/String;"}, "Ljava/lang/Class;",
                          kAccProtected, CLFindClass);
     }
@@ -2091,16 +2108,20 @@ void RegisterBuiltins(ClassLinker* linker) {
                            AssertionErrorInitObject);
       }
     }
-    // InvocationTargetException：target 字段 @8（detailMessage @0 继承 Throwable）
+    // InvocationTargetException：target 字段接在 Throwable 全部实例字段之后。
+    // Throwable 布局：detailMessage@0、cause@8、stackTrace@16、
+    // suppressedExceptions@24；target 必须 @32，不能复用 stackTrace 槽位，
+    // 否则 WrapInvocationTarget 写入的 cause 会被 getStackTrace 当成
+    // StackTraceElement[] 解释（length 读到指针垃圾 -> 巨型 memcpy 崩溃）。
     VClass* ite = reg(MakeClass(linker, &all, "Ljava/lang/reflect/InvocationTargetException;", roe,
-                                24, pub));
+                                40, pub));
     if (ite != nullptr) {
       VField tf;
       tf.declaring = ite;
       tf.name = "target";
       tf.type_descriptor = "Ljava/lang/Throwable;";
       tf.access_flags = pub;
-      tf.offset = 16;  // cause@8（Throwable 布局）之上接 target
+      tf.offset = 32;
       tf.is_static = false;
       ite->instance_fields.push_back(std::move(tf));
     }
@@ -2304,6 +2325,8 @@ void RegisterBuiltins(ClassLinker* linker) {
                          ClsGetEnclosingClass);
       AddIntrinsicMethod(class_class, "getEnclosingMethod", {},
                          "Ljava/lang/reflect/Method;", pub, ClsGetEnclosingMethod);
+      AddIntrinsicMethod(class_class, "getEnclosingConstructor", {},
+                         "Ljava/lang/reflect/Constructor;", pub, ClsGetEnclosingMethod);
       AddIntrinsicMethod(class_class, "getDeclaredFields", {}, "[Ljava/lang/reflect/Field;", pub,
                          ClsGetDeclaredFields);
       AddIntrinsicMethod(class_class, "getFields", {}, "[Ljava/lang/reflect/Field;", pub,
@@ -2457,7 +2480,7 @@ void RegisterBuiltins(ClassLinker* linker) {
     }
 
     // -- java.io.PrintStream 最小面（System.out/err）--
-    VClass* ps = reg(MakeClass(linker, &all, "Ljava/io/PrintStream;", object, 8, pub));
+    VClass* ps = reg(MakeClass(linker, &all, "Ljava/io/PrintStream;", object, 16, pub));
     if (ps != nullptr) {
       VField sink;
       sink.declaring = ps;
@@ -2467,6 +2490,14 @@ void RegisterBuiltins(ClassLinker* linker) {
       sink.offset = 0;
       sink.is_static = false;
       ps->instance_fields.push_back(std::move(sink));
+      VField ps_out;
+      ps_out.declaring = ps;
+      ps_out.name = "out";
+      ps_out.type_descriptor = "Ljava/io/OutputStream;";
+      ps_out.access_flags = pub;
+      ps_out.offset = 8;
+      ps_out.is_static = false;
+      ps->instance_fields.push_back(std::move(ps_out));
       AddIntrinsicMethod(ps, "<init>", {"Ljava/io/OutputStream;"}, "V", pub,
                          PSInitNoOp);
       AddIntrinsicMethod(ps, "<init>", {"Ljava/io/OutputStream;", "Z"}, "V", pub,
@@ -2484,7 +2515,11 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(ps, "println", {"F"}, "V", pub, PSPrintlnFloat);
       AddIntrinsicMethod(ps, "print", {"Ljava/lang/String;"}, "V", pub, PSPrintStr);
       AddIntrinsicMethod(ps, "print", {"Ljava/lang/Object;"}, "V", pub, PSPrintStr);
-      AddIntrinsicMethod(ps, "flush", {}, "V", pub, SysGc);
+      AddIntrinsicMethod(ps, "write", {"I"}, "V", pub, PSWriteByte);
+      AddIntrinsicMethod(ps, "write", {"[B"}, "V", pub, PSWriteBytes);
+      AddIntrinsicMethod(ps, "write", {"[B", "I", "I"}, "V", pub, PSWriteBytesRange);
+      AddIntrinsicMethod(ps, "close", {}, "V", pub, PSClose);
+      AddIntrinsicMethod(ps, "flush", {}, "V", pub, PSFlush);
       // System.out/err 语义面（<clinit> 等价填充——System 为内建类无字节码）：
       // 宿主控制台 PrintStream（PSWrite sink 1=stdout / 2=stderr）。
       if (sys != nullptr && sys->static_storage.size() >= 3) {
@@ -2909,9 +2944,10 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(ref_queue, "poll", {}, "Ljava/lang/ref/Reference;", pub, RefQueuePoll);
       // This VM does not enqueue references (there is no reference-handler
       // thread); poll/remove therefore observe the empty queue.
-      AddIntrinsicMethod(ref_queue, "remove", {}, "Ljava/lang/ref/Reference;", pub, RefQueuePoll);
+      AddIntrinsicMethod(ref_queue, "remove", {}, "Ljava/lang/ref/Reference;", pub,
+                         RefQueueRemoveBlocking);
       AddIntrinsicMethod(ref_queue, "remove", {"J"}, "Ljava/lang/ref/Reference;", pub,
-                         RefQueuePoll);
+                         RefQueueRemoveBlocking);
     }
     VClass* reference =
         reg(MakeClass(linker, &all, "Ljava/lang/ref/Reference;", object, 32, pub));
@@ -3007,9 +3043,11 @@ void RegisterBuiltins(ClassLinker* linker) {
 // EnsureClassInitialized/EnsureInitialized 短路抛 NoClassDefFoundError，
 // 不再重跑 <clinit>（重跑 = 静态字面量解密清单原地打转的机制来源）。
 namespace {
+struct FailedClinitSessionState {
+  std::vector<const VClass*> table;
+};
 std::vector<const VClass*>& FailedClinitTable() {
-  static std::vector<const VClass*> table;
-  return table;
+  return SessionData<FailedClinitSessionState>().table;
 }
 }  // namespace
 
@@ -3029,6 +3067,10 @@ bool IsClinitFailed(const VClass* klass) {
   }
   return false;
 }
+
+// 跨会话清理：FailedClinitTable 以 VClass* 为键且只增不清；下一会话的新
+// VClass（栈/堆地址可能复用）若撞上旧地址会被误判为 erroneous。
+void ResetFailedClinitTable() { FailedClinitTable().clear(); }
 
 
 }  // namespace dexvm::runtime

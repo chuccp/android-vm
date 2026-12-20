@@ -60,6 +60,15 @@ struct HostFontRequest {
   int64_t handle = 0;
   float width = -1.0f;
   int32_t metrics[5] = {0, 0, 0, 0, 0};
+  // kFontOpDrawText：目标位图尺寸、画笔属性与回传像素（ARGB）。
+  uint32_t color = 0xFF000000u;
+  int32_t align = 0;
+  float x = 0.0f;
+  float y = 0.0f;
+  int32_t width_px = 0;
+  int32_t height_px = 0;
+  float scale_x = 1.0f;
+  std::vector<uint32_t> pixels;
 };
 
 std::mutex g_font_mu;
@@ -291,6 +300,48 @@ bool RequestHostFont(int op, int style, float size, int64_t base, const std::str
   return true;
 }
 
+bool RenderHostText(int64_t base, float size, float scale_x, uint32_t color,
+                    int32_t align, float x, float y, int32_t width, int32_t height,
+                    const std::u16string& text, uint32_t* out_pixels,
+                    int timeout_ms) {
+  if (HostJavaVM() == nullptr || text.empty() || out_pixels == nullptr ||
+      width <= 0 || height <= 0) {
+    return false;
+  }
+  if (!HostFontWorkerAlive()) return false;
+  if (width > 4096 || height > 4096 ||
+      static_cast<int64_t>(width) * height > 4 * 1024 * 1024) {
+    return false;
+  }
+  std::shared_ptr<HostFontRequest> req;
+  {
+    std::lock_guard<std::mutex> lk(g_font_mu);
+    req = std::make_shared<HostFontRequest>();
+    req->id = g_font_next_id++;
+    req->op = kFontOpDrawText;
+    req->size = size;
+    req->base = base;
+    req->text = text;
+    req->color = color;
+    req->align = align;
+    req->x = x;
+    req->y = y;
+    req->width_px = width;
+    req->height_px = height;
+    req->scale_x = scale_x > 0.0f ? scale_x : 1.0f;
+    g_font_pending.push_back(req);
+  }
+  g_font_cv.notify_all();
+  std::unique_lock<std::mutex> lk(g_font_mu);
+  if (!g_font_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                          [&] { return req->done; })) {
+    return false;
+  }
+  if (req->pixels.size() != static_cast<size_t>(width) * height) return false;
+  std::memcpy(out_pixels, req->pixels.data(), req->pixels.size() * sizeof(uint32_t));
+  return true;
+}
+
 uint64_t HostFontNextRequest() {
   std::unique_lock<std::mutex> lk(g_font_mu);
   g_font_worker_alive = true;
@@ -348,6 +399,64 @@ void HostFontComplete(uint64_t id, int64_t handle, float width, const int32_t* m
   req->metrics_ok = metrics_ok && metrics != nullptr;
   if (req->metrics_ok) {
     for (int i = 0; i < 5; i++) req->metrics[i] = metrics[i];
+  }
+  req->done = true;
+  g_font_inflight.erase(it);
+  g_font_cv.notify_all();
+}
+
+int32_t HostFontColor(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? static_cast<int32_t>(it->second->color) : 0;
+}
+
+int32_t HostFontAlign(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? it->second->align : 0;
+}
+
+float HostFontX(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? it->second->x : 0.0f;
+}
+
+float HostFontY(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? it->second->y : 0.0f;
+}
+
+int32_t HostFontWidth(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? it->second->width_px : 0;
+}
+
+int32_t HostFontHeight(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? it->second->height_px : 0;
+}
+
+float HostFontScaleX(uint64_t id) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  return it != g_font_inflight.end() ? it->second->scale_x : 1.0f;
+}
+
+void HostFontCompletePixels(uint64_t id, const uint32_t* pixels, int32_t width,
+                            int32_t height) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  if (it == g_font_inflight.end()) return;
+  std::shared_ptr<HostFontRequest> req = it->second;
+  if (pixels != nullptr && width > 0 && height > 0) {
+    req->pixels.assign(pixels, pixels + static_cast<size_t>(width) * height);
+  } else {
+    req->pixels.clear();
   }
   req->done = true;
   g_font_inflight.erase(it);
@@ -437,6 +546,38 @@ Value VmHostFontsCreateFromFile(VMState& state, VObject* self, const Value* args
   RequestHostFont(kFontOpCreateFile, args[1].i, 0.0f, 0, path, std::u16string(), &handle,
                   nullptr, nullptr, nullptr);
   r.l = handle;
+  return r;
+}
+
+// 把 guest APK 的字体资产（assets/<path>）抽取到宿主可读的数据目录，
+// 返回绝对路径。调用方（Typeface.createFromAsset）再用 createFromFile 建句柄；
+// 场景桥也会把该路径带到宿主 TextView，保证自绘图标字体真实出字形。
+Value VmHostFontsMaterializeAssetFont(VMState& state, VObject* self, const Value* args,
+                                      size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const std::string asset = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  if (asset.empty()) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  const std::string apk = ContextApkPath();
+  if (seam == nullptr || seam->open_asset_file == nullptr || apk.empty()) return r;
+  std::vector<uint8_t> bytes;
+  std::string err;
+  if (!seam->open_asset_file(apk, asset, &bytes, &err) || bytes.empty()) return r;
+  uint64_t h = 1469598103934665603ull;
+  for (unsigned char c : asset) {
+    h ^= c;
+    h *= 1099511628211ull;
+  }
+  char name[96];
+  std::snprintf(name, sizeof(name), "asset_%016llx_%zu.font",
+                static_cast<unsigned long long>(h), bytes.size());
+  std::string path;
+  if (!WriteFontFile(name, bytes, &path) || path.empty()) return r;
+  r.ref = reinterpret_cast<ObjHeader*>(
+      state.linker->AllocString(std::u16string(path.begin(), path.end())));
   return r;
 }
 

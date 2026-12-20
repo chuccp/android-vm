@@ -63,6 +63,8 @@ final class SceneCanvasRenderer {
             new LinkedHashMap<>(32, 0.75f, true);
     private final LinkedHashMap<Long, TextLayoutCacheEntry> textLayoutCache =
             new LinkedHashMap<>(64, 0.75f, true);
+    private static final java.util.HashMap<String, android.graphics.Typeface>
+            CUSTOM_TYPEFACES = new java.util.HashMap<>();
     private ApkDrawableLoader drawableLoader;
 
     SceneCanvasRenderer(android.content.Context context, SceneStore store,
@@ -234,7 +236,14 @@ final class SceneCanvasRenderer {
                                 int width, int height) {
         Drawable background = null;
         boolean backgroundAttempted = false;
-        if (node.backgroundResourceId != 0) {
+        // XML drawable（selector/vector 等）在 guest 侧是注册了 resId 的
+        // 占位对象，编码流里没有像素；优先用宿主按真实 APK 资源表装载的
+        // guestBackgroundResource，取不到才回退到 guest 编码的形状规格。
+        if (node.guestBackgroundResource != 0 && drawableLoader != null) {
+            backgroundAttempted = true;
+            background = drawableLoader.load(node.guestBackgroundResource);
+        }
+        if (background == null && node.backgroundResourceId != 0) {
             backgroundAttempted = true;
             long cacheKey =
                     resourceCacheKey(node.backgroundResourceId, node.generation);
@@ -248,11 +257,6 @@ final class SceneCanvasRenderer {
                     trimMap(drawableCache, MAX_DRAWABLE_CACHE);
                 }
             }
-        }
-        if (background == null && node.guestBackgroundResource != 0
-                && drawableLoader != null) {
-            backgroundAttempted = true;
-            background = drawableLoader.load(node.guestBackgroundResource);
         }
         if (background == null && backgroundAttempted) {
             markError(node, "canvas background resource failed");
@@ -355,14 +359,77 @@ final class SceneCanvasRenderer {
         }
     }
 
+    /**
+     * TextView compound drawables (drawableStart/End/Top/Bottom): draws the
+     * guest APK drawable resources and returns the content insets consumed by
+     * the icons (+ drawablePadding) so the text lays out in the remaining box.
+     */
+    private int[] drawCompoundDrawables(Canvas canvas, SceneNode node,
+                                        int width, int height,
+                                        int padLeft, int padTop,
+                                        int padRight, int padBottom) {
+        int[] insets = new int[4];
+        if (drawableLoader == null) return insets;
+        final int[] sides = node.compoundDrawableSide;
+        final int contentW = Math.max(1, width - padLeft - padRight);
+        final int contentH = Math.max(1, height - padTop - padBottom);
+        final int pad = Math.max(0, node.compoundDrawablePadding);
+        for (int i = 0; i < 4; i++) {
+            final int resId = sides != null && i < sides.length ? sides[i] : 0;
+            if (resId == 0) continue;
+            Drawable d = drawableLoader.load(resId);
+            if (d == null) continue;
+            int dw = d.getIntrinsicWidth();
+            int dh = d.getIntrinsicHeight();
+            if (dw <= 0 || dh <= 0) {
+                dw = Math.max(1, Math.round(24f * context.getResources()
+                        .getDisplayMetrics().density));
+                dh = dw;
+            }
+            int left, top, right, bottom;
+            if (i == 0) { // start (LTR = left)
+                left = padLeft;
+                top = padTop + (contentH - dh) / 2;
+                insets[0] = dw + pad;
+            } else if (i == 2) { // end (LTR = right)
+                left = width - padRight - dw;
+                top = padTop + (contentH - dh) / 2;
+                insets[2] = dw + pad;
+            } else if (i == 1) { // top
+                left = padLeft + (contentW - dw) / 2;
+                top = padTop;
+                insets[1] = dh + pad;
+            } else { // bottom
+                left = padLeft + (contentW - dw) / 2;
+                top = height - padBottom - dh;
+                insets[3] = dh + pad;
+            }
+            d.setBounds(left, top, left + dw, top + dh);
+            if (node.compoundDrawableTint != 0) {
+                d.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                        node.compoundDrawableTint,
+                        android.graphics.PorterDuff.Mode.SRC_IN));
+            }
+            d.draw(canvas);
+            if (node.compoundDrawableTint != 0) d.setColorFilter(null);
+        }
+        return insets;
+    }
+
     private void drawSceneText(Canvas canvas, SceneNode node,
                                int width, int height) {
         final int padLeft = Math.max(0, Math.min(node.padding[0], width - 1));
         final int padRight = Math.max(0, Math.min(node.padding[2], width - 1));
         final int padTop = Math.max(0, Math.min(node.padding[1], height - 1));
         final int padBottom = Math.max(0, Math.min(node.padding[3], height - 1));
-        final int textWidth = Math.max(1, width - padLeft - padRight);
-        final int textHeight = Math.max(1, height - padTop - padBottom);
+        final int[] cdInsets = drawCompoundDrawables(canvas, node, width, height,
+                padLeft, padTop, padRight, padBottom);
+        final int cdLeft = Math.min(cdInsets[0], Math.max(0, width - padLeft - padRight - 1));
+        final int cdRight = Math.min(cdInsets[2], Math.max(0, width - padLeft - padRight - cdLeft - 1));
+        final int cdTop = Math.min(cdInsets[1], Math.max(0, height - padTop - padBottom - 1));
+        final int cdBottom = Math.min(cdInsets[3], Math.max(0, height - padTop - padBottom - cdTop - 1));
+        final int textWidth = Math.max(1, width - padLeft - padRight - cdLeft - cdRight);
+        final int textHeight = Math.max(1, height - padTop - padBottom - cdTop - cdBottom);
         final int signature = textLayoutSignature(node, textWidth, textHeight);
         final long cacheKey = resourceCacheKey(node.objectId, node.generation);
         TextLayoutCacheEntry cached = textLayoutCache.get(cacheKey);
@@ -392,6 +459,8 @@ final class SceneCanvasRenderer {
                             android.graphics.Typeface.DEFAULT, faceStyle));
                 }
             }
+            android.graphics.Typeface customFont = customTypeface(node);
+            if (customFont != null) textPaint.setTypeface(customFont);
             CharSequence text = spannedText(node);
             StaticLayout.Builder builder = StaticLayout.Builder.obtain(
                     text, 0, text.length(), textPaint, textWidth);
@@ -411,12 +480,24 @@ final class SceneCanvasRenderer {
                     new TextLayoutCacheEntry(signature, layout));
             trimMap(textLayoutCache, MAX_TEXT_LAYOUT_CACHE);
         }
+        // TextView maxLines 且无 ellipsize 时，StaticLayout 仍会排出后续行；
+        // AOSP TextView 只显示前 maxLines 行并裁掉其余行。这里按可见行数
+        // 计算实际排版高度用于垂直对齐，并把 clip 收紧到可见行底部，避免
+        // 居中时把第二行顶部露出来。
+        int layoutHeight = layout.getHeight();
+        if (node.textMaxLines > 0 && layout.getLineCount() > node.textMaxLines) {
+            int lastLine = Math.min(layout.getLineCount() - 1, node.textMaxLines - 1);
+            layoutHeight = Math.max(0, layout.getLineBottom(lastLine) - layout.getLineTop(0));
+        }
         int vertical = (node.textGravity >> 4) & 0x7;
-        float top = vertical == 1 ? (textHeight - layout.getHeight()) * 0.5f
-                : vertical == 5 ? textHeight - layout.getHeight() : 0f;
+        float top = vertical == 1 ? (textHeight - layoutHeight) * 0.5f
+                : vertical == 5 ? textHeight - layoutHeight : 0f;
         int save = canvas.save();
-        canvas.clipRect(padLeft, padTop, padLeft + textWidth, padTop + textHeight);
-        canvas.translate(padLeft, padTop + top);
+        int clipHeight = node.textMaxLines > 0
+                ? Math.min(textHeight, layoutHeight) : textHeight;
+        canvas.clipRect(padLeft + cdLeft, padTop + cdTop,
+                padLeft + cdLeft + textWidth, padTop + cdTop + clipHeight);
+        canvas.translate(padLeft + cdLeft, padTop + cdTop + top);
         layout.draw(canvas);
         canvas.restoreToCount(save);
     }
@@ -489,7 +570,32 @@ final class SceneCanvasRenderer {
         result = 31 * result + Float.floatToIntBits(node.letterSpacing);
         result = 31 * result + Float.floatToIntBits(node.lineSpacingExtra);
         result = 31 * result + Float.floatToIntBits(node.lineSpacingMultiplier);
+        String fontPath = customFontPath(node);
+        result = 31 * result + (fontPath == null ? 0 : fontPath.hashCode());
         return result;
+    }
+
+    private static String customFontPath(SceneNode node) {
+        com.dexvm.host.scene.model.SceneTypedProperty prop =
+                node.typedProperties.get(SceneSemantics.PROPERTY_KEY_CUSTOM_FONT);
+        if (prop == null) return null;
+        String path = prop.stringValue();
+        return path.isEmpty() ? null : path;
+    }
+
+    private static android.graphics.Typeface customTypeface(SceneNode node) {
+        String path = customFontPath(node);
+        if (path == null) return null;
+        android.graphics.Typeface tf = CUSTOM_TYPEFACES.get(path);
+        if (tf == null) {
+            try {
+                tf = android.graphics.Typeface.createFromFile(path);
+            } catch (Throwable ignored) {
+                tf = null;
+            }
+            if (tf != null) CUSTOM_TYPEFACES.put(path, tf);
+        }
+        return tf;
     }
 
     private CharSequence spannedText(SceneNode node) {
@@ -541,10 +647,17 @@ final class SceneCanvasRenderer {
             if (bitmap != null) return bitmap;
             Drawable drawable = drawableLoader.load(node.guestImageResource);
             if (drawable != null) {
-                int width = Math.max(1, drawable.getIntrinsicWidth());
-                int height = Math.max(1, drawable.getIntrinsicHeight());
+                int width = drawable.getIntrinsicWidth();
+                int height = drawable.getIntrinsicHeight();
+                if (width <= 0 || height <= 0) {
+                    // Android shape/color drawable 常无 intrinsic 尺寸；按节点
+                    // 视觉 bounds 栅格化，避免 1x1 像素被拉伸成纯色块。
+                    width = Math.max(1, node.bounds[2] - node.bounds[0]);
+                    height = Math.max(1, node.bounds[3] - node.bounds[1]);
+                }
                 bitmap = Bitmap.createBitmap(
-                        width, height, Bitmap.Config.ARGB_8888);
+                        Math.max(1, width), Math.max(1, height),
+                        Bitmap.Config.ARGB_8888);
                 Canvas target = new Canvas(bitmap);
                 drawable.setBounds(0, 0, width, height);
                 drawable.draw(target);

@@ -37,6 +37,9 @@ enum SqliteOp : int32_t {
   kSqliteOpSetMaximumSize = 23,
   kSqliteOpGetPageSize = 24,
   kSqliteOpSetPageSize = 25,
+  // 会话收尾：关闭上一 guest 会话遗留的全部宿主 SQLiteDatabase 与 lane，
+  // 否则 60s 空闲回收前再次打开同一 DB 会撞宿主 WAL/排他锁（SQLITE_BUSY）。
+  kSqliteOpResetSession = 26,
 };
 
 // Host side: take one encoded request (little-endian header + payload).
@@ -51,5 +54,9 @@ void CompleteHostSqliteRequest(uint64_t id, const std::string& response);
 // its response. Returns false on timeout/unavailable.
 bool RequestHostSqlite(int32_t op, const std::string& payload,
                        std::string* response, int timeout_ms = 30000);
+
+// Guest 会话收尾：fail-fast 上一会话仍未完成的 SQLite 请求，并通知宿主
+// SqliteBridge 关闭所有遗留的 SQLiteDatabase/lane（不等 60s 空闲超时）。
+void ResetHostSqliteSession();
 
 }  // namespace dexvm::runtime

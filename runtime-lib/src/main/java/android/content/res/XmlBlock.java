@@ -14,6 +14,10 @@ public final class XmlBlock {
         private String[] mNames;
         private String[] mAttrKeys;
         private String[] mAttrVals;
+        private int[] mAttrResIds;
+        private int[] mAttrTypes;
+        private int[] mAttrDatas;
+        private int[] mDepths;
         private int[] mSpan;
         private int mPos;
 
@@ -180,7 +184,9 @@ public final class XmlBlock {
 
         @Override
         public int getDepth() {
-            return 0;
+            int index = currentIndex();
+            if (index < 0 || mDepths == null || index >= mDepths.length) return 0;
+            return mDepths[index];
         }
 
         @Override
@@ -372,7 +378,9 @@ public final class XmlBlock {
         // ---- AttributeSet remaining surface ----
         @Override
         public int getAttributeNameResource(int index) {
-            return 0;
+            if (index < 0 || index >= attrCount() || mAttrResIds == null) return 0;
+            int at = attrStart() + index;
+            return at < mAttrResIds.length ? mAttrResIds[at] : 0;
         }
 
         @Override

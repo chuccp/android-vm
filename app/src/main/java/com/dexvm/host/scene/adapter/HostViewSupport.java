@@ -20,6 +20,10 @@ import com.dexvm.host.scene.model.SceneSemantics;
 final class HostViewSupport {
     private static final java.util.WeakHashMap<View, String> BACKGROUND_KEYS =
             new java.util.WeakHashMap<>();
+    private static final java.util.WeakHashMap<TextView, Typeface> CUSTOM_FONTS =
+            new java.util.WeakHashMap<>();
+    private static final java.util.HashMap<String, Typeface> FONT_FILES =
+            new java.util.HashMap<>();
 
     static void applyBackground(View view, SceneNode node) {
         if (view == null) return;
@@ -43,15 +47,7 @@ final class HostViewSupport {
         if (key.equals(previous)) return;
         android.graphics.drawable.Drawable chosen = null;
         boolean resourceAttempted = false;
-        if (node.backgroundResourceId != 0 && environment != null) {
-            resourceAttempted = true;
-            com.dexvm.host.scene.model.SceneResource encoded =
-                    environment.resource(node.backgroundResourceId);
-            if (encoded != null) {
-                chosen = com.dexvm.host.scene.paint.SceneDrawableDecoder.decode(encoded.bytes);
-            }
-        }
-        if (chosen == null && node.guestBackgroundResource != 0 && environment != null) {
+        if (node.guestBackgroundResource != 0 && environment != null) {
             resourceAttempted = true;
             android.graphics.drawable.Drawable cached = environment.guestDrawable(
                     view.getContext(), node.guestBackgroundResource);
@@ -60,6 +56,14 @@ final class HostViewSupport {
                         cached.getConstantState();
                 chosen = state != null ? state.newDrawable(view.getResources()).mutate()
                         : cached;
+            }
+        }
+        if (chosen == null && node.backgroundResourceId != 0 && environment != null) {
+            resourceAttempted = true;
+            com.dexvm.host.scene.model.SceneResource encoded =
+                    environment.resource(node.backgroundResourceId);
+            if (encoded != null) {
+                chosen = com.dexvm.host.scene.paint.SceneDrawableDecoder.decode(encoded.bytes);
             }
         }
         if (chosen != null) {
@@ -157,6 +161,37 @@ final class HostViewSupport {
             if (current == null || current.getStyle() != node.textStyle) {
                 text.setTypeface(base, node.textStyle);
             }
+        }
+        applyCustomFont(text, node);
+    }
+
+    /** Guest custom Typeface (asset/file font) projected via materialized file path. */
+    private static void applyCustomFont(TextView text, SceneNode node) {
+        com.dexvm.host.scene.model.SceneTypedProperty prop =
+                node.typedProperties.get(SceneSemantics.PROPERTY_KEY_CUSTOM_FONT);
+        String path = null;
+        if (prop != null && prop.payload != null && prop.payload.length > 0) {
+            path = new String(prop.payload, java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (path == null || path.isEmpty()) {
+            if (CUSTOM_FONTS.remove(text) != null) {
+                text.setTypeface(Typeface.DEFAULT);
+            }
+            return;
+        }
+        Typeface desired = FONT_FILES.get(path);
+        if (desired == null) {
+            try {
+                desired = Typeface.createFromFile(path);
+            } catch (Throwable ignored) {
+                desired = null;
+            }
+            if (desired != null) FONT_FILES.put(path, desired);
+        }
+        if (desired == null) return;
+        if (text.getTypeface() != desired) {
+            text.setTypeface(desired);
+            CUSTOM_FONTS.put(text, desired);
         }
     }
 

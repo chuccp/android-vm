@@ -9,6 +9,7 @@
 #include <shared_mutex>
 
 #include "core/execution_context.h"
+#include "core/interpreter.h"
 
 namespace {
 // FindMiss 降噪：同一描述符只打一次（IpModel 等 5s 轮询曾刷满 logcat），
@@ -28,6 +29,7 @@ bool FirstFindMiss(const std::string& desc) {
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #define CLINIT_LOG(...) __android_log_print(ANDROID_LOG_INFO, "DexVmClinitDbg", __VA_ARGS__)
 #else
 #define CLINIT_LOG(...) \
@@ -72,6 +74,9 @@ struct FindClassTimer {
 #include "core/builtins.h"
 #include "core/interpreter.h"
 #include "dex/leb128.h"
+
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
 
 namespace dexvm::runtime {
 
@@ -182,6 +187,21 @@ ClassLinker::ClassLinker(mem::Heap* heap, InternTable* intern)
       instance_id_(g_next_linker_id.fetch_add(1, std::memory_order_relaxed)) {
   // 加固器 DEX 再生成：登记表退役旧 DexFile 时清 DexCache + 退类索引（docs 03 章 10.2）
   loaders_.set_invalidator([this](dex::DexFile* dex) { RetireDexFile(dex); });
+}
+
+ClassLinker::~ClassLinker() {
+  // VClass 以 placement-new 分配在 guest Heap 的匿名 region 中，Heap::~Heap
+  // 只 munmap region，不会调用其中对象的析构函数。VClass 内含 std::string /
+  // std::vector（descriptor、方法/字段表等宿主堆分配），若不在销毁前显式
+  // 析构，每轮会话都会把这些宿主 malloc 块永久泄漏（实测知乎每轮约 80MB，
+  // 同宿主多轮后触发 lowmemorykiller）。此处按指针去重后手动调用析构；
+  // 必须在 Heap 仍有效、但已无 guest 线程运行时的 ClassLinker 析构阶段执行。
+  std::set<VClass*> seen;
+  for (VClass* k : all_classes_) {
+    if (k != nullptr && seen.insert(k).second) {
+      k->~VClass();
+    }
+  }
 }
 
 void ClassLinker::AddBootDexFile(dex::DexFile* dex) {
@@ -558,26 +578,16 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     if (k4a) return k4a;
     if (state != nullptr && state->HasPendingException()) state->ClearException();
   }
-  // 4b. app dex：最后一级，且只查该 loader 自身列表。
-  // 这里不能再走 FindClassInLoaderChain —— 它内部 FindInChain 会先递归
-  // parent(boot) 再查自身，等于 boot 被查第二遍、app 被夹在中间。app 的定位
-  // 是"回落之后的最后一级"，必须是一条干净的尾段。
+  // 4b. app loader 链：最后一级。loader 可以是应用安装的子 ClassLoader
+  // （如动态模块 ClassLoader，自身无 dex、parent 指向原 app loader）；此时
+  // 必须沿 parent 链找到实际持有 dex 的 LoaderState，否则定义该类时解析
+  // super/interface 会落空。FindClassInLoaderChain 只做 dex 定义、不回调
+  // Java loadClass，因此不会与 fallback_depth_ 递归保护冲突。
   classpath::LoaderState* app_state =
       loader == nullptr ? loaders_.default_app() : loaders_.Lookup(loader);
   if (app_state != nullptr) {
-    dex::DexFile* app_dex = nullptr;
-    const int app_idx = loaders_.FindClassDef(app_state, desc, &app_dex);
-#if defined(__ANDROID__)
-    if (diag_a) {
-    }
-#endif
-    if (app_idx >= 0 && app_dex != nullptr) {
-      if (VClass* k = DefineClassImpl(state, app_dex, static_cast<uint32_t>(app_idx),
-                                      app_state->loader_object)) {
-        return k;
-      }
-      if (state != nullptr && state->HasPendingException()) return nullptr;
-    }
+    if (VClass* k = FindClassInLoaderChain(app_state, desc)) return k;
+    if (state != nullptr && state->HasPendingException()) return nullptr;
   }
   // 类供给的边界（Android 语义 + 体积折中）：
   //   - lib 的目标是"全量 android.jar"，但体积太大放不下，因此 java.* / javax.*
@@ -641,7 +651,8 @@ VClass* ClassLinker::FindClassInLoaderChain(classpath::LoaderState* state,
   uint32_t idx = 0;
   classpath::LoaderState* owner = nullptr;
   if (!loaders_.FindInChain(state, desc, &dex, &idx, &owner)) return nullptr;
-  VClass* k = DefineClassImpl(nullptr, dex, idx, owner != nullptr ? owner->loader_object : nullptr);
+  VClass* k = DefineClassImpl(nullptr, dex, idx,
+                              owner != nullptr ? owner->DefiningLoader() : nullptr);
 #if defined(__ANDROID__)
   if (k == nullptr) {
     // 定义失败归因（最后一个抛出点）：链命中 dex/class_def 却定义失败，
@@ -676,14 +687,13 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
     return nullptr;
   }
 
-  VMState local;
-  VMState* st = state;
+  // 调用 Java loadClass 必须使用真实会话 VMState：栈上临时 VMState 会让
+  // InvokeMethodWithContext 认为线程上下文属于另一个会话而重挂，导致同一
+  // OS 线程出现两个 guest 线程上下文（<clinit> owner 身份分裂，自死锁）。
+  VMState* st = state != nullptr ? state : CurrentSessionState();
   if (st == nullptr) {
-    // 无 state 降级：临时 VMState（异常降级为 last_error_，不传递）
-    local.heap = heap_;
-    local.intern = intern_;
-    local.linker = this;
-    st = &local;
+    last_error_ = "loadClass: no active VMState for " + desc;
+    return nullptr;
   }
 
   std::string dot = classpath::DescriptorToDot(desc);
@@ -1066,7 +1076,18 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx) {
   if (VMethod* cached = DexCacheLoad(cache->methods[method_idx])) return cached;
   const dex::MethodId& mid = dex->GetMethodId(method_idx);
   VClass* klass = ResolveType(dex, mid.class_idx);
-  if (klass == nullptr) return nullptr;
+  if (klass == nullptr) {
+#if defined(__ANDROID__)
+    {
+      std::string desc(dex->GetTypeDescriptor(mid.class_idx));
+      __android_log_print(ANDROID_LOG_WARN, "DexVmMethodMissNullClass",
+                          "dex=%p idx=%u type_idx=%u desc=%s err=%s",
+                          (void*)dex, method_idx, mid.class_idx, desc.c_str(),
+                          last_error_.c_str());
+    }
+#endif
+    return nullptr;
+  }
 
   VMethod target;
   target.name = dex->GetString(mid.name_idx);
@@ -1106,16 +1127,31 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx) {
   else {
     last_error_ = "method not found: " + target.name;
 #if defined(__ANDROID__)
-    if (klass->descriptor == "Landroid/content/pm/Signature;") {
+    {
       std::string names;
-      for (auto& m : klass->direct_methods) names += "D:" + m.name + ",";
-      for (auto& m : klass->virtual_methods) names += "V:" + m.name + ",";
+      auto append_sig = [&](VMethod& m, char kind) {
+        if (names.size() > 1800) return;
+        names += kind;
+        names += m.name;
+        names += "(";
+        for (size_t i = 0; i < m.param_types.size(); ++i) {
+          if (i) names += ",";
+          names += m.param_types[i];
+        }
+        names += ")";
+        names += m.return_type;
+        names += ";";
+      };
+      for (auto& m : klass->direct_methods) append_sig(m, 'D');
+      for (auto& m : klass->virtual_methods) append_sig(m, 'V');
       __android_log_print(ANDROID_LOG_INFO, "DexVmMethodMiss",
-                          "klass=%s status=%d direct=%zu virtual=%zu dex=%p idx=%u loader=%p methods=%s",
+                          "klass=%s status=%d direct=%zu virtual=%zu dex=%p idx=%u loader=%p want=%s(%zu)ret=%s methods=%s",
                           klass->descriptor.c_str(), (int)klass->status,
                           klass->direct_methods.size(), klass->virtual_methods.size(),
                           (void*)klass->dex_file, klass->class_def_idx,
-                          (void*)klass->class_loader, names.c_str());
+                          (void*)klass->class_loader, target.name.c_str(),
+                          target.param_types.size(), target.return_type.c_str(),
+                          names.c_str());
     }
 #endif
   }
@@ -1158,6 +1194,9 @@ namespace {
 }  // namespace
 
 void ClassLinker::FinishClinit(VClass* klass, ClassStatus status) {
+  DEXVM_VERBOSE_LOGI("DexVmClinitDone", "%s status=%d tid=%d",
+                     klass ? klass->descriptor.c_str() : "(null)",
+                     klass ? (int)status : -1, (int)syscall(SYS_gettid));
   {
     std::lock_guard<std::mutex> lock(clinit_mutex_);
     klass->status = status;
@@ -1205,7 +1244,35 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
         const auto wait_start = std::chrono::steady_clock::now();
         clinit_wait_count_.fetch_add(1, std::memory_order_relaxed);
         clinit_waiters_[klass].push_back(me);
-        clinit_cv_.wait(lock, [&] { return klass->status != ClassStatus::kInitializing; });
+        // 等待类初始化完成等价于 ART 的 Object#wait/monitor 阻塞态：本线程在
+        // 条件变量上不再执行 Java 代码，但调用方帧仍在栈上（GC 会保守扫描）；
+        // 登记为 GC 安全点阻塞，避免 GC STW 为等待 clinit 的线程固定空等 5s，
+        // 甚至与持有该类初始化权的线程触发 GC 形成等待超时链。
+        DexVmGuestNativeBlockBegin();
+        // 等待必须是可取消的：guest 进入收卷后，持有 <clinit> 的线程可能已被
+        // 静默中止或直接退出，这里不能无限期阻塞在 condition_variable 上。
+        // 用短超时轮询取消标志（对应 ART 线程挂起/中断等待 monitor 的语义），
+        // 正常路径下仅多一次谓词检查，不会引入忙等。
+        for (;;) {
+          if (klass->status != ClassStatus::kInitializing) break;
+          if (GuestExecutionCancelled()) break;
+          clinit_cv_.wait_for(lock, std::chrono::milliseconds(20),
+                              [&] { return klass->status != ClassStatus::kInitializing; });
+          const uint64_t stalled_ms = static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - wait_start).count());
+          if (stalled_ms > 3000 && stalled_ms % 2000 < 20) {
+            void* cur_owner = nullptr;
+            auto cur = clinit_owners_.find(klass);
+            if (cur != clinit_owners_.end()) cur_owner = cur->second;
+            DEXVM_VERBOSE_LOGI("DexVmClinitStuck", "%s waited %llu ms owner=%p me=%p",
+                               klass->descriptor.c_str(),
+                               (unsigned long long)stalled_ms, cur_owner, me);
+          }
+        }
+        DexVmGuestNativeBlockEnd();
+        const bool wait_cancelled = GuestExecutionCancelled() &&
+                                    klass->status == ClassStatus::kInitializing;
         const uint64_t waited_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - wait_start).count());
@@ -1226,12 +1293,16 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
           }
           if (waiters.empty()) clinit_waiters_.erase(wit);
         }
+        if (wait_cancelled) return false;
         return klass->status == ClassStatus::kInitialized;
       }
       if (super_done) {
         // 认领初始化（状态 + owner 同刻登记）。
         klass->status = ClassStatus::kInitializing;
         clinit_owners_[klass] = me;
+        DEXVM_VERBOSE_LOGI("DexVmClinitClaim", "%s owner=%p tid=%d",
+                           klass->descriptor.c_str(), me,
+                           (int)syscall(SYS_gettid));
         break;
       }
       need_super = true;
@@ -1404,9 +1475,18 @@ void ClassLinker::RetireDexFile(dex::DexFile* dex) {
   if (dex == nullptr) return;
   {
     runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
+    size_t matched = 0;
+    std::string sample;
     dex_caches_.erase(dex);
     for (VClass* k : all_classes_) {
       if (k->dex_file != dex) continue;
+      matched++;
+#if defined(__ANDROID__)
+      if (matched <= 4) {
+        if (!sample.empty()) sample += ",";
+        sample += k->descriptor;
+      }
+#endif
       auto it = class_table_.find(k->descriptor);
       if (it != class_table_.end() && it->second == k) class_table_.erase(it);
       // DexCache 即将随旧 DexFile 一起销毁：清掉方法上的快路径指针，避免悬空。
@@ -1414,6 +1494,11 @@ void ClassLinker::RetireDexFile(dex::DexFile* dex) {
       for (auto& m : k->virtual_methods) m.dex_cache = nullptr;
       k->status = ClassStatus::kNotReady;
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmRetireDex",
+                        "dex=%p classes=%zu sample=%s", (void*)dex, matched,
+                        sample.c_str());
+#endif
   }
   dex_cache_epoch_.fetch_add(1, std::memory_order_release);
 }

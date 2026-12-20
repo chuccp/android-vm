@@ -36,6 +36,19 @@ public final class ActivityThread {
         return packageName != null ? packageName : "";
     }
 
+    public String getProcessName() {
+        return currentProcessName();
+    }
+
+    /** AOSP ActivityThread#getApplication(): current process Application instance. */
+    public Application getApplication() {
+        return mInitialApplication != null ? mInitialApplication : currentApplication();
+    }
+
+    public Instrumentation getInstrumentation() {
+        return mInstrumentation;
+    }
+
     public Object getApplicationThread() {
         return null;
     }

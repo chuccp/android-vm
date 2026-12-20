@@ -19,6 +19,60 @@ public class WebSettings {
     private boolean mJavaScriptEnabled;
     private boolean mDomStorageEnabled;
     private boolean mLoadsImagesAutomatically = true;
+    private String mUserAgent;
+    private int mTextZoom = 100;
+    private int mCacheMode = 0;
+
+    public String getUserAgentString() {
+        if (mUserAgent == null) mUserAgent = getDefaultUserAgent(null);
+        return mUserAgent;
+    }
+
+    public void setUserAgentString(String ua) {
+        mUserAgent = ua;
+    }
+
+    public boolean getLoadsImagesAutomatically() {
+        return mLoadsImagesAutomatically;
+    }
+
+    public int getTextZoom() {
+        return mTextZoom;
+    }
+
+    public int getCacheMode() {
+        return mCacheMode;
+    }
+
+    public void setCacheMode(int mode) {
+        mCacheMode = mode;
+    }
+
+    public void setDatabaseEnabled(boolean flag) {}
+    public boolean getDatabaseEnabled() { return false; }
+    public void setAllowFileAccess(boolean allow) {}
+    public void setAllowContentAccess(boolean allow) {}
+    public void setAllowFileAccessFromFileURLs(boolean allow) {}
+    public void setAllowUniversalAccessFromFileURLs(boolean allow) {}
+    public void setJavaScriptCanOpenWindowsAutomatically(boolean flag) {}
+    public void setSupportMultipleWindows(boolean support) {}
+    public void setDefaultTextEncodingName(String encoding) {}
+    public void setPluginState(PluginState state) {}
+    public void setRenderPriority(RenderPriority priority) {}
+    public void setMediaPlaybackRequiresUserGesture(boolean require) {}
+    public void setMixedContentMode(int mode) {}
+    public void setSafeBrowsingEnabled(boolean enabled) {}
+    public void setSaveFormData(boolean save) {}
+    public boolean getSaveFormData() { return false; }
+    public void setGeolocationEnabled(boolean enabled) {}
+    public void setDisplayZoomControls(boolean enabled) {}
+    public void setOffscreenPreRaster(boolean enabled) {}
+    public void setNeedInitialFocus(boolean flag) {}
+    public void setBlockNetworkImage(boolean flag) {}
+    public void setBlockNetworkLoads(boolean flag) {}
+    public void setLoadsImagesAutomatically(boolean flag) {
+        mLoadsImagesAutomatically = flag;
+    }
 
     public void setJavaScriptEnabled(boolean flag) {
         mJavaScriptEnabled = flag;
@@ -36,10 +90,6 @@ public class WebSettings {
         return mDomStorageEnabled;
     }
 
-    public void setLoadsImagesAutomatically(boolean flag) {
-        mLoadsImagesAutomatically = flag;
-    }
-
     public void setUseWideViewPort(boolean use) {
     }
 
@@ -52,10 +102,8 @@ public class WebSettings {
     public void setBuiltInZoomControls(boolean enabled) {
     }
 
-    public void setCacheMode(int mode) {
-    }
-
     public void setTextZoom(int textZoom) {
+        mTextZoom = textZoom;
     }
 
     public enum LayoutAlgorithm {
@@ -86,5 +134,8 @@ public class WebSettings {
 
 
         FAR, MEDIUM, CLOSE;
+    }
+
+    public void setSavePassword(boolean save) {
     }
 }

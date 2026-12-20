@@ -31,6 +31,11 @@ public final class ViewStub extends View {
         this(context, null);
     }
 
+    public ViewStub(Context context, int layoutResource) {
+        this(context, null);
+        mLayoutResource = layoutResource;
+    }
+
     public ViewStub(Context context, AttributeSet attrs) {
         this(context, attrs, 0);
     }

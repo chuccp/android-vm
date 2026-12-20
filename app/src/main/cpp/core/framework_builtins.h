@@ -32,6 +32,11 @@ void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
                                    const std::string& apk_path,
                                    const std::string& native_lib_dir);
 
+// Sync the VM's effective application ClassLoader with the AOSP-visible
+// ContextImpl.mPackageInfo.mClassLoader field (returns the installed loader
+// object when it is a VM-bound ClassLoader, otherwise nullptr).
+VObject* SyncAppClassLoaderFromContext(VMState& state, VObject* context);
+
 // Registers only VM scheduler/process seams needed when Android base classes
 // are loaded from runtime-lib instead of the full framework builtin registrar.
 void RegisterBridgeOnlySeams(ClassLinker* linker);
@@ -100,6 +105,7 @@ void SetContextPackageManager(VObject* pm);
 void SetContextApplicationInfo(VObject* app_info);
 // XML background drawable identity used by the host renderer.
 void SetViewBackgroundResource(VMState& state, VObject* view, int32_t res_id);
+std::string GetViewCustomFontFile(VMState& state, VObject* view);
 int32_t GetViewBackgroundResource(VMState& state, VObject* view);
 void SetViewBackgroundDrawable(VMState& state, VObject* view, ObjHeader* drawable);
 ObjHeader* GetViewBackgroundDrawable(VMState& state, VObject* view);
@@ -222,6 +228,7 @@ VObject* AllocResources(VMState& state, const std::string& apk_path,
 void RegisterGuestDrawableResource(VMState& state, VObject* drawable, uint32_t res_id,
                                    bool include_state_refs);
 uint32_t ResolveGuestDrawableResource(VObject* drawable);
+VObject* FindGuestBitmapDrawableInGraph(VObject* root);
 void ResetGuestDrawableResources();
 
 // Context.getResources() 单例落点（AOSP app Resources；semface/宿主测试装配）。
@@ -291,6 +298,9 @@ bool PumpLooperQueues(VMState& state, std::string* error);
 bool PumpLooperQueuesCount(VMState& state, std::string* error, size_t* dispatched);
 // 实时语义泵（常驻会话）：只派发已到期消息，postDelayed 按真实时间等待
 bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispatched);
+bool PumpLooperQueuesRealtimeBudget(VMState& state, std::string* error,
+                                    size_t* dispatched, size_t max_messages,
+                                    bool time_budget);
 // 会话主循环在每个帧边界调用，驱动 Guest Choreographer 的帧回调。
 // 返回 false = 方法调用失败（guest 异常已消费并可写入日志）；
 // *has_pending 表示本帧派发后仍有待处理回调。
@@ -304,6 +314,13 @@ size_t IdleHandlerRuns(VMState& state);
 // 全 Looper 队列排空（宿主测试专用：跨线程"虚拟时间推进"；生产路径不得用
 // ——AOSP 消息只在所属线程派发，全量泵会让后台工作挤占主线程）。
 bool PumpAllLooperQueues(VMState& state, std::string* error);
+// 事件驱动会话循环：eventfd/epoll 唤醒（其他平台 cv），空闲阻塞等待。
+void GuestEventLoopInit();
+void GuestEventLoopClose();
+void GuestEventLoopWake();
+int GuestEventLoopWaitMs(int timeout_ms);
+// 当前线程 Looper 队头消息距到期的毫秒数（<=0 表示已到期）；无消息返回 -1。
+int64_t NextLooperMessageDelayMs(VMState& state, bool* has_message);
 
 // AOSP View.resolveLayoutParams 等价面：LP 的 START/END 锚点按布局方向落
 // resolved* 槽（ConstraintLayout.LayoutParams 覆写 resolveLayoutDirection；

@@ -79,7 +79,11 @@ VClass* MakeClass(ClassLinker* linker, std::vector<VClass*>* all, const char* de
   k->descriptor = descriptor;
   k->super_class = super;
   k->access_flags = access;
-  k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + instance_bytes;
+  uint32_t size = static_cast<uint32_t>(sizeof(ObjHeader)) + instance_bytes;
+  // 与 builtins.cc MakeClass 同口径：子类实例区不得小于超类，否则继承字段
+  // （如 Throwable.stackTrace/suppressed）会写到对象分配边界之外损坏相邻对象。
+  if (super != nullptr && super->object_size > size) size = super->object_size;
+  k->object_size = size;
   all->push_back(k);
   return k;
 }

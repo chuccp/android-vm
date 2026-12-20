@@ -90,6 +90,49 @@ void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat widt
       static_cast<uint64_t>(id), handle, width, out, ok);
 }
 
+jint NativeFontColor(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontColor(static_cast<uint64_t>(id));
+}
+
+jint NativeFontAlign(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontAlign(static_cast<uint64_t>(id));
+}
+
+jfloat NativeFontX(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontX(static_cast<uint64_t>(id));
+}
+
+jfloat NativeFontY(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontY(static_cast<uint64_t>(id));
+}
+
+jint NativeFontWidth(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontWidth(static_cast<uint64_t>(id));
+}
+
+jint NativeFontHeight(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontHeight(static_cast<uint64_t>(id));
+}
+
+jfloat NativeFontScaleX(JNIEnv*, jclass, jlong id) {
+  return dexvm::runtime::HostFontScaleX(static_cast<uint64_t>(id));
+}
+
+void NativeFontCompletePixels(JNIEnv* env, jclass, jlong id, jintArray pixels,
+                              jint width, jint height) {
+  std::vector<uint32_t> out;
+  if (pixels != nullptr && width > 0 && height > 0) {
+    const jsize len = env->functions->GetArrayLength(env, pixels);
+    if (len == static_cast<jsize>(width) * static_cast<jsize>(height)) {
+      out.resize(static_cast<size_t>(len));
+      env->functions->GetIntArrayRegion(env, pixels, 0, len,
+                                        reinterpret_cast<jint*>(out.data()));
+    }
+  }
+  dexvm::runtime::HostFontCompletePixels(
+      static_cast<uint64_t>(id), out.empty() ? nullptr : out.data(), width, height);
+}
+
 
 jbyteArray NativeSqliteTake(JNIEnv* env, jclass) {
   std::string encoded;

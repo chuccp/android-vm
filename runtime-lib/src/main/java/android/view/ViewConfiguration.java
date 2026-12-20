@@ -104,6 +104,10 @@ public class ViewConfiguration {
         return false;
     }
 
+    public static float getScrollFriction() {
+        return 0.015f;
+    }
+
     public static int getTapTimeout() {
         return 100;
     }

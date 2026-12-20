@@ -5,6 +5,8 @@ import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import android.content.res.Resources;
+import android.util.TypedValue;
 
 /**
  * Bitmap decoder backed by Android's NDK AImageDecoder.
@@ -89,6 +91,29 @@ public class BitmapFactory {
         bitmap.mBuffer = pixels;
         bitmap.mHasAlpha = true;
         return bitmap;
+    }
+
+    public static Bitmap decodeResource(Resources res, int id) {
+        return decodeResource(res, id, null);
+    }
+
+    public static Bitmap decodeResource(Resources res, int id, Options opts) {
+        if (res == null) return null;
+        InputStream in = res.openRawResource(id);
+        if (in == null) return null;
+        try {
+            return decodeStream(in, null, opts);
+        } finally {
+            try {
+                in.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    public static Bitmap decodeResourceStream(Resources res, TypedValue value, InputStream is,
+            Rect outPadding, Options opts) {
+        return decodeStream(is, outPadding, opts);
     }
 
     public static Bitmap decodeStream(InputStream is) {

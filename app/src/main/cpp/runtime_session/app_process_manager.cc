@@ -2,15 +2,16 @@
 
 #include <utility>
 
-// 【GMP 多 Carrier】当前进程绑定（g_current_process）已由 thread_local 改为
-// 进程级共享：假定同一进程同一时刻只有一个活跃 VM 会话（AppProcessManager
-// 只有单个 active_id_），各 Carrier 线程看到同一份绑定。读写由
-// g_current_process_mu 保护。
+#include "core/scope_state.h"
+
+// 多会话：当前进程解析优先级：
+//  1) 线程绑定的 AppProcess（RunAppProcess 启动线程/旧单测）；
+//  2) 当前线程 VMState 对应的 AppProcess（guest 线程经 scope TLS 解析自己会话）；
+//  3) 活跃 AppProcess（宿主 UI 线程，无 TLS）。
 namespace dexvm::session {
 namespace {
 
-std::mutex g_current_process_mu;
-std::shared_ptr<AppProcess> g_current_process;
+thread_local std::shared_ptr<AppProcess> t_bound_process;
 
 }  // namespace
 
@@ -57,17 +58,29 @@ std::shared_ptr<AppProcess> AppProcessManager::Active() const {
 }
 
 bool AppProcessManager::SetActive(int32_t id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto found = processes_.find(id);
-  if (found == processes_.end()) return false;
-  active_id_ = id;
+  void* state = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = processes_.find(id);
+    if (found == processes_.end()) return false;
+    active_id_ = id;
+    state = found->second->vm_state;
+  }
+  dexvm::runtime::scope::SetActiveVMState(static_cast<dexvm::runtime::VMState*>(state));
   return true;
 }
 
 void AppProcessManager::Release(int32_t id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  processes_.erase(id);
-  if (active_id_ == id) active_id_ = 0;
+  bool was_active = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    processes_.erase(id);
+    if (active_id_ == id) {
+      active_id_ = 0;
+      was_active = true;
+    }
+  }
+  if (was_active) dexvm::runtime::scope::SetActiveVMState(nullptr);
 }
 
 void AppProcessManager::SetWindowSize(int32_t id, int32_t width, int32_t height) {
@@ -77,14 +90,41 @@ void AppProcessManager::SetWindowSize(int32_t id, int32_t width, int32_t height)
   process->window_height.store(height, std::memory_order_relaxed);
 }
 
+void AppProcessManager::SetVmState(int32_t id, void* state) {
+  bool was_active = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = processes_.find(id);
+    if (found == processes_.end()) return;
+    found->second->vm_state = state;
+    was_active = active_id_ == id;
+  }
+  if (was_active) {
+    dexvm::runtime::scope::SetActiveVMState(static_cast<dexvm::runtime::VMState*>(state));
+  }
+}
+
+std::shared_ptr<AppProcess> AppProcessManager::FindByVmState(void* state) const {
+  if (state == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& entry : processes_) {
+    if (entry.second->vm_state == state) return entry.second;
+  }
+  return nullptr;
+}
+
 void BindCurrentAppProcess(std::shared_ptr<AppProcess> process) {
-  std::lock_guard<std::mutex> lock(g_current_process_mu);
-  g_current_process = std::move(process);
+  t_bound_process = std::move(process);
 }
 
 std::shared_ptr<AppProcess> CurrentAppProcess() {
-  std::lock_guard<std::mutex> lock(g_current_process_mu);
-  return g_current_process;
+  if (t_bound_process != nullptr) return t_bound_process;
+  if (auto* state = dexvm::runtime::scope::CurrentVMState()) {
+    if (auto process = AppProcessManager::Instance().FindByVmState(state)) {
+      return process;
+    }
+  }
+  return AppProcessManager::Instance().Active();
 }
 
 }  // namespace dexvm::session

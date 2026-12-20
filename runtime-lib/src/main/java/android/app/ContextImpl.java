@@ -11,6 +11,10 @@ import android.content.Context;
  * VmContext 承接，全部留在 guest，不经宿主 Context。
  */
 public class ContextImpl extends Context {
+    // AOSP ContextImpl.mPackageInfo (LoadedApk)：持有应用 ClassLoader，
+    // 供反射替换（如动态模块 auto-init ClassLoader）读取/写回。
+    public Object mPackageInfo = new LoadedApk();
+
     public ContextImpl() {
         super();
     }

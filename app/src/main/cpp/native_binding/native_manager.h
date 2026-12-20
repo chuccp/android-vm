@@ -144,8 +144,11 @@ class NativeManager {
   std::condition_variable library_cv_;
   std::unordered_map<std::string, LibraryLoadState> library_loads_;
   std::vector<std::unique_ptr<SharedLibrary>> libraries_;
-  std::unique_ptr<nativevm::NativeRuntime> native_runtime_;
+  // 析构顺序：先停 native_runtime_（等待/取消 guest 原生线程，期间
+  // external fallback 仍会回调 GuestNativeJniRuntime），再销毁
+  // guest_runtime_。成员按声明逆序析构，故把 guest_runtime_ 声明在前。
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
+  std::unique_ptr<nativevm::NativeRuntime> native_runtime_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
   std::string guest_process_apk_path_;
@@ -196,6 +199,9 @@ bool InvokeNativeTrampoline(runtime::VMState* state, runtime::VMethod* method,
 
 // VMState -> JNIEnvExt 登记（InitJNIEnvExt 调用）
 void RegisterEnvForState(runtime::VMState* state, JNIEnvExt* env);
+void UnregisterEnvForState(runtime::VMState* state);
+// 按 VMState 取该会话的 JNIEnvExt（优先当前线程 env，再查登记表）。
+JNIEnvExt* FindEnvForState(runtime::VMState* state);
 
 // ---- 通用调用期诊断（-DDEXVM_CALL_DIAGNOSTICS=1 构建）----
 // 记录「当前线程正在执行哪个 guest native 方法」以及该 native 经 JNIEnv 发起的

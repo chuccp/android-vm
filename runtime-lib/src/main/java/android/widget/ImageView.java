@@ -227,9 +227,23 @@ public class ImageView extends View {
 
     public void setImageResource(int resId) {
         mImageResource = resId;
-        // 位图资源由宿主按 resource id 从 guest APK 装载；guest 侧不再做
-        // Resources.getDrawable（当前资源面只支持颜色/XML drawable）。
-        mDrawable = null;
+        Drawable d = null;
+        if (resId != 0) {
+            try {
+                android.content.res.Resources res = getResources();
+                if (res != null) d = res.getDrawable(resId);
+            } catch (Throwable t) {
+                d = null;
+            }
+        }
+        if (d != null) {
+            setImageDrawable(d);
+            // 保留资源 id：宿主仍可按 guest APK 资源表装载（等价 AOSP 的
+            // Resources.getDrawable + Drawable 固有尺寸测量）；失败也已有 mDrawable 兜底。
+            mImageResource = resId;
+        } else {
+            mDrawable = null;
+        }
         invalidate();
     }
 

@@ -166,6 +166,37 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true;
     return true;
   }
+  // FABD（scalar, 2 source）：0x7E20D400（bit22=1 double / 0 single）。
+  // libpdd_secure 的 arm64 代码使用 FABD Dd, Dn, Dm 做 abs(a-b)。
+  if ((instruction & 0xFF20FC00u) == 0x7E20D400u) {
+    const bool double_precision = (instruction & 0x00400000u) != 0;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+    const long double a = ReadFpValue(context_, left, double_precision ? 1 : 0);
+    const long double b = ReadFpValue(context_, right, double_precision ? 1 : 0);
+    const long double result = std::fabs(a - b);
+    const double result_d = static_cast<double>(result);
+    const float result_f = static_cast<float>(result);
+    const uint32_t raised = ClassifyFpArithmetic(
+        a, b, double_precision ? static_cast<long double>(result_d)
+                               : static_cast<long double>(result_f),
+        3, double_precision ? FpClassificationPrecision::kDouble
+                            : FpClassificationPrecision::kSingle);
+    SetFpFlags(context_, raised);
+    if (FpExceptionTrapped(context_, raised)) {
+      *handled = true;
+      return Fault(A64FaultKind::kFpe, current_pc, "scalar FABD", error);
+    }
+    if (double_precision) {
+      WriteScalarDouble(context_, destination, result_d);
+    } else {
+      WriteScalarFloat(context_, destination, result_f);
+    }
+    context_.pc += 4;
+    *handled = true;
+    return true;
+  }
   const uint32_t fp_scalar_opcode = instruction & 0xFF20FC00u;
   if (fp_scalar_opcode == 0x1E200800u ||
       fp_scalar_opcode == 0x1E201000u ||
@@ -305,7 +336,15 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
     const long double input = ReadFpValue(context_, source, type);
-    if (operation == 1) {
+    if (operation == 0) {
+      // FMOV Sd/Dd/Hd, Sn/Dn/Hn：按原样复制位模式，保留符号位与 NaN payload。
+      const size_t width = type == 0 ? 4 : type == 1 ? 8 : type == 3 ? 2 : 0;
+      if (width == 0) {
+        if (error != nullptr) *error = "nativevm: unsupported FMOV register type";
+        *handled = true; return false;
+      }
+      std::memmove(context_.vector[destination], context_.vector[source], width);
+    } else if (operation == 1) {
       WriteFpValue(context_, destination, type, std::fabs(input));
     } else if (operation == 2) {
       WriteFpValue(context_, destination, type, -input);
@@ -718,6 +757,30 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
             for (size_t off = 0; off < vector_size; off += elem) {
               std::memcpy(out + off, &value, elem);
             }
+            std::memcpy(context_.vector[rd], out, 16);
+            context_.pc += 4;
+            *handled = true;
+            return true;
+          }
+        }
+      }
+    }
+    // DUP (element) to scalar: MOV Bd/Hd/Sd/Dd, Vn.T[index] (0x5E.. form).
+    // 目的标量寄存器的低 elem 字节写入源向量元素，高位置零。
+    if ((instruction & 0xFFE0FC00u) == 0x5E000400u) {
+      const unsigned imm5 = (instruction >> 16) & 0x1Fu;
+      if (imm5 != 0) {
+        unsigned size = 0;
+        while (size < 4 && ((imm5 >> size) & 1u) == 0) ++size;
+        if (size < 4) {
+          const unsigned elem = 1u << size;
+          const unsigned index = imm5 >> (size + 1);
+          const size_t src_off = static_cast<size_t>(index) * elem;
+          if (src_off + elem <= 16) {
+            const int rd = static_cast<int>(instruction & 0x1Fu);
+            const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
+            uint8_t out[16] = {};
+            std::memcpy(out, context_.vector[rn] + src_off, elem);
             std::memcpy(context_.vector[rd], out, 16);
             context_.pc += 4;
             *handled = true;
@@ -2520,10 +2583,12 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true; return true;
   }
   if ((instruction & 0xFFFFFFE0u) == 0xD50B7520u) {
-    const uint64_t address =
-        ReadX(static_cast<int>((instruction >> 5) & 0x1Fu));
+    // IC IVAU, Xt：Rt 在指令低 5 位（bits[4:0]），不是 bits[9:5]。
+    const uint64_t address = ReadX(static_cast<int>(instruction & 0x1Fu));
     std::string ignored;
-    address_space_.InvalidateCode(address, address + 64, &ignored);
+    if (address + 64 > address) {
+      address_space_.InvalidateCode(address, address + 64, &ignored);
+    }
     context_.pc += 4;
     *handled = true; return true;
   }

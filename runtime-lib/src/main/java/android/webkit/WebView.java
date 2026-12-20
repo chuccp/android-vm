@@ -31,6 +31,10 @@ public class WebView extends FrameLayout {
     private static String sDataDirectorySuffix;
     private static android.content.pm.PackageInfo sCurrentPackageInfo;
 
+    public static void setWebContentsDebuggingEnabled(boolean enabled) {
+        // VM 环境无内核 WebView 调试管道：保持 Android 静态 API 语义为 no-op。
+    }
+
     public static android.content.pm.PackageInfo getCurrentWebViewPackage() {
         if (sCurrentPackageInfo != null) return sCurrentPackageInfo;
         try {

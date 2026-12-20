@@ -8,6 +8,14 @@ package android.provider;
  */
 public final class MediaStore {
 
+    private static android.net.Uri contentUri(java.lang.String volume, java.lang.String path) {
+        return android.net.Uri.parse("content://media/" + volume + "/" + path);
+    }
+
+    private static android.net.Uri contentUri(java.lang.String volume, java.lang.String path, long id) {
+        return android.net.Uri.parse("content://media/" + volume + "/" + path + "/" + id);
+    }
+
     public static final java.lang.String ACCESS_MEDIA_OWNER_PACKAGE_NAME_PERMISSION = "com.android.providers.media.permission.ACCESS_MEDIA_OWNER_PACKAGE_NAME";
     public static final java.lang.String ACTION_IMAGE_CAPTURE = "android.media.action.IMAGE_CAPTURE";
     public static final java.lang.String ACTION_IMAGE_CAPTURE_SECURE = "android.media.action.IMAGE_CAPTURE_SECURE";
@@ -17,7 +25,7 @@ public final class MediaStore {
     public static final java.lang.String ACTION_REVIEW_SECURE = "android.provider.action.REVIEW_SECURE";
     public static final java.lang.String ACTION_VIDEO_CAPTURE = "android.media.action.VIDEO_CAPTURE";
     public static final java.lang.String AUTHORITY = "media";
-    public static final android.net.Uri AUTHORITY_URI = null;
+    public static final android.net.Uri AUTHORITY_URI = android.net.Uri.parse("content://media");
     public static final java.lang.String EXTRA_ACCEPT_ORIGINAL_MEDIA_FORMAT = "android.provider.extra.ACCEPT_ORIGINAL_MEDIA_FORMAT";
     public static final java.lang.String EXTRA_BRIGHTNESS = "android.provider.extra.BRIGHTNESS";
     public static final java.lang.String EXTRA_DURATION_LIMIT = "android.intent.extra.durationLimit";
@@ -201,8 +209,8 @@ public final class MediaStore {
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/albums";
             public static final java.lang.String DEFAULT_SORT_ORDER = "album_key";
             public static final java.lang.String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/album";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/audio/albums");
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/audio/albums");
 
             public Albums() {
             }
@@ -225,8 +233,8 @@ public final class MediaStore {
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/artists";
             public static final java.lang.String DEFAULT_SORT_ORDER = "artist_key";
             public static final java.lang.String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/artist";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/audio/artists");
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/audio/artists");
 
             public Artists() {
             }
@@ -274,8 +282,8 @@ public final class MediaStore {
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/genre";
             public static final java.lang.String DEFAULT_SORT_ORDER = "name";
             public static final java.lang.String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/genre";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/audio/genres");
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/audio/genres");
 
             public Genres() {
             }
@@ -314,9 +322,9 @@ public final class MediaStore {
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/audio";
             public static final java.lang.String DEFAULT_SORT_ORDER = "title_key";
             public static final java.lang.String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/audio";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/audio/media");
             public static final java.lang.String EXTRA_MAX_BYTES = "android.provider.MediaStore.extra.MAX_BYTES";
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/audio/media");
             public static final java.lang.String RECORD_SOUND_ACTION = "android.provider.MediaStore.RECORD_SOUND";
 
             public Media() {
@@ -340,8 +348,8 @@ public final class MediaStore {
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/playlist";
             public static final java.lang.String DEFAULT_SORT_ORDER = "name";
             public static final java.lang.String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/playlist";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/audio/playlists");
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/audio/playlists");
 
             public Playlists() {
             }
@@ -398,8 +406,8 @@ public final class MediaStore {
     public final class Downloads implements android.provider.MediaStore.DownloadColumns {
 
         public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/download";
-        public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-        public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+        public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/downloads");
+        public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/downloads");
 
         public Downloads() {
         }
@@ -464,8 +472,8 @@ public final class MediaStore {
 
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/image";
             public static final java.lang.String DEFAULT_SORT_ORDER = "bucket_display_name";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/images/media");
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/images/media");
 
             public Media() {
             }
@@ -507,11 +515,11 @@ public final class MediaStore {
 
             public static final java.lang.String DATA = "_data";
             public static final java.lang.String DEFAULT_SORT_ORDER = "image_id ASC";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/images/thumbnails");
             public static final int FULL_SCREEN_KIND = 2;
             public static final java.lang.String HEIGHT = "height";
             public static final java.lang.String IMAGE_ID = "image_id";
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/images/thumbnails");
             public static final java.lang.String KIND = "kind";
             public static final int MICRO_KIND = 3;
             public static final int MINI_KIND = 1;
@@ -636,8 +644,8 @@ public final class MediaStore {
 
             public static final java.lang.String CONTENT_TYPE = "vnd.android.cursor.dir/video";
             public static final java.lang.String DEFAULT_SORT_ORDER = "title";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/video/media");
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/video/media");
 
             public Media() {
             }
@@ -655,10 +663,10 @@ public final class MediaStore {
 
             public static final java.lang.String DATA = "_data";
             public static final java.lang.String DEFAULT_SORT_ORDER = "video_id ASC";
-            public static final android.net.Uri EXTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri EXTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/external/video/thumbnails");
             public static final int FULL_SCREEN_KIND = 2;
             public static final java.lang.String HEIGHT = "height";
-            public static final android.net.Uri INTERNAL_CONTENT_URI = null;
+            public static final android.net.Uri INTERNAL_CONTENT_URI = android.net.Uri.parse("content://media/internal/video/thumbnails");
             public static final java.lang.String KIND = "kind";
             public static final int MICRO_KIND = 3;
             public static final int MINI_KIND = 1;

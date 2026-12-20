@@ -2,8 +2,36 @@
 #include "nativevm/guest_signal.h"
 #include "nativevm/syscall_internal.h"
 
+#include <fcntl.h>
+#include <poll.h>
+
 namespace dexvm::nativevm {
 using namespace syscall_internal;
+
+namespace {
+bool NetCancelled(GuestThreadManager& threads) {
+  GuestThread* thread = threads.Current();
+  return thread != nullptr && thread->should_cancel_at_point();
+}
+bool HostFdNonblocking(int host_fd) {
+  const int fl = ::fcntl(host_fd, F_GETFL);
+  return fl >= 0 && (fl & O_NONBLOCK) != 0;
+}
+bool WaitNetFd(int host_fd, short events, GuestThreadManager& threads) {
+  for (;;) {
+    if (NetCancelled(threads)) return false;
+    pollfd p{};
+    p.fd = host_fd;
+    p.events = events;
+    const int pr = ::poll(&p, 1, 20);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr > 0) return !NetCancelled(threads);
+  }
+}
+}  // namespace
 
 GuestSyscallResult GuestSyscallDispatcher::Socket(int domain, int type,
                                                   int protocol) {
@@ -112,6 +140,11 @@ GuestSyscallResult GuestSyscallDispatcher::Accept(uint64_t guest_fd,
     host_length = guest_length;
     host_address = reinterpret_cast<sockaddr *>(address);
   }
+  if (NetCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+  if ((flags & kLinuxONonblock) == 0 && !HostFdNonblocking(host_fd) &&
+      !WaitNetFd(host_fd, POLLIN, threads_)) {
+    return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
+  }
   const int accepted = ::accept(
       host_fd, host_address, host_address == nullptr ? nullptr : &host_length);
   if (accepted < 0)
@@ -188,6 +221,11 @@ GuestSyscallDispatcher::SendTo(uint64_t guest_fd, uint64_t buffer,
                : !address_space_.IsReadable(buffer, length)) ||
       (address != 0 && address_length > 4096)) {
     return GuestSyscallResult::Error(EFAULT);
+  }
+  if (NetCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+  if ((flags & MSG_DONTWAIT) == 0 && !HostFdNonblocking(host_fd) &&
+      !WaitNetFd(host_fd, receive ? POLLIN : POLLOUT, threads_)) {
+    return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result =
       receive
@@ -292,6 +330,11 @@ GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
       host_control.empty() ? nullptr : host_control.data();
   host.msg_controllen = host_control.size();
   host.msg_flags = 0;
+  if (NetCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+  if ((flags & MSG_DONTWAIT) == 0 && !HostFdNonblocking(host_fd) &&
+      !WaitNetFd(host_fd, POLLOUT, threads_)) {
+    return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
+  }
   const ssize_t result = ::sendmsg(host_fd, &host, flags);
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
@@ -336,6 +379,11 @@ GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
       host_control.empty() ? nullptr : host_control.data();
   host.msg_controllen = host_control.size();
   host.msg_flags = 0;
+  if (NetCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+  if ((flags & MSG_DONTWAIT) == 0 && !HostFdNonblocking(host_fd) &&
+      !WaitNetFd(host_fd, POLLIN, threads_)) {
+    return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
+  }
   const ssize_t result = ::recvmsg(host_fd, &host, flags);
   if (result < 0) return GuestSyscallResult::Error(errno);
 

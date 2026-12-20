@@ -44,7 +44,7 @@ struct DialogWindowInfo {
   uint32_t token = 0;    // 宿主弹层桥身份（PopupWindow / Dialog）
   bool outside_touchable = false;  // 默认外点取消（Dialog）或外点关闭（Popup）
 };
-size_t CollectDialogWindows(DialogWindowInfo* out, size_t max);
+size_t CollectDialogWindows(DialogWindowInfo* out, size_t max, VMState* state = nullptr);
 
 // 宿主外点关闭 Dialog：token -> guest Dialog.cancel()（触发 OnCancel/
 // OnDismiss 并摘除登记）。找不到 token 返回 false；cancel 抛异常时仍强制

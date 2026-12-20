@@ -62,6 +62,8 @@ public class CookieManager {
     }
     public void removeAllCookies() { mCookies.clear(); }
     public void removeSessionCookies() { mCookies.clear(); }
+    public void removeSessionCookie() { mCookies.clear(); }
+    public void removeAllCookie() { mCookies.clear(); }
     public void flush() {}
 
     private static String hostOf(String url) {

@@ -226,6 +226,19 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
     VObject* js = NewLibObject(state, "Landroid/app/job/JobScheduler;", {}, nullptr, 0, &js_ok);
     if (js == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(js);
+  } else if (name == "user") {
+    // AOSP Context.USER_SERVICE = "user"：lib UserManager（单用户、已解锁投影）。
+    // 缺此返回 null → UserManagerCompat/FirebaseApp.initializeApp NPE。
+    bool um_ok = true;
+    VObject* um = NewLibObject(state, "Landroid/os/UserManager;", {}, nullptr, 0, &um_ok);
+    if (um == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(um);
+  } else if (name == "locale") {
+    // AOSP Context.LOCALE_SERVICE = "locale"（API 33+）：lib LocaleManager。
+    bool lm_ok = true;
+    VObject* lm = NewLibObject(state, "Landroid/app/LocaleManager;", {}, nullptr, 0, &lm_ok);
+    if (lm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(lm);
   }
   return r;
 }
@@ -321,6 +334,16 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
       if (state.guest.input_method_manager == nullptr) state.ClearException();
     }
     r.ref = reinterpret_cast<ObjHeader*>(state.guest.input_method_manager);
+  } else if (klass->descriptor == "Landroid/os/UserManager;") {
+    bool um_ok = true;
+    VObject* um = NewLibObject(state, "Landroid/os/UserManager;", {}, nullptr, 0, &um_ok);
+    if (um == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(um);
+  } else if (klass->descriptor == "Landroid/app/LocaleManager;") {
+    bool lm_ok = true;
+    VObject* lm = NewLibObject(state, "Landroid/app/LocaleManager;", {}, nullptr, 0, &lm_ok);
+    if (lm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(lm);
   }
   return r;
 }

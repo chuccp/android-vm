@@ -37,6 +37,7 @@ public final class Bitmap {
     boolean mHasAlpha = true;
     int mDensity = 160;
     byte[] mEncodedBytes;
+    ColorSpace sColorSpace;
 
     Bitmap(int width, int height, Config config) {
         this.mWidth = Math.max(0, width);
@@ -350,7 +351,11 @@ public final class Bitmap {
     }
 
     public ColorSpace getColorSpace() {
-        return ColorSpace.get(ColorSpace.Named.SRGB);
+        return sColorSpace != null ? sColorSpace : ColorSpace.get(ColorSpace.Named.SRGB);
+    }
+
+    public void setColorSpace(ColorSpace colorSpace) {
+        sColorSpace = colorSpace;
     }
 
     public HardwareBuffer getHardwareBuffer() {

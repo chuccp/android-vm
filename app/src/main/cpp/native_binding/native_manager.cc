@@ -51,6 +51,8 @@
 #endif
 
 
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
 namespace dexvm::jni {
 namespace {
 }  // namespace
@@ -58,7 +60,12 @@ std::string DumpSecneoRing() { return std::string(); }
 }  // namespace dexvm::jni
 namespace dexvm::jni {
 
-NativeManager::~NativeManager() = default;
+NativeManager::~NativeManager() {
+  // 先停止 NativeRuntime 的 guest 原生线程；活跃 carrier 的 JNI 回调还会
+  // 使用 guest_runtime_ 的 external fallback 表，不能先销毁它。
+  native_runtime_.reset();
+  guest_runtime_.reset();
+}
 
 namespace {
 
@@ -349,7 +356,9 @@ std::map<VMState*, JNIEnvExt*>& EnvRegistry() {
   return registry;
 }
 
-JNIEnvExt* FindEnvForState(VMState* state) {
+}  // namespace
+
+JNIEnvExt* FindEnvForState(dexvm::runtime::VMState* state) {
   if (JNIEnvExt* cur = CurrentThreadJNIEnv()) {
     if (state == nullptr || cur->vmstate == state) return cur;
   }
@@ -357,8 +366,6 @@ JNIEnvExt* FindEnvForState(VMState* state) {
   auto it = EnvRegistry().find(state);
   return it == EnvRegistry().end() ? nullptr : it->second;
 }
-
-}  // namespace
 
 // =====================================================================
 // RegisterNatives / UnregisterNatives（jni_internal.cc:2701-2830）
@@ -480,7 +487,7 @@ void FlushDeferredNativeRegistrations(NativeManager* natives) {
 namespace {
 
 // 名称转义（JNI 规范）：'.'/'/' -> '_'（类名包分隔）、'_' -> "_1"、
-// '$' -> "_0"、';' -> "_2"、'[' -> "_3"（非 ASCII _0xxxx 后置）。
+// '$' -> "_00024"、';' -> "_2"、'[' -> "_3"（非 ASCII _0xxxx 后置）。
 std::string MangleForJni(const std::string& s) {
   std::string out;
   out.reserve(s.size());
@@ -494,7 +501,7 @@ std::string MangleForJni(const std::string& s) {
         out += "_1";
         break;
       case '$':
-        out += "_0";
+        out += "_00024";
         break;
       case ';':
         out += "_2";
@@ -955,6 +962,20 @@ void RegisterEnvForState(VMState* state, JNIEnvExt* env) {
   EnvRegistry()[state] = env;
 }
 
+void UnregisterEnvForState(VMState* state) {
+  if (state == nullptr) return;
+  JNIEnvExt* env = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(EnvRegistryMu());
+    auto it = EnvRegistry().find(state);
+    if (it != EnvRegistry().end()) {
+      env = it->second;
+      EnvRegistry().erase(it);
+    }
+  }
+  ClearSessionEnvSlot(state, env);
+}
+
 // =====================================================================
 // Guest Native VM backend
 // =====================================================================
@@ -979,6 +1000,10 @@ bool NativeManager::LoadGuestNativeLibrary(
   if (error_msg == nullptr) error_msg = &local_error;
   error_msg->clear();
   if (IsPlatformLibraryName(path)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmLoadPath", "platform=%s",
+                        path.c_str());
+#endif
     std::lock_guard<std::mutex> lock(library_mutex_);
     if (SharedLibrary* library = FindLocked(path)) {
       if (library->class_loader != class_loader) {
@@ -1002,6 +1027,11 @@ bool NativeManager::LoadGuestNativeLibrary(
                                      &library_path, error_msg)) {
     return false;
   }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmLoadPath",
+                      "requested=%s resolved=%s", path.c_str(),
+                      library_path.c_str());
+#endif
   // AOSP JavaVMExt::LoadNativeLibrary 语义：同一 .so 的并发 System.loadLibrary
   // 只允许一个线程执行加载与 JNI_OnLoad，其余线程等待同一加载结束；不同
   // 库仍可并行，不能持全局加载锁跨越 JNI_OnLoad（会被 guest 回调反噬）。
@@ -1021,6 +1051,13 @@ bool NativeManager::LoadGuestNativeLibrary(
         continue;
       }
       if (SharedLibrary* library = FindLocked(library_path)) {
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmLoadPath",
+                            "reuse path=%s guest=%d called=%d ver=%d",
+                            library_path.c_str(), library->guest_native ? 1 : 0,
+                            library->on_load_called ? 1 : 0,
+                            static_cast<int>(library->on_load_version));
+#endif
         if (library->class_loader != class_loader) {
           *error_msg =
               "guest native library class loader mismatch: " + library_path;
@@ -1287,8 +1324,14 @@ long long NativeWatchNowMs() {
 }
 
 void NativeWatchdogLoop() {
+  int diag_ticks = 0;
   for (;;) {
     std::this_thread::sleep_for(std::chrono::seconds(2));
+    // 诊断转储必须与 guest 线程停顿同步；此 watchdog 在宿主 pthread 上直接读
+    // 正在 push_back 的 ExecutionContext::frame_stack 会读到已释放内存并让
+    // std::string 构造拿到垃圾长度（实证 std::bad_alloc 122TB）。关闭周期转储，
+    // 保留槽位卡死日志即可。
+    ++diag_ticks;
     const long long now = NativeWatchNowMs();
     for (int i = 0; i < kNativeInflightSlots; ++i) {
       NativeInflightSlot& slot = g_native_inflight[i];
@@ -1427,8 +1470,10 @@ bool NativeManager::InvokeGuestNative(
                         alen, handler_id, arg0cls.c_str(), arg1cls.c_str());
   }
 #endif
+  DexVmGuestNativeBlockBegin();
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
+  DexVmGuestNativeBlockEnd();
 #if defined(__ANDROID__)
   NativeWatchExit(watch_slot);
 #endif

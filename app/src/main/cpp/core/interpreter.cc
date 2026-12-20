@@ -18,14 +18,20 @@
 #include "model/object_access.h"
 #include "core/execution_context.h"
 #include "core/thread_runtime.h"
+#include "core/diag_log.h"
 
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -45,85 +51,20 @@
 #include "dex/opcodes.h"
 
 namespace dexvm::runtime {
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void DexVmGuestSafepointPollIfNeeded();
+namespace {
+// 进入宿主 intrinsic / JNI native 调用期间，本线程不执行 guest 字节码：
+// 标记为 GC 安全（blocked_at_safepoint），避免长阻塞调用（SQLite 宿主桥、
+// 原生库初始化等）把 STW 拖满 5s 兜底后并发 GC 踩堆。若 native 回调重入
+// guest Java，ExecuteFrameWithSlots 会临时清除该标志并恢复。
+struct GuestNativeBlockScope {
+  GuestNativeBlockScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestNativeBlockScope() { DexVmGuestNativeBlockEnd(); }
+};
+}  // namespace
 
-
-static void DiagnoseFeedListArg(ObjHeader* h) {
-  if (h == nullptr || h->klass == nullptr) return;
-  using namespace dexvm::runtime::object_access;
-  if (h->klass->descriptor.find("feed/delegate/n;") != std::string::npos) {
-    VObject* no = reinterpret_cast<VObject*>(h);
-    VField* cf = FindInstanceField(h->klass, "c");
-    ObjHeader* ch = cf != nullptr ? GetRefField(no, cf->offset) : nullptr;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "delegate_n=%p c=%p cls=%s",
-                        (void*)no, (void*)ch,
-                        ch != nullptr && ch->klass != nullptr ? ch->klass->descriptor.c_str() : "null");
-    if (ch != nullptr && ch->klass != nullptr) {
-      VField* af = FindInstanceField(ch->klass, "a");
-      ObjHeader* ah = af != nullptr ? GetRefField(reinterpret_cast<VObject*>(ch), af->offset) : nullptr;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "  c.a=%p cls=%s",
-                          (void*)ah,
-                          ah != nullptr && ah->klass != nullptr ? ah->klass->descriptor.c_str() : "null");
-      DiagnoseFeedListArg(ah);
-    }
-    return;
-  }
-  if (h->klass->descriptor.find("api/model/FeedList") == std::string::npos) return;
-  VObject* obj = reinterpret_cast<VObject*>(h);
-  VField* df = FindInstanceField(h->klass, "data");
-  ObjHeader* list = df != nullptr ? GetRefField(obj, df->offset) : nullptr;
-  __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "FeedList=%p data=%p cls=%s",
-                      (void*)obj, (void*)list,
-                      list != nullptr && list->klass != nullptr ? list->klass->descriptor.c_str() : "null");
-  if (list != nullptr && list->klass != nullptr) {
-    VObject* lo = reinterpret_cast<VObject*>(list);
-    VField* sf = FindInstanceField(list->klass, "size");
-    int size = sf != nullptr ? GetIField(lo, sf->offset) : -777;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "  list_size=%d", size);
-    VField* ef = FindInstanceField(list->klass, "elementData");
-    if (ef != nullptr) {
-      ObjHeader* arrh = GetRefField(lo, ef->offset);
-      if (arrh != nullptr) {
-        VArray* arr = reinterpret_cast<VArray*>(arrh);
-        __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "  elem_len=%d", arr->length);
-        if (arr->length > 0) {
-          ObjHeader* e0 = GetArrRef(arr, 0);
-          __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList", "  elem0_cls=%s",
-                              e0 != nullptr && e0->klass != nullptr ? e0->klass->descriptor.c_str() : "null");
-          if (e0 != nullptr && e0->klass != nullptr) {
-            VObject* eo = reinterpret_cast<VObject*>(e0);
-            auto ref_field = [&](const char* n) -> ObjHeader* {
-              VField* f = FindInstanceField(e0->klass, n);
-              return f != nullptr ? GetRefField(eo, f->offset) : nullptr;
-            };
-            ObjHeader* typeh = ref_field("type");
-            std::string ty = "null";
-            if (typeh != nullptr) ty = static_cast<VString*>(typeh)->ToModifiedUtf8();
-            ObjHeader* cch = ref_field("common_card");
-            ObjHeader* trh = ref_field("templateRoot");
-            __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList",
-                                "  elem0 type=%s common_card=%p(%s) templateRoot=%p(%s)", ty.c_str(),
-                                (void*)cch, cch && cch->klass ? cch->klass->descriptor.c_str() : "null",
-                                (void*)trh, trh && trh->klass ? trh->klass->descriptor.c_str() : "null");
-            if (cch != nullptr && cch->klass != nullptr) {
-              VObject* co = reinterpret_cast<VObject*>(cch);
-              auto cref = [&](const char* n) -> ObjHeader* {
-                VField* f = FindInstanceField(cch->klass, n);
-                return f != nullptr ? GetRefField(co, f->offset) : nullptr;
-              };
-              ObjHeader* fc = cref("feed_content");
-              ObjHeader* mc = cref("media_card_content");
-              ObjHeader* hl = cref("headline");
-              ObjHeader* foot = cref("footline");
-              __android_log_print(ANDROID_LOG_INFO, "DexVmFeedList",
-                                  "  card feed_content=%p media_card_content=%p headline=%p footline=%p",
-                                  (void*)fc, (void*)mc, (void*)hl, (void*)foot);
-            }
-          }
-        }
-      }
-    }
-  }
-}
 
 bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                              VMethod* method, const Value* args,
@@ -418,12 +359,22 @@ __attribute__((noinline)) bool CheckRefFailed(VMState& state, const Frame& frame
   return false;
 }
 
+// ART release 不在每条引用指令上做堆成员校验：引用由 verifier/GC 保证，
+// JNI/宿主边界保留校验。仅在调试脏引用时打开 DEXVM_STRICT_REF_CHECK。
+#ifndef DEXVM_STRICT_REF_CHECK
+#define DEXVM_STRICT_REF_CHECK 0
+#endif
 inline __attribute__((always_inline)) bool CheckRef(VMState& state, const Frame& frame, ObjHeader* obj,
                                 uint32_t vreg, const char* what,
                                 const char* slot_note = nullptr) {
+#if !DEXVM_STRICT_REF_CHECK
+  (void)state; (void)frame; (void)obj; (void)vreg; (void)what; (void)slot_note;
+  return true;
+#else
   if (__builtin_expect(obj == nullptr, 0)) return true;
   if (__builtin_expect(state.heap != nullptr && state.heap->IsHeapStart(obj), 1)) return true;
   return CheckRefFailed(state, frame, obj, vreg, what, slot_note);
+#endif
 }
 
 // ---- 数值语义（Java 窄化/除法）----
@@ -596,6 +547,14 @@ bool EnsureClassInitialized(VMState& state, VClass* klass) {
   if (!CheckClassDefinition(state, klass)) return false;
   if (state.linker == nullptr) return true;
   if (state.linker->InitializeClass(klass, &state)) return true;
+  // 收卷取消导致的等待中断不是 <clinit> 失败：不能错误标记 erroneous，也不能
+  // 把 ThreadDeath 包装成 ExceptionInInitializerError 让 guest 继续执行。
+  if (GuestExecutionCancelled()) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/ThreadDeath;", "guest execution cancelled");
+    }
+    return false;
+  }
   // <clinit> 异常：登记 erroneous（此后 active use 短路，不再重跑）
   if (state.HasPendingException()) NoteClinitFailure(klass);
   // docs 03 章 12：<clinit> 异常包装为 ExceptionInInitializerError。
@@ -1291,12 +1250,21 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
           if (target == nullptr) {
 #if defined(__ANDROID__)
             __android_log_print(ANDROID_LOG_INFO, "DexVmNoSuchMethod",
-                                "dispatch-miss recv=%s resolved.declaring=%s name=%s np=%zu",
+                                "dispatch-miss recv=%s resolved.declaring=%s name=%s np=%zu pc=%d m=%s.%s heap_ptr=%d recv_ptr=%p rk=%p",
                                 rk->descriptor.c_str(),
                                 resolved->declaring != nullptr
                                     ? resolved->declaring->descriptor.c_str()
                                     : "?",
-                                resolved->name.c_str(), resolved->param_types.size());
+                                resolved->name.c_str(), resolved->param_types.size(),
+                                frame.dex_pc,
+                                frame.method != nullptr && frame.method->declaring != nullptr
+                                    ? frame.method->declaring->descriptor.c_str()
+                                    : "?",
+                                frame.method != nullptr ? frame.method->name.c_str() : "?",
+                                state.heap != nullptr &&
+                                    state.heap->IsHeapPointer(reinterpret_cast<VObject*>(receiver))
+                                    ? 1 : 0,
+                                (void*)receiver, (void*)rk);
 #endif
             state.ThrowNew("Ljava/lang/NoSuchMethodError;",
                            "No virtual method " + MethodSigStr(resolved) + " in " +
@@ -2055,6 +2023,38 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args,
 bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                              VMethod* method, const Value* args,
                              size_t arg_count, Value* result) {
+  // 任何 OS 线程进入 Java 代码前必须有 guest 线程上下文：原生 pthread 回调
+  // JNI 时若缺失，会出现 monitor owner 为 null / GC 安全点与栈根漏登记 /
+  // 多线程共用 fallback frame_stack。宿主桥接线程的 TLS 可能残留上一会话
+  // 的 context/ctx（state 不匹配），此时也必须重新按需挂接。
+  if (!GuestThreadContextMatches(&state, CurrentExecutionContext())) {
+    DEXVM_VERBOSE_LOGI("DexVmAttachDbg", "Ensure from invoke method=%s cur=%p ctx=%p state=%p tid=%d",
+                       method ? method->name.c_str() : "(null)",
+                       CurrentGuestThreadHandle(), CurrentExecutionContext(), &state,
+                       (int)syscall(SYS_gettid));
+    EnsureGuestThreadForJava(&state);
+  }
+  context = CurrentExecutionContext();
+  // 记录本线程当前处于 guest Java 调用栈内（顶层 0->1 才写原子标志）。
+  static thread_local int t_guest_call_depth = 0;
+  struct GuestCallPresence {
+    int* depth;
+    explicit GuestCallPresence(int* d) : depth(d) {
+      if ((*depth)++ == 0) GuestThreadSetInGuest(true);
+    }
+    ~GuestCallPresence() {
+      if (--(*depth) == 0) GuestThreadSetInGuest(false);
+    }
+  } guest_call_presence(&t_guest_call_depth);
+  if (t_guest_call_depth >= 400 && t_guest_call_depth < 430 && method != nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmRecur", "depth=%d decl=%s name=%s sig=%s",
+                        t_guest_call_depth,
+                        method->declaring ? method->declaring->descriptor.c_str() : "(null)",
+                        method->name.c_str(), method->return_type.c_str());
+  }
+  // 方法入口也是 GC 安全点（对齐 ART 解释器方法入口/回边 poll）：纯递归或
+  // 长调用链没有回边，只在回边 poll 会让 GC STW 等满兜底超时后并发踩堆。
+  DexVmGuestSafepointPollIfNeeded();
   Value local_result{};
   if (result == nullptr) result = &local_result;
   result->l = 0;
@@ -2063,7 +2063,24 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   ObjHeader*& pending_exception =
       context != nullptr ? context->pending_exception
                          : state.pending_exception.Fallback();
-  if (GuestExecutionCancelled()) return false;
+  static thread_local bool cancellation_delivered = false;
+  if (!GuestExecutionCancelled()) {
+    cancellation_delivered = false;
+  } else {
+    // 以 ThreadDeath 作为收卷中止异常：沿 Java 帧栈正常分发，执行 finally /
+    // monitor-exit / ReentrantLock.unlock 等清理，避免线程被硬截断后把锁留给
+    // 其他线程（ART/JVM Thread.stop 语义，非进程级 SIGKILL 的近似）。
+    // 每线程只投递一次（对照 JVM Thread.stop 语义）；若 guest 捕获
+    // ThreadDeath 后仍继续调用方法，则静默中止调用链，避免每次调用都重新
+    // 分配异常形成 GC 风暴/死循环。
+    if (!cancellation_delivered) {
+      cancellation_delivered = true;
+      if (!state.HasPendingException()) {
+        state.ThrowNew("Ljava/lang/ThreadDeath;", "VM shutdown");
+      }
+    }
+    return false;
+  }
   if (method == nullptr) {
     ThrowUnsupportedOperationException(state, "invoke null method");
     return false;
@@ -2137,9 +2154,12 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
       bridge_arg_count = arg_count - 1;
     }
     bool bridge_ok = true;
-    Value bridge_result =
-        fn(state, method, bridge_self, bridge_args, bridge_arg_count,
-           &bridge_ok);
+    Value bridge_result;
+    {
+      GuestNativeBlockScope native_block;
+      bridge_result = fn(state, method, bridge_self, bridge_args,
+                         bridge_arg_count, &bridge_ok);
+    }
     if (!bridge_ok) return false;
     if (result != nullptr) *result = bridge_result;
     return true;
@@ -2183,7 +2203,11 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
       n = arg_count - 1;
     }
     bool ok = true;
-    Value r = fn(state, self, params, n, &ok);
+    Value r;
+    {
+      GuestNativeBlockScope native_block;
+      r = fn(state, self, params, n, &ok);
+    }
     if (!ok) return false;
     // 返回值卫生（根因防御纵深；对照 vm_types.h NSDMI 注释）：
     //   窄型（Z B C S I F V）按 32 位语义清高半槽；J/D 全宽由 intrinsic 承诺；
@@ -2207,6 +2231,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
         case 'D':
           break;
         default: {  // L / [
+#if DEXVM_STRICT_REF_CHECK
           if (r.ref != nullptr && state.heap != nullptr && !state.heap->IsHeapStart(r.ref)) {
             const void* owner = nullptr;
             size_t owner_off = 0;
@@ -2228,6 +2253,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
             state.ThrowNew("Ljava/lang/InternalError;", dmsg);
             return false;
           }
+#endif
           break;
         }
       }
@@ -2254,6 +2280,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
       // trampoline 抛 UnsatisfiedLinkError，诊断保真）；JNI 模块未装时直接抛。
       NativeMethodDispatch dispatch = state.native_method_dispatch;
       if (dispatch != nullptr) {
+        GuestNativeBlockScope native_block;
         return dispatch(&state, method, args, arg_count, result);
       }
       state.ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
@@ -2351,6 +2378,134 @@ inline VMethod* CachedMethod(const VMethod* method, uint32_t idx) {
              : nullptr;
 }
 
+// ---- 字段指令快路径辅助 ----
+inline __attribute__((noinline)) VField* ResolveFieldSlow(VMState& state,
+                                                          const VMethod* method,
+                                                          uint32_t idx) {
+  VField* f = (state.linker != nullptr && method != nullptr && method->dex_file != nullptr)
+                  ? state.linker->ResolveField(method->dex_file, idx)
+                  : nullptr;
+  if (f == nullptr) {
+    state.ThrowNew("Ljava/lang/NoSuchFieldError;",
+                   FieldRefStr(method != nullptr ? method->dex_file : nullptr, idx));
+  }
+  return f;
+}
+inline __attribute__((noinline)) void ThrowFieldNull(VMState& state, VField* f, bool is_get) {
+  std::string npe = is_get ? "iget on null: " : "iput on null: ";
+  if (f->declaring != nullptr) npe += f->declaring->descriptor;
+  npe += "->" + f->name + " " + f->type_descriptor;
+  ThrowNullPointerException(state, npe);
+}
+inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& frame, VField* f,
+                                                       ObjHeader* obj, uint32_t vreg, bool is_get,
+                                                       Narrow n) {
+  if (f->bridge_fn != nullptr) {
+    Value bridged{};
+    if (!is_get) bridged.l = GetP(frame, vreg);
+    bool bridge_ok = true;
+    if (!f->bridge_fn(state, reinterpret_cast<VObject*>(obj), f, is_get, &bridged, &bridge_ok)) {
+      return false;
+    }
+    if (!bridge_ok) {
+      state.ThrowNew("Ljava/lang/IllegalStateException;",
+                     std::string("host field access failed: ") + f->name);
+      return false;
+    }
+    if (is_get) SetP(frame, vreg, bridged.l);
+    return true;
+  }
+  uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;
+  if (is_get) {
+    SetP(frame, vreg, NarrowRead(n, LoadSlotVolatile(slot_ptr)));
+  } else {
+    StoreSlotVolatile(slot_ptr, NarrowWrite(n, GetP(frame, vreg)));
+  }
+  return true;
+}
+
+#define DEXVM_IGET_CASE(OPC, NARROW)                                                     \
+  case dex::OPC: {                                                                      \
+    VField* f = CachedField(method, ins[1]);                                           \
+    if (__builtin_expect(f == nullptr, 0)) {                                           \
+      f = ResolveFieldSlow(state, method, ins[1]);                                     \
+      if (f == nullptr) continue;                                                      \
+    }                                                                                  \
+    ObjHeader* obj = GetRef(frame, b4);                                                \
+    if (__builtin_expect(obj == nullptr, 0)) {                                         \
+      ThrowFieldNull(state, f, true);                                                  \
+      continue;                                                                        \
+    }                                                                                  \
+    if (__builtin_expect(f->bridge_fn != nullptr || (f->access_flags & 0x40u) != 0, 0)) { \
+      if (!ExecuteFieldSlow(state, frame, f, obj, a4, true, Narrow::NARROW)) continue; \
+      break;                                                                           \
+    }                                                                                  \
+    uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;           \
+    SetP(frame, a4, NarrowRead(Narrow::NARROW, LoadSlot(slot_ptr)));                    \
+    break;                                                                             \
+  }
+
+#define DEXVM_IPUT_CASE(OPC, NARROW)                                                     \
+  case dex::OPC: {                                                                      \
+    VField* f = CachedField(method, ins[1]);                                           \
+    if (__builtin_expect(f == nullptr, 0)) {                                           \
+      f = ResolveFieldSlow(state, method, ins[1]);                                     \
+      if (f == nullptr) continue;                                                      \
+    }                                                                                  \
+    ObjHeader* obj = GetRef(frame, b4);                                                \
+    if (__builtin_expect(obj == nullptr, 0)) {                                         \
+      ThrowFieldNull(state, f, false);                                                 \
+      continue;                                                                        \
+    }                                                                                  \
+    if (__builtin_expect(f->bridge_fn != nullptr || (f->access_flags & 0x40u) != 0, 0)) { \
+      if (!ExecuteFieldSlow(state, frame, f, obj, a4, false, Narrow::NARROW)) continue; \
+      break;                                                                           \
+    }                                                                                  \
+    uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;           \
+    StoreSlot(slot_ptr, NarrowWrite(Narrow::NARROW, GetP(frame, a4)));                  \
+    break;                                                                             \
+  }
+
+#define DEXVM_AGET_CASE(OPC, NARROW)                                                     \
+  case dex::OPC: {                                                                      \
+    uint32_t idx_reg = ins[1] >> 8;                                                    \
+    uint32_t arr_reg = ins[1] & 0xffu;                                                 \
+    ObjHeader* obj = GetRef(frame, arr_reg);                                           \
+    if (__builtin_expect(obj == nullptr, 0)) {                                         \
+      ThrowNullPointerException(state, "aget on null array");                          \
+      continue;                                                                        \
+    }                                                                                  \
+    VArray* arr = static_cast<VArray*>(obj);                                           \
+    int32_t idx = GetI(frame, idx_reg);                                                \
+    if (__builtin_expect(static_cast<uint32_t>(idx) >=                                 \
+                             static_cast<uint32_t>(arr->length), 0)) {                 \
+      ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);                    \
+      continue;                                                                        \
+    }                                                                                  \
+    SetP(frame, aa, NarrowRead(Narrow::NARROW, arr->load_raw(idx)));                    \
+    break;                                                                             \
+  }
+
+#define DEXVM_APUT_CASE(OPC, NARROW)                                                     \
+  case dex::OPC: {                                                                      \
+    uint32_t idx_reg = ins[1] >> 8;                                                    \
+    uint32_t arr_reg = ins[1] & 0xffu;                                                 \
+    ObjHeader* obj = GetRef(frame, arr_reg);                                           \
+    if (__builtin_expect(obj == nullptr, 0)) {                                         \
+      ThrowNullPointerException(state, "aput on null array");                          \
+      continue;                                                                        \
+    }                                                                                  \
+    VArray* arr = static_cast<VArray*>(obj);                                           \
+    int32_t idx = GetI(frame, idx_reg);                                                \
+    if (__builtin_expect(static_cast<uint32_t>(idx) >=                                 \
+                             static_cast<uint32_t>(arr->length), 0)) {                 \
+      ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);                    \
+      continue;                                                                        \
+    }                                                                                  \
+    arr->store_raw(idx, NarrowWrite(Narrow::NARROW, GetP(frame, aa)));                  \
+    break;                                                                             \
+  }
+
 bool ExecuteFrame(VMState& state, Frame& frame) {
   ExecutionContext* context = CurrentExecutionContext();
   std::vector<Frame*>& frame_stack =
@@ -2364,11 +2519,25 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
 
 namespace {
 inline bool CancelOrYield(VMState& state) {
-  if (__builtin_expect(state.execution_cancel_requested.load(std::memory_order_relaxed), 0)) {
+  if (__builtin_expect(state.execution_cancel_requested.load(std::memory_order_relaxed) ||
+                           state.session_stop_requested.load(std::memory_order_relaxed),
+                       0)) {
+    // 回边上不抛异步异常：javac 生成的 synchronized/finally 表在
+    // monitor-exit 之后到回边之间仍属于 catch-all 覆盖，若在此处抛异常会
+    // 让处理器再次执行 monitor-exit（重复释放）形成异常自循环（JVM
+    // Thread.stop 的经典缺陷）。回边只返回 false 退出当前帧；需要沿 Java
+    // 栈执行 finally 的取消点放在方法调用入口（ThreadDeath）。
     return false;
   }
-  if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed), 0)) {
+  if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) ||
+                           state.session_suspended.load(std::memory_order_relaxed),
+                       0)) {
     GuestSafepointPoll();
+    if (__builtin_expect(state.execution_cancel_requested.load(std::memory_order_relaxed) ||
+                             state.session_stop_requested.load(std::memory_order_relaxed),
+                         0)) {
+      return false;
+    }
   }
   return true;
 }
@@ -2399,6 +2568,26 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
     ~InterpreterDepthGuard() { GuestThreadLeaveInterpreter(context); }
   } depth_guard{context};
   GuestThreadEnterInterpreter(context);
+  // 从 JNI/原生回调重入解释器：本线程重新开始执行 guest 字节码，必须让 GC
+  // STW 等待本线程到达安全点；返回 native 时恢复进入前的 blocked 状态。
+  struct BlockedStateGuard {
+    ExecutionContext* context;
+    bool prev;
+    explicit BlockedStateGuard(ExecutionContext* c)
+        : context(c),
+          prev(c != nullptr
+                   ? c->blocked_at_safepoint.exchange(false, std::memory_order_acq_rel)
+                   : false) {
+      if (context != nullptr) ClearGcRegisters(context);
+    }
+    ~BlockedStateGuard() {
+      if (context != nullptr) {
+        if (prev) SaveGcRegisters(context);
+        context->blocked_at_safepoint.store(prev, std::memory_order_release);
+        if (!prev) ClearGcRegisters(context);
+      }
+    }
+  } blocked_guard{context};
 
   frame_stack.push_back(&frame);
   // M4.4：frame_stack 为多 GuestTask 共享的活跃帧集（GC root / 抛点栈快照）。
@@ -2974,201 +3163,86 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       }
 
       // ---- aget / aput ----
-      case dex::kAget:
-      case dex::kAgetWide:
-      case dex::kAgetObject:
-      case dex::kAgetBoolean:
-      case dex::kAgetByte:
-      case dex::kAgetChar:
-      case dex::kAgetShort: {
-        uint32_t src1 = ins[1] >> 8;   // CC
-        uint32_t src2 = ins[1] & 0xffu;  // BB -> wait: 23x: BB = ins[1]&0xff, CC = ins[1]>>8
-        ObjHeader* obj = GetRef(frame, src2);
-        if (obj == nullptr) {
-          ThrowNullPointerException(state, "aget on null array");
-          continue;
-        }
-        if (!CheckRef(state, frame, obj, src2, "aget")) continue;
-        VArray* arr = static_cast<VArray*>(obj);
-        int32_t idx = GetI(frame, src1);
-        if (idx < 0 || idx >= arr->length) {
-          ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);
-          continue;
-        }
-        uint64_t slot = arr->load_raw(idx);
-        Narrow n = Narrow::kWord;
-        switch (op) {
-          case dex::kAgetWide: n = Narrow::kWide; break;
-          case dex::kAgetObject: n = Narrow::kRef; break;
-          case dex::kAgetBoolean: n = Narrow::kBool; break;
-          case dex::kAgetByte: n = Narrow::kByte; break;
-          case dex::kAgetChar: n = Narrow::kChar; break;
-          case dex::kAgetShort: n = Narrow::kShort; break;
-          default: break;
-        }
-        uint64_t elem = NarrowRead(n, slot);
-        if (n == Narrow::kRef) {
-          ObjHeader* o = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(elem));
-          if (!CheckRef(state, frame, o, aa, "aget-object")) continue;
-        }
-        SetP(frame, aa, elem);
-        break;
-      }
-      case dex::kAput:
-      case dex::kAputWide:
-      case dex::kAputObject:
-      case dex::kAputBoolean:
-      case dex::kAputByte:
-      case dex::kAputChar:
-      case dex::kAputShort: {
-        uint32_t src1 = ins[1] >> 8;
-        uint32_t src2 = ins[1] & 0xffu;
-        ObjHeader* obj = GetRef(frame, src2);
-        if (obj == nullptr) {
+      DEXVM_AGET_CASE(kAget, kWord)
+      DEXVM_AGET_CASE(kAgetWide, kWide)
+      DEXVM_AGET_CASE(kAgetObject, kRef)
+      DEXVM_AGET_CASE(kAgetBoolean, kBool)
+      DEXVM_AGET_CASE(kAgetByte, kByte)
+      DEXVM_AGET_CASE(kAgetChar, kChar)
+      DEXVM_AGET_CASE(kAgetShort, kShort)
+      DEXVM_APUT_CASE(kAput, kWord)
+      DEXVM_APUT_CASE(kAputWide, kWide)
+      DEXVM_APUT_CASE(kAputBoolean, kBool)
+      DEXVM_APUT_CASE(kAputByte, kByte)
+      DEXVM_APUT_CASE(kAputChar, kChar)
+      DEXVM_APUT_CASE(kAputShort, kShort)
+      case dex::kAputObject: {
+        uint32_t idx_reg = ins[1] >> 8;
+        uint32_t arr_reg = ins[1] & 0xffu;
+        ObjHeader* obj = GetRef(frame, arr_reg);
+        if (__builtin_expect(obj == nullptr, 0)) {
           ThrowNullPointerException(state, "aput on null array");
           continue;
         }
-        if (!CheckRef(state, frame, obj, src2, "aput")) continue;
         VArray* arr = static_cast<VArray*>(obj);
-        int32_t idx = GetI(frame, src1);
-        if (idx < 0 || idx >= arr->length) {
+        int32_t idx = GetI(frame, idx_reg);
+        if (__builtin_expect(static_cast<uint32_t>(idx) >=
+                                 static_cast<uint32_t>(arr->length), 0)) {
           ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);
           continue;
         }
-        if (op == dex::kAputObject) {
-          ObjHeader* val = GetRef(frame, aa);
-          if (val != nullptr) {
-            if (!CheckRef(state, frame, val, aa, "aput-object value")) continue;
-            VClass* comp = arr->klass != nullptr ? arr->klass->component_type : nullptr;
-            if (comp != nullptr && val->klass != nullptr && !comp->IsAssignableFrom(val->klass)) {
-              state.ThrowNew("Ljava/lang/ArrayStoreException;",
-                             (val->klass->descriptor + " into " + arr->klass->descriptor));
-              continue;
+        ObjHeader* val = GetRef(frame, aa);
+        if (__builtin_expect(val != nullptr, 0)) {
+          if (__builtin_expect(state.heap != nullptr &&
+                                   !state.heap->IsHeapPointer(val), 0)) {
+            DEXVM_VERBOSE_LOGI("DexVmAputBad",
+                               "method=%s.%s pc=%u val=%p heap_live=%zu arr=%p",
+                               frame.method && frame.method->declaring
+                                   ? frame.method->declaring->descriptor.c_str() : "(?)",
+                               frame.method ? frame.method->name.c_str() : "(?)",
+                               pc, val,
+                               state.heap ? state.heap->bytes_allocated() : 0, arr);
+            int bd = 0;
+            for (Frame* cf = frame.caller; cf != nullptr && bd < 12; cf = cf->caller, ++bd) {
+              DEXVM_VERBOSE_LOGI("DexVmAputBad",
+                                 "  caller[%d]=%s.%s pc=%u",
+                                 bd,
+                                 cf->method && cf->method->declaring
+                                     ? cf->method->declaring->descriptor.c_str() : "(?)",
+                                 cf->method ? cf->method->name.c_str() : "(?)",
+                                 cf->dex_pc);
             }
+            state.ThrowNew("Ljava/lang/NullPointerException;",
+                           "aput-object with non-heap reference");
+            continue;
+          }
+          VClass* comp = arr->klass != nullptr ? arr->klass->component_type : nullptr;
+          if (__builtin_expect(comp != nullptr && val->klass != nullptr &&
+                                   !comp->IsAssignableFrom(val->klass), 0)) {
+            state.ThrowNew("Ljava/lang/ArrayStoreException;",
+                           (val->klass->descriptor + " into " + arr->klass->descriptor));
+            continue;
           }
         }
-        Narrow n = Narrow::kWord;
-        switch (op) {
-          case dex::kAputWide: n = Narrow::kWide; break;
-          case dex::kAputObject: n = Narrow::kRef; break;
-          case dex::kAputBoolean: n = Narrow::kBool; break;
-          case dex::kAputByte: n = Narrow::kByte; break;
-          case dex::kAputChar: n = Narrow::kChar; break;
-          case dex::kAputShort: n = Narrow::kShort; break;
-          default: break;
-        }
-        arr->store_raw(idx, NarrowWrite(n, GetP(frame, aa)));
+        arr->store_raw(idx, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(val)));
         break;
       }
 
       // ---- iget / iput ----
-      case dex::kIget:
-      case dex::kIgetWide:
-      case dex::kIgetObject:
-      case dex::kIgetBoolean:
-      case dex::kIgetByte:
-      case dex::kIgetChar:
-      case dex::kIgetShort:
-      case dex::kIput:
-      case dex::kIputWide:
-      case dex::kIputObject:
-      case dex::kIputBoolean:
-      case dex::kIputByte:
-      case dex::kIputChar:
-      case dex::kIputShort: {
-        bool is_get = op >= dex::kIget && op <= dex::kIgetShort;
-        VField* f = CachedField(method, ins[1]);
-        if (f == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          f = state.linker->ResolveField(method->dex_file, ins[1]);
-        }
-        if (f == nullptr) {
-          state.ThrowNew("Ljava/lang/NoSuchFieldError;", FieldRefStr(method->dex_file, ins[1]));
-          continue;
-        }
-        ObjHeader* obj = GetRef(frame, b4);
-        if (obj == nullptr) {
-          // 字段坐标随消息上抛（诊断面：null receiver 的 igets 直接指到字段，
-          // 构造器/回调停点无须再反查 dex_pc）。
-          std::string npe = is_get ? "iget on null: " : "iput on null: ";
-          if (f->declaring != nullptr) npe += f->declaring->descriptor;
-          npe += "->" + f->name + " " + f->type_descriptor;
-          ThrowNullPointerException(state, npe);
-          continue;
-        }
-        if (!CheckRef(state, frame, obj, b4, is_get ? "iget" : "iput")) continue;
-        uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;
-        Narrow n = Narrow::kWord;
-        uint8_t kind = is_get ? static_cast<uint8_t>(op - dex::kIget)
-                              : static_cast<uint8_t>(op - dex::kIput);
-        switch (kind) {
-          case 1: n = Narrow::kWide; break;
-          case 2: n = Narrow::kRef; break;
-          case 3: n = Narrow::kBool; break;
-          case 4: n = Narrow::kByte; break;
-          case 5: n = Narrow::kChar; break;
-          case 6: n = Narrow::kShort; break;
-          default: break;
-        }
-        if (f->bridge_fn != nullptr) {
-          Value bridged{};
-          if (!is_get) bridged.l = GetP(frame, a4);
-          bool bridge_ok = true;
-          if (!f->bridge_fn(
-                  state, reinterpret_cast<VObject*>(obj), f, is_get,
-                  &bridged, &bridge_ok)) {
-            continue;
-          }
-          if (!bridge_ok) {
-            state.ThrowNew(
-                "Ljava/lang/IllegalStateException;",
-                "host field access failed: " + f->name);
-            continue;
-          }
-          if (is_get) {
-            if (n == Narrow::kRef
-                && !CheckRef(
-                    state, frame, bridged.ref, a4, "host iget-object")) {
-              continue;
-            }
-            SetP(frame, a4, bridged.l);
-          }
-          break;
-        }
-        const bool field_volatile = (f->access_flags & 0x40u) != 0;  // ACC_VOLATILE
-        if (is_get) {
-          uint64_t bits = NarrowRead(
-              n, field_volatile ? LoadSlotVolatile(slot_ptr) : LoadSlot(slot_ptr));
-          if (n == Narrow::kRef) {
-            // 字段引用读出即校验（脏槽位型诊断直接指向字段）。
-            // 槽来源注记：declaring/name/type/@offset + receiver（死对象槽的
-            // 直接证据面——reclaimed 形态 + 字段坐标即根因坐标）。
-            ObjHeader* o = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(bits));
-            // 快路径只查无锁位图；note 仅脏引用时格式化（原实现每 iget 都 snprintf）。
-            if (o != nullptr &&
-                (state.heap == nullptr || !state.heap->IsHeapStart(o))) {
-              char note[192];
-              std::snprintf(note, sizeof(note),
-                            "slot=%s->%s:%s @%u recv=0x%016llx",
-                            f->declaring != nullptr
-                                ? f->declaring->descriptor.c_str()
-                                : "?",
-                            f->name.c_str(), f->type_descriptor.c_str(), f->offset,
-                            static_cast<unsigned long long>(
-                                reinterpret_cast<uintptr_t>(obj)));
-              if (!CheckRef(state, frame, o, a4, "iget-object", note)) continue;
-            }
-          }
-          SetP(frame, a4, bits);
-        } else {
-          const uint64_t field_bits = NarrowWrite(n, GetP(frame, a4));
-          if (field_volatile) {
-            StoreSlotVolatile(slot_ptr, field_bits);
-          } else {
-            StoreSlot(slot_ptr, field_bits);
-          }
-        }
-        break;
-      }
+      DEXVM_IGET_CASE(kIget, kWord)
+      DEXVM_IGET_CASE(kIgetWide, kWide)
+      DEXVM_IGET_CASE(kIgetObject, kRef)
+      DEXVM_IGET_CASE(kIgetBoolean, kBool)
+      DEXVM_IGET_CASE(kIgetByte, kByte)
+      DEXVM_IGET_CASE(kIgetChar, kChar)
+      DEXVM_IGET_CASE(kIgetShort, kShort)
+      DEXVM_IPUT_CASE(kIput, kWord)
+      DEXVM_IPUT_CASE(kIputWide, kWide)
+      DEXVM_IPUT_CASE(kIputObject, kRef)
+      DEXVM_IPUT_CASE(kIputBoolean, kBool)
+      DEXVM_IPUT_CASE(kIputByte, kByte)
+      DEXVM_IPUT_CASE(kIputChar, kChar)
+      DEXVM_IPUT_CASE(kIputShort, kShort)
 
       // ---- sget / sput ----
       case dex::kSget:
@@ -3246,6 +3320,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           uint64_t bits = NarrowRead(n, raw_bits);
           if (n == Narrow::kRef) {
             // 静态引用槽读出即校验（脏槽位型诊断直接指向字段）
+#if DEXVM_STRICT_REF_CHECK
             ObjHeader* o = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(bits));
             if (o != nullptr &&
                 (state.heap == nullptr || !state.heap->IsHeapStart(o))) {
@@ -3256,6 +3331,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                             f->name.c_str(), f->type_descriptor.c_str(), f->offset);
               if (!CheckRef(state, frame, o, aa, "sget-object", note)) continue;
             }
+#endif
           }
           SetP(frame, aa, bits);
         } else {
@@ -3340,10 +3416,12 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         }
         Value call_result{};
         if (!DoCall(state, context, frame, resolved, kind, cs, &call_result)) {
-          if (GuestExecutionCancelled()) return false;
           // 异常驱动控制流：DoCall 失败必须挂 pending exception（否则本 pc 无前进
           // 无限重试——intrinsic 裸 *ok=false 挂死根因防御）。无异常按内部错误兜底。
+          // 收卷时 InvokeMethodWithContext 挂 ThreadDeath，同样走这里分发到
+          // 当前帧的 catch/finally（不能直接 return false 跳过 finally）。
           if (pending_exception == nullptr) {
+            if (GuestExecutionCancelled()) return false;
             state.ThrowNew("Ljava/lang/InternalError;",
                            "call failed without exception: " + MethodSigStr(resolved));
           }

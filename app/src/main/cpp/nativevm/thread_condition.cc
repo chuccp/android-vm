@@ -7,6 +7,16 @@
 
 #include "nativevm/thread_internal.h"
 
+
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+namespace {
+struct GuestBlockSafeScope {
+  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+};
+}
+
 namespace dexvm::nativevm {
 int GuestThreadManager::CondInit(uint64_t address) {
   return CondInit(address, 0);
@@ -120,6 +130,7 @@ int GuestThreadManager::CondWait(uint64_t cond, uint64_t mutex_address,
   }
   if (mutex->owner_tid != thread->tid() || mutex->depth != 1)
     return EPERM;
+  GuestBlockSafeScope block_scope;
   std::unique_lock<std::recursive_timed_mutex> lock(mutex->native,
                                                     std::adopt_lock);
   const uint64_t generation =
@@ -161,6 +172,7 @@ int GuestThreadManager::CondTimedWait(
   }
   if (mutex->owner_tid != thread->tid() || mutex->depth != 1)
     return EPERM;
+  GuestBlockSafeScope block_scope;
   std::unique_lock<std::recursive_timed_mutex> lock(mutex->native,
                                                     std::adopt_lock);
   const uint64_t generation =

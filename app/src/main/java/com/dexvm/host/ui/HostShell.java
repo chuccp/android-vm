@@ -34,11 +34,22 @@ final class HostShell {
     interface Delegate {
         void openApp(ApkEntry entry);
 
+        boolean isAppBackgroundRunning(ApkEntry entry);
+
         void importApk();
 
         void removeApp(ApkEntry entry);
 
         void onBackRequested();
+
+        /** 悬浮控制条：向当前前台 guest 注入 Android BACK 键。 */
+        void onGuestBackPressed();
+
+        /** 悬浮控制条：回到宿主桌面（guest 会话保留在后台/前台暂停）。 */
+        void onHomePressed();
+
+        /** 悬浮控制条：最近任务切换器（多 AppProcess 会话互切）。 */
+        void onRecentsPressed();
 
         boolean canResizeSurface();
 
@@ -66,9 +77,20 @@ final class HostShell {
     final TextView guestFloatingLogText;
     final ScrollView guestFloatingLogScroll;
     final GuestSurfaceHost surfaceHost;
+    /** 边框可缩进控制条：Android 三键（返回/桌面/切换）+ 日志按钮。 */
+    final FrameLayout guestControlDock;
+    private TextView dockHandle;
+    private LinearLayout dockPanel;
 
     private final Activity activity;
     private boolean guestFloatingLogExpanded;
+    private boolean controlDockExpanded;
+    private boolean controlDockOnRight;
+    private boolean controlDockDragging;
+    private int controlDockPosY;
+    private float controlDockDownRawX;
+    private float controlDockDownRawY;
+    private int controlDockDownTop;
     private boolean floatingLogPosInitialized;
     private boolean floatingLogDragging;
     private int floatingLogPosX;
@@ -111,14 +133,21 @@ final class HostShell {
         guestFloatingLogToggle = floating.toggle;
         guestFloatingLogText = floating.text;
         guestFloatingLogScroll = floating.scroll;
+        guestControlDock = buildControlDock(delegate);
 
         runningView.setVisibility(View.GONE);
         root.addView(desktopView);
         root.addView(runningView);
-        FrameLayout.LayoutParams floatingParams = new FrameLayout.LayoutParams(
-                HostTheme.dp(activity, 48), HostTheme.dp(activity, 48));
-        floatingParams.gravity = Gravity.TOP | Gravity.START;
-        root.addView(guestFloatingLog, floatingParams);
+        FrameLayout.LayoutParams logParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 220));
+        logParams.gravity = Gravity.BOTTOM;
+        logParams.setMargins(HostTheme.dp(activity, 12), 0,
+                HostTheme.dp(activity, 12), HostTheme.dp(activity, 16));
+        root.addView(guestFloatingLog, logParams);
+        FrameLayout.LayoutParams dockParams = new FrameLayout.LayoutParams(
+                HostTheme.dp(activity, 16), HostTheme.dp(activity, 64));
+        dockParams.gravity = Gravity.TOP | Gravity.START;
+        root.addView(guestControlDock, dockParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             HostServiceSnapshot.updateWindowInsets(insets);
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
@@ -127,16 +156,15 @@ final class HostShell {
         });
         root.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
             if ((r - l) != (oldR - oldL) || (b - t) != (oldB - oldT)) {
-                ensureFloatingLogPosition();
+                applyControlDockLayout();
             }
         });
         activity.setContentView(root);
-        installFloatingLogTouch();
         setFloatingLogExpanded(false);
+        applyControlDockLayout();
     }
 
     void resetFloatingLog() {
-        guestFloatingLogExpanded = false;
         guestFloatingLogText.setText("");
         guestFloatingLogTitle.setText("VM 运行日志");
         guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
@@ -154,162 +182,165 @@ final class HostShell {
         return guestFloatingLogExpanded;
     }
 
+    /**
+     * 日志面板（由边框控制条的“日志”按钮展开/收起）。控制条本身常驻边框，
+     * 原悬浮日志按钮不再占用画面。
+     */
     void setFloatingLogExpanded(boolean expanded) {
         guestFloatingLogExpanded = expanded;
-        ViewGroup.LayoutParams params = guestFloatingLog.getLayoutParams();
-        FrameLayout.LayoutParams frameParams = params instanceof FrameLayout.LayoutParams
-                ? (FrameLayout.LayoutParams) params
-                : new FrameLayout.LayoutParams(
-                        HostTheme.dp(activity, 48), HostTheme.dp(activity, 48));
         if (expanded) {
-            frameParams.width = FrameLayout.LayoutParams.MATCH_PARENT;
-            frameParams.height = HostTheme.dp(activity, 220);
+            FrameLayout.LayoutParams frameParams = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 220));
+            frameParams.gravity = Gravity.BOTTOM;
             frameParams.setMargins(HostTheme.dp(activity, 12), 0,
                     HostTheme.dp(activity, 12), HostTheme.dp(activity, 16));
-            frameParams.gravity = Gravity.BOTTOM;
-        } else {
-            ensureFloatingLogPosition();
-            frameParams.gravity = Gravity.TOP | Gravity.START;
-            frameParams.width = HostTheme.dp(activity, 48);
-            frameParams.height = HostTheme.dp(activity, 48);
-            frameParams.setMargins(floatingLogPosX, floatingLogPosY, 0, 0);
-        }
-        guestFloatingLog.setLayoutParams(frameParams);
-        guestFloatingLog.setGravity(expanded ? Gravity.TOP : Gravity.CENTER);
-        guestFloatingLog.setPadding(
-                expanded ? HostTheme.dp(activity, 12) : HostTheme.dp(activity, 4), 0,
-                expanded ? HostTheme.dp(activity, 12) : HostTheme.dp(activity, 4),
-                expanded ? HostTheme.dp(activity, 8) : 0);
-        guestFloatingLogTitle.setText(expanded ? "VM 运行日志" : "日志");
-        guestFloatingLogTitle.setGravity(expanded
-                ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER);
-        guestFloatingLogToggle.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        guestFloatingLogScroll.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        guestFloatingLog.setBackground(HostTheme.card(
-                activity, 0xF2071C24, expanded ? 14 : 8));
-        guestFloatingLog.setClickable(!expanded);
-        View floatingHeader = guestFloatingLogTitle.getParent() instanceof View v ? v : null;
-        if (floatingHeader != null) floatingHeader.setClickable(expanded);
-        if (expanded) {
+            guestFloatingLog.setLayoutParams(frameParams);
+            guestFloatingLog.setVisibility(View.VISIBLE);
+            guestFloatingLogTitle.setText("VM 运行日志");
+            guestFloatingLogTitle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            guestFloatingLogToggle.setVisibility(View.VISIBLE);
             guestFloatingLogToggle.setText("收起");
+            guestFloatingLogScroll.setVisibility(View.VISIBLE);
+            guestFloatingLog.setBackground(HostTheme.card(activity, 0xF2071C24, 14));
+            guestFloatingLog.setPadding(HostTheme.dp(activity, 12), HostTheme.dp(activity, 8),
+                    HostTheme.dp(activity, 12), HostTheme.dp(activity, 8));
+            View floatingHeader = guestFloatingLogTitle.getParent() instanceof View v ? v : null;
+            if (floatingHeader != null) floatingHeader.setClickable(true);
             guestFloatingLogScroll.post(() ->
                     guestFloatingLogScroll.scrollTo(0, guestFloatingLogText.getBottom()));
+        } else {
+            guestFloatingLog.setVisibility(View.GONE);
+            View floatingHeader = guestFloatingLogTitle.getParent() instanceof View v ? v : null;
+            if (floatingHeader != null) floatingHeader.setClickable(false);
         }
     }
 
-    private int floatingLogSize() {
-        return HostTheme.dp(activity, 48);
-    }
+    // ---- 边框可缩进控制条：Android 返回 / 桌面 / 任务切换 三键 + 日志 ----
 
-    private int floatingLogInset() {
-        return HostTheme.dp(activity, 6);
-    }
+    private FrameLayout buildControlDock(Delegate delegate) {
+        FrameLayout dock = new FrameLayout(activity);
+        dock.setBackground(HostTheme.card(activity, 0xE6071C24, 10));
+        dock.setClickable(true);
+        // 贴边停靠：排除系统边缘返回手势区，避免点击/拖动控制条被系统吞掉。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            dock.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+                if (r - l > 0 && b - t > 0) {
+                    v.setSystemGestureExclusionRects(java.util.Collections.singletonList(
+                            new Rect(0, 0, r - l, b - t)));
+                }
+            });
+        }
 
-    private void installFloatingLogTouch() {
-        guestFloatingLog.setOnTouchListener((view, event) -> {
-            if (guestFloatingLogExpanded) return false;
+        dockHandle = text("⋮", 15, 0xFFB7D8D0);
+        dockHandle.setTypeface(Typeface.DEFAULT_BOLD);
+        dockHandle.setGravity(Gravity.CENTER);
+        dockHandle.setOnTouchListener((view, event) -> {
+            if (controlDockExpanded) return false;
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    floatingLogDragging = false;
-                    floatingLogDownRawX = event.getRawX();
-                    floatingLogDownRawY = event.getRawY();
-                    floatingLogDownLeft = floatingLogPosX;
-                    floatingLogDownTop = floatingLogPosY;
+                    controlDockDragging = false;
+                    controlDockDownRawX = event.getRawX();
+                    controlDockDownRawY = event.getRawY();
+                    controlDockDownTop = controlDockPosY;
                     return true;
                 case MotionEvent.ACTION_MOVE: {
-                    float dx = event.getRawX() - floatingLogDownRawX;
-                    float dy = event.getRawY() - floatingLogDownRawY;
-                    if (!floatingLogDragging
+                    float dx = event.getRawX() - controlDockDownRawX;
+                    float dy = event.getRawY() - controlDockDownRawY;
+                    if (!controlDockDragging
                             && Math.hypot(dx, dy) > floatingLogTouchSlop) {
-                        floatingLogDragging = true;
+                        controlDockDragging = true;
                     }
-                    if (floatingLogDragging) {
-                        moveFloatingLogTo(floatingLogDownLeft + Math.round(dx),
-                                floatingLogDownTop + Math.round(dy));
+                    if (controlDockDragging) {
+                        controlDockPosY = Math.max(0, controlDockDownTop + Math.round(dy));
+                        applyControlDockLayout();
                     }
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
-                    if (floatingLogDragging) {
-                        floatingLogDragging = false;
-                        snapFloatingLogToEdge();
+                    if (controlDockDragging) {
+                        controlDockDragging = false;
+                        float sideX = event.getRawX();
+                        int rootW = root.getWidth();
+                        controlDockOnRight = rootW > 0 && sideX > rootW / 2f;
+                        controlDockPosY = Math.max(0, controlDockPosY);
+                        applyControlDockLayout();
                     } else {
-                        setFloatingLogExpanded(true);
+                        setControlDockExpanded(true);
                     }
                     return true;
                 case MotionEvent.ACTION_CANCEL:
-                    floatingLogDragging = false;
+                    controlDockDragging = false;
+                    applyControlDockLayout();
                     return true;
                 default:
                     return false;
             }
         });
+        dock.addView(dockHandle, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        dockPanel = new LinearLayout(activity);
+        dockPanel.setOrientation(LinearLayout.VERTICAL);
+        dockPanel.setGravity(Gravity.CENTER_HORIZONTAL);
+        dockPanel.setPadding(HostTheme.dp(activity, 2), HostTheme.dp(activity, 2),
+                HostTheme.dp(activity, 2), HostTheme.dp(activity, 2));
+        dockPanel.addView(makeDockButton("返回", delegate::onGuestBackPressed),
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockPanel.addView(makeDockButton("桌面", delegate::onHomePressed),
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockPanel.addView(makeDockButton("切换", delegate::onRecentsPressed),
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockPanel.addView(makeDockButton("日志", () ->
+                        setFloatingLogExpanded(!guestFloatingLogExpanded)),
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockPanel.addView(makeDockButton("收起", () -> setControlDockExpanded(false)),
+                new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockPanel.setVisibility(View.GONE);
+        dock.addView(dockPanel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        return dock;
     }
 
-    private void ensureFloatingLogPosition() {
+    private void applyControlDockLayout() {
+        if (guestControlDock == null) return;
         int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
         int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
         if (availW <= 0 || availH <= 0) return;
-        int size = floatingLogSize();
-        int inset = floatingLogInset();
-        int maxX = Math.max(inset, availW - size - inset);
-        int maxY = Math.max(inset, availH - size - inset);
-        if (!floatingLogPosInitialized) {
-            floatingLogPosX = inset;
-            floatingLogPosY = Math.max(inset, (availH - size) / 2);
-            floatingLogPosInitialized = true;
-        } else {
-            floatingLogPosX = Math.max(inset, Math.min(floatingLogPosX, maxX));
-            floatingLogPosY = Math.max(inset, Math.min(floatingLogPosY, maxY));
-        }
-        if (!guestFloatingLogExpanded) {
-            applyCollapsedFloatingLogPosition();
-        }
+        int handleH = HostTheme.dp(activity, 64);
+        int width = HostTheme.dp(activity, controlDockExpanded ? 48 : 16);
+        int estimatedH = controlDockExpanded
+                ? HostTheme.dp(activity, 196) : handleH;
+        if (controlDockPosY <= 0) controlDockPosY = Math.max(0, (availH - handleH) / 2);
+        controlDockPosY = Math.max(0, Math.min(controlDockPosY,
+                Math.max(0, availH - (controlDockExpanded ? estimatedH : handleH))));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                width, controlDockExpanded
+                        ? FrameLayout.LayoutParams.WRAP_CONTENT : handleH);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        int x = controlDockOnRight ? Math.max(0, availW - width) : 0;
+        lp.setMargins(x, controlDockPosY, 0, 0);
+        guestControlDock.setLayoutParams(lp);
+        if (dockHandle != null) dockHandle.setVisibility(controlDockExpanded ? View.GONE : View.VISIBLE);
+        if (dockPanel != null) dockPanel.setVisibility(controlDockExpanded ? View.VISIBLE : View.GONE);
     }
 
-    private void applyCollapsedFloatingLogPosition() {
-        ViewGroup.LayoutParams params = guestFloatingLog.getLayoutParams();
-        FrameLayout.LayoutParams frameParams = params instanceof FrameLayout.LayoutParams
-                ? (FrameLayout.LayoutParams) params
-                : new FrameLayout.LayoutParams(floatingLogSize(), floatingLogSize());
-        frameParams.width = floatingLogSize();
-        frameParams.height = floatingLogSize();
-        frameParams.gravity = Gravity.TOP | Gravity.START;
-        frameParams.setMargins(floatingLogPosX, floatingLogPosY, 0, 0);
-        guestFloatingLog.setLayoutParams(frameParams);
+    private void setControlDockExpanded(boolean expanded) {
+        controlDockExpanded = expanded;
+        applyControlDockLayout();
     }
 
-    private void moveFloatingLogTo(int x, int y) {
-        int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
-        int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
-        if (availW <= 0 || availH <= 0) return;
-        int size = floatingLogSize();
-        floatingLogPosInitialized = true;
-        floatingLogPosX = Math.max(0, Math.min(x, Math.max(0, availW - size)));
-        floatingLogPosY = Math.max(0, Math.min(y, Math.max(0, availH - size)));
-        applyCollapsedFloatingLogPosition();
-    }
-
-    private void snapFloatingLogToEdge() {
-        int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
-        int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
-        if (availW <= 0 || availH <= 0) return;
-        int size = floatingLogSize();
-        int inset = floatingLogInset();
-        int maxX = Math.max(inset, availW - size - inset);
-        int maxY = Math.max(inset, availH - size - inset);
-        boolean dockLeft = floatingLogPosX + size / 2 < availW / 2;
-        int targetX = dockLeft ? inset : maxX;
-        int targetY = Math.max(inset, Math.min(floatingLogPosY, maxY));
-        int snapMargin = HostTheme.dp(activity, 14);
-        if (targetY <= snapMargin) {
-            targetY = inset;
-        } else if (targetY >= maxY - snapMargin) {
-            targetY = maxY;
-        }
-        floatingLogPosX = targetX;
-        floatingLogPosY = targetY;
-        applyCollapsedFloatingLogPosition();
+    private TextView makeDockButton(String label, Runnable action) {
+        TextView button = text(label, 11, 0xFFE4F4F0);
+        button.setTypeface(Typeface.DEFAULT_BOLD);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(0, HostTheme.dp(activity, 8), 0, HostTheme.dp(activity, 8));
+        button.setOnClickListener(view -> action.run());
+        return button;
     }
 
     private Desktop buildDesktop(List<ApkEntry> apps, Delegate delegate) {
@@ -342,7 +373,7 @@ final class HostShell {
                 HostTheme.dp(activity, 16), HostTheme.dp(activity, 8));
         grid.setClipToPadding(false);
         grid.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-        grid.setAdapter(new ApkGridAdapter(activity, apps));
+        grid.setAdapter(new ApkGridAdapter(activity, apps, delegate::isAppBackgroundRunning));
         grid.setOnItemClickListener((parent, view, position, id) -> {
             if (position < apps.size()) {
                 delegate.openApp(apps.get(position));

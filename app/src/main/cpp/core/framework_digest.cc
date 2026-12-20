@@ -11,6 +11,7 @@
 #include "core/builtins_api/common.h"
 #include "core/builtins_api/builtins.h"
 #include "core/framework_builtins.h"
+#include "core/session_data.h"
 #include "core/framework_api/os.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
@@ -270,9 +271,17 @@ void BufferToByteArray(uint8_t* dst, const uint8_t* src, size_t len) {
   if (len != 0) std::memcpy(dst, src, len);
 }
 
-std::mutex g_digest_mu;
-std::unordered_map<uint64_t, DigestCtx> g_digest_ctx;
-std::atomic<uint64_t> g_digest_next{1};
+struct DigestSessionState {
+  std::mutex mu;
+  std::unordered_map<uint64_t, DigestCtx> ctx;
+  std::atomic<uint64_t> next{1};
+};
+inline DigestSessionState& DigestState() {
+  return SessionData<DigestSessionState>();
+}
+#define g_digest_mu (DigestState().mu)
+#define g_digest_ctx (DigestState().ctx)
+#define g_digest_next (DigestState().next)
 
 }  // namespace
 

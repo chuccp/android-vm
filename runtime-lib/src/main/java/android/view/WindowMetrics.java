@@ -1,35 +1,45 @@
 package android.view;
 
+import android.graphics.Rect;
+
 /**
- * Guest 侧 android.view.WindowMetrics（AOSP 公开面补齐）。
+ * Guest 侧 android.view.WindowMetrics（AOSP API 30 公开面）。
  *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
+ * <p>承载当前窗口的 bounds / insets / density。数据来自 VM 单窗口的
+ * Display 度量，供应用做屏幕尺寸/边距计算。
  */
 public final class WindowMetrics {
+    private final Rect bounds;
+    private final WindowInsets insets;
+    private final float density;
 
     public WindowMetrics() {
+        this(new Rect(), new WindowInsets(), 1.0f);
     }
 
-    public WindowMetrics(android.graphics.Rect a0, android.view.WindowInsets a1) {
+    public WindowMetrics(android.graphics.Rect bounds, android.view.WindowInsets insets) {
+        this(bounds, insets, 1.0f);
     }
 
-    public WindowMetrics(android.graphics.Rect a0, android.view.WindowInsets a1, float a2) {
+    public WindowMetrics(android.graphics.Rect bounds, android.view.WindowInsets insets, float density) {
+        this.bounds = bounds != null ? new Rect(bounds) : new Rect();
+        this.insets = insets != null ? insets : new WindowInsets();
+        this.density = density > 0.0f ? density : 1.0f;
     }
 
     public android.graphics.Rect getBounds() {
-        return null;
+        return new Rect(bounds);
     }
 
     public android.view.WindowInsets getWindowInsets() {
-        return null;
+        return insets;
     }
 
     public float getDensity() {
-        return 0.0f;
+        return density;
     }
 
     public java.lang.String toString() {
-        return null;
+        return "WindowMetrics{bounds=" + bounds + ", density=" + density + "}";
     }
 }

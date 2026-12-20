@@ -25,6 +25,8 @@ Value VmHostFontsCreateFromFamily(VMState& state, VObject* self, const Value* ar
                               bool* ok);
 Value VmHostFontsCreateFromFile(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok);
+Value VmHostFontsMaterializeAssetFont(VMState& state, VObject* self, const Value* args,
+                                      size_t n, bool* ok);
 Value VmHostFontsRestyle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostFontsCreateFromResource(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
@@ -40,6 +42,7 @@ Value VmLooperUptimeMillis(VMState& state, VObject* self, const Value* args, siz
                            bool* ok);
 Value VmLooperNoteIdleRun(VMState& state, VObject* self, const Value* args, size_t n,
                           bool* ok);
+Value VmLooperWake(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsGetPpid(VMState& state, VObject* self, const Value* args, size_t n,
                 bool* ok);
@@ -52,6 +55,7 @@ Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value OsUname(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsSysconf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsAccess(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsSetenv(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsSymlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsStatvfs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

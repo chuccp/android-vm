@@ -46,6 +46,16 @@ public class GestureDetector {
     private boolean mLongpressEnabled = true;
     private boolean mDown;
 
+    @Deprecated
+    public GestureDetector(OnGestureListener listener) {
+        this(null, listener, null);
+    }
+
+    @Deprecated
+    public GestureDetector(OnGestureListener listener, Handler handler) {
+        this(null, listener, handler);
+    }
+
     public GestureDetector(Context context, OnGestureListener listener) {
         mListener = listener;
     }

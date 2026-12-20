@@ -17,6 +17,7 @@ public class Window {
     }
 
     private WindowInsetsController mInsetsController;
+    private android.window.OnBackInvokedDispatcher mBackInvokedDispatcher;
 
     // ---- VM 单窗口桥接面（Dialog 内容树经快照导出 -> 宿主物化叠加）----
     // AOSP 真实 WindowManager 归桥接层：这里保存内容树与窗口布局意图，
@@ -38,6 +39,14 @@ public class Window {
             mInsetsController = new WindowInsetsControllerImpl();
         }
         return mInsetsController;
+    }
+
+    /** AOSP API 33+：Window.getOnBackInvokedDispatcher 恒非空。 */
+    public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() {
+        if (mBackInvokedDispatcher == null) {
+            mBackInvokedDispatcher = new android.window.WindowOnBackInvokedDispatcher();
+        }
+        return mBackInvokedDispatcher;
     }
 
     /** 窗口回调（AOSP Window.Callback）。 */
@@ -155,10 +164,23 @@ public class Window {
         getAttributes().flags &= ~flags;
     }
 
+    private int mStatusBarColor = 0;
+    private int mNavigationBarColor = 0;
+
     public void setStatusBarColor(int color) {
+        mStatusBarColor = color;
+    }
+
+    public int getStatusBarColor() {
+        return mStatusBarColor;
     }
 
     public void setNavigationBarColor(int color) {
+        mNavigationBarColor = color;
+    }
+
+    public int getNavigationBarColor() {
+        return mNavigationBarColor;
     }
 
     public void setTitle(CharSequence title) {
@@ -191,6 +213,10 @@ public class Window {
 
     public void setContentView(View view) {
         this.mContentView = view;
+    }
+
+    public void setContentView(View view, ViewGroup.LayoutParams params) {
+        setContentView(view);
     }
 
     public void setContentView(int layoutResID) {
@@ -242,6 +268,13 @@ public class Window {
     }
 
     public boolean isDecorFitsSystemWindows() {
+        return true;
+    }
+
+    public void setSharedElementsUseOverlay(boolean sharedElementsUseOverlay) {
+    }
+
+    public boolean getSharedElementsUseOverlay() {
         return true;
     }
 

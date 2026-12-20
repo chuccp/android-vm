@@ -49,6 +49,10 @@ class AppProcessManager {
   bool SetActive(int32_t id);
   void Release(int32_t id);
   void SetWindowSize(int32_t id, int32_t width, int32_t height);
+  // 多会话：绑定/解绑该进程当前的 VMState；活跃进程会同步更新全局 active
+  // VMState（宿主 UI 线程无 TLS 时的兜底解析）。
+  void SetVmState(int32_t id, void* state);
+  std::shared_ptr<AppProcess> FindByVmState(void* state) const;
 
  private:
   AppProcessManager() = default;

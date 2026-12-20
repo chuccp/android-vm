@@ -7,6 +7,16 @@
 
 #include "nativevm/thread_internal.h"
 
+
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+namespace {
+struct GuestBlockSafeScope {
+  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+};
+}
+
 namespace dexvm::nativevm {
 int GuestThreadManager::MutexAttrInit(uint64_t address) {
   if (address == 0)
@@ -130,6 +140,8 @@ int GuestThreadManager::AcquireMutex(
     bool nonblocking) {
   if (address == 0 || thread == nullptr)
     return EINVAL;
+  std::unique_ptr<GuestBlockSafeScope> block_scope;
+  if (!nonblocking) block_scope.reset(new GuestBlockSafeScope());
   std::shared_ptr<GuestMutexState> state;
   {
     std::lock_guard<std::mutex> lock(sync_mutex_);

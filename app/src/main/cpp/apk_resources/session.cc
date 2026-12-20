@@ -73,12 +73,6 @@ bool ReadFile(const std::string& path, std::vector<uint8_t>* out, std::string* e
   return true;
 }
 
-// DexFile 借用字节的退役保活（对照 class_loader.h LoaderRegistry::retired_bytes_）：
-// Session 销毁后 DexBlob 字节不释放，防 DexFile 悬挂（docs 03 章 10.2 语义）。
-std::vector<std::vector<uint8_t>>& RetiredBytes() {
-  static std::vector<std::vector<uint8_t>> g_retired;
-  return g_retired;
-}
 
 // ---- binary xml（AndroidManifest.xml）最小解析 ----
 // ResChunk 结构：header{type:u16, headerSize:u16, size:u32}；
@@ -203,51 +197,76 @@ struct StringPool {
 
 bool ParseStringPool(const uint8_t* p, size_t size, StringPool* pool) {
   if (size < 28) return false;
+  uint16_t header_size = Rd16(p + 2);
+  if (header_size < 28 || header_size > size) return false;
   uint32_t string_count = Rd32(p + 8);
   uint32_t flags = Rd32(p + 16);
   uint32_t strings_start = Rd32(p + 20);
   bool utf8 = (flags & (1u << 8)) != 0;
-  if (string_count > 0x10000) return false;
+  // 大 APK（如飞书 302k 条全局字符串）远超旧 0x10000 上限；只做防溢出的
+  // 合理上限，并按 header_size 定位 offsets 数组（ResStringPool_header）。
+  if (string_count > 0x400000) return false;
+  if (strings_start > size || header_size + 4ull * string_count > size) return false;
+  const uint8_t* end = p + size;
   pool->strings.reserve(string_count);
   for (uint32_t i = 0; i < string_count; i++) {
-    uint32_t off = Rd32(p + 28 + i * 4);
-    const uint8_t* s = p + strings_start + off;
-    if (s >= p + size) return false;
+    uint32_t off = Rd32(p + header_size + i * 4);
+    uint64_t s_off = static_cast<uint64_t>(strings_start) + off;
+    if (s_off >= size) return false;
+    const uint8_t* s = p + s_off;
     if (utf8) {
       // u8 charLen（可 2 字节）+ u8 byteLen（可 2 字节）+ bytes + \0
-      auto len8 = [&](const uint8_t** q) -> uint32_t {
+      auto len8 = [&](const uint8_t** q, uint32_t* out_len) -> bool {
+        if (*q >= end) return false;
         uint32_t v = **q;
         (*q)++;
         if (v & 0x80) {
+          if (*q >= end) return false;
           v = ((v & 0x7F) << 8) | **q;
           (*q)++;
         }
-        return v;
+        *out_len = v;
+        return true;
       };
       const uint8_t* q = s;
-      len8(&q);  // charLen 丢弃
-      uint32_t byte_len = len8(&q);
-      if (q + byte_len > p + size) return false;
+      uint32_t char_len = 0, byte_len = 0;
+      if (!len8(&q, &char_len) || !len8(&q, &byte_len)) return false;
+      if (q + byte_len > end) return false;
       pool->strings.emplace_back(reinterpret_cast<const char*>(q), byte_len);
     } else {
       // u16 charLen（可 2 字节）+ utf16 + \0
+      if (s + 2 > end) return false;
       uint32_t char_len = Rd16(s);
       const uint8_t* q = s + 2;
       if (char_len & 0x8000) {
+        if (q + 2 > end) return false;
         char_len = ((char_len & 0x7FFF) << 16) | Rd16(q);
         q += 2;
       }
+      if (q + static_cast<uint64_t>(char_len) * 2 > end) return false;
       std::string out;
       out.reserve(char_len * 3);
       for (uint32_t j = 0; j < char_len; j++) {
-        uint16_t c = Rd16(q + j * 2);
+        uint32_t c = Rd16(q + j * 2);
+        if (c >= 0xD800 && c <= 0xDBFF && j + 1 < char_len) {
+          uint32_t lo = Rd16(q + (j + 1) * 2);
+          if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            j++;
+            c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+          }
+        }
         if (c < 0x80) {
           out.push_back(static_cast<char>(c));
         } else if (c < 0x800) {
           out.push_back(static_cast<char>(0xC0 | (c >> 6)));
           out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
-        } else {
+        } else if (c < 0x10000) {
           out.push_back(static_cast<char>(0xE0 | (c >> 12)));
+          out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
+          out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        } else {
+          out.push_back(static_cast<char>(0xF0 | (c >> 18)));
+          out.push_back(static_cast<char>(0x80 | ((c >> 12) & 0x3F)));
           out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
           out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
         }
@@ -338,7 +357,11 @@ std::shared_ptr<const ZipBytes> LoadZipBytes(const std::string& path, std::strin
 }  // namespace
 
 Session::~Session() {
-  for (auto& blob : dex_blobs_) RetiredBytes().push_back(std::move(blob.bytes));
+  // DexFile 以裸指针借用 DexBlob 字节；会话内的 DexFile 必须先于 Session
+  // 销毁（RunApkLifecycleImpl 的 owned_dex 声明在 sessions 之后，析构逆序
+  // 先释放 DexFile）。这里直接释放解压后的 dex 字节，不能推进进程级静态表，
+  // 否则同进程多次启动时每次会话泄漏整包 dex 体积（知乎 18 个 dex ≈ 153MB）。
+  dex_blobs_.clear();
 }
 
 std::unique_ptr<Session> Session::Open(const std::string& path, std::string* error) {
@@ -687,9 +710,15 @@ bool ParseResTable(const std::vector<uint8_t>& data, ResTableData* out, std::str
 
 // 表缓存（进程内一次解析多查；nil = 解析失败不缓存，错误随调用返回）
 const ResTableData* GetResTable(const std::string& apk_path, std::string* error) {
+  // 多 guest 线程可并发首次解析同一 APK 的资源表：map 查找/插入必须串行；
+  // 解析本身在锁外进行，插入后 unique_ptr 节点地址稳定，返回裸指针安全。
+  static std::mutex g_tables_mu;
   static std::map<std::string, std::unique_ptr<ResTableData>> g_tables;
-  auto it = g_tables.find(apk_path);
-  if (it != g_tables.end()) return it->second.get();
+  {
+    std::lock_guard<std::mutex> lock(g_tables_mu);
+    auto it = g_tables.find(apk_path);
+    if (it != g_tables.end()) return it->second.get();
+  }
   std::vector<ResourceHit> hits;
   std::string err;
   if (!ReadZipResources(apk_path, "resources.arsc", &hits, &err) || hits.empty()) {
@@ -702,7 +731,9 @@ const ResTableData* GetResTable(const std::string& apk_path, std::string* error)
     return nullptr;
   }
   const ResTableData* raw = table.get();
-  g_tables[apk_path] = std::move(table);
+  std::lock_guard<std::mutex> lock(g_tables_mu);
+  auto inserted = g_tables.emplace(apk_path, std::move(table));
+  if (!inserted.second) return inserted.first->second.get();
   return raw;
 }
 

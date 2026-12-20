@@ -86,36 +86,29 @@ void StoreCachedGuestRange(const void* space, uint64_t generation,
   entry.seq.store(seq + 2, std::memory_order_release);
 }
 
-struct ThreadRangeCache {
-  const GuestAddressSpace* space = nullptr;
-  uint64_t generation = ~uint64_t{0};
-  uintptr_t begin = 0;
-  uintptr_t end = 0;
-  int protection = 0;
-};
-thread_local ThreadRangeCache tls_range_cache;
-
-inline bool LookupThreadRange(const GuestAddressSpace* space, uint64_t generation,
-                              uintptr_t address, uintptr_t end, int* protection,
+// 共享缓存已覆盖热路径范围检查；不再为每个线程保留 thread_local 缓存。
+// libdexvm 作为 dlopen DSO 时 thread_local 访问会走动态 TLS resolver，
+// 在每次 guest 内存读写上引入额外间接调用开销。
+inline bool LookupThreadRange(const GuestAddressSpace* space,
+                              uint64_t generation, uintptr_t address,
+                              uintptr_t end, int* protection,
                               uintptr_t* range_end_out = nullptr) {
-  const ThreadRangeCache& entry = tls_range_cache;
-  if (entry.space != space || entry.generation != generation) return false;
-  if (address < entry.begin || address >= entry.end) return false;
-  if (end > entry.end) return false;
-  if (protection != nullptr) *protection = entry.protection;
-  if (range_end_out != nullptr) *range_end_out = entry.end;
-  return true;
+  (void)space;
+  (void)generation;
+  (void)address;
+  (void)end;
+  (void)protection;
+  (void)range_end_out;
+  return false;
 }
-
 inline void RememberThreadRange(const GuestAddressSpace* space,
                                 uint64_t generation, uintptr_t begin,
                                 uintptr_t end, int protection) {
-  ThreadRangeCache& entry = tls_range_cache;
-  entry.space = space;
-  entry.generation = generation;
-  entry.begin = begin;
-  entry.end = end;
-  entry.protection = protection;
+  (void)space;
+  (void)generation;
+  (void)begin;
+  (void)end;
+  (void)protection;
 }
 
 }  // namespace
@@ -221,32 +214,69 @@ bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
     return false;
   }
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  auto mapping = std::find_if(
-      mappings_.begin(), mappings_.end(), [&](const GuestMapping& candidate) {
-        return reinterpret_cast<uintptr_t>(candidate.base) == begin &&
-               candidate.size == size;
-      });
-  if (mapping == mappings_.end()) {
-    if (error != nullptr) {
-      *error = "nativevm: unmap must cover one exact guest mapping";
+  const uintptr_t end = begin + size;
+  bool changed = false;
+  bool host_error = false;
+
+  // Linux munmap/MAP_FIXED 语义：允许范围跨越多个映射、部分裁剪映射，
+  // 也允许范围内包含未映射的空洞（munmap 对空洞返回成功）。
+  std::vector<GuestMapping> updated_mappings;
+  updated_mappings.reserve(mappings_.size() + 1);
+  for (GuestMapping& mapping : mappings_) {
+    const uintptr_t mapping_begin = reinterpret_cast<uintptr_t>(mapping.base);
+    const uintptr_t mapping_end = mapping_begin + mapping.size;
+    if (mapping_end <= begin || mapping_begin >= end) {
+      updated_mappings.push_back(std::move(mapping));
+      continue;
     }
-    return false;
+    const uintptr_t cut_begin = std::max(mapping_begin, begin);
+    const uintptr_t cut_end = std::min(mapping_end, end);
+    if (::munmap(reinterpret_cast<void*>(cut_begin), cut_end - cut_begin) != 0) {
+      host_error = true;
+    }
+    changed = true;
+    if (mapping_begin < cut_begin) {
+      GuestMapping left = mapping;
+      left.size = cut_begin - mapping_begin;
+      updated_mappings.push_back(std::move(left));
+    }
+    if (cut_end < mapping_end) {
+      GuestMapping right = mapping;
+      right.base = reinterpret_cast<void*>(cut_end);
+      right.size = mapping_end - cut_end;
+      updated_mappings.push_back(std::move(right));
+    }
   }
-  if (::munmap(mapping->base, mapping->size) != 0) {
+  if (host_error) {
     if (error != nullptr) *error = "nativevm: munmap failed";
     return false;
   }
-  const uintptr_t end = begin + size;
+  mappings_ = std::move(updated_mappings);
+
+  std::vector<GuestRange> updated_ranges;
+  updated_ranges.reserve(ranges_.size() + 2);
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= begin || range.begin >= end) {
+      updated_ranges.push_back(range);
+      continue;
+    }
+    changed = true;
+    if (range.begin < begin) {
+      GuestRange left = range;
+      left.end = begin;
+      updated_ranges.push_back(std::move(left));
+    }
+    if (range.end > end) {
+      GuestRange right = range;
+      right.begin = end;
+      updated_ranges.push_back(std::move(right));
+    }
+  }
+  if (!changed) return true;
   TouchCodeLocked(begin, size);
   range_generation_.fetch_add(1, std::memory_order_acq_rel);
-  ranges_.erase(
-      std::remove_if(ranges_.begin(), ranges_.end(),
-                     [&](const GuestRange& range) {
-                       return range.begin >= begin && range.end <= end;
-                     }),
-      ranges_.end());
+  ranges_ = std::move(updated_ranges);
   range_generation_.fetch_add(1, std::memory_order_release);
-  mappings_.erase(mapping);
   return true;
 }
 
@@ -774,6 +804,86 @@ bool GuestAddressSpace::WriteU64(uintptr_t address, uint64_t value) {
   return Write(address, &value, sizeof(value));
 }
 
+namespace {
+
+uint64_t AtomicWidthMask(unsigned bits) {
+  return bits >= 64 ? std::numeric_limits<uint64_t>::max()
+                    : ((uint64_t{1} << bits) - 1);
+}
+
+uint64_t ComputeRmwValue(uint64_t old, uint64_t operand, unsigned bits,
+                         GuestAtomicOperation operation) {
+  const uint64_t mask = AtomicWidthMask(bits);
+  operand &= mask;
+  uint64_t updated = old & mask;
+  switch (operation) {
+    case GuestAtomicOperation::kAdd:
+      updated = (updated + operand) & mask;
+      break;
+    case GuestAtomicOperation::kClear:
+      updated = (updated & ~operand) & mask;
+      break;
+    case GuestAtomicOperation::kXor:
+      updated = (updated ^ operand) & mask;
+      break;
+    case GuestAtomicOperation::kOr:
+      updated = (updated | operand) & mask;
+      break;
+    case GuestAtomicOperation::kSignedMax:
+    case GuestAtomicOperation::kSignedMin: {
+      const int64_t left =
+          static_cast<int64_t>(bits == 64 ? updated
+                                          : (updated << (64 - bits)) >> (64 - bits));
+      const int64_t right = static_cast<int64_t>(
+          bits == 64 ? operand : (operand << (64 - bits)) >> (64 - bits));
+      updated = static_cast<uint64_t>(operation == GuestAtomicOperation::kSignedMax
+                                          ? (left > right ? left : right)
+                                          : (left < right ? left : right));
+      break;
+    }
+    case GuestAtomicOperation::kUnsignedMax:
+      updated = updated > operand ? updated : operand;
+      break;
+    case GuestAtomicOperation::kUnsignedMin:
+      updated = updated < operand ? updated : operand;
+      break;
+    case GuestAtomicOperation::kSwap:
+      updated = operand;
+      break;
+  }
+  return updated & mask;
+}
+
+template <typename T>
+void AtomicRmwTyped(T* ptr, uint64_t operand, unsigned bits,
+                    GuestAtomicOperation operation, uint64_t* previous) {
+  T expected = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+  for (;;) {
+    const uint64_t old = static_cast<uint64_t>(expected);
+    const T desired =
+        static_cast<T>(ComputeRmwValue(old, operand, bits, operation));
+    if (__atomic_compare_exchange_n(ptr, &expected, desired, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      *previous = old & AtomicWidthMask(bits);
+      return;
+    }
+  }
+}
+
+template <typename T>
+bool CompareExchangeTyped(T* ptr, uint64_t expected, uint64_t desired,
+                          uint64_t* previous, bool* swapped) {
+  T expected_typed = static_cast<T>(expected);
+  const bool ok = __atomic_compare_exchange_n(
+      ptr, &expected_typed, static_cast<T>(desired), false, __ATOMIC_ACQ_REL,
+      __ATOMIC_ACQUIRE);
+  *previous = static_cast<uint64_t>(expected_typed);
+  *swapped = ok;
+  return true;
+}
+
+}  // namespace
+
 bool GuestAddressSpace::AtomicReadModifyWrite(
     uintptr_t address, size_t size, uint64_t operand,
     GuestAtomicOperation operation, uint64_t* previous) {
@@ -785,59 +895,33 @@ bool GuestAddressSpace::AtomicReadModifyWrite(
   if (!IsReadableLocked(address, size) || !IsWritableLocked(address, size)) {
     return false;
   }
-  uint64_t old = 0;
-  std::memcpy(&old, reinterpret_cast<const void*>(address), size);
+  // 原子性必须对 JIT 直接生成的普通 load/store 同样成立：这里用宿主硬件原子
+  // 指令（LDXR/STXR、CAS 循环、LSE）完成读改写，而不再在 VM 锁内做
+  // memcpy 读 + memcpy 写（与无锁的 JIT 访存之间存在撕裂/丢更新窗口）。
   const unsigned bits = static_cast<unsigned>(size * 8);
-  const uint64_t mask =
-      bits == 64 ? std::numeric_limits<uint64_t>::max()
-                 : (uint64_t{1} << bits) - 1;
-  operand &= mask;
-  uint64_t updated = old;
-  switch (operation) {
-  case GuestAtomicOperation::kAdd:
-    updated = old + operand;
-    break;
-  case GuestAtomicOperation::kClear:
-    updated = old & ~operand;
-    break;
-  case GuestAtomicOperation::kXor:
-    updated = old ^ operand;
-    break;
-  case GuestAtomicOperation::kOr:
-    updated = old | operand;
-    break;
-  case GuestAtomicOperation::kSignedMax: {
-    const int64_t left = static_cast<int64_t>(SignExtendValue(old, bits));
-    const int64_t right =
-        static_cast<int64_t>(SignExtendValue(operand, bits));
-    updated = static_cast<uint64_t>(left > right ? left : right);
-    break;
+  uint64_t old = 0;
+  switch (size) {
+    case 1:
+      AtomicRmwTyped(reinterpret_cast<uint8_t*>(address), operand, bits,
+                     operation, &old);
+      break;
+    case 2:
+      AtomicRmwTyped(reinterpret_cast<uint16_t*>(address), operand, bits,
+                     operation, &old);
+      break;
+    case 4:
+      AtomicRmwTyped(reinterpret_cast<uint32_t*>(address), operand, bits,
+                     operation, &old);
+      break;
+    default:
+      AtomicRmwTyped(reinterpret_cast<uint64_t*>(address), operand, bits,
+                     operation, &old);
+      break;
   }
-  case GuestAtomicOperation::kSignedMin: {
-    const int64_t left = static_cast<int64_t>(SignExtendValue(old, bits));
-    const int64_t right =
-        static_cast<int64_t>(SignExtendValue(operand, bits));
-    updated = static_cast<uint64_t>(left < right ? left : right);
-    break;
-  }
-  case GuestAtomicOperation::kUnsignedMax:
-    updated = old > operand ? old : operand;
-    break;
-  case GuestAtomicOperation::kUnsignedMin:
-    updated = old < operand ? old : operand;
-    break;
-  case GuestAtomicOperation::kSwap:
-    updated = operand;
-    break;
-  }
-  updated &= mask;
   NoteMemoryWrite();
-  if (updated != old) {
-    std::memcpy(reinterpret_cast<void*>(address), &updated, size);
-    const GuestRange* range = FindRangeLocked(address);
-    if (range != nullptr && (range->protection & PROT_EXEC) != 0) {
-      TouchCodeLocked(address, size);
-    }
+  const GuestRange* range = FindRangeLocked(address);
+  if (range != nullptr && (range->protection & PROT_EXEC) != 0) {
+    TouchCodeLocked(address, size);
   }
   *previous = old;
   return true;
@@ -854,13 +938,33 @@ bool GuestAddressSpace::CompareExchange(uintptr_t address, size_t size,
   if (!IsReadableLocked(address, size) || !IsWritableLocked(address, size)) {
     return false;
   }
+  const unsigned bits = static_cast<unsigned>(size * 8);
+  const uint64_t mask = AtomicWidthMask(bits);
+  expected &= mask;
+  desired &= mask;
   uint64_t old = 0;
-  std::memcpy(&old, reinterpret_cast<const void*>(address), size);
-  *previous = old;
-  if (old != expected) return true;
-  NoteMemoryWrite();
-  if (old != desired) {
-    std::memcpy(reinterpret_cast<void*>(address), &desired, size);
+  bool swapped = false;
+  switch (size) {
+    case 1:
+      CompareExchangeTyped(reinterpret_cast<uint8_t*>(address), expected,
+                           desired, &old, &swapped);
+      break;
+    case 2:
+      CompareExchangeTyped(reinterpret_cast<uint16_t*>(address), expected,
+                           desired, &old, &swapped);
+      break;
+    case 4:
+      CompareExchangeTyped(reinterpret_cast<uint32_t*>(address), expected,
+                           desired, &old, &swapped);
+      break;
+    default:
+      CompareExchangeTyped(reinterpret_cast<uint64_t*>(address), expected,
+                           desired, &old, &swapped);
+      break;
+  }
+  *previous = old & mask;
+  if (swapped && old != desired) {
+    NoteMemoryWrite();
     const GuestRange* range = FindRangeLocked(address);
     if (range != nullptr && (range->protection & PROT_EXEC) != 0) {
       TouchCodeLocked(address, size);
@@ -882,19 +986,43 @@ bool GuestAddressSpace::CompareExchangePair(
       !IsWritableLocked(address, size * 2)) {
     return false;
   }
-  uint64_t old_a = 0;
-  uint64_t old_b = 0;
-  std::memcpy(&old_a, reinterpret_cast<const void*>(address), size);
-  std::memcpy(&old_b, reinterpret_cast<const void*>(address + size), size);
-  *previous_a = old_a;
-  *previous_b = old_b;
-  if (old_a != expected_a || old_b != expected_b) return true;
-  NoteMemoryWrite();
-  std::memcpy(reinterpret_cast<void*>(address), &desired_a, size);
-  std::memcpy(reinterpret_cast<void*>(address + size), &desired_b, size);
-  const GuestRange* range = FindRangeLocked(address);
-  if (range != nullptr && (range->protection & PROT_EXEC) != 0) {
-    TouchCodeLocked(address, size * 2);
+  const unsigned bits = static_cast<unsigned>(size * 8);
+  const uint64_t mask = AtomicWidthMask(bits);
+  expected_a &= mask;
+  expected_b &= mask;
+  desired_a &= mask;
+  desired_b &= mask;
+  bool swapped = false;
+  uint64_t old_a = 0, old_b = 0;
+  if (size == 4) {
+    uint64_t expected = (expected_b << 32) | expected_a;
+    const uint64_t desired = (desired_b << 32) | desired_a;
+    const bool ok = __atomic_compare_exchange_n(
+        reinterpret_cast<uint64_t*>(address), &expected, desired, false,
+        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    old_a = expected & 0xFFFFFFFFull;
+    old_b = expected >> 32;
+    swapped = ok;
+  } else {
+    unsigned __int128 expected =
+        (static_cast<unsigned __int128>(expected_b) << 64) | expected_a;
+    const unsigned __int128 desired =
+        (static_cast<unsigned __int128>(desired_b) << 64) | desired_a;
+    const bool ok = __atomic_compare_exchange_n(
+        reinterpret_cast<unsigned __int128*>(address), &expected, desired,
+        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    old_a = static_cast<uint64_t>(expected);
+    old_b = static_cast<uint64_t>(expected >> 64);
+    swapped = ok;
+  }
+  *previous_a = old_a & mask;
+  *previous_b = old_b & mask;
+  if (swapped && (old_a != desired_a || old_b != desired_b)) {
+    NoteMemoryWrite();
+    const GuestRange* range = FindRangeLocked(address);
+    if (range != nullptr && (range->protection & PROT_EXEC) != 0) {
+      TouchCodeLocked(address, size * 2);
+    }
   }
   return true;
 }

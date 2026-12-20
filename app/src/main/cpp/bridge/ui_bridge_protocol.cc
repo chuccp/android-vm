@@ -11,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -286,16 +287,20 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     return;
   }
   if (desc == "Landroid/graphics/drawable/StateListDrawable;") {
+    // runtime-lib StateListDrawable 的真实字段：mDrawables[] + mCurrentIndex
+    // （AOSP StateListDrawable 把 current 藏在 DrawableContainerState 里；
+    // 这里两形兼容：先读 mCurrentDrawable，再按 mCurrentIndex 取 mDrawables[i]）。
     ObjHeader* current = ViewRef(d, "mCurrentDrawable");
     if (current == nullptr) {
-      ObjHeader* drawables = ViewRef(d, "mDrawables");
-      VArray* data = drawables == nullptr
-                         ? nullptr
-                         : reinterpret_cast<VArray*>(
-                               ViewRef(reinterpret_cast<VObject*>(drawables),
-                                       "elementData"));
+      int32_t index = ViewI(d, "mCurrentIndex");
+      VArray* data = reinterpret_cast<VArray*>(ViewRef(d, "mDrawables"));
       if (data != nullptr && data->length > 0) {
-        std::memcpy(&current, data->data(), sizeof(current));
+        if (index < 0 || index >= data->length) {
+          // 未 setState 时按 AOSP 状态列表惯例取末尾通配项。
+          index = data->length - 1;
+        }
+        std::memcpy(&current, data->data() + static_cast<size_t>(index) * 8,
+                    sizeof(current));
       }
     }
     EncodeDrawableSpec(current, out, depth + 1);
@@ -1351,7 +1356,6 @@ uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
 
 ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
   ViewSnapshotBuilder snap;
-  if (content_view == nullptr) return snap.Build();
   snap.process_id = static_cast<uint32_t>(state.guest.vm_process_id);
   snap.snapshot_id = state.guest.next_snapshot_id++;
   snap.frame_token = state.guest.frame_token;
@@ -1368,9 +1372,14 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
   // 点击登记表代号推进（walk 到的视图标记为本代活视图；离树旧视图随后淘汰）。
   BeginGuestSnapshotWalk(state);
   std::map<uint32_t, VObject*> used_ids;
+  std::set<VObject*> visited_views;
   std::function<void(VObject*, uint32_t, uint32_t)> walk =
       [&](VObject* view, uint32_t parent_id, uint32_t child_index) {
         if (view == nullptr) return;
+        // 同一视图对象可能同时作为 content_view 与 dialog/popup 根被遍历
+        // （或出现在多条窗口登记里）。重复遍历必须跳过，否则会沿用同一
+        // object_id 产出重复节点，导致宿主 SceneReader 整帧拒绝。
+        if (!visited_views.insert(view).second) return;
         ViewNode nd;
         uint32_t object_id = StableViewId(state.heap, view);
         auto clash = used_ids.find(object_id);
@@ -1524,6 +1533,11 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(state, view)));
         add(kPropFontFamily,
             PropValue::String(dexvm::runtime::GetViewFontFamily(state, view)));
+        const std::string custom_font =
+            dexvm::runtime::GetViewCustomFontFile(state, view);
+        if (!custom_font.empty()) {
+          add(kPropCustomFont, PropValue::String(custom_font));
+        }
         if (FindField(view->klass, "mText") != nullptr) {
           add(kPropIncludeFontPadding,
               PropValue::Bool(dexvm::runtime::GetViewIncludeFontPadding(state, view)));
@@ -1581,11 +1595,41 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         int32_t image_res = ViewI(view, "mImageResource");
         ObjHeader* drawable = ViewRef(view, "mDrawable");
         if (image_res == 0) {
-          // setImageDrawable 路径（AppCompatImageView + Resources.getDrawable）：
-          // drawable 侧表登记过 resId 时投影给宿主，由宿主持 guest APK 真实
-          // 资源表装载（XML vector 图标/位图 drawable 的通用出画通路）。
+          // setImageDrawable 路径（AppCompatImageView + Resources.getDrawable，
+          // 以及 Fresco 等把实际 Drawable 藏在 holder/hierarchy/Drawable[] 内的
+          // 容器）：登记过 resId 时投影给宿主，由宿主持 guest APK 真实资源表
+          // 装载（XML vector/shape/位图的通用出画通路）。
           image_res = static_cast<int32_t>(dexvm::runtime::ResolveGuestDrawableResource(
               reinterpret_cast<VObject*>(drawable)));
+        }
+        {
+          // TextView compound drawables（drawableStart/End/Top/Bottom）：
+          // 数组元素 Drawable 经 ResolveGuestDrawableResource 取回 guest APK
+          // 资源 id，宿主按同一资源表装载并绘制图标（含 tint/padding）。
+          ObjHeader* cd = ViewRef(view, "mCompoundDrawablesRelative");
+          if (cd == nullptr) cd = ViewRef(view, "mCompoundDrawables");
+          if (cd != nullptr && cd->klass != nullptr && cd->klass->is_array) {
+            VArray* arr = reinterpret_cast<VArray*>(cd);
+            int32_t ids[4] = {0, 0, 0, 0};
+            bool any = false;
+            for (int32_t i = 0; i < arr->length && i < 4; ++i) {
+              uint64_t raw = arr->load_raw(i);
+              ObjHeader* elem = nullptr;
+              std::memcpy(&elem, &raw, sizeof(elem));
+              if (elem == nullptr) continue;
+              ids[i] = static_cast<int32_t>(dexvm::runtime::ResolveGuestDrawableResource(
+                  reinterpret_cast<VObject*>(elem)));
+              if (ids[i] != 0) any = true;
+            }
+            if (any) {
+              int32_t packed[6] = {ids[0], ids[1], ids[2], ids[3],
+                                   ViewI(view, "mCompoundDrawablePadding"),
+                                   ViewI(view, "mCompoundDrawableTintColor")};
+              std::vector<uint8_t> bytes(sizeof(packed));
+              std::memcpy(bytes.data(), packed, sizeof(packed));
+              add(kPropCompoundDrawables, PropValue::Bytes(std::move(bytes)));
+            }
+          }
         }
         add(kPropImageResource, PropValue::Int(image_res));
         {
@@ -1597,18 +1641,17 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             add(kPropImageTint, PropValue::Int(image_tint));
           }
         }
-        if (image_res != 0) {
-          std::vector<uint8_t> image_bytes;
-          if (LoadImageResourceBytes(state, static_cast<uint32_t>(image_res), &image_bytes)) {
-            add(kPropImageBytes, PropValue::Bytes(std::move(image_bytes)));
-          }
-        }
+        // 通用 Drawable 持有者解析：mDrawable 指向的层级/Drawable[] 内实际
+        // 绘制的 BitmapDrawable（Fresco/DrawableWrapper 等）。
+        VObject* bitmap_drawable = drawable != nullptr
+            ? dexvm::runtime::FindGuestBitmapDrawableInGraph(
+                  reinterpret_cast<VObject*>(drawable))
+            : nullptr;
         ObjHeader* bitmap_ref = ViewRef(view, "mBitmap");
-        if (bitmap_ref == nullptr && drawable != nullptr && drawable->klass != nullptr &&
-            drawable->klass->descriptor ==
-                "Landroid/graphics/drawable/BitmapDrawable;") {
-          bitmap_ref = ViewRef(reinterpret_cast<VObject*>(drawable), "mBitmap");
+        if (bitmap_ref == nullptr && bitmap_drawable != nullptr) {
+          bitmap_ref = ViewRef(bitmap_drawable, "mBitmap");
         }
+        bool image_payload_emitted = false;
         if (bitmap_ref != nullptr) {
           VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
           VArray* encoded = reinterpret_cast<VArray*>(ViewRef(bitmap, "mEncodedBytes"));
@@ -1617,9 +1660,33 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             bytes.reserve(static_cast<size_t>(encoded->length));
             for (int32_t i = 0; i < encoded->length; i++) bytes.push_back(ArrayU8(encoded, i));
             add(kPropImageBytes, PropValue::Bytes(std::move(bytes)));
+            image_payload_emitted = true;
           } else {
             std::vector<uint8_t> pixels = EncodeBitmapPixels(bitmap_ref);
-            if (!pixels.empty()) add(kPropImagePixels, PropValue::Bytes(std::move(pixels)));
+            if (!pixels.empty()) {
+              add(kPropImagePixels, PropValue::Bytes(std::move(pixels)));
+              image_payload_emitted = true;
+            }
+          }
+        }
+        if (!image_payload_emitted && image_res != 0) {
+          std::vector<uint8_t> image_bytes;
+          if (LoadImageResourceBytes(state, static_cast<uint32_t>(image_res), &image_bytes)) {
+            // XML 资源字节交给宿主 drawableLoader（kPropImageResource）装载；
+            // 只对真实编码位图下发 kPropImageBytes，避免宿主 decode 失败标错。
+            const bool raster = image_bytes.size() >= 4 &&
+                ((image_bytes[0] == 0x89 && image_bytes[1] == 'P' &&
+                  image_bytes[2] == 'N' && image_bytes[3] == 'G') ||
+                 (image_bytes[0] == 0xff && image_bytes[1] == 0xd8) ||
+                 (image_bytes[0] == 'G' && image_bytes[1] == 'I' &&
+                  image_bytes[2] == 'F') ||
+                 (image_bytes[0] == 'B' && image_bytes[1] == 'M') ||
+                 (image_bytes.size() >= 12 && image_bytes[0] == 'R' &&
+                  image_bytes[1] == 'I' && image_bytes[2] == 'F' &&
+                  image_bytes[3] == 'F'));
+            if (raster) {
+              add(kPropImageBytes, PropValue::Bytes(std::move(image_bytes)));
+            }
           }
         }
         bool surface_view = FindField(view->klass, "mSurface") != nullptr;
@@ -1767,7 +1834,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         add(kPropViewInputType, PropValue::Int(ViewI(view, "mInputType")));
         add(kPropMaxLines, PropValue::Int(ViewI(view, "mMaxLines")));
-        add(kPropEllipsize, PropValue::Int(EnumOrdinal(ViewRef(view, "mEllipsize"))));
+        if (ObjHeader* ellipsize = ViewRef(view, "mEllipsize")) {
+          add(kPropEllipsize, PropValue::Int(EnumOrdinal(ellipsize)));
+        }
         // DrawerLayout 开合态（宿主真 androidx DrawerLayout 按此状态开合；
         // 宿主手势开合经 nativeDispatchViewDrawer 反向回灌 guest）。
         if (FindField(view->klass, "mDrawerOpen") != nullptr) {
@@ -1876,8 +1945,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
     type.value = PropValue::Int(static_cast<int32_t>(window.window_type));
     snap.nodes[node_index].props.push_back(std::move(type));
   };
-  walk(content_view, kNoObject, 0);
-  attach_window_props(0, content_view);
+  if (content_view != nullptr) {
+    walk(content_view, kNoObject, 0);
+    attach_window_props(0, content_view);
+  }
   // Dialog / PopupWindow 窗口根：guest 侧登记的叠加内容树（Dialog 对象不出
   // guest；宿主只看到视图根 + kPropWindowDim/kPropWindowPopupToken）。逻辑
   // 窗口布局在 walk 前由 VM 完成。
@@ -1940,13 +2011,14 @@ void ResetUiBridgeProtocol() {
 
 bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_t height,
                     dexvm::render::RenderOutput* output) {
-  if (state == nullptr || content_view == nullptr || output == nullptr) return false;
+  if (state == nullptr || output == nullptr) return false;
   ViewSnapshot snap = BuildSnapshotFromGuest(*state, content_view);
 #if defined(__ANDROID__)
   if (ViewTreeLoggingEnabled()) {
   __android_log_print(ANDROID_LOG_INFO, "DexVmViewTree", "present root=%s nodes=%zu",
-                      content_view->klass != nullptr ? content_view->klass->descriptor.c_str()
-                                                     : "?",
+                      content_view != nullptr && content_view->klass != nullptr
+                          ? content_view->klass->descriptor.c_str()
+                          : "(dialog-only)",
                       snap.nodes().size());
   // TEMP DIAG: 节点树明细（首帧/快照结构分析；事后移除）。
   for (size_t i = 0; i < snap.nodes().size(); i++) {
@@ -1962,7 +2034,8 @@ bool ExportViewTree(VMState* state, VObject* content_view, int32_t width, int32_
 bool ExportViewTreeFromSnapshot(VMState* state, VObject* content_view, int32_t width,
                                int32_t height, dexvm::render::RenderOutput* output,
                                const ViewSnapshot& snap) {
-  if (state == nullptr || content_view == nullptr || output == nullptr) return false;
+  (void)content_view;
+  if (state == nullptr || output == nullptr) return false;
   if (snap.nodes().empty()) return false;
   // Product path: Guest traversal -> class-agnostic Scene -> full/patch.
   dexvm::render::SceneFrame scene = BuildSceneFrame(snap, width, height);

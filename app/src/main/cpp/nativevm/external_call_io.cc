@@ -3,7 +3,18 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <atomic>
 #endif
+
+
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+namespace {
+struct GuestBlockSafeScope {
+  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+};
+}
 
 namespace dexvm::nativevm {
 
@@ -18,8 +29,8 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       name == "lseek64" ||
       name == "readv" || name == "writev" || name == "preadv" ||
       name == "pwritev" || name == "preadv2" || name == "pwritev2" ||
-      name == "copy_file_range" || name == "pread" || name == "pwrite" ||
-      name == "pwrite64" ||
+      name == "copy_file_range" || name == "pread" || name == "pread64" ||
+      name == "pwrite" || name == "pwrite64" ||
       name == "fstat" || name == "fstat64" || name == "mmap" ||
       name == "mmap64" ||
       name == "munmap" || name == "mprotect" || name == "msync" ||
@@ -57,7 +68,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       number = syscall_numbers::kClose;
     if (name == "lseek" || name == "lseek64")
       number = syscall_numbers::kLseek;
-    if (name == "pread")
+    if (name == "pread" || name == "pread64")
       number = syscall_numbers::kPread;
     if (name == "pwrite" || name == "pwrite64")
       number = syscall_numbers::kPwrite;
@@ -86,6 +97,8 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     }
     if (name == "munmap")
       number = syscall_numbers::kMunmap;
+    if (name == "mremap")
+      number = syscall_numbers::kMremap;
     if (name == "mprotect")
       number = syscall_numbers::kMprotect;
     if (name == "msync")
@@ -209,9 +222,9 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
         cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
     return finish(dispatch_syscall(syscall_numbers::kOpenAt2, arguments, true));
   }
-  if (name == "openat" || name == "fstatat" || name == "faccessat" ||
-      name == "readlinkat" || name == "mkdirat" || name == "unlinkat" ||
-      name == "getcwd" || name == "__getcwd_chk" ||
+  if (name == "openat" || name == "openat64" || name == "fstatat" ||
+      name == "faccessat" || name == "readlinkat" || name == "mkdirat" ||
+      name == "unlinkat" || name == "getcwd" || name == "__getcwd_chk" ||
       name == "__readlinkat_chk") {
     GuestSyscallDispatcher::Arguments arguments{};
     for (size_t index = 0; index < arguments.size(); ++index) {
@@ -353,10 +366,11 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     }
 #if defined(__ANDROID__)
     __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
-                        "pthread_create ok tid=%u routine=0x%llx arg=0x%llx",
+                        "pthread_create ok tid=%u routine=0x%llx arg=0x%llx module=%s",
                         thread->tid(),
                         static_cast<unsigned long long>(start_routine),
-                        static_cast<unsigned long long>(start_arg));
+                        static_cast<unsigned long long>(start_arg),
+                        owner.FindModulePathAt(start_routine).c_str());
 #endif
     if (attributes.detach_state != 0 &&
         threads_->Detach(thread->tid(), &create_error) != 0) {
@@ -370,6 +384,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
       return finish(set_result(static_cast<uint64_t>(ESRCH)));
     uint64_t joined_value = 0;
     std::string join_error;
+    GuestBlockSafeScope block_scope;
     const int result =
         threads_->Join(target->tid(), &joined_value, &join_error);
     const uint64_t result_out = cpu.ReadX(1);

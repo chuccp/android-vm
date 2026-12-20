@@ -66,4 +66,39 @@ public class SparseBooleanArray implements Cloneable {
     }
     public boolean containsKey(int key) { return ContainerHelpers.binarySearch(mKeys, mSize, key) >= 0; }
     public boolean isEmpty() { return mSize == 0; }
+
+    /** AOSP SparseBooleanArray.append(int, boolean)：键严格递增时尾部追加，否则按 put 覆盖。 */
+    public void append(int key, boolean value) {
+        if (mSize != 0 && key <= mKeys[mSize - 1]) {
+            put(key, value);
+            return;
+        }
+        if (mSize >= mKeys.length) {
+            int n = Math.max(mSize + 1, mKeys.length * 2);
+            int[] nk = new int[n];
+            boolean[] nv = new boolean[n];
+            System.arraycopy(mKeys, 0, nk, 0, mSize);
+            System.arraycopy(mValues, 0, nv, 0, mSize);
+            mKeys = nk;
+            mValues = nv;
+        }
+        mKeys[mSize] = key;
+        mValues[mSize] = value;
+        mSize++;
+    }
+
+    @Override
+    public String toString() {
+        if (mSize <= 0) return "{}";
+        StringBuilder buffer = new StringBuilder(mSize * 28);
+        buffer.append('{');
+        for (int i = 0; i < mSize; i++) {
+            if (i > 0) buffer.append(", ");
+            buffer.append(keyAt(i));
+            buffer.append('=');
+            buffer.append(valueAt(i));
+        }
+        buffer.append('}');
+        return buffer.toString();
+    }
 }

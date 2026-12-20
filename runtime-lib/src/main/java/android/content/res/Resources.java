@@ -2,6 +2,9 @@ package android.content.res;
 
 import android.content.VmContext;
 import android.util.DisplayMetrics;
+import android.graphics.drawable.Drawable;
+import android.util.TypedValue;
+import java.io.InputStream;
 
 /** Guest resource surface with host-independent defaults. */
 public class Resources {
@@ -9,10 +12,19 @@ public class Resources {
     // active APK path and package name. Keep these first in the object layout.
     private String mApkPath;
     private String mPackageName;
-    private final DisplayMetrics mDisplayMetrics = new DisplayMetrics();
+    private DisplayMetrics mDisplayMetrics = new DisplayMetrics();
     private Configuration mConfiguration = new Configuration();
 
     public Resources() {
+    }
+
+    public Resources(android.content.res.AssetManager assets, DisplayMetrics metrics,
+                     Configuration config) {
+        if (metrics != null) mDisplayMetrics = metrics;
+        if (config != null) mConfiguration = config;
+    }
+
+    public Resources(ClassLoader classLoader) {
     }
 
     public DisplayMetrics getDisplayMetrics() {
@@ -52,6 +64,22 @@ public class Resources {
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
         return configuration;
+    }
+
+    public Drawable getDrawable(int id) {
+        return null;
+    }
+
+    public Drawable getDrawable(int id, Theme theme) {
+        return getDrawable(id);
+    }
+
+    public InputStream openRawResource(int id) {
+        return null;
+    }
+
+    public InputStream openRawResource(int id, TypedValue value) {
+        return openRawResource(id);
     }
 
     public float getDimension(int id) {

@@ -370,8 +370,6 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
 #if defined(__ANDROID__)
       {
         const A64ThreadContext& c = cpu.context();
-        std::string tr = NativeBlockTraceString();
-        const char* tail = tr.size() > 600 ? tr.c_str() + tr.size() - 600 : tr.c_str();
         char fbuf[512]; int fpos = 0;
         uint64_t fp = c.x[29];
         for (int fi = 0; fi < 8 && fp >= 16; ++fi) {
@@ -383,14 +381,13 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
         }
         __android_log_print(ANDROID_LOG_ERROR, "DexVmFault", "frames:%s", fbuf);
         __android_log_print(ANDROID_LOG_ERROR, "DexVmFault",
-            "unhandled kind=%d pc=%llx sp=%llx lr=%llx x0=%llx x1=%llx x2=%llx x8=%llx x19=%llx x20=%llx x29=%llx x30=%llx active_meta=%p trace=%s",
+            "unhandled kind=%d pc=%llx sp=%llx lr=%llx x0=%llx x1=%llx x2=%llx x8=%llx x19=%llx x20=%llx x29=%llx x30=%llx active_meta=%p",
             (int)kind, (unsigned long long)c.pc, (unsigned long long)c.sp,
             (unsigned long long)c.x[30], (unsigned long long)c.x[0],
             (unsigned long long)c.x[1], (unsigned long long)c.x[2],
             (unsigned long long)c.x[8], (unsigned long long)c.x[19],
             (unsigned long long)c.x[20], (unsigned long long)c.x[29],
-            (unsigned long long)c.x[30], (const void*)c.active_jit_meta,
-            tail);
+            (unsigned long long)c.x[30], (const void*)c.active_jit_meta);
       }
 #endif
       if (error != nullptr) {
@@ -403,6 +400,16 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
       return false;
     }
     const ThreadState& state = StateFor(current);
+    if (signal_number == 11 && state.signal_depth == 0) {
+      const A64ThreadContext& c = cpu.context();
+      __android_log_print(ANDROID_LOG_INFO, "DexVmGuestFaultDeliver",
+                          "sig=11 pc=0x%llx lr=0x%llx addr=0x%llx handler=0x%llx tid=%d",
+                          (unsigned long long)c.pc,
+                          (unsigned long long)c.x[30],
+                          (unsigned long long)cpu.FaultAddress(),
+                          (unsigned long long)action->second.handler,
+                          gettid());
+    }
     if (state.signal_depth > 0 ||
         (state.blocked & SignalBit(signal_number)) != 0) {
       if (error != nullptr) {

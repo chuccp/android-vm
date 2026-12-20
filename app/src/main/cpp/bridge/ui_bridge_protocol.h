@@ -171,6 +171,9 @@ enum PropKey : uint16_t {
   kPropImageTint = 102,         // kInt — ImageView image tint ARGB (android:tint / setColorFilter)
   kPropScrollAxisHint = 103,    // kInt — 0 none / 1 horizontal / 2 vertical（按 guest 类继承链判定，
                                 //        覆盖 ZHTabLayout 等继承 HorizontalScrollView 的自定义容器）
+  kPropCompoundDrawables = 104, // kBytes — TextView compound drawables:
+                                //         6 x i32 [start, top, end, bottom, padding, tint]
+  kPropCustomFont = 105,        // kString — 自定义字体文件绝对路径（Typeface.mFontFile）
 };
 
 struct PropValue {

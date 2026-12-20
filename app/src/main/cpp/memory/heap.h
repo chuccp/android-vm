@@ -73,7 +73,7 @@ class Heap {
   //
   // 刚分配出的块尚未交给调用方，本轮清扫看不到它，触发前必须先 Pin。
   static constexpr size_t kMinProactiveGcBytes = 8u << 20;  // 8MB 以下不主动 GC
-  static constexpr size_t kProactiveGcGrowthPercent = 50;   // 允许上次 GC 后再涨 50%
+  static constexpr size_t kProactiveGcGrowthPercent = 100;  // 允许上次 GC 后再涨 100%（STW 标记清扫下批量回收）
 
   // GC 钉住根（ART pre-allocated OOM 等）：Sweep 恒保留；gc.cc 标记传递闭包入口。
   void Pin(void* obj);
@@ -144,12 +144,18 @@ class Heap {
 
   // 以下接口要求调用方已持有 GcExclusiveLock；内部不再取锁。
   bool IsHeapStartLocked(const void* p) const;
+  inline __attribute__((always_inline)) bool IsHeapStartLockedFast(const void* p) const;
   uint32_t ObjectIdentityLocked(const void* p) const;
   PtrShape ClassifyPtrLocked(const void* p, const void** owner, size_t* owner_off) const;
   void ForEachAllocatedLocked(void (*fn)(void* obj, void* arg), void* arg) const;
   void SweepLocked(const std::vector<void*>& live);
   std::vector<void*> PinnedLocked() const;
   size_t bytes_allocated_locked() const;
+  size_t live_count_locked() const { return alloc_count_; }
+  size_t AllocationSizeLocked(const void* p) const {
+    const AllocationEntry* e = FindAllocationLocked(p);
+    return e != nullptr ? e->size : 0;
+  }
   void NoteGcRunLocked(size_t freed_bytes);
 
  private:
@@ -220,6 +226,37 @@ class Heap {
   size_t NextGcWatermarkLocked(size_t used) const;
 };
 
+
+inline __attribute__((always_inline)) bool Heap::IsHeapStartLockedFast(const void* p) const {
+  if (p == nullptr) return false;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if ((addr & (16u - 1)) != 0) return false;
+  const Region* bucketed =
+      region_buckets_[(addr >> 20) & (kRegionBucketCount - 1)].load(std::memory_order_acquire);
+  if (__builtin_expect(bucketed != nullptr, 1)) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(bucketed->base);
+    if (__builtin_expect(addr >= base && addr < base + bucketed->size, 1)) {
+      const uint64_t* starts = reinterpret_cast<const uint64_t*>(bucketed->starts);
+      if (starts == nullptr) return false;
+      const size_t idx = (addr - base) / 16u;
+      const uint64_t word =
+          reinterpret_cast<const std::atomic<uint64_t>*>(starts)[idx >> 6].load(
+              std::memory_order_relaxed);
+      return (word & (1ull << (idx & 63))) != 0;
+    }
+  }
+  const size_t count = published_region_count_.load(std::memory_order_acquire);
+  for (size_t i = count; i > 0;) {
+    const Region& r = regions_[--i];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    if (addr < base || addr >= base + r.size) continue;
+    if (r.starts == nullptr) return false;
+    const size_t idx = (addr - base) / 16u;
+    const uint64_t word = r.starts[idx >> 6].load(std::memory_order_relaxed);
+    return (word & (1ull << (idx & 63))) != 0;
+  }
+  return false;
+}
 
 inline __attribute__((always_inline)) bool Heap::IsHeapStart(const void* p) const {
   if (p == nullptr) return false;

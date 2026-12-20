@@ -40,6 +40,7 @@ public final class MessageQueue {
             message.next = mMessages;
             mMessages = message;
             notifyAll();
+            VmLooper.wake();
             return true;
         }
 
@@ -50,6 +51,7 @@ public final class MessageQueue {
         message.next = previous.next;
         previous.next = message;
         notifyAll();
+        VmLooper.wake();
         return true;
     }
 

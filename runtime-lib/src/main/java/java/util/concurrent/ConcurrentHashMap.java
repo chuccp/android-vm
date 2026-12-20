@@ -269,4 +269,21 @@ public class ConcurrentHashMap<K, V>
             entry.setValue(fn.apply(entry.getKey(), entry.getValue()));
         }
     }
+
+    public static class KeySetView<K, V> extends java.util.AbstractSet<K> {
+        private final HashSet<K> keys = new HashSet<K>();
+
+        public KeySetView() {}
+
+        @Override public java.util.Iterator<K> iterator() { return keys.iterator(); }
+        @Override public int size() { return keys.size(); }
+        @Override public boolean add(K k) { return keys.add(k); }
+        @Override public boolean remove(Object o) { return keys.remove(o); }
+        @Override public boolean contains(Object o) { return keys.contains(o); }
+        @Override public void clear() { keys.clear(); }
+    }
+
+    public static <K> KeySetView<K, Boolean> newKeySet() {
+        return new KeySetView<K, Boolean>();
+    }
 }

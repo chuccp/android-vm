@@ -29,6 +29,7 @@ import java.io.DataOutputStream;
 public final class SkiaPathBridge {
     private static final int OP_BOOLEAN = 1;
     private static final int OP_RASTERIZE = 2;
+    private static final int OP_DECODE_IMAGE = 3;
     private static boolean sStarted;
     private static boolean sLoggedBoolean;
     private static boolean sLoggedRaster;
@@ -68,6 +69,51 @@ public final class SkiaPathBridge {
         try {
             DataInputStream input = new DataInputStream(new ByteArrayInputStream(request));
             int op = input.readUnsignedByte();
+            if (op == OP_DECODE_IMAGE) {
+                int sample = input.readInt();
+                int justBounds = input.readInt();
+                int length = input.readInt();
+                if (length < 0 || length > 64_000_000) {
+                    throw new IllegalArgumentException("bad image length");
+                }
+                byte[] data = new byte[length];
+                input.readFully(data);
+                android.graphics.BitmapFactory.Options opts =
+                        new android.graphics.BitmapFactory.Options();
+                opts.inSampleSize = Math.max(1, sample);
+                opts.inJustDecodeBounds = justBounds != 0;
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                Bitmap decoded = android.graphics.BitmapFactory.decodeByteArray(
+                        data, 0, length, opts);
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                    response.writeByte(0);
+                    response.writeInt(0);
+                    response.writeInt(0);
+                    response.writeInt(0);
+                    response.writeInt(0);
+                    response.writeInt(0);
+                    return output.toByteArray();
+                }
+                response.writeByte(1);
+                response.writeInt(opts.outWidth);
+                response.writeInt(opts.outHeight);
+                if (justBounds != 0 || decoded == null) {
+                    response.writeInt(0);
+                    response.writeInt(0);
+                    response.writeInt(0);
+                } else {
+                    int w = decoded.getWidth();
+                    int h = decoded.getHeight();
+                    int[] pixels = new int[w * h];
+                    decoded.getPixels(pixels, 0, w, 0, 0, w, h);
+                    response.writeInt(w);
+                    response.writeInt(h);
+                    response.writeInt(pixels.length);
+                    for (int pixel : pixels) response.writeInt(pixel);
+                    decoded.recycle();
+                }
+                return output.toByteArray();
+            }
             float[] pathA = readFloats(input);
             int fillA = input.readInt();
             if (op == OP_BOOLEAN) {

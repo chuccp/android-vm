@@ -306,7 +306,7 @@ public class Matrix {
         }
     }
 
-    public void mapRect(RectF dst, RectF src) {
+    public boolean mapRect(RectF dst, RectF src) {
         if (dst == null || src == null) {
             throw new NullPointerException("dst/src == null");
         }
@@ -317,10 +317,12 @@ public class Matrix {
                 Math.min(Math.min(pts[1], pts[3]), Math.min(pts[5], pts[7])),
                 Math.max(Math.max(pts[0], pts[2]), Math.max(pts[4], pts[6])),
                 Math.max(Math.max(pts[1], pts[3]), Math.max(pts[5], pts[7])));
+        return !dst.isEmpty();
     }
 
-    public void mapRect(RectF rect) {
-        if (rect != null) mapRect(rect, rect);
+    public boolean mapRect(RectF rect) {
+        if (rect == null) return false;
+        return mapRect(rect, rect);
     }
 
     public float mapRadius(float radius) {

@@ -27,10 +27,13 @@ bool MonitorExitImpl(VMState& state, ObjHeader* obj);
 Value ObjNotify(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ObjNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value RefQueueRemoveBlocking(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok);
 void SetGuestRunBudgetMs(long long ms);
 Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void DumpJavaStackForDiag(const char* tag);
+void DumpAllGuestThreadStacksForDiag(const char* tag);
 Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -75,5 +78,9 @@ Value VmUnpark(VMState& state, VObject* self, const Value* args, size_t n, bool*
 // Takes and clears the current GuestTask interrupt flag. Used by low-level
 // blocking facade waits that cannot consume the Java Thread helper directly.
 bool VmTakeCurrentInterrupted();
+
+// GC 根扫描：记录当前宿主线程的活跃栈顶（仅扫描 [sp, stack_high)，
+// 对齐 ART 只扫描活跃栈帧而非整条 4MB OS 栈）。仅在进入安全点/阻塞前调用。
+void RecordCurrentGuestStackTopForGc();
 
 }  // namespace dexvm::runtime

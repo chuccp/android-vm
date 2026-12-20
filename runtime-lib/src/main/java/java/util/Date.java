@@ -74,4 +74,8 @@ public class Date {
             }
         }
     }
+
+    public java.time.Instant toInstant() {
+        return java.time.Instant.ofEpochMilli(getTime());
+    }
 }

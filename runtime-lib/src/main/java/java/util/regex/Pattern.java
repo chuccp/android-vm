@@ -33,10 +33,11 @@ public final class Pattern {
         try {
             impl = com.google.re2j.Pattern.compile(source, translatedFlags);
         } catch (com.google.re2j.PatternSyntaxException first) {
-            // re2j 不认 Java 的 POSIX 字符类（\p{Digit}/\p{XDigit} 等，
-            // Kotlin toFloatOrNull 的 float regex 即此类）。按语义翻译后重试；
-            // 翻译不了仍按原异常抛出。
-            String translated = translateJavaCharacterClasses(source);
+            // re2j 不支持 Java 的占有量词（?+/++/*+/{m,n}+）与部分 POSIX
+            // 字符类（\p{Digit}/\p{XDigit} 等，Kotlin toFloatOrNull 的 float
+            // regex 即此类）。按语义翻译后重试；仍失败则抛原异常。
+            String translated = translateJavaPossessiveQuantifiers(source);
+            translated = translateJavaCharacterClasses(translated);
             if (translated.equals(source)) {
                 throw new PatternSyntaxException(
                     first.getDescription(), first.getPattern(), first.getIndex());
@@ -111,6 +112,88 @@ public final class Pattern {
 
     Map<String, Integer> namedGroups() {
         return implementation.namedGroups();
+    }
+
+    /**
+     * Java 占有量词 -> re2j 可编译形态：去掉紧跟量词后的 '+'（?+、*+、++、
+     * {m,n}+）。RE2 无回溯，贪婪/占有在匹配语言上通常一致（常见于
+     * GMS regex 如 {@code \|ID\|([^|]+)\|:?+(.*)}）。
+     */
+    private static String translateJavaPossessiveQuantifiers(String expression) {
+        StringBuilder out = new StringBuilder(expression.length());
+        boolean inClass = false;
+        boolean lastQuantifier = false;
+        int i = 0;
+        int len = expression.length();
+        while (i < len) {
+            char c = expression.charAt(i);
+            if (c == '\\' && i + 1 < len) {
+                out.append(c).append(expression.charAt(i + 1));
+                i += 2;
+                lastQuantifier = false;
+                continue;
+            }
+            if (inClass) {
+                out.append(c);
+                if (c == ']') inClass = false;
+                i++;
+                continue;
+            }
+            if (c == '[') {
+                inClass = true;
+                out.append(c);
+                i++;
+                lastQuantifier = false;
+                continue;
+            }
+            if (c == '+' && lastQuantifier) {
+                // 占有量词修饰符：丢弃
+                i++;
+                lastQuantifier = false;
+                continue;
+            }
+            if (c == '?') {
+                // '(?' 是分组构造前缀而非量词
+                boolean groupPrefix = out.length() > 0
+                        && out.charAt(out.length() - 1) == '(';
+                out.append(c);
+                i++;
+                lastQuantifier = !groupPrefix;
+                continue;
+            }
+            if (c == '*' || c == '+') {
+                out.append(c);
+                i++;
+                lastQuantifier = true;
+                continue;
+            }
+            if (c == '{') {
+                int close = expression.indexOf('}', i + 1);
+                if (close > i + 1) {
+                    boolean quant = true;
+                    boolean sawDigit = false;
+                    for (int k = i + 1; k < close; k++) {
+                        char d = expression.charAt(k);
+                        if (d >= '0' && d <= '9') {
+                            sawDigit = true;
+                        } else if (d != ',') {
+                            quant = false;
+                            break;
+                        }
+                    }
+                    if (quant && sawDigit) {
+                        out.append(expression, i, close + 1);
+                        i = close + 1;
+                        lastQuantifier = true;
+                        continue;
+                    }
+                }
+            }
+            out.append(c);
+            i++;
+            lastQuantifier = false;
+        }
+        return out.toString();
     }
 
     /**

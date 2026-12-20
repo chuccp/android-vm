@@ -319,6 +319,28 @@ public class ThreadPoolExecutor implements ExecutorService {
         notifyAll();
     }
 
+    public synchronized void setKeepAliveTime(long time, TimeUnit unit) {
+        if (time < 0 || unit == null) {
+            throw new IllegalArgumentException("invalid keep alive time");
+        }
+        keepAliveMillis = unit.toMillis(time);
+        notifyAll();
+    }
+
+    public synchronized long getKeepAliveTime(TimeUnit unit) {
+        if (unit == null) throw new NullPointerException("unit");
+        return unit.convert(keepAliveMillis, TimeUnit.MILLISECONDS);
+    }
+
+    public synchronized void setThreadFactory(ThreadFactory factory) {
+        if (factory == null) throw new NullPointerException("threadFactory");
+        this.threadFactory = factory;
+    }
+
+    public synchronized ThreadFactory getThreadFactory() {
+        return threadFactory;
+    }
+
     public synchronized void allowCoreThreadTimeOut(boolean value) {
         allowCoreTimeout = value;
         notifyAll();
@@ -491,13 +513,15 @@ public class ThreadPoolExecutor implements ExecutorService {
                         task.run();
                     } catch (Throwable thrown) {
                         failure = thrown;
-                    } finally {
-                        synchronized (ThreadPoolExecutor.this) {
-                            activeCount--;
-                            completedTasks++;
-                            afterExecute(task, failure);
-                        }
                     }
+                    synchronized (ThreadPoolExecutor.this) {
+                        activeCount--;
+                        completedTasks++;
+                    }
+                    // JDK 语义：afterExecute 在释放执行器锁之后回调。旧实现把它
+                    // 放在 synchronized(this) 内，应用 afterExecute 回调再进入
+                    // 执行器/其他锁时与正在 execute() 的线程形成 ABBA 死锁。
+                    afterExecute(task, failure);
                 }
             } catch (InterruptedException interruption) {
                 if (!shutdown) {

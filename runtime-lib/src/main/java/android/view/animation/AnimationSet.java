@@ -1,5 +1,7 @@
 package android.view.animation;
 
+import android.content.Context;
+import android.util.AttributeSet;
 import android.view.View;
 
 import java.util.ArrayList;
@@ -8,7 +10,20 @@ import java.util.ArrayList;
 public class AnimationSet extends Animation {
     private final ArrayList<Animation> mAnimations = new ArrayList<Animation>();
 
+    private boolean mShareInterpolator = true;
+
     public AnimationSet() {
+    }
+
+    public AnimationSet(boolean shareInterpolator) {
+        mShareInterpolator = shareInterpolator;
+    }
+
+    public AnimationSet(Context context, AttributeSet attrs) {
+    }
+
+    public void setShareInterpolator(boolean shareInterpolator) {
+        mShareInterpolator = shareInterpolator;
     }
 
     public void addAnimation(Animation animation) {

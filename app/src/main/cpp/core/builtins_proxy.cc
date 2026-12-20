@@ -11,6 +11,7 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/builtins_reflect_internal.h"
 #include "core/interpreter.h"
+#include "core/session_data.h"
 #include "core/intrinsic.h"
 
 #include <array>
@@ -49,12 +50,18 @@ struct ProxyDispatchTarget {
   VMethod *iface_method = nullptr;
 };
 namespace {
-// 代理分发表（进程级共享；锁 = g_proxy_mu）：多 Carrier 下各线程共用同一份
-// 合成代理类登记（原先按线程分片 = 非主 Carrier 查不到已定义代理类）。
-std::mutex g_proxy_mu;
-std::vector<ProxyDispatchTarget>
-    g_proxy_dispatch[kProxyDispatchSlots];
-std::vector<std::pair<std::string, VClass *>> g_proxy_defined;
+// 每 VMState 独立代理分发表（合成 VClass/VMethod* 属于本会话 ClassLinker）。
+struct ProxySessionState {
+  std::mutex mu;
+  std::vector<ProxyDispatchTarget> dispatch[kProxyDispatchSlots];
+  std::vector<std::pair<std::string, VClass *>> defined;
+};
+inline ProxySessionState &ProxyState() {
+  return SessionData<ProxySessionState>();
+}
+#define g_proxy_mu (ProxyState().mu)
+#define g_proxy_dispatch (ProxyState().dispatch)
+#define g_proxy_defined (ProxyState().defined)
 
 VMethod *ProxyTargetFor(VClass *klass, size_t slot) {
   if (klass == nullptr || slot >= kProxyDispatchSlots)
@@ -208,6 +215,15 @@ Value ProxyInitHandler(VMState &state, VObject *self, const Value *args,
 }
 
 } // namespace
+// 会话收尾清空进程级代理登记：key 含会话内 loader/VClass 指针，下一会话
+// 堆/类元数据地址会复用，残留项会让 defineProxyClass0 返回上一会话已失效
+// 的 VClass*（表现为 Proxy.newProxyInstance 的 receiver 变成其他对象）。
+void ResetProxySessionCaches() {
+  std::lock_guard<std::mutex> lk(g_proxy_mu);
+  for (auto &slot : g_proxy_dispatch) slot.clear();
+  g_proxy_defined.clear();
+}
+
 Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
                    bool *ok) {
   (void)self;

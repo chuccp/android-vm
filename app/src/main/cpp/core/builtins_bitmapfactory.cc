@@ -1,6 +1,7 @@
 #include "core/builtins_api/bitmapfactory.h"
 
 #include "core/class_linker.h"
+#include "core/skia_path_worker.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -34,6 +35,46 @@ void SetIntArray(VArray* arr, int32_t index, int32_t value) {
   arr->store_raw(index, static_cast<uint32_t>(value));
 }
 
+VArray* BuildPixelArray(VMState& state, const std::vector<int32_t>& argb) {
+  if (state.linker == nullptr || argb.empty()) return nullptr;
+  VClass* int_array_class = state.linker->FindClass("[I");
+  if (int_array_class == nullptr) return nullptr;
+  VArray* pixels = state.linker->AllocArray(int_array_class, static_cast<int32_t>(argb.size()));
+  if (pixels == nullptr) return nullptr;
+  for (size_t i = 0; i < argb.size(); ++i) {
+    pixels->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(argb[i]));
+  }
+  return pixels;
+}
+
+// 主机平台编解码回落：NDK AImageDecoder 不支持的格式（如 HEIF/HEIC）交给
+// 宿主 android.graphics.BitmapFactory（与直装 Android 的 BitmapFactory 同源）。
+bool DecodeWithHostPlatform(VMState& state, const std::vector<uint8_t>& bytes,
+                            int sample, bool just_bounds, VArray* out_info,
+                            Value* out, bool* ok) {
+  int host_w = 0;
+  int host_h = 0;
+  std::vector<int32_t> host_pixels;
+  if (!RequestHostImageDecode(bytes, sample, just_bounds, &host_w, &host_h,
+                              &host_pixels, 8000)) {
+    return false;
+  }
+  if (host_w <= 0 || host_h <= 0) return false;
+  SetIntArray(out_info, 0, host_w);
+  SetIntArray(out_info, 1, host_h);
+  if (just_bounds) {
+    *out = Value{};
+    *ok = true;
+    return true;
+  }
+  if (host_pixels.empty()) return false;
+  VArray* pixels = BuildPixelArray(state, host_pixels);
+  if (pixels == nullptr) return false;
+  out->ref = reinterpret_cast<ObjHeader*>(pixels);
+  *ok = true;
+  return true;
+}
+
 } // namespace
 
 Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args, size_t n,
@@ -58,96 +99,90 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   if (!ReadByteArray(input, offset, length, &bytes)) return none;
 
 #if defined(__ANDROID__)
+  // 首选 NDK AImageDecoder（支持 JPEG/PNG/WebP/GIF/BMP 等）。
   AImageDecoder* decoder = nullptr;
-  if (AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) != 0 ||
-      decoder == nullptr) {
-    return none;
-  }
-
-  const AImageDecoderHeaderInfo* header = AImageDecoder_getHeaderInfo(decoder);
-  int32_t width = header != nullptr ? AImageDecoderHeaderInfo_getWidth(header) : 0;
-  int32_t height = header != nullptr ? AImageDecoderHeaderInfo_getHeight(header) : 0;
-  if (width <= 0 || height <= 0) {
-    AImageDecoder_delete(decoder);
-    return none;
-  }
-
-  if (just_bounds) {
-    SetIntArray(out_info, 0, width);
-    SetIntArray(out_info, 1, height);
-    AImageDecoder_delete(decoder);
-    return none;
-  }
-
-  const int32_t sample = std::max(1, requested_sample);
-  int32_t out_width = width;
-  int32_t out_height = height;
-  if (sample > 1) {
-    const int32_t target_width = std::max(1, width / sample);
-    const int32_t target_height = std::max(1, height / sample);
-    if (AImageDecoder_setTargetSize(decoder, target_width, target_height) == 0) {
-      // setTargetSize 后 getMinimumStride 是按目标尺寸计算的（如 inSampleSize=2
-      // 时 540*4=2160），而 HeaderInfo_getWidth 仍返回原始头尺寸；输出尺寸必须
-      // 用目标尺寸，否则 stride 校验会误拒（此前 WebP 广告 1080x2340 sample=2
-      // 被 stride reject 2160 w=1080 拦下导致创意不显示）。
-      out_width = target_width;
-      out_height = target_height;
+  bool a_decoder_ok = AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) == 0 &&
+                      decoder != nullptr;
+  if (a_decoder_ok) {
+    const AImageDecoderHeaderInfo* header = AImageDecoder_getHeaderInfo(decoder);
+    int32_t width = header != nullptr ? AImageDecoderHeaderInfo_getWidth(header) : 0;
+    int32_t height = header != nullptr ? AImageDecoderHeaderInfo_getHeight(header) : 0;
+    if (width <= 0 || height <= 0) {
+      AImageDecoder_delete(decoder);
+      a_decoder_ok = false;
+    } else if (just_bounds) {
+      SetIntArray(out_info, 0, width);
+      SetIntArray(out_info, 1, height);
+      AImageDecoder_delete(decoder);
+      return none;
+    } else {
+      const int32_t sample = std::max(1, requested_sample);
+      int32_t out_width = width;
+      int32_t out_height = height;
+      if (sample > 1) {
+        const int32_t target_width = std::max(1, width / sample);
+        const int32_t target_height = std::max(1, height / sample);
+        if (AImageDecoder_setTargetSize(decoder, target_width, target_height) == 0) {
+          out_width = target_width;
+          out_height = target_height;
+        }
+      }
+      if (out_width <= 0 || out_height <= 0 ||
+          static_cast<int64_t>(out_width) * out_height > 16'777'216) {
+        AImageDecoder_delete(decoder);
+        a_decoder_ok = false;
+      } else if (AImageDecoder_setAndroidBitmapFormat(
+                     decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) != 0) {
+        AImageDecoder_delete(decoder);
+        a_decoder_ok = false;
+      } else {
+        const size_t stride = AImageDecoder_getMinimumStride(decoder);
+        if (stride < static_cast<size_t>(out_width) * 4) {
+          AImageDecoder_delete(decoder);
+          a_decoder_ok = false;
+        } else {
+          const size_t bytes_in_pixels = stride * static_cast<size_t>(out_height);
+          std::vector<uint8_t> rgba(bytes_in_pixels);
+          if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) == 0) {
+            AImageDecoder_delete(decoder);
+            std::vector<int32_t> argb(static_cast<size_t>(out_width) * out_height);
+            for (int32_t y = 0; y < out_height; ++y) {
+              const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
+              for (int32_t x = 0; x < out_width; ++x) {
+                const uint8_t* pixel = row + static_cast<size_t>(x) * 4;
+                argb[static_cast<size_t>(y) * out_width + x] =
+                    (static_cast<int32_t>(pixel[3]) << 24) |
+                    (static_cast<int32_t>(pixel[0]) << 16) |
+                    (static_cast<int32_t>(pixel[1]) << 8) |
+                    static_cast<int32_t>(pixel[2]);
+              }
+            }
+            SetIntArray(out_info, 0, out_width);
+            SetIntArray(out_info, 1, out_height);
+            Value result{};
+            result.ref = reinterpret_cast<ObjHeader*>(BuildPixelArray(state, argb));
+            return result;
+          }
+          __android_log_print(ANDROID_LOG_WARN, "DexVmImage",
+                              "image decode failed size=%zu stride=%zu", rgba.size(), stride);
+          AImageDecoder_delete(decoder);
+          a_decoder_ok = false;
+        }
+      }
     }
   }
-
-  if (out_width <= 0 || out_height <= 0 ||
-      static_cast<int64_t>(out_width) * out_height > 16'777'216) {
-    AImageDecoder_delete(decoder);
-    return none;
-  }
-
-  if (AImageDecoder_setAndroidBitmapFormat(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) != 0) {
-    AImageDecoder_delete(decoder);
-    return none;
-  }
-
-  const size_t stride = AImageDecoder_getMinimumStride(decoder);
-  if (stride < static_cast<size_t>(out_width) * 4) {
-    AImageDecoder_delete(decoder);
-    return none;
-  }
-  const size_t bytes_in_pixels = stride * static_cast<size_t>(out_height);
-  std::vector<uint8_t> rgba(bytes_in_pixels);
-  if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) != 0) {
-    __android_log_print(ANDROID_LOG_WARN, "DexVmImage",
-                        "image decode failed size=%zu stride=%zu", rgba.size(), stride);
-    AImageDecoder_delete(decoder);
-    return none;
-  }
-  AImageDecoder_delete(decoder);
-
-  VClass* int_array_class = state.linker != nullptr ? state.linker->FindClass("[I") : nullptr;
-  if (int_array_class == nullptr) return none;
-  const int32_t pixel_count = out_width * out_height;
-  VArray* pixels = state.linker->AllocArray(int_array_class, pixel_count);
-  if (pixels == nullptr) return none;
-
-  for (int32_t y = 0; y < out_height; ++y) {
-    const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
-    for (int32_t x = 0; x < out_width; ++x) {
-      const uint8_t* pixel = row + static_cast<size_t>(x) * 4;
-      const int32_t argb = (static_cast<int32_t>(pixel[3]) << 24) |
-                           (static_cast<int32_t>(pixel[0]) << 16) |
-                           (static_cast<int32_t>(pixel[1]) << 8) |
-                           static_cast<int32_t>(pixel[2]);
-      const int32_t index = y * out_width + x;
-      pixels->store_raw(index, static_cast<uint32_t>(argb));
+  if (!a_decoder_ok) {
+    // AImageDecoder 无法识别（例如 image/heic）：桥接宿主平台 BitmapFactory。
+    Value fallback{};
+    if (DecodeWithHostPlatform(state, bytes, std::max(1, requested_sample),
+                               just_bounds, out_info, &fallback, ok)) {
+      return fallback;
     }
   }
-
-  SetIntArray(out_info, 0, out_width);
-  SetIntArray(out_info, 1, out_height);
-  Value result{};
-  result.ref = reinterpret_cast<ObjHeader*>(pixels);
-  return result;
 #else
-  return none;
+  (void)state;
 #endif
+  return none;
 }
 
 } // namespace dexvm::runtime

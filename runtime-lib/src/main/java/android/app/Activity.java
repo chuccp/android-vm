@@ -148,14 +148,29 @@ public class Activity extends ContextThemeWrapper {
     }
 
     public void setContentView(View view) {
-        mContentView = view;
+        // AOSP：Activity.setContentView(View) 委派给 Window（PhoneWindow 会
+        // installDecor 并把内容挂入 android.R.id.content 父容器）。
+        getWindow().setContentView(view);
+    }
+
+    public void setContentView(View view, ViewGroup.LayoutParams params) {
+        getWindow().setContentView(view, params);
     }
 
     public void setContentView(int layoutResId) {
         VmHostActivity.setContentView(this, layoutResId);
     }
 
+    public void addContentView(View view, ViewGroup.LayoutParams params) {
+        VmHostActivity.addContentView(this, view, params);
+    }
+
     public View findViewById(int id) {
+        Window window = getWindow();
+        if (window != null) {
+            View found = window.findViewById(id);
+            if (found != null) return found;
+        }
         return findById(mContentView, id);
     }
 
@@ -175,6 +190,16 @@ public class Activity extends ContextThemeWrapper {
         Window window = VmHostActivity.getWindow(this);
         mWindow = window;
         return window;
+    }
+
+    private android.window.OnBackInvokedDispatcher mBackInvokedDispatcher;
+
+    /** AOSP API 33+：Activity.getOnBackInvokedDispatcher 恒非空（委托窗口预测返回分发器）。 */
+    public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() {
+        if (mBackInvokedDispatcher == null) {
+            mBackInvokedDispatcher = new android.window.WindowOnBackInvokedDispatcher();
+        }
+        return mBackInvokedDispatcher;
     }
 
     public View getCurrentFocus() {
@@ -328,11 +353,41 @@ public class Activity extends ContextThemeWrapper {
         return null;
     }
 
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event == null) return false;
+        // AOSP Activity.dispatchKeyEvent 会先经 Window 向内容视图派发，未处理
+        // 时由 OnBackInvoked/onKeyUp 触发返回。宿主目前已把未处理的按键转发
+        // 给焦点 View；这里补齐 Activity 自身对 BACK 的默认兜底，保证没有
+        // 焦点 View/未注册 key listener 的页面（如空白容器 Activity）也能返回。
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                onKeyDown(KeyEvent.KEYCODE_BACK, event);
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                return onKeyUp(KeyEvent.KEYCODE_BACK, event);
+            }
+        }
+        return false;
+    }
+
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            // 与 AOSP Activity.onKeyDown 一致：BACK 按下消费，抬起时触发返回。
+            return true;
+        }
         return false;
     }
 
     public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (!mFinished) onBackPressed();
+            return true;
+        }
         return false;
+    }
+
+    public void onBackPressed() {
+        if (!mFinished) finish();
     }
 }

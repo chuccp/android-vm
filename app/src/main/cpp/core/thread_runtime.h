@@ -33,6 +33,13 @@ void GuestThreadLeaveInterpreter(ExecutionContext* ctx);
 void GuestSafepointPoll();
 // 全局取消/退出唤醒：把全部阻塞中的 guest 线程从等待里叫醒复查谓词。
 void GuestRuntimeNotifyAll();
+// 当前活跃 guest 会话的 VMState（未运行时 nullptr）。类链接回落调用 Java
+// loadClass 时必须有真实会话状态，不能构造栈上临时 VMState 在解释器里执行。
+VMState* CurrentSessionState();
+// 当前 guest 会话代次（每次 RunGuestMain/GuestRuntimeReset 单调递增）。
+uint64_t CurrentGuestSessionGeneration();
+// 当前 OS 线程绑定的 guest 线程/执行上下文是否属于给定 VM 会话且有效。
+bool GuestThreadContextMatches(VMState* state, ExecutionContext* ec);
 
 // 当前 guest 线程 OS 栈边界（StackOverflowError 预检）。
 bool CurrentGuestThreadStackBounds(uintptr_t* low, uintptr_t* high);
@@ -47,10 +54,25 @@ void* VmThreadCurrentHandle();
 void VmThreadWakeHandle(void* handle);
 bool VmThreadWaitExternal(void* handle, long long deadline_ms,
                           bool (*pred)(void*), void* arg);
+// 事件循环等待：阻塞在会话 eventfd/epoll 上，输入/消息入队/停止立即唤醒；
+// pred 成立返回 true，到 deadline（<=0 立即）或取消返回 false。
+bool VmThreadWaitEventLoop(void* handle, long long deadline_ms,
+                           bool (*pred)(void*), void* arg);
 long long VmThreadNowMs();
 
 // 收卷：主入口函数返回后不再等待残留非 daemon 线程（设备考生命周期链用）。
 void RequestGuestSessionStop();
+void RequestGuestSessionStopForState(VMState* state);
+
+// VM 内部多会话：非前台会话挂起/恢复（后台保留全部 guest 状态，线程在安全点/
+// 方法入口/事件循环等待处 park；切回前台后从原处继续，不冷启动）。
+void GuestSessionSuspend(VMState* state);
+void GuestSessionResume(VMState* state);
+bool GuestSessionIsSuspended(VMState* state);
+// 当前线程所属会话若已挂起则 park 直到恢复/停止（安全点/事件循环调用）。
+void GuestSessionMaybeSuspend(VMState& state);
+// 只唤醒某个会话阻塞中的线程（stop/suspend 唤醒；不影响其他 AppProcess）。
+void NotifySessionWaiting(VMState* state);
 
 // 非 Java 宿主线程（原生 pthread / 测试线程）临时接入 GC 根枚举与安全点：
 // 在当前 OS 线程建立轻量 guest 线程记录（不建立 Java Thread peer / JNIEnv）。
@@ -62,5 +84,17 @@ void VmThreadDetachCurrentForGc(void* handle);
 // JNIEnv + GuestThread 原生上下文）；返回不透明 handle（可为 nullptr）。
 void* GuestThreadAttachCurrentLazy(VMState* state);
 void GuestThreadDetachCurrentLazy(void* handle);
+
+// 进入 Java 代码（解释器调用 / JNI 回调）前保证当前 OS 线程有 guest 线程
+// 上下文：原生 pthread / 宿主线程首次回调 Java 时按需挂接，避免出现
+// g_current_ctx == nullptr 却执行 monitor/解释器（会破坏 GC 安全点与锁 owner）。
+// 该挂接是线程生命周期的；原生 guest pthread 退出时由 carrier 调用下面的
+// DetachLazyCurrentThread 清理。返回当前上下文句柄（可为 nullptr）。
+void* EnsureGuestThreadForJava(VMState* state);
+// 标记当前 OS 线程是否正处在 guest Java 调用栈内（懒挂接宿主线程会话收尾时
+// 需等它退出 Java，但不等待宿主线程本身退出）。
+void GuestThreadSetInGuest(bool in_guest);
+// 仅当当前 OS 线程是由 lazy 挂接建立的上下文时解除并释放（幂等）。
+void GuestThreadDetachLazyCurrentThread();
 
 }  // namespace dexvm::runtime

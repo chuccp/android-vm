@@ -5,7 +5,7 @@ public class ShortcutInfo {
     public CharSequence getShortLabel() { return null; }
     public CharSequence getLongLabel() { return null; }
 
-    public class Builder {
+    public static class Builder {
 
 
         public Builder(android.content.Context a0, java.lang.String a1) {

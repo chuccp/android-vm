@@ -57,6 +57,11 @@ public class NotificationManager {
         return true;
     }
 
+    /** AOSP API 23+：当前 posted 通知；只投影 VM 侧已发布且未取消的通知为空序列。 */
+    public android.service.notification.StatusBarNotification[] getActiveNotifications() {
+        return new android.service.notification.StatusBarNotification[0];
+    }
+
     public int getImportance() {
         return NotificationChannel.IMPORTANCE_DEFAULT;
     }

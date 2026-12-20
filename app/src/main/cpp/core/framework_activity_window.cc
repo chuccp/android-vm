@@ -273,6 +273,41 @@ Value CWAttachBaseContext(VMState& state, VObject* self, const Value* args, size
   return Value{};
 }
 
+// startActivity(Intent[, Bundle])：Context / ContextWrapper 的非 Activity 实例
+// （Application 等）在 AOSP 中同样通过 AMS 拉起目标 Activity；此前仅靠
+// api_stubs.inc 的 NoOp 补桩，导致 Application.startActivity 静默丢弃 Intent。
+Value CtxStartActivity(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 1) return Value{};
+  if (args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "intent == null");
+    *ok = false;
+    return Value{};
+  }
+  Value intent{};
+  intent.ref = args[0].ref;
+  return ActStartActivityImpl(state, self, &intent, 1, ok);
+}
+
+// startActivities(Intent[], Bundle)：按 FIFO 依次落到启动队列（同 AOSP
+// 逐条 startActivity 语义）。
+Value CtxStartActivities(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) return Value{};
+  VArray* arr = reinterpret_cast<VArray*>(args[0].ref);
+  for (int32_t i = 0; i < arr->length; ++i) {
+    Value elem{};
+    ObjHeader* item = nullptr;
+    std::memcpy(&item, arr->element(i), sizeof(item));
+    elem.ref = item;
+    if (elem.ref != nullptr) {
+      Value ret = ActStartActivityImpl(state, self, &elem, 1, ok);
+      if (!*ok) return ret;
+    }
+  }
+  return Value{};
+}
+
 // ---- android.app.Activity ----
 
 // attach(Context, ActivityThread, Instrumentation, Intent)：ActivityThread
@@ -360,6 +395,13 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
     return Value{};
   }
   SetRefField(self, win_f->offset, reinterpret_cast<ObjHeader*>(window));
+  // AOSP PhoneWindow(context, ...)：Window 的 context 是所属 Activity。
+  if (VField* ctx_f = FindInstanceField(window->klass, "mContext")) {
+    SetRefField(window, ctx_f->offset, reinterpret_cast<ObjHeader*>(self));
+  }
+  if (VField* cb_f = FindInstanceField(window->klass, "mCallback")) {
+    SetRefField(window, cb_f->offset, reinterpret_cast<ObjHeader*>(self));
+  }
   // AOSP Activity.attach：Window.setCallback(this)——Activity 即 Window.Callback
   NoteWindowOwner(state, window, self);
   // Guest 侧表只存裸指针，GC 不扫 C++ 容器；窗口对象必须钉住，否则键地址
@@ -635,14 +677,96 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
   return r;
 }
 
-// Window.findViewById(id)：decor 树优先；未命中回落 owner Activity 内容树
+// ViewGroup 子视图数量（内容容器是否已经承载 Fragment/子内容）。
+int ViewGroupChildCount(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return 0;
+  VField* f = FindInstanceField(view->klass, "mChildren");
+  if (f == nullptr) return 0;
+  VArray* arr = reinterpret_cast<VArray*>(GetRefField(view, f->offset));
+  return arr != nullptr ? static_cast<int>(arr->length) : 0;
+}
+
+// AOSP Activity 的内容根解析。Activity 可以不调用 setContentView，而由
+// FragmentManager 直接把 Fragment 视图 add 到窗口的 android.R.id.content
+// 容器（如拼多多登录页）；此时真实 Android 屏幕显示的就是该容器内容。
+// 本 VM 以 mContentView 作为桥接出画/生命周期判定的内容根，这里在字段为空时
+// 用窗口实际内容容器补齐（仅当容器已有子内容时，避免把空窗口误判为就绪）。
+VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
+  if (activity == nullptr) return nullptr;
+  VField* cv_f = FindInstanceField(activity->klass, "mContentView");
+  VObject* content =
+      cv_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(activity, cv_f->offset)) : nullptr;
+  if (content != nullptr) return content;
+  VField* win_f = FindInstanceField(activity->klass, "mWindow");
+  VObject* window =
+      win_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(activity, win_f->offset)) : nullptr;
+  if (window == nullptr) return nullptr;
+  auto cit = state.guest.content_by_window.find(reinterpret_cast<ObjHeader*>(window));
+  if (cit == state.guest.content_by_window.end() || cit->second == nullptr) {
+    // AOSP PhoneWindow.findViewById(android.R.id.content) -> getDecorView()：
+    // 按需安装 decor 与内容父容器。
+    bool dok = true;
+    Value decor = WindowGetDecorView(state, window, nullptr, 0, &dok);
+    (void)decor;
+    if (state.HasPendingException()) state.ClearException();
+    cit = state.guest.content_by_window.find(reinterpret_cast<ObjHeader*>(window));
+  }
+  VObject* container = cit != state.guest.content_by_window.end() ? cit->second : nullptr;
+  if (container == nullptr) return nullptr;
+  if (ViewGroupChildCount(container) <= 0) return nullptr;
+  if (cv_f != nullptr) {
+    SetRefField(activity, cv_f->offset, reinterpret_cast<ObjHeader*>(container));
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmWinDiag",
+                      "ResolveActivityContentView act=%p(%s) -> content container=%p(%s) children=%d",
+                      (void*)activity,
+                      activity->klass ? activity->klass->descriptor.c_str() : "?",
+                      (void*)container,
+                      container->klass ? container->klass->descriptor.c_str() : "?",
+                      ViewGroupChildCount(container));
+#endif
+  return container;
+}
+
+// Window.peekDecorView()：不创建 decor，只返回已安装的窗口 decor 视图
+// （AOSP Window.peekDecorView 语义）。无 owner Activity 的 Dialog 窗口在未建
+// decor 时沿用自身内容槽。FragmentActivity 等用 peekDecorView 判断窗口是否已附挂。
+Value WindowPeekDecorView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  auto it = state.guest.decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  if (it != state.guest.decor_by_window.end() && it->second != nullptr) {
+    r.ref = it->second;
+    return r;
+  }
+  if (WindowOwnerActivity(state, self) == nullptr) {
+    VObject* content = WindowSelfContentView(self);
+    if (content != nullptr) r.ref = content;
+  }
+  return r;
+}
+
+// Window.findViewById(id)：AOSP PhoneWindow.findViewById 会先确保 decor 已安装
+// （getDecorView），再从 decor 树查找；未命中回落 owner Activity 内容树
 // （AppCompat 在窗口内容父容器搬移完成后用新内容根查询的场景）。
 Value WindowFindViewById(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
   if (n < 1) return r;
   auto it = state.guest.decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
-  if (it != state.guest.decor_by_window.end()) {
+  if (it == state.guest.decor_by_window.end() || it->second == nullptr) {
+    // 关键 Android 语义：setContentView 之前也可查 android.R.id.content；
+    // 很多 FragmentManager 直接按该 id 找容器。PhoneWindow 会在此安装 decor。
+    bool dok = true;
+    Value decor = WindowGetDecorView(state, self, nullptr, 0, &dok);
+    (void)decor;
+    if (!dok && state.HasPendingException()) state.ClearException();
+    it = state.guest.decor_by_window.find(reinterpret_cast<ObjHeader*>(self));
+  }
+  if (it != state.guest.decor_by_window.end() && it->second != nullptr) {
     VObject* decor = it->second;
     Value found = ViewFindViewById(state, decor, args, 1, ok);
 #if defined(__ANDROID__)
@@ -692,12 +816,17 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
                         view->klass != nullptr ? view->klass->descriptor.c_str() : "?",
                         (void*)activity);
 #endif
-    SetActivityContentView(activity, view);
-    // AOSP PhoneWindow.setContentView(View)：新内容挂入 decor 的 content 容器
-    // （mContentParent）。AppCompat 在 createSubDecor 里已把该容器的 id 改成
-    // NO_ID、把真正的 android.R.id.content 挪到 subDecor 内的 ContentFrameLayout；
-    // 不同步挂回 decor 树的话，decor.findViewById(android.R.id.content) 会落空。
+    // AOSP PhoneWindow.setContentView(View)：先 installDecor（确保 content
+    // 容器存在），再把内容挂入 content 父容器。
     auto cit = state.guest.content_by_window.find(reinterpret_cast<ObjHeader*>(self));
+    if (cit == state.guest.content_by_window.end() || cit->second == nullptr) {
+      bool dok = true;
+      Value decor = WindowGetDecorView(state, self, nullptr, 0, &dok);
+      (void)decor;
+      if (state.HasPendingException()) state.ClearException();
+      cit = state.guest.content_by_window.find(reinterpret_cast<ObjHeader*>(self));
+    }
+    SetActivityContentView(activity, view);
     if (cit != state.guest.content_by_window.end() && cit->second != nullptr &&
         cit->second != view) {
       VGRemoveAllViews(state, cit->second, nullptr, 0, ok);
@@ -789,6 +918,20 @@ Value WindowSetCallback(VMState& state, VObject* self, const Value* args, size_t
     if (state.heap != nullptr) {
       state.heap->Pin(self);
       if (args[0].ref != nullptr) state.heap->Pin(args[0].ref);
+    }
+  }
+  return Value{};
+}
+
+// Resources(AssetManager, DisplayMetrics, Configuration) 构造面：保留传入的
+// Configuration（AOSP 构造后 Resources 持有该配置；资源表身份由宿主 seam
+// 注入的 mApkPath/mPackageName 决定，裸构造对象沿用空身份）。
+Value ResInitWithConfig(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  *ok = true;
+  if (self != nullptr && n >= 3 && args[2].ref != nullptr) {
+    if (VField* cfg_f = FindInstanceField(self->klass, "mConfiguration")) {
+      SetRefField(self, cfg_f->offset, args[2].ref);
     }
   }
   return Value{};
@@ -980,6 +1123,15 @@ Value VmHostActivitySetContentView(VMState& state, VObject*, const Value* args, 
   return ActSetContentViewInt(state, reinterpret_cast<VObject*>(args[0].ref), &layout, 1, ok);
 }
 
+Value VmHostActivityAddContentView(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  if (n < 3 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "activity == null");
+    *ok = false;
+    return Value{};
+  }
+  return ActAddContentView(state, reinterpret_cast<VObject*>(args[0].ref), args + 1, 2, ok);
+}
+
 Value VmHostActivityStartActivity(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) {
     state.ThrowNew("Ljava/lang/NullPointerException;", "activity/intent == null");
@@ -1010,7 +1162,14 @@ Value VmHostActivityFinish(VMState& state, VObject*, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  SetPendingActivityFinish(state, reinterpret_cast<VObject*>(args[0].ref));
+  VObject* activity = reinterpret_cast<VObject*>(args[0].ref);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_WARN, "DexVmActFinish", "finish %s",
+                      activity->klass != nullptr
+                          ? activity->klass->descriptor.c_str()
+                          : "?");
+#endif
+  SetPendingActivityFinish(state, activity);
   return Value{};
 }
 

@@ -135,6 +135,14 @@ public class ActivityManager {
     }
 
     /**
+     * AOSP ActivityManager.setProcessStateSummary(byte[])（API 28+）：
+     * 应用进程可向系统保存一段任意状态的摘要（崩溃恢复/诊断用）。VM 没有
+     * 系统服务侧进程记录，按无持久化语义接收并忽略，避免直接 NoSuchMethodError。
+     */
+    public void setProcessStateSummary(byte[] state) {
+    }
+
+    /**
      * AOSP getProcessesInErrorState：处于崩溃/ANR 状态的进程列表。
      *
      * <p>VM 内只有一个 guest 进程且无系统级错误状态表，返回空列表（不伪造条目）。
@@ -151,6 +159,14 @@ public class ActivityManager {
     public List<ApplicationExitInfo> getHistoricalProcessExitReasons(String packageName,
                                                                      int pid, int maxNum) {
         return new ArrayList<ApplicationExitInfo>();
+    }
+
+    /**
+     * AOSP getHistoricalProcessStartReasons(int)（API 34+）：进程启动原因历史。
+     * VM 不保留系统侧进程启动记录，返回空列表（不伪造条目）。
+     */
+    public List<ApplicationStartInfo> getHistoricalProcessStartReasons(int maxNum) {
+        return new ArrayList<ApplicationStartInfo>();
     }
 
     public void getMemoryInfo(MemoryInfo outInfo) {
@@ -322,5 +338,9 @@ public class ActivityManager {
                 return null;
             }
         }
+    }
+
+    public List<AppTask> getAppTasks() {
+        return new ArrayList<AppTask>();
     }
 }

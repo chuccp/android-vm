@@ -74,6 +74,7 @@ constexpr int kLinuxAtSymlinkNofollow = 0x100;
 constexpr int kLinuxAtSymlinkFollow = 0x400;
 constexpr int kLinuxAtEmptyPath = 0x1000;
 constexpr int kLinuxMapShared = 0x01;
+constexpr int kLinuxMapPrivate = 0x02;
 constexpr int kLinuxMapFixed = 0x10;
 constexpr int kLinuxMapAnonymous = 0x20;
 constexpr int kLinuxProtRead = 0x1;

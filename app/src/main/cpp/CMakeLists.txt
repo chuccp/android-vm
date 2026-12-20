@@ -89,6 +89,7 @@ add_library(dexvm_runtime STATIC
   core/interpreter.cc
   core/interpreter_diagnostics.cc
   core/execution_context.cc
+  core/session_data.cc
   core/exception.cc
   core/builtins.cc
   core/builtins_string.cc

@@ -145,6 +145,23 @@ public class Thread implements Runnable {
         return new Thread(true);
     }
 
+    // 原生线程首次回调 Java（JNI AttachCurrentThread / native->Java 回调）时
+    // 由 VM 建立独立的 Thread peer，避免共享主线程的 Thread 对象与 ThreadLocal。
+    private Thread(String name, long tid, boolean attachedNative) {
+        this.group = ThreadGroup.getSystemGroup();
+        this.name = name != null ? name : nextThreadName();
+        this.tid = tid;
+        this.priority = NORM_PRIORITY;
+        this.started = true;
+        this.daemon = attachedNative ? 1 : 0;
+        this.contextClassLoader = ClassLoader.getSystemClassLoader();
+        registerThread(this);
+    }
+
+    static Thread vmCreateAttachedThread(String name, long tid) {
+        return new Thread(name, tid, true);
+    }
+
     private static synchronized void registerThread(Thread thread) {
         Thread[] current = allThreads;
         Thread[] next = new Thread[current.length + 1];

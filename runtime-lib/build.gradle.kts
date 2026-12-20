@@ -95,6 +95,10 @@ val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
             "java.base=${guestJavaRoot.absolutePath}:${androidApiStubsJar.get().asFile.absolutePath}",
             "--add-reads",
             "java.base=ALL-UNNAMED",
+            // Prevent javac from implicitly compiling framework sources found in
+            // the patched module path and shadowing AGP's own debug classes with
+            // stale copies (e.g. ActivityThread).
+            "-implicit:none",
         ),
     )
 }

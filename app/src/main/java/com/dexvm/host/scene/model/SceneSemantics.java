@@ -2,7 +2,7 @@ package com.dexvm.host.scene.model;
 
 /** SCN1 v11 semantic constants shared by the codec and the host runtime. */
 public final class SceneSemantics {
-    public static final int VERSION = 11;
+    public static final int VERSION = 12;
 
     public static final int FLAG_VISIBLE = 1;
     public static final int FLAG_CLICKABLE = 1 << 1;
@@ -132,6 +132,7 @@ public final class SceneSemantics {
     public static final int PROPERTY_KEY_OVERLAY_TOKEN = 2;
     public static final int PROPERTY_KEY_HINT_TEXT = 3;
     public static final int PROPERTY_KEY_HINT_COLOR = 4;
+    public static final int PROPERTY_KEY_CUSTOM_FONT = 5;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

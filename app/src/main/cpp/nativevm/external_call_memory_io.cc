@@ -1,6 +1,6 @@
 // External ABI dispatch: DispatchMemoryAndStdio.
 #include "nativevm/external_call.h"
-#include <atomic>
+#include <sys/mman.h>
 
 namespace dexvm::nativevm {
 
@@ -50,6 +50,47 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     std::memmove(reinterpret_cast<void *>(destination),
                  reinterpret_cast<const void *>(source), count);
+    return finish(set_result(destination));
+  }
+  if (name == "__strncpy_chk2" || name == "__strncpy_chk" ||
+      name == "__strcpy_chk") {
+    const uint64_t destination = cpu.ReadX(0);
+    const uint64_t source = cpu.ReadX(1);
+    if (name == "__strcpy_chk") {
+      std::string value;
+      if (!ReadGuestCString(address_space_, source, 1u << 20, &value,
+                            error)) {
+        if (error != nullptr && error->empty())
+          *error = "nativevm: __strcpy_chk input fault";
+        return finish(false);
+      }
+      if (!writable(destination, value.size() + 1)) {
+        if (error != nullptr)
+          *error = "nativevm: __strcpy_chk output fault";
+        return finish(false);
+      }
+      address_space_.Write(destination, value.c_str(), value.size() + 1);
+      return finish(set_result(destination));
+    }
+    const uint64_t count = cpu.ReadX(2);
+    if (count == 0) return finish(set_result(destination));
+    if (count > (1u << 20) || !writable(destination, count)) {
+      if (error != nullptr)
+        *error = "nativevm: __strncpy_chk output fault";
+      return finish(false);
+    }
+    std::vector<char> output(static_cast<size_t>(count), '\0');
+    for (size_t index = 0; index < output.size(); ++index) {
+      uint8_t byte = 0;
+      if (!address_space_.ReadU8(source + index, &byte)) {
+        if (error != nullptr)
+          *error = "nativevm: __strncpy_chk input fault";
+        return finish(false);
+      }
+      output[index] = static_cast<char>(byte);
+      if (byte == 0) break;
+    }
+    address_space_.Write(destination, output.data(), output.size());
     return finish(set_result(destination));
   }
   if (name == "wmemcpy" || name == "wmemmove" || name == "wmemset") {
@@ -124,10 +165,23 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     int result = 0;
     if (name == "memcmp") {
       const uint64_t count = cpu.ReadX(2);
+      // C 标准允许 n==0 时指针不指向有效对象；memcmp(a,b,0) 必须直接返回 0，
+      // 不能做可读性检查。React Native 的 JNI_OnLoad 会以 count=0 调用。
+      if (count == 0) return finish(set_result(0));
       if (!address_space_.IsReadable(left, count) ||
           !address_space_.IsReadable(right, count)) {
-        if (error != nullptr)
-          *error = "nativevm: memcmp memory fault";
+        if (error != nullptr) {
+          char detail[192];
+          std::snprintf(detail, sizeof(detail),
+                        "nativevm: memcmp memory fault left=0x%llx right=0x%llx "
+                        "size=%llu lr=0x%llx sp=0x%llx",
+                        static_cast<unsigned long long>(left),
+                        static_cast<unsigned long long>(right),
+                        static_cast<unsigned long long>(count),
+                        static_cast<unsigned long long>(cpu.ReadX(30)),
+                        static_cast<unsigned long long>(cpu.context().sp));
+          *error = detail;
+        }
         return finish(false);
       }
       result = std::memcmp(reinterpret_cast<const void *>(left),
@@ -323,15 +377,16 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         *error = "nativevm: calloc overflow";
       return finish(false);
     }
-    return finish(set_result(owner.guest_heap_->Calloc(
-        static_cast<size_t>(count), static_cast<size_t>(size), error)));
+    const uint64_t result = owner.guest_heap_->Calloc(
+        static_cast<size_t>(count), static_cast<size_t>(size), error);
+    return finish(set_result(result));
   }
   if (name == "realloc") {
     const uint64_t old_address = cpu.ReadX(0);
     const uint64_t new_size = cpu.ReadX(1);
-    return finish(set_result(
-        owner.guest_heap_->Realloc(old_address, static_cast<size_t>(new_size),
-                                   error)));
+    const uint64_t result = owner.guest_heap_->Realloc(
+        old_address, static_cast<size_t>(new_size), error);
+    return finish(set_result(result));
   }
   if (name == "free") {
     owner.guest_heap_->Free(cpu.ReadX(0));
@@ -430,31 +485,31 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
   }
   if (name == "fdopen") {
-    const int fd = static_cast<int>(cpu.ReadX(0));
+    const uint64_t guest_fd = cpu.ReadX(0);
     const std::string mode = read_string(cpu.ReadX(1));
+    const GuestSyscallResult duplicate = syscalls_->DuplicateHostFd(guest_fd);
+    if (duplicate.error != 0) {
+      set_syscall_error(duplicate.error);
+      return finish(set_result(0));
+    }
+    // 取一个共享同一 open file description 的独立宿主 fd 交给 FILE*，
+    // 避免宿主 fdsan 把 guest 的 fd 操作误认为宿主自身 FILE* 的所有权冲突。
+    const int stream_fd = static_cast<int>(duplicate.value);
     errno = 0;
-    FILE *stream = ::fdopen(fd, mode.c_str());
+    FILE *stream = ::fdopen(stream_fd, mode.c_str());
     if (stream == nullptr) {
       const int saved_errno = errno == 0 ? EIO : errno;
+      ::close(stream_fd);
       set_syscall_error(saved_errno);
-      return finish(true);
+      return finish(set_result(0));
     }
+    auto file = std::make_unique<GuestFileState>();
+    file->fd = stream_fd;
+    file->stream = stream;
+    file->owned = true;
     std::lock_guard<std::mutex> lock(file_mutex_);
-    uint64_t handle = 0;
-    for (auto &entry : guest_files_) {
-      if (entry.second->fd == fd && entry.second->stream == nullptr) {
-        handle = entry.first;
-        entry.second->stream = stream;
-        break;
-      }
-    }
-    if (handle == 0) {
-      auto file = std::make_unique<GuestFileState>();
-      file->fd = fd;
-      file->stream = stream;
-      handle = next_file_handle_++;
-      guest_files_[handle] = std::move(file);
-    }
+    const uint64_t handle = next_file_handle_++;
+    guest_files_[handle] = std::move(file);
     return finish(set_result(handle));
   }
   if (name == "fgets") {
@@ -544,8 +599,13 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     int status = 0;
     if (!file->virtual_file && file->owned) {
-      status =
-          file->close_with_pclose ? ::pclose(file->stream) : ::close(file->fd);
+      if (file->close_with_pclose && file->stream != nullptr) {
+        status = ::pclose(file->stream);
+      } else if (file->stream != nullptr) {
+        status = ::fclose(file->stream);
+      } else {
+        status = ::close(file->fd);
+      }
     }
     std::lock_guard<std::mutex> lock(file_mutex_);
     guest_files_.erase(handle);
@@ -639,7 +699,9 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         file->fd >= 0 ? ::lseek(file->fd, 0, SEEK_CUR) : static_cast<off_t>(-1);
     return finish(set_result(static_cast<uint64_t>(position)));
   }
-  if (name == "fscanf" || name == "__isoc99_fscanf") {
+  if (name == "fscanf" || name == "__isoc99_fscanf" || name == "vfscanf" ||
+      name == "__isoc99_vfscanf") {
+    const bool from_va_list = name == "vfscanf" || name == "__isoc99_vfscanf";
     GuestFileState *file = guest_file(cpu.ReadX(0));
     if (file == nullptr)
       return finish(set_result(static_cast<uint64_t>(-1LL)));
@@ -694,7 +756,9 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
     GuestVarargReader arguments =
-        GuestVarargReader::FromRegisters(cpu, address_space_, 2);
+        from_va_list ? GuestVarargReader::FromVaList(cpu, address_space_,
+                                                     cpu.ReadX(2))
+                     : GuestVarargReader::FromRegisters(cpu, address_space_, 2);
     GuestScanOutput scanned = ScanGuestString(arguments, input, format);
     if (!scanned.ok) {
       if (error != nullptr && !scanned.error.empty()) *error = scanned.error;
@@ -747,6 +811,29 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "strerror") {
     return finish(set_result(AllocateGuestString(
         std::strerror(static_cast<int>(cpu.ReadX(0))), error)));
+  }
+  if (name == "strerror_r") {
+    const int errnum = static_cast<int>(cpu.ReadX(0));
+    const uint64_t buffer = cpu.ReadX(1);
+    const size_t capacity = static_cast<size_t>(cpu.ReadX(2));
+    if (buffer == 0 || capacity == 0) {
+      return finish(set_result(0));
+    }
+    const char* message = std::strerror(errnum);
+    std::string text = message != nullptr ? message : "Unknown error";
+    if (text.size() + 1 > capacity) text.resize(capacity - 1);
+    std::vector<uint8_t> storage(capacity, 0);
+    std::memcpy(storage.data(), text.data(), text.size());
+    if (!address_space_.IsWritable(buffer, capacity) ||
+        !address_space_.Write(buffer, storage.data(), capacity)) {
+      return finish(false);
+    }
+    return finish(set_result(buffer));
+  }
+  if (name == "freopen") {
+    // Guest FILE 由 nativevm 包装，暂不支持重绑定已有流的路径/模式；
+    // 返回空指针让调用方按标准失败路径处理。
+    return finish(set_result(0));
   }
   if (name == "strcasestr") {
     const std::string haystack = read_string(cpu.ReadX(0));
@@ -803,14 +890,21 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     return finish(set_result(start));
   }
-  if (name == "crc32" || name == "get_crc_table" || name == "inflate" ||
-      name == "inflateEnd" || name == "inflateInit2_") {
+  if (name == "crc32" || name == "adler32" || name == "get_crc_table" ||
+      name == "inflate" || name == "inflateReset" || name == "inflateEnd" ||
+      name == "inflateInit2_" || name == "deflateReset" || name == "deflateSetHeader") {
 #if defined(__ANDROID__)
     if (name == "crc32") {
       return finish(
           set_result(::crc32(static_cast<uLong>(cpu.ReadX(2)),
                              reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
                              static_cast<uInt>(cpu.ReadX(1)))));
+    }
+    if (name == "adler32") {
+      return finish(
+          set_result(::adler32(static_cast<uLong>(cpu.ReadX(2)),
+                               reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
+                               static_cast<uInt>(cpu.ReadX(1)))));
     }
     if (name == "get_crc_table") {
       if (crc_table_guest_ == 0) {
@@ -833,6 +927,19 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (name == "inflateEnd") {
       return finish(set_result(static_cast<uint64_t>(
           ::inflateEnd(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
+    }
+    if (name == "inflateReset") {
+      return finish(set_result(static_cast<uint64_t>(
+          ::inflateReset(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
+    }
+    if (name == "deflateReset") {
+      return finish(set_result(static_cast<uint64_t>(
+          ::deflateReset(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
+    }
+    if (name == "deflateSetHeader") {
+      return finish(set_result(static_cast<uint64_t>(
+          ::deflateSetHeader(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
+                             reinterpret_cast<gz_headerp>(cpu.ReadX(1))))));
     }
     return finish(set_result(static_cast<uint64_t>(
         ::inflate(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
@@ -1102,19 +1209,6 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   if (name == "snprintf" || name == "__snprintf_chk") {
     const uint64_t format_address =
         name == "snprintf" ? cpu.ReadX(2) : cpu.ReadX(4);
-    {
-      std::string fmtprobe = read_string(format_address);
-      std::string argprobe = read_string(cpu.ReadX(name == "snprintf" ? 3 : 5));
-      if (argprobe.rfind("assets/ZH-template/gx_explore", 0) == 0 ||
-          fmtprobe.rfind("assets/ZH-template/gx_explore", 0) == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
-                            "snprintf dst=%llx cap=%llu fmt=[%s] arg=[%s] lr=%llx",
-                            (unsigned long long)cpu.ReadX(0),
-                            (unsigned long long)cpu.ReadX(1), fmtprobe.c_str(),
-                            argprobe.c_str(),
-                            (unsigned long long)cpu.ReadX(30));
-      }
-    }
     const unsigned first_gp = name == "snprintf" ? 3 : 5;
     std::string formatted;
     uint64_t result = 0;

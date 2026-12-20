@@ -183,6 +183,10 @@ struct VClass : ObjHeader {
   // 多 Carrier 并发访问，interpreter.cc 按类地址条带加锁。上限 64 项，
   // 满则清空重建。
   std::vector<std::pair<const VMethod*, VMethod*>> dispatch_cache;
+  // GC 实例引用槽缓存（首次标记时沿 super_class 链预计算，避免每对象
+  // 重复遍历字段表 + 逐字段字符串类型判别）。
+  std::vector<uint32_t> gc_ref_field_offsets;
+  bool gc_ref_offsets_ready = false;
   bool IsAssignableFrom(VClass* other) const;  // this <- other 可赋值
 };
 

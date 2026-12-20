@@ -39,6 +39,10 @@ public final class SceneNode {
     public int textSpanResourceId;
     public int guestImageResource;
     public int guestBackgroundResource;
+    /** TextView compound drawables: [start, top, end, bottom] guest drawable res ids. */
+    public final int[] compoundDrawableSide = new int[4];
+    public int compoundDrawablePadding;
+    public int compoundDrawableTint;
     public int imageScaleType;
     public int inputType;
     public int backgroundTint;

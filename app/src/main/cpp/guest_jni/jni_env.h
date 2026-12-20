@@ -553,6 +553,7 @@ struct JavaVMExt : _JavaVM {
   std::vector<JNIEnvExt*> attached;  // 已挂接 Env（ThreadList）
   std::mutex attached_mu;
   NativeManager natives;          // SharedLibrary + RegisterNatives（docs 07 章）
+  dexvm::runtime::VMState* vmstate = nullptr;  // 所属会话（多 AppProcess 隔离）
 
   void Attach(JNIEnvExt* env);
   void Detach(JNIEnvExt* env);
@@ -562,7 +563,12 @@ struct JavaVMExt : _JavaVM {
 void InitJavaVMExt(JavaVMExt* vm);
 // GC 根：JNI local/global 句柄表与 critical pin 数组（ART 语义：JNI 引用是 GC 根）。
 void VisitJniStrongRoots(void (*visit)(void* ctx, void* obj), void* ctx);
+// 多会话：只扫描指定 VMState 对应 JavaVM 的 global/local refs 与 pin。
+void VisitJniStrongRootsForState(dexvm::runtime::VMState* state,
+                                 void (*visit)(void* ctx, void* obj), void* ctx);
 void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, dexvm::runtime::VMState* state);
+// 会话结束时清理进程级 fallback 会话 env 槽（避免指向已销毁的栈 Env）。
+void ClearSessionEnvSlot(dexvm::runtime::VMState* state, JNIEnvExt* env);
 // 当前 OS 线程的 JNIEnvExt（仅已挂接线程返回非空；native 线程 GetEnv 用）。
 JNIEnvExt* CurrentThreadJNIEnv();
 // 派发/回调用：优先当前线程 env，否则回落会话 env。

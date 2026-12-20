@@ -90,11 +90,17 @@ public class HashSet<E> implements Set<E>, Cloneable, Serializable {
     @SuppressWarnings("unchecked")
     public <T> T[] toArray(T[] target) {
         int size = map.size();
-        Object[] result = target.length >= size ? target : new Object[size];
+        // Java 语义：目标数组容量不足时必须分配与 target 相同元素类型的数组
+        // （不能固定 Object[]，否则调用方 (String[]) toArray(new String[0])
+        // 会在 check-cast 抛 ClassCastException）。
+        @SuppressWarnings("unchecked")
+        T[] result = target.length >= size ? target :
+                (T[]) java.lang.reflect.Array.newInstance(
+                        target.getClass().getComponentType(), size);
         int index = 0;
-        for (E value : map.keySet()) result[index++] = value;
+        for (E value : map.keySet()) result[index++] = (T) value;
         if (result.length > size) result[size] = null;
-        return (T[]) result;
+        return result;
     }
 
     @Override

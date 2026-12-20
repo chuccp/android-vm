@@ -202,6 +202,16 @@ struct VMState {
   // 任务私有槽（§7.1/§7.2）：解析到当前 GuestTask 的 ExecutionContext。
   ExceptionSlot pending_exception;
   std::atomic<bool> execution_cancel_requested{false};
+  // 多 AppProcess 常驻（VM 内部多会话）：
+  //   - session_suspended：非前台会话被冻结，guest 线程在安全点/方法入口/事件
+  //     循环等待处 park，直到前台切回（Android cached process freeze 语义）。
+  //   - session_stop_requested：本会话的协作停止请求（替代旧全局单会话标志）。
+  //   - session_generation：本会话单调代次（识别陈旧 TLS/懒挂接上下文）。
+  //   - session_thread_state：RunGuestMainImpl 建立的本会话线程运行时指针。
+  std::atomic<bool> session_suspended{false};
+  std::atomic<bool> session_stop_requested{false};
+  uint64_t session_generation = 0;
+  void* session_thread_state = nullptr;
   // GC 重入护栏（docs/multi-carrier-coroutine-implementation.md §7.3，VM 级）：
   // 多 Carrier 下「已有 GC owner」必须让后来者立刻返回；Safepoint/epoch 与
   // owner 选举落地后由选举接管。
@@ -228,6 +238,8 @@ VMethod* CurrentGuestMethod();
 // 采样线程专用：锁内读取当前 guest 方法并拷出 "declaring.name"（VMethod
 // 生命周期与会话 linker 绑定；直接返回裸指针跨线程解引用不安全）。
 bool FormatCurrentGuestMethod(std::string* out);
+void DumpActiveGuestThreadsDiag();
+void DumpMainGuestThreadDiag();
 
 bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg_count,
                   Value* result);

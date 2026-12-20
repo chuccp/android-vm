@@ -7,6 +7,7 @@
 // 锁内不调用会回调 VM/调度器的函数，需要时先取快照再解锁。
 
 #include "core/builtins.h"
+#include "core/session_data.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1582,8 +1583,15 @@ struct FieldUpdaterRec {
 // updater 侧表（进程级共享；锁 = g_field_updaters_mu）：多 Carrier 下各线程
 // 共用同一份登记。只增不删（无 erase）——unordered_map rehash 不失效元素
 // 引用，故解锁后返回的记录指针仍有效。
-std::mutex g_field_updaters_mu;
-std::unordered_map<VObject*, FieldUpdaterRec> g_field_updaters;
+struct FieldUpdaterSessionState {
+  std::mutex mu;
+  std::unordered_map<VObject*, FieldUpdaterRec> updaters;
+};
+inline FieldUpdaterSessionState& FieldUpdaterState() {
+  return SessionData<FieldUpdaterSessionState>();
+}
+#define g_field_updaters_mu (FieldUpdaterState().mu)
+#define g_field_updaters (FieldUpdaterState().updaters)
 
 FieldUpdaterRec* FindFieldUpdater(VObject* self) {
   if (self == nullptr) return nullptr;
@@ -1984,5 +1992,11 @@ Value UnsafeIsBigEndian(VMState& state, VObject* self, const Value* args, size_t
   *ok = true;
   return r;
 }
+
+void ResetFieldUpdaterSessionCache() {
+  std::lock_guard<std::mutex> lk(g_field_updaters_mu);
+  g_field_updaters.clear();
+}
+
 
 }  // namespace dexvm::runtime

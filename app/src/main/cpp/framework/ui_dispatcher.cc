@@ -35,7 +35,10 @@ bool GuestUiDispatcher::BeginFrame(int64_t frame_time_nanos) {
 }
 
 bool GuestUiDispatcher::PumpMessages(std::string* error, size_t* dispatched) {
-  return dexvm::runtime::PumpLooperQueuesRealtime(state_, error, dispatched);
+  // 实时 UI tick 公平预算：应用 Handler 自投递消息时，
+  // 单个 tick 最多派发 8 条/16ms，保证输入与 traversal 不会被消息洪水饿死。
+  return dexvm::runtime::PumpLooperQueuesRealtimeBudget(
+      state_, error, dispatched, /*max_messages=*/8, /*time_budget=*/true);
 }
 
 }  // namespace dexvm::framework

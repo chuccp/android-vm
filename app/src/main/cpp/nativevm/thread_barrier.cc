@@ -7,6 +7,16 @@
 
 #include "nativevm/thread_internal.h"
 
+
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+namespace {
+struct GuestBlockSafeScope {
+  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+};
+}
+
 namespace dexvm::nativevm {
 int GuestThreadManager::BarrierInit(uint64_t address, unsigned count) {
   if (address == 0 || count == 0)
@@ -42,6 +52,7 @@ int GuestThreadManager::BarrierWait(uint64_t address, GuestThread *thread) {
     state = found->second;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  GuestBlockSafeScope block_scope;
   const uint64_t generation = state->generation;
   ++state->waiting;
   if (thread->should_cancel_at_point()) {

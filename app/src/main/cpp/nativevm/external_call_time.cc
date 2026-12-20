@@ -1,7 +1,12 @@
 // External ABI dispatch: DispatchTimeRuntime.
 #include "nativevm/external_call.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstring>
+#include <chrono>
+#include <poll.h>
+#include <thread>
 
 namespace dexvm::nativevm {
 namespace {
@@ -51,7 +56,44 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     return value;
   };
   if (name == "sleep") {
-    return finish(set_result(::sleep(static_cast<unsigned int>(cpu.ReadX(0)))));
+    // Linux 语义：sleep 可被信号打断并返回未睡完的秒数；VM 取消/收卷时
+    // 通过 GuestThread 的取消唤醒管道立即打断，而不是等完整个 sleep
+    // （否则 guest 原生线程的 sleep(10) 会把 stop_app 拖到 10 秒）。
+    const uint64_t total = static_cast<unsigned int>(cpu.ReadX(0));
+    if (total == 0) return finish(set_result(0));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(total);
+    const int wake_fd =
+        current_thread != nullptr ? current_thread->cancellation_wake_fd() : -1;
+    for (;;) {
+      if (current_thread != nullptr && current_thread->should_cancel_at_point()) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now())
+                        .count();
+        if (left < 0) left = 0;
+        return finish(set_result(
+            static_cast<uint64_t>((left + 999) / 1000)));
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         deadline - now)
+                         .count();
+      if (left_ms <= 0) left_ms = 1;
+      const int timeout_ms =
+          static_cast<int>(std::min<int64_t>(left_ms, 100));
+      if (wake_fd >= 0) {
+        struct pollfd pfd { wake_fd, POLLIN, 0 };
+        int r = ::poll(&pfd, 1, timeout_ms);
+        if (r > 0) continue;  // 顶层 should_cancel_at_point 会立刻返回
+        if (r < 0 && errno != EINTR) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+        }
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+      }
+    }
+    return finish(set_result(0));
   }
   if (name == "srandom") {
     ::srandom(static_cast<unsigned int>(cpu.ReadX(0)));
@@ -112,12 +154,36 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     if (microseconds > 3600ull * 1000ull * 1000ull) {
       return finish(set_syscall_error(EINVAL));
     }
-    const struct timespec delay {
-      static_cast<time_t>(microseconds / 1000000ull),
-          static_cast<long>((microseconds % 1000000ull) * 1000ull)
-    };
-    if (::nanosleep(&delay, nullptr) != 0) {
-      return finish(set_syscall_error(errno));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
+    const int wake_fd =
+        current_thread != nullptr ? current_thread->cancellation_wake_fd() : -1;
+    for (;;) {
+      if (current_thread != nullptr && current_thread->should_cancel_at_point()) {
+        return finish(set_syscall_error(EINTR));
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         deadline - now)
+                         .count();
+      if (left_us <= 0) break;
+      const int timeout_ms = static_cast<int>(
+          std::max<int64_t>(1, (left_us + 999) / 1000 > 100 ? 100 : (left_us + 999) / 1000));
+      if (wake_fd >= 0) {
+        struct pollfd pfd { wake_fd, POLLIN, 0 };
+        int r = ::poll(&pfd, 1, timeout_ms);
+        if (r > 0) continue;
+        if (r < 0 && errno != EINTR) {
+          const struct timespec delay{0, static_cast<long>(timeout_ms * 1000)};
+          ::nanosleep(&delay, nullptr);
+        }
+      } else {
+        const struct timespec delay{0, static_cast<long>(timeout_ms * 1000)};
+        if (::nanosleep(&delay, nullptr) != 0 && errno != EINTR) {
+          return finish(set_syscall_error(errno));
+        }
+      }
     }
     return finish(set_result(0));
   }

@@ -2,6 +2,7 @@ package com.dexvm.host.ui;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -18,12 +19,18 @@ import java.util.List;
 import java.util.Locale;
 
 final class ApkGridAdapter extends BaseAdapter {
+    interface RunningState {
+        boolean isBackgroundRunning(ApkEntry app);
+    }
+
     private final Context context;
     private final List<ApkEntry> apps;
+    private final RunningState runningState;
 
-    ApkGridAdapter(Context context, List<ApkEntry> apps) {
+    ApkGridAdapter(Context context, List<ApkEntry> apps, RunningState runningState) {
         this.context = context;
         this.apps = apps;
+        this.runningState = runningState;
     }
 
     @Override
@@ -81,6 +88,9 @@ final class ApkGridAdapter extends BaseAdapter {
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT));
         }
+        if (runningState != null && runningState.isBackgroundRunning(app)) {
+            addBackgroundBadge(iconBox);
+        }
         TextView name = new TextView(context);
         name.setText(app.label);
         name.setTextColor(HostTheme.TEXT);
@@ -89,6 +99,24 @@ final class ApkGridAdapter extends BaseAdapter {
         name.setMaxLines(2);
         name.setPadding(0, HostTheme.dp(context, 5), 0, 0);
         tile.addView(name);
+    }
+
+    /** 应用在后台继续运行时，在图标右上角显示圆形标识。 */
+    private void addBackgroundBadge(FrameLayout iconBox) {
+        int size = HostTheme.dp(context, 14);
+        int inset = HostTheme.dp(context, 3);
+        View badge = new View(context);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(0xFF22C55E);
+        circle.setStroke(HostTheme.dp(context, 2), 0xFFFFFFFF);
+        badge.setBackground(circle);
+        badge.setElevation(HostTheme.dp(context, 2));
+        badge.setContentDescription("后台运行中");
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(size, size);
+        params.gravity = Gravity.TOP | Gravity.END;
+        params.setMargins(0, inset, inset, 0);
+        iconBox.addView(badge, params);
     }
 
     private void bindImportTile(LinearLayout tile, FrameLayout iconBox) {

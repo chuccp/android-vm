@@ -821,8 +821,6 @@ Value CtxMoveDatabaseFrom(VMState& state, VObject* self, const Value* args, size
 // 返回本 app 身份。VM 口径 = 全局单例（设备考 semface 装配后落点；宿主测试
 // 自设）。ContextImpl 等子类可另有更具体实现（虚分发优先）。
 // 会话上下文单例（进程级共享；锁 = g_ctx_state_mutex）。
-VObject* g_context_pm = nullptr;
-VObject* g_context_app_info = nullptr;
 
 Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
@@ -921,8 +919,6 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
 // File 产出 = java.io.File 构造经 lib（<init>(String)，失败回落直写 path 字段，
 // 同 runtime_contract semface 先例）。
 
-std::string g_ctx_data_dir;  // 每个 VM app 进程独立（进程级共享；锁 = g_ctx_state_mutex）
-std::atomic<bool> g_ctx_data_dir_ready{false};
 
 const std::string& CtxDataRoot() {
   if (g_ctx_data_dir_ready.load(std::memory_order_acquire)) {
@@ -1240,7 +1236,6 @@ Value CtxDirFace(VMState& state, const std::string& rel, bool create, bool* ok) 
 // best-effort（AOSP ensurePrivateExternalDirsExist：失败仅记日志不抛——
 // FileProvider paths 装配只取路径不写入）。----
 }  // namespace
-std::string g_ctx_external_root;  // 空 = /storage/emulated/0（进程级共享）
 
 std::string CtxExternalRoot() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
@@ -1734,5 +1729,12 @@ Value VmPrefsWrite(VMState& state, VObject*, const Value* args, size_t n, bool* 
   }
   return Value{};
 }
+
+void ResetFrameworkContentSessionCaches() {
+  std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
+  g_context_pm = nullptr;
+  g_context_app_info = nullptr;
+}
+
 
 }  // namespace dexvm::runtime

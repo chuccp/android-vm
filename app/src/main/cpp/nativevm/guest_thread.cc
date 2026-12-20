@@ -20,6 +20,9 @@
 // 必须声明在文件作用域：放进匿名命名空间会变成内部链接实体，链接不到
 // a64_cpu_jit.cc 里的定义。
 extern "C" void DexVmEnsureThreadSignalStack();
+// core 线程运行时提供：guest 原生 pthread 退出时解除该 OS 线程的 lazy Java 挂接
+// （GC 上下文 / JNIEnv 生命周期）。弱符号允许 nativevm 单独测试时缺失。
+extern "C" __attribute__((weak)) void DexVmGuestThreadCarrierExit();
 
 namespace dexvm::nativevm {
 std::string NativeExternalTraceDump();
@@ -51,6 +54,9 @@ constexpr uint64_t kPthreadIdentityMagic = 0x5054485245414431ull;
 thread_local GuestThread *g_current_thread = nullptr;
 std::atomic<GuestExecutionCancellationCheck>
     g_guest_execution_cancellation_check{nullptr};
+
+std::mutex g_managers_mutex;
+std::vector<GuestThreadManager*> g_managers;
 
 uint64_t AlignDown(uint64_t value, uint64_t alignment) {
   return value & ~(alignment - 1);
@@ -103,9 +109,7 @@ bool GuestThread::CancellationCheckThunk(void* ctx) {
   auto* self = static_cast<GuestThread*>(ctx);
   GuestExecutionCancellationCheck external =
       g_guest_execution_cancellation_check.load(std::memory_order_acquire);
-  return (external != nullptr && external()) ||
-         (self->cancellation_enabled() && self->cancellation_requested() &&
-          self->asynchronous_cancellation());
+  return (external != nullptr && external()) || self->should_cancel_at_point();
 }
 
 GuestThread::~GuestThread() {
@@ -126,6 +130,36 @@ void SetGuestExecutionCancellationCheck(GuestExecutionCancellationCheck check) {
   g_guest_execution_cancellation_check.store(check, std::memory_order_release);
 }
 
+bool GuestExecutionCancellationRequested() {
+  GuestExecutionCancellationCheck check =
+      g_guest_execution_cancellation_check.load(std::memory_order_acquire);
+  return check != nullptr && check();
+}
+
+void NotifyGuestExecutionCancellation() {
+  std::vector<GuestThreadManager*> managers;
+  {
+    std::lock_guard<std::mutex> lock(g_managers_mutex);
+    managers = g_managers;
+  }
+  for (GuestThreadManager* manager : managers) {
+    if (manager != nullptr) manager->NotifyCancellationAll();
+  }
+}
+
+extern "C" void DexVmGuestExecutionCancelNotify() {
+  NotifyGuestExecutionCancellation();
+}
+
+bool GuestThread::should_cancel_at_point() const {
+  if (GuestExecutionCancellationRequested()) return true;
+  if (!cancellation_requested()) return false;
+  // 异步取消/VM 收卷（Shutdown 置 async+requested）不可被 guest 的
+  // cancelstate=DISABLE 屏蔽：此时等价进程终止，必须让阻塞原语和
+  // 执行循环尽快退出。
+  return cancellation_enabled() || asynchronous_cancellation();
+}
+
 std::string GuestThread::name() const {
   std::lock_guard<std::mutex> lock(metadata_mutex_);
   return name_;
@@ -140,9 +174,17 @@ GuestThreadManager::GuestThreadManager(GuestAddressSpace &address_space,
                                        A64Cpu::ExternalCall external_call,
                                        A64Cpu::SyscallHandler syscall_handler)
     : address_space_(address_space), external_call_(std::move(external_call)),
-      syscall_handler_(std::move(syscall_handler)) {}
+      syscall_handler_(std::move(syscall_handler)) {
+  std::lock_guard<std::mutex> lock(g_managers_mutex);
+  g_managers.push_back(this);
+}
 
 GuestThreadManager::~GuestThreadManager() {
+  {
+    std::lock_guard<std::mutex> lock(g_managers_mutex);
+    g_managers.erase(std::remove(g_managers.begin(), g_managers.end(), this),
+                     g_managers.end());
+  }
   Shutdown();
   std::vector<std::thread> carriers;
   {
@@ -441,6 +483,9 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     }
     ReleaseThreadResources(thread);
     g_current_thread = previous;
+    if (DexVmGuestThreadCarrierExit != nullptr) {
+      DexVmGuestThreadCarrierExit();
+    }
     {
       std::lock_guard<std::mutex> lock(thread->completion_mutex_);
       thread->result_ = std::move(result);
@@ -454,6 +499,22 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     carriers_finished_.notify_all();
   });
   return true;
+}
+
+void GuestThreadManager::NotifyCancellationAll() {
+  std::vector<GuestThread*> all;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    all.reserve(threads_.size());
+    for (const auto &entry : threads_) {
+      if (entry.second) all.push_back(entry.second.get());
+    }
+  }
+  for (GuestThread *thread : all) {
+    futex_table_.Cancel(thread);
+    thread->NotifyCancellation();
+  }
+  if (!all.empty()) NotifyCancellationWaiters();
 }
 
 void GuestThreadManager::Shutdown() {
@@ -470,6 +531,7 @@ void GuestThreadManager::Shutdown() {
   }
   for (GuestThread *thread : active) {
     thread->asynchronous_cancellation_.store(true, std::memory_order_release);
+    thread->cancellation_enabled_.store(true, std::memory_order_release);
     thread->cancellation_requested_.store(true, std::memory_order_release);
     futex_table_.Cancel(thread);
     thread->NotifyCancellation();

@@ -39,6 +39,8 @@
 #include "bridge/ui_bridge_protocol.h"
 #include "core/boot_network.h"
 #include "core/builtins.h"
+#include "core/session_data.h"
+#include "core/scope_state.h"
 #include "core/builtins_api/activity_window.h"
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/classloader.h"
@@ -53,6 +55,7 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
 #include "core/framework_builtins.h"
+#include "core/framework_api/misc.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
 #include "core/interpreter.h"
@@ -77,6 +80,9 @@ namespace dexvm::runtime {
 void DispatchViewTreeGlobalLayout(VMState& state, VObject* root);
 bool DispatchViewTreePreDraw(VMState& state, VObject* root);
 bool TakeGuestLayoutRequest(VMState& state);
+bool GuestLayoutRequestPending(VMState& state);
+bool TakeGuestDrawRequest(VMState& state);
+bool GuestDrawRequestPending(VMState& state);
 }  // namespace dexvm::runtime
 
 namespace dexvm::diagnostics {
@@ -952,12 +958,28 @@ bool ExtractApkSigningCert(const std::string& apk_path, std::vector<uint8_t>* ce
 // sourceDir=考卷 APK 路径、dataDir/nativeLibDir=宿主 files 布局、包名=manifest 身份
 // （docs 29.2① 虚拟身份）。规范落点为 core/framework_builtins（M3 文件约束下在
 // 设备考卷引导面注册，报告如实记录补全项）。
-std::atomic<uint64_t> g_app_mode_session_epoch{1};
-std::recursive_mutex g_app_mode_cache_mutex;
+// app 模式身份缓存按 VMState 隔离（多 AppProcess 常驻：每会话的 PackageInfo/
+// ApplicationInfo/PackageName 单例属于各自 Heap，切换/回收互不影响）。
+struct AppModeNameCache {
+  std::string cached_name;
+  dexvm::runtime::VObject* cached = nullptr;
+};
+struct AppModePackageInfoCache {
+  std::string cached_name;
+  dexvm::runtime::VObject* cached = nullptr;
+};
+struct AppModeApplicationInfoCache {
+  std::string cached_name;
+  dexvm::runtime::VObject* cached = nullptr;
+};
 
 void ResetAppModeDeviceContext() {
-  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
-  g_app_mode_session_epoch.fetch_add(1, std::memory_order_acq_rel);
+  if (dexvm::runtime::VMState* s = dexvm::runtime::scope::CurrentVMState()) {
+    dexvm::runtime::SessionDataFor<AppModeNameCache>(s) = AppModeNameCache{};
+    dexvm::runtime::SessionDataFor<AppModePackageInfoCache>(s) = AppModePackageInfoCache{};
+    dexvm::runtime::SessionDataFor<AppModeApplicationInfoCache>(s) =
+        AppModeApplicationInfoCache{};
+  }
 }
 
 namespace semface {
@@ -970,17 +992,31 @@ using dexvm::runtime::VClass;
 
 // ActivityInfo 注册表（类名 dot -> 实例；getActivityInfo 查询 + applicationInfo
 // 装配回填——单例就绪在 Complete 后段，故表置于命名空间级）
-static std::map<std::string, dexvm::runtime::VObject*> s_activity_registry;
-static std::map<std::string, dexvm::runtime::VObject*> s_service_registry;
-static dexvm::runtime::VObject* s_launcher_activity = nullptr;
 using dexvm::runtime::VObject;
 using dexvm::runtime::VMState;
 using dexvm::runtime::VString;
 
+// 每 VMState 的 manifest 组件注册表（ActivityInfo/ServiceInfo 对象属于本会话
+// Heap；多 AppProcess 常驻时不能互相覆盖，否则切回旧会话拿到别会话的指针）。
+struct SemfaceSessionState {
+  std::map<std::string, VObject*> activity_registry;
+  std::map<std::string, VObject*> service_registry;
+  VObject* launcher_activity = nullptr;
+};
+inline SemfaceSessionState& SemfaceState() {
+  return dexvm::runtime::SessionData<SemfaceSessionState>();
+}
+inline SemfaceSessionState& SemfaceStateFor(VMState& state) {
+  return dexvm::runtime::SessionDataFor<SemfaceSessionState>(&state);
+}
+#define s_activity_registry (SemfaceState().activity_registry)
+#define s_service_registry (SemfaceState().service_registry)
+#define s_launcher_activity (SemfaceState().launcher_activity)
+
 VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service);
 VObject* AppModePackageInfo(VMState& state);
-VObject* ResolveActivityInfo(VObject* intent);
-VObject* ResolveServiceInfo(VObject* intent);
+VObject* ResolveActivityInfo(VMState& state, VObject* intent);
+VObject* ResolveServiceInfo(VMState& state, VObject* intent);
 
 constexpr uint32_t kPublic = 0x1;
 constexpr uint32_t kStatic = 0x8;
@@ -1254,7 +1290,7 @@ Value I_QueryIntentActivities(
   if (list == nullptr) return result;
   VObject* intent =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  VObject* activity = ResolveActivityInfo(intent);
+  VObject* activity = ResolveActivityInfo(state, intent);
   if (activity != nullptr) {
     VObject* resolved = MakeResolveInfo(state, activity, nullptr);
     if (resolved != nullptr) {
@@ -1320,28 +1356,30 @@ std::string IntentComponentClass(VObject* intent) {
   return {};
 }
 
-VObject* ResolveActivityInfo(VObject* intent) {
+VObject* ResolveActivityInfo(VMState& state, VObject* intent) {
+  SemfaceSessionState& sf = SemfaceStateFor(state);
   const std::string component = IntentComponentClass(intent);
   if (!component.empty()) {
-    auto found = s_activity_registry.find(component);
-    if (found != s_activity_registry.end()) return found->second;
+    auto found = sf.activity_registry.find(component);
+    if (found != sf.activity_registry.end()) return found->second;
     return nullptr;
   }
-  if (s_launcher_activity != nullptr) return s_launcher_activity;
-  return s_activity_registry.empty()
+  if (sf.launcher_activity != nullptr) return sf.launcher_activity;
+  return sf.activity_registry.empty()
              ? nullptr
-             : s_activity_registry.begin()->second;
+             : sf.activity_registry.begin()->second;
 }
 
-VObject* ResolveServiceInfo(VObject* intent) {
+VObject* ResolveServiceInfo(VMState& state, VObject* intent) {
+  SemfaceSessionState& sf = SemfaceStateFor(state);
   const std::string component = IntentComponentClass(intent);
   if (!component.empty()) {
-    auto found = s_service_registry.find(component);
-    return found != s_service_registry.end() ? found->second : nullptr;
+    auto found = sf.service_registry.find(component);
+    return found != sf.service_registry.end() ? found->second : nullptr;
   }
-  return s_service_registry.empty()
+  return sf.service_registry.empty()
              ? nullptr
-             : s_service_registry.begin()->second;
+             : sf.service_registry.begin()->second;
 }
 
 Value I_ResolveActivity(
@@ -1350,7 +1388,7 @@ Value I_ResolveActivity(
   Value result{};
   VObject* intent =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  VObject* activity = ResolveActivityInfo(intent);
+  VObject* activity = ResolveActivityInfo(state, intent);
   if (activity != nullptr) {
     result.ref = MakeResolveInfo(state, activity, nullptr);
   }
@@ -1363,7 +1401,7 @@ Value I_ResolveService(
   Value result{};
   VObject* intent =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  VObject* service = ResolveServiceInfo(intent);
+  VObject* service = ResolveServiceInfo(state, intent);
   if (service != nullptr) {
     result.ref = MakeResolveInfo(state, nullptr, service);
   }
@@ -1382,24 +1420,16 @@ Value I_ResolveService(
 
 VObject* AppModePackageName(VMState& state) {
   if (state.linker == nullptr) return nullptr;
-  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
-  static std::string cached_name;
-  static VObject* cached = nullptr;
-  static void* cached_linker = nullptr;
-  static uint64_t cached_epoch = 0;
+  AppModeNameCache& cache = dexvm::runtime::SessionDataFor<AppModeNameCache>(&state);
   const std::string name = state.guest.current_process_name;
-  const uint64_t epoch = g_app_mode_session_epoch.load(std::memory_order_acquire);
-  if (cached != nullptr && cached_linker == state.linker
-      && cached_name == name && cached_epoch == epoch) {
-    return cached;
+  if (cache.cached != nullptr && cache.cached_name == name) {
+    return cache.cached;
   }
   VObject* value = AllocStr(state.linker, name);
   if (value == nullptr) return nullptr;
   if (state.heap != nullptr) state.heap->Pin(value);
-  cached = value;
-  cached_name = name;
-  cached_linker = state.linker;
-  cached_epoch = epoch;
+  cache.cached = value;
+  cache.cached_name = name;
   return value;
 }
 
@@ -1407,16 +1437,12 @@ VObject* AppModeApplicationInfo(VMState& state);
 
 VObject* AppModePackageInfo(VMState& state) {
   if (state.linker == nullptr) return nullptr;
-  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
+  AppModePackageInfoCache& cache =
+      dexvm::runtime::SessionDataFor<AppModePackageInfoCache>(&state);
   const std::string name = state.guest.current_process_name;
-  static std::string cached_name;
-  static VObject* cached = nullptr;
-  static void* cached_linker = nullptr;
-  static uint64_t cached_epoch = 0;
-  const uint64_t epoch = g_app_mode_session_epoch.load(std::memory_order_acquire);
-  if (cached != nullptr && cached_linker == state.linker
-      && cached_name == name && cached_epoch == epoch) {
-    return cached;
+  const uint64_t epoch = 0;
+  if (cache.cached != nullptr && cache.cached_name == name) {
+    return cache.cached;
   }
   VClass* klass = nullptr;
   for (int attempt = 0; attempt < 8 && klass == nullptr; ++attempt) {
@@ -1466,25 +1492,19 @@ VObject* AppModePackageInfo(VMState& state) {
     }
   }
   if (state.heap != nullptr) state.heap->Pin(info);
-  cached = info;
-  cached_name = name;
-  cached_linker = state.linker;
-  cached_epoch = epoch;
+  cache.cached = info;
+  cache.cached_name = name;
   return info;
 }
 
 VObject* AppModeApplicationInfo(VMState& state) {
   if (state.linker == nullptr) return nullptr;
-  std::lock_guard<std::recursive_mutex> cache_lock(g_app_mode_cache_mutex);
+  AppModeApplicationInfoCache& cache =
+      dexvm::runtime::SessionDataFor<AppModeApplicationInfoCache>(&state);
   const std::string name = state.guest.current_process_name;
-  static std::string cached_name;
-  static VObject* cached = nullptr;
-  static void* cached_linker = nullptr;
-  static uint64_t cached_epoch = 0;
-  const uint64_t epoch = g_app_mode_session_epoch.load(std::memory_order_acquire);
-  if (cached != nullptr && cached_linker == state.linker
-      && cached_name == name && cached_epoch == epoch) {
-    return cached;
+  const uint64_t epoch = 0;
+  if (cache.cached != nullptr && cache.cached_name == name) {
+    return cache.cached;
   }
   VClass* klass = nullptr;
   for (int attempt = 0; attempt < 8 && klass == nullptr; ++attempt) {
@@ -1533,10 +1553,8 @@ VObject* AppModeApplicationInfo(VMState& state) {
     }
   }
   if (state.heap != nullptr) state.heap->Pin(info);
-  cached = info;
-  cached_name = name;
-  cached_linker = state.linker;
-  cached_epoch = epoch;
+  cache.cached = info;
+  cache.cached_name = name;
   return info;
 }
 
@@ -1547,6 +1565,24 @@ bool ExamPackageInstalled(const std::string& pkg) {
   return !self.empty() && self == pkg;
 }
 
+// 参数必须是 VString；非 String 首参会导致 ToModifiedUtf8 读指针低 32 位作
+// length 申请数十 GB 并触发 std::bad_alloc abort。先探针记录实际 klass，再回退到
+// 当前 Context 包名，避免 VM 原生崩溃。
+static std::string SafePkgArgString(VMState& state, const char* who, const Value* args,
+                                    size_t n) {
+  if (n >= 1 && args[0].ref != nullptr && args[0].ref->klass != nullptr) {
+    const std::string& kd = args[0].ref->klass->descriptor;
+    if (kd == "Ljava/lang/String;") {
+      return static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+    }
+    __android_log_print(ANDROID_LOG_WARN, "DexVmPmBadArg", "%s n=%zu k=%s", who, n, kd.c_str());
+  } else {
+    __android_log_print(ANDROID_LOG_WARN, "DexVmPmBadArg", "%s n=%zu null", who, n);
+  }
+  std::string self = dexvm::runtime::GetContextPackageName();
+  return self.empty() ? std::string("com.ss.android.lark") : self;
+}
+
 Value I_GetPackageInfo(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   Value r{};
   if (n < 1 || args[0].ref == nullptr) {
@@ -1554,7 +1590,7 @@ Value I_GetPackageInfo(VMState& state, VObject*, const Value* args, size_t n, bo
     *ok = false;
     return r;
   }
-  const std::string pkg = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  const std::string pkg = SafePkgArgString(state, "getPackageInfo/getApplicationInfo", args, n);
   if (!ExamPackageInstalled(pkg)) {
     state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;", pkg);
     *ok = false;
@@ -1587,7 +1623,7 @@ Value I_GetApplicationInfo(VMState& state, VObject*, const Value* args, size_t n
     *ok = false;
     return r;
   }
-  const std::string pkg = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  const std::string pkg = SafePkgArgString(state, "getPackageInfo/getApplicationInfo", args, n);
   if (!ExamPackageInstalled(pkg)) {
     state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;", pkg);
     *ok = false;
@@ -1648,7 +1684,7 @@ Value I_GetLaunchIntentForPackage(VMState& state, VObject*, const Value* args, s
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   const std::string package_name =
-      static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+      SafePkgArgString(state, "getLaunchIntentForPackage", args, n);
   std::string activity;
   if (ExamDeviceContext* ctx = CurrentExam(); ctx != nullptr && !ctx->launch_activity.empty()) {
     activity = ctx->launch_activity;
@@ -2072,7 +2108,13 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     }
   }
 
+  // 覆盖前保留既有 VClass（通常来自 runtime.dex 的 AOSP 公开面）：新补全类
+  // 继承其方法表，后续 AddIntrinsic 以真实实现原地覆盖同签名方法，其余公开
+  // 方法（如 Environment.getRootDirectory）继续可用；Complete 结尾再补回
+  // 补全类未声明的静态常量/实例字段。避免原生补全“换掉整类”丢语义。
+  std::vector<std::pair<VClass*, VClass*>> replaced_classes;
   auto make = [&](const char* desc, VClass* super, uint32_t extra) -> VClass* {
+    VClass* existing = linker->FindClass(desc);
     void* mem = linker->heap()->Alloc(sizeof(VClass));
     if (mem == nullptr) return nullptr;
     VClass* k = new (mem) VClass();
@@ -2081,6 +2123,27 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     k->status = dexvm::runtime::ClassStatus::kInitialized;
     k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + extra;
     k->klass = class_mirror;
+    if (existing != nullptr && existing != k) {
+      if (existing->object_size > k->object_size) k->object_size = existing->object_size;
+      if (k->super_class == nullptr) k->super_class = existing->super_class;
+      for (VClass* iface : existing->interfaces) {
+        if (iface != nullptr &&
+            std::find(k->interfaces.begin(), k->interfaces.end(), iface) == k->interfaces.end()) {
+          k->interfaces.push_back(iface);
+        }
+      }
+      for (const auto& m : existing->direct_methods) {
+        dexvm::runtime::VMethod copy = m;
+        copy.declaring = k;
+        k->direct_methods.push_back(std::move(copy));
+      }
+      for (const auto& m : existing->virtual_methods) {
+        dexvm::runtime::VMethod copy = m;
+        copy.declaring = k;
+        k->virtual_methods.push_back(std::move(copy));
+      }
+      replaced_classes.push_back({k, existing});
+    }
     linker->RegisterBuiltinClass(k);
     added->push_back(std::string("class ") + desc);
     return k;
@@ -2494,9 +2557,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     }
     // getServiceInfo(ComponentName,int)：mClass 查询（dot 名）；无主抛
     // NameNotFoundException（AOSP 同口径）。
-    static std::map<std::string, VObject*>* s_registry = nullptr;
-    s_registry = new std::map<std::string, VObject*>(std::move(service_registry));
-    s_service_registry = *s_registry;
+    s_service_registry = std::move(service_registry);
     VClass* pm2 = linker->FindClass("Landroid/content/pm/PackageManager;");
     if (pm2 != nullptr) {
       AddIntrinsic(pm2, "getServiceInfo",
@@ -2524,9 +2585,9 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                      if (cls_ref != nullptr) {
                        cls_name = reinterpret_cast<VString*>(cls_ref)->ToModifiedUtf8();
                      }
-                     auto it = s_registry != nullptr ? s_registry->find(cls_name)
-                                                     : std::map<std::string, VObject*>::iterator();
-                     if (s_registry != nullptr && it != s_registry->end()) {
+                     SemfaceSessionState& sf = SemfaceStateFor(st);
+                     auto it = sf.service_registry.find(cls_name);
+                     if (it != sf.service_registry.end()) {
                        r.ref = it->second;
                        *ok = true;
                        return r;
@@ -2674,8 +2735,9 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                          }
                        }
                      }
-                     auto it = s_activity_registry.find(cls_name);
-                     if (it != s_activity_registry.end()) {
+                     SemfaceSessionState& sf = SemfaceStateFor(st);
+                     auto it = sf.activity_registry.find(cls_name);
+                     if (it != sf.activity_registry.end()) {
                        r.ref = it->second;
                        *ok = true;
                        return r;
@@ -2683,7 +2745,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
 #if defined(__ANDROID__)
                      __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
                                          "getActivityInfo miss cls=%s registry=%zu",
-                                         cls_name.c_str(), s_activity_registry.size());
+                                         cls_name.c_str(), sf.activity_registry.size());
 #endif
                      st.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
                                  "Unable to find explicit activity class {" + cls_name + "}");
@@ -3010,6 +3072,52 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     dexvm::runtime::SetContextExternalRoot("/storage/emulated/0");
     added->push_back("value Context external root = /storage/emulated/0");
   }
+
+  // 把被原生补全覆盖的既有 framework 类中、补全类尚未声明的字段补回：
+  // 静态常量沿用原静态槽值；实例字段追加在补全类布局之后（8 字节槽）。
+  // 方法体按字段名动态解析，不依赖旧偏移；原生补全自己的硬编码字段偏移不变。
+  for (auto& rep : replaced_classes) {
+    VClass* nk = rep.first;
+    VClass* ok = rep.second;
+    auto has_instance = [](VClass* k, const std::string& name) {
+      for (VClass* c = k; c != nullptr; c = c->super_class) {
+        for (const auto& f : c->instance_fields) {
+          if (f.name == name) return true;
+        }
+      }
+      return false;
+    };
+    auto has_static = [](VClass* k, const std::string& name) {
+      for (VClass* c = k; c != nullptr; c = c->super_class) {
+        for (const auto& f : c->static_fields) {
+          if (f.name == name) return true;
+        }
+      }
+      return false;
+    };
+    for (const auto& of : ok->static_fields) {
+      if (has_static(nk, of.name)) continue;
+      dexvm::runtime::VField nf = of;
+      nf.declaring = nk;
+      nf.offset = static_cast<uint32_t>(nk->static_storage.size());
+      nk->static_fields.push_back(nf);
+      Value v{};
+      if (of.offset < ok->static_storage.size()) v = ok->static_storage[of.offset];
+      nk->static_storage.push_back(v);
+    }
+    for (const auto& of : ok->instance_fields) {
+      if (has_instance(nk, of.name)) continue;
+      uint32_t rel = nk->object_size > sizeof(ObjHeader)
+                         ? nk->object_size - static_cast<uint32_t>(sizeof(ObjHeader))
+                         : 0;
+      rel = (rel + 7u) & ~7u;
+      dexvm::runtime::VField nf = of;
+      nf.declaring = nk;
+      nf.offset = rel;
+      nk->instance_fields.push_back(nf);
+      nk->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + rel + 8;
+    }
+  }
 }
 
 }  // namespace semface
@@ -3171,8 +3279,15 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     dexvm::runtime::VObject* activity =
         run->activity_slot != nullptr ? *run->activity_slot : nullptr;
     if (run->keep_alive && run->driver_ok && run->ui != nullptr && activity != nullptr) {
-      dexvm::runtime::VObject* content = SessionFieldRef(activity, "mContentView");
-      if (content != nullptr) {
+      dexvm::runtime::VObject* content =
+          dexvm::runtime::ResolveActivityContentView(s, activity);
+      dexvm::runtime::DialogWindowInfo session_dialogs[8] = {};
+      const bool has_dialog_session =
+          content == nullptr &&
+          dexvm::runtime::CollectDialogWindows(session_dialogs, 8) > 0;
+      // AOSP：Activity content 可以尚未 setContentView（隐私/协议 Dialog
+      // 先行覆盖窗口）；此时会话仍应接管首帧/后续输入，窗口根是 Dialog。
+      if (content != nullptr || has_dialog_session) {
         // Dialog 窗口根以会话内容根为逻辑屏幕（宽高为 guest 逻辑窗口）。
         dexvm::runtime::SetDialogHostView(content, run->width, run->height);
         // 首帧 present 后、会话接管前可能已有异步 UI 更新（adapter 数据到达、
@@ -3241,7 +3356,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           }
         }
         ProgressAppend("session: live (first frame ready)");
-        int64_t session_ticks = 0;
+        int64_t session_loops = 0;
         int64_t session_presented = session_snap_exported ? 1 : 0;
         dexvm::bridge::ViewSnapshot last_snap = session_snap_exported
             ? std::move(session_snap)
@@ -3266,9 +3381,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         // traversal —— 实测表现为「抽屉选段后内容区整棵树 bounds 全 0，退出
         // 重进才恢复」。这里只记账，窗口结束后立刻补一次。
         bool layout_traversal_pending = false;
+        dexvm::runtime::GuestEventLoopInit();
         while (true) {
+          // 多会话后台挂起：切到后台的 AppProcess 在帧循环入口协作 park（保留
+          // 全部 VM/UI/动画状态），切回前台由 GuestSessionResume 唤醒继续。
+          dexvm::runtime::GuestSessionMaybeSuspend(s);
           ui_dispatcher.EnterUiTask();
           auto tick_now = std::chrono::steady_clock::now();
+          const auto diag_loop_t0 = tick_now;
           int64_t tick_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      tick_now - previous_tick)
                                      .count();
@@ -3569,7 +3689,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           {
             const std::string appcompat_marker =
                 run->files_dir + "/vm_dialog_probe_appcompat";
-            if (session_ticks >= 1 && ::access(appcompat_marker.c_str(), F_OK) == 0) {
+            if (session_loops >= 1 && ::access(appcompat_marker.c_str(), F_OK) == 0) {
               ::unlink(appcompat_marker.c_str());
               if (dexvm::runtime::DebugDialogProbeShowAppCompat(s, activity)) {
                 ProgressAppend("dialog probe: appcompat show");
@@ -3578,7 +3698,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               }
             }
             const std::string show_marker = run->files_dir + "/vm_dialog_probe";
-            if (session_ticks >= 1 && ::access(show_marker.c_str(), F_OK) == 0) {
+            if (session_loops >= 1 && ::access(show_marker.c_str(), F_OK) == 0) {
               ::unlink(show_marker.c_str());
               if (dexvm::runtime::DebugDialogProbeShow(s, activity)) {
                 ProgressAppend("dialog probe: show");
@@ -3594,7 +3714,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
           }
           // 主线程消息泵（Handler post 派发；guest 线程任务经调度等待点运行）
-          session_ticks++;
+          session_loops++;
           auto pump_t0 = std::chrono::steady_clock::now();
           std::string pump_err;
           size_t pumped = 0;
@@ -3613,7 +3733,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               ProgressAppend("session activity resume failed: " + run->driver->error());
             } else {
               activity = run->driver->activity();
-              content = SessionFieldRef(activity, "mContentView");
+              content = dexvm::runtime::ResolveActivityContentView(s, activity);
               if (content != nullptr) {
                 dexvm::runtime::SetDialogHostView(content, run->width, run->height);
                 last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
@@ -3633,11 +3753,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - pump_t0)
                              .count();
-          if (session_ticks == 80 && content != nullptr) {
+          if (session_loops == 80 && content != nullptr) {
             dexvm::framework::DumpGuestViewTreeForDiag(content, "tick80", 2500);
           }
-          if (session_ticks % 40 == 0) {
-            ProgressAppend("session tick " + std::to_string(session_ticks) + " pump=" +
+          if (session_loops % 40 == 0) {
+            ProgressAppend("session loop " + std::to_string(session_loops) + " pump=" +
                            std::to_string(pump_ms) + "ms msgs=" + std::to_string(pumped) +
                            " idle=" + std::to_string(dexvm::runtime::IdleHandlerRuns(s)) +
                            " presented=" + std::to_string(session_presented));
@@ -3650,6 +3770,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           // listeners can publish a new visual state on every frame.
           dexvm::framework::DispatchViewComputeScroll(s, content);
           bool layout_dirty = dexvm::runtime::TakeGuestLayoutRequest(s);
+          bool draw_dirty = dexvm::runtime::TakeGuestDrawRequest(s);
+          bool invalidated = layout_dirty || draw_dirty;
           // Input handlers run inside this tick. Guarantee one traversal after
           // any injected interaction so listeners that mutate view state before
           // scheduling their own invalidation still produce a visible frame.
@@ -3719,14 +3841,22 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               (!semantic_layout_input && !touch_events.empty()) ||
               tick_now < fast_frames_until;
           if (defer_traversal) {
-            if (layout_dirty) layout_traversal_pending = true;
+            if (layout_dirty || draw_dirty) layout_traversal_pending = true;
             layout_dirty = false;
+            draw_dirty = false;
+            invalidated = false;
           }
           const bool forced_traversal =
               (drawer_traversal_pending || layout_traversal_pending) && !defer_traversal;
-          const bool probe_due = layout_dirty || had_input || forced_traversal ||
+          const bool probe_due = invalidated || had_input || forced_traversal ||
               tick_now < fast_frames_until || tick_now < fast_poll_until ||
               tick_now - last_idle_probe >= std::chrono::milliseconds(1000);
+          const auto diag_probe_t0 = std::chrono::steady_clock::now();
+          long long diag_probe_snap_ms = 0, diag_trav_ms = 0, diag_listener_ms = 0,
+                    diag_trav2_ms = 0, diag_final_snap_ms = 0, diag_export_ms = 0;
+          auto diag_ms = [](auto a, auto b) {
+            return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+          };
           if (probe_due) {
             // Keep the idle path to one snapshot. A forced input traversal
             // already knows it needs a new snapshot, so avoid the expensive
@@ -3740,35 +3870,54 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             // 只有「本帧确定要 traversal、绝不需要用探针出帧」时才跳过；
             // defer 帧没有 traversal，跳过后 snap 会是空快照，Diff 会算出
             // 整树删除的假操作。
-            if (defer_traversal || (!animating && !layout_dirty)) {
+            if (defer_traversal || (!animating && !invalidated)) {
+              auto ts = std::chrono::steady_clock::now();
               probe = dexvm::bridge::BuildSnapshotFromGuest(s, content);
               tree_changed =
                   !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
+              diag_probe_snap_ms = diag_ms(ts, std::chrono::steady_clock::now());
             }
             if (!defer_traversal &&
-                (layout_dirty || tree_changed || forced_traversal || animating)) {
+                (invalidated || tree_changed || forced_traversal || animating)) {
               drawer_traversal_pending = false;
               layout_traversal_pending = false;
-              dexvm::framework::PerformTraversals(s, content, run->width, run->height);
-              dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+              // AOSP ViewRootImpl: 只有 requestLayout/窗口变化才 measure+layout；
+              // 动画/Choreographer 帧只重绘。
+              const bool need_layout = layout_dirty || forced_traversal;
+              auto tt = std::chrono::steady_clock::now();
+              dexvm::framework::PerformTraversals(s, content, run->width, run->height,
+                                                  need_layout);
+              diag_trav_ms = diag_ms(tt, std::chrono::steady_clock::now());
+              auto tl = std::chrono::steady_clock::now();
+              if (need_layout) {
+                // AOSP: dispatchOnGlobalLayout 只在真正完成 layout 后派发。
+                dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+              }
+              // AOSP: dispatchOnPreDraw 属于绘制阶段（每帧 draw 前均派发）。
               dexvm::runtime::DispatchViewTreePreDraw(s, content);
+              diag_listener_ms = diag_ms(tl, std::chrono::steady_clock::now());
               // Global-layout/pre-draw listeners may dirty the tree. Only pay
               // for the second measure/layout pass when they actually did so.
-              if (dexvm::runtime::TakeGuestLayoutRequest(s) && !had_input) {
-                dexvm::framework::PerformTraversals(s, content, run->width, run->height);
+              if (need_layout && dexvm::runtime::TakeGuestLayoutRequest(s) && !had_input) {
+                auto tt2 = std::chrono::steady_clock::now();
+                dexvm::framework::PerformTraversals(s, content, run->width, run->height, true);
+                diag_trav2_ms = diag_ms(tt2, std::chrono::steady_clock::now());
               }
             }
             // 视图树变化 -> present（mirror 出 patch）并入队
+            auto tfs = std::chrono::steady_clock::now();
             dexvm::bridge::ViewSnapshot snap =
-                (!defer_traversal && (layout_dirty || tree_changed || animating))
+                (!defer_traversal && (invalidated || tree_changed || animating))
                     ? dexvm::bridge::BuildSnapshotFromGuest(s, content)
                     : std::move(probe);
+            if (!defer_traversal && (invalidated || tree_changed || animating))
+              diag_final_snap_ms = diag_ms(tfs, std::chrono::steady_clock::now());
             dexvm::bridge::ViewPatch patch =
                 dexvm::bridge::DiffSnapshots(last_snap, snap);
-            if (session_ticks == 79 || session_ticks == 80 || session_ticks == 81) {
+            if (session_loops == 79 || session_loops == 80 || session_loops == 81) {
               __android_log_print(ANDROID_LOG_INFO, "DexVmRender",
                   "diag tick=%lld dirty=%d probe_due=%d changed=%d defer=%d ops=%zu snap=%zu last=%zu",
-                  (long long)session_ticks, (int)layout_dirty, (int)probe_due,
+                  (long long)session_loops, (int)layout_dirty, (int)probe_due,
                   (int)tree_changed, (int)defer_traversal, patch.ops.size(),
                   snap.nodes().size(), last_snap.nodes().size());
             }
@@ -3781,11 +3930,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 const auto extend = tick_now + std::chrono::milliseconds(300);
                 fast_poll_until = extend < poll_deadline ? extend : poll_deadline;
               }
+              auto te = std::chrono::steady_clock::now();
               bool exported = dexvm::bridge::ExportViewTreeFromSnapshot(
                       &s, content, run->width, run->height, run->ui, snap);
-              if (session_ticks == 79 || session_ticks == 80 || session_ticks == 81) {
+              diag_export_ms = diag_ms(te, std::chrono::steady_clock::now());
+              if (session_loops == 79 || session_loops == 80 || session_loops == 81) {
                 __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "diag tick=%lld export=%d",
-                    (long long)session_ticks, (int)exported);
+                    (long long)session_loops, (int)exported);
               }
               if (exported) {
                 last_snap = std::move(snap);
@@ -3819,32 +3970,46 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
             last_idle_probe = tick_now;
           }
-          // Input and animation frames run at ~60 Hz; idle polling backs off.
+          // 阻塞式 Looper 事件循环（对齐原生 MessageQueue.next/epoll 唤醒）：
+          // 有活立刻回环，不人为 sleep；只有真正空闲才阻塞到
+          // min(下一条消息 when, 动画 VSYNC 截止 16ms, 1s 空闲探测)，
+          // 输入、消息入队、停止都会经 eventfd 立即唤醒。
           const auto wait_now = std::chrono::steady_clock::now();
-          // 有待补 traversal 时不能按空闲节奏睡 50ms：抽屉注入帧会把
-          // fast_frames_until 就地压到 tick_now（为的就是马上补测），若等待
-          // 判定仍只看 fast_frames_until，就会掉进 50ms 空闲分支 —— 实测
-          // 点开抽屉到出图中间白等 65ms，全部来自这一次睡眠。有待补工作
-          // 就立刻回环（本帧仍带触摸时退让一帧，避免拖拽期忙转）。
           const bool traversal_pending =
               drawer_traversal_pending || layout_traversal_pending;
-          // 帧率要跟着刷新率走，而不是"再睡 16ms"：本帧实测已花 10~15ms，
-          // 再固定睡 16ms 就掉到 ~30fps；而睡 0 又会让 guest 以 ~100fps 狂发
-          // 帧，宿主队列溢出（>8 帧清空 + mirror 重置出全量帧）—— 表现正是
-          // "动一下、停住、再跳一段"。这里按 16ms 周期补足差额。
-          const auto tick_used_ms =
-              std::chrono::duration_cast<std::chrono::milliseconds>(wait_now - tick_now)
-                  .count();
-          const int64_t paced_ms = (16 - tick_used_ms) > 0 ? (16 - tick_used_ms) : 0;
-          // 不能对"有待补 traversal"特判成 0ms：收起抽屉期间每帧都会重新置上
-          // pending（输入窗口内 defer_traversal 恒真），0ms 会变成自激忙循环 ——
-          // 实测 guest 跑到 4~6ms 一帧（~200fps），每帧还做一次全量快照，宿主
-          // 被补丁灌爆，画面表现为主界面闪动。统一按 16ms 周期补差额。
-          const int64_t wait_ms =
-              (layout_dirty || traversal_pending || wait_now < fast_frames_until ||
-                  wait_now < fast_poll_until)
-                  ? paced_ms
-                  : 50;
+          const bool layout_requested_now =
+              dexvm::runtime::GuestLayoutRequestPending(s) ||
+              dexvm::runtime::GuestDrawRequestPending(s);
+          const bool animation_active = wait_now < fast_frames_until ||
+                                        wait_now < fast_poll_until ||
+                                        choreographer_pending || layout_requested_now ||
+                                        traversal_pending;
+          const bool need_immediate =
+              stop || reset_ui || had_input || pumped > 0;
+          long long wait_deadline_ms = 0;
+          int64_t scheduled_delay_ms = -1;
+          if (!need_immediate) {
+            const auto tick_used_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    wait_now - tick_now)
+                    .count();
+            if (animation_active) {
+              // 帧截止时间（VSYNC/Choreographer 语义）：按 16ms 刷新周期
+              // 补足差额；本帧已超预算则下一帧立即开始。
+              const int64_t paced_ms =
+                  (16 - tick_used_ms) > 0 ? (16 - tick_used_ms) : 0;
+              wait_deadline_ms = dexvm::runtime::VmThreadNowMs() + paced_ms;
+            } else {
+              bool has_due = false;
+              scheduled_delay_ms = dexvm::runtime::NextLooperMessageDelayMs(s, &has_due);
+              if (scheduled_delay_ms < 0) scheduled_delay_ms = 0;
+              if (!has_due) scheduled_delay_ms = 1000;
+              if (scheduled_delay_ms > 1000) scheduled_delay_ms = 1000;
+              wait_deadline_ms =
+                  dexvm::runtime::VmThreadNowMs() + scheduled_delay_ms;
+            }
+          }
+          const auto diag_wait_t0 = std::chrono::steady_clock::now();
           ui_dispatcher.ExitUiTask();
           {
             void* self = dexvm::runtime::VmThreadCurrentHandle();
@@ -3852,15 +4017,33 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = self;
             }
-            dexvm::runtime::VmThreadWaitExternal(self,
-                                                 dexvm::runtime::VmThreadNowMs() + wait_ms,
-                                                 SessionWakePred, &g_session_state);
+            dexvm::runtime::VmThreadWaitEventLoop(self, wait_deadline_ms,
+                                                  SessionWakePred,
+                                                  &g_session_state);
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = nullptr;
             }
           }
+          if (session_loops % 10 == 0) {
+            const auto diag_end = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) {
+              return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+            };
+            __android_log_print(ANDROID_LOG_INFO, "DexVmLoop",
+                "n=%d total=%lld body=%lld probe/trav=%lld wait=%lld pump=%lld pumpn=%zu dirty=%d fast=%d anim=%d pSnap=%lld trav=%lld lis=%lld trav2=%lld fSnap=%lld exp=%lld fps=%d",
+                session_loops, (long long)(ms(diag_loop_t0, diag_end)),
+                (long long)ms(diag_loop_t0, diag_wait_t0),
+                (long long)ms(diag_probe_t0, diag_wait_t0),
+                (long long)ms(diag_wait_t0, diag_end),
+                (long long)ms(tick_now, diag_loop_t0) + pump_ms,
+                pumped, (int)layout_dirty, (int)(diag_wait_t0 < fast_frames_until),
+                (int)animation_active, diag_probe_snap_ms, diag_trav_ms,
+                diag_listener_ms, diag_trav2_ms, diag_final_snap_ms, diag_export_ms,
+                session_presented);
+          }
         }
+        dexvm::runtime::GuestEventLoopClose();
         {
           std::lock_guard<std::mutex> lk(g_session_state.mu);
           g_session_state.active = false;
@@ -3886,19 +4069,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   return true;
 }
 
-size_t CountRegisteredNatives(dexvm::runtime::ClassLinker* linker) {
-  size_t n = 0;
-  if (linker == nullptr) return 0;
-  for (dexvm::runtime::VClass* k : linker->all_classes()) {
-    for (const auto& m : k->direct_methods) {
-      if (m.jni_native_fn != nullptr || m.guest_native_pc != 0) n++;
-    }
-    for (const auto& m : k->virtual_methods) {
-      if (m.jni_native_fn != nullptr || m.guest_native_pc != 0) n++;
-    }
-  }
-  return n;
-}
 
 // System.load(路径) 缺失时按 basename 回落 nativeLibDir（安装布局等价语义：
 // guest 全路径指向的 nativeLibraryDir 即本 VM 的 files/nativeLibDir）。
@@ -4128,8 +4298,11 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
                                  : "host ABI native backend") +
                  " ok, no JNI_OnLoad";
   }
-  rec.detail += ", registered natives now " +
-                std::to_string(CountRegisteredNatives(ctx->state->linker));
+  // 不在 native load 路径上遍历 ClassLinker::all_classes()/VClass::*_methods：
+  // System.loadLibrary 可能由 guest 后台线程并发调用，此时其他线程仍在链接/
+  // 初始化类并修改 all_classes_ 与方法表；无锁遍历会读到 rehash/realloc 后
+  // 的失效迭代器（实测同宿主多轮时 1.1GB 堆下偶发 SEGV）。该计数只用于
+  // 诊断 detail 字符串，直接省略，保持加载路径线程安全。
 
   // JNI_OnLoad 期间 RegisterNatives/FindClass 抛出的 Guest 异常按 loadLibrary
   // 语义上抛（builtins LoadLibraryCommon 传播 pending）。

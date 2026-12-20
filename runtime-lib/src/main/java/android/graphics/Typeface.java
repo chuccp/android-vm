@@ -35,14 +35,21 @@ public class Typeface {
 
     private final int mStyle;
     private final long mNativeHandle;
+    /** 自定义字体文件路径（createFromAsset/createFromFile 的材料化落盘路径；默认 null）。 */
+    private final String mFontFile;
 
     public Typeface() {
-        this(0, 0L);
+        this(0, 0L, null);
     }
 
     private Typeface(int style, long nativeHandle) {
+        this(style, nativeHandle, null);
+    }
+
+    private Typeface(int style, long nativeHandle, String fontFile) {
         this.mStyle = style;
         this.mNativeHandle = nativeHandle;
+        this.mFontFile = fontFile;
     }
 
     public Typeface(AssetManager assetMgr, String path) {
@@ -82,8 +89,9 @@ public class Typeface {
             }
             if (h == 0L) h = VmHostFonts.createFromFamily(null, s);
         }
+        String file = family != null ? family.mFontFile : null;
         if (family != null && family.mStyle == s && family.mNativeHandle == h) return family;
-        return new Typeface(s, h);
+        return new Typeface(s, h, file);
     }
 
     public static Typeface create(Typeface family, int style, boolean isBold) {
@@ -99,18 +107,30 @@ public class Typeface {
     }
 
     public static Typeface createFromAsset(AssetManager assetMgr, String path) {
-        // 资产字体暂按默认字体（APK 内资产需抽取落盘后交宿主）。
-        return create((String) null, 0);
+        if (assetMgr == null || path == null || path.isEmpty()) {
+            throw new RuntimeException("Font asset not found: " + path);
+        }
+        String file = VmHostFonts.materializeAssetFont(path);
+        if (file == null || file.isEmpty()) {
+            throw new RuntimeException("Font asset not found: " + path);
+        }
+        long h = VmHostFonts.available() ? VmHostFonts.createFromFile(file, 0) : 0L;
+        Typeface tf = new Typeface(0, h, file);
+        sAssetCache.put(path, tf);
+        return tf;
     }
+
+    private static final java.util.HashMap<String, Typeface> sAssetCache =
+            new java.util.HashMap<String, Typeface>();
 
     public static Typeface createFromFile(File file) {
         return file != null ? createFromFile(file.getAbsolutePath()) : create((String) null, 0);
     }
 
     public static Typeface createFromFile(String path) {
-        long h = VmHostFonts.available() && path != null
-                ? VmHostFonts.createFromFile(path, 0) : 0L;
-        return new Typeface(0, h);
+        if (path == null) return new Typeface(0, 0L, null);
+        long h = VmHostFonts.available() ? VmHostFonts.createFromFile(path, 0) : 0L;
+        return new Typeface(0, h, path);
     }
 
     public static Typeface defaultFromStyle(int style) {
@@ -186,7 +206,7 @@ public class Typeface {
                     | (this.mItalic ? ITALIC : 0);
             if (this.mPath != null && VmHostFonts.available()) {
                 long h = VmHostFonts.createFromFile(this.mPath, style);
-                if (h != 0) return new Typeface(style, h);
+                if (h != 0) return new Typeface(style, h, this.mPath);
             }
             return create((String) null, style);
         }
@@ -211,7 +231,7 @@ public class Typeface {
 
         public Typeface build() {
             long h = handleFromFamily(this.mFamily, this.mStyle);
-            return new Typeface(this.mStyle, h);
+            return new Typeface(this.mStyle, h, null);
         }
     }
 }

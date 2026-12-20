@@ -342,6 +342,20 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
     return finish(set_result(static_cast<uint64_t>(
         EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message))));
   }
+  if (name == "__libc_current_sigrtmax") {
+    return finish(set_result(64));
+  }
+  if (name == "pthread_atfork") {
+    return finish(set_result(0));
+  }
+  if (name == "pthread_getcpuclockid") {
+    if (cpu.ReadX(1) != 0) {
+      if (!address_space_.IsWritable(cpu.ReadX(1), 4))
+        return finish(set_negative_result(EFAULT));
+      address_space_.WriteU32(cpu.ReadX(1), 3);  // CLOCK_THREAD_CPUTIME_ID
+    }
+    return finish(set_result(0));
+  }
   if (name == "__android_log_write") {
     const std::string tag = read_string(cpu.ReadX(1));
     const std::string message = read_string(cpu.ReadX(2));
@@ -362,6 +376,12 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
     std::string message;
     if (!format_from_registers(cpu.ReadX(3), 4, &message))
       return finish(false);
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(static_cast<int>(cpu.ReadX(1)), tag, message))));
+  }
+  if (name == "__android_log_buf_write") {
+    const std::string tag = read_string(cpu.ReadX(2));
+    const std::string message = read_string(cpu.ReadX(3));
     return finish(set_result(static_cast<uint64_t>(
         EmitGuestLog(static_cast<int>(cpu.ReadX(1)), tag, message))));
   }

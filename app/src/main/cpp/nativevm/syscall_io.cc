@@ -1,10 +1,33 @@
 #include <android/log.h>
+#include <poll.h>
+#include <sys/stat.h>
 #include "nativevm/syscall_runtime.h"
 #include "nativevm/guest_signal.h"
 #include "nativevm/syscall_internal.h"
 
 namespace dexvm::nativevm {
 using namespace syscall_internal;
+
+namespace {
+bool SyscallCancelled(GuestThreadManager& threads) {
+  GuestThread* thread = threads.Current();
+  return thread != nullptr && thread->should_cancel_at_point();
+}
+bool WaitHostFdReady(int host_fd, short events, GuestThreadManager& threads) {
+  for (;;) {
+    if (SyscallCancelled(threads)) return false;
+    pollfd p{};
+    p.fd = host_fd;
+    p.events = events;
+    const int pr = ::poll(&p, 1, 20);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr > 0) return !SyscallCancelled(threads);
+  }
+}
+}  // namespace
 
 GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
   const uint64_t raw_dirfd = arguments[0];
@@ -286,6 +309,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   if (count > SIZE_MAX || !address_space_.IsWritable(address, count)) {
     return GuestSyscallResult::Error(EFAULT);
   }
+  if (SyscallCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
   if (device == VirtualDevice::kFull) {
     static const std::array<uint8_t, 64 * 1024> zeros{};
     uint64_t offset = 0;
@@ -302,11 +326,12 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   if (event != nullptr) {
     if (count < sizeof(uint64_t)) return GuestSyscallResult::Error(EINVAL);
     std::unique_lock<std::mutex> lock(event->mutex);
-    if (event->counter == 0) {
+    while (event->counter == 0) {
       if ((flags & kLinuxONonblock) != 0) {
         return GuestSyscallResult::Error(EAGAIN);
       }
-      event->changed.wait(lock, [&] { return event->counter != 0; });
+      if (SyscallCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+      event->changed.wait_for(lock, std::chrono::milliseconds(20));
     }
     const uint64_t value = event->semaphore ? 1 : event->counter;
     event->counter -= value;
@@ -324,7 +349,9 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
         return GuestSyscallResult::Error(EAGAIN);
       }
       if (!timer->armed) return GuestSyscallResult::Error(EAGAIN);
-      timer->changed.wait_until(lock, timer->next);
+      if (SyscallCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+      const auto slice = now + std::chrono::milliseconds(20);
+      timer->changed.wait_until(lock, timer->next < slice ? timer->next : slice);
       now = std::chrono::steady_clock::now();
       RefreshTimer(*timer, now);
     }
@@ -377,6 +404,13 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
     found->second.virtual_offset += copied;
     return GuestSyscallResult::Ok(copied);
   }
+  if ((flags & kLinuxONonblock) == 0) {
+    struct stat st{};
+    const bool regular = ::fstat(host_fd, &st) == 0 && S_ISREG(st.st_mode);
+    if (!regular && !WaitHostFdReady(host_fd, POLLIN, threads_)) {
+      return GuestSyscallResult::Error(SyscallCancelled(threads_) ? EINTR : errno);
+    }
+  }
   const ssize_t result =
       ::read(host_fd, reinterpret_cast<void *>(address), count);
   return result < 0 ? GuestSyscallResult::Error(errno)
@@ -415,11 +449,12 @@ GuestSyscallResult GuestSyscallDispatcher::Write(uint64_t fd, uint64_t address,
     if (value > kMaximum) return GuestSyscallResult::Error(EINVAL);
     std::unique_lock<std::mutex> lock(event->mutex);
     const auto can_add = [&] { return value <= kMaximum - event->counter; };
-    if (!can_add()) {
+    while (!can_add()) {
       if ((flags & kLinuxONonblock) != 0) {
         return GuestSyscallResult::Error(EAGAIN);
       }
-      event->changed.wait(lock, can_add);
+      if (SyscallCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+      event->changed.wait_for(lock, std::chrono::milliseconds(20));
     }
     event->counter += value;
     event->changed.notify_all();
@@ -445,6 +480,12 @@ GuestSyscallResult GuestSyscallDispatcher::Write(uint64_t fd, uint64_t address,
     return GuestSyscallResult::Ok();
   if (count > SIZE_MAX || !address_space_.IsReadable(address, count)) {
     return GuestSyscallResult::Error(EFAULT);
+  }
+  if (SyscallCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
+  struct stat st{};
+  const bool regular = ::fstat(host_fd, &st) == 0 && S_ISREG(st.st_mode);
+  if (!regular && !WaitHostFdReady(host_fd, POLLOUT, threads_)) {
+    return GuestSyscallResult::Error(SyscallCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result =
       ::write(host_fd, reinterpret_cast<const void *>(address), count);
@@ -1292,6 +1333,12 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
         return GuestSyscallResult::Error(EINVAL);
       }
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmMmapFixed",
+                        "addr=0x%llx size=%zu prot=%d flags=0x%x",
+                        static_cast<unsigned long long>(arguments[0]), size,
+                        static_cast<int>(arguments[2]), flags);
+#endif
     std::string unmap_error;
     if (!address_space_.Unmap(arguments[0], size, &unmap_error)) {
       return GuestSyscallResult::Error(ENOTSUP);
@@ -1450,6 +1497,52 @@ GuestSyscallResult GuestSyscallDispatcher::Munmap(uint64_t address,
   return address_space_.Unmap(address, size, nullptr)
              ? GuestSyscallResult::Ok()
              : GuestSyscallResult::Error(EINVAL);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::Mremap(const Arguments &arguments) {
+  const uint64_t old_address = arguments[0];
+  const uint64_t old_length = arguments[1];
+  const uint64_t new_length = arguments[2];
+  const int flags = static_cast<int>(arguments[3]);
+  if (old_address == 0 || old_length == 0 || new_length == 0 ||
+      (old_address & (guest_page_size_ - 1)) != 0) {
+    return GuestSyscallResult::Error(EINVAL);
+  }
+  const size_t old_size =
+      static_cast<size_t>(AlignUp(old_length, guest_page_size_));
+  const size_t new_size =
+      static_cast<size_t>(AlignUp(new_length, guest_page_size_));
+  if (new_size <= old_size) {
+    if (new_size < old_size) {
+      address_space_.Unmap(old_address + new_size, old_size - new_size,
+                           nullptr);
+    }
+    return GuestSyscallResult::Ok(old_address);
+  }
+  Arguments mmap_args{};
+  mmap_args[0] = 0;
+  mmap_args[1] = new_size;
+  mmap_args[2] = kLinuxProtRead | kLinuxProtWrite;
+  mmap_args[3] = kLinuxMapPrivate | kLinuxMapAnonymous;
+  mmap_args[4] = static_cast<uint64_t>(-1);
+  mmap_args[5] = 0;
+  GuestSyscallResult mapped = Mmap(mmap_args);
+  if (mapped.error != 0) return mapped;
+  const uint64_t new_address = mapped.value;
+  std::vector<uint8_t> buffer(64 * 1024);
+  size_t copied = 0;
+  while (copied < old_size) {
+    const size_t chunk = std::min(buffer.size(), old_size - copied);
+    if (!address_space_.Read(old_address + copied, buffer.data(), chunk) ||
+        !address_space_.Write(new_address + copied, buffer.data(), chunk)) {
+      address_space_.Unmap(new_address, new_size, nullptr);
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    copied += chunk;
+  }
+  address_space_.Unmap(old_address, old_size, nullptr);
+  (void)flags;
+  return GuestSyscallResult::Ok(new_address);
 }
 
 GuestSyscallResult GuestSyscallDispatcher::Mprotect(uint64_t address,

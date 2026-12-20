@@ -9,6 +9,7 @@ public final class GuestAppTask {
     public volatile int processId;
     public volatile String state = "created";
     public volatile String report = "";
+    public volatile boolean stopRequested;
     public volatile int windowWidth = 720;
     public volatile int windowHeight = 1600;
 

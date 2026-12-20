@@ -51,7 +51,15 @@ struct LoaderState {
   std::vector<dex::DexFile*> dex_files;       // 自身 DexFile 列表（DexPathList 顺序）
   std::string native_library_path;            // ':' 分隔（libPath）
   runtime::VObject* loader_object = nullptr;  // 对应 java.lang.ClassLoader 对象
+  // dex 定义权属的 ClassLoader：loader_object 可被 ContextImpl.mPackageInfo.
+  // mClassLoader 语义切换成子 loader（动态模块钩子），但该子 loader 只做委派、
+  // 自身无 dex；从本 state 的 dex 定义的类仍归属最初安装 app dex 的 loader
+  // （ART：ClassLoader 定义类归属实际 loadClass 的父 loader，runtime package 一致）。
+  runtime::VObject* dex_loader_object = nullptr;
   bool is_boot = false;                       // boot class loader 落点
+  runtime::VObject* DefiningLoader() const {
+    return dex_loader_object != nullptr ? dex_loader_object : loader_object;
+  }
   // 资源源（M5 ServiceLoader/ClassLoader.getResources 面）：dexPath 里的
   // .apk/.jar zip 路径（DexPathList 顺序）。boot runtime.dex 为裸 .dex，无资源。
   std::vector<std::string> resource_zips;
@@ -99,6 +107,7 @@ class LoaderRegistry {
   // loader 对象 ↔ 状态绑定（dalvik.system.BaseDexClassLoader 构造 intrinsic 用）
   void BindObject(runtime::VObject* obj, LoaderState* state) {
     if (obj == nullptr || state == nullptr) return;
+    if (state->loader_object == nullptr) state->dex_loader_object = obj;
     state->loader_object = obj;
     object_to_state_[obj] = state;
   }

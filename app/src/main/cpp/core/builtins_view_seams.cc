@@ -12,6 +12,7 @@
 #include <android/log.h>
 #endif
 
+#include "core/framework_api/app.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_api/resources.h"
 #include "core/framework_api/view.h"
@@ -242,6 +243,38 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     Value value{};
     value.i = color;
     return value;
+  }
+  // AOSP Context.startActivity：Application/ContextImpl 等非 Activity Context
+  // 同样经 AMS 拉起目标 Activity；VmContext seam 作为统一落点。
+  if (name == "startActivity") {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCtxStart", "VmContext.startActivity n=%zu ctx=%p intent=%p",
+                        n, n > 0 ? (void*)context : nullptr,
+                        n > 1 ? (void*)args[1].ref : nullptr);
+#endif
+    if (n >= 2 && args[1].ref != nullptr) {
+      Value call[1] = {args[1]};
+      return ActStartActivityImpl(state, context, call, 1, ok);
+    }
+    return Value{};
+  }
+  if (name == "startActivities") {
+    if (n >= 2 && args[1].ref != nullptr) {
+      ObjHeader* arr_h = args[1].ref;
+      VArray* arr = reinterpret_cast<VArray*>(arr_h);
+      for (int32_t i = 0; i < arr->length; ++i) {
+        Value elem{};
+        ObjHeader* item = nullptr;
+        std::memcpy(&item, arr->element(i), sizeof(item));
+        elem.ref = item;
+        if (elem.ref != nullptr) {
+          Value call[1] = {elem};
+          Value ret = ActStartActivityImpl(state, context, call, 1, ok);
+          if (!*ok) return ret;
+        }
+      }
+    }
+    return Value{};
   }
   state.ThrowNew("Ljava/lang/UnsupportedOperationException;",
                  "VmContext method not implemented: " + name);

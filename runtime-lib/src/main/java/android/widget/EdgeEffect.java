@@ -63,6 +63,11 @@ public class EdgeEffect {
         return mMaxHeight;
     }
 
+    /** AOSP EdgeEffect.getDistance：当前拉出距离（0..1）。 */
+    public float getDistance() {
+        return mDistance;
+    }
+
     public boolean draw(Canvas canvas) {
         return false;
     }

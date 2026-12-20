@@ -1,6 +1,9 @@
 #include "nativevm/guest_heap_allocator.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
+
+#include <android/log.h>
 
 #include <algorithm>
 #include <cstring>

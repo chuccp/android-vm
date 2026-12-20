@@ -17,6 +17,15 @@ jstring NativeFontString(JNIEnv* env, jclass, jlong id);
 jstring NativeFontText(JNIEnv* env, jclass, jlong id);
 void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat width,
                         jintArray metrics, jboolean metrics_ok);
+jint NativeFontColor(JNIEnv* env, jclass, jlong id);
+jint NativeFontAlign(JNIEnv* env, jclass, jlong id);
+jfloat NativeFontX(JNIEnv* env, jclass, jlong id);
+jfloat NativeFontY(JNIEnv* env, jclass, jlong id);
+jint NativeFontWidth(JNIEnv* env, jclass, jlong id);
+jint NativeFontHeight(JNIEnv* env, jclass, jlong id);
+jfloat NativeFontScaleX(JNIEnv* env, jclass, jlong id);
+void NativeFontCompletePixels(JNIEnv* env, jclass, jlong id, jintArray pixels,
+                              jint width, jint height);
 
 jbyteArray NativeSqliteTake(JNIEnv* env, jclass);
 void NativeSqliteComplete(JNIEnv* env, jclass, jlong id, jbyteArray response);

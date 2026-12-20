@@ -24,6 +24,8 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/framework_api/misc.h"
 #include "core/gc.h"
+#include "core/session_data.h"
+#include "core/scope_state.h"
 #include "core/interpreter.h"
 #include "framework/view_root_runtime.h"
 
@@ -84,17 +86,32 @@ void RegisterGuestWindow(VMState& state, DialogEntry& entry) {
   }
 }
 
-// 窗口登记表（进程级共享；锁 = g_dialog_mu）。
-std::mutex g_dialog_mu;
+// 每 VMState 一份的 Dialog 窗口登记表/宿主视图态（多 AppProcess 常驻时隔离）。
+struct DialogSessionState {
+  std::mutex mu;
+  std::vector<DialogEntry> registry;
+  // Dialog 宿主事件 token：与 guest PopupWindow 的 next_popup_token 低值区间
+  // 分开，避免 nativeDispatchPopupEvent(token,1,0) 误命中另一类弹层。
+  std::atomic<uint32_t> next_dialog_token{1};
+  // 宿主视图态（锁 = g_ctx_state_mutex）。
+  VObject* host_content = nullptr;
+  VObject* probe_dialog = nullptr;
+  int32_t host_width = 720;
+  int32_t host_height = 1280;
+};
 
-std::vector<DialogEntry>& Registry() {
-  static std::vector<DialogEntry> registry;
-  return registry;
+inline DialogSessionState& DialogState() {
+  return SessionData<DialogSessionState>();
 }
 
-// Dialog 宿主事件 token：与 guest PopupWindow 的 next_popup_token 低值区间
-// 分开，避免 nativeDispatchPopupEvent(token,1,0) 误命中另一类弹层。
-std::atomic<uint32_t> g_next_dialog_token{1};
+#define g_dialog_mu (DialogState().mu)
+#define g_next_dialog_token (DialogState().next_dialog_token)
+#define g_host_content (DialogState().host_content)
+#define g_probe_dialog (DialogState().probe_dialog)
+#define g_host_width (DialogState().host_width)
+#define g_host_height (DialogState().host_height)
+
+std::vector<DialogEntry>& Registry() { return DialogState().registry; }
 
 uint32_t NextDialogToken() {
   uint32_t token = 0;
@@ -105,11 +122,6 @@ uint32_t NextDialogToken() {
   } while (token == 0u || token == 0xFFFFFFFFu);
   return token;
 }
-
-// 宿主视图态（进程级共享；锁 = g_ctx_state_mutex）。
-VObject* g_host_content = nullptr;
-int32_t g_host_width = 720;
-int32_t g_host_height = 1280;
 
 int32_t FieldI(VObject* o, const char* name, int32_t fallback) {
   if (o == nullptr || o->klass == nullptr) return fallback;
@@ -164,12 +176,17 @@ void Diag(const char* what, const std::string& detail) {
 // GC 外部根：窗口登记表是 dialog/content 的唯一 C++ 侧强引用（AOSP 由
 // WindowManager 持有；本 VM 由该表持有），不登记会被 GC 回收。
 void MarkDialogRoots(void* ctx, dexvm::gc::ExternalMarkFn mark, void* mark_ctx) {
-  (void)ctx;
-  // 快照后标记：锁内不得调用 GC 回调（避免与登记路径互锁）。
+  auto* state = static_cast<VMState*>(ctx);
+  if (state == nullptr) return;
+  // 快照后标记：锁内不得调用 GC 回调（避免与登记路径互锁）；GC 只针对该
+  // VMState 的 Heap，登记表也按 owner 过滤，不触碰其他 AppProcess 会话。
   std::vector<DialogEntry> snapshot;
   {
-    std::lock_guard<std::mutex> lk(g_dialog_mu);
-    snapshot = Registry();
+    DialogSessionState& ds = SessionDataFor<DialogSessionState>(state);
+    std::lock_guard<std::mutex> lk(ds.mu);
+    for (const auto& e : ds.registry) {
+      if (e.owner == state) snapshot.push_back(e);
+    }
   }
   for (auto& e : snapshot) {
     if (e.dialog != nullptr) mark(mark_ctx, e.dialog);
@@ -177,11 +194,10 @@ void MarkDialogRoots(void* ctx, dexvm::gc::ExternalMarkFn mark, void* mark_ctx) 
   }
 }
 
-void EnsureDialogRootsRegistered() {
-  static std::once_flag once;
-  std::call_once(once, []() {
-    dexvm::gc::AddExternalRootVisitor(&MarkDialogRoots, nullptr);
-  });
+void EnsureDialogRootsRegistered(VMState& state) {
+  if (state.heap != nullptr) {
+    dexvm::gc::AddExternalRootVisitorForHeap(state.heap, &MarkDialogRoots, &state);
+  }
 }
 
 // 单个窗口的 measure/layout（Window 宽高意图 -> spec；默认居中）。
@@ -286,13 +302,18 @@ void LayoutOne(VMState& state, DialogEntry& e) {
 }  // namespace
 
 void ResetDialogWindowsForState(VMState* state) {
-  std::lock_guard<std::mutex> lk(g_dialog_mu);
-  auto& reg = Registry();
-  for (auto it = reg.begin(); it != reg.end();) {
-    if (state == nullptr || it->owner == state) {
-      it = reg.erase(it);
-    } else {
-      ++it;
+  DialogSessionState& ds = state != nullptr ? SessionDataFor<DialogSessionState>(state)
+                                            : DialogState();
+  {
+    std::lock_guard<std::mutex> lock(ds.mu);
+    ds.host_content = nullptr;
+    ds.probe_dialog = nullptr;
+    for (auto it = ds.registry.begin(); it != ds.registry.end();) {
+      if (state == nullptr || it->owner == state) {
+        it = ds.registry.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
 }
@@ -333,7 +354,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
     auto& reg = Registry();
     bool replaced = false;
     for (auto& e : reg) {
-      if (e.dialog == dialog || e.content == content) {
+      if (e.owner == &state && (e.dialog == dialog || e.content == content)) {
         e = entry;
         replaced = true;
         break;
@@ -342,7 +363,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
     if (!replaced) reg.push_back(entry);
   }
   RegisterGuestWindow(state, entry);
-  EnsureDialogRootsRegistered();
+  EnsureDialogRootsRegistered(state);
   // 布局在锁外做（LayoutOne 会回调 guest 代码）。
   std::vector<DialogEntry> snapshot;
   {
@@ -371,7 +392,7 @@ Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     auto& reg = Registry();
     for (auto it = reg.begin(); it != reg.end(); ++it) {
-      if (it->dialog == dialog) {
+      if (it->owner == &state && it->dialog == dialog) {
         removed_content = it->content;
         reg.erase(it);
         removed = true;
@@ -390,7 +411,9 @@ size_t LayoutDialogWindows(VMState& state) {
   std::vector<DialogEntry> snapshot;
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
-    snapshot = Registry();
+    for (const auto& e : Registry()) {
+      if (e.owner == &state) snapshot.push_back(e);
+    }
   }
   for (auto& e : snapshot) LayoutOne(state, e);
   return snapshot.size();
@@ -420,7 +443,7 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
     auto& reg = Registry();
     bool replaced = false;
     for (auto& e : reg) {
-      if (e.dialog == popup || e.content == content) {
+      if (e.owner == &state && (e.dialog == popup || e.content == content)) {
         e = entry;
         replaced = true;
         break;
@@ -429,7 +452,7 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
     if (!replaced) reg.push_back(entry);
   }
   RegisterGuestWindow(state, entry);
-  EnsureDialogRootsRegistered();
+  EnsureDialogRootsRegistered(state);
   // 用登记后的条目布局（替换位置可能不在表尾）；锁外做（回调 guest 代码）。
   std::vector<DialogEntry> snapshot;
   {
@@ -453,7 +476,7 @@ void DismissPopupWindow(VMState& state, VObject* popup) {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     auto& reg = Registry();
     for (auto it = reg.begin(); it != reg.end(); ++it) {
-      if (it->dialog == popup) {
+      if (it->owner == &state && it->dialog == popup) {
         removed_content = it->content;
         reg.erase(it);
         removed = true;
@@ -468,12 +491,15 @@ void DismissPopupWindow(VMState& state, VObject* popup) {
   }
 }
 
-size_t CollectDialogWindows(DialogWindowInfo* out, size_t max) {
+size_t CollectDialogWindows(DialogWindowInfo* out, size_t max, VMState* state) {
   if (out == nullptr || max == 0) return 0;
+  VMState* owner = state != nullptr ? state : scope::CurrentVMState();
   std::vector<DialogEntry> snapshot;
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
-    snapshot = Registry();
+    for (const auto& e : Registry()) {
+      if (owner == nullptr || e.owner == owner) snapshot.push_back(e);
+    }
   }
   size_t count = 0;
   for (auto& e : snapshot) {
@@ -501,7 +527,7 @@ bool CancelDialogByToken(VMState& state, uint32_t token) {
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     for (const auto& e : Registry()) {
-      if (e.kind == 0 && e.token == token && e.dialog != nullptr) {
+      if (e.owner == &state && e.kind == 0 && e.token == token && e.dialog != nullptr) {
         dialog = e.dialog;
         break;
       }
@@ -520,7 +546,7 @@ bool CancelDialogByToken(VMState& state, uint32_t token) {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     auto& reg = Registry();
     for (auto it = reg.begin(); it != reg.end(); ++it) {
-      if (it->dialog == dialog) {
+      if (it->owner == &state && it->dialog == dialog) {
         removed_content = it->content;
         reg.erase(it);
         removed = true;
@@ -542,8 +568,6 @@ bool CancelDialogByToken(VMState& state, uint32_t token) {
 // 窗口登记 → 快照叠加根（kPropWindowDim）→ 宿主物化。验证 show/dismiss
 // 两端与 dim 遮罩，避免只能等 app 恰好走到某个弹框路径。
 namespace {
-
-VObject* g_probe_dialog = nullptr;  // 进程级共享；锁 = g_ctx_state_mutex
 
 void ProbeClearException(VMState& state) {
   if (state.HasPendingException()) state.ClearException();

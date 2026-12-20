@@ -26,6 +26,11 @@ public abstract class Uri implements Comparable<Uri> {
         return new StringUri(uriString);
     }
 
+    public static Uri fromFile(File file) {
+        if (file == null) throw new NullPointerException("file");
+        return parse("file://" + encode(file.getAbsolutePath(), "/"));
+    }
+
     public static Uri fromParts(String scheme, String ssp, String fragment) {
         StringBuilder sb = new StringBuilder();
         if (scheme != null) sb.append(scheme).append(':');
@@ -152,6 +157,14 @@ public abstract class Uri implements Comparable<Uri> {
     public String getLastPathSegment() {
         List<String> segs = getPathSegments();
         return segs.isEmpty() ? null : segs.get(segs.size() - 1);
+    }
+
+    public boolean getBooleanQueryParameter(String key, boolean defaultValue) {
+        String value = getQueryParameter(key);
+        if (value == null) return defaultValue;
+        if ("false".equalsIgnoreCase(value) || "0".equals(value)) return false;
+        if ("true".equalsIgnoreCase(value) || "1".equals(value)) return true;
+        return defaultValue;
     }
 
     public String getQueryParameter(String key) {
@@ -321,6 +334,18 @@ public abstract class Uri implements Comparable<Uri> {
         public Builder appendPath(String newSegment) {
             if (mPath == null || mPath.isEmpty() || "/".equals(mPath)) {
                 mPath = "/" + newSegment;
+            } else {
+                mPath = mPath + "/" + newSegment;
+            }
+            return this;
+        }
+
+        public Builder appendEncodedPath(String newSegment) {
+            if (newSegment == null) return this;
+            if (mPath == null || mPath.isEmpty() || "/".equals(mPath)) {
+                mPath = newSegment.startsWith("/") ? newSegment : "/" + newSegment;
+            } else if (newSegment.startsWith("/")) {
+                mPath = mPath + newSegment;
             } else {
                 mPath = mPath + "/" + newSegment;
             }

@@ -276,6 +276,28 @@ Value FCNativeMap(VMState &state, VObject *self, const Value *args, size_t n,
     *ok = false;
     return r;
   }
+  // Java FileChannel.map 语义：映射区超出当前文件大小时，可写模式需先把文件
+  // 扩展到 position+size（否则访问映射区会触发宿主 SIGBUS）；只读模式无法扩展，
+  // 应抛 IOException 而非在访问时崩溃。
+  struct stat st{};
+  int64_t need_end = pos + size;
+  if (::fstat(fd, &st) == 0 && st.st_size < need_end) {
+    if (!writable) {
+      ::close(fd);
+      state.ThrowNew("Ljava/io/IOException;",
+                     "Channel not open for writing - cannot extend file to required size");
+      *ok = false;
+      return r;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(need_end)) != 0) {
+      int err = errno;
+      ::close(fd);
+      state.ThrowNew("Ljava/io/IOException;",
+                     "nativeMap ftruncate " + path + ": " + std::strerror(err));
+      *ok = false;
+      return r;
+    }
+  }
   void *mapped = ::mmap(nullptr, static_cast<size_t>(map_len),
                         PROT_READ | (writable ? PROT_WRITE : 0),
                         writable ? MAP_SHARED : MAP_PRIVATE, fd,
@@ -369,6 +391,49 @@ Value DirectByteBufferNativeSet(VMState& state, VObject* self, const Value* args
   }
   auto* bytes = reinterpret_cast<int8_t*>(static_cast<uintptr_t>(address));
   bytes[static_cast<intptr_t>(args[0].i)] = static_cast<int8_t>(args[1].i);
+  return Value{};
+}
+
+Value VmBufferCopyFromAddress(VMState& state, VObject* self, const Value* args,
+                              size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 4) return Value{};
+  int64_t address = args[0].l;
+  VArray* dst = static_cast<VArray*>(args[1].ref);
+  int32_t off = args[2].i;
+  int32_t len = args[3].i;
+  if (dst == nullptr || len < 0 || off < 0 || off > dst->length - len) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;", "VmBuffer.copyFromAddress");
+    *ok = false;
+    return Value{};
+  }
+  if (len > 0 && address != 0) {
+    std::memcpy(dst->data() + off,
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(address)),
+                static_cast<size_t>(len));
+  }
+  return Value{};
+}
+
+Value VmBufferCopyToAddress(VMState& state, VObject* self, const Value* args,
+                            size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 4) return Value{};
+  int64_t address = args[0].l;
+  VArray* src = static_cast<VArray*>(args[1].ref);
+  int32_t off = args[2].i;
+  int32_t len = args[3].i;
+  if (src == nullptr || len < 0 || off < 0 || off > src->length - len) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;", "VmBuffer.copyToAddress");
+    *ok = false;
+    return Value{};
+  }
+  if (len > 0 && address != 0) {
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)),
+                src->data() + off, static_cast<size_t>(len));
+  }
   return Value{};
 }
 

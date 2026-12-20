@@ -104,6 +104,11 @@ Value PSPrintlnInt(VMState& state, VObject* self, const Value* args, size_t n, b
 Value PSPrintlnLong(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnNone(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSInitNoOp(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PSWriteByte(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PSWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PSWriteBytesRange(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PSClose(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PSFlush(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PSPrintlnStr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void PSWrite(VMState& state, VObject* self, const std::u16string& text, bool newline);
 Value RafNativePrepare(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -124,6 +129,10 @@ Value DirectByteBufferNativeGet(VMState& state, VObject* self, const Value* args
                                 bool* ok);
 Value DirectByteBufferNativeSet(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
+Value VmBufferCopyFromAddress(VMState& state, VObject* self, const Value* args,
+                              size_t n, bool* ok);
+Value VmBufferCopyToAddress(VMState& state, VObject* self, const Value* args,
+                            size_t n, bool* ok);
 // java.net.NetworkInterface（builtins_io.cc；ifaddrs 枚举）
 Value NetIfInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value NetIfGetAll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

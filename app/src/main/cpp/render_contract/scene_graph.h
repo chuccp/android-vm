@@ -154,6 +154,7 @@ enum class ScenePropertyKey : uint16_t {
   kOverlayToken = 2,    // kU32 — 宿主弹层桥身份（PopupWindow/Dialog 外点关闭回灌）
   kHintText = 3,        // kStringUtf8 — TextView/EditText hint 文案
   kHintColor = 4,       // kU32 — TextView/EditText hint 颜色 ARGB
+  kCustomFont = 5,      // kStringUtf8 — TextView 自定义字体文件绝对路径
 };
 
 struct SceneProperty {
@@ -266,6 +267,11 @@ struct SceneNode {
   uint32_t background_resource_id = 0;
   int32_t guest_image_resource = 0;
   int32_t guest_background_resource = 0;
+  // TextView compound drawables: [start, top, end, bottom] guest drawable
+  // resource ids + drawablePadding + drawableTint ARGB.
+  int32_t compound_drawable_side[4] = {0, 0, 0, 0};
+  int32_t compound_drawable_padding = 0;
+  uint32_t compound_drawable_tint = 0;
   int32_t image_scale_type = 0;
   int32_t input_type = 0;
   uint32_t background_tint = 0;

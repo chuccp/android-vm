@@ -31,6 +31,7 @@ enum TlsOpKind : uint8_t {
   kTlsOpWrite = 2,
   kTlsOpRead = 3,
   kTlsOpClose = 4,
+  kTlsOpTrustAnchors = 5,
 };
 
 // 回复状态（guest 侧映射为异常/EOF）；0 成功。
@@ -71,6 +72,7 @@ int64_t TlsQueueOpen(const std::string& host, int port, int connect_timeout_ms);
 int64_t TlsQueueWrite(int64_t handle, const std::string& data);
 int64_t TlsQueueRead(int64_t handle, int max_bytes, int so_timeout_ms);
 int64_t TlsQueueClose(int64_t handle);
+int64_t TlsQueueTrustAnchors();
 
 // 协程化等待回复：deadline_ms<=0 表示无期限。false = 等待超时（回复已清理）。
 bool TlsAwaitReply(int64_t id, int timeout_ms, TlsReply* reply);

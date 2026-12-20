@@ -36,6 +36,22 @@ public final class NativeBridge {
 
     public static native void nativeFontComplete(long id, long handle, float width,
                                                  int[] metrics, boolean metricsOk);
+    public static native int nativeFontColor(long id);
+
+    public static native int nativeFontAlign(long id);
+
+    public static native float nativeFontX(long id);
+
+    public static native float nativeFontY(long id);
+
+    public static native int nativeFontWidth(long id);
+
+    public static native int nativeFontHeight(long id);
+
+    public static native float nativeFontScaleX(long id);
+
+    public static native void nativeFontCompletePixels(long id, int[] pixels,
+                                                       int width, int height);
 
     // ---- Skia path worker（guest Path.op/drawPath -> 宿主真 Skia）----
     public static native long nativeSkiaPathNextRequest();
@@ -115,6 +131,11 @@ public final class NativeBridge {
     public static native boolean nativeAppProcessIsRunning(int processId);
 
     public static native void nativeStopAppProcess(int processId);
+
+    /** 多会话后台驻留：协作挂起/恢复指定 AppProcess 的 guest 会话（保留 VM/UI 状态）。 */
+    public static native void nativeSuspendAppProcess(int processId);
+
+    public static native void nativeResumeAppProcess(int processId);
 
     public static native void nativeReleaseAppProcess(int processId);
 

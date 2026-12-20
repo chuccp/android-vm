@@ -3,6 +3,7 @@
 #include "nativevm/syscall_internal.h"
 
 #include <poll.h>
+#include <android/log.h>
 
 namespace dexvm::nativevm {
 using namespace syscall_internal;
@@ -152,28 +153,33 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
   if (current_thread != nullptr && current_thread->should_cancel_at_point()) {
     return GuestSyscallResult::Error(EINTR);
   }
-  if ((read_set != 0 &&
-       !address_space_.IsWritable(read_set, kGuestFdSetBytes)) ||
-      (write_set != 0 &&
-       !address_space_.IsWritable(write_set, kGuestFdSetBytes)) ||
-      (except_set != 0 &&
-       !address_space_.IsWritable(except_set, kGuestFdSetBytes))) {
-    return GuestSyscallResult::Error(EFAULT);
+  // Linux/bionic select 语义：只访问覆盖位 [0, nfds) 的 (nfds+7)/8 字节。
+  // 调用方的位图缓冲经常按需分配（如 tnet 只给 nfds/8 字节），多写会踩坏
+  // 相邻堆对象（此前稳定复现的 libtnet hash_table 被清零即源于此）。
+  const size_t fd_set_bytes = static_cast<size_t>((nfds + 7) / 8);
+  if (fd_set_bytes != 0) {
+    if ((read_set != 0 &&
+         !address_space_.IsWritable(read_set, fd_set_bytes)) ||
+        (write_set != 0 &&
+         !address_space_.IsWritable(write_set, fd_set_bytes)) ||
+        (except_set != 0 &&
+         !address_space_.IsWritable(except_set, fd_set_bytes))) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
   }
   std::vector<uint8_t> guest_read(kGuestFdSetBytes, 0);
   std::vector<uint8_t> guest_write(kGuestFdSetBytes, 0);
   std::vector<uint8_t> guest_except(kGuestFdSetBytes, 0);
-  if (read_set != 0 &&
-      !address_space_.Read(read_set, guest_read.data(), guest_read.size())) {
+  if (fd_set_bytes != 0 && read_set != 0 &&
+      !address_space_.Read(read_set, guest_read.data(), fd_set_bytes)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  if (write_set != 0 &&
-      !address_space_.Read(write_set, guest_write.data(), guest_write.size())) {
+  if (fd_set_bytes != 0 && write_set != 0 &&
+      !address_space_.Read(write_set, guest_write.data(), fd_set_bytes)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  if (except_set != 0 &&
-      !address_space_.Read(except_set, guest_except.data(),
-                           guest_except.size())) {
+  if (fd_set_bytes != 0 && except_set != 0 &&
+      !address_space_.Read(except_set, guest_except.data(), fd_set_bytes)) {
     return GuestSyscallResult::Error(EFAULT);
   }
   // AOSP/Linux select 的 fd_set 位图只覆盖 guest fd（<= FD_SETSIZE），映射到的
@@ -358,18 +364,16 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
       ++ready_count;
     }
   }
-  if (read_set != 0 &&
-      !address_space_.Write(read_set, ready_read.data(), ready_read.size())) {
+  if (fd_set_bytes != 0 && read_set != 0 &&
+      !address_space_.Write(read_set, ready_read.data(), fd_set_bytes)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  if (write_set != 0 &&
-      !address_space_.Write(write_set, ready_write.data(),
-                            ready_write.size())) {
+  if (fd_set_bytes != 0 && write_set != 0 &&
+      !address_space_.Write(write_set, ready_write.data(), fd_set_bytes)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  if (except_set != 0 &&
-      !address_space_.Write(except_set, ready_except.data(),
-                            ready_except.size())) {
+  if (fd_set_bytes != 0 && except_set != 0 &&
+      !address_space_.Write(except_set, ready_except.data(), fd_set_bytes)) {
     return GuestSyscallResult::Error(EFAULT);
   }
   if (!timeout_is_timespec && timeout != 0) {
@@ -510,10 +514,23 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
       (effective_timeout < 0 || effective_timeout > 10)) {
     effective_timeout = 10;
   }
+  GuestThread *current_thread = threads_.Current();
+  if (current_thread != nullptr && current_thread->should_cancel_at_point()) {
+    return GuestSyscallResult::Error(EINTR);
+  }
+  const int cancellation_fd =
+      current_thread != nullptr ? current_thread->cancellation_wake_fd() : -1;
+  if (cancellation_fd >= 0) {
+    host_fds.push_back(pollfd{cancellation_fd, POLLIN, 0});
+  }
   const int polled = ::poll(host_fds.data(),
                             static_cast<nfds_t>(host_fds.size()),
                             effective_timeout);
   if (polled < 0) return GuestSyscallResult::Error(errno);
+  if (cancellation_fd >= 0 &&
+      (host_fds.back().revents & POLLIN) != 0) {
+    return GuestSyscallResult::Error(EINTR);
+  }
   int written = 0;
   for (size_t index = 0;
        index < candidates.size() && written < max_events; ++index) {

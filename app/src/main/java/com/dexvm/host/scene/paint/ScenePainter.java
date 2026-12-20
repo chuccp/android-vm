@@ -262,20 +262,15 @@ public final class ScenePainter {
         }
         for (SceneNode node : store.frame().nodes) {
             if (!geometry.isEffectivelyVisible(node)) continue;
-            if (node.backgroundResourceId != 0
+            if (node.backgroundResourceId != 0 || node.guestBackgroundResource != 0
                     || Color.alpha(node.backgroundColor) != 0) {
                 renderer.drawNodeBackground(canvas, node);
             }
         }
-        for (SceneLayer layer : store.frame().layers) {
-            if (layer.dimAlpha <= 0f) continue;
-            int alpha = Math.max(0, Math.min(255,
-                    Math.round(layer.dimAlpha * 255f)));
-            canvas.drawColor(Color.argb(alpha,
-                    Color.red(layer.dimColor),
-                    Color.green(layer.dimColor),
-                    Color.blue(layer.dimColor)));
-        }
+        // 遮罩只在 drawOverlay（子视图绘制之后）按 Dialog 卡片矩形挖洞画一次：
+        // AOSP 里 dim 在 Activity 内容之上、Dialog 窗口之下，不能压暗 Dialog
+        // 自身背景/文字；此前 underlay 再叠一层全屏 dim，导致弹框内容被压暗、
+        // 卡片外区域被双重压暗。
     }
 
     public void drawOverlay(Canvas canvas) {

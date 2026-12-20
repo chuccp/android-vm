@@ -48,6 +48,9 @@ public class Canvas {
     public native int save();
 
     public native int saveLayer(float left, float top, float right, float bottom, Paint paint);
+    public native int saveLayer(RectF bounds, Paint paint);
+
+    public native int saveLayer(RectF bounds, Paint paint, int saveFlags);
 
     public native int saveLayerAlpha(float left, float top, float right, float bottom, int alpha,
                                      int flags);
@@ -94,6 +97,27 @@ public class Canvas {
     public native void drawRect(RectF rect, Paint paint);
 
     public native void drawCircle(float cx, float cy, float radius, Paint paint);
+
+    /** AOSP drawPoint：按 paint 的 strokeWidth/cap 画点；投影面用圆点等价绘制。 */
+    public void drawPoint(float x, float y, Paint paint) {
+        if (paint == null) return;
+        float r = paint.getStrokeWidth() * 0.5f;
+        if (r <= 0f) r = 0.5f;
+        drawCircle(x, y, r, paint);
+    }
+
+    public void drawPoints(float[] pts, int offset, int count, Paint paint) {
+        if (pts == null || paint == null || count <= 0) return;
+        int end = Math.min(pts.length, offset + count * 2);
+        for (int i = offset; i + 1 < end; i += 2) {
+            drawPoint(pts[i], pts[i + 1], paint);
+        }
+    }
+
+    public void drawPoints(float[] pts, Paint paint) {
+        if (pts == null) return;
+        drawPoints(pts, 0, pts.length / 2, paint);
+    }
 
     public native void drawRoundRect(float left, float top, float right, float bottom,
                                      float rx, float ry, Paint paint);

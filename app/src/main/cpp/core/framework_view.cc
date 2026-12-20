@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -108,12 +109,52 @@ void ClearGuestLayoutRequested(VMState &state, VObject *v) {
     state.guest.layout_requested_views.erase(v);
 }
 
-void RequestGuestLayout(VMState &state) { state.guest.layout_requested = true; }
+void RequestGuestLayout(VMState &state) {
+  state.guest.layout_requested = true;
+  static std::atomic<uint64_t> diag_req_count{0};
+  const uint64_t seq = diag_req_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (seq <= 12 || (seq % 60) == 0) {
+    ExecutionContext *ec = CurrentExecutionContext();
+    std::string chain;
+    if (ec != nullptr) {
+      int shown = 0;
+      for (auto it = ec->frame_stack.rbegin();
+           it != ec->frame_stack.rend() && shown < 8; ++it, ++shown) {
+        Frame *f = *it;
+        if (f == nullptr || f->method == nullptr) continue;
+        if (!chain.empty()) chain += " <- ";
+        if (f->method->declaring != nullptr) chain += f->method->declaring->descriptor;
+        chain += ".";
+        chain += f->method->name;
+        chain += "@";
+        chain += std::to_string(f->dex_pc);
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmLayoutReq", "seq=%llu chain=%s",
+                        (unsigned long long)seq, chain.c_str());
+  }
+}
 
 bool TakeGuestLayoutRequest(VMState &state) {
   const bool requested = state.guest.layout_requested;
   state.guest.layout_requested = false;
   return requested;
+}
+
+bool GuestLayoutRequestPending(VMState &state) {
+  return state.guest.layout_requested;
+}
+
+void RequestGuestDraw(VMState &state) { state.guest.draw_requested = true; }
+
+bool TakeGuestDrawRequest(VMState &state) {
+  const bool requested = state.guest.draw_requested;
+  state.guest.draw_requested = false;
+  return requested;
+}
+
+bool GuestDrawRequestPending(VMState &state) {
+  return state.guest.draw_requested;
 }
 
 void SetGuestWindowFocused(VMState &state, bool focused) {
@@ -156,21 +197,6 @@ bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
                    attached ? "onAttachedToWindow" : "onDetachedFromWindow", {},
                    "V", nullptr, 0, &out)) {
     state.ClearException();
-  }
-  if (attached && view->klass != nullptr &&
-      view->klass->descriptor.find("constraintlayout/widget/Barrier;") != std::string::npos) {
-    VField* rf = FindInstanceField(view->klass, "mReferenceIds");
-    ObjHeader* rv = rf ? GetRefField(view, rf->offset) : nullptr;
-    VField* cf = FindInstanceField(view->klass, "mCount");
-    int cnt = cf ? GetIField(view, cf->offset) : -99;
-    VField* idf = FindInstanceField(view->klass, "mIds");
-    int id0 = -1;
-    if (idf) {
-      ObjHeader* arr = GetRefField(view, idf->offset);
-      if (arr != nullptr) { VArray* va = reinterpret_cast<VArray*>(arr); if (va->length > 0) { int32_t tmp=0; memcpy(&tmp, va->element(0), sizeof(tmp)); id0 = tmp; } }
-    }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmHelperDbg",
-        "attach Barrier refs=%d count=%d id0=0x%x", rv ? 1 : 0, cnt, id0);
   }
   if (attached_field != nullptr && !attached) {
     SetIField(view, attached_field->offset, 0);
@@ -1603,13 +1629,6 @@ Value ViewRequestLayout(VMState &state, VObject *self, const Value *args,
   // AOSP：标记树脏 -> 下一帧 traversal（异步 UI 的驱动面，不能是空实现）。
   MarkLayoutRequestedChain(state, self);
   RequestGuestLayout(state);
-  if (ThrowProbeAllEnabled() && self != nullptr && self->klass != nullptr) {
-    const std::string& d = self->klass->descriptor;
-    if (d.find("RecyclerView") != std::string::npos || d.find("ViewPager") != std::string::npos) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmReqLayout", "view=%p cls=%s",
-                          (void*)self, d.c_str());
-    }
-  }
   return Value{};
 }
 
@@ -1626,13 +1645,12 @@ Value ViewIsLayoutRequested(VMState &state, VObject *self, const Value *args,
 
 Value ViewInvalidate(VMState &state, VObject *self, const Value *args, size_t n,
                      bool *ok) {
-  (void)state;
   (void)self;
   (void)args;
   (void)n;
   *ok = true;
-  // invalidate 只要求重绘；本 VM 重绘 = 一次完整 traversal（draw 命令流记录）。
-  RequestGuestLayout(state);
+  // AOSP View.invalidate 只调度绘制（performDraw），不触发 measure/layout。
+  RequestGuestDraw(state);
   return Value{};
 }
 

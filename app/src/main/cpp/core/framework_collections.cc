@@ -16,6 +16,7 @@
 #include "core/builtins_api/common.h"
 #include "core/framework_builtins.h"
 #include "core/framework_api/os.h"
+#include "core/session_data.h"
 #include "core/intrinsic.h"
 #include "core/vm_types.h"
 
@@ -41,9 +42,16 @@ struct LinkedListLayout {
   uint32_t prev_off = 0;
 };
 
-// 进程级共享布局缓存 + 进程级锁（此前 thread_local 锁在多 Carrier 下形同虚设）。
-LinkedListLayout g_ll;
-std::mutex g_ll_mu;
+// 每 VMState 独立布局缓存（缓存的 VClass* 属于本会话 ClassLinker）。
+struct CollectionSessionState {
+  LinkedListLayout ll;
+  std::mutex ll_mu;
+};
+inline CollectionSessionState& CollectionState() {
+  return SessionData<CollectionSessionState>();
+}
+#define g_ll (CollectionState().ll)
+#define g_ll_mu (CollectionState().ll_mu)
 
 // 布局快照：放锁后使用，避免持锁遍历 guest 对象。
 LinkedListLayout SnapshotLayout() {

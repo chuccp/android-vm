@@ -17,6 +17,8 @@ Value CLGetSystemResourceAsStream(VMState& state, VObject* self, const Value* ar
                                   bool* ok);
 Value CLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CLLoadClassWithResolve(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok);
 Value DexCloseDexFile(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexDefineClassNative(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexGetClassNameList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

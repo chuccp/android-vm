@@ -68,6 +68,9 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
+#include "core/session_data.h"
+#include "core/scope_state.h"
+#include "core/thread_runtime.h"
 #include "core/host_view_seams.h"
 #include "contract/host_jni/host_event_bridge_jni.h"
 #include "contract/host_jni/runtime_backend_jni.h"
@@ -3362,7 +3365,6 @@ bool DumpBridgeMetadata(const char* apk_path, const char* base_path,
 
 std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
   std::string result;
-  dexvm::runtime::ResetGuestExecutionCancel();
 
   do {
     if (boot_path == nullptr || app_path == nullptr) {
@@ -3375,14 +3377,6 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // __android_log_print，会进 ART 的 logger 适配器并崩在
     // __android_log_logd_logger（tombstone #00-#05 全在日志链）。
     // 需要采样时再以 attach 过的线程 + 显式开关重建，不再无条件启动。
-    // 桥轨 mirror 复位：同进程多次打开 app 时，上一会话的 baseline 会让本次
-    // 首帧 present 变成 patch（宿主新物化器无基线 -> 拉不到全量树）。
-    dexvm::bridge::ResetUiBridgeProtocol();
-    // App-mode PackageManager identity objects are cached as raw VObject* by
-    // diagnostics; they belong to the previous Heap and must not leak into
-    // this launch (the same linker/heap stack address can be reused).
-    dexvm::diagnostics::ResetAppModeDeviceContext();
-
     // 引导 VM（docs 03 章 §7；lifecycle_smoke 同款）
     dexvm::session::RuntimeContext runtime;
     dexvm::mem::Heap& heap = runtime.heap;
@@ -3390,6 +3384,14 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::ClassLinker& linker = runtime.linker;
     std::vector<std::unique_ptr<dexvm::apk::Session>> sessions;
     std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+
+    // 会话作用域必须在 RegisterFrameworkBuiltins 之前绑定：该函数会按
+    // CurrentVMState() 清空本会话的 Resources/ApplicationInfo/PMS 缓存；
+    // 若此时尚未绑定新 VMState，就会命中宿主线程残留/active 的旧会话，
+    // 把后台驻留应用（例如知乎）的 Context 资源清空。绑定到新建 VMState
+    // 后，初始化只作用于即将启动的会话，不影响其他 AppProcess。
+    dexvm::runtime::VMState state;
+    dexvm::runtime::scope::ScopedHostVMState host_session_scope(&state);
 
     // Compatibility JDK overlay. When the host installs a sibling
     // "legacy-jdk.dex" next to the base APK, its java/javax/sun/jdk classes
@@ -3444,22 +3446,54 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     // 链的语义）。需要恢复借用时把下面两行注册回来即可。
     // linker.SetBridgeClassResolver(&HostBridgeResolveClass);
     // linker.SetBridgeMethodRefresher(&HostEnsureBridgeMethod);
-    dexvm::runtime::VMState state;
+    // 启动线程作用域已在本函数入口绑定到本会话：内部所有 framework/GC/bridge
+    // 调用按本 VMState 解析会话数据（不依赖全局 active，避免与后台会话串扰）。
+    dexvm::runtime::VMState* previous_active_state = nullptr;
+    bool swapped_legacy_active = false;
     auto app_process = dexvm::session::CurrentAppProcess();
     if (app_process != nullptr) {
-      app_process->vm_state = &state;
+      dexvm::session::AppProcessManager::Instance().SetVmState(app_process->id, &state);
       state.guest.vm_process_id = app_process->native_pid;
       state.guest.vm_parent_process_id = app_process->virtual_parent_pid;
       state.guest.vm_uid = app_process->native_uid;
       state.guest.vm_child_process_id = app_process->native_pid;
+    } else {
+      // legacy 单会话（nativeRunApkSession）：宿主 UI 线程没有 TLS，用全局
+      // active 兜底解析到本会话；退出时恢复原值。
+      previous_active_state = dexvm::runtime::scope::g_active_vm_state.exchange(&state);
+      swapped_legacy_active = true;
     }
     state.guest.host_process_id = static_cast<int32_t>(::getpid());
     struct AppProcessStateBinding {
       std::shared_ptr<dexvm::session::AppProcess> process;
       ~AppProcessStateBinding() {
-        if (process != nullptr) process->vm_state = nullptr;
+        if (process != nullptr) {
+          dexvm::session::AppProcessManager::Instance().SetVmState(process->id, nullptr);
+        }
       }
     } app_process_binding{app_process};
+    struct LegacyActiveStateRestore {
+      dexvm::runtime::VMState* previous = nullptr;
+      bool active = false;
+      ~LegacyActiveStateRestore() {
+        if (active) dexvm::runtime::scope::g_active_vm_state.store(previous);
+      }
+    } legacy_active_restore{previous_active_state, swapped_legacy_active};
+    struct VmSessionDataGuard {
+      dexvm::runtime::VMState* state = nullptr;
+      ~VmSessionDataGuard() {
+        if (state != nullptr) {
+          dexvm::jni::UnregisterEnvForState(state);
+          dexvm::gc::GcDetach(*state);
+          dexvm::runtime::EraseSessionDataFor(state);
+        }
+      }
+    } session_data_guard{&state};
+    // 本会话的桥轨 mirror/scene baseline 与 App-mode 身份缓存复位（按当前
+    // 会话数据解析，不影响其他后台 AppProcess）。
+    dexvm::runtime::ResetGuestExecutionCancel();
+    dexvm::bridge::ResetUiBridgeProtocol();
+    dexvm::diagnostics::ResetAppModeDeviceContext();
     struct ShutdownHookScope {
       dexvm::runtime::VMState* state;
       ~ShutdownHookScope() { dexvm::runtime::RunRuntimeShutdownHooks(*state); }
@@ -3868,9 +3902,27 @@ jboolean NativeAppProcessIsRunning(JNIEnv*, jclass, jint id) {
 void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
   auto process = dexvm::session::AppProcessManager::Instance().Find(id);
   if (process == nullptr) return;
-  dexvm::runtime::RequestGuestExecutionCancelForState(process->vm_state);
+  if (process->vm_state != nullptr) {
+    dexvm::runtime::RequestGuestExecutionCancelForState(process->vm_state);
+  }
   std::lock_guard<std::mutex> lk(process->session.mu);
   process->session.stop_requested = true;
+}
+
+// 多会话后台驻留：切走时协作挂起该会话 guest 线程（保留全部 VM/UI 状态），
+// 切回时恢复执行；不停止进程、不销毁 AppProcess。
+void NativeSuspendAppProcess(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr || process->vm_state == nullptr) return;
+  dexvm::runtime::GuestSessionSuspend(
+      static_cast<dexvm::runtime::VMState*>(process->vm_state));
+}
+
+void NativeResumeAppProcess(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr || process->vm_state == nullptr) return;
+  dexvm::runtime::GuestSessionResume(
+      static_cast<dexvm::runtime::VMState*>(process->vm_state));
 }
 
 void NativeReleaseAppProcess(JNIEnv* env, jclass, jint id) {
@@ -3887,6 +3939,9 @@ void NativeRequestAppProcessSnapshot(JNIEnv*, jclass, jint id) {
   auto process = dexvm::session::AppProcessManager::Instance().Find(id);
   if (process == nullptr) return;
   std::lock_guard<std::mutex> lk(process->session.mu);
+  // 切回该会话/窗口尺寸变化：丢弃队列里属于其他进程基线或旧尺寸的残留 patch，
+  // 由 reset_ui 重新导出全量 Scene；否则宿主在 reset 帧到达前会先应用旧 patch。
+  process->session.frames.clear();
   process->session.reset_ui_requested = true;
 }
 
@@ -4219,6 +4274,8 @@ const JNINativeMethod kMethods[] = {
     {"nativeAppProcessIsRunning", "(I)Z",
      reinterpret_cast<void*>(NativeAppProcessIsRunning)},
     {"nativeStopAppProcess", "(I)V", reinterpret_cast<void*>(NativeStopAppProcess)},
+    {"nativeSuspendAppProcess", "(I)V", reinterpret_cast<void*>(NativeSuspendAppProcess)},
+    {"nativeResumeAppProcess", "(I)V", reinterpret_cast<void*>(NativeResumeAppProcess)},
     {"nativeReleaseAppProcess", "(I)V",
      reinterpret_cast<void*>(NativeReleaseAppProcess)},
     {"nativeRequestAppProcessSnapshot", "(I)V",
@@ -4245,6 +4302,22 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(dexvm::contract::NativeFontText)},
     {"nativeFontComplete", "(JJF[IZ)V",
      reinterpret_cast<void*>(dexvm::contract::NativeFontComplete)},
+    {"nativeFontColor", "(J)I",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontColor)},
+    {"nativeFontAlign", "(J)I",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontAlign)},
+    {"nativeFontX", "(J)F",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontX)},
+    {"nativeFontY", "(J)F",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontY)},
+    {"nativeFontWidth", "(J)I",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontWidth)},
+    {"nativeFontHeight", "(J)I",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontHeight)},
+    {"nativeFontScaleX", "(J)F",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontScaleX)},
+    {"nativeFontCompletePixels", "(J[III)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeFontCompletePixels)},
     {"nativeSkiaPathNextRequest", "()J",
      reinterpret_cast<void*>(dexvm::contract::NativeSkiaPathNextRequest)},
     {"nativeSkiaPathRequest", "(J)[B",

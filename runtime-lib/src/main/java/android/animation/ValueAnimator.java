@@ -42,6 +42,11 @@ public class ValueAnimator extends Animator {
     private int[] mIntValues;
     private Object[] mObjectValues;
     private TypeEvaluator mEvaluator;
+
+    /** AOSP ValueAnimator.setEvaluator：替换对象动画求值器。 */
+    public void setEvaluator(TypeEvaluator evaluator) {
+        mEvaluator = evaluator;
+    }
     private int mValueMode = VALUE_FLOAT;
     private Object mAnimatedValue;
     private long mDuration = 300L;
@@ -107,6 +112,21 @@ public class ValueAnimator extends Animator {
     public void setValues(float... values) {
         mValueMode = VALUE_FLOAT;
         mValues = values;
+    }
+
+    public void setFloatValues(float... values) {
+        setValues(values);
+    }
+
+    public void setIntValues(int... values) {
+        mValueMode = VALUE_FLOAT;
+        if (values == null) {
+            mValues = null;
+            return;
+        }
+        float[] converted = new float[values.length];
+        for (int i = 0; i < values.length; i++) converted[i] = values[i];
+        mValues = converted;
     }
 
     public float[] getValues() {
@@ -263,8 +283,6 @@ public class ValueAnimator extends Animator {
         mStarted = true;
         mLastRepeatCycle = -1;
         mStartTime = SystemClock.uptimeMillis() + mStartDelay;
-        android.util.Log.i("DexVmAnim", "ValueAnimator.start duration=" + mDuration
-                + " now=" + SystemClock.uptimeMillis() + " startTime=" + mStartTime);
         notifyStart();
         mChoreographer = Choreographer.getMainInstance();
         mChoreographer.postFrameCallback(mFrameCallback);
@@ -316,11 +334,6 @@ public class ValueAnimator extends Animator {
             return;
         }
         long now = SystemClock.uptimeMillis();
-        if (mDebugPulse < 6) {
-            mDebugPulse++;
-            android.util.Log.i("DexVmAnim", "pulse now=" + now + " startTime=" + mStartTime
-                    + " duration=" + mDuration);
-        }
         if (now < mStartTime) {
             mChoreographer.postFrameCallback(mFrameCallback);
             return;

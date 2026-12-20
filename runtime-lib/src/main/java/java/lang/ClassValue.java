@@ -1,6 +1,7 @@
 package java.lang;
 
 import java.util.WeakHashMap;
+import java.util.IdentityHashMap;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -40,7 +41,7 @@ public abstract class ClassValue<T> {
 
     private static Entry<?>[] getCacheCarefully(Class<?> type) {
 
-        ClassValueMap map = type.classValueMap;
+        ClassValueMap map = mapOf(type);
         if (map == null)  return EMPTY_CACHE;
         Entry<?>[] cache = map.getCache();
         return cache;
@@ -149,25 +150,36 @@ public abstract class ClassValue<T> {
         static final Entry<?> DEAD_ENTRY = new Entry<>(null, null);
     }
 
+    // Guest java.lang.Class 镜像由 VClass 直接承载，没有 AOSP Class.classValueMap
+    // 实例槽位；用进程级身份映射投射同语义（按 Class 身份一一对应）。
+    private static final IdentityHashMap<Class<?>, ClassValueMap> MAPS =
+            new IdentityHashMap<>();
+    private static final Object CRITICAL_SECTION = new Object();
+
+    private static ClassValueMap mapOf(Class<?> type) {
+        synchronized (CRITICAL_SECTION) {
+            return MAPS.get(type);
+        }
+    }
+
     private static ClassValueMap getMap(Class<?> type) {
 
-        ClassValueMap map = type.classValueMap;
+        ClassValueMap map = mapOf(type);
         if (map != null)  return map;
         return initializeMap(type);
     }
 
-    private static final Object CRITICAL_SECTION = new Object();
     private static final Unsafe UNSAFE = Unsafe.getUnsafe();
     private static ClassValueMap initializeMap(Class<?> type) {
         ClassValueMap map;
         synchronized (CRITICAL_SECTION) {
 
-            if ((map = type.classValueMap) == null) {
+            if ((map = MAPS.get(type)) == null) {
                 map = new ClassValueMap();
 
                 UNSAFE.storeFence();
 
-                type.classValueMap = map;
+                MAPS.put(type, map);
             }
         }
         return map;

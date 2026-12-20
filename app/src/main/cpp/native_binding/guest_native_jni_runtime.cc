@@ -1666,7 +1666,7 @@ nativevm::NativeLoadResult GuestNativeJniRuntime::Load(
     result.error = "nativevm: JNI runtime not initialized";
     return result;
   }
-  return runtime_->Load(elf, guest_path, true, true);
+  return runtime_->Load(elf, guest_path, true, false);
 }
 
 nativevm::NativeCallResult GuestNativeJniRuntime::CallJniOnLoad() {
@@ -1709,7 +1709,7 @@ bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
     } else if (c == '_') {
       symbol += "_1";
     } else if (c == '$') {
-      symbol += "_0";
+      symbol += "_00024";
     } else {
       symbol.push_back(c);
     }
@@ -1719,7 +1719,7 @@ bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
     if (c == '_') {
       symbol += "_1";
     } else if (c == '$') {
-      symbol += "_0";
+      symbol += "_00024";
     } else {
       symbol.push_back(c);
     }
@@ -1744,7 +1744,7 @@ bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
           out += "_1";
           break;
         case '$':
-          out += "_0";
+          out += "_00024";
           break;
         case ';':
           out += "_2";
@@ -1794,7 +1794,51 @@ nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
     result.error = "nativevm: native method has no guest binding";
     return result;
   }
-  return runtime_->CallInternal(method->guest_native_pc, arguments, count);
+  // JNI/AAarch64 ABI：env/self 与整数/引用参数走 GP 寄存器 x0..x7，F/D 参数
+  // 走 FP 寄存器 v0..v7（原始位型）；溢出参数按声明顺序写入 8 字节栈槽。
+  // 不能把所有参数扁平塞进 GP 寄存器——像 Style.nConstruct 这类几十个参数的
+  // JNI 方法会把浮点参数/this 读成垃圾指针并在 native 内崩溃。
+  constexpr uint32_t kAccCriticalNativeFlag = 0x80000u;
+  const bool critical_native = (method->access_flags & kAccCriticalNativeFlag) != 0;
+  uint64_t gp_regs[8] = {};
+  size_t gp_count = 0;
+  uint64_t fp_regs[8] = {};
+  size_t fp_count = 0;
+  std::vector<uint64_t> stack_slots;
+  stack_slots.reserve(count);
+  auto push_gp = [&](uint64_t bits) {
+    if (gp_count < 8) {
+      gp_regs[gp_count++] = bits;
+    } else {
+      stack_slots.push_back(bits);
+    }
+  };
+  auto push_fp = [&](uint64_t bits) {
+    if (fp_count < 8) {
+      fp_regs[fp_count++] = bits;
+    } else {
+      stack_slots.push_back(bits);
+    }
+  };
+  size_t argument_index = 0;
+  if (!critical_native) {
+    if (argument_index < count) push_gp(arguments[argument_index++]);  // JNIEnv*
+    if (argument_index < count) push_gp(arguments[argument_index++]);  // jobject/jclass
+  }
+  for (const std::string& type : method->param_types) {
+    if (argument_index >= count) break;
+    const uint64_t value = arguments[argument_index++];
+    if (!type.empty() && type[0] == 'F') {
+      push_fp(value & 0xffffffffULL);
+    } else if (!type.empty() && type[0] == 'D') {
+      push_fp(value);
+    } else {
+      push_gp(value);
+    }
+  }
+  return runtime_->CallInternalAbi(
+      method->guest_native_pc, gp_regs, gp_count, fp_regs, fp_count,
+      stack_slots.empty() ? nullptr : stack_slots.data(), stack_slots.size());
 }
 
 }  // namespace dexvm::jni

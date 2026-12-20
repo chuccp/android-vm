@@ -30,5 +30,10 @@ public final class Sun extends Provider {
                 "sun.security.provider.HmacSHA256", null, null));
         putService(new Service(this, "Mac", "HmacSHA1",
                 "sun.security.provider.HmacSHA1", null, null));
+        // AES-CBC/ECB + PKCS5Padding + KeyGenerator.AES（纯 Java 实现）
+        putService(new Service(this, "Cipher", "AES",
+                "sun.security.provider.AesCipherSpi", null, null));
+        putService(new Service(this, "KeyGenerator", "AES",
+                "sun.security.provider.AesKeyGenerator", null, null));
     }
 }

@@ -49,6 +49,7 @@ void AssertBuiltinRegistration(const std::vector<VClass*>& all,
 // <clinit> 会被反复重跑（每次重跑 = 静态字段字面量解密清单重新走一遍 =
 // "循环不推进"原地打转实证）。登记表挂 VClass* 为键，只增不清。
 void NoteClinitFailure(VClass* klass);
+void ResetFailedClinitTable();
 bool IsClinitFailed(const VClass* klass);
 
 // java.lang.* 标准 native 方法（Float/Double 位转换等）绑定到 VM intrinsic。

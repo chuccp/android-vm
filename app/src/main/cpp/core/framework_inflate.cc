@@ -71,13 +71,19 @@ const char* AttrNameById(uint32_t id) {
     case 0x010100dc: return "visibility";
     case 0x010100af: return "gravity";
     case 0x010100c4: return "orientation";
+    case 0x010100f2: return "layout";
+    case 0x010100f3: return "inflatedId";
     case 0x010100f4: return "layout_width";
     case 0x010100f5: return "layout_height";
-    case 0x010100f7: return "layout_margin";
+    case 0x01010181: return "layout_weight";
+    case 0x01010128: return "weightSum";
+    case 0x010100f6: return "layout_margin";
+    case 0x010100f7: return "layout_marginLeft";
     case 0x010100f8: return "layout_marginTop";
-    case 0x010100f9: return "layout_marginBottom";
-    case 0x010100fa: return "layout_marginLeft";
-    case 0x010100fb: return "layout_marginRight";
+    case 0x010100f9: return "layout_marginRight";
+    case 0x010100fa: return "layout_marginBottom";
+    case 0x0101053b: return "layout_marginHorizontal";
+    case 0x0101053c: return "layout_marginVertical";
     case 0x0101014f: return "text";
     case 0x01010150: return "hint";
     case 0x01010095: return "textSize";
@@ -102,8 +108,11 @@ const char* AttrNameById(uint32_t id) {
     case 0x0101018e: return "layout_alignParentBottom";
     case 0x0101018f: return "layout_centerInParent";
     case 0x01010190: return "layout_centerHorizontal";
+    case 0x010100b3: return "layout_gravity";
     case 0x01010191: return "layout_centerVertical";
     case 0x01010192: return "layout_alignWithParentIfMissing";
+    case 0x010103b7: return "layout_toStartOf";
+    case 0x010103b8: return "layout_toEndOf";
     case 0x010103b9: return "layout_alignStart";
     case 0x010103ba: return "layout_alignEnd";
     case 0x010103bb: return "layout_alignParentStart";
@@ -615,12 +624,16 @@ VClass* FindGuestClass(VMState& state, VObject* activity, const std::string& tag
   return state.linker->FindClass(&state, loader, desc);
 }
 
-VObject* NewView(InflateContext& ctx, VClass* klass) {
+VObject* BuildVmAttributeSet(InflateContext& ctx,
+                             const std::vector<apk::XmlResAttr>& attrs);
+
+VObject* NewView(InflateContext& ctx, VClass* klass, VObject* attr_set) {
   if (klass == nullptr) return nullptr;
   VObject* view = ctx.state.linker->AllocObject(klass);
   if (view == nullptr) return nullptr;
-  // 构造器选取按 AOSP LayoutInflater 顺序（Context 恒为 activity；AttributeSet
-  // 面以 null 传——属性值已在 inflate 属性映射里落字段）：
+  // 构造器选取按 AOSP LayoutInflater 顺序（Context 恒为 activity；
+  // AttributeSet 传当前 XML 元素的 VmAttributeSet，供 View 构造器里的
+  // obtainStyledAttributes / AppCompat Factory 读取自定义属性）：
   //   (Context, AttributeSet) -> (Context, AttributeSet, int) -> (Context) ->
   //   (Context, AttributeSet, int, int)
   auto try_ctor = [&](const std::vector<std::string>& params) -> bool {
@@ -631,10 +644,12 @@ VObject* NewView(InflateContext& ctx, VClass* klass) {
       for (size_t i = 0; i < params.size(); i++) {
         if (params[i] == "Landroid/content/Context;") {
           full[i + 1].ref = ctx.activity;
+        } else if (params[i] == "Landroid/util/AttributeSet;") {
+          full[i + 1].ref = attr_set;
         } else if (params[i] == "I") {
           full[i + 1].i = 0;
         } else {
-          full[i + 1].ref = nullptr;  // AttributeSet / 其它引用面
+          full[i + 1].ref = nullptr;  // 其它引用面
         }
       }
       Value ret{};
@@ -729,8 +744,47 @@ struct LayoutOverrides {
   std::string dimension_ratio;
   // RelativeLayout 规则：verb -> anchor id（-1 = 父容器）。
   std::vector<std::pair<int, int>> relative_rules;
+  // <include> 合并语义：仅 include 标签上显式出现的 layout_* 覆盖被包含根
+  // 自己的 LP，不能把缺省 width/height 等一起覆盖（AOSP 里 <include layout/>
+  // 未写尺寸时沿用被包含布局根声明的尺寸）。
+  bool has_width = false;
+  bool has_height = false;
+  bool has_weight = false;
+  bool has_margin_left = false;
+  bool has_margin_top = false;
+  bool has_margin_right = false;
+  bool has_margin_bottom = false;
   bool any = false;
 };
+
+static void MergeIncludeOverrides(LayoutOverrides& base, const LayoutOverrides& inc) {
+  if (inc.has_width) base.width = inc.width;
+  if (inc.has_height) base.height = inc.height;
+  if (inc.has_weight) base.weight = inc.weight;
+  if (inc.has_layout_gravity) {
+    base.layout_gravity = inc.layout_gravity;
+    base.has_layout_gravity = true;
+  }
+  if (inc.has_margin_left) base.margin_left = inc.margin_left;
+  if (inc.has_margin_top) base.margin_top = inc.margin_top;
+  if (inc.has_margin_right) base.margin_right = inc.margin_right;
+  if (inc.has_margin_bottom) base.margin_bottom = inc.margin_bottom;
+  if (!inc.behavior.empty()) base.behavior = inc.behavior;
+  for (const auto& rule : inc.relative_rules) {
+    bool replaced = false;
+    for (auto& br : base.relative_rules) {
+      if (br.first == rule.first) {
+        br.second = rule.second;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) base.relative_rules.push_back(rule);
+  }
+  for (const auto& ci : inc.constraint_ints) base.constraint_ints.push_back(ci);
+  for (const auto& cf : inc.constraint_floats) base.constraint_floats.push_back(cf);
+  if (!inc.dimension_ratio.empty()) base.dimension_ratio = inc.dimension_ratio;
+}
 
 bool IsRelativeRuleName(std::string_view n, int* verb, bool* parent_rule) {
   *parent_rule = false;
@@ -743,16 +797,18 @@ bool IsRelativeRuleName(std::string_view n, int* verb, bool* parent_rule) {
   if (n == "layout_alignTop") { *verb = 6; return true; }
   if (n == "layout_alignRight") { *verb = 7; return true; }
   if (n == "layout_alignBottom") { *verb = 8; return true; }
-  if (n == "layout_alignParentLeft") { *verb = 19; *parent_rule = true; return true; }
-  if (n == "layout_alignParentTop") { *verb = 20; *parent_rule = true; return true; }
-  if (n == "layout_alignParentRight") { *verb = 21; *parent_rule = true; return true; }
-  if (n == "layout_alignParentBottom") { *verb = 22; *parent_rule = true; return true; }
-  if (n == "layout_centerInParent") { *verb = 23; *parent_rule = true; return true; }
-  if (n == "layout_centerHorizontal") { *verb = 14; *parent_rule = true; return true; }
+  if (n == "layout_toStartOf") { *verb = 16; return true; }
+  if (n == "layout_toEndOf") { *verb = 17; return true; }
+  if (n == "layout_alignStart") { *verb = 18; return true; }
+  if (n == "layout_alignEnd") { *verb = 19; return true; }
+  if (n == "layout_alignParentLeft") { *verb = 9; *parent_rule = true; return true; }
+  if (n == "layout_alignParentTop") { *verb = 10; *parent_rule = true; return true; }
+  if (n == "layout_alignParentRight") { *verb = 11; *parent_rule = true; return true; }
+  if (n == "layout_alignParentBottom") { *verb = 12; *parent_rule = true; return true; }
   if (n == "layout_centerVertical") { *verb = 13; *parent_rule = true; return true; }
-  if (n == "layout_alignStart") { *verb = 5; return true; }
-  if (n == "layout_alignEnd") { *verb = 7; return true; }
-  if (n == "layout_alignParentStart") { *verb = 19; *parent_rule = true; return true; }
+  if (n == "layout_centerHorizontal") { *verb = 14; *parent_rule = true; return true; }
+  if (n == "layout_centerInParent") { *verb = 15; *parent_rule = true; return true; }
+  if (n == "layout_alignParentStart") { *verb = 20; *parent_rule = true; return true; }
   if (n == "layout_alignParentEnd") { *verb = 21; *parent_rule = true; return true; }
   return false;
 }
@@ -987,8 +1043,114 @@ VObject* MakeNumericLayoutParams(InflateContext& ctx, VObject* parent,
   return lp;
 }
 
+// 把当前 XML 元素的属性打包成 guest VmAttributeSet（按资源 id 携带，不依赖
+// 属性名），供 ConstraintLayout 等库的 LayoutParams(Context, AttributeSet)
+// 走真正的 obtainStyledAttributes 解析约束/枚举/尺寸。资源名被混淆为空时也能
+// 按 styleable attr id 完整还原（通用 AOSP 语义，非单 app 特判）。
+VObject* BuildVmAttributeSet(InflateContext& ctx,
+                             const std::vector<apk::XmlResAttr>& attrs) {
+  VMState& st = ctx.state;
+  std::vector<const apk::XmlResAttr*> kept;
+  kept.reserve(attrs.size());
+  // 同一 attr id 后者覆盖前者（调用方按 appearance -> style -> explicit 排列，
+  // 显式 XML 属性优先级最高），匹配 AOSP TypedArray 单值语义。
+  for (const auto& a : attrs) {
+    if (a.res_id == 0) continue;
+    bool replaced = false;
+    for (auto& k : kept) {
+      if (k->res_id == a.res_id) {
+        k = &a;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) kept.push_back(&a);
+  }
+  int32_t n = static_cast<int32_t>(kept.size());
+  if (n == 0) return nullptr;
+  VClass* int_arr = st.linker->FindClass("[I");
+  VClass* str_cls = st.linker->FindClass("Ljava/lang/String;");
+  VClass* str_arr = str_cls != nullptr ? st.linker->FindArrayClass(str_cls) : nullptr;
+  if (int_arr == nullptr || str_arr == nullptr) return nullptr;
+  VArray* ids = st.linker->AllocArray(int_arr, n);
+  VArray* types = st.linker->AllocArray(int_arr, n);
+  VArray* datas = st.linker->AllocArray(int_arr, n);
+  VArray* vals = st.linker->AllocArray(str_arr, n);
+  if (ids == nullptr || types == nullptr || datas == nullptr || vals == nullptr)
+    return nullptr;
+  for (int32_t i = 0; i < n; i++) {
+    const apk::XmlResAttr& a = *kept[i];
+    ids->store_raw(i, a.res_id);
+    ResolvedValue v;
+    const bool raw_ref = a.value_type == kValueReference ||
+                         a.value_type == kValueDynamicReference;
+    bool resolved = raw_ref ? false : ResolveAttrValue(ctx, a, &v);
+    uint8_t t = resolved ? v.type : a.value_type;
+    uint32_t d = resolved ? v.data : a.value_data;
+    int32_t out_type = 0x10;  // TYPE_INT_DEC（默认整数/枚举）
+    int32_t out_data = static_cast<int32_t>(d);
+    std::string sval;
+    if (raw_ref) {
+      // AOSP obtainStyledAttributes 对资源引用保留 TYPE_REFERENCE + 原始资源 id
+      // （getResourceId 直接读该值）；若把 @id 经资源表解析成目标条目，会把
+      // 约束目标 id 丢成 0（ConstraintLayout 子项底部约束误指父容器）。
+      out_type = 0x01;
+      out_data = static_cast<int32_t>(a.value_data);
+    } else if (t == kValueString) {
+      out_type = 0x03;
+      sval = !v.string.empty() ? v.string : a.value;
+      out_data = 0;
+    } else if (t == kValueFloat) {
+      float f = 0;
+      std::memcpy(&f, &d, sizeof(f));
+      out_type = 0x04;
+      out_data = static_cast<int32_t>(d);
+    } else if (t == kValueFraction) {
+      float f = ComplexToFloat(d);
+      int32_t bits = 0;
+      std::memcpy(&bits, &f, sizeof(bits));
+      out_type = 0x04;
+      out_data = bits;
+    } else if (t == kValueDimension) {
+      float px = DimensionToPx(d);
+      out_type = 0x10;
+      out_data = static_cast<int32_t>(std::lround(px));
+    } else if (t == 0x1c || t == 0x1d || t == 0x1e || t == 0x1f) {
+      out_type = t;
+      out_data = static_cast<int32_t>(d);
+    } else if (t == kValueAttribute) {
+      out_type = 0x00;
+      out_data = 0;
+    }
+    types->store_raw(i, static_cast<uint32_t>(out_type));
+    datas->store_raw(i, static_cast<uint32_t>(out_data));
+    ObjHeader* so = nullptr;
+    if (out_type == 0x03) {
+      so = reinterpret_cast<ObjHeader*>(
+          st.linker->AllocString(Utf8ToUtf16(sval)));
+    }
+    vals->store_raw(i, reinterpret_cast<uintptr_t>(so));
+  }
+  Value cargs[4] = {};
+  cargs[0].ref = reinterpret_cast<ObjHeader*>(ids);
+  cargs[1].ref = reinterpret_cast<ObjHeader*>(types);
+  cargs[2].ref = reinterpret_cast<ObjHeader*>(datas);
+  cargs[3].ref = reinterpret_cast<ObjHeader*>(vals);
+  bool ok = true;
+  VObject* obj = NewLibObject(
+      st, "Landroid/util/VmAttributeSet;",
+      {"[I", "[I", "[I", "[Ljava/lang/String;"}, cargs, 4, &ok);
+  if (!ok || obj == nullptr) {
+    st.ClearException();
+    return nullptr;
+  }
+  return obj;
+}
+
 void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
-                          const LayoutOverrides& ov) {
+                          const LayoutOverrides& ov,
+                          const std::vector<apk::XmlResAttr>* raw_attrs = nullptr,
+                          VObject* prebuilt_attr_set = nullptr) {
   // AOSP：子 View 的 LayoutParams 由父容器 generateLayoutParams(AttributeSet) 产
   // 生（各 ViewGroup 自有 LP 类型——DrawerLayout/RelativeLayout 等强转依赖）。
   VObject* lp = nullptr;
@@ -998,9 +1160,13 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
     VMethod* impl = FindCovariantMethod(
         parent->klass, "generateLayoutParams", {"Landroid/util/AttributeSet;"});
     if (impl != nullptr) {
+      VObject* attr_set = prebuilt_attr_set;
+      if (attr_set == nullptr && raw_attrs != nullptr && !raw_attrs->empty()) {
+        attr_set = BuildVmAttributeSet(ctx, *raw_attrs);
+      }
       Value av[2] = {};
       av[0].ref = parent;
-      av[1].ref = nullptr;  // AttributeSet 面 null（属性值由本引擎字段映射落位）
+      av[1].ref = attr_set != nullptr ? reinterpret_cast<ObjHeader*>(attr_set) : nullptr;
       Value rv{};
       std::string ex_desc;
       if (InvokeMethod(ctx.state, impl, av, 2, &rv)) {
@@ -1098,23 +1264,13 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
     // 等价补点；ConstraintLayout 只读 resolved* 锚点）。
     ResolveLayoutParamsDirection(ctx.state, reinterpret_cast<ObjHeader*>(lp), 0);
   }
-  if (view->klass != nullptr &&
-      view->klass->descriptor.find("constraintlayout/widget/ConstraintLayout;") != std::string::npos) {
-    int lw = -99, lh = -99;
-    if (VField* wf = FindInstanceField(lp->klass, "width")) lw = GetIField(lp, wf->offset);
-    if (VField* hf = FindInstanceField(lp->klass, "height")) lh = GetIField(lp, hf->offset);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmInflateLpDbg",
-        "SETLP view=%p parent=%s lpcls=%s wh=(%d,%d) ov=(%d,%d)",
-        (void*)view,
-        parent && parent->klass ? parent->klass->descriptor.c_str() : "-",
-        lp->klass ? lp->klass->descriptor.c_str() : "-", lw, lh, ov.width, ov.height);
-  }
   ApplyCoordinatorBehavior(ctx, lp, ov.behavior);
 }
 
 // AOSP LayoutInflater.createView 第一步：Factory2/Factory 咨询。
 // 返回非空 View 表示工厂已创建（跳过类解析/构造）；nullptr = 未处理，走默认。
-VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const std::string& tag) {
+VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const std::string& tag,
+                             VObject* attr_set) {
   VObject* inflater = ctx.inflater;
   if (inflater == nullptr || inflater->klass == nullptr) return nullptr;
   auto field_ref = [&](const char* name) -> VObject* {
@@ -1154,7 +1310,7 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
       av[1].ref = reinterpret_cast<ObjHeader*>(parent_view);
       av[2].ref = reinterpret_cast<ObjHeader*>(tag_str);
       av[3].ref = reinterpret_cast<ObjHeader*>(ctx.activity);
-      av[4].ref = nullptr;
+      av[4].ref = attr_set != nullptr ? reinterpret_cast<ObjHeader*>(attr_set) : nullptr;
       argc = 5;
     }
   }
@@ -1169,7 +1325,7 @@ VObject* TryCreateViaFactory(InflateContext& ctx, VObject* parent_view, const st
       av[0].ref = reinterpret_cast<ObjHeader*>(factory);
       av[1].ref = reinterpret_cast<ObjHeader*>(tag_str);
       av[2].ref = reinterpret_cast<ObjHeader*>(ctx.activity);
-      av[3].ref = nullptr;
+      av[3].ref = attr_set != nullptr ? reinterpret_cast<ObjHeader*>(attr_set) : nullptr;
       argc = 4;
     }
   }
@@ -1347,14 +1503,17 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           } else if (ParseRelativeRuleAttr(ctx, attr, name, &inc_ov)) {
           } else if (name == "layout_width") {
             ResolveSizeValue(ctx, attr, &inc_ov.width);
+            inc_ov.has_width = true;
             inc_ov.any = true;
           } else if (name == "layout_height") {
             ResolveSizeValue(ctx, attr, &inc_ov.height);
+            inc_ov.has_height = true;
             inc_ov.any = true;
           } else if (name == "layout_weight") {
             float w = 0.0f;
             if (ResolveFloatValue(ctx, attr, &w)) {
               inc_ov.weight = w;
+              inc_ov.has_weight = true;
               inc_ov.any = true;
             }
           } else if (name == "layout_gravity") {
@@ -1383,24 +1542,52 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             float px = 0;
             if (ResolveDimensionPx(ctx, attr, &px)) {
               inc_ov.margin_top = static_cast<int32_t>(std::lround(px));
+              inc_ov.has_margin_top = true;
               inc_ov.any = true;
             }
           } else if (name == "layout_marginBottom") {
             float px = 0;
             if (ResolveDimensionPx(ctx, attr, &px)) {
               inc_ov.margin_bottom = static_cast<int32_t>(std::lround(px));
+              inc_ov.has_margin_bottom = true;
               inc_ov.any = true;
             }
           } else if (name == "layout_marginLeft" || name == "layout_marginStart") {
             float px = 0;
             if (ResolveDimensionPx(ctx, attr, &px)) {
               inc_ov.margin_left = static_cast<int32_t>(std::lround(px));
+              inc_ov.has_margin_left = true;
               inc_ov.any = true;
             }
           } else if (name == "layout_marginRight" || name == "layout_marginEnd") {
             float px = 0;
             if (ResolveDimensionPx(ctx, attr, &px)) {
               inc_ov.margin_right = static_cast<int32_t>(std::lround(px));
+              inc_ov.has_margin_right = true;
+              inc_ov.any = true;
+            }
+          } else if (name == "layout_margin") {
+            float px = 0;
+            if (ResolveDimensionPx(ctx, attr, &px)) {
+              int32_t m = static_cast<int32_t>(std::lround(px));
+              inc_ov.margin_left = inc_ov.margin_top = inc_ov.margin_right = inc_ov.margin_bottom = m;
+              inc_ov.has_margin_left = inc_ov.has_margin_top = inc_ov.has_margin_right = inc_ov.has_margin_bottom = true;
+              inc_ov.any = true;
+            }
+          } else if (name == "layout_marginHorizontal") {
+            float px = 0;
+            if (ResolveDimensionPx(ctx, attr, &px)) {
+              int32_t m = static_cast<int32_t>(std::lround(px));
+              inc_ov.margin_left = inc_ov.margin_right = m;
+              inc_ov.has_margin_left = inc_ov.has_margin_right = true;
+              inc_ov.any = true;
+            }
+          } else if (name == "layout_marginVertical") {
+            float px = 0;
+            if (ResolveDimensionPx(ctx, attr, &px)) {
+              int32_t m = static_cast<int32_t>(std::lround(px));
+              inc_ov.margin_top = inc_ov.margin_bottom = m;
+              inc_ov.has_margin_top = inc_ov.has_margin_bottom = true;
               inc_ov.any = true;
             }
           } else if (name.rfind("layout_goneMargin", 0) == 0) {
@@ -1463,8 +1650,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         // 覆盖参数写回容器，否则会把父容器自己的 LP 覆盖成 merge 的尺寸
         // （知乎登录页 bbd 根被覆盖成 WRAP_CONTENT 的根因）。
         if (nested_root != nullptr && nested_root != container) {
-          LayoutOverrides effective = inc_ov.any ? inc_ov : nested_ov;
-          SetChildLayoutParams(ctx, container, nested_root, effective);
+          LayoutOverrides effective = nested_ov;
+          if (inc_ov.any) MergeIncludeOverrides(effective, inc_ov);
+          SetChildLayoutParams(ctx, container, nested_root, effective, &ev.attrs);
           if (inc_ov.visibility >= 0) {
             SetIntFieldByName(nested_root, "mVisibility", inc_ov.visibility);
           }
@@ -1478,6 +1666,9 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
 
       bool constraint_approx = false;
       VObject* view = nullptr;
+      // AOSP LayoutInflater：构造器/Factory 的 AttributeSet 为当前 XML 元素的
+      // 显式属性集（style/主题链由 obtainStyledAttributes 另行解析）。
+      VObject* view_attr_set = BuildVmAttributeSet(ctx, ev.attrs);
       {
         // AOSP createView 顺序：Factory2/Factory 优先（tag 替换面——TextView →
         // ZHTextView 等），工厂未处理再走类解析。
@@ -1487,7 +1678,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else {
           container_for_factory = lp_root != nullptr ? lp_root : parent;
         }
-        view = TryCreateViaFactory(ctx, container_for_factory, ev.name);
+        view = TryCreateViaFactory(ctx, container_for_factory, ev.name, view_attr_set);
       }
       if (view == nullptr) {
         std::string descriptor = WidgetDescriptorForTag(ev.name, &constraint_approx);
@@ -1505,7 +1696,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           }
         }
         if (klass == nullptr) klass = ctx.state.linker->FindClass("Landroid/widget/LinearLayout;");
-        view = NewView(ctx, klass);
+        view = NewView(ctx, klass, view_attr_set);
       }
       if (view == nullptr) {
         ctx.error = "inflate: cannot instantiate " + ev.name;
@@ -1614,6 +1805,30 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
       attrs.insert(attrs.end(), appearance_attrs.begin(), appearance_attrs.end());
       attrs.insert(attrs.end(), style_attrs.begin(), style_attrs.end());
       attrs.insert(attrs.end(), explicit_attrs.begin(), explicit_attrs.end());
+      // TextView compound drawables（AOSP TextView 构造器解析的属性面；VM 的
+      // inflater 传 AttributeSet=null 给构造器，这里按 XML 属性统一落到
+      // TextView 的 setCompoundDrawables* / setCompoundDrawablePadding）。
+      int32_t cd_start = 0, cd_end = 0, cd_left = 0, cd_right = 0;
+      int32_t cd_top = 0, cd_bottom = 0, cd_padding = -1, cd_tint = 0;
+      bool cd_has_relative = false;
+      for (const auto& a : attrs) {
+        std::string_view n = AttrName(a);
+        if (n == "drawableStart" || n == "drawableEnd") cd_has_relative = true;
+      }
+      auto call_compound = [&](const char* method, int32_t a0, int32_t a1,
+                               int32_t a2, int32_t a3) {
+        Value args[4] = {};
+        args[0].i = a0;
+        args[1].i = a1;
+        args[2].i = a2;
+        args[3].i = a3;
+        dexvm::runtime::VirtualCallPolicy policy;
+        policy.throw_on_null = false;
+        policy.missing_method = dexvm::runtime::VirtualCallFailure::kReturnFalse;
+        dexvm::runtime::InvokeVirtualByName(
+            ctx.state, view, method, {"I", "I", "I", "I"}, "V", args, 4,
+            nullptr, policy);
+      };
       for (const auto& attr : attrs) {
         std::string_view name = AttrName(attr);
         if (name.empty()) continue;
@@ -1813,12 +2028,64 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                 ctx.state, view, "setColorFilter", {"I"}, "V", &arg, 1, nullptr,
                 policy);
           }
-        } else if (name == "src") {
-          // ImageView/ImageButton：XML 资源引用 id 落 mImageResource（宿主按
-          // guest APK 资源表装载真 drawable；仅引用型值，颜色等忽略）。
-          if (attr.value_type == kValueReference) {
-            SetIntFieldByName(view, "mImageResource",
-                              static_cast<int32_t>(attr.value_data));
+        } else if (name == "drawableStart" || name == "drawableLeft" ||
+                   name == "drawableEnd" || name == "drawableRight" ||
+                   name == "drawableTop" || name == "drawableBottom") {
+          if (attr.value_type == kValueReference ||
+              attr.value_type == kValueDynamicReference) {
+            int32_t rid = static_cast<int32_t>(attr.value_data);
+            if (name == "drawableStart") cd_start = rid;
+            else if (name == "drawableEnd") cd_end = rid;
+            else if (name == "drawableLeft") cd_left = rid;
+            else if (name == "drawableRight") cd_right = rid;
+            else if (name == "drawableTop") cd_top = rid;
+            else if (name == "drawableBottom") cd_bottom = rid;
+          }
+        } else if (name == "drawablePadding") {
+          float px = 0;
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            cd_padding = static_cast<int32_t>(std::lround(px));
+            Value arg{};
+            arg.i = cd_padding;
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setCompoundDrawablePadding", {"I"}, "V",
+                &arg, 1, nullptr, policy);
+          }
+        } else if (name == "drawableTint") {
+          int32_t color = 0;
+          if (ResolveColorValue(ctx, attr, &color)) {
+            cd_tint = color;
+            Value arg{};
+            arg.i = color;
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setCompoundDrawableTintColor", {"I"}, "V",
+                &arg, 1, nullptr, policy);
+          }
+        } else if (name == "src" || name == "srcCompat") {
+          // ImageView/AppCompatImageView：XML 资源引用 id 走 setImageResource
+          // （AOSP：Resources.getDrawable 装载真实 Drawable 并参与固有尺寸测量；
+          // 同时保留资源 id 供宿主按 guest APK 资源表装载）。
+          if (attr.value_type == kValueReference ||
+              attr.value_type == kValueDynamicReference) {
+            int32_t rid = static_cast<int32_t>(attr.value_data);
+            SetIntFieldByName(view, "mImageResource", rid);
+            Value arg{};
+            arg.i = rid;
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setImageResource", {"I"}, "V", &arg, 1,
+                nullptr, policy);
           }
         } else if (name == "padding") {
           float px = 0;
@@ -1882,6 +2149,11 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else if (name == "orientation") {
           int32_t orent = ResolveIntValue(ctx, attr, 1);
           SetIntFieldByName(view, "mOrientation", orent);
+        } else if (name == "weightSum") {
+          float weight_sum = 0.0f;
+          if (ResolveFloatValue(ctx, attr, &weight_sum)) {
+            SetFloatFieldByName(view, "mWeightSum", weight_sum);
+          }
         } else if (name == "visibility") {
           // XML 枚举 0/1/2（visible/invisible/gone）-> View 常量 0/4/8
           // （AOSP View 构造器同映射）
@@ -1957,10 +2229,6 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else if (constraint_helper && name == "constraint_referenced_ids") {
           std::string refs;
           bool rsv = ResolveStringValue(ctx, attr, &refs);
-          __android_log_print(ANDROID_LOG_INFO, "DexVmHelperDbg",
-              "refs cls=%s rsv=%d refs='%s' raw='%s'",
-              view->klass ? view->klass->descriptor.c_str() : "-", (int)rsv,
-              refs.c_str(), attr.value.c_str());
           if (rsv && !refs.empty()) {
             if (VField* rf = FindFieldInChain(view->klass, "mReferenceIds")) {
               VString* vs = ctx.state.linker->AllocString(Utf8ToUtf16(refs));
@@ -1969,7 +2237,6 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           }
         } else if (constraint_helper && name == "barrierDirection") {
           int32_t dir = ResolveIntValue(ctx, attr, 0);
-          __android_log_print(ANDROID_LOG_INFO, "DexVmHelperDbg", "barrierDirection dir=%d", dir);
           SetIntFieldByName(view, "mIndicatedType", dir);
           if (VField* bf = FindFieldInChain(view->klass, "mBarrier")) {
             VObject* bw = reinterpret_cast<VObject*>(GetRefField(view, bf->offset));
@@ -2068,6 +2335,20 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             ov.margin_right = static_cast<int32_t>(std::lround(px));
             ov.any = true;
           }
+        } else if (name == "layout_marginHorizontal") {
+          float px = 0;
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            int32_t m = static_cast<int32_t>(std::lround(px));
+            ov.margin_left = ov.margin_right = m;
+            ov.any = true;
+          }
+        } else if (name == "layout_marginVertical") {
+          float px = 0;
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            int32_t m = static_cast<int32_t>(std::lround(px));
+            ov.margin_top = ov.margin_bottom = m;
+            ov.any = true;
+          }
         } else if (name == "layout_margin") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
@@ -2076,31 +2357,22 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             ov.any = true;
           }
         }
-        // 其余（app:layout_constraint*、style、src、scaleType…）不解释
+        // 其余（app:layout_constraint*、style、scaleType…）不解释
       }
-      if (stack.empty() && view->klass != nullptr &&
-          view->klass->descriptor.find("constraintlayout/widget/ConstraintLayout;") != std::string::npos) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmInflateLpDbg",
-            "ROOT view=%s ov=(%d,%d,any=%d) parent=%s lp_root=%s",
-            view->klass->descriptor.c_str(), ov.width, ov.height, (int)ov.any,
-            parent && parent->klass ? parent->klass->descriptor.c_str() : "-",
-            lp_root && lp_root->klass ? lp_root->klass->descriptor.c_str() : "-");
+      if (cd_start != 0 || cd_end != 0 || cd_left != 0 || cd_right != 0 ||
+          cd_top != 0 || cd_bottom != 0) {
+        if (cd_has_relative) {
+          call_compound("setCompoundDrawablesRelativeWithIntrinsicBounds",
+                        cd_start != 0 ? cd_start : cd_left, cd_top,
+                        cd_end != 0 ? cd_end : cd_right, cd_bottom);
+        } else {
+          call_compound("setCompoundDrawablesWithIntrinsicBounds",
+                        cd_left, cd_top, cd_right, cd_bottom);
+        }
       }
       SetChildLayoutParams(
           ctx, stack.empty() ? (lp_root != nullptr ? lp_root : parent) : stack.back().view, view,
-          ov);
-      if (stack.empty() && view->klass != nullptr &&
-          view->klass->descriptor.find("constraintlayout/widget/ConstraintLayout;") != std::string::npos) {
-        if (VField* lpf = FindFieldInChain(view->klass, "mLayoutParams")) {
-          VObject* lpo = reinterpret_cast<VObject*>(GetRefField(view, lpf->offset));
-          int lw = -99, lh = -99;
-          if (VField* wf = lpo && lpo->klass ? FindInstanceField(lpo->klass, "width") : nullptr) lw = GetIField(lpo, wf->offset);
-          if (VField* hf = lpo && lpo->klass ? FindInstanceField(lpo->klass, "height") : nullptr) lh = GetIField(lpo, hf->offset);
-          __android_log_print(ANDROID_LOG_INFO, "DexVmInflateLpDbg",
-              "AFTER lpcls=%s lpwh=(%d,%d)",
-              lpo && lpo->klass ? lpo->klass->descriptor.c_str() : "-", lw, lh);
-        }
-      }
+          ov, &attrs, view_attr_set);
 
       if (stack.empty()) {
         if (parent != nullptr) {
@@ -2163,19 +2435,6 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
   if (!InflateEvents(ctx, events, parent, lp_root, out_root, out_overrides)) return false;
   if (out_root != nullptr && *out_root != nullptr) {
     VObject* r0 = *out_root;
-    if (layout_res_id == 0x7f0d0b03) {
-      VObject* lpo = nullptr;
-      if (VField* lpf = FindFieldInChain(r0->klass, "mLayoutParams"))
-        lpo = reinterpret_cast<VObject*>(GetRefField(r0, lpf->offset));
-      int lw = -99, lh = -99;
-      if (lpo && lpo->klass) {
-        if (VField* wf = FindInstanceField(lpo->klass, "width")) lw = GetIField(lpo, wf->offset);
-        if (VField* hf = FindInstanceField(lpo->klass, "height")) lh = GetIField(lpo, hf->offset);
-      }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmInflateLpDbg",
-          "END bbd root=%p lpcls=%s wh=(%d,%d)",
-          (void*)r0, lpo && lpo->klass ? lpo->klass->descriptor.c_str() : "-", lw, lh);
-    }
     int ch = 0;
     if (VField* cf = FindFieldInChain(r0->klass, "mChildren")) {
       VArray* arr = reinterpret_cast<VArray*>(GetRefField(r0, cf->offset));

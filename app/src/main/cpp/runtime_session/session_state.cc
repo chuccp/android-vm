@@ -27,7 +27,8 @@ bool SessionWakePredicate(void* state) {
          session->pending_rating_object != 0 || session->pending_scroll_object != 0 ||
          session->pending_drawer_object != 0 ||
          session->pending_menu_object != 0 || session->pending_fields_object != 0 ||
-         session->pending_popup_token != 0 || session->pending_window_width > 0;
+         session->pending_popup_token != 0 || session->pending_window_width > 0 ||
+         session->reset_ui_requested;
 }
 
 }  // namespace dexvm::session

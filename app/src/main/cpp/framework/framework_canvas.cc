@@ -1,8 +1,12 @@
 #include "framework/render.h"
 
+#include "core/font_worker.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace dexvm::framework {
 
@@ -30,6 +34,39 @@ int32_t Canvas::Height() const {
   if (ext_pixels_ != nullptr)
     return ext_h_;
   return vp_h_;
+}
+
+void Canvas::PushViewport(int32_t w, int32_t h) {
+  viewport_stack_.push_back({vp_w_, vp_h_, clip_l_, clip_t_, clip_r_, clip_b_});
+  // Canvas(Bitmap) 的外置像素面保持位图口径（getWidth/getHeight = 位图尺寸）。
+  if (ext_pixels_ != nullptr) return;
+  vp_w_ = std::max(0, w);
+  vp_h_ = std::max(0, h);
+  // 局部 [0,w]x[0,h] 经当前矩阵映射到设备坐标后与现有 clip 求交（静默裁剪，
+  // 不向 DrawSink 记录与宿主节点局部投影重复的 clip 命令）。
+  float x0f, y0f, x1f, y1f;
+  MapPoint(0.0f, 0.0f, &x0f, &y0f);
+  MapPoint(static_cast<float>(w), static_cast<float>(h), &x1f, &y1f);
+  int32_t x0 = static_cast<int32_t>(std::floor(std::min(x0f, x1f)));
+  int32_t y0 = static_cast<int32_t>(std::floor(std::min(y0f, y1f)));
+  int32_t x1 = static_cast<int32_t>(std::ceil(std::max(x0f, x1f)));
+  int32_t y1 = static_cast<int32_t>(std::ceil(std::max(y0f, y1f)));
+  clip_l_ = std::max(clip_l_, x0);
+  clip_t_ = std::max(clip_t_, y0);
+  clip_r_ = std::min(clip_r_, x1);
+  clip_b_ = std::min(clip_b_, y1);
+}
+
+void Canvas::PopViewport() {
+  if (viewport_stack_.empty()) return;
+  ViewportState st = viewport_stack_.back();
+  viewport_stack_.pop_back();
+  vp_w_ = st.w;
+  vp_h_ = st.h;
+  clip_l_ = st.cl;
+  clip_t_ = st.ct;
+  clip_r_ = st.cr;
+  clip_b_ = st.cb;
 }
 
 bool Canvas::GetClipBounds(int32_t out[4]) const {
@@ -102,12 +139,73 @@ void Canvas::DrawText(const uint16_t *chars, int32_t len, int32_t x, int32_t y,
 
 void Canvas::DrawTextStyled(const uint16_t *chars, int32_t len, int32_t x,
                             int32_t y, float text_size, uint32_t argb,
-                            int32_t align, float letter_spacing) {
+                            int32_t align, float letter_spacing,
+                            int64_t font_handle, float scale_x) {
   if (chars == nullptr || len <= 0)
     return;
   if (sink_ != nullptr && !record_suppress_) {
     sink_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
                             letter_spacing);
+  }
+  if (ext_pixels_ == nullptr || ext_w_ <= 0 || ext_h_ <= 0)
+    return;
+  // Canvas(Bitmap).drawText：宿主真字体栈把文本光栅化为 ARGB 像素，
+  // 再按当前矩阵映射到外置像素面做 source-over 合成（不覆盖已有内容）。
+  std::u16string text(reinterpret_cast<const char16_t *>(chars),
+                      static_cast<size_t>(len));
+  std::vector<uint32_t> src(static_cast<size_t>(ext_w_) * ext_h_);
+  if (!dexvm::runtime::RenderHostText(font_handle, text_size, scale_x, argb,
+                                      align, static_cast<float>(x),
+                                      static_cast<float>(y), ext_w_, ext_h_, text,
+                                      src.data())) {
+    return;
+  }
+  const float a = m_[0], b = m_[1], c = m_[2], d = m_[3], e = m_[4], f = m_[5];
+  const float det = a * d - b * c;
+  const bool identity = (a == 1.0f && b == 0.0f && c == 0.0f && d == 1.0f);
+  float x0f, y0f, x1f, y1f;
+  MapPoint(0.0f, 0.0f, &x0f, &y0f);
+  MapPoint(static_cast<float>(ext_w_), static_cast<float>(ext_h_), &x1f, &y1f);
+  int32_t x0 = std::max(clip_l_, static_cast<int32_t>(std::floor(std::min(x0f, x1f))));
+  int32_t y0 = std::max(clip_t_, static_cast<int32_t>(std::floor(std::min(y0f, y1f))));
+  int32_t x1 = std::min(clip_r_, static_cast<int32_t>(std::ceil(std::max(x0f, x1f))));
+  int32_t y1 = std::min(clip_b_, static_cast<int32_t>(std::ceil(std::max(y0f, y1f))));
+  if (!identity && std::fabs(det) < 1e-6f) return;
+  for (int32_t dy = y0; dy < y1; dy++) {
+    uint32_t *row = RowPtr(dy);
+    if (row == nullptr) return;
+    for (int32_t dx = x0; dx < x1; dx++) {
+      int32_t sx = dx - static_cast<int32_t>(e);
+      int32_t sy = dy - static_cast<int32_t>(f);
+      if (!identity) {
+        float qx = static_cast<float>(dx) + 0.5f - e;
+        float qy = static_cast<float>(dy) + 0.5f - f;
+        sx = static_cast<int32_t>(std::floor((d * qx - c * qy) / det));
+        sy = static_cast<int32_t>(std::floor((-b * qx + a * qy) / det));
+      }
+      if (sx < 0 || sy < 0 || sx >= ext_w_ || sy >= ext_h_) continue;
+      uint32_t s = src[static_cast<size_t>(sy) * ext_w_ + sx];
+      uint32_t sa = s >> 24;
+      if (sa == 0) continue;
+      if (sa == 255) {
+        row[static_cast<size_t>(dx)] = s;
+        continue;
+      }
+      uint32_t dst = row[static_cast<size_t>(dx)];
+      uint32_t da = dst >> 24;
+      uint32_t inv = 255 - sa;
+      uint32_t out_a = sa + (da * inv + 127) / 255;
+      if (out_a == 0) continue;
+      auto blend = [&](uint32_t sc, uint32_t dc) -> uint32_t {
+        uint32_t num = sc * sa * 255 + dc * da * inv;
+        return (num / out_a + 127) / 255;
+      };
+      uint32_t r = blend((s >> 16) & 0xff, (dst >> 16) & 0xff);
+      uint32_t g = blend((s >> 8) & 0xff, (dst >> 8) & 0xff);
+      uint32_t bl = blend(s & 0xff, dst & 0xff);
+      row[static_cast<size_t>(dx)] =
+          (out_a << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (bl & 0xff);
+    }
   }
 }
 

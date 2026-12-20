@@ -7,7 +7,10 @@ import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -35,6 +38,7 @@ import com.dexvm.host.runtime.GuestSessionPump;
 import com.dexvm.host.runtime.GuestSurfaceHost;
 import com.dexvm.host.runtime.HostServiceSnapshot;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -232,15 +236,71 @@ public class MainActivity extends Activity {
                 .dismissTopOverlayByBack()) {
             return;
         }
-        if (running) {
-            showDesktop();
-            return;
-        }
         if (runningView != null && runningView.getVisibility() == View.VISIBLE) {
             showDesktop();
             return;
         }
         super.onBackPressed();
+    }
+
+    /** 边框控制条“返回”：向前台 guest 注入 Android BACK 键，由 guest 自己消费。 */
+    private void dispatchGuestBack() {
+        if (runningView == null || runningView.getVisibility() != View.VISIBLE
+                || !running || activeTask == null || !activeTask.hasLiveProcess()) {
+            return;
+        }
+        if (runningView instanceof com.dexvm.host.scene.GuestSceneView
+                && ((com.dexvm.host.scene.GuestSceneView) runningView)
+                .dismissTopOverlayByBack()) {
+            return;
+        }
+        try {
+            long now = SystemClock.uptimeMillis();
+            NativeBridge.nativeDispatchKeyEvent(
+                    KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0, now, now,
+                    0, -1, 0, InputDevice.SOURCE_KEYBOARD, 0);
+            NativeBridge.nativeDispatchKeyEvent(
+                    KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0, now, now + 10,
+                    0, -1, 0, InputDevice.SOURCE_KEYBOARD, 0);
+        } catch (Throwable error) {
+            presentation.appendError("注入 BACK 键失败: " + error);
+        }
+    }
+
+    /** 边框控制条“切换”：最近任务列表（VM 内部多会话互切，不冷启动）。 */
+    private void showRecentsSwitcher() {
+        final List<GuestAppTask> tasks = new ArrayList<>();
+        for (GuestAppTask task : guestTasks.values()) {
+            if (isTaskAlive(task)) tasks.add(task);
+        }
+        if (tasks.isEmpty()) {
+            showDesktop();
+            return;
+        }
+        // 当前前台任务排第一。
+        GuestAppTask current = activeTask;
+        if (current != null && tasks.remove(current)) tasks.add(0, current);
+        String[] labels = new String[tasks.size()];
+        for (int i = 0; i < tasks.size(); i++) {
+            GuestAppTask t = tasks.get(i);
+            boolean isCurrent = t == activeTask && running
+                    && runningView != null && runningView.getVisibility() == View.VISIBLE;
+            String suffix = isCurrent ? "（当前）"
+                    : ("starting".equals(t.state) ? "（启动中）" : "（后台运行中）");
+            labels[i] = t.entry.label + suffix;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("最近任务")
+                .setItems(labels, (dialog, which) -> {
+                    GuestAppTask chosen = tasks.get(which);
+                    if (chosen.hasLiveProcess()) {
+                        resumeBackgroundTask(chosen);
+                    } else if (isTaskAlive(chosen)) {
+                        showDesktop();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
     }
 
     /** 常驻会话退出：置停止标志，会话线程返回后回桌面。 */
@@ -249,8 +309,13 @@ public class MainActivity extends Activity {
         runStatusView.setText("正在退出…");
         Toast.makeText(this, "正在退出应用…", Toast.LENGTH_SHORT).show();
         try {
-            if (activeTask != null && activeTask.processId > 0) {
-                NativeBridge.nativeStopAppProcess(activeTask.processId);
+            GuestAppTask task = activeTask;
+            if (task != null) {
+                task.stopRequested = true;
+                task.state = "stopping";
+                if (task.processId > 0) {
+                    NativeBridge.nativeStopAppProcess(task.processId);
+                }
             } else {
                 NativeBridge.nativeSessionStop();
             }
@@ -273,6 +338,11 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public boolean isAppBackgroundRunning(ApkEntry entry) {
+                return MainActivity.this.isAppBackgroundRunning(entry);
+            }
+
+            @Override
             public void importApk() {
                 startImport();
             }
@@ -289,6 +359,21 @@ public class MainActivity extends Activity {
                     return;
                 }
                 showDesktop();
+            }
+
+            @Override
+            public void onGuestBackPressed() {
+                dispatchGuestBack();
+            }
+
+            @Override
+            public void onHomePressed() {
+                showDesktop();
+            }
+
+            @Override
+            public void onRecentsPressed() {
+                showRecentsSwitcher();
             }
 
             @Override
@@ -323,7 +408,26 @@ public class MainActivity extends Activity {
         runningView.setVisibility(View.GONE);
         desktopView.setVisibility(View.VISIBLE);
         presentation.showDesktop();
+        if (hostShell != null) hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
         refreshApps();
+    }
+
+    private boolean isTaskAlive(GuestAppTask task) {
+        if (task == null) return false;
+        String state = task.state;
+        if ("stopping".equals(state) || "stopped".equals(state) || "failed".equals(state)) {
+            return false;
+        }
+        return "starting".equals(state) || task.hasLiveProcess();
+    }
+
+    private boolean isAppBackgroundRunning(ApkEntry entry) {
+        if (entry == null || entry.apk == null) return false;
+        GuestAppTask task = guestTasks.get(entry.apk.getAbsolutePath());
+        if (!isTaskAlive(task)) return false;
+        boolean foreground = running && activeTask == task
+                && runningView != null && runningView.getVisibility() == View.VISIBLE;
+        return !foreground;
     }
 
     @Override
@@ -360,7 +464,7 @@ public class MainActivity extends Activity {
     private int liveTaskCount() {
         int count = 0;
         for (GuestAppTask task : guestTasks.values()) {
-            if ("starting".equals(task.state) || task.hasLiveProcess()) count++;
+            if (isTaskAlive(task)) count++;
         }
         return count;
     }
@@ -394,12 +498,14 @@ public class MainActivity extends Activity {
 
     private void stopGuestTask(GuestAppTask task) {
         if (task == null) return;
+        task.stopRequested = true;
         task.state = "stopping";
         if (activeTask == task) {
             requestSessionExit();
         } else if (task.processId > 0) {
             NativeBridge.nativeStopAppProcess(task.processId);
         }
+        if (hostShell != null) hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
         refreshApps();
     }
 
@@ -415,21 +521,74 @@ public class MainActivity extends Activity {
             task = new GuestAppTask(app);
             guestTasks.put(key, task);
         }
-        if (activeTask != null && activeTask != task
-                && (running || activeTask.hasLiveProcess()
-                    || "starting".equals(activeTask.state)
-                    || "stopping".equals(activeTask.state))) {
-            // The guest runtime has one main session. A second open request
-            // while a session is starting/running must stop the old process
-            // and activate the new app only after the old guest main has
-            // unwound (otherwise RunGuestMain is re-entered without a task
-            // and the scheduler's wait path aborts).
-            pendingTask = task;
-            activeTask.state = "stopping";
-            requestSessionExit();
+        // 多会话（VM 内部多 AppProcess）：任何已存在的后台任务都保留进程/VM 状态。
+        // 点击其图标只做“挂起当前前台会话 + 激活并恢复目标任务”，不停止任何进程。
+        if (task.hasLiveProcess()) {
+            resumeBackgroundTask(task);
             return;
         }
+        // 冷启动新任务前，把当前前台会话协作挂起到后台（不销毁）。
+        suspendActiveForSwitch(task);
         activateGuestTask(task);
+    }
+
+    /** 切走当前前台会话：协作挂起其 guest 线程（保留全部 VM/UI 状态）。 */
+    private void suspendActiveForSwitch(GuestAppTask next) {
+        GuestAppTask prev = activeTask;
+        if (prev == null || prev == next) return;
+        if (!prev.hasLiveProcess()) {
+            prev.state = "stopped";
+            prev.processId = 0;
+            guestTasks.remove(prev.apkPath(), prev);
+            return;
+        }
+        try {
+            NativeBridge.nativeSuspendAppProcess(prev.processId);
+        } catch (Throwable error) {
+            presentation.appendError("挂起后台会话失败: " + error);
+        }
+        if (!"starting".equals(prev.state)) prev.state = "running";
+    }
+
+    /** 从桌面/其他应用切回后台中的 Guest 任务：保留现有进程与 VM 状态。 */
+    private void resumeBackgroundTask(final GuestAppTask task) {
+        if (task == null || !task.hasLiveProcess()) return;
+        final ApkEntry app = task.entry;
+        final GuestAppTask prev = activeTask;
+        if (prev != null && prev != task && prev.hasLiveProcess()) {
+            try {
+                NativeBridge.nativeSuspendAppProcess(prev.processId);
+            } catch (Throwable error) {
+                presentation.appendError("挂起后台会话失败: " + error);
+            }
+        }
+        activeTask = task;
+        activeApkPath = app.apk.getAbsolutePath();
+        activePackageName = app.packageName;
+        activeLabel = app.label;
+        activeVersionName = app.versionName;
+        activeVersionCode = app.versionCode;
+        sessionMode = true;
+        sessionExitRequested = false;
+        running = true;
+        final boolean wasStarting = "starting".equals(task.state);
+        try {
+            surfaceHost.setApkPath(app.apk.getAbsolutePath());
+            surfaceHost.setProcessId(task.processId);
+            NativeBridge.nativeSetActiveAppProcess(task.processId);
+            NativeBridge.nativeSetAppProcessWindowSize(
+                    task.processId, surfaceHost.windowWidth(), surfaceHost.windowHeight());
+            NativeBridge.nativeRequestAppProcessSnapshot(task.processId);
+            NativeBridge.nativeResumeAppProcess(task.processId);
+        } catch (Throwable ignored) {
+        }
+        if (viewportController != null) viewportController.applyOrientation(app.apk.getAbsolutePath());
+        presentation.resumeBackgroundGuest(app.label);
+        if (wasStarting && runStatusView != null) runStatusView.setText("启动中…");
+        startProgressPoll();
+        startSessionPoll();
+        if (hostShell != null) hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
+        refreshApps();
     }
 
     private void activateGuestTask(final GuestAppTask task) {
@@ -542,17 +701,27 @@ public class MainActivity extends Activity {
                 task.processId = processId;
                 NativeBridge.nativeSetAppProcessWindowSize(
                         processId, task.windowWidth, task.windowHeight);
-                if ("stopping".equals(task.state)) {
+                if (task.stopRequested || "stopping".equals(task.state)) {
                     NativeBridge.nativeReleaseAppProcess(processId);
                     processId = 0;
                     report = "OK stopped";
                 } else {
                     final int createdId = processId;
                     handler.post(() -> {
-                        if (destroyed || activeTask != task) return;
-                        NativeBridge.nativeSetActiveAppProcess(createdId);
-                        surfaceHost.setProcessId(createdId);
-                        startSessionPoll();
+                        if (destroyed) return;
+                        if (task.stopRequested || "stopping".equals(task.state)) {
+                            // 启动过程中已被用户停止：进程一经创建就补发停止。
+                            NativeBridge.nativeStopAppProcess(createdId);
+                            return;
+                        }
+                        if (activeTask == task) {
+                            surfaceHost.setProcessId(createdId);
+                            NativeBridge.nativeSetActiveAppProcess(createdId);
+                            surfaceHost.setProcessId(createdId);
+                            startSessionPoll();
+                        }
+                        // 若创建期间用户已切到另一个 app：本会话在后台继续启动，
+                        // 不抢 active；切回时由 resumeBackgroundTask 恢复/请求全量快照。
                     });
                     report = NativeBridge.nativeRunAppProcess(processId, runtimeDex, apkPath);
                 }
@@ -581,6 +750,9 @@ public class MainActivity extends Activity {
         }
         task.processId = 0;
         guestTasks.remove(task.apkPath(), task);
+        if (!destroyed && hostShell != null) {
+            hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
+        }
         if (!destroyed) refreshApps();
         if (!destroyed && wasActive && next != null) {
             activeTask = null;

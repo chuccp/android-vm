@@ -7,6 +7,16 @@
 
 #include "nativevm/thread_internal.h"
 
+
+extern "C" void DexVmGuestNativeBlockBegin();
+extern "C" void DexVmGuestNativeBlockEnd();
+namespace {
+struct GuestBlockSafeScope {
+  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+};
+}
+
 namespace dexvm::nativevm {
 int GuestThreadManager::RwLockInit(uint64_t address) {
   if (address == 0)
@@ -40,6 +50,7 @@ int GuestThreadManager::RwLockReadLock(uint64_t address, GuestThread *thread) {
     state = entry;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  GuestBlockSafeScope block_scope;
   if (thread->should_cancel_at_point())
     return ECANCELED;
   if (state->writer_tid == thread->tid())
@@ -67,6 +78,7 @@ int GuestThreadManager::RwLockTimedReadLock(
     state = entry;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  GuestBlockSafeScope block_scope;
   if (thread->should_cancel_at_point())
     return ECANCELED;
   if (state->writer_tid == thread->tid())
@@ -116,6 +128,7 @@ int GuestThreadManager::RwLockWriteLock(uint64_t address, GuestThread *thread) {
     state = entry;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  GuestBlockSafeScope block_scope;
   if (thread->should_cancel_at_point())
     return ECANCELED;
   if (state->writer_tid == thread->tid())
@@ -144,6 +157,7 @@ int GuestThreadManager::RwLockTimedWriteLock(
     state = entry;
   }
   std::unique_lock<std::mutex> lock(state->gate);
+  GuestBlockSafeScope block_scope;
   if (thread->should_cancel_at_point())
     return ECANCELED;
   if (state->writer_tid == thread->tid())

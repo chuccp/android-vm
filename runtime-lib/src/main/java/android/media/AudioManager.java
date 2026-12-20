@@ -100,6 +100,9 @@ public class AudioManager {
         };
     }
 
+    public void registerAudioDeviceCallback(AudioDeviceCallback callback, android.os.Handler handler) {}
+    public void unregisterAudioDeviceCallback(AudioDeviceCallback callback) {}
+
     public void requestAudioFocus(Object listener, int streamType, int durationHint) {
     }
 

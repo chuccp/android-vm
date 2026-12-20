@@ -54,6 +54,8 @@ struct GuestBarrierAttributes {
 using GuestExecutionCancellationCheck = bool (*)();
 void SetGuestExecutionCancellationCheck(
     GuestExecutionCancellationCheck check);
+bool GuestExecutionCancellationRequested();
+void NotifyGuestExecutionCancellation();
 
 inline constexpr size_t kGuestCpuSetSize = 128;
 
@@ -147,9 +149,7 @@ class GuestThread {
   bool asynchronous_cancellation() const {
     return asynchronous_cancellation_.load(std::memory_order_acquire);
   }
-  bool should_cancel_at_point() const {
-    return cancellation_enabled() && cancellation_requested();
-  }
+  bool should_cancel_at_point() const;
   // Wake a guest thread blocked in select/poll when Shutdown() requests
   // cancellation. The descriptor is internal and must not be exposed to guest
   // fd sets.
@@ -379,6 +379,7 @@ class GuestThreadManager {
   void SetBoundaryCheck(A64Cpu::BoundaryCheck check, void* ctx = nullptr);
   void SetFaultHandler(A64Cpu::FaultHandler handler);
   void StopAll() { Shutdown(); }
+  void NotifyCancellationAll();
   void ResetMutexesAfterForkChild();
 
  private:

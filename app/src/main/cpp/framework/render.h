@@ -89,17 +89,22 @@ class Canvas {
   int32_t Width() const;
   int32_t Height() const;
   bool GetClipBounds(int32_t out[4]) const;
+  // 每 View 局部视口（AOSP RenderNode 语义）：View.draw 期间 Canvas.getWidth/
+  // getHeight 返回当前 View 尺寸，并把绘制裁剪到当前 View 边界；嵌套 balance。
+  void PushViewport(int32_t w, int32_t h);
+  void PopViewport();
 
   // 直接覆盖写（不做 alpha 混合；alpha<255 原样落像素）。坐标经矩阵映射 + 裁剪。
   // 仅落 Canvas(Bitmap) 外置像素面；缝A 命令照常记录。
   void FillRect(int32_t l, int32_t t, int32_t r, int32_t b, uint32_t argb);
-  // drawText：缝A 命令记录（textSize 按 round(textSize/8) 整数倍网格口径度量）。
-  // 8x8 字体光栅化已退役（不产像素）。
+  // drawText：缝A 命令记录；Canvas(Bitmap) 外置像素面经宿主字体桥真实光栅化
+  // 并 alpha 合成到位图（AOSP drawText 落像素语义）。
   void DrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y, float text_size,
                 uint32_t argb);
   void DrawTextStyled(const uint16_t* chars, int32_t len, int32_t x, int32_t y,
                       float text_size, uint32_t argb, int32_t align,
-                      float letter_spacing);
+                      float letter_spacing, int64_t font_handle = 0,
+                      float scale_x = 1.0f);
   void DrawLineF(float x0, float y0, float x1, float y1, float stroke_w, uint32_t argb,
                  int32_t cap);
   void DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w, uint32_t argb,
@@ -119,6 +124,10 @@ class Canvas {
     float m[6];
     int32_t cl, ct, cr, cb;
     int32_t ox, oy;
+  };
+  struct ViewportState {
+    int32_t w, h;
+    int32_t cl, ct, cr, cb;
   };
 
   void InitClip();
@@ -140,6 +149,7 @@ class Canvas {
   int32_t clip_r_ = 0;
   int32_t clip_b_ = 0;
   std::vector<SavedState> stack_;
+  std::vector<ViewportState> viewport_stack_;
   int32_t origin_x_ = 0;
   int32_t origin_y_ = 0;
   // 缝A 记录（bridge::DrawSink；nullptr = 不记录）。
@@ -167,7 +177,7 @@ dexvm::runtime::VObject* WrapCanvas(dexvm::runtime::VMState& state, Canvas* nati
 // ViewRootImpl 等价：performTraversals（measure->layout->draw，缝A 命令记录）。
 // content_view == nullptr（setContentView 未调用）：不产出绘制面，返回 false。
 bool PerformTraversals(dexvm::runtime::VMState& state, dexvm::runtime::VObject* content_view,
-                       int32_t width, int32_t height);
+                       int32_t width, int32_t height, bool do_layout = true);
 void DumpGuestViewTreeForDiag(dexvm::runtime::VObject* v, const char* tag, int32_t budget);
 void DispatchViewComputeScroll(dexvm::runtime::VMState& state,
                                dexvm::runtime::VObject* root);

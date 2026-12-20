@@ -1,5 +1,7 @@
 package javax.net.ssl;
 
+import android.util.Base64;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -7,12 +9,15 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
+import java.math.BigInteger;
 import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * guest SSLSocket 薄壳：字节流与生命周期经 {@link VmTls} 桥到宿主真 TLS
@@ -183,10 +188,28 @@ final class BridgedSSLSocket extends SSLSocket {
 
         BridgedX509Certificate leaf = new BridgedX509Certificate(
                 first(lines, "subject"), first(lines, "issuer"), sans, keyAlgorithm, keyEncoded);
+
+        // 完整对端证书链（宿主按 cert=/cert_san= 行投影；空则回退 leaf）。
+        Certificate[] parsedChain = BridgedCertificateCodec.decodeCertRecords(lines);
+        Certificate[] peerChain = parsedChain.length > 0
+                ? parsedChain : new Certificate[] {leaf};
         String protocol = first(lines, "protocol");
         String cipher = first(lines, "cipher");
         this.session = new BridgedSSLSession(protocol, cipher, target, targetPort,
-                new Certificate[] {leaf});
+                peerChain);
+    }
+
+    private static String decodeUtf8(String b64) {
+        if (b64 == null || b64.isEmpty()) return "";
+        try {
+            return new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String decodeB64(String b64) {
+        return decodeUtf8(b64);
     }
 
     private static String first(Map<String, List<String>> lines, String key) {
@@ -359,6 +382,44 @@ final class BridgedSSLSocket extends SSLSocket {
         }
     }
 
+    /**
+     * 从 HTTP 请求头的 Accept-Encoding 行移除 br 标记，保留其他编码；
+     * 未包含 br 时返回 null（原样发送）。
+     */
+    private static String stripBrotliFromAcceptEncoding(String head) {
+        String lower = head.toLowerCase(java.util.Locale.ROOT);
+        int lineStart = 0;
+        while (lineStart < head.length()) {
+            int lineEnd = head.indexOf("\r\n", lineStart);
+            if (lineEnd < 0) lineEnd = head.length();
+            int colon = lower.indexOf("accept-encoding:", lineStart);
+            if (colon >= lineStart && colon < lineEnd) {
+                int valueStart = colon + "accept-encoding:".length();
+                String value = head.substring(valueStart, lineEnd);
+                String[] parts = value.split(",");
+                StringBuilder kept = new StringBuilder();
+                boolean removed = false;
+                for (String part : parts) {
+                    String token = part.trim();
+                    if (token.equalsIgnoreCase("br")) {
+                        removed = true;
+                        continue;
+                    }
+                    if (token.isEmpty()) continue;
+                    if (kept.length() > 0) kept.append(", ");
+                    kept.append(token);
+                }
+                if (!removed) return null;
+                String replacement = kept.length() == 0 ? "gzip" : kept.toString();
+                return head.substring(0, valueStart) + " " + replacement
+                        + head.substring(lineEnd);
+            }
+            if (lineEnd == head.length()) break;
+            lineStart = lineEnd + 2;
+        }
+        return null;
+    }
+
     private final class BridgedOutputStream extends OutputStream {
         @Override
         public void write(int b) throws IOException {
@@ -382,18 +443,14 @@ final class BridgedSSLSocket extends SSLSocket {
                 int sample = Math.min(len, 180);
                 String head = new String(b, off, sample, "ISO-8859-1");
                 if (head.startsWith("GET ") || head.startsWith("POST ") || head.startsWith("PUT ") || head.startsWith("HEAD ")) {
-                    // api.zhihu.com 的开屏接口优先返回 br；DexVM 里纯 Java Brotli 解码太慢，
-                    // 会让 LaunchFragment 超过 2600ms 超时。这里把请求头改为只收 gzip，
-                    // 服务端返回 gzip 后走 VM 内已直通的 zlib Inflater 解码。
-                    if ("api.zhihu.com".equals(host)) {
-                        String allHead = new String(b, off, len, "ISO-8859-1");
-                        String pat = "Accept-Encoding: br,gzip";
-                        if (allHead.contains(pat)) {
-                            String replaced = allHead.replace(pat, "Accept-Encoding: gzip");
-                            out = replaced.getBytes("ISO-8859-1");
-                            outOff = 0;
-                            outLen = out.length;
-                        }
+                    // 通用 HTTP 协商语义：guest 侧只有 zlib Inflater 直通，未提供快速
+                    // Brotli 解码器时不向服务端声明 br，保留 gzip/deflate 等其余编码。
+                    String allHead = new String(b, off, len, "ISO-8859-1");
+                    String rewritten = stripBrotliFromAcceptEncoding(allHead);
+                    if (rewritten != null) {
+                        out = rewritten.getBytes("ISO-8859-1");
+                        outOff = 0;
+                        outLen = out.length;
                     }
                 }
             } catch (Throwable ignored) {

@@ -149,11 +149,14 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
   }
   if ((instruction & 0xFFFFF09Fu) == 0xD503309Fu ||
       instruction == 0xD5033F9Fu || instruction == 0xD5033FBFu ||
-      instruction == 0xD5033FDFu) {
+      instruction == 0xD5033FDFu || instruction == 0xD5033F5Fu) {
+    // DSB / DMB / ISB / CLREX are ordering hints for the guest memory model;
+    // the interpreter executes guest memory accesses in program order.
     context_.pc += 4;
     return true;
   }
-  if (instruction == 0xD50B7420u) {
+  if ((instruction & 0xFFFFFFE0u) == 0xD50B7420u) {
+    // DC ZVA, Xt：Rt 在指令低 5 位，任意 Rt 都要按对齐到 64B 的行清零。
     const uint64_t address =
         ReadZ(static_cast<int>(instruction & 0x1Fu)) & ~uint64_t{63};
     const std::array<uint8_t, 64> zero{};
@@ -637,6 +640,16 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc,
 
 A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
                            size_t argument_count, uint64_t max_steps) {
+  const size_t gp_count = std::min<size_t>(argument_count, 8);
+  const size_t stack_count = argument_count > 8 ? argument_count - 8 : 0;
+  return CallTyped(guest_pc, arguments, gp_count, nullptr, 0,
+                   stack_count != 0 ? arguments + 8 : nullptr, stack_count, max_steps);
+}
+
+A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
+                                size_t gp_count, const uint64_t* fp,
+                                size_t fp_count, const uint64_t* stack_arguments,
+                                size_t stack_count, uint64_t max_steps) {
   A64CallResult result;
   struct JitStatsFlushGuard {
     A64Cpu* cpu;
@@ -649,25 +662,27 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
   result.last_pc = guest_pc;
   context_.pc = guest_pc;
   WriteX(30, kReturnSentinel);
-  for (size_t i = 0; i < argument_count && i < 8; ++i) {
-    WriteX(static_cast<int>(i), arguments[i]);
+  for (size_t i = 0; i < gp_count && i < 8; ++i) {
+    WriteX(static_cast<int>(i), gp[i]);
   }
-  // AAPCS64：第 9 个及之后的整数/指针参数经栈传递（调用者分配 16 字节对齐
-  // 参数区，被调方在 [sp, #offset] 读取）。未铺栈参数区会让多参 native 方法
-  // 读取到栈顶边界页外。返回时恢复栈指针，保持嵌套/连续 Call 的上下文干净。
+  for (size_t i = 0; i < fp_count && i < 8; ++i) {
+    const uint64_t bits = fp[i];
+    std::memcpy(context_.vector[i], &bits, sizeof(bits));
+  }
+  // AAPCS64：寄存器溢出的参数经栈传递，调用者分配 16 字节对齐参数区并
+  // 按声明顺序铺入 8 字节槽。返回时恢复 sp，保持嵌套 Call 上下文干净。
   const uint64_t saved_entry_sp = context_.sp;
   struct StackArgRestore {
     A64ThreadContext* ctx;
     uint64_t sp;
     ~StackArgRestore() { ctx->sp = sp; }
   } stack_arg_restore{&context_, saved_entry_sp};
-  if (argument_count > 8) {
-    const size_t extra = argument_count - 8;
-    const uint64_t area = (static_cast<uint64_t>(extra) * 8u + 15u) & ~uint64_t{15};
+  if (stack_count != 0) {
+    const uint64_t area = (static_cast<uint64_t>(stack_count) * 8u + 15u) & ~uint64_t{15};
     const uint64_t new_sp = (context_.sp - area) & ~uint64_t{15};
-    for (size_t i = 8; i < argument_count; ++i) {
-      if (!WriteMemoryValue(new_sp + static_cast<uint64_t>(i - 8) * 8u, 8,
-                            arguments[i], "stack argument", &result.error)) {
+    for (size_t i = 0; i < stack_count; ++i) {
+      if (!WriteMemoryValue(new_sp + static_cast<uint64_t>(i) * 8u, 8,
+                            stack_arguments[i], "stack argument", &result.error)) {
         return result;
       }
     }
@@ -709,19 +724,6 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
                           static_cast<unsigned long long>(mem_x5),
                           static_cast<unsigned long long>(mem_x19m18),
                           static_cast<unsigned long long>(mem_x19m110));
-      {
-        const std::string block_trace = NativeBlockTraceString();
-        size_t pos = 0;
-        while (pos < block_trace.size()) {
-          const size_t nl = block_trace.find('\n', pos);
-          const std::string line = block_trace.substr(
-              pos, nl == std::string::npos ? std::string::npos : nl - pos);
-          __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "blocks:%s",
-                              line.c_str());
-          if (nl == std::string::npos) break;
-          pos = nl + 1;
-        }
-      }
       const size_t avail = std::min(recent_count, recent_pcs.size());
       const size_t first = (recent_count - avail) % recent_pcs.size();
       const size_t start = avail > 16 ? avail - 16 : 0;
@@ -852,6 +854,25 @@ A64CallResult A64Cpu::Call(uint64_t guest_pc, const uint64_t* arguments,
     const size_t slot = (first + index) % recent_pcs.size();
   }
 #endif
+  return result;
+}
+
+
+A64CallResult A64Cpu::CallTypedNested(uint64_t guest_pc, const uint64_t* gp,
+                                      size_t gp_count, const uint64_t* fp,
+                                      size_t fp_count,
+                                      const uint64_t* stack_arguments,
+                                      size_t stack_count, uint64_t max_steps) {
+  const A64ThreadContext saved_context = context_;
+  const bool saved_termination_requested = termination_requested_;
+  const A64CallTermination saved_termination = requested_termination_;
+  const uint64_t saved_return_value = requested_return_value_;
+  A64CallResult result = CallTyped(guest_pc, gp, gp_count, fp, fp_count,
+                                   stack_arguments, stack_count, max_steps);
+  context_ = saved_context;
+  termination_requested_ = saved_termination_requested;
+  requested_termination_ = saved_termination;
+  requested_return_value_ = saved_return_value;
   return result;
 }
 

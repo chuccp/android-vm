@@ -14,6 +14,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <dlfcn.h>
 #endif
 
 #include "core/builtins.h"
@@ -156,7 +157,17 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
   static std::unordered_set<std::string> seen;
   static bool cap_logged = false;
   // 多线程启动期并发抛异常：诊断去重表必须加锁（原无锁 insert 可能破坏桶链）。
+  // 同 descriptor+message 但抛点不同的异常（如多个 Claymore loadFirst 空序列）
+  // 要分别留痕，否则后出现的真实根因会被首现的同类异常遮蔽。
   std::string key = std::string(desc) + ":" + std::string(msg);
+  if (top != nullptr && top_m != nullptr) {
+    key.push_back('@');
+    key.append(top_m->declaring != nullptr ? top_m->declaring->descriptor : "?");
+    key.push_back('.');
+    key.append(top_m->name);
+    key.push_back('#');
+    key.append(std::to_string(top->dex_pc));
+  }
   {
     std::lock_guard<std::mutex> lock(seen_mutex);
     if (!seen.insert(key).second) return;
@@ -288,6 +299,20 @@ void VMState::Throw(ObjHeader* exception) {
 }
 
 void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
+#if defined(__ANDROID__)
+  if (descriptor.find("NoSuchMethodError") != std::string_view::npos) {
+    void* pc = __builtin_return_address(0);
+    Dl_info info{};
+    size_t off = 0;
+    if (dladdr(pc, &info) != 0 && info.dli_fbase != nullptr) {
+      off = static_cast<size_t>(reinterpret_cast<char*>(pc) -
+                                reinterpret_cast<char*>(info.dli_fbase));
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmThrowCaller",
+                        "nosuch pc=%p off=0x%zx msg=%.*s", pc, off,
+                        static_cast<int>(msg.size()), msg.data());
+  }
+#endif
   CaptureThrowBacktrace(*this);
 #if DEXVM_THROW_DIAG
   ProbeThrow(*this, descriptor, msg);

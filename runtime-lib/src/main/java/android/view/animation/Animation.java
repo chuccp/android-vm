@@ -15,9 +15,9 @@ public abstract class Animation {
         void onAnimationRepeat(Animation animation);
     }
 
-    public static final int RELATIVE_TO_SELF = 0;
-    public static final int RELATIVE_TO_PARENT = 1;
-    public static final int ABSOLUTE = 2;
+    public static final int ABSOLUTE = 0;
+    public static final int RELATIVE_TO_SELF = 1;
+    public static final int RELATIVE_TO_PARENT = 2;
     public static final int INFINITE = -1;
     public static final int RESTART = 1;
     public static final int REVERSE = 2;

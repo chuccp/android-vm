@@ -20,6 +20,7 @@
 #include "core/interpreter.h"
 #include "core/lib_object_factory.h"
 #include "core/thread_runtime.h"
+#include "core/scope_state.h"
 #include "native_binding/native_manager.h"
 #include "guest_jni/reflection.h"
 
@@ -2531,7 +2532,9 @@ jint JniAttachCurrentThread(JavaVM* vm, JNIEnv** p_env, void*) {
   if (v == nullptr) return JNI_ERR;
   JNIEnvExt* existing = CurrentThreadJNIEnv();
   if (existing == nullptr) {
-    VMState* state = g_session_state.load(std::memory_order_acquire);
+    // 该 JavaVM 属于哪个 VMState 会话（多 AppProcess：不能取全局最后初始化的会话）。
+    VMState* state = v->vmstate != nullptr ? v->vmstate
+                                           : g_session_state.load(std::memory_order_acquire);
     void* ctx = runtime::GuestThreadAttachCurrentLazy(state);
     if (ctx != nullptr) g_native_attach_ctx = ctx;
     existing = CurrentThreadJNIEnv();
@@ -2862,26 +2865,33 @@ JNIEnvExt* CurrentThreadJNIEnv() { return g_thread_env; }
 
 JNIEnvExt* CurrentJNIEnv() {
   if (g_thread_env != nullptr) return g_thread_env;
+  if (VMState* state = runtime::scope::CurrentVMState()) {
+    if (JNIEnvExt* env = FindEnvForState(state)) return env;
+  }
   return g_session_env.load(std::memory_order_acquire);
 }
 
 namespace {
-std::atomic<NativeManager*> g_active_natives{nullptr};
 
-JNIEnvExt* EnsureThreadEnvForCurrent(bool is_main) {
+JNIEnvExt* EnsureThreadEnvForCurrent(bool is_main, void* state_v) {
   JNIEnvExt* env = g_thread_env;
   if (env != nullptr) return env;
+  VMState* state = static_cast<VMState*>(state_v);
+  if (state == nullptr) state = runtime::scope::CurrentVMState();
+  if (state == nullptr) state = g_session_state.load(std::memory_order_acquire);
   JavaVMExt* vm = nullptr;
-  VMState* state = g_session_state.load(std::memory_order_acquire);
-  if (is_main) {
-    env = g_session_env.load(std::memory_order_acquire);
-    if (env != nullptr) {
-      vm = env->vm;
-    }
+  JNIEnvExt* session = nullptr;
+  if (state != nullptr) {
+    session = FindEnvForState(state);
+  } else {
+    session = g_session_env.load(std::memory_order_acquire);
+  }
+  if (is_main && session != nullptr && session->heap_owned == false) {
+    env = session;
+    vm = env->vm;
   }
   if (env == nullptr) {
-    // 从会话 env 取 vm（无会话 env 时无法建立派发上下文）。
-    JNIEnvExt* session = g_session_env.load(std::memory_order_acquire);
+    // 从本会话 env 取 vm（无会话 env 时无法建立派发上下文）。
     vm = session != nullptr ? session->vm : nullptr;
     if (vm == nullptr) return nullptr;
     env = new JNIEnvExt();
@@ -2896,13 +2906,12 @@ JNIEnvExt* EnsureThreadEnvForCurrent(bool is_main) {
 void* JniLifecycleEnter(uint32_t /*java_tid*/, uint64_t java_peer,
                         const char* name, bool is_main, void* state_v,
                         bool* ok) {
-  (void)state_v;
-  JNIEnvExt* env = EnsureThreadEnvForCurrent(is_main);
+  JNIEnvExt* env = EnsureThreadEnvForCurrent(is_main, state_v);
   if (env == nullptr) {
     if (ok != nullptr) *ok = false;
     return nullptr;
   }
-  NativeManager* natives = g_active_natives.load(std::memory_order_acquire);
+  NativeManager* natives = env->vm != nullptr ? &env->vm->natives : nullptr;
   if (natives != nullptr && natives->NativeRuntimeActive()) {
     std::string error;
     if (!natives->AttachJavaThread(java_peer, is_main,
@@ -2916,8 +2925,10 @@ void* JniLifecycleEnter(uint32_t /*java_tid*/, uint64_t java_peer,
   return env;
 }
 
-void JniLifecycleBindPeer(void* /*token*/, uint64_t java_peer) {
-  NativeManager* natives = g_active_natives.load(std::memory_order_acquire);
+void JniLifecycleBindPeer(void* token, uint64_t java_peer) {
+  JNIEnvExt* env = static_cast<JNIEnvExt*>(token);
+  NativeManager* natives =
+      env != nullptr && env->vm != nullptr ? &env->vm->natives : nullptr;
   if (natives != nullptr && natives->NativeRuntimeActive()) {
     natives->BindJavaThreadPeer(java_peer);
   }
@@ -2925,7 +2936,8 @@ void JniLifecycleBindPeer(void* /*token*/, uint64_t java_peer) {
 
 void JniLifecycleLeave(void* token) {
   JNIEnvExt* env = static_cast<JNIEnvExt*>(token);
-  NativeManager* natives = g_active_natives.load(std::memory_order_acquire);
+  NativeManager* natives =
+      env != nullptr && env->vm != nullptr ? &env->vm->natives : nullptr;
   if (natives != nullptr && natives->NativeRuntimeActive()) {
     natives->DetachJavaThread();
   }
@@ -2944,6 +2956,15 @@ const runtime::VmThreadLifecycleHooks kJniLifecycleHooks = {
 };
 }  // namespace
 
+void ClearSessionEnvSlot(VMState* state, JNIEnvExt* env) {
+  if (state != nullptr && g_session_state.load(std::memory_order_acquire) == state) {
+    g_session_state.store(nullptr, std::memory_order_release);
+  }
+  if (env != nullptr && g_session_env.load(std::memory_order_acquire) == env) {
+    g_session_env.store(nullptr, std::memory_order_release);
+  }
+}
+
 void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
   env->functions = &kJniTable;
   env->vmstate = state;
@@ -2953,9 +2974,9 @@ void InitJNIEnvExt(JNIEnvExt* env, JavaVMExt* vm, VMState* state) {
   g_session_state.store(state, std::memory_order_release);
   g_thread_env = env;  // 初始化线程（main/宿主测试线程）直接可用
   if (vm != nullptr) {
+    vm->vmstate = state;
     vm->Attach(env);
     if (env->vm != vm) env->vm = vm;
-    g_active_natives.store(&vm->natives, std::memory_order_release);
     runtime::SetVmThreadLifecycleHooks(&kJniLifecycleHooks);
   }
   RegisterEnvForState(state, env);  // 解释器 VMState -> JNIEnvExt 映射
@@ -2973,6 +2994,28 @@ LocalRefTable& JNIEnvExt::Locals() {
 void VisitJniStrongRoots(void (*visit)(void* ctx, void* obj), void* ctx) {
   if (visit == nullptr) return;
   JNIEnvExt* session = g_session_env.load(std::memory_order_acquire);
+  JavaVMExt* vm = session != nullptr ? session->vm : nullptr;
+  if (vm == nullptr) return;
+  vm->globals.VisitStrong([&](runtime::ObjHeader* obj) { visit(ctx, obj); });
+  std::vector<JNIEnvExt*> envs;
+  {
+    std::lock_guard<std::mutex> lk(vm->attached_mu);
+    envs = vm->attached;
+  }
+  for (JNIEnvExt* env : envs) {
+    if (env == nullptr) continue;
+    env->locals.VisitStrong([&](runtime::ObjHeader* obj) { visit(ctx, obj); });
+    for (const CriticalPin& pin : env->critical_pins) {
+      if (pin.array != nullptr) visit(ctx, pin.array);
+    }
+  }
+}
+
+void VisitJniStrongRootsForState(VMState* state,
+                                 void (*visit)(void* ctx, void* obj), void* ctx) {
+  if (visit == nullptr) return;
+  JNIEnvExt* session = state != nullptr ? FindEnvForState(state)
+                                        : g_session_env.load(std::memory_order_acquire);
   JavaVMExt* vm = session != nullptr ? session->vm : nullptr;
   if (vm == nullptr) return;
   vm->globals.VisitStrong([&](runtime::ObjHeader* obj) { visit(ctx, obj); });

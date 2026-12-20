@@ -51,12 +51,21 @@
 #include "nativevm/library_paths.h"
 #include "nativevm/syscall_internal.h"
 
+extern "C" __attribute__((weak)) void DexVmGuestSafepointPollIfNeeded();
+
 namespace dexvm::nativevm {
 
 bool NativeRuntime::CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
                                               std::string* error) {
   auto* self = static_cast<NativeRuntime*>(ctx);
-  return self->signals_ == nullptr || self->signals_->CheckPending(cpu, error);
+  const bool ok =
+      self->signals_ == nullptr || self->signals_->CheckPending(cpu, error);
+  if (ok && DexVmGuestSafepointPollIfNeeded != nullptr) {
+    // 对齐 ART 的 suspend check：guest 原生 JIT 块边界响应 GC STW 请求，
+    // 避免 GC 线程固定等满 5s 兜底超时（表现为整机间歇性卡顿）。
+    DexVmGuestSafepointPollIfNeeded();
+  }
+  return ok;
 }
 
 void NativeRuntime::ResetMutexesAfterForkChild() {
@@ -110,6 +119,8 @@ NativeRuntime::NativeRuntime()
       "__cxa_finalize",
       "__cxa_atexit",
       "__register_atfork",
+      "pthread_atfork",
+      "pthread_getcpuclockid",
       "dlopen",
       "dlsym",
       "dlclose",
@@ -121,7 +132,9 @@ NativeRuntime::NativeRuntime()
       "__android_log_vprint",
       "__android_log_assert",
       "__android_log_buf_print",
+      "__android_log_buf_write",
       "__stack_chk_fail",
+      "__libc_current_sigrtmax",
       "fopen",
       "fgets",
       "feof",
@@ -170,10 +183,12 @@ NativeRuntime::NativeRuntime()
       "__open_2",
       "openat2",
       "openat",
+      "openat64",
       "close",
       "lseek",
       "__clear_cache",
       "pread",
+      "pread64",
       "pwrite",
       "preadv",
       "pwritev",
@@ -193,9 +208,13 @@ NativeRuntime::NativeRuntime()
       "ftell",
       "rewind",
       "fscanf",
+      "freopen",
+      "vfscanf",
+      "__isoc99_vfscanf",
       "mmap",
       "mmap64",
       "munmap",
+      "mremap",
       "mprotect",
       "msync",
       "fcntl",
@@ -216,10 +235,22 @@ NativeRuntime::NativeRuntime()
       "sleep",
       "getrandom",
       "crc32",
+      "OPENSSL_memory_alloc",
+      "OPENSSL_memory_free",
+      "OPENSSL_memory_get_size",
+      "sdallocx",
+      "ZSTD_trace_compress_begin",
+      "ZSTD_trace_compress_end",
+      "ZSTD_trace_decompress_begin",
+      "ZSTD_trace_decompress_end",
+      "adler32",
       "get_crc_table",
       "inflate",
       "inflateEnd",
       "inflateInit2_",
+      "inflateReset",
+      "deflateReset",
+      "deflateSetHeader",
       "ftruncate",
       "access",
       "faccessat",
@@ -241,6 +272,12 @@ NativeRuntime::NativeRuntime()
       "ALooper_removeFd",
       "android_fdsan_exchange_owner_tag",
       "getpagesize",
+      "freeifaddrs",
+      "splice",
+      "mincore",
+      "munlock",
+      "mlock",
+      "div",
       "uname",
       "getppid",
       "getuid",
@@ -264,6 +301,8 @@ NativeRuntime::NativeRuntime()
       "__readlink_chk",
       "sysinfo",
       "time",
+      "clock",
+      "tzset",
       "localtime",
       "strftime",
       "strtok",
@@ -373,6 +412,9 @@ NativeRuntime::NativeRuntime()
       "pthread_key_create",
       "getauxval",
       "__system_property_get",
+      "__system_property_find",
+      "__system_property_read",
+      "__system_property_read_callback",
       "AndroidBitmap_getInfo",
       "AndroidBitmap_lockPixels",
       "AndroidBitmap_unlockPixels",
@@ -517,10 +559,17 @@ NativeRuntime::NativeRuntime()
       "compress",
       "compressBound",
       "uncompress",
+      "deflateBound",
       "inflateInit_",
       "inflateInit2_",
       "inflate",
       "inflateEnd",
+      "inflateSetDictionary",
+      "deflateSetDictionary",
+      "deflateInit_",
+      "deflateInit2_",
+      "deflate",
+      "deflateEnd",
       "zlibCompileFlags",
       "slCreateEngine",
       "gmtime",
@@ -538,6 +587,7 @@ NativeRuntime::NativeRuntime()
       "__strcat_chk",
       "__strcpy_chk",
       "__strncat_chk",
+      "__strncpy_chk",
       "__strncpy_chk2",
       "__write_chk",
       "_exit",
@@ -585,15 +635,24 @@ NativeRuntime::NativeRuntime()
       "freelocale",
       "frexp",
       "freeaddrinfo",
+      "getifaddrs",
       "getaddrinfo",
+      "gai_strerror",
+      "getnameinfo",
+      "basename",
       "getc",
       "getpeername",
+      "getprotobyname",
+      "getprotobynumber",
       "getrlimit",
+      "setrlimit",
+      "getpriority",
       "getsockname",
       "getsockopt",
       "gettid",
       "getxattr",
       "gmtime_r",
+      "inet_aton",
       "inet_ntop",
       "inet_pton",
       "isdigit_l",
@@ -615,6 +674,7 @@ NativeRuntime::NativeRuntime()
       "mktime",
       "newlocale",
       "opendir",
+      "dirfd",
       "pclose",
       "perror",
       "poll",
@@ -625,6 +685,7 @@ NativeRuntime::NativeRuntime()
       "chown",
       "lchown",
       "readdir",
+      "readdir64",
       "realpath",
       "recv",
       "recvfrom",
@@ -698,6 +759,7 @@ NativeRuntime::NativeRuntime()
       "futimesat",
       "sync",
       "fallocate",
+      "fallocate64",
       "posix_fallocate",
       "posix_fadvise",
       "readahead",
@@ -732,7 +794,9 @@ NativeRuntime::NativeRuntime()
       "truncate",
       "umask",
       "ungetwc",
+      "utime",
       "utimensat",
+      "utimes",
       "wcscoll_l",
       "wcsxfrm_l",
       "wctob",
@@ -1045,6 +1109,8 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
     return false;
   if (!InitializeGuestStdio(error))
     return false;
+  if (!InitializeGuestTimeGlobals(error))
+    return false;
   const uint64_t java_vm_table = AllocateGuest(64, 8, error);
   const uint64_t java_vm = AllocateGuest(8, 8, error);
   const uint64_t jni_env = main_thread_->jni_env();
@@ -1061,6 +1127,42 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
   }
   guest_java_vm_ = java_vm;
   guest_jni_env_ = jni_env;
+  return true;
+}
+
+bool NativeRuntime::InitializeGuestTimeGlobals(std::string *error) {
+  if (guest_time_globals_ != 0) return true;
+  const uint64_t slots = AllocateGuest(24, 8, error);
+  if (slots == 0) return false;
+  time_t now = ::time(nullptr);
+  struct tm local_tm {};
+  ::localtime_r(&now, &local_tm);
+  const char *standard_name = local_tm.tm_zone != nullptr && local_tm.tm_zone[0] != '\0'
+                                  ? local_tm.tm_zone
+                                  : "UTC";
+  const char *daylight_name = local_tm.tm_isdst > 0 ? standard_name : "UTC";
+  const uint64_t standard_address = AllocateGuestString(standard_name, error);
+  const uint64_t daylight_address = AllocateGuestString(daylight_name, error);
+  if (standard_address == 0 || daylight_address == 0) {
+    if (standard_address != 0) ReleaseGuestAllocation(standard_address);
+    if (daylight_address != 0) ReleaseGuestAllocation(daylight_address);
+    ReleaseGuestAllocation(slots);
+    return false;
+  }
+  const int64_t west_seconds =
+      local_tm.tm_gmtoff != 0 ? -static_cast<int64_t>(local_tm.tm_gmtoff) : 0;
+  if (!address_space_.WriteU64(slots, static_cast<uint64_t>(west_seconds)) ||
+      !address_space_.WriteU64(slots + 8, standard_address) ||
+      !address_space_.WriteU64(slots + 16, daylight_address)) {
+    ReleaseGuestAllocation(standard_address);
+    ReleaseGuestAllocation(daylight_address);
+    ReleaseGuestAllocation(slots);
+    if (error != nullptr) *error = "nativevm: cannot initialize guest time globals";
+    return false;
+  }
+  external_symbols_["timezone"] = slots;
+  external_symbols_["tzname"] = slots + 8;
+  guest_time_globals_ = slots;
   return true;
 }
 
@@ -1283,19 +1385,28 @@ void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
 }
 
 namespace {
-thread_local std::vector<std::string> g_native_external_trace;
+// 只保存符号名指针，不复制 std::string：外部调用热路径每次调用都要记录，
+// 复制字符串会造成大量分配/拷贝；符号名由 external_names_ 节点稳定持有。
+thread_local const std::string* g_native_external_trace[128];
+thread_local size_t g_native_external_trace_next = 0;
+thread_local size_t g_native_external_trace_count = 0;
 }  // namespace
 void NativeExternalTraceRecord(const std::string& name) {
-  g_native_external_trace.push_back(name);
-  if (g_native_external_trace.size() > 128) {
-    g_native_external_trace.erase(g_native_external_trace.begin());
-  }
+  g_native_external_trace[g_native_external_trace_next] = &name;
+  g_native_external_trace_next =
+      (g_native_external_trace_next + 1) % 128;
+  if (g_native_external_trace_count < 128) ++g_native_external_trace_count;
 }
 std::string NativeExternalTraceDump() {
   std::string out;
-  for (const auto& n : g_native_external_trace) {
+  const size_t count = g_native_external_trace_count;
+  const size_t start = count < 128 ? 0 : g_native_external_trace_next;
+  for (size_t i = 0; i < count; ++i) {
+    const std::string* n =
+        g_native_external_trace[(start + i) % 128];
+    if (n == nullptr) continue;
     if (!out.empty()) out += ",";
-    out += n;
+    out += *n;
   }
   return out;
 }
@@ -1332,61 +1443,6 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   const std::string& name = entry->name;
   NativeExternalTraceRecord(name);
   GuestThread *current_thread = threads_->Current();
-#if defined(__ANDROID__)
-  {
-    static thread_local int ext_trace_budget = 800;
-    if (current_thread != nullptr && ext_trace_budget > 0) {
-      --ext_trace_budget;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmExtT",
-          "tid=%u name=%s a0=%llx a1=%llx a2=%llx a3=%llx lr=%llx sp=%llx",
-          current_thread->tid(), name.c_str(),
-          (unsigned long long)cpu.ReadX(0), (unsigned long long)cpu.ReadX(1),
-          (unsigned long long)cpu.ReadX(2), (unsigned long long)cpu.ReadX(3),
-          (unsigned long long)cpu.ReadX(30),
-          (unsigned long long)cpu.context().sp);
-      static thread_local int detail_budget = 800;
-      if (detail_budget > 0 && (name == "strcmp" || name == "strncmp" ||
-                                name == "access" || name == "fopen" || name == "open" || name == "opendir" ||
-                                name == "stat" || name == "lstat" || name == "__system_property_get" || name == "dlopen" ||
-                                (name == "memcpy" && cpu.ReadX(2) >= 4))) {
-        --detail_budget;
-        char b0[96] = {}, b1[96] = {}, h0[32] = {};
-        auto read_str = [&](uint64_t addr, char* out, size_t cap) {
-          if (addr == 0) return;
-          size_t n = 0;
-          for (; n + 1 < cap && n < 80; ++n) {
-            uint8_t ch = 0;
-            if (!address_space_.Read(addr + n, &ch, 1)) break;
-            out[n] = (ch >= 32 && ch < 127) ? static_cast<char>(ch) : '.';
-          }
-        };
-        read_str(cpu.ReadX(0), b0, sizeof(b0));
-        if (name == "memcpy") read_str(cpu.ReadX(1), b1, sizeof(b1));
-        else read_str(cpu.ReadX(1), b1, sizeof(b1));
-        for (int hi = 0; hi < 8; ++hi) {
-          uint8_t ch = 0;
-          if (!address_space_.Read(cpu.ReadX(1) + hi, &ch, 1)) break;
-          std::snprintf(h0 + hi * 3, 4, "%02x ", ch);
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmExtD",
-            "tid=%u %s len=%llx s0=[%s] s1=[%s] s1hex=[%s]",
-            current_thread->tid(), name.c_str(),
-            (unsigned long long)cpu.ReadX(2), b0, b1, h0);
-      }
-    }
-  }
-#endif
-#if defined(__ANDROID__)
-  if (current_thread != nullptr && !current_thread->is_main() &&
-      name != "memcpy" && name != "memset" && name != "memmove" &&
-      name != "strlen" && name != "strcmp" && name != "strncmp") {
-    static std::atomic<int> pthread_call_budget{4000};
-    if (pthread_call_budget.fetch_sub(1) > 0) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmPthreadCall", "tid=%u %s",
-                          current_thread->tid(), name.c_str());
-    }
-  }
-#endif
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。
   uint8_t route = entry->route.load(std::memory_order_relaxed);
@@ -1435,24 +1491,6 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     const uint64_t source = cpu.ReadX(1);
     const uint64_t count = cpu.ReadX(2);
     if (count == 0) { cpu.SetReturnValue(destination); return true; }
-    {
-      char probe[32] = {};
-      bool ok = true;
-      for (int i = 0; i < 30; ++i) {
-        uint8_t ch = 0;
-        if (!address_space_.ReadU8(source + i, &ch)) { ok = false; break; }
-        probe[i] = static_cast<char>(ch);
-        if (!ch) { ok = false; break; }
-      }
-      if (ok && std::memcmp(probe, "assets/ZH-template/gx_explore", 29) == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
-                            "memcpy dst=%llx src=%llx n=%llu lr=%llx sp=%llx",
-                            (unsigned long long)destination, (unsigned long long)source,
-                            (unsigned long long)count,
-                            (unsigned long long)cpu.ReadX(30),
-                            (unsigned long long)cpu.ReadX(31));
-      }
-    }
     const bool fast = address_space_.ReadableBytesFrom(source, count) >= count &&
                       address_space_.WritableBytesFrom(destination) >= count;
     if (!fast && (!address_space_.IsReadable(source, count) ||
@@ -1485,23 +1523,6 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     if (route == 0) remember_route(kRouteStrlen);
     const uint64_t addr = cpu.ReadX(0);
     const uint64_t len = GuestCStringLength(addr);
-    {
-      char probe[32] = {};
-      bool ok = true;
-      for (int i = 0; i < 30; ++i) {
-        uint8_t ch = 0;
-        if (!address_space_.ReadU8(addr + i, &ch)) { ok = false; break; }
-        probe[i] = static_cast<char>(ch);
-        if (!ch) { ok = false; break; }
-      }
-      if (ok && std::memcmp(probe, "assets/ZH-template/gx_explore", 29) == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmTrunc",
-                            "strlen addr=%llx len=%llu lr=%llx sp=%llx",
-                            (unsigned long long)addr, (unsigned long long)len,
-                            (unsigned long long)cpu.ReadX(30),
-                            (unsigned long long)cpu.ReadX(31));
-      }
-    }
     cpu.SetReturnValue(len);
     return true;
   }
@@ -1512,6 +1533,52 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       *error = "nativevm: string external failed: " + name;
     }
     return ok;
+  }
+  if (route == 0 && (name == "modf" || name == "modff")) {
+    const uint64_t out = cpu.ReadX(1);
+    if (name == "modf") {
+      double integral = 0;
+      const double fraction = std::modf(cpu.ReadDouble(0), &integral);
+      uint64_t bits = 0;
+      std::memcpy(&bits, &integral, sizeof(bits));
+      if (out == 0 || !address_space_.IsWritable(out, 8) ||
+          !address_space_.WriteU64(out, bits)) {
+        if (error != nullptr) *error = "nativevm: modf output fault";
+        return false;
+      }
+      cpu.SetDoubleReturn(fraction);
+      return true;
+    }
+    float integral = 0;
+    const float fraction = std::modff(cpu.ReadFloat(0), &integral);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &integral, sizeof(bits));
+    if (out == 0 || !address_space_.IsWritable(out, 4) ||
+        !address_space_.WriteU32(out, bits)) {
+      if (error != nullptr) *error = "nativevm: modff output fault";
+      return false;
+    }
+    cpu.SetFloatReturn(fraction);
+    return true;
+  }
+  if (route == 0 && (name == "frexp" || name == "frexpf")) {
+    const uint64_t out = cpu.ReadX(1);
+    if (out == 0 || !address_space_.IsWritable(out, 4)) {
+      if (error != nullptr) *error = "nativevm: frexp output fault";
+      return false;
+    }
+    if (name == "frexp") {
+      int exponent = 0;
+      const double fraction = std::frexp(cpu.ReadDouble(0), &exponent);
+      address_space_.WriteU32(out, static_cast<uint32_t>(exponent));
+      cpu.SetDoubleReturn(fraction);
+      return true;
+    }
+    int exponent = 0;
+    const float fraction = std::frexpf(cpu.ReadFloat(0), &exponent);
+    address_space_.WriteU32(out, static_cast<uint32_t>(exponent));
+    cpu.SetFloatReturn(fraction);
+    return true;
   }
   if (route == kRouteMath) {
     const bool ok = HandleGuestMathSymbol(name, cpu, error);
@@ -1711,7 +1778,15 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     }
   };
   if (route >= kRouteSystem && route <= kRouteProcessFs) {
-    if (!dispatch_route(route)) return false;
+    if (!dispatch_route(route)) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+                          "symbol=%s route=%u token=0x%llx",
+                          name.c_str(), static_cast<unsigned>(route),
+                          static_cast<unsigned long long>(token));
+#endif
+      return false;
+    }
     if (handled) return true;
     handled = false;
     route = 0;
@@ -1723,7 +1798,15 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                              kRouteProcessFs};
     for (uint8_t candidate : order) {
       handled = false;
-      if (!dispatch_route(candidate)) return false;
+      if (!dispatch_route(candidate)) {
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+                            "symbol=%s route=%u token=0x%llx",
+                            name.c_str(), static_cast<unsigned>(candidate),
+                            static_cast<unsigned long long>(token));
+#endif
+        return false;
+      }
       if (handled) {
         remember_route(candidate);
         return true;
@@ -1735,8 +1818,20 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       remember_route(kRouteFallback);
       return true;
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+                        "symbol=%s fallback token=0x%llx err=%s",
+                        name.c_str(),
+                        static_cast<unsigned long long>(token),
+                        error != nullptr ? error->c_str() : "");
+#endif
     return false;
   }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+                      "symbol=%s unhandled token=0x%llx",
+                      name.c_str(), static_cast<unsigned long long>(token));
+#endif
   if (error != nullptr)
     *error = "nativevm: unsupported external " + name;
   return false;
@@ -1774,6 +1869,7 @@ bool NativeRuntime::OpenVirtualFile(const std::string &path, int flags,
 
 bool NativeRuntime::FindExport(const std::string &name,
                                GuestSymbol *symbol) const {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   auto it = exports_.find(name);
   if (it == exports_.end() || symbol == nullptr)
     return false;
@@ -1784,13 +1880,19 @@ bool NativeRuntime::FindExport(const std::string &name,
 bool NativeRuntime::FindExportInModule(const std::string &name,
                                        uint32_t module_generation,
                                        GuestSymbol *symbol) const {
-  auto it = exports_.find(name);
-  if (it == exports_.end() || symbol == nullptr)
-    return false;
-  if (it->second.module.value != module_generation)
-    return false;
-  *symbol = it->second;
-  return true;
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  if (symbol == nullptr) return false;
+  // dlsym(handle, name) 语义：只在指定模块自身的导出表里查找，不受全局
+  // 符号组中同名符号（例如多个库都导出的 JNI_OnLoad）影响。
+  for (const auto &module : modules_) {
+    if (module == nullptr || module->generation() != module_generation)
+      continue;
+    auto it = module->symbols().find(name);
+    if (it == module->symbols().end()) return false;
+    *symbol = it->second;
+    return true;
+  }
+  return false;
 }
 
 NativeCallResult

@@ -867,6 +867,7 @@ public abstract class Context {
     }
 
     public void startActivity(Intent intent) {
+        android.util.Log.i("DexVmCtxDbg", "Context.startActivity cls=" + getClass().getName());
         VmContext.startActivity(this, intent);
     }
 

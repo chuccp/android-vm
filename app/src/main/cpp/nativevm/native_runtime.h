@@ -78,6 +78,10 @@ public:
                                 const std::vector<uint64_t> &arguments);
   NativeCallResult CallInternal(uint64_t address,
                                 const uint64_t *arguments, size_t count);
+  NativeCallResult CallInternalAbi(uint64_t address,
+                                   const uint64_t *gp, size_t gp_count,
+                                   const uint64_t *fp, size_t fp_count,
+                                   const uint64_t *stack, size_t stack_count);
   using GuestLibraryLoader =
       std::function<NativeLoadResult(const std::string &guest_path)>;
   // Guest fork 子进程里只有当前线程存活；把可能被已消失线程持有的 VM 锁重置为未锁定态。
@@ -161,8 +165,16 @@ private:
   bool HandleGuestSyscall(A64Cpu &cpu, std::string *error);
   bool EnsureMainThread(std::string *error);
   bool InitializeGuestStdio(std::string *error);
+  bool InitializeGuestTimeGlobals(std::string *error);
   bool ResolveIfuncs(ElfImage &image, std::string *error);
   bool ResolveTlsdesc(ElfImage &image, std::string *error);
+  // Android/bionic 动态链接语义：解析新模块重定位时先查自身（由 ElfImage
+  // 处理），再按 BFS 顺序查自身 DT_NEEDED 本地依赖组，最后查全局已加载
+  // 模块（按加载先后，先加载者优先）与平台兼容符号。
+  void BuildModuleExternalSymbols(
+      const std::vector<uint8_t> &elf,
+      std::map<std::string, uint64_t, std::less<>> *external,
+      std::set<std::string> *external_ifuncs) const;
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string *error);
   void ReleaseGuestAllocation(uint64_t address);
   uint64_t AllocateGuestString(const std::string &value, std::string *error);
@@ -183,6 +195,9 @@ private:
 
   GuestAddressSpace address_space_;
   std::unique_ptr<GuestHeapAllocator> guest_heap_;
+  // Android/bionic 动态链接器全局锁语义：ELF 装载、重定位、模块表与导出表
+  // 更新必须串行；recursive 以允许 JNI_OnLoad/构造函数/回调内重入 dlopen。
+  mutable std::recursive_mutex module_mutex_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
   std::map<std::string, GuestSymbol, std::less<>> exports_;
   std::unique_ptr<GuestThreadManager> threads_;
@@ -208,6 +223,7 @@ private:
   std::mutex allocation_mutex_;
   std::map<uint64_t, size_t> allocations_;
   uint64_t guest_stdio_globals_ = 0;
+  uint64_t guest_time_globals_ = 0;
   struct GuestDirectoryState;
   std::map<uint64_t, std::unique_ptr<GuestDirectoryState>> guest_directories_;
   struct GuestFileState;

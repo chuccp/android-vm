@@ -1,5 +1,8 @@
 #include <functional>
 #include "nativevm/elf_image.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1210,6 +1213,13 @@ ElfImage::Load(GuestAddressSpace &address_space,
     return nullptr;
   }
 
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmElf",
+                      "%s init=0x%llx init_array=0x%llx init_array_size=%llu",
+                      guest_path.c_str(), static_cast<unsigned long long>(init),
+                      static_cast<unsigned long long>(init_array),
+                      static_cast<unsigned long long>(init_array_size));
+#endif
   if (init != 0) {
     image->initializers_.push_back(image->load_bias_ + init);
   }

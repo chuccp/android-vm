@@ -30,6 +30,8 @@ Value VmHostActivityGetApplication(VMState& state, VObject* self, const Value* a
                                bool* ok);
 Value VmHostActivitySetContentView(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
+Value VmHostActivityAddContentView(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok);
 Value VmHostActivityStartActivity(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
 Value VmHostActivityStartActivityForResult(VMState& state, VObject* self, const Value* args,
@@ -81,6 +83,10 @@ Value CRQuerySignal(VMState& state, VObject* self, const Value* args, size_t n, 
 Value CRUpdate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRUpdateExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CWAttachBaseContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// Context/ContextWrapper.startActivity(s)：AOSP 中经 AMS 拉起目标 Activity；
+// 非 Activity Context（Application/ContextWrapper）同样必须落到 VmHost 启动面。
+Value CtxStartActivity(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CtxStartActivities(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CWInitBase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 const std::string& CtxDataRoot();
 Value CtxDeleteDatabase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

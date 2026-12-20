@@ -104,6 +104,30 @@ public class StateListDrawable extends Drawable {
     }
 
     @Override
+    public int getIntrinsicWidth() {
+        Drawable current = getCurrent();
+        return current != null ? current.getIntrinsicWidth() : -1;
+    }
+
+    @Override
+    public int getIntrinsicHeight() {
+        Drawable current = getCurrent();
+        return current != null ? current.getIntrinsicHeight() : -1;
+    }
+
+    @Override
+    public int getMinimumWidth() {
+        Drawable current = getCurrent();
+        return current != null ? current.getMinimumWidth() : 0;
+    }
+
+    @Override
+    public int getMinimumHeight() {
+        Drawable current = getCurrent();
+        return current != null ? current.getMinimumHeight() : 0;
+    }
+
+    @Override
     public int getOpacity() {
         Drawable current = getCurrent();
         return current != null ? current.getOpacity() : android.graphics.PixelFormat.TRANSLUCENT;

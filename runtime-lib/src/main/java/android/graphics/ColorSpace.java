@@ -40,6 +40,10 @@ public class ColorSpace {
         return new ColorSpace(named);
     }
 
+    public String getName() {
+        return named.name();
+    }
+
     public boolean isWideGamut() {
         return named == Named.DISPLAY_P3
                 || named == Named.LINEAR_EXTENDED_SRGB

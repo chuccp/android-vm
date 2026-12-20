@@ -257,6 +257,12 @@ int64_t TlsQueueClose(int64_t handle) {
   return Enqueue(std::move(req));
 }
 
+int64_t TlsQueueTrustAnchors() {
+  TlsRequest req;
+  req.kind = kTlsOpTrustAnchors;
+  return Enqueue(std::move(req));
+}
+
 bool TlsAwaitReply(int64_t id, int timeout_ms, TlsReply* reply) {
   GuestTlsBlockScope block_scope;
   TlsState& s = State();
@@ -478,6 +484,29 @@ Value TlsNativeClose(VMState& state, VObject* self, const Value* args, size_t n,
   // close 尽力而为：宿主回复丢失不向 guest 抛（句柄已从 guest 视角释放）。
   TlsAwaitReply(id, 10000, &reply);
   return Value{};
+}
+
+}  // namespace dexvm::runtime
+
+namespace dexvm::runtime {
+
+// 宿主系统信任锚（X509TrustManager.getAcceptedIssuers 投影）：
+// guest TrustManagerFactory 默认信任管理器暴露真实系统根证书集合。
+Value TlsNativeTrustAnchors(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  if (!TlsBridgeAvailable()) {
+    state.ThrowNew("Ljava/io/IOException;",
+                   "TLS bridge unavailable: host TlsBridge thread is not running");
+    *ok = false;
+    return Value{};
+  }
+  const int64_t id = TlsQueueTrustAnchors();
+  TlsReply reply;
+  if (!AwaitOk(state, id, 30000, &reply, ok)) return Value{};
+  return MakeStr(state, Utf8ToUtf16(reply.data), ok);
 }
 
 }  // namespace dexvm::runtime

@@ -17,6 +17,7 @@ enum HostFontOp : int {
   kFontOpRestyle = 3,
   kFontOpMeasureText = 4,
   kFontOpFontMetrics = 5,
+  kFontOpDrawText = 6,
 };
 
 // guest 侧：发起请求并等待结果（timeout_ms 到期返回 false，调用方回落）。
@@ -34,6 +35,22 @@ std::string HostFontString(uint64_t id);
 std::u16string HostFontText(uint64_t id);
 void HostFontComplete(uint64_t id, int64_t handle, float width, const int32_t* metrics,
                       bool metrics_ok);
+// 宿主文本光栅化：把 text 按宿主 Paint/Typeface 绘制到 width x height 的
+// 透明 ARGB 位图（目标 DPI 坐标，应用当前矩阵前的本地坐标），返回像素。
+// 仅 Canvas(Bitmap).drawText 需要真实落像素时调用（同步等宿主字体 worker）。
+bool RenderHostText(int64_t base, float size, float scale_x, uint32_t color,
+                    int32_t align, float x, float y, int32_t width, int32_t height,
+                    const std::u16string& text, uint32_t* out_pixels,
+                    int timeout_ms = 3000);
+int32_t HostFontColor(uint64_t id);
+int32_t HostFontAlign(uint64_t id);
+float HostFontX(uint64_t id);
+float HostFontY(uint64_t id);
+int32_t HostFontWidth(uint64_t id);
+int32_t HostFontHeight(uint64_t id);
+float HostFontScaleX(uint64_t id);
+void HostFontCompletePixels(uint64_t id, const uint32_t* pixels, int32_t width,
+                            int32_t height);
 bool HostFontWorkerAlive();
 
 }  // namespace dexvm::runtime

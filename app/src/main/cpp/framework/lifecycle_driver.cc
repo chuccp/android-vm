@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -17,7 +18,10 @@
 
 #include "core/builtins_api/thread.h"
 #include "core/class_linker.h"
+#include "core/thread_runtime.h"
 #include "core/framework_builtins.h"
+#include "core/framework_api/misc.h"
+#include "core/framework_dialog.h"
 #include "model/object_access.h"
 #include "classpath/loader_registry.h"
 #include "vm/virtual_invoke.h"
@@ -118,6 +122,17 @@ bool CallGuest(VMState& state, VObject* obj, const char* name, std::vector<std::
   policy.missing_method = dexvm::runtime::VirtualCallFailure::kReturnFalse;
   return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n,
                              nullptr, policy);
+}
+
+// Activity.mContentView：setContentView 落点。Android 允许 Activity 在
+// onResume 之后才由主 Looper 上的异步初始化/后台线程回调填充内容（例如
+// 启动壳先把首屏初始化工作丢到后台，完成后 post 回主线程 setContentView）。
+// 这种窗口在真实 Android 上会一直显示 starting window 直到内容就绪。
+// Activity 未 setContentView、而由 FragmentManager 把视图直接挂入
+// android.R.id.content 时，ResolveActivityContentView 会以该窗口内容容器
+// 作为实际内容根（AOSP 语义）。
+VObject* ActivityContentView(VMState& state, VObject* activity) {
+  return dexvm::runtime::ResolveActivityContentView(state, activity);
 }
 
 }  // namespace
@@ -577,6 +592,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   error_.clear();
   ok_ = true;
   dexvm::runtime::ClearPendingActivityLaunch();  // 起点清（跨轮残留）
+  dexvm::runtime::GuestSafepointPoll();  // 主线程 active 期间的 GC 安全点
 
   // Resources 面字节缝（session arsc/zip/AXML 解析；幂等自挂——设备/宿主测试
   // 零额外接线，未跑 Run 的宿主面保持"查无"语义不变）
@@ -602,6 +618,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 
   // 每步观测 + 失败即停（docs 11 章 S5：Guest 异常记录后终止启动）
   auto phase = [this](const std::string& name, auto&& fn) -> bool {
+    dexvm::runtime::GuestSafepointPoll();  // 阶段边界安全点
     PhaseRecord rec;
     rec.name = name;
     if (observer_) observer_(name, true, nullptr);
@@ -644,6 +661,15 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
                        .count();
     if (pump_ms >= 100 && diagnostic_sink_) {
       diagnostic_sink_("pump after " + name + " took " + std::to_string(pump_ms) + " ms");
+    }
+    dexvm::runtime::GuestSafepointPoll();  // 阶段收尾安全点（pump 后锁已释放）
+    // AOSP 语义：应用可通过 ContextImpl.mPackageInfo.mClassLoader 安装自定义
+    // ClassLoader（动态模块 auto-init 钩子）；下一阶段Class加载走新 loader。
+    if (base_context_ != nullptr) {
+      if (VObject* installed =
+              dexvm::runtime::SyncAppClassLoaderFromContext(state_, base_context_)) {
+        app_loader_ = installed;
+      }
     }
     return true;
   };
@@ -826,11 +852,53 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
       return false;
     }
     if (!phase("activity.attach", [&](std::string* reason) {
+          // AOSP ActivityThread.handleLaunchActivity：每个 Activity 的启动
+          // Intent 非空。Launcher 冷启动传入 ACTION_MAIN + CATEGORY_LAUNCHER +
+          // 显式组件 + NEW_TASK/RESET_TASK_IF_NEEDED，工具体由 guest Intent
+          // 数据面持有（供 getIntent()/getAction()/hasCategory() 等公开语义）。
+          VObject* launch_intent = nullptr;
+          if (!Instantiate("android.content.Intent", &launch_intent)) {
+            *reason = error_;
+            return false;
+          }
+          auto set_intent_string = [&](const char* method, const std::string& value) {
+            Value v{};
+            v.ref = reinterpret_cast<ObjHeader*>(AllocUtf8String(state_, value));
+            return CallVirtualOn(launch_intent, method, {"Ljava/lang/String;"},
+                                 "Landroid/content/Intent;", &v, 1, nullptr);
+          };
+          if (!set_intent_string("setAction", "android.intent.action.MAIN") ||
+              !set_intent_string("addCategory", "android.intent.category.LAUNCHER")) {
+            *reason = error_;
+            return false;
+          }
+          {
+            Value cn[2] = {};
+            cn[0].ref = reinterpret_cast<ObjHeader*>(
+                AllocUtf8String(state_, config.package_name));
+            cn[1].ref = reinterpret_cast<ObjHeader*>(
+                AllocUtf8String(state_, config.activity_class));
+            if (!CallVirtualOn(launch_intent, "setClassName",
+                               {"Ljava/lang/String;", "Ljava/lang/String;"},
+                               "Landroid/content/Intent;", cn, 2, nullptr)) {
+              *reason = error_;
+              return false;
+            }
+          }
+          {
+            Value flags{};
+            flags.i = 0x10200000;  // NEW_TASK | RESET_TASK_IF_NEEDED
+            if (!CallVirtualOn(launch_intent, "addFlags", {"I"},
+                               "Landroid/content/Intent;", &flags, 1, nullptr)) {
+              *reason = error_;
+              return false;
+            }
+          }
           Value args[4] = {};
           args[0].ref = base_context_;
           args[1].ref = activity_thread_;
           args[2].ref = instrumentation_;
-          args[3].ref = nullptr;  // Intent 骨架
+          args[3].ref = reinterpret_cast<ObjHeader*>(launch_intent);
           if (!CallVirtualOn(activity_, "attach",
                              {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
                               "Landroid/app/Instrumentation;", "Landroid/content/Intent;"},
@@ -915,6 +983,9 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   // →mark first frame）。仅在钩子存在且 Activity 已 RESUMED（onPostResume
   // 已跑完）时执行；未设钩子时 phase 序列保持 M4.1 的 13 项不变。----
   if (first_frame_presenter_ && activity_ != nullptr) {
+    // 内容视图可能由主 Looper 上的异步任务稍后设置；先按真实 Looper 语义
+    // pump 已到期消息等待内容就绪，避免把合法的异步首屏误判为启动失败。
+    WaitForActivityContent(60000);
     PhaseRunner runner = [&phase](const std::string& name,
                                   const std::function<bool(std::string*)>& fn) {
       return phase(name, fn);
@@ -929,6 +1000,80 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   }
 
   return true;
+}
+
+bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
+  auto has_dialog_window = []() {
+    dexvm::runtime::DialogWindowInfo dialogs[8] = {};
+    return dexvm::runtime::CollectDialogWindows(dialogs, 8) > 0;
+  };
+  if (ActivityContentView(state_, activity_) != nullptr || has_dialog_window()) return true;
+  const auto start_time = std::chrono::steady_clock::now();
+  const auto deadline = start_time + std::chrono::milliseconds(timeout_ms);
+  bool reported = false;
+  size_t total_pumped = 0;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (dexvm::runtime::GuestExecutionCancelled()) return false;
+    // 等待首屏期间应用可能在主 Looper 消息里 startActivity（如启动页 ->
+    // 首页）：等价于 AMS 切换，旧 Activity 压栈并驱动新 Activity 生命周期。
+    for (int guard = 0; guard < 8; guard++) {
+      std::string launch_pkg;
+      std::string launch_cls;
+      ObjHeader* launch_intent = nullptr;
+      bool launch_from_lifecycle = false;
+      int launch_request_code = -1;
+      if (!dexvm::runtime::TakePendingActivityLaunch(
+              &launch_pkg, &launch_cls, &launch_intent, &launch_from_lifecycle,
+              &launch_request_code)) {
+        break;
+      }
+      VObject* next_activity = nullptr;
+      if (!LaunchActivity(launch_cls, launch_intent, &next_activity,
+                          launch_from_lifecycle, launch_request_code)) {
+        if (error_.empty()) error_ = "activity.launch: failed";
+        ok_ = false;
+        return false;
+      }
+      activity_ = next_activity;
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+                          "contentWait switch activity -> %s",
+                          launch_cls.c_str());
+#endif
+      if (ActivityContentView(state_, activity_) != nullptr || has_dialog_window()) return true;
+    }
+    std::string pump_err;
+    size_t pumped = 0;
+    dexvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, &pumped);
+    total_pumped += pumped;
+    if (state_.HasPendingException()) state_.ClearException();
+    if (ActivityContentView(state_, activity_) != nullptr || has_dialog_window()) return true;
+    if (!reported) {
+      reported = true;
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+                          "activity content pending; pumping main looper");
+#endif
+    }
+    const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start_time)
+                               .count();
+    static thread_local int last_log_sec = -1;
+    if (waited_ms >= 1000 && static_cast<int>(waited_ms / 1000) != last_log_sec) {
+      last_log_sec = static_cast<int>(waited_ms / 1000);
+#if defined(__ANDROID__)
+      bool has_msg = false;
+      const int64_t msg_delay = dexvm::runtime::NextLooperMessageDelayMs(state_, &has_msg);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+                          "contentWait t=%lldms pumped_total=%zu last_pumped=%zu has_msg=%d delay=%lld err=%s",
+                          static_cast<long long>(waited_ms), total_pumped, pumped,
+                          has_msg ? 1 : 0, static_cast<long long>(msg_delay),
+                          pump_err.c_str());
+#endif
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return ActivityContentView(state_, activity_) != nullptr || has_dialog_window();
 }
 
 bool LifecycleDriver::ResumePendingActivities() {
@@ -1058,6 +1203,7 @@ bool LifecycleDriver::ResumePendingActivities() {
   }
 
   if (transitioned && first_frame_presenter_ && activity_ != nullptr) {
+    WaitForActivityContent(60000);
     std::string reason;
     if (!first_frame_presenter_(activity_, run_phase, &reason)) {
       if (error_.empty()) {

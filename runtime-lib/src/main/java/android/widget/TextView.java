@@ -45,12 +45,15 @@ public class TextView extends View {
      * 在各自子类里覆盖成各自的主题色。
      */
     private int mTextColor = 0xFF717272;
+    /** AOSP TextView 的 textColor ColorStateList（setTextColor(ColorStateList) 状态面）。 */
+    private android.content.res.ColorStateList mTextColorStateList;
     /** AOSP TextView 高亮色（setHighlightColor/getHighlightColor）。 */
     private int mHighlightColor = 0x6633B5E5;
     /** AOSP TextView 移动方法（setMovementMethod/getMovementMethod）。 */
     private android.text.method.MovementMethod mMovementMethod;
     private int mGravity = 0;
     private int mMaxLines = Integer.MAX_VALUE;
+    private int mMinLines = 0;
     private InputFilter[] mFilters = new InputFilter[0];
     private int mMaxWidth = Integer.MAX_VALUE;
     private int mMaxHeight = Integer.MAX_VALUE;
@@ -217,8 +220,20 @@ public class TextView extends View {
                 fallbackMetricsHeight);
         mLineCount = lines;
         mLineHeight = lineHeight;
-        final int desiredWidth = longestLine + getPaddingLeft() + getPaddingRight();
-        final int desiredHeight = lines * lineHeight + getPaddingTop() + getPaddingBottom();
+        Drawable[] cds = getCompoundDrawables();
+        int cdLeft = cds[0] == null ? 0 : Math.max(0, cds[0].getIntrinsicWidth());
+        int cdTop = cds[1] == null ? 0 : Math.max(0, cds[1].getIntrinsicHeight());
+        int cdRight = cds[2] == null ? 0 : Math.max(0, cds[2].getIntrinsicWidth());
+        int cdBottom = cds[3] == null ? 0 : Math.max(0, cds[3].getIntrinsicHeight());
+        int cdPad = mCompoundDrawablePadding > 0 ? mCompoundDrawablePadding : 0;
+        int cdExtraW = cdLeft + cdRight
+                + (cdLeft > 0 ? cdPad : 0) + (cdRight > 0 ? cdPad : 0);
+        int cdExtraH = cdTop + cdBottom
+                + (cdTop > 0 ? cdPad : 0) + (cdBottom > 0 ? cdPad : 0);
+        final int desiredWidth = longestLine + cdExtraW
+                + getPaddingLeft() + getPaddingRight();
+        final int desiredHeight = lines * lineHeight + cdExtraH
+                + getPaddingTop() + getPaddingBottom();
 
         int width;
         if (widthMode == MeasureSpec.EXACTLY) {
@@ -413,6 +428,24 @@ public class TextView extends View {
 
     public void setTextColor(int color) {
         mTextColor = color;
+        mTextColorStateList = null;
+        invalidate();
+    }
+
+    /** AOSP TextView.setTextColor(ColorStateList)：保存状态配色并取缺省色。 */
+    public void setTextColor(android.content.res.ColorStateList colors) {
+        mTextColorStateList = colors;
+        if (colors != null) {
+            mTextColor = colors.getDefaultColor();
+        } else {
+            mTextColor = 0xFF717272;
+        }
+        invalidate();
+    }
+
+    public android.content.res.ColorStateList getTextColors() {
+        if (mTextColorStateList != null) return mTextColorStateList;
+        return android.content.res.ColorStateList.valueOf(mTextColor);
     }
 
     public int getCurrentTextColor() {
@@ -450,6 +483,34 @@ public class TextView extends View {
 
     public int getMaxLines() {
         return mMaxLines;
+    }
+
+    /** AOSP TextView.setLines：固定行数 = maxLines 与 minLines 同时设为 lines。 */
+    public void setLines(int lines) {
+        setMaxLines(lines);
+        setMinLines(lines);
+    }
+
+    public void setMinLines(int minLines) {
+        if (mMinLines != minLines) {
+            mMinLines = minLines;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public int getMinLines() {
+        return mMinLines;
+    }
+
+    public void setSingleLine() {
+        setSingleLine(true);
+    }
+
+    public void setSingleLine(boolean singleLine) {
+        setMaxLines(singleLine ? 1 : Integer.MAX_VALUE);
+        requestLayout();
+        invalidate();
     }
 
     /** AOSP TextView.getLineCount：返回 Layout 折行后的行数。 */
@@ -595,6 +656,27 @@ public class TextView extends View {
         mHint = hint == null ? "" : hint;
     }
 
+    /** AOSP TextView.setHint(int)：按资源 ID 设置提示文案。 */
+    public void setHint(int resid) {
+        if (resid != 0) {
+            // 资源解析需要 Context 的 Resources 面；在无 Context 的控件层保持
+            // 已有提示内容（AOSP 对 0 也等价于清空，这里只处理有效 ID）。
+            android.content.res.Resources res = android.content.res.Resources.getSystem();
+            if (res != null) {
+                try {
+                    setHint(res.getText(resid));
+                } catch (RuntimeException ignored) {
+                }
+            }
+        } else {
+            mHint = "";
+        }
+    }
+
+    /** AOSP @hide 布局性能提示；VM 视口/布局按统一路径执行，接收并忽略。 */
+    public void setLocalePreferredLineHeightForMinimumUsed(boolean value) {
+    }
+
     public CharSequence getHint() {
         return mHint == null ? "" : mHint;
     }
@@ -617,7 +699,11 @@ public class TextView extends View {
 
     private android.text.TextUtils$TruncateAt mEllipsize;
     public void setEllipsize(android.text.TextUtils$TruncateAt ellipsize) {
-        mEllipsize = ellipsize;
+        if (mEllipsize != ellipsize) {
+            mEllipsize = ellipsize;
+            requestLayout();
+            invalidate();
+        }
     }
     public android.text.TextUtils$TruncateAt getEllipsize() {
         return mEllipsize;
@@ -662,6 +748,15 @@ public class TextView extends View {
     private Drawable[] mCompoundDrawables;
     private Drawable[] mCompoundDrawablesRelative;
     private int mCompoundDrawablePadding;
+    private int mCompoundDrawableTintColor;
+
+    public void setCompoundDrawableTintColor(int color) {
+        mCompoundDrawableTintColor = color;
+    }
+
+    public int getCompoundDrawableTintColor() {
+        return mCompoundDrawableTintColor;
+    }
 
     private static Drawable[] newCompoundDrawables() {
         return new Drawable[4];

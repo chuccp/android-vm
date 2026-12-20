@@ -124,9 +124,9 @@ Value CLFindClass(VMState& state, VObject* self, const Value* args, size_t n, bo
   return Value{};
 }
 
-// java/lang/ClassLoader.loadClass(String)：双亲委派模板（docs 14 章 28.1）
-//   parent.loadClass → 自身 findClass → ClassNotFoundException
-Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+// 双亲委派模板共核：parent.loadClass → 自身 findClass → ClassNotFoundException
+static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* args, size_t n,
+                                   bool* ok) {
   std::string name = n >= 1 ? Mutf8Arg(args[0]) : "";
   std::string desc = classpath::DotToDescriptor(name);
   classpath::LoaderRegistry& reg = state.linker->loaders();
@@ -174,6 +174,42 @@ Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bo
   state.ThrowNew("Ljava/lang/ClassNotFoundException;", name);
   *ok = false;
   return Value{};
+}
+
+// java/lang/ClassLoader.loadClass(String, boolean)：protected 双亲委派实现。
+// 子类覆写 loadClass(String, boolean) 时 super.loadClass(name, resolve) 落到这里。
+Value CLLoadClassWithResolve(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  return CLLoadClassDelegation(state, self, args, n, ok);
+}
+
+// java/lang/ClassLoader.loadClass(String)：AOSP/JVM 语义是
+//   public Class<?> loadClass(String name) { return loadClass(name, false); }
+// 即虚派发到子类可能覆写的 loadClass(String, boolean)。仅在子类确有覆写时
+// 走 Java 虚调用（ModuleAutoInitClassLoader 等动态 ClassLoader 依赖此钩子），
+// 否则走内置双亲委派模板的快速路径。
+Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  if (self != nullptr && self->klass != nullptr) {
+    VMethod probe;
+    probe.name = "loadClass";
+    probe.param_types = {"Ljava/lang/String;", "Z"};
+    probe.return_type = "Ljava/lang/Class;";
+    VMethod* m = self->klass->FindInterfaceImpl(&probe);
+    if (m != nullptr && m->declaring != nullptr &&
+        m->declaring->descriptor != "Ljava/lang/ClassLoader;") {
+      Value full[3] = {};
+      full[0].ref = self;
+      full[1] = n >= 1 ? args[0] : Value{};
+      full[2].i = 0;  // resolve=false
+      Value r{};
+      if (!InvokeMethod(state, m, full, 3, &r)) {
+        *ok = false;
+        return Value{};
+      }
+      return r;
+    }
+  }
+  return CLLoadClassDelegation(state, self, args, n, ok);
 }
 
 // BaseDexClassLoader/PathClassLoader/DexClassLoader 构造器 intrinsic 共核：

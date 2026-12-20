@@ -121,6 +121,7 @@ inline constexpr uint64_t kRecvmsg = 212;
 inline constexpr uint64_t kAccept4 = 242;
 inline constexpr uint64_t kRecvmmsg = 243;
 inline constexpr uint64_t kMunmap = 215;
+inline constexpr uint64_t kMremap = 216;
 inline constexpr uint64_t kMmap = 222;
 inline constexpr uint64_t kMprotect = 226;
 inline constexpr uint64_t kMsync = 227;
@@ -293,6 +294,7 @@ private:
   GuestSyscallResult OpenAshmem(int flags);
   GuestSyscallResult Mmap(const Arguments &arguments);
   GuestSyscallResult Munmap(uint64_t address, uint64_t length);
+  GuestSyscallResult Mremap(const Arguments &arguments);
   GuestSyscallResult Mprotect(uint64_t address, uint64_t length,
                               int protection);
   GuestSyscallResult Msync(uint64_t address, uint64_t length, int flags);

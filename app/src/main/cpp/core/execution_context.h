@@ -30,6 +30,9 @@ struct ThrowFrameSite {
 struct ExecutionContext {
   void* owner = nullptr;   // 所属 guest 线程句柄（VmThreadContext*）
   VMState* state = nullptr;
+  // 所属 guest 会话代次：VMState 地址可能跨会话复用（同一宿主线程栈帧），
+  // 指针相等不足以判定同一会话，必须用单调代次识别陈旧 TLS/上下文。
+  uint64_t session_generation = 0;
   ObjHeader* pending_exception = nullptr;
   std::vector<Frame*> frame_stack;
   std::vector<std::string> last_throw_backtrace;
@@ -44,6 +47,12 @@ struct ExecutionContext {
   std::atomic<bool> blocked_at_safepoint{false};
   // GC STW：本线程已停在安全点。
   std::atomic<bool> at_gc_safepoint{false};
+  // GC 保守根：停在安全点/阻塞点前保存的 ABI 保留寄存器（aarch64 x19..x30）。
+  // 栈扫描看不到这些寄存器里的 C++ 局部引用，漏扫会把在构造中的 VClass /
+  // 宿主 C++ 持有对象当垃圾回收（实证：GC 期间 activity.create 出现类链损坏）。
+  static constexpr size_t kGcSavedRegWords = 16;
+  uint64_t gc_saved_regs[kGcSavedRegWords] = {};
+  std::atomic<uint32_t> gc_saved_reg_count{0};
   // 本 OS 线程的宿主栈边界（栈溢出护栏热路径读取，避免每次方法调用走 TLS）。
   uintptr_t stack_low = 0;
   uintptr_t stack_high = 0;
@@ -76,8 +85,20 @@ void ForEachExecutionContext(void (*fn)(ExecutionContext*, void*), void* arg);
 ExecutionContext* AcquireExecutionContext(void* owner);
 void ReleaseExecutionContext(void* owner);
 size_t LiveExecutionContextCount();
+// 保存/清除当前线程在 GC 安全点等待时的 ABI 保留寄存器（供 GC 保守根扫描）。
+void CaptureCalleeSavedRegisters(uint64_t* out);
+inline void SaveGcRegisters(ExecutionContext* ctx) {
+  if (ctx == nullptr) return;
+  CaptureCalleeSavedRegisters(ctx->gc_saved_regs);
+  ctx->gc_saved_reg_count.store(12, std::memory_order_release);
+}
+inline void ClearGcRegisters(ExecutionContext* ctx) {
+  if (ctx != nullptr) ctx->gc_saved_reg_count.store(0, std::memory_order_release);
+}
 // 会话收尾：清空注册表（RunGuestMain 结束 / GuestRuntimeReset）。
+// state == nullptr 时清空全部（旧单会话/测试口径）；否则只回收该 VMState
+// 所属上下文，不触碰同进程内其他常驻 AppProcess 会话。
 // 注意：只清表，不释放仍在运行的线程所持有的上下文对象。
-void ResetExecutionContexts();
+void ResetExecutionContexts(VMState* state = nullptr);
 
 }  // namespace dexvm::runtime

@@ -55,6 +55,14 @@ public class Collections {
         for (int i = 0; i < size; i++) list.set(i, (T) from[i]);
     }
 
+    @SuppressWarnings("unchecked")
+    public static void swap(List<?> list, int i, int j) {
+        List<Object> values = (List<Object>) list;
+        Object tmp = list.get(i);
+        values.set(i, list.get(j));
+        values.set(j, tmp);
+    }
+
     public static void reverse(List<?> list) {
         int left = 0;
         int right = list.size() - 1;

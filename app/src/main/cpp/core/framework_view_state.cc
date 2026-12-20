@@ -12,6 +12,7 @@
 #include "vm/virtual_invoke.h"
 
 namespace dexvm::runtime {
+using namespace object_access;
 namespace {
 
 bool CallVirtual(VMState &state, VObject *object, const char *name,
@@ -36,9 +37,36 @@ void NotifyViewFocus(VMState &state, VObject *view, bool focused) {
 
 void SetViewBackgroundResource(VMState &state, VObject *view,
                                int32_t resource_id) {
-  if (view == nullptr || resource_id == 0)
+  if (view == nullptr)
     return;
+  if (resource_id == 0) {
+    state.guest.view_background_resource.erase(view);
+    return;
+  }
   state.guest.view_background_resource[view] = resource_id;
+}
+
+// TextView 当前自定义字体文件（Typeface.mFontFile，createFromAsset/File
+// 材料化落盘路径）；无自定义字体返回空串。场景桥把它投影给宿主 TextView。
+std::string GetViewCustomFontFile(VMState &state, VObject *view) {
+  (void)state;
+  if (view == nullptr || view->klass == nullptr)
+    return {};
+  VField *typeface_field = FindInstanceField(view->klass, "mTypeface");
+  if (typeface_field == nullptr)
+    return {};
+  ObjHeader *typeface_ref = GetRefField(view, typeface_field->offset);
+  if (typeface_ref == nullptr || typeface_ref->klass == nullptr)
+    return {};
+  VField *file_field = FindInstanceField(typeface_ref->klass, "mFontFile");
+  if (file_field == nullptr)
+    return {};
+  ObjHeader *file_ref =
+      GetRefField(reinterpret_cast<VObject *>(typeface_ref), file_field->offset);
+  if (file_ref == nullptr || file_ref->klass == nullptr ||
+      file_ref->klass->descriptor != "Ljava/lang/String;")
+    return {};
+  return static_cast<VString *>(file_ref)->ToModifiedUtf8();
 }
 
 int32_t GetViewBackgroundResource(VMState &state, VObject *view) {

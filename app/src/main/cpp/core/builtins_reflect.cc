@@ -278,13 +278,51 @@ VField *MirrorField(VObject *o) {
 namespace {
 bool MirrorAccessible(VObject *o) { return MirrorGet(o, kMirrorAcc) != 0; }
 
-// 成员可见性（Android：setAccessible 后放行；否则 public 成员 + public 声明类）
-bool MemberAccessible(VObject *mirror, uint32_t acc, VClass *declaring) {
+std::string RuntimePackageOf(VClass *k) {
+  if (k == nullptr || k->descriptor.size() < 3 || k->descriptor[0] != 'L')
+    return {};
+  size_t slash = k->descriptor.rfind('/');
+  if (slash == std::string::npos || slash <= 1) return {};
+  return k->descriptor.substr(1, slash - 1);
+}
+
+// Core Reflection 的调用方类：跳过反射/Class 镜像实现帧，取真正发起调用的
+// guest 方法所在类（同包访问判定用）。
+VClass *CallerClassFromState(VMState &state) {
+  for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend();
+       ++it) {
+    Frame *f = *it;
+    if (f == nullptr || f->method == nullptr || f->method->declaring == nullptr)
+      continue;
+    VClass *d = f->method->declaring;
+    const std::string &desc = d->descriptor;
+    if (desc.rfind("Ljava/lang/reflect/", 0) == 0 || desc == "Ljava/lang/Class;" ||
+        desc.rfind("Lsun/reflect/", 0) == 0)
+      continue;
+    return d;
+  }
+  return nullptr;
+}
+
+// 成员可见性（Android：setAccessible 后放行；否则 public 成员 + public 声明类，
+// 或 public 成员声明在包私有类里且调用方与其同 runtime package——Java 语言
+// 访问控制同包可访问语义）。
+bool MemberAccessible(VMState &state, VObject *mirror, uint32_t acc,
+                      VClass *declaring) {
   if (MirrorAccessible(mirror))
     return true;
   if ((acc & 0x1) == 0)
     return false;
-  return declaring != nullptr && (declaring->access_flags & 0x1) != 0;
+  if (declaring != nullptr && (declaring->access_flags & 0x1) != 0)
+    return true;
+  if (declaring != nullptr) {
+    VClass *caller = CallerClassFromState(state);
+    if (caller != nullptr && caller != declaring &&
+        RuntimePackageOf(caller) == RuntimePackageOf(declaring) &&
+        caller->class_loader == declaring->class_loader)
+      return true;
+  }
+  return false;
 }
 
 // ---- 泛型签名面（JVMS 4.7.9.1 class signature 子集 → lib Type 镜像）----
@@ -1310,25 +1348,6 @@ Value ClsGetTypeParameters(VMState &state, VObject *self, const Value *args,
 // InvocationTargetException 包装（target 字段 @8；ART Method.invoke 语义）
 namespace {
 void WrapInvocationTarget(VMState &state, ObjHeader *cause) {
-#if defined(__ANDROID__)
-  {
-    std::string cd = cause && cause->klass ? cause->klass->descriptor : "(null)";
-    std::string msg;
-    if (cause && cause->klass) {
-      for (VClass* kk = cause->klass; kk != nullptr; kk = kk->super_class) {
-        bool done = false;
-        for (const auto& f : kk->instance_fields) {
-          if (f.name != "detailMessage") continue;
-          ObjHeader* ms = nullptr;
-          std::memcpy(&ms, reinterpret_cast<VObject*>(cause)->field_data() + f.offset, sizeof(ms));
-          if (ms && ms->klass) msg = static_cast<VString*>(ms)->ToModifiedUtf8();
-          done = true; break;
-        }
-        if (done) break;
-      }
-    }
-  }
-#endif
   VClass *k = state.linker != nullptr
                   ? state.linker->FindClass(
                         "Ljava/lang/reflect/InvocationTargetException;")
@@ -1676,7 +1695,7 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
   VArray *argv = (n > 1 && args[1].ref != nullptr)
                      ? reinterpret_cast<VArray *>(args[1].ref)
                      : nullptr;
-  if (!MemberAccessible(self, m->access_flags, m->declaring)) {
+  if (!MemberAccessible(state, self, m->access_flags, m->declaring)) {
     state.ThrowNew("Ljava/lang/IllegalAccessException;", MethodSigStr(m));
     *ok = false;
     return Value{};
@@ -1733,7 +1752,7 @@ Value CtorNewInstance(VMState &state, VObject *self, const Value *args,
     *ok = false;
     return Value{};
   }
-  if (!MemberAccessible(self, m->access_flags, m->declaring)) {
+  if (!MemberAccessible(state, self, m->access_flags, m->declaring)) {
     state.ThrowNew("Ljava/lang/IllegalAccessException;", MethodSigStr(m));
     *ok = false;
     return Value{};
@@ -1999,7 +2018,7 @@ bool FieldSlotPtr(VMState &state, VObject *self, VObject *recv, uint8_t **out,
     *ok = false;
     return false;
   }
-  if (!MemberAccessible(self, f->access_flags, f->declaring)) {
+  if (!MemberAccessible(state, self, f->access_flags, f->declaring)) {
     state.ThrowNew("Ljava/lang/IllegalAccessException;",
                    f->declaring->descriptor + "." + f->name);
     *ok = false;

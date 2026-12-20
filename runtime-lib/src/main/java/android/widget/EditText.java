@@ -22,6 +22,11 @@ public class EditText extends TextView {
         applyDefaultTextColor();
     }
 
+    @Override
+    public void setHint(int resid) {
+        super.setHint(resid);
+    }
+
     public EditText(Context context, AttributeSet attrs) {
         super(context, attrs);
         applyDefaultTextColor();

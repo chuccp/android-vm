@@ -66,6 +66,13 @@ struct JitFaultScope {
   volatile A64FaultKind fault_kind = A64FaultKind::kNone;
   uintptr_t host_frame = 0;
   uint64_t guest_sp_entry = 0;
+  int guest_x18_host_reg = -1;
+  // 连续块链式执行时，故障恢复与统计需要针对「当前正在执行的块」。
+  volatile sig_atomic_t restore_host_fp = 0;
+  volatile uint64_t saved_host_fpcr = 0;
+  volatile uint64_t saved_host_fpsr = 0;
+  volatile uint64_t completed_blocks = 0;
+  volatile uint64_t completed_ops = 0;
 };
 
 thread_local JitFaultScope* current_jit_fault_scope = nullptr;
@@ -142,15 +149,23 @@ uint64_t JitHostPc(const ucontext_t* context) {
 
 void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
   A64ThreadContext& guest = scope->cpu->context();
+  const int guest_x18_host_reg = scope->guest_x18_host_reg;
 #if defined(__APPLE__)
   const auto& state = context->uc_mcontext->__ss;
   for (int index = 0; index <= 17; ++index) {
+    if (index == guest_x18_host_reg) continue;
     guest.x[index] = state.__x[index];
   }
-  // x18 is the JIT frame pointer while executing native code; guest x18 is
-  // never modified by compiled blocks, so keep its saved context value.
+  // Host x18 is the JIT frame pointer while executing native code. A block
+  // that references guest x18 keeps it in a dedicated host GPR (never in host
+  // x18) and writes it back through the epilogue; on a fault unwind recover it
+  // from that register and leave the displaced guest register untouched.
   for (int index = 19; index <= 28; ++index) {
+    if (index == guest_x18_host_reg) continue;
     guest.x[index] = state.__x[index];
+  }
+  if (guest_x18_host_reg >= 0 && guest_x18_host_reg <= 28) {
+    guest.x[18] = state.__x[guest_x18_host_reg];
   }
   guest.x[29] = state.__fp;
   guest.x[30] = state.__lr;
@@ -166,10 +181,15 @@ void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
 #elif defined(__ANDROID__)
   const auto& state = context->uc_mcontext;
   for (int index = 0; index <= 17; ++index) {
+    if (index == guest_x18_host_reg) continue;
     guest.x[index] = state.regs[index];
   }
   for (int index = 19; index <= 28; ++index) {
+    if (index == guest_x18_host_reg) continue;
     guest.x[index] = state.regs[index];
+  }
+  if (guest_x18_host_reg >= 0 && guest_x18_host_reg <= 28) {
+    guest.x[18] = state.regs[guest_x18_host_reg];
   }
   guest.x[29] = state.regs[29];
   guest.x[30] = state.regs[30];
@@ -371,8 +391,24 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
                         (unsigned long long)JitHostPc(c));
   }
   if (scope == nullptr || scope->faulted != 0) {
+    uint64_t f_pc = 0, f_lr = 0, f_sp = 0, f_x29 = 0, f_x0 = 0;
+    if (raw_context != nullptr) {
+      auto* fc = static_cast<const ucontext_t*>(raw_context);
+      f_pc = JitHostPc(fc);
+#if defined(__aarch64__)
+      f_lr = static_cast<uint64_t>(fc->uc_mcontext.regs[30]);
+      f_x29 = static_cast<uint64_t>(fc->uc_mcontext.regs[29]);
+      f_x0 = static_cast<uint64_t>(fc->uc_mcontext.regs[0]);
+      f_sp = static_cast<uint64_t>(fc->uc_mcontext.sp);
+#endif
+    }
     __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
-                        "forward-early sig=%d scope=%p", signal_number, (void*)scope);
+                        "forward-early sig=%d scope=%p pc=0x%llx lr=0x%llx sp=0x%llx x29=0x%llx x0=0x%llx addr=%p",
+                        signal_number, (void*)scope,
+                        (unsigned long long)f_pc, (unsigned long long)f_lr,
+                        (unsigned long long)f_sp, (unsigned long long)f_x29,
+                        (unsigned long long)f_x0,
+                        info != nullptr ? info->si_addr : nullptr);
     ForwardUnhandledJitFault(signal_number, info, raw_context);
     return;
   }
@@ -452,52 +488,8 @@ void StartCrashSignalWatchdog() {
     const unsigned long long crash_bits =
         (1ull << (SIGSEGV - 1)) | (1ull << (SIGBUS - 1)) |
         (1ull << (SIGILL - 1)) | (1ull << (SIGFPE - 1));
-    int dump_tick = 0;
     for (;;) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (++dump_tick >= 10) {
-        dump_tick = 0;
-        char summary[1200];
-        int at = 0;
-        summary[at] = '\0';
-        DIR* sdir = ::opendir("/proc/self/task");
-        if (sdir != nullptr) {
-          struct dirent* se = nullptr;
-          while ((se = ::readdir(sdir)) != nullptr) {
-            if (se->d_name[0] < '0' || se->d_name[0] > '9') continue;
-            char sp[96];
-            std::snprintf(sp, sizeof(sp), "/proc/self/task/%s/status", se->d_name);
-            const int sfd = ::open(sp, O_RDONLY | O_CLOEXEC);
-            if (sfd < 0) continue;
-            char sb[4096];
-            const ssize_t sn = ::read(sfd, sb, sizeof(sb) - 1);
-            ::close(sfd);
-            if (sn <= 0) continue;
-            sb[sn] = '\0';
-            const char* sat = std::strstr(sb, "\nSigBlk:\t");
-            if (sat == nullptr) continue;
-            sat += 9;
-            const unsigned long long smask = std::strtoull(sat, nullptr, 16);
-            if ((smask & crash_bits) == 0) continue;
-            const char* scomm = std::strstr(sb, "Name:\t");
-            char sname[20] = "?";
-            if (scomm != nullptr) {
-              scomm += 6;
-              size_t k = 0;
-              while (k + 1 < sizeof(sname) && scomm[k] != '\0' && scomm[k] != '\n') {
-                sname[k] = scomm[k];
-                ++k;
-              }
-              sname[k] = '\0';
-            }
-            at += std::snprintf(summary + at, sizeof(summary) - at, "%s:%s:0x%llx ",
-                                se->d_name, sname, smask);
-            if (at > static_cast<int>(sizeof(summary)) - 120) break;
-          }
-          ::closedir(sdir);
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSigMask", "blocked=[%s]", summary);
-      }
       DIR* dir = ::opendir("/proc/self/task");
       if (dir == nullptr) continue;
       struct dirent* entry = nullptr;
@@ -1090,7 +1082,7 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
       (instruction & 0x3B200C00u) == 0x38200000u) {
     return true;
   }
-  if (instruction == 0xD50B7420u ||
+  if ((instruction & 0xFFFFFFE0u) == 0xD50B7420u ||
       (instruction & 0xFFFFFFE0u) == 0xD50B7520u ||
       instruction == 0xD508751Fu || instruction == 0xD508711Fu) {
     return true;
@@ -1156,108 +1148,65 @@ bool IsNativeSystemRegisterInstruction(uint32_t instruction) {
          system_register == 0xDE82;
 }
 
-} // namespace
+// 指令中真实承载通用寄存器编号的 5-bit 字段（Rd/Rn/Rm/Ra/Rt）位置。
+// 仅把这些字段里的 guest x18 重写到宿主别名寄存器，不能动立即数/操作码
+// 位段——它们有时恰好也等于 18。
+struct NativeGprPlan {
+  uint8_t shifts[8] = {};
+  uint8_t count = 0;
 
-
-namespace {
-constexpr size_t kFallbackHistogramSlots = 2048;
-struct FallbackHistogramEntry {
-  std::atomic<uint32_t> key{0};
-  std::atomic<uint64_t> count{0};
-};
-FallbackHistogramEntry g_fallback_histogram[kFallbackHistogramSlots];
-
-void RecordUnsupportedInstruction(uint32_t instruction) {
-  if (instruction == 0) return;
-  size_t index = ((static_cast<uint64_t>(instruction) * 2654435761ull) >>
-                  (64 - 11)) & (kFallbackHistogramSlots - 1);
-  for (size_t probe = 0; probe < 4; ++probe) {
-    auto& entry = g_fallback_histogram[(index + probe) &
-                                       (kFallbackHistogramSlots - 1)];
-    uint32_t key = entry.key.load(std::memory_order_relaxed);
-    if (key == instruction ||
-        (key == 0 && entry.key.compare_exchange_strong(
-                         key, instruction, std::memory_order_relaxed))) {
-      entry.count.fetch_add(1, std::memory_order_relaxed);
-      return;
+  void Add(int shift) {
+    if (count < sizeof(shifts)) shifts[count++] = static_cast<uint8_t>(shift);
+  }
+  uint32_t Field(uint32_t instruction, int shift) const {
+    return (instruction >> shift) & 0x1Fu;
+  }
+  bool AnyFieldIs18(uint32_t instruction) const {
+    for (uint8_t i = 0; i < count; ++i) {
+      if (Field(instruction, shifts[i]) == 18) return true;
     }
+    return false;
   }
-}
-}  // namespace
+};
 
-std::string A64JitFallbackTopString() {
-  struct Pair { uint64_t count; uint32_t key; };
-  std::vector<Pair> entries;
-  entries.reserve(64);
-  for (const auto& entry : g_fallback_histogram) {
-    uint64_t count = entry.count.load(std::memory_order_relaxed);
-    if (count == 0) continue;
-    entries.push_back({count, entry.key.load(std::memory_order_relaxed)});
-  }
-  std::sort(entries.begin(), entries.end(),
-            [](const Pair& a, const Pair& b) { return a.count > b.count; });
-  std::string out;
-  const size_t limit = std::min<size_t>(entries.size(), 12);
-  char buf[64];
-  for (size_t i = 0; i < limit; ++i) {
-    if (i != 0) out += ",";
-    std::snprintf(buf, sizeof(buf), "0x%08x:%llu", entries[i].key,
-                  static_cast<unsigned long long>(entries[i].count));
-    out += buf;
-  }
-  return out;
-}
-
-uint32_t A64JitHostCryptoFeatures() {
-  return HostCryptoFeatures();
-}
-
-bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
+bool ClassifyNativeInstructionGprFields(uint32_t instruction,
+                                        NativeGprPlan* plan) {
+  if (plan == nullptr) return false;
+  *plan = NativeGprPlan{};
   if (IsNativeNoOpInstruction(instruction)) return true;
   const bool pc_relative_address =
       (instruction & 0x1F000000u) == 0x10000000u;
   const bool literal_load =
       (instruction & 0x3B000000u) == 0x18000000u;
   if (pc_relative_address) {
-    return static_cast<int>(instruction & 0x1Fu) != 18;
+    plan->Add(0);  // Rd
+    return true;
   }
   if (literal_load) {
     const unsigned opc = instruction >> 30;
-    return opc != 3u && static_cast<int>(instruction & 0x1Fu) != 18;
+    if (opc == 3u) return false;
+    // SIMD&FP literal load 的 Rt 字段是 V 寄存器，不是 GPR。
+    if ((instruction & 0x04000000u) == 0) plan->Add(0);  // Rt
+    return true;
   }
   if (IsNativeSystemRegisterInstruction(instruction)) {
-    const bool read = (instruction & 0x00200000u) != 0;
-    const int rt = static_cast<int>(instruction & 0x1Fu);
-    return read ? rt != 18 && rt != 31 : rt != 18;
+    plan->Add(0);  // Rt
+    return true;
   }
   if (IsNativeTerminator(instruction)) {
     const bool branch_register =
         (instruction & 0xFFFFFC1Fu) == 0xD65F0000u ||
         (instruction & 0xFFFFFC1Fu) == 0xD61F0000u ||
         (instruction & 0xFFFFFC1Fu) == 0xD63F0000u;
-    const int branch_register_index =
-        static_cast<int>((instruction >> 5) & 0x1Fu);
-    const int compare_register = static_cast<int>(instruction & 0x1Fu);
-    if (branch_register && branch_register_index == 18) return false;
-    if (!branch_register && compare_register == 18 &&
-        ((instruction & 0x7E000000u) == 0x34000000u ||
-         (instruction & 0x7E000000u) == 0x36000000u)) {
-      return false;
+    if (branch_register) {
+      plan->Add(5);  // Rn
+    } else if ((instruction & 0x7E000000u) == 0x34000000u ||
+               (instruction & 0x7E000000u) == 0x36000000u) {
+      plan->Add(0);  // Rt
     }
     return true;
   }
-  const int rd = static_cast<int>(instruction & 0x1Fu);
-  const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
-  const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
-  const int ra = static_cast<int>((instruction >> 10) & 0x1Fu);
-  // Conservative and sound guard for the reserved host frame register x18:
-  // every A64 GPR operand is encoded in one of the four 5-bit slots we just
-  // decoded.  If any slot is 18 (whether it is a register or an immediate
-  // that happens to share the bits), fall back to the interpreter instead of
-  // emitting the raw instruction -- otherwise an unclassified encoding could
-  // overwrite the host frame pointer and crash on epilogue.
-  if (rd == 18 || rn == 18 || rm == 18 || ra == 18) return false;
-
+  const uint32_t vector_data = (instruction & 0x04000000u) != 0;
   const bool add_sub_immediate =
       (instruction & 0x1F000000u) == 0x11000000u;
   const bool add_sub_shifted =
@@ -1325,87 +1274,204 @@ bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
   const bool integer_vector = IsNativeIntegerVectorInstruction(instruction);
   const bool safe_vector_fp = IsNativeSafeVectorFpInstruction(instruction);
   const bool crypto = IsNativeCryptoInstruction(instruction);
-  // Top-level class 0x0C covers the SIMD&FP load/store space. These are
-  // memory-only forms (no FP status/trap side effects), so they can be
-  // emitted directly on the host.
   const bool vector_memory = (instruction & 0x0E000000u) == 0x0C000000u;
 
-  // x18 is reserved as the JIT frame pointer (guest x28 is a normal GPR and
-  // maps directly to host x28). Only reject instructions that actually name
-  // GPR x18; immediate/vector fields whose raw bits happen to be 18 are not
-  // GPR register references.
-  const bool rd_is_18 = rd == 18;
-  const bool rn_is_18 = rn == 18;
-  const bool rm_is_18 = rm == 18;
-  const bool ra_is_18 = ra == 18;
-  bool uses_reserved_x18 = false;
+  bool matched = false;
   if (add_sub_immediate) {
-    uses_reserved_x18 |= rd_is_18 || rn_is_18;
+    plan->Add(0);  // Rd
+    plan->Add(5);  // Rn
+    matched = true;
   }
   if (add_sub_shifted || add_sub_carry || logical_shifted) {
-    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18;
+    plan->Add(0);   // Rd
+    plan->Add(5);   // Rn
+    plan->Add(16);  // Rm
+    matched = true;
   }
   if (conditional_compare) {
-    uses_reserved_x18 |= rn_is_18 || rm_is_18;
+    plan->Add(5);  // Rn
+    // Bit 11 selects immediate form (imm5 in bits 20..16); only the register
+    // form names Rm in bits 20..16.
+    if ((instruction & 0x00000800u) == 0) plan->Add(16);
+    matched = true;
   }
   if (conditional_select) {
-    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18;
+    plan->Add(0);   // Rd
+    plan->Add(5);   // Rn
+    plan->Add(16);  // Rm
+    matched = true;
   }
   if (multiply_add || long_multiply) {
-    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18 || ra_is_18;
+    plan->Add(0);   // Rd
+    plan->Add(5);   // Rn
+    plan->Add(16);  // Rm
+    plan->Add(10);  // Ra
+    matched = true;
   }
-  if (high_multiply || divide || variable_shift || extract || crc) {
-    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18;
+  if (high_multiply || divide || variable_shift || crc) {
+    plan->Add(0);   // Rd
+    plan->Add(5);   // Rn
+    plan->Add(16);  // Rm
+    matched = true;
+  }
+  if (extract) {
+    plan->Add(0);   // Rd
+    plan->Add(5);   // Rn
+    plan->Add(16);  // Rm
+    matched = true;
   }
   if (logical_immediate || bitfield || one_source || sign_extend_word) {
-    uses_reserved_x18 |= rd_is_18 || rn_is_18;
+    plan->Add(0);  // Rd
+    plan->Add(5);  // Rn
+    matched = true;
   }
   if (move_wide) {
-    uses_reserved_x18 |= rd_is_18;
+    plan->Add(0);  // Rd
+    matched = true;
   }
-  const bool vector_data = (instruction & 0x04000000u) != 0;
-  if (scalar_pair) {
-    uses_reserved_x18 |= rn_is_18;
-    if (!vector_data) uses_reserved_x18 |= rd_is_18 || ra_is_18;
-  }
-  if (scalar_unsigned || scalar_unscaled) {
-    uses_reserved_x18 |= rn_is_18;
-    if (!vector_data) uses_reserved_x18 |= rd_is_18;
-  }
-  if (scalar_register) {
-    uses_reserved_x18 |= rn_is_18 || rm_is_18;
-    if (!vector_data) uses_reserved_x18 |= rd_is_18;
-  }
-  if (vector_memory) {
-    uses_reserved_x18 |= rn_is_18;
-  }
-  // Vector arithmetic and crypto instructions only name V0-V31 in their
-  // register fields, so V28 is not the reserved GPR x28. Only the vector
-  // subforms that explicitly transfer through a GPR need the check:
-  // DUP (general) reads Rn, and UMOV/SMOV writes Rd.
-  if (integer_vector) {
-    const bool dup_general = (instruction & 0xBFE0FC00u) == 0x0E000C00u;
-    const bool move_lane = (instruction & 0x3FE0FC00u) == 0x0E003C00u ||
-                           (instruction & 0x3FE0FC00u) == 0x0E002C00u;
-    if (dup_general) uses_reserved_x18 |= rn_is_18;
-    if (move_lane) uses_reserved_x18 |= rd_is_18;
-  }
-  if (safe_vector_fp || crypto) {
-    // Pure V-register operations; V28 is valid.
+  if (scalar_memory) {
+    if (scalar_pair) {
+      plan->Add(5);  // Rn
+      if (!vector_data) {
+        plan->Add(0);   // Rt
+        plan->Add(10);  // Rt2
+      }
+    } else if (scalar_unsigned || scalar_unscaled) {
+      plan->Add(5);  // Rn
+      if (!vector_data) plan->Add(0);  // Rt
+    } else if (scalar_register) {
+      plan->Add(5);   // Rn
+      plan->Add(16);  // Rm
+      if (!vector_data) plan->Add(0);  // Rt
+    }
+    matched = true;
   }
   if (scalar_fp) {
-    // Scalar FP includes FMOV between a GPR and an FP register.
-    uses_reserved_x18 |= rd_is_18 || rn_is_18 || rm_is_18 || ra_is_18;
+    const uint32_t fp_base = instruction & 0xFFFFFC00u;
+    if (fp_base == 0x1E260000u || fp_base == 0x9E660000u) {
+      plan->Add(0);  // FMOV Wd/Xd, Sn/Dn: Rd
+    } else if (fp_base == 0x1E270000u || fp_base == 0x9E670000u) {
+      plan->Add(5);  // FMOV Sd/Dd, Wn/Xn: Rn
+    } else if ((instruction & 0x7F3E7C00u) == 0x1E220000u &&
+               (instruction & 0x00008000u) == 0) {
+      plan->Add(5);  // SCVTF/UCVTF scalar integer -> FP: Rn
+    } else {
+      // 其余标量 FP 编码理论上不引用 GPR；保持旧版保守回退：如果原始位段
+      // 恰好可能被当作 GPR 18，交给解释器执行，避免误把宿主 x18 frame
+      // pointer 当 guest 寄存器改写或直接写坏。
+      NativeGprPlan conservative;
+      conservative.Add(0);
+      conservative.Add(5);
+      conservative.Add(10);
+      conservative.Add(16);
+      if (conservative.AnyFieldIs18(instruction)) return false;
+    }
+    matched = true;
   }
-  if (uses_reserved_x18) return false;
+  if (integer_vector) {
+    if ((instruction & 0xBFE0FC00u) == 0x0E000C00u) {
+      plan->Add(5);  // DUP (general): Rn
+    }
+    const uint32_t move_lane = instruction & 0x3FE0FC00u;
+    if (move_lane == 0x0E003C00u || move_lane == 0x0E002C00u) {
+      plan->Add(0);  // UMOV/SMOV/MOV vector element -> GPR: Rd
+    }
+    matched = true;
+  }
+  if (safe_vector_fp || crypto) {
+    matched = true;
+  }
+  if (vector_memory) {
+    plan->Add(5);  // base address Rn
+    matched = true;
+  }
+  return matched;
+}
 
-  return add_sub_immediate || add_sub_shifted || add_sub_carry ||
-         conditional_compare || conditional_select || multiply_add ||
-         long_multiply || high_multiply || divide || variable_shift ||
-         extract || logical_shifted || logical_immediate || move_wide ||
-         bitfield || one_source ||
-         sign_extend_word || crc || scalar_memory || scalar_fp ||
-         integer_vector || safe_vector_fp || crypto || vector_memory;
+uint32_t NativeInstructionGprUsageMask(uint32_t instruction) {
+  NativeGprPlan plan;
+  if (!ClassifyNativeInstructionGprFields(instruction, &plan)) return 0;
+  uint32_t mask = 0;
+  for (uint8_t i = 0; i < plan.count; ++i) {
+    const uint32_t reg = plan.Field(instruction, plan.shifts[i]);
+    if (reg < 31) mask |= (1u << reg);
+  }
+  return mask;
+}
+
+uint32_t RewriteNativeInstructionGprs(uint32_t instruction, int alias) {
+  if (alias < 0) return instruction;
+  NativeGprPlan plan;
+  if (!ClassifyNativeInstructionGprFields(instruction, &plan)) return instruction;
+  for (uint8_t i = 0; i < plan.count; ++i) {
+    const int shift = plan.shifts[i];
+    if (plan.Field(instruction, shift) == 18) {
+      instruction = (instruction & ~(0x1Fu << shift)) |
+                    (static_cast<uint32_t>(alias) << shift);
+    }
+  }
+  return instruction;
+}
+
+} // namespace
+
+
+namespace {
+constexpr size_t kFallbackHistogramSlots = 2048;
+struct FallbackHistogramEntry {
+  std::atomic<uint32_t> key{0};
+  std::atomic<uint64_t> count{0};
+};
+FallbackHistogramEntry g_fallback_histogram[kFallbackHistogramSlots];
+
+void RecordUnsupportedInstruction(uint32_t instruction) {
+  if (instruction == 0) return;
+  size_t index = ((static_cast<uint64_t>(instruction) * 2654435761ull) >>
+                  (64 - 11)) & (kFallbackHistogramSlots - 1);
+  for (size_t probe = 0; probe < 4; ++probe) {
+    auto& entry = g_fallback_histogram[(index + probe) &
+                                       (kFallbackHistogramSlots - 1)];
+    uint32_t key = entry.key.load(std::memory_order_relaxed);
+    if (key == instruction ||
+        (key == 0 && entry.key.compare_exchange_strong(
+                         key, instruction, std::memory_order_relaxed))) {
+      entry.count.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+}  // namespace
+
+std::string A64JitFallbackTopString() {
+  struct Pair { uint64_t count; uint32_t key; };
+  std::vector<Pair> entries;
+  entries.reserve(64);
+  for (const auto& entry : g_fallback_histogram) {
+    uint64_t count = entry.count.load(std::memory_order_relaxed);
+    if (count == 0) continue;
+    entries.push_back({count, entry.key.load(std::memory_order_relaxed)});
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const Pair& a, const Pair& b) { return a.count > b.count; });
+  std::string out;
+  const size_t limit = std::min<size_t>(entries.size(), 12);
+  char buf[64];
+  for (size_t i = 0; i < limit; ++i) {
+    if (i != 0) out += ",";
+    std::snprintf(buf, sizeof(buf), "0x%08x:%llu", entries[i].key,
+                  static_cast<unsigned long long>(entries[i].count));
+    out += buf;
+  }
+  return out;
+}
+
+uint32_t A64JitHostCryptoFeatures() {
+  return HostCryptoFeatures();
+}
+
+bool A64Cpu::IsNativeCompilableInstruction(uint32_t instruction) const {
+  NativeGprPlan plan;
+  return ClassifyNativeInstructionGprFields(instruction, &plan);
 }
 
 bool A64Cpu::GrowDualMappedChunk(size_t size, uint8_t** code,
@@ -1619,6 +1685,38 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     return false;
   }
 
+  // guest x18 是普通通用寄存器（AAPCS64 虽列为平台寄存器，手写汇编/加密
+  // 代码仍可自由使用），但宿主 x18 被 JIT 固定用作帧指针。若块内引用了
+  // guest x18，就为本块挑一个块内未使用的宿主 GPR 作为别名，在块入口从
+  // 上下文装载 guest x18、块出口写回；块内所有 guest x18 操作数重写到该
+  // 别名，宿主 x18 帧指针保持不变。
+  uint32_t used_gpr_mask = 0;
+  for (uint32_t instruction : guest_instructions) {
+    used_gpr_mask |= NativeInstructionGprUsageMask(instruction);
+  }
+  int guest_x18_alias = -1;
+  if ((used_gpr_mask & (1u << 18)) != 0) {
+    static constexpr int kAliasCandidates[] = {
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+        0,  1,  2,  3,  4,  5,  6,  7,  8,  9,
+        10, 11, 12, 13, 14, 15, 16, 17};
+    for (int candidate : kAliasCandidates) {
+      if ((used_gpr_mask & (1u << candidate)) == 0) {
+        guest_x18_alias = candidate;
+        break;
+      }
+    }
+    if (guest_x18_alias < 0) {
+      if (error != nullptr) {
+        *error = "nativevm: no free host register for guest x18";
+      }
+      return false;
+    }
+  }
+  auto map_gpr = [&](int reg) {
+    return reg == 18 ? guest_x18_alias : reg;
+  };
+
   std::vector<uint32_t> code;
   code.reserve(128 + guest_instructions.size());
   std::vector<NativeInstructionLocation> instruction_locations;
@@ -1671,12 +1769,24 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeMsrX(0xDA21, 2));
   }
   for (int reg = 0; reg <= 16; reg += 2) {
-    emit(EncodeLdpX(reg, reg + 1, 30, reg * 8));
+    if (guest_x18_alias == reg) {
+      emit(EncodeLdrX(reg, 30, 18 * 8));
+      emit(EncodeLdrX(reg + 1, 30, (reg + 1) * 8));
+    } else if (guest_x18_alias == reg + 1) {
+      emit(EncodeLdrX(reg, 30, reg * 8));
+      emit(EncodeLdrX(reg + 1, 30, 18 * 8));
+    } else {
+      emit(EncodeLdpX(reg, reg + 1, 30, reg * 8));
+    }
   }
-  // Host x18 holds the JIT frame pointer; guest x18 stays in the context and
-  // is never executed inside a compiled block.
+  // Host x18 holds the JIT frame pointer. Guest x18 lives in the block's
+  // dedicated alias register when referenced, otherwise stays in the context.
   for (int reg = 19; reg <= 28; ++reg) {
-    emit(EncodeLdrX(reg, 30, reg * 8));
+    if (guest_x18_alias == reg) {
+      emit(EncodeLdrX(reg, 30, 18 * 8));
+    } else {
+      emit(EncodeLdrX(reg, 30, reg * 8));
+    }
   }
   emit(EncodeLdrX(29, 30, 29 * 8));
   if (uses_fp_or_vector) {
@@ -1725,7 +1835,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       } else if ((instruction & 0x7E000000u) == 0x34000000u) {
         const bool not_zero = (instruction & 0x01000000u) != 0;
         const bool width64 = (instruction & 0x80000000u) != 0;
-        const int rt = static_cast<int>(instruction & 0x1Fu);
+        const int rt = map_gpr(static_cast<int>(instruction & 0x1Fu));
         const int64_t delta =
             SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
         target_pc = static_cast<uint64_t>(
@@ -1735,7 +1845,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         const bool not_zero = (instruction & 0x01000000u) != 0;
         const unsigned bit = static_cast<unsigned>(
             ((instruction >> 26) & 0x20u) | ((instruction >> 19) & 0x1Fu));
-        const int rt = static_cast<int>(instruction & 0x1Fu);
+        const int rt = map_gpr(static_cast<int>(instruction & 0x1Fu));
         const int64_t delta =
             SignExtend((instruction >> 5) & 0x3FFFu, 14) << 2;
         target_pc = static_cast<uint64_t>(
@@ -1755,7 +1865,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       const bool read = (instruction & 0x00200000u) != 0;
       const uint16_t system_id =
           static_cast<uint16_t>((instruction >> 5) & 0xFFFFu);
-      const int rt = static_cast<int>(instruction & 0x1Fu);
+      const int rt = map_gpr(static_cast<int>(instruction & 0x1Fu));
       if (read) {
         uint64_t constant = 0;
         bool has_constant = false;
@@ -1861,11 +1971,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       const uint64_t delta =
           page ? static_cast<uint64_t>(SignExtend(immediate, 21) << 12)
                : static_cast<uint64_t>(SignExtend(immediate, 21));
-      emit_mov_wide(static_cast<int>(instruction & 0x1Fu), base + delta);
+      emit_mov_wide(map_gpr(static_cast<int>(instruction & 0x1Fu)),
+                    base + delta);
       continue;
     }
     if (literal_load) {
-      const int destination = static_cast<int>(instruction & 0x1Fu);
+      const int raw_destination = static_cast<int>(instruction & 0x1Fu);
       const int64_t offset =
           SignExtend((instruction >> 5) & 0x7FFFFu, 19) << 2;
       const uint64_t address =
@@ -1877,9 +1988,10 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         const uint32_t load = opc == 0 ? 0xBD400000u
                               : opc == 1 ? 0xFD400000u
                                          : 0x3DC00000u;
-        emit(load | (29u << 5) | static_cast<uint32_t>(destination));
+        emit(load | (29u << 5) | static_cast<uint32_t>(raw_destination));
         emit(EncodeLdrX(29, 18, 112));
       } else {
+        const int destination = map_gpr(raw_destination);
         emit_mov_wide(destination, address);
         const uint32_t load = opc == 0 ? 0xB9400000u
                               : opc == 1 ? 0xF9400000u
@@ -1889,7 +2001,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       }
       continue;
     }
-    emit(instruction);
+    emit(RewriteNativeInstructionGprs(instruction, guest_x18_alias));
   }
   emit(EncodeStrX(29, 18, 112));
   emit(EncodeStrX(30, 18, 120));
@@ -1969,7 +2081,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     } else if ((terminator & 0x7E000000u) == 0x34000000u) {
       const bool not_zero = (terminator & 0x01000000u) != 0;
       const bool width64 = (terminator & 0x80000000u) != 0;
-      const int rt = static_cast<int>(terminator & 0x1Fu);
+      const int rt = map_gpr(static_cast<int>(terminator & 0x1Fu));
       const int64_t delta =
           SignExtend((terminator >> 5) & 0x7FFFFu, 19) << 2;
       const uint64_t taken_pc =
@@ -1983,7 +2095,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       const bool not_zero = (terminator & 0x01000000u) != 0;
       const unsigned bit = static_cast<unsigned>(
           ((terminator >> 26) & 0x20u) | ((terminator >> 19) & 0x1Fu));
-      const int rt = static_cast<int>(terminator & 0x1Fu);
+      const int rt = map_gpr(static_cast<int>(terminator & 0x1Fu));
       const int64_t delta =
           SignExtend((terminator >> 5) & 0x3FFFu, 14) << 2;
       const uint64_t taken_pc =
@@ -1994,7 +2106,8 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           },
           taken_pc);
     } else {
-      const int source = static_cast<int>((terminator >> 5) & 0x1Fu);
+      const int source =
+          map_gpr(static_cast<int>((terminator >> 5) & 0x1Fu));
       const bool link = (terminator & 0xFFFFFC1Fu) == 0xD63F0000u;
       if (source == 30) {
         emit(EncodeMovX(29, 30));
@@ -2027,13 +2140,15 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         const bool not_zero = (instruction & 0x01000000u) != 0;
         const bool width64 = (instruction & 0x80000000u) != 0;
         code[fixup.branch_index] = EncodeCbz(
-            static_cast<int>(instruction & 0x1Fu), offset, width64, not_zero);
+            map_gpr(static_cast<int>(instruction & 0x1Fu)), offset, width64,
+            not_zero);
       } else {
         const bool not_zero = (instruction & 0x01000000u) != 0;
         const unsigned bit = static_cast<unsigned>(
             ((instruction >> 26) & 0x20u) | ((instruction >> 19) & 0x1Fu));
         code[fixup.branch_index] = EncodeTbz(
-            static_cast<int>(instruction & 0x1Fu), bit, offset, not_zero);
+            map_gpr(static_cast<int>(instruction & 0x1Fu)), bit, offset,
+            not_zero);
       }
     };
     for (const ConditionalBranchFixup& fixup : conditional_fixups) {
@@ -2089,7 +2204,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     }
   }
 
-  if (!uses_fp_or_vector) {
+  if (!uses_fp_or_vector && guest_x18_alias < 0) {
     // 整数块公共链式出口：按目标 guest PC 查直接映射块缓存，命中则更新
     // 当前块元数据（供故障 PC 解析）后直接进入目标块指令体，省掉一轮
     // C++ 分派和整组寄存器 prologue/epilogue；预算耗尽或未命中则落入
@@ -2139,10 +2254,22 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(0x91000000u | (31u << 5) | 29u);  // mov x29, sp
   emit(EncodeStrX(29, 30, kThreadSpOffset));
   for (int reg = 0; reg <= 16; reg += 2) {
-    emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
+    if (guest_x18_alias == reg) {
+      emit(EncodeStrX(reg + 1, 30, (reg + 1) * 8));
+      emit(EncodeStrX(reg, 30, 18 * 8));
+    } else if (guest_x18_alias == reg + 1) {
+      emit(EncodeStrX(reg, 30, reg * 8));
+      emit(EncodeStrX(reg + 1, 30, 18 * 8));
+    } else {
+      emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
+    }
   }
   for (int reg = 19; reg <= 28; ++reg) {
-    emit(EncodeStrX(reg, 30, reg * 8));
+    if (guest_x18_alias == reg) {
+      emit(EncodeStrX(reg, 30, 18 * 8));
+    } else {
+      emit(EncodeStrX(reg, 30, reg * 8));
+    }
   }
   emit(EncodeLdrX(29, 18, 112));
   emit(EncodeStrX(29, 30, 29 * 8));
@@ -2287,8 +2414,10 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   block.meta.instructions = block.instructions.data();
   block.meta.instruction_count = block.instructions.size();
   block.meta.block_pc = guest_pc;
+  block.meta.guest_x18_host_reg = guest_x18_alias;
   auto inserted = native_blocks_.insert_or_assign(guest_pc, std::move(block));
-  if (!inserted.first->second.uses_fp_or_vector) {
+  if (!inserted.first->second.uses_fp_or_vector &&
+      inserted.first->second.meta.guest_x18_host_reg < 0) {
     const uint64_t key = guest_pc;
     const size_t index =
         static_cast<size_t>((key ^ (key >> 8))) & (kChainCacheSize - 1);
@@ -2304,45 +2433,6 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   A64JitBlockCountStorage().fetch_add(1, std::memory_order_relaxed);
   return true;
 #endif
-}
-
-namespace {
-struct NativeBlockTraceEntry {
-  uint64_t entry = 0;
-  uint64_t exit = 0;
-  uint32_t terminator = 0;
-};
-constexpr size_t kNativeBlockTraceCapacity = 512;
-thread_local NativeBlockTraceEntry g_native_block_trace[kNativeBlockTraceCapacity];
-thread_local size_t g_native_block_trace_count = 0;
-}  // namespace
-
-void RecordNativeBlockTrace(uint64_t entry_pc, uint64_t exit_pc,
-                            uint32_t terminator) {
-  NativeBlockTraceEntry& slot =
-      g_native_block_trace[g_native_block_trace_count % kNativeBlockTraceCapacity];
-  slot.entry = entry_pc;
-  slot.exit = exit_pc;
-  slot.terminator = terminator;
-  ++g_native_block_trace_count;
-}
-
-std::string NativeBlockTraceString() {
-  const size_t count = std::min<size_t>(g_native_block_trace_count, kNativeBlockTraceCapacity);
-  const size_t start = g_native_block_trace_count - count;
-  std::string text;
-  for (size_t i = 0; i < count; ++i) {
-    const NativeBlockTraceEntry& slot =
-        g_native_block_trace[(start + i) % kNativeBlockTraceCapacity];
-    char item[96];
-    std::snprintf(item, sizeof(item), " %llx:%08x>%llx",
-                  static_cast<unsigned long long>(slot.entry),
-                  slot.terminator,
-                  static_cast<unsigned long long>(slot.exit));
-    text += item;
-    if ((i + 1) % 32 == 0) text += "\n";
-  }
-  return text;
 }
 
 A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
@@ -2421,48 +2511,111 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       }
     }
   }
-  auto entry = reinterpret_cast<void (*)(A64ThreadContext*)>(block->code);
+  auto make_entry = [](NativeBlock* b) {
+    return reinterpret_cast<void (*)(A64ThreadContext*)>(b->code);
+  };
   EnsureJitFaultHandlers();
   EnsureThreadSignalStack();
   NoteJitHandlerDrift();
   JitFaultScope fault_scope;
   fault_scope.previous = current_jit_fault_scope;
   fault_scope.cpu = this;
-  fault_scope.code_begin =
-      reinterpret_cast<uintptr_t>(block->code) +
-      block->guest_code_offset;
-  fault_scope.code_end = fault_scope.code_begin + block->guest_code_size;
-  fault_scope.instructions = block->instructions.data();
-  fault_scope.instruction_count = block->instructions.size();
-  fault_scope.block_pc = guest_pc;
   fault_scope.host_frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-  fault_scope.guest_sp_entry = context_.sp;
   current_jit_fault_scope = &fault_scope;
-  // The generated epilogue restores the host FPCR/FPSR on normal returns, but
-  // a JIT fault unwinds with siglongjmp and bypasses that epilogue. Save and
-  // restore them here so a fault cannot leave Guest FP control state armed on
-  // the host thread.
-  uint64_t host_fpcr = 0;
-  uint64_t host_fpsr = 0;
-  if (block->uses_fp_or_vector) {
-    asm volatile("mrs %0, fpcr" : "=r"(host_fpcr) : : "memory");
-    asm volatile("mrs %0, fpsr" : "=r"(host_fpsr) : : "memory");
-  }
+  auto prepare_block = [&](NativeBlock* b) {
+    fault_scope.code_begin =
+        reinterpret_cast<uintptr_t>(b->code) + b->guest_code_offset;
+    fault_scope.code_end = fault_scope.code_begin + b->guest_code_size;
+    fault_scope.instructions = b->instructions.data();
+    fault_scope.instruction_count = b->instructions.size();
+    fault_scope.block_pc = b->meta.block_pc;
+    fault_scope.guest_sp_entry = context_.sp;
+    fault_scope.guest_x18_host_reg = b->meta.guest_x18_host_reg;
+    fault_scope.restore_host_fp = b->uses_fp_or_vector ? 1 : 0;
+    if (b->uses_fp_or_vector) {
+      uint64_t fpcr = 0;
+      uint64_t fpsr = 0;
+      asm volatile("mrs %0, fpcr" : "=r"(fpcr) : : "memory");
+      asm volatile("mrs %0, fpsr" : "=r"(fpsr) : : "memory");
+      fault_scope.saved_host_fpcr = fpcr;
+      fault_scope.saved_host_fpsr = fpsr;
+    }
+    fault_scope.completed_blocks = 0;
+    fault_scope.completed_ops = 0;
+  };
+  prepare_block(block);
   const A64JitBlockMeta* previous_active_meta = context_.active_jit_meta;
   context_.active_jit_meta = &block->meta;
   const int recovered = sigsetjmp(fault_scope.jump, 0);
   if (recovered == 0) {
     // 正常返回时生成代码 epilogue 已恢复 host FPCR/FPSR，无需再次 msr。
-    entry(&context_);
+    NativeBlock* current_block = block;
+    bool runtime_boundary = false;
+    size_t total_ops = 0;
+    constexpr size_t kMaxChainedBlocks = 128;
+    for (size_t chained = 0;; ++chained) {
+      make_entry(current_block)(&context_);
+      total_ops += current_block->native_instruction_count;
+      ++pending_jit_execs_;
+      pending_jit_insns_ += current_block->native_instruction_count;
+      fault_scope.completed_blocks = chained + 1;
+      fault_scope.completed_ops = total_ops;
+      if (current_block->runtime_boundary) {
+        runtime_boundary = true;
+        break;
+      }
+      if (chained + 1 >= kMaxChainedBlocks) break;
+      if (context_.pc == kReturnSentinel) break;
+      if (PollCancellation()) break;
+      if (boundary_check_ &&
+          !boundary_check_(boundary_check_ctx_, *this, error)) {
+        break;
+      }
+      if (address_space_.CodeEpoch() != code_epoch) break;
+      const uint64_t next_pc = context_.pc;
+      auto& next_slot =
+          native_block_cache_[(next_pc >> 2) & (kNativeBlockCacheSize - 1)];
+      if (next_slot.epoch != native_block_table_epoch_ ||
+          next_slot.pc != next_pc || next_slot.block == nullptr ||
+          next_slot.block->code_epoch != code_epoch) {
+        break;
+      }
+      NativeBlock* next_block = next_slot.block;
+      if (next_block->uses_fp_or_vector && (context_.fpcr & 0x1F00u) != 0) {
+        bool traps = false;
+        for (const NativeInstructionLocation& location :
+             next_block->instructions) {
+          if (IsNativeTrappingVectorFpInstruction(location.instruction) ||
+              IsNativeScalarFpInstruction(location.instruction)) {
+            traps = true;
+            break;
+          }
+        }
+        if (traps) break;
+      }
+      current_block = next_block;
+      prepare_block(current_block);
+      context_.active_jit_meta = &current_block->meta;
+    }
     context_.active_jit_meta = previous_active_meta;
     current_jit_fault_scope = fault_scope.previous;
+    *executed = total_ops;
+    if (runtime_boundary) {
+      A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+      return BlockRunResult::kRuntimeBoundary;
+    }
+    return BlockRunResult::kExecuted;
   } else {
     context_.active_jit_meta = previous_active_meta;
-    if (block->uses_fp_or_vector) {
-      asm volatile("msr fpcr, %0" : : "r"(host_fpcr) : "memory");
-      asm volatile("msr fpsr, %0" : : "r"(host_fpsr) : "memory");
+    if (fault_scope.restore_host_fp) {
+      asm volatile("msr fpcr, %0" : : "r"(fault_scope.saved_host_fpcr) : "memory");
+      asm volatile("msr fpsr, %0" : : "r"(fault_scope.saved_host_fpsr) : "memory");
     }
     current_jit_fault_scope = fault_scope.previous;
+    if (fault_scope.completed_blocks != 0) {
+      pending_jit_execs_ += fault_scope.completed_blocks;
+      pending_jit_insns_ += fault_scope.completed_ops;
+    }
     fault_kind_ = fault_scope.fault_kind;
     fault_address_ = fault_scope.fault_address;
     if (fault_kind_ == A64FaultKind::kAlignment &&
@@ -2487,16 +2640,9 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
                  return std::string(text);
                }();
     }
+    *executed = static_cast<size_t>(fault_scope.completed_ops);
     return BlockRunResult::kFailed;
   }
-  *executed = block->native_instruction_count;
-  ++pending_jit_execs_;
-  pending_jit_insns_ += block->native_instruction_count;
-  if (block->runtime_boundary) {
-    A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
-    return BlockRunResult::kRuntimeBoundary;
-  }
-  return BlockRunResult::kExecuted;
 #endif
 }
 

@@ -2,6 +2,7 @@ package com.dexvm.host.platform;
 
 import com.dexvm.host.NativeBridge;
 
+import android.util.Base64;
 import android.util.Log;
 
 import java.io.IOException;
@@ -54,13 +55,13 @@ import javax.net.ssl.SSLSocketFactory;
  */
 public final class TlsBridge {
     private static final String TAG = "DexVmTls";
-    private static final int DIAGNOSTIC_PREVIEW_BYTES = 1024;
 
     // 与 core/tls_bridge.h 对齐
     private static final int OP_OPEN = 1;
     private static final int OP_WRITE = 2;
     private static final int OP_READ = 3;
     private static final int OP_CLOSE = 4;
+    private static final int OP_TRUST_ANCHORS = 5;
 
     private static final int STATUS_OK = 0;
     private static final int STATUS_EOF = 1;
@@ -255,13 +256,12 @@ public final class TlsBridge {
                     try {
                         byte[] part = conn.read(want, readTimeout);
                         if (part == null) {
-                            Log.i(TAG, "read handle=" + handle + " EOF");
                             reply(id, STATUS_EOF, 0, (byte[]) null);
                         } else {
                             reply(id, STATUS_OK, 0, part);
                         }
                     } catch (Throwable t) {
-                        Log.w(TAG, "read failed handle=" + handle + " timeout=" + readTimeout + " wrote=" + conn.writeBytes + " tail=[" + conn.lastWriteTail() + "] " + describeError(t));
+                        Log.w(TAG, "read failed handle=" + handle + " timeout=" + readTimeout + " " + describeError(t));
                         reply(id, statusFor(t), 0, describeError(t));
                     }
                 });
@@ -271,6 +271,17 @@ public final class TlsBridge {
                 Conn conn = CONNS.remove(handle);
                 if (conn != null) conn.closeQuietly();
                 reply(id, STATUS_OK, handle, (byte[]) null);
+                break;
+            }
+            case OP_TRUST_ANCHORS: {
+                IO_POOL.execute(() -> {
+                    try {
+                        reply(id, STATUS_OK, 0, describeTrustAnchors());
+                    } catch (Throwable t) {
+                        Log.w(TAG, "trust anchors failed " + describeError(t));
+                        reply(id, STATUS_IO_ERROR, 0, describeError(t));
+                    }
+                });
                 break;
             }
             default:
@@ -303,13 +314,6 @@ public final class TlsBridge {
             long handle = NEXT_HANDLE.incrementAndGet();
             Conn conn = new Conn(handle, socket, host);
             CONNS.put(handle, conn);
-            if (handle % 64 == 0) {
-                Log.i(TAG, "conns=" + CONNS.size() + " threads="
-                        + Thread.activeCount() + " handle=" + handle);
-            }
-            Log.i(TAG, "open ok handle=" + handle + " " + host + ":" + port + " addr="
-                    + conn.socket.getInetAddress().getHostAddress()
-                    + " proto=" + conn.session.getProtocol());
             reply(id, STATUS_OK, handle, describeSession(conn));
         } catch (Throwable t) {
             String resolved = "?";
@@ -324,6 +328,102 @@ public final class TlsBridge {
             Log.w(TAG, "open failed " + host + ":" + port + " addr=" + resolved + " "
                     + describeError(t));
             reply(id, statusFor(t), 0, describeError(t));
+        }
+    }
+
+    /** 宿主系统信任锚（X509TrustManager.getAcceptedIssuers）-> guest 证书投影。 */
+    private static String describeTrustAnchors() {
+        StringBuilder out = new StringBuilder();
+        X509Certificate[] issuers = null;
+        try {
+            javax.net.ssl.TrustManagerFactory tmf =
+                    javax.net.ssl.TrustManagerFactory.getInstance(
+                            javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init((java.security.KeyStore) null);
+            for (javax.net.ssl.TrustManager tm : tmf.getTrustManagers()) {
+                if (tm instanceof javax.net.ssl.X509TrustManager) {
+                    issuers = ((javax.net.ssl.X509TrustManager) tm).getAcceptedIssuers();
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "load host trust anchors failed " + describeError(t));
+        }
+        if (issuers == null) return out.toString();
+        int index = 0;
+        for (X509Certificate cert : issuers) {
+            if (cert == null) continue;
+            appendCertificateRecord(out, cert, index++);
+        }
+        return out.toString();
+    }
+
+    /** 单张 X509 证书 -> cert=/cert_san= 行（与 guest BridgedCertificateCodec 对齐）。 */
+    private static void appendCertificateRecord(StringBuilder out, X509Certificate cert,
+            int index) {
+        try {
+            String subject = x500Name(cert, true);
+            String issuer = x500Name(cert, false);
+            String sigAlgName = "";
+            String sigAlgOid = "";
+            try { sigAlgName = String.valueOf(cert.getSigAlgName()); } catch (Throwable ignored) {}
+            try { sigAlgOid = String.valueOf(cert.getSigAlgOID()); } catch (Throwable ignored) {}
+            long notBefore = 0L;
+            long notAfter = 0L;
+            try { notBefore = cert.getNotBefore().getTime(); } catch (Throwable ignored) {}
+            try { notAfter = cert.getNotAfter().getTime(); } catch (Throwable ignored) {}
+            String serialHex = "";
+            try { serialHex = cert.getSerialNumber().toString(16); } catch (Throwable ignored) {}
+            String keyAlg = "";
+            String spkiHex = "";
+            try {
+                PublicKey key = cert.getPublicKey();
+                if (key != null) {
+                    keyAlg = String.valueOf(key.getAlgorithm());
+                    byte[] encoded = key.getEncoded();
+                    if (encoded != null) spkiHex = hex(encoded);
+                }
+            } catch (Throwable ignored) {}
+            int keyUsageBits = 0;
+            try {
+                boolean[] ku = cert.getKeyUsage();
+                if (ku != null) {
+                    for (int b = 0; b < ku.length && b < 16; b++) {
+                        if (ku[b]) keyUsageBits |= (1 << b);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            int basicConstraints = -1;
+            try { basicConstraints = cert.getBasicConstraints(); } catch (Throwable ignored) {}
+            String derB64 = "";
+            try {
+                byte[] encoded = cert.getEncoded();
+                if (encoded != null) {
+                    derB64 = Base64.encodeToString(encoded, Base64.NO_WRAP);
+                }
+            } catch (Throwable ignored) {}
+            appendLine(out, "cert", index + "|" + b64(subject) + "|" + b64(issuer)
+                    + "|" + b64(sigAlgName) + "|" + b64(sigAlgOid) + "|" + serialHex
+                    + "|" + notBefore + "|" + notAfter + "|" + b64(keyAlg)
+                    + "|" + spkiHex + "|" + keyUsageBits + "|" + basicConstraints
+                    + "|" + derB64);
+            try {
+                Collection<List<?>> certSans = cert.getSubjectAlternativeNames();
+                if (certSans != null) {
+                    for (List<?> entry : certSans) {
+                        if (entry == null || entry.size() < 2) continue;
+                        Object type = entry.get(0);
+                        Object value = entry.get(1);
+                        if (type instanceof Integer && value != null) {
+                            appendLine(out, "cert_san",
+                                    index + "|" + ((Integer) type).intValue()
+                                            + "|" + b64(String.valueOf(value)));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -375,9 +475,99 @@ public final class TlsBridge {
                 } catch (Throwable ignored) {
                 }
             }
+            // 完整对端证书链投影（AOSP SSLSession.getPeerCertificates 语义）：
+            // 真实 TLS 对端返回 leaf + 中间证书 + root。仅给 leaf 会让依赖
+            // 完整链的 guest 校验器（证书固定/链构造）判定不受信。
+            if (chain != null) {
+                for (int i = 0; i < chain.length; i++) {
+                    if (!(chain[i] instanceof X509Certificate)) continue;
+                    X509Certificate cert = (X509Certificate) chain[i];
+                    String subject = x500Name(cert, true);
+                    String issuer = x500Name(cert, false);
+                    String sigAlgName = "";
+                    String sigAlgOid = "";
+                    try { sigAlgName = String.valueOf(cert.getSigAlgName()); } catch (Throwable ignored) {}
+                    try { sigAlgOid = String.valueOf(cert.getSigAlgOID()); } catch (Throwable ignored) {}
+                    long notBefore = 0L;
+                    long notAfter = 0L;
+                    try { notBefore = cert.getNotBefore().getTime(); } catch (Throwable ignored) {}
+                    try { notAfter = cert.getNotAfter().getTime(); } catch (Throwable ignored) {}
+                    String serialHex = "";
+                    try { serialHex = cert.getSerialNumber().toString(16); } catch (Throwable ignored) {}
+                    String keyAlg = "";
+                    String spkiHex = "";
+                    try {
+                        PublicKey key = cert.getPublicKey();
+                        if (key != null) {
+                            keyAlg = String.valueOf(key.getAlgorithm());
+                            byte[] encoded = key.getEncoded();
+                            if (encoded != null) spkiHex = hex(encoded);
+                        }
+                    } catch (Throwable ignored) {}
+                    int keyUsageBits = 0;
+                    try {
+                        boolean[] ku = cert.getKeyUsage();
+                        if (ku != null) {
+                            for (int b = 0; b < ku.length && b < 16; b++) {
+                                if (ku[b]) keyUsageBits |= (1 << b);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    int basicConstraints = -1;
+                    try { basicConstraints = cert.getBasicConstraints(); } catch (Throwable ignored) {}
+                    String derB64 = "";
+                    try {
+                        byte[] encoded = cert.getEncoded();
+                        if (encoded != null) {
+                            derB64 = Base64.encodeToString(encoded, Base64.NO_WRAP);
+                        }
+                    } catch (Throwable ignored) {}
+                    appendLine(out, "cert", i + "|" + b64(subject) + "|" + b64(issuer)
+                            + "|" + b64(sigAlgName) + "|" + b64(sigAlgOid) + "|" + serialHex
+                            + "|" + notBefore + "|" + notAfter + "|" + b64(keyAlg)
+                            + "|" + spkiHex + "|" + keyUsageBits + "|" + basicConstraints
+                            + "|" + derB64);
+                    try {
+                        Collection<List<?>> certSans = cert.getSubjectAlternativeNames();
+                        if (certSans != null) {
+                            for (List<?> entry : certSans) {
+                                if (entry == null || entry.size() < 2) continue;
+                                Object type = entry.get(0);
+                                Object value = entry.get(1);
+                                if (type instanceof Integer && value != null) {
+                                    appendLine(out, "cert_san",
+                                            i + "|" + ((Integer) type).intValue()
+                                                    + "|" + b64(String.valueOf(value)));
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
         } catch (Throwable ignored) {
         }
         return out.toString();
+    }
+
+    private static String x500Name(X509Certificate cert, boolean subject) {
+        try {
+            return subject ? cert.getSubjectX500Principal().getName()
+                    : cert.getIssuerX500Principal().getName();
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.security.Principal p = subject ? cert.getSubjectDN() : cert.getIssuerDN();
+            return p == null ? "" : String.valueOf(p.getName());
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String b64(String value) {
+        if (value == null) return "";
+        return Base64.encodeToString(value.getBytes(StandardCharsets.UTF_8),
+                Base64.NO_WRAP);
     }
 
     private static void appendLine(StringBuilder out, String key, String value) {
@@ -429,26 +619,6 @@ public final class TlsBridge {
         return message;
     }
 
-    /** 明文协议预览（诊断面）：限制字节数，non-printables as '.'。 */
-    private static String preview(byte[] data) {
-        if (data == null) return "";
-        int n = Math.min(data.length, DIAGNOSTIC_PREVIEW_BYTES);
-        StringBuilder sb = new StringBuilder(n);
-        for (int i = 0; i < n; i++) {
-            int c = data[i] & 0xFF;
-            if (c == '\r') {
-                sb.append("\\r");
-            } else if (c == '\n') {
-                sb.append("\\n");
-            } else if (c >= 0x20 && c < 0x7F) {
-                sb.append((char) c);
-            } else {
-                sb.append('.');
-            }
-        }
-        return sb.toString();
-    }
-
     private static void reply(long id, int status, long handle, String text) {
         reply(id, status, handle, text == null ? null : text.getBytes(StandardCharsets.UTF_8));
     }
@@ -495,26 +665,16 @@ public final class TlsBridge {
             this.session = socket.getSession();
         }
 
-        volatile String lastWrite = "";
-        volatile String tail = "";
-        volatile long writeBytes = 0;
-        volatile boolean loggedRead = false;
-
-        String lastWriteTail() {
-            return tail;
-        }
-
         void write(byte[] data) throws IOException {
+            if (data != null && data.length > 0) {
+                int n = Math.min(data.length, 160);
+                String head = new String(data, 0, n, StandardCharsets.ISO_8859_1);
+                int nl = head.indexOf('\n');
+                Log.d(TAG, "REQ h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
+            }
             output.write(data);
             output.flush();
             lastActivityNanos = System.nanoTime();
-            writeBytes += data.length;
-            if (lastWrite.isEmpty()) {
-                lastWrite = preview(data);
-            }
-            int from = Math.max(0, data.length - 80);
-            byte[] end = java.util.Arrays.copyOfRange(data, from, data.length);
-            tail = preview(end);
         }
 
         /** null = EOF。 */
@@ -526,13 +686,14 @@ public final class TlsBridge {
             int n = input.read(buffer);
             if (n < 0) return null;
             if (n == 0) return new byte[0];
+            if (n >= 5 && buffer[0] == 'H' && buffer[1] == 'T' && buffer[2] == 'T' && buffer[3] == 'P') {
+                int lim = Math.min(n, 120);
+                String head = new String(buffer, 0, lim, StandardCharsets.ISO_8859_1);
+                int nl = head.indexOf('\n');
+                Log.d(TAG, "RSP h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
+            }
             byte[] part = new byte[n];
             System.arraycopy(buffer, 0, part, 0, n);
-            if (!loggedRead) {
-                loggedRead = true;
-                String head = preview(part);
-                Log.i(TAG, "read ok handle=" + handle + " host=" + host + " bytes=" + n + " head=[" + head + "] writeHead=[" + lastWrite + "]");
-            }
             return part;
         }
 

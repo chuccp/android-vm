@@ -34,6 +34,12 @@ public class VarHandle {
     final int kind;
     final java.lang.reflect.Field field;  // 数组元素句柄为 null
 
+    // Android/ART 语义：VarHandle 字段访问是 intrinsic 无锁原子操作。
+    // 预计算 Unsafe 字段偏移，热路径直接走 Unsafe（不取全局 ATOMIC_LOCK，
+    // 不做反射 Field.get/set，不分配 AccessDescriptor）。
+    private static final jdk.internal.misc.Unsafe U = jdk.internal.misc.Unsafe.getUnsafe();
+    private final long fieldOffset;
+
     VarHandle(Class<?> refc, String name, Class<?> type, int kind,
               java.lang.reflect.Field field) {
         this.refc = Objects.requireNonNull(refc, "null refc");
@@ -41,6 +47,15 @@ public class VarHandle {
         this.type = Objects.requireNonNull(type, "null type");
         this.kind = kind;
         this.field = field;
+        long off = -1L;
+        if (kind == KIND_INSTANCE_FIELD && field != null) {
+            try {
+                off = U.objectFieldOffset(field);
+            } catch (Throwable t) {
+                off = -1L;
+            }
+        }
+        this.fieldOffset = off;
     }
 
     // ---- AccessMode / AccessDescriptor（d8 脱糖形状消费面） ----
@@ -277,8 +292,165 @@ public class VarHandle {
     private static final Object ATOMIC_LOCK = new Object();
 
     public final Object access(int mode, Object... coords) {
+        if (fieldOffset >= 0 && coords != null && coords.length >= 1) {
+            Class<?> t = type;
+            if (t == int.class) return accessInstanceInt(mode, coords);
+            if (t == long.class) return accessInstanceLong(mode, coords);
+            if (!t.isPrimitive()) return accessInstanceObject(mode, coords);
+        }
         synchronized (ATOMIC_LOCK) {
             return accessLocked(mode, coords);
+        }
+    }
+
+    private Object accessSlow(int mode, Object... coords) {
+        synchronized (ATOMIC_LOCK) {
+            return accessLocked(mode, coords);
+        }
+    }
+
+    private Object accessInstanceInt(int mode, Object... coords) {
+        Object recv = coords[0];
+        if (recv == null) throw new NullPointerException("VarHandle receiver");
+        final long off = fieldOffset;
+        switch (mode) {
+            case 0: case 2: case 4: case 6:
+                return Integer.valueOf(U.getIntVolatile(recv, off));
+            case 1: case 3: case 5: case 7: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                U.putIntVolatile(recv, off, ((Number) coords[1]).intValue());
+                return null;
+            }
+            case 8: case 12: case 13: case 14: case 15: {
+                if (coords.length < 3) return accessSlow(mode, coords);
+                return Boolean.valueOf(U.compareAndSetInt(recv, off,
+                        ((Number) coords[1]).intValue(), ((Number) coords[2]).intValue()));
+            }
+            case 9: case 10: case 11: {
+                if (coords.length < 3) return accessSlow(mode, coords);
+                return Integer.valueOf(U.compareAndExchangeInt(recv, off,
+                        ((Number) coords[1]).intValue(), ((Number) coords[2]).intValue()));
+            }
+            case 16: case 17: case 18: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return Integer.valueOf(U.getAndSetInt(recv, off,
+                        ((Number) coords[1]).intValue()));
+            }
+            case 19: case 20: case 21: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return Integer.valueOf(U.getAndAddInt(recv, off,
+                        ((Number) coords[1]).intValue()));
+            }
+            case 22: case 23: case 24:
+            case 25: case 26: case 27:
+            case 28: case 29: case 30: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return intBitwise(mode, recv, off, ((Number) coords[1]).intValue());
+            }
+            default:
+                return accessSlow(mode, coords);
+        }
+    }
+
+    private Object intBitwise(int mode, Object recv, long off, int arg) {
+        for (;;) {
+            int old = U.getIntVolatile(recv, off);
+            int next = (mode <= 24) ? (old | arg)
+                    : (mode <= 27 ? (old & arg) : (old ^ arg));
+            if (U.compareAndSetInt(recv, off, old, next)) {
+                return Integer.valueOf(old);
+            }
+        }
+    }
+
+    private Object accessInstanceLong(int mode, Object... coords) {
+        Object recv = coords[0];
+        if (recv == null) throw new NullPointerException("VarHandle receiver");
+        final long off = fieldOffset;
+        switch (mode) {
+            case 0: case 2: case 4: case 6:
+                return Long.valueOf(U.getLongVolatile(recv, off));
+            case 1: case 3: case 5: case 7: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                U.putLongVolatile(recv, off, ((Number) coords[1]).longValue());
+                return null;
+            }
+            case 8: case 12: case 13: case 14: case 15: {
+                if (coords.length < 3) return accessSlow(mode, coords);
+                return Boolean.valueOf(U.compareAndSetLong(recv, off,
+                        ((Number) coords[1]).longValue(), ((Number) coords[2]).longValue()));
+            }
+            case 9: case 10: case 11: {
+                if (coords.length < 3) return accessSlow(mode, coords);
+                return Long.valueOf(U.compareAndExchangeLong(recv, off,
+                        ((Number) coords[1]).longValue(), ((Number) coords[2]).longValue()));
+            }
+            case 16: case 17: case 18: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return Long.valueOf(U.getAndSetLong(recv, off,
+                        ((Number) coords[1]).longValue()));
+            }
+            case 19: case 20: case 21: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return Long.valueOf(U.getAndAddLong(recv, off,
+                        ((Number) coords[1]).longValue()));
+            }
+            case 22: case 23: case 24:
+            case 25: case 26: case 27:
+            case 28: case 29: case 30: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return longBitwise(mode, recv, off, ((Number) coords[1]).longValue());
+            }
+            default:
+                return accessSlow(mode, coords);
+        }
+    }
+
+    private Object longBitwise(int mode, Object recv, long off, long arg) {
+        for (;;) {
+            long old = U.getLongVolatile(recv, off);
+            long next = (mode <= 24) ? (old | arg)
+                    : (mode <= 27 ? (old & arg) : (old ^ arg));
+            if (U.compareAndSetLong(recv, off, old, next)) {
+                return Long.valueOf(old);
+            }
+        }
+    }
+
+    private Object accessInstanceObject(int mode, Object... coords) {
+        Object recv = coords[0];
+        if (recv == null) throw new NullPointerException("VarHandle receiver");
+        final long off = fieldOffset;
+        switch (mode) {
+            case 0: case 2: case 4: case 6:
+                return U.getObjectVolatile(recv, off);
+            case 1: case 3: case 5: case 7: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                U.putObjectVolatile(recv, off, coords[1]);
+                return null;
+            }
+            case 8: case 12: case 13: case 14: case 15: {
+                if (coords.length < 3) return accessSlow(mode, coords);
+                return Boolean.valueOf(U.compareAndSetObject(recv, off, coords[1], coords[2]));
+            }
+            case 9: case 10: case 11: {
+                if (coords.length < 3) return accessSlow(mode, coords);
+                Object expected = coords[1];
+                Object witness = U.getObjectVolatile(recv, off);
+                while (witness == expected) {
+                    if (U.compareAndSetObject(recv, off, expected, coords[2])) {
+                        return expected;
+                    }
+                    witness = U.getObjectVolatile(recv, off);
+                }
+                return witness;
+            }
+            case 16: case 17: case 18: {
+                if (coords.length < 2) return accessSlow(mode, coords);
+                return U.getAndSetObject(recv, off, coords[1]);
+            }
+            default:
+                return accessSlow(mode, coords);
         }
     }
 

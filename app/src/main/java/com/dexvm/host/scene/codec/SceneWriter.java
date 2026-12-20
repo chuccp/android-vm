@@ -157,6 +157,9 @@ public final class SceneWriter {
         out.u32(node.backgroundResourceId);
         out.i32(node.guestImageResource);
         out.i32(node.guestBackgroundResource);
+        out.array(node.compoundDrawableSide);
+        out.i32(node.compoundDrawablePadding);
+        out.u32(node.compoundDrawableTint);
         out.i32(node.imageScaleType);
         out.i32(node.inputType);
         out.string(node.text);

@@ -13,6 +13,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -229,10 +230,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private int mImportantForAccessibility;   // 默认 AUTO = 0
     private int mAccessibilityLiveRegion;     // 默认 NONE = 0
     protected boolean mAttachedToWindow;
-    protected boolean mLayoutRequested;
-    protected boolean mLayoutRequired;
+    protected boolean mLayoutRequested;   // AOSP PFLAG_FORCE_LAYOUT
+    protected boolean mLayoutRequired;    // AOSP PFLAG_LAYOUT_REQUIRED
     protected boolean mPrivateDirty;
     protected boolean mLaidOut;
+    // AOSP View measure cache: keyed by the two MeasureSpec ints. Initialized
+    // to impossible specs so the first measure always runs onMeasure.
+    private int mOldWidthMeasureSpec = Integer.MIN_VALUE;
+    private int mOldHeightMeasureSpec = Integer.MIN_VALUE;
+    private int mCacheWidthSpec = Integer.MIN_VALUE;
+    private int mCacheHeightSpec = Integer.MIN_VALUE;
+    private int mCachedMeasureWidth;
+    private int mCachedMeasureHeight;
     protected boolean mWillNotDraw;
     protected long mDrawingTime;
     protected boolean mAllowClickWhenDisabled;
@@ -441,15 +450,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public void setLayoutParams(ViewGroup.LayoutParams params) {
         if (params == null) throw new NullPointerException("Layout parameters cannot be null");
-        if (getClass().getName().contains("ConstraintLayout") && params.getClass().getName().contains("ConstraintLayout")) {
-            StringBuilder sb = new StringBuilder();
-            StackTraceElement[] st = Thread.currentThread().getStackTrace();
-            for (int i = 0; i < st.length && i < 12; i++) {
-                sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append('<');
-            }
-            android.util.Log.i("DexVmSetLpDbg", "set " + getClass().getName() + " lp=" + params.getClass().getName()
-                + "(" + params.width + "," + params.height + ") stack=" + sb.toString());
-        }
         mLayoutParams = params;
         requestLayout();
     }
@@ -481,13 +481,44 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public int getMeasuredHeightAndState() { return mMeasuredHeight; }
 
     public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
+        // AOSP View.measure 语义：
+        //  - PFLAG_FORCE_LAYOUT (mLayoutRequested) 或 spec 变化才进入 measure
+        //  - 两个 spec 都是 EXACTLY 且与当前 measured size 一致时无需重测
+        //  - 非 forceLayout 时命中上次 measure cache 可直接复用尺寸
+        //  - 真正执行过 measure 才置 PFLAG_LAYOUT_REQUIRED
+        final boolean forceLayout = mLayoutRequested;
+        final boolean specChanged =
+                widthMeasureSpec != mOldWidthMeasureSpec
+                || heightMeasureSpec != mOldHeightMeasureSpec;
+        final boolean specExactly =
+                MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY
+                && MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY;
+        final boolean matchesSpecSize =
+                getMeasuredWidth() == MeasureSpec.getSize(widthMeasureSpec)
+                && getMeasuredHeight() == MeasureSpec.getSize(heightMeasureSpec);
+        final boolean needsLayout =
+                specChanged && (!specExactly || !matchesSpecSize);
+        if (forceLayout || needsLayout) {
+            boolean cacheHit = !forceLayout
+                    && widthMeasureSpec == mCacheWidthSpec
+                    && heightMeasureSpec == mCacheHeightSpec;
+            if (cacheHit) {
+                mMeasuredWidth = mCachedMeasureWidth;
+                mMeasuredHeight = mCachedMeasureHeight;
+            } else {
+                onMeasure(widthMeasureSpec, heightMeasureSpec);
+                mCacheWidthSpec = widthMeasureSpec;
+                mCacheHeightSpec = heightMeasureSpec;
+                mCachedMeasureWidth = mMeasuredWidth;
+                mCachedMeasureHeight = mMeasuredHeight;
+            }
+            // AOSP PFLAG_LAYOUT_REQUIRED: a completed measure still requires the
+            // matching layout pass even when this View's own bounds do not change.
+            mLayoutRequired = true;
+        }
+        mOldWidthMeasureSpec = widthMeasureSpec;
+        mOldHeightMeasureSpec = heightMeasureSpec;
         mLayoutRequested = false;
-        onMeasure(widthMeasureSpec, heightMeasureSpec);
-        // UI 已全量桥接：测量只在 VM 内完成，不再回调宿主 ART 线程
-        // （原 VmViewHost.measureHost 会把 VM 的 UI 操作送到宿主侧）。
-        // AOSP PFLAG_LAYOUT_REQUIRED: a completed measure still requires the
-        // matching layout pass even when this View's own bounds do not change.
-        mLayoutRequired = true;
     }
 
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
@@ -537,14 +568,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void layout(int l, int t, int r, int b) {
+        // AOSP View.layout: 只有 bounds 变化或 PFLAG_LAYOUT_REQUIRED 才走
+        // onLayout；measures 被 measure cache 跳过时这里也不会白跑子树布局。
         boolean changed = l != mLeft || t != mTop || r != mRight || b != mBottom;
-        boolean layoutRequired = mLayoutRequired;
-        mLayoutRequired = false;
-        mLeft = l;
-        mTop = t;
-        mRight = r;
-        mBottom = b;
-        if (changed || layoutRequired) {
+        if (changed || mLayoutRequired) {
+            mLayoutRequired = false;
+            mLeft = l;
+            mTop = t;
+            mRight = r;
+            mBottom = b;
             mPrivateDirty = true;
             if (mBackground != null) mBackground.setBounds(0, 0, r - l, b - t);
             onLayout(changed, l, t, r, b);
@@ -618,9 +650,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void draw(Canvas canvas) {
         if (mVisibility != VISIBLE) return;
         int saveCount = canvas.save();
-        if (mScrollX != 0 || mScrollY != 0) canvas.translate(-mScrollX, -mScrollY);
+        int viewW = mRight - mLeft;
+        int viewH = mBottom - mTop;
+        boolean hasViewport = viewW > 0 && viewH > 0;
+        if (hasViewport) nativePushViewport(canvas, viewW, viewH);
         mDrawDepth++;
         try {
+            if (mScrollX != 0 || mScrollY != 0) canvas.translate(-mScrollX, -mScrollY);
             drawBackground(canvas);
             boolean captureDraw = beginViewDraw(canvas);
             boolean drawOk = false;
@@ -635,8 +671,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             if (mOverlay != null) mOverlay.draw(canvas);
         } finally {
             mDrawDepth--;
+            if (hasViewport) nativePopViewport(canvas);
+            canvas.restoreToCount(saveCount);
         }
-        canvas.restoreToCount(saveCount);
     }
 
     /**
@@ -644,8 +681,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
      * this view owns an app-level onDraw before recording canvas commands; the
      * Java path keeps background/dispatch/foreground semantics intact.
      */
+    private native void nativeSetBackgroundResource(int resid);
     private native boolean beginViewDraw(Canvas canvas);
     private native void endViewDraw(Canvas canvas, boolean capture, boolean ok);
+    private native void nativePushViewport(Canvas canvas, int width, int height);
+    private native void nativePopViewport(Canvas canvas);
 
     protected void onDrawScrollBars(Canvas canvas) { }
     public void buildLayer() {
@@ -1176,7 +1216,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean performClick() {
-        android.util.Log.i("DexVmTouchDbg", "performClick " + getClass().getName() + " enabled=" + mEnabled + " listener=" + (mOnClickListener != null));
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
@@ -1279,7 +1318,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean dispatchTouchEvent(MotionEvent event) {
         mUnbufferedDispatchRequested = false;
-        android.util.Log.i("DexVmTouchDbg", "dispatch " + getClass().getName() + " action=" + event.getActionMasked() + " enabled=" + mEnabled + " clickable=" + isClickable());
         if (!mEnabled) return false;
         if (mOnTouchListener != null && mOnTouchListener.onTouch(this, event)) return true;
         int action = event.getActionMasked();
@@ -1706,6 +1744,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isDuplicateParentStateEnabled() { return false; }
 
     public void setPadding(int left, int top, int right, int bottom) {
+        if (mPaddingLeft == left && mPaddingTop == top
+                && mPaddingRight == right && mPaddingBottom == bottom) {
+            return;
+        }
         mPaddingLeft = left;
         mPaddingTop = top;
         mPaddingRight = right;
@@ -1727,6 +1769,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isPaddingRelative() { return false; }
 
     public void setBackground(Drawable background) {
+        // AOSP：public setBackground 委托给可被覆写的 setBackgroundDrawable，
+        // 子类（RoundedImageView 等）常覆写 setBackgroundDrawable 并调用 super。
+        setBackgroundDrawable(background);
+    }
+
+    public void setBackgroundDrawable(Drawable background) {
+        nativeSetBackgroundResource(0);
         if (mBackground == background) return;
         if (mBackground != null) {
             mBackground.setCallback(null);
@@ -1743,10 +1792,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // 不再把 drawable 绑到宿主控件上。
         requestLayout();
         invalidate();
-    }
-
-    public void setBackgroundDrawable(Drawable background) {
-        setBackground(background);
     }
 
     public Drawable getBackground() {
@@ -1769,6 +1814,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setBackgroundResource(int resid) {
         Drawable drawable = resid == 0 || mContext == null ? null : mContext.getDrawable(resid);
         setBackground(drawable);
+        nativeSetBackgroundResource(resid);
     }
 
     public void setBackgroundTintList(ColorStateList tint) {
@@ -2006,8 +2052,30 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
     }
 
-    public IBinder getWindowToken() { return null; }
-    public IBinder getApplicationWindowToken() { return null; }
+    // AOSP View.getWindowToken：附着窗口后返回该窗口的 token（ViewRootImpl.mWindow），
+    // 未附着返回 null。ViewPager.populate / Glide / 动画等在 attach 后据此判断窗口就绪。
+    private static final java.util.WeakHashMap<View, IBinder> sWindowTokens =
+            new java.util.WeakHashMap<>();
+
+    private static IBinder windowTokenForRoot(View root) {
+        synchronized (sWindowTokens) {
+            IBinder token = sWindowTokens.get(root);
+            if (token == null) {
+                token = new Binder();
+                sWindowTokens.put(root, token);
+            }
+            return token;
+        }
+    }
+
+    public IBinder getWindowToken() {
+        if (!mAttachedToWindow) return null;
+        return windowTokenForRoot(getRootView());
+    }
+
+    public IBinder getApplicationWindowToken() {
+        return getWindowToken();
+    }
     public int getWindowAttachCount() { return mAttachedToWindow ? 1 : 0; }
     public long getUniqueDrawingId() { return System.identityHashCode(this); }
     public android.view.WindowId getWindowId() { return null; }

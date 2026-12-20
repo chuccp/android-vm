@@ -3,6 +3,7 @@
 #include <mutex>
 
 #include "core/framework_api/common.h"
+#include "core/framework_session.h"
 
 namespace dexvm::runtime {
 
@@ -11,6 +12,11 @@ VObject* AllocConnectivityManager(VMState& state);
 VObject* AllocWifiManager(VMState& state);
 Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value WindowSetContentView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value WindowPeekDecorView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// AOSP Activity/Window 内容根解析：Activity 未显式 setContentView 但内容被
+// FragmentManager 等直接挂到窗口 android.R.id.content 容器时，以该容器作为
+// 桥接出画的内容根（并缓存回 mContentView）。
+VObject* ResolveActivityContentView(VMState& state, VObject* activity);
 // 资源布局膨胀面（core/framework_inflate.cc）：setContentView(int)/
 // findViewById(int)/addContentView(View, LayoutParams)。
 Value ActSetContentViewInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -85,6 +91,9 @@ bool PumpLooperQueues(VMState& state, std::string* error);
 bool PumpQueues(VMState& state, std::string* error, bool all_loopers = false,
                 size_t* dispatched_out = nullptr);
 bool PumpQueuesRealtime(VMState& state, std::string* error, size_t* dispatched_out = nullptr);
+bool PumpQueuesRealtimeBudget(VMState& state, std::string* error,
+                              size_t* dispatched_out, size_t max_messages,
+                              bool time_budget);
 void RegisterFrameworkBuiltins(ClassLinker* linker);
 void RegisterProviderInfo(VMState& state, const std::string& authority, VObject* info);
 Value SCElapsedRealtime(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -207,27 +216,45 @@ bool DispatchViewTreePreDraw(VMState& state, VObject* root);
 // requestLayout/invalidate 脏位（会话帧循环据此触发 traversal）。
 void RequestGuestLayout(VMState& state);
 bool TakeGuestLayoutRequest(VMState& state);
+bool GuestLayoutRequestPending(VMState& state);
+void RequestGuestDraw(VMState& state);
+bool TakeGuestDrawRequest(VMState& state);
+bool GuestDrawRequestPending(VMState& state);
 bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused);
 void ClearGuestLayoutRequested(VMState& state, VObject* v);
 // =====================================================================
-// 进程级共享全局量（GMP 多 Carrier 改造）
-// ---------------------------------------------------------------------
-// 本组会话/应用上下文全局量已由 thread_local 改为进程级共享：假定同一进程
-// 同一时刻只有一个活跃 VM 会话（AppProcessManager 只有单个 active_id_），
-// 因此各 Carrier 线程读到的是同一份会话态（app context / 权限 / PMS 注册表）。
-// 运行期会被并发读写的容器由 g_ctx_state_mutex 保护；锁内不得调用会回调
-// VM/调度器的函数，需要时先取快照再解锁。
+// 会话级 framework 上下文（多 AppProcess 常驻：按 VMState 隔离，见
+// core/framework_session.h）。以下标识符保留原名，宏展开到当前会话的字段，
+// 避免改动大量调用点；ResourceSeam 是进程级静态函数表，保持全局一份。
 // =====================================================================
-extern std::mutex g_ctx_state_mutex;
+#define g_ctx_state_mutex (::dexvm::runtime::FrameworkCurrentSession().ctx_state_mutex)
+#define g_ctx_granted_permissions (::dexvm::runtime::FrameworkCurrentSession().ctx_granted_permissions)
+#define g_ctx_pending_permission_revocations (::dexvm::runtime::FrameworkCurrentSession().ctx_pending_permission_revocations)
+#define g_ctx_permission_max_sdk (::dexvm::runtime::FrameworkCurrentSession().ctx_permission_max_sdk)
+#define g_ctx_package_name (::dexvm::runtime::FrameworkCurrentSession().ctx_package_name)
+#define g_ctx_package_name_ready (::dexvm::runtime::FrameworkCurrentSession().ctx_package_name_ready)
+#define g_ctx_signing_certificate (::dexvm::runtime::FrameworkCurrentSession().ctx_signing_certificate)
+#define g_ctx_permission_definitions_mutex (::dexvm::runtime::FrameworkCurrentSession().ctx_permission_definitions_mutex)
+#define g_ctx_permission_definitions (::dexvm::runtime::FrameworkCurrentSession().ctx_permission_definitions)
+#define g_ctx_process_pid (::dexvm::runtime::FrameworkCurrentSession().ctx_process_pid)
+#define g_ctx_process_uid (::dexvm::runtime::FrameworkCurrentSession().ctx_process_uid)
+#define g_ctx_process_name_override (::dexvm::runtime::FrameworkCurrentSession().ctx_process_name_override)
+#define g_ctx_apk_path (::dexvm::runtime::FrameworkCurrentSession().ctx_apk_path)
+#define g_ctx_native_lib_dir (::dexvm::runtime::FrameworkCurrentSession().ctx_native_lib_dir)
+#define g_ctx_data_dir (::dexvm::runtime::FrameworkCurrentSession().ctx_data_dir)
+#define g_ctx_data_dir_ready (::dexvm::runtime::FrameworkCurrentSession().ctx_data_dir_ready)
+#define g_ctx_external_root (::dexvm::runtime::FrameworkCurrentSession().ctx_external_root)
+#define g_context_pm (::dexvm::runtime::FrameworkCurrentSession().context_pm)
+#define g_context_app_info (::dexvm::runtime::FrameworkCurrentSession().context_app_info)
+#define g_context_resources (::dexvm::runtime::FrameworkCurrentSession().context_resources)
+#define g_context_assets (::dexvm::runtime::FrameworkCurrentSession().context_assets)
+#define g_resources_by_apk (::dexvm::runtime::FrameworkCurrentSession().resources_by_apk)
+#define g_provider_registry (::dexvm::runtime::FrameworkCurrentSession().provider_registry)
+#define g_app_theme_res_id (::dexvm::runtime::FrameworkCurrentSession().app_theme_res_id)
+#define g_drawable_res_mu (::dexvm::runtime::FrameworkCurrentSession().drawable_res_mu)
+#define g_drawable_res (::dexvm::runtime::FrameworkCurrentSession().drawable_res)
+#define g_uptime_anchor_us (::dexvm::runtime::FrameworkCurrentSession().uptime_anchor_us)
 
-extern VObject* g_context_app_info;
-extern VObject* g_context_pm;
-extern VObject* g_context_resources;
-extern std::string g_ctx_data_dir;
-extern std::string g_ctx_external_root;
-extern std::map<std::string, VObject*> g_provider_registry;
 extern ResourceSeam g_resource_seam;
-extern std::map<std::string, VObject*> g_resources_by_apk;
-extern uint64_t g_uptime_anchor_us;
 
 }  // namespace dexvm::runtime

@@ -31,6 +31,7 @@
 #include "core/class_linker.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_builtins.h"
+#include "core/framework_dialog.h"
 #include "core/guest_metrics.h"
 #include "core/intrinsic.h"
 #include "core/view_diag.h"
@@ -123,22 +124,6 @@ void SetMeasured(VMState& state, VObject* v, int32_t w, int32_t h) {
     w = std::max(w, min_it->second.first);
     h = std::max(h, min_it->second.second);
   }
-#if defined(__ANDROID__)
-  {
-    const std::string md = v && v->klass ? v->klass->descriptor : "";
-    if (md.find("TabLayout$") != std::string::npos ||
-        md.find("BottomNavMenu") != std::string::npos ||
-        md.find("SlidingTabIndicator") != std::string::npos) {
-      static std::atomic<int> sm_diag{0};
-      if (sm_diag.fetch_add(1, std::memory_order_relaxed) < 80) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSM", "%s req=%dx%d set=%dx%d min=%d/%d",
-                            md.c_str(), req_w, req_h, w, h,
-                            min_it != state.guest.view_min_sizes.end() ? min_it->second.first : -1,
-                            min_it != state.guest.view_min_sizes.end() ? min_it->second.second : -1);
-      }
-    }
-  }
-#endif
   VField* wf = FindInstanceField(v->klass, "mMeasuredWidth");
   VField* hf = FindInstanceField(v->klass, "mMeasuredHeight");
   if (wf != nullptr) SetIField(v, wf->offset, w);
@@ -286,13 +271,6 @@ Value ViewSetMinimumHeight(VMState& state, VObject* self, const Value* args, siz
   *ok = true;
   if (n >= 1) {
     state.guest.view_min_sizes[self].second = std::max(args[0].i, 0);
-#if defined(__ANDROID__)
-    const std::string mh = self && self->klass ? self->klass->descriptor : "";
-    if (mh.find("TabLayout") != std::string::npos ||
-        mh.find("BottomNav") != std::string::npos) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSM", "setMinH %s = %d", mh.c_str(), args[0].i);
-    }
-#endif
   }
   return Value{};
 }
@@ -674,6 +652,7 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   }
   int32_t w = ViewI(self, "mRight") - ViewI(self, "mLeft");
   int32_t h = ViewI(self, "mBottom") - ViewI(self, "mTop");
+  cx->PushViewport(w, h);
   uint32_t bg = static_cast<uint32_t>(ViewI(self, "mBackgroundColor"));
   if (bg != 0 && w > 0 && h > 0) cx->FillRect(0, 0, w, h, bg);
   const bool capture_draw = GuestViewOwnsCanvasDraw(self);
@@ -700,9 +679,30 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
       state.guest.view_draws.erase(self);
     }
   }
+  cx->PopViewport();
   if (!draw_ok) {
     *ok = false;
   }
+  return Value{};
+}
+
+Value ViewPushViewport(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok) {
+  *ok = true;
+  if (n < 3 || args[0].ref == nullptr) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  if (cx == nullptr) return Value{};
+  cx->PushViewport(args[1].i, args[2].i);
+  return Value{};
+}
+
+Value ViewPopViewport(VMState& state, VObject* self, const Value* args, size_t n,
+                      bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  if (cx == nullptr) return Value{};
+  cx->PopViewport();
   return Value{};
 }
 
@@ -1027,46 +1027,6 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t desired_w = (horizontal ? sum_child_w : max_child_w) + pad_l + pad_r;
   int32_t desired_h = (horizontal ? max_child_h : sum_child_h) + pad_t + pad_b;
   SetMeasured(state, self, ResolveSize(desired_w, wspec), ResolveSize(desired_h, hspec));
-#if defined(__ANDROID__)
-  // TEMP DIAG（LL 测量链归因；定位后移除）：把收到的规格、权重汇总与每个
-  // 子项的实际测量值打出来，判定"有 spec 但测不出"还是"spec 本身就是 0"。
-  {
-    static std::atomic<int> ll_diag{0};
-    const std::string ll_desc =
-        self->klass != nullptr ? self->klass->descriptor : "";
-    const bool ll_watch =
-        ll_desc.find("TabLayout$") != std::string::npos ||
-        ll_desc.find("TabLayout;") != std::string::npos ||
-        ll_desc.find("BottomNav") != std::string::npos;
-    if (ll_watch && ll_diag.fetch_add(1, std::memory_order_relaxed) < 80) {
-      auto ll_min = state.guest.view_min_sizes.find(self);
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmLL",
-          "onMeasure %s orient=%d wspec=%d/%d hspec=%d/%d content=%dx%d weightSum=%.1f "
-          "children=%d min=%d/%d meas=%dx%d",
-          self->klass != nullptr ? self->klass->descriptor.c_str() : "?", orientation,
-          GetSpecMode(wspec), GetSpecSize(wspec), GetSpecMode(hspec), GetSpecSize(hspec),
-          content_w, content_h, static_cast<double>(total_weight),
-          children != nullptr ? children->length : -1,
-          ll_min != state.guest.view_min_sizes.end() ? ll_min->second.first : -1,
-          ll_min != state.guest.view_min_sizes.end() ? ll_min->second.second : -1,
-          ViewI(self, "mMeasuredWidth"), ViewI(self, "mMeasuredHeight"));
-      if (children != nullptr) {
-        for (int32_t i = 0; i < children->length && i < 8; i++) {
-          VObject* child = reinterpret_cast<VObject*>(GetArrRef(children, i));
-          if (child == nullptr) continue;
-          ChildLp clp = ReadChildLp(child);
-          __android_log_print(
-              ANDROID_LOG_INFO, "DexVmLL", "  kid[%d] %s vis=%d lp=%dx%d w=%.1f meas=%dx%d",
-              i, child->klass != nullptr ? child->klass->descriptor.c_str() : "?",
-              ViewI(child, "mVisibility"), clp.width, clp.height,
-              static_cast<double>(clp.weight), ViewI(child, "mMeasuredWidth"),
-              ViewI(child, "mMeasuredHeight"));
-        }
-      }
-    }
-  }
-#endif
   return Value{};
 }
 
@@ -1212,67 +1172,9 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
                                         ViewI(self, "mPaddingTop") +
                                             ViewI(self, "mPaddingBottom"),
                                         lp.mt, lp.mb, 0, lp.height);
-      if (ViewI(self, "mId") == 0x7f0a216b) {
-        ObjHeader* lp_ref = ViewRef(child, "mLayoutParams");
-        VObject* lpo = reinterpret_cast<VObject*>(lp_ref);
-        __android_log_print(ANDROID_LOG_INFO, "DexVmMeasureDbg",
-            "parent=%s spec=(%d,%d) child=%s lpcls=%s lpwh=(%d,%d) m=(%d,%d,%d,%d) cspec=(%d,%d)",
-            self->klass ? self->klass->descriptor.c_str() : "?",
-            wspec, hspec,
-            child->klass ? child->klass->descriptor.c_str() : "?",
-            lpo && lpo->klass ? lpo->klass->descriptor.c_str() : "-",
-            lp.width, lp.height, lp.ml, lp.mt, lp.mr, lp.mb,
-            cargs[0].i, cargs[1].i);
-      }
       if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", cargs, 2, nullptr)) {
         *ok = false;
         return Value{};
-      }
-      if (ViewI(self, "mId") == 0x7f0a216b && child->klass != nullptr &&
-          child->klass->descriptor.find("ConstraintLayout;") != std::string::npos) {
-        VField* hf = FindInstanceField(child->klass, "mConstraintHelpers");
-        ObjHeader* hlist = hf ? GetRefField(child, hf->offset) : nullptr;
-        int hsize = -1;
-        int bcount = -1, btype = -1, bw0 = -1, bid0 = -1;
-        if (hlist != nullptr) {
-          VObject* al = reinterpret_cast<VObject*>(hlist);
-          if (VField* sf = FindInstanceField(al->klass, "size")) hsize = GetIField(al, sf->offset);
-          if (VField* ef = FindInstanceField(al->klass, "elementData")) {
-            ObjHeader* ea = GetRefField(al, ef->offset);
-            if (ea != nullptr && hsize > 0) {
-              VArray* va = reinterpret_cast<VArray*>(ea);
-              if (va->length > 0) {
-                ObjHeader* h0 = GetArrRef(va, 0);
-                if (h0 != nullptr) {
-                  VObject* hv = reinterpret_cast<VObject*>(h0);
-                  if (VField* cf = FindInstanceField(hv->klass, "mCount")) bcount = GetIField(hv, cf->offset);
-                  if (VField* tf = FindInstanceField(hv->klass, "mIndicatedType")) btype = GetIField(hv, tf->offset);
-                  if (VField* idf = FindInstanceField(hv->klass, "mIds")) {
-                    ObjHeader* ia = GetRefField(hv, idf->offset);
-                    if (ia != nullptr) { VArray* iva = reinterpret_cast<VArray*>(ia); if (iva->length > 0) { int32_t t=0; memcpy(&t, iva->element(0), 4); bid0 = t; } }
-                  }
-                  if (VField* wf = FindInstanceField(hv->klass, "mHelperWidget")) {
-                    ObjHeader* wo = GetRefField(hv, wf->offset);
-                    if (wo != nullptr) {
-                      VObject* wv = reinterpret_cast<VObject*>(wo);
-                      if (VField* w0f = FindInstanceField(wv->klass, "W0")) bw0 = GetIField(wv, w0f->offset);
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmHelperDbg",
-            "CL after measure helpers=%d barrierCount=%d type=%d id0=0x%x helperW0=%d",
-            hsize, bcount, btype, bid0, bw0);
-      }
-
-      if (ViewI(self, "mId") == 0x7f0a216b) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmMeasureDbg",
-            "  child measured=(%d,%d) lpwh=(%d,%d)",
-            ViewI(child, "mMeasuredWidth"), ViewI(child, "mMeasuredHeight"),
-            lp.width, lp.height);
       }
       max_w = std::max(max_w, ViewI(child, "mMeasuredWidth") + lp.ml + lp.mr);
       const int32_t child_h = ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb;
@@ -1652,6 +1554,23 @@ float PaintLetterSpacing(VObject* paint) {
   if (paint == nullptr) return 0.0f;
   VField* field = FindInstanceField(paint->klass, "mLetterSpacing");
   return field == nullptr ? 0.0f : GetFField(paint, field->offset);
+}
+
+int64_t PaintFontHandle(VObject* paint) {
+  if (paint == nullptr) return 0;
+  VField* field = FindInstanceField(paint->klass, "mTypeface");
+  if (field == nullptr) return 0;
+  ObjHeader* ref = GetRefField(paint, field->offset);
+  if (ref == nullptr) return 0;
+  VObject* typeface = reinterpret_cast<VObject*>(ref);
+  VField* handle_field = FindInstanceField(typeface->klass, "mNativeHandle");
+  return handle_field != nullptr ? GetLField(typeface, handle_field->offset) : 0;
+}
+
+float PaintTextScaleX(VObject* paint) {
+  if (paint == nullptr) return 1.0f;
+  VField* field = FindInstanceField(paint->klass, "mTextScaleX");
+  return field == nullptr ? 1.0f : GetFField(paint, field->offset);
 }
 
 float PaintStrokeWidth(VObject* paint) {
@@ -2216,6 +2135,25 @@ Value CanvasSaveLayerPaint(VMState& state, VObject* self, const Value* args,
   return r;
 }
 
+Value CanvasSaveLayerRectF(VMState& state, VObject* self, const Value* args,
+                           size_t n, bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr || n < 2) {
+    *ok = false;
+    return Value{};
+  }
+  float bounds[4] = {0, 0, static_cast<float>(cx->Width()),
+                     static_cast<float>(cx->Height())};
+  if (args[0].ref != nullptr) {
+    RectReadF(reinterpret_cast<VObject*>(args[0].ref), bounds);
+  }
+  int32_t alpha = PaintAlpha(reinterpret_cast<VObject*>(args[1].ref));
+  Value r{};
+  r.i = cx->SaveLayerAlpha(bounds[0], bounds[1], bounds[2], bounds[3], alpha);
+  return r;
+}
+
 Value CanvasSaveLayerAlpha(VMState& state, VObject* self, const Value* args,
                            size_t n, bool* ok) {
   *ok = true;
@@ -2394,7 +2332,8 @@ Value CanvasDrawText4(VMState& state, VObject* self, const Value* args, size_t n
                      static_cast<int32_t>(std::lround(args[1].f)),
                      static_cast<int32_t>(std::lround(args[2].f)),
                      PaintTextSize(paint), PaintColor(paint),
-                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint));
+                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint),
+                     PaintFontHandle(paint), PaintTextScaleX(paint));
   return Value{};
 }
 
@@ -2439,7 +2378,8 @@ Value CanvasDrawText6(VMState& state, VObject* self, const Value* args, size_t n
   cx->DrawTextStyled(chars, len, static_cast<int32_t>(std::lround(args[3].f)),
                      static_cast<int32_t>(std::lround(args[4].f)),
                      PaintTextSize(paint), PaintColor(paint),
-                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint));
+                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint),
+                     PaintFontHandle(paint), PaintTextScaleX(paint));
   return Value{};
 }
 
@@ -2981,6 +2921,10 @@ void BindCanvasClass(VClass* k) {
   AddIntrinsic(k, "save", {}, "I", kAccPublic, CanvasSave);
   AddIntrinsic(k, "saveLayer", {"F", "F", "F", "F", "Landroid/graphics/Paint;"}, "I", kAccPublic,
                CanvasSaveLayerPaint);
+  AddIntrinsic(k, "saveLayer", {"Landroid/graphics/RectF;", "Landroid/graphics/Paint;"}, "I",
+               kAccPublic, CanvasSaveLayerRectF);
+  AddIntrinsic(k, "saveLayer", {"Landroid/graphics/RectF;", "Landroid/graphics/Paint;", "I"}, "I",
+               kAccPublic, CanvasSaveLayerRectF);
   AddIntrinsic(k, "saveLayerAlpha", {"F", "F", "F", "F", "I", "I"}, "I", kAccPublic,
                CanvasSaveLayerAlpha);
   AddIntrinsic(k, "saveLayerAlpha", {"F", "F", "F", "F", "I"}, "I", kAccPublic,
@@ -3136,10 +3080,27 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "layout", {"I", "I", "I", "I"}, "V", kAccPublic, ViewLayout);
   AddIntrinsic(view, "onLayout", {"Z", "I", "I", "I", "I"}, "V", kAccPublic, NoOp);
   AddIntrinsic(view, "draw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, ViewDraw);
+  AddIntrinsic(view, "nativeSetBackgroundResource", {"I"}, "V", kAccPrivate,
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n >= 1) {
+                   if (args[0].i == 0) {
+                     SetViewBackgroundResource(state, self, 0);
+                   } else {
+                     SetViewBackgroundResource(state, self, args[0].i);
+                   }
+                 }
+                 return Value{};
+               });
   AddIntrinsic(view, "beginViewDraw", {"Landroid/graphics/Canvas;"}, "Z", kAccPrivate,
                ViewBeginViewDraw);
   AddIntrinsic(view, "endViewDraw", {"Landroid/graphics/Canvas;", "Z", "Z"}, "V",
                kAccPrivate, ViewEndViewDraw);
+  AddIntrinsic(view, "nativePushViewport",
+               {"Landroid/graphics/Canvas;", "I", "I"}, "V", kAccPrivate,
+               ViewPushViewport);
+  AddIntrinsic(view, "nativePopViewport", {"Landroid/graphics/Canvas;"}, "V",
+               kAccPrivate, ViewPopViewport);
   AddIntrinsic(view, "onDraw", {"Landroid/graphics/Canvas;"}, "V", kAccPublic, NoOp);
   AddIntrinsic(view, "setMeasuredDimension", {"I", "I"}, "V", kAccPublic, SetMeasuredDimension);
   AddIntrinsic(view, "getMeasuredWidth", {}, "I", kAccPublic, GetMeasuredWidth);
@@ -3489,30 +3450,39 @@ void LogTraversalFailure(VMState& state, const char* stage) {
 }
 }  // namespace
 
-bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int32_t height) {
+bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int32_t height,
+                       bool do_layout) {
   // setContentView 未调用（无 content view）：不产出绘制面（负例）。
   if (content_view == nullptr || width <= 0 || height <= 0) return false;
 
-  // measure -> layout -> draw（docs 19.4；根按 EXACTLY 窗口尺寸）
+  // measure -> layout -> draw（docs 19.4；根按 EXACTLY 窗口尺寸）。
+  // AOSP ViewRootImpl.performTraversals 语义：只有窗口尺寸变化或
+  // requestLayout 置脏时才 performMeasure/performLayout，纯 invalidate /
+  // 属性动画帧只重绘（performDraw），避免每帧全树 measure/layout。
   const auto trav_t0 = std::chrono::steady_clock::now();
-  Value margs[2] = {};
-  margs[0].i = MakeMeasureSpec(width, kExactly);
-  margs[1].i = MakeMeasureSpec(height, kExactly);
-  if (!CallVirtual(state, content_view, "measure", {"I", "I"}, "V", margs, 2, nullptr)) {
-    LogTraversalFailure(state, "measure");
-    state.ClearException();
-    return false;
+  auto trav_t1 = trav_t0;
+  auto trav_t2 = trav_t0;
+  if (do_layout) {
+    Value margs[2] = {};
+    margs[0].i = MakeMeasureSpec(width, kExactly);
+    margs[1].i = MakeMeasureSpec(height, kExactly);
+    if (!CallVirtual(state, content_view, "measure", {"I", "I"}, "V", margs, 2, nullptr)) {
+      LogTraversalFailure(state, "measure");
+      state.ClearException();
+      return false;
+    }
+    trav_t1 = std::chrono::steady_clock::now();
+    Value largs[4] = {};
+    largs[2].i = width;
+    largs[3].i = height;
+    if (!CallVirtual(state, content_view, "layout", {"I", "I", "I", "I"}, "V", largs, 4, nullptr)) {
+      LogTraversalFailure(state, "layout");
+      state.ClearException();
+      return false;
+    }
+    DispatchViewComputeScroll(state, content_view);
+    trav_t2 = std::chrono::steady_clock::now();
   }
-  const auto trav_t1 = std::chrono::steady_clock::now();
-  Value largs[4] = {};
-  largs[2].i = width;
-  largs[3].i = height;
-  if (!CallVirtual(state, content_view, "layout", {"I", "I", "I", "I"}, "V", largs, 4, nullptr)) {
-    LogTraversalFailure(state, "layout");
-    state.ClearException();
-    return false;
-  }
-  DispatchViewComputeScroll(state, content_view);
   ResetViewDrawCaptures();
   state.guest.view_draws.clear();
   Canvas canvas(width, height);
@@ -3521,7 +3491,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   if (cx == nullptr) return false;
   Value darg{};
   darg.ref = cx;
-  const auto trav_t2 = std::chrono::steady_clock::now();
+  const auto trav_d0 = std::chrono::steady_clock::now();
   if (!CallVirtual(state, content_view, "draw", {"Landroid/graphics/Canvas;"}, "V", &darg, 1,
                    nullptr)) {
     LogTraversalFailure(state, "draw");
@@ -3529,18 +3499,34 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     return false;
   }
   const auto trav_t3 = std::chrono::steady_clock::now();
-#if defined(__ANDROID__)
-  const auto measure_ms = std::chrono::duration_cast<std::chrono::milliseconds>(trav_t1 - trav_t0).count();
-  const auto layout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(trav_t2 - trav_t1).count();
-  const auto draw_ms = std::chrono::duration_cast<std::chrono::milliseconds>(trav_t3 - trav_t2).count();
-  if (measure_ms + layout_ms + draw_ms >= 80) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmTrav",
-                        "slow traversal measure=%lldms layout=%lldms draw=%lldms root=%s",
-                        (long long)measure_ms, (long long)layout_ms, (long long)draw_ms,
-                        content_view->klass ? content_view->klass->descriptor.c_str() : "?");
+  {
+    auto ms = [](auto a, auto b) {
+      return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    long long mt = ms(trav_t0, trav_t1), lt = ms(trav_t1, trav_t2),
+              dt = ms(do_layout ? trav_t2 : trav_d0, trav_t3);
+    if (mt + lt + dt >= 30) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmTrav",
+                          "layout=%d measure=%lld layout=%lld draw=%lld ms",
+                          (int)do_layout, mt, lt, dt);
+    }
   }
-#else
-  (void)trav_t3;
+#if defined(__ANDROID__)
+  {
+    static std::atomic<int> trav_diag_count{0};
+    if (trav_diag_count.fetch_add(1) < 40) {
+      VObject* ms = FindViewByClass(content_view, "MainSearchEntranceLayout", 0);
+      if (ms != nullptr) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmDiag",
+                            "trav layout=%d ms vis=%d b=%d,%d,%d,%d m=%dx%d lp=%d,%d req=%d",
+                            (int)do_layout, ViewI(ms, "mVisibility"),
+                            ViewI(ms, "mLeft"), ViewI(ms, "mTop"), ViewI(ms, "mRight"), ViewI(ms, "mBottom"),
+                            ViewI(ms, "mMeasuredWidth"), ViewI(ms, "mMeasuredHeight"),
+                            ReadChildLp(ms).width, ReadChildLp(ms).height,
+                            (int)state.guest.layout_requested_views.count(ms));
+      }
+    }
+  }
 #endif
   return true;
 }
@@ -3556,8 +3542,9 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
   // 19.6 首帧完成条件首项：launcher Activity RESUMED（驱动器在 onPostResume 后调入）。
   output->MarkCondition(dexvm::render::kActivityResumed);
 
-  VObject* content =
-      reinterpret_cast<VObject*>(ViewRef(activity, "mContentView"));  // setContentView 落点
+  // setContentView 落点；若 Activity 未调用 setContentView 而由
+  // FragmentManager 把 Fragment 视图挂入 android.R.id.content，则解析为该容器。
+  VObject* content = dexvm::runtime::ResolveActivityContentView(state, activity);
   bool ok = true;
   std::string fail_reason;
   auto step = [&](const char* name, const std::function<bool(std::string*)>& body) {
@@ -3599,8 +3586,17 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
   // 19.6/19.4：performTraversals measure->layout->draw -> 缝A draw 命令流
   step("firstFrame.traversal", [&](std::string* reason) {
     if (content == nullptr) {
-      *reason = "no content view (setContentView not called)";
-      return false;
+      dexvm::runtime::DialogWindowInfo dialogs[8] = {};
+      if (dexvm::runtime::CollectDialogWindows(dialogs, 8) == 0) {
+        *reason = "no content view (setContentView not called)";
+        return false;
+      }
+      // AOSP：Activity 主题窗口可无 content，前景窗口是 Dialog 叠加层
+      // （如隐私弹框）。此时对登记窗口执行 measure/layout 并由快照导出。
+      dexvm::runtime::LayoutDialogWindows(state);
+      if (state.HasPendingException()) state.ClearException();
+      output->MarkCondition(dexvm::render::kTraversalComplete);
+      return true;
     }
     // 框架呈现优先（桥接语义）：某个 View 的 measure/layout/draw 因本 VM 尚缺
     // 面失败（PAG/字体等）时，不得让整窗不出画——清异常后照常 present 现有树，

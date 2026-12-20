@@ -198,6 +198,15 @@ public class TelephonyManager {
         return null;
     }
 
+    /** AOSP：逻辑 modem 数量；VM 单基带投影，固定 1。 */
+    public int getPhoneCount() {
+        return 1;
+    }
+
+    public int getActiveModemCount() {
+        return 1;
+    }
+
     public class CellInfoCallback {
 
         public static final int ERROR_MODEM_ERROR = 2;

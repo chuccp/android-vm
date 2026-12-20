@@ -71,25 +71,7 @@ Value CtxGetClassLoaderIntrinsic(VMState& state, VObject*, const Value*,
                                  size_t, bool* ok);
 }
 
-// 会话/应用上下文全局量（进程级共享；锁 = g_ctx_state_mutex，跨 TU 共享）。
-std::mutex g_ctx_state_mutex;
-std::set<std::string> g_ctx_granted_permissions;
-std::set<std::string> g_ctx_pending_permission_revocations;
-std::map<std::string, uint32_t> g_ctx_permission_max_sdk;
-std::string g_ctx_package_name;
-std::atomic<bool> g_ctx_package_name_ready{false};
-std::string g_ctx_signing_certificate;
-struct ContextPermissionDefinition {
-  std::string owner_package;
-  std::string protection_level;
-  std::string owner_certificate;
-};
-std::mutex g_ctx_permission_definitions_mutex;
-std::map<std::string, ContextPermissionDefinition>
-    g_ctx_permission_definitions;
-uint32_t g_ctx_process_pid = 0;
-uint32_t g_ctx_process_uid = 0;
-std::string g_ctx_process_name_override;
+// 会话/应用上下文状态已迁入 core/framework_session.h（按 VMState 隔离）。
 
 namespace {
 
@@ -459,7 +441,11 @@ VClass* MakeClass(ClassLinker* linker, std::vector<VClass*>* all, const char* de
   k->descriptor = descriptor;
   k->super_class = super;
   k->access_flags = access;
-  k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + instance_bytes;
+  uint32_t size = static_cast<uint32_t>(sizeof(ObjHeader)) + instance_bytes;
+  // 与 builtins.cc MakeClass 同口径：子类实例区不得小于超类，否则继承字段
+  // （如 Throwable.stackTrace/suppressed）会写到对象分配边界之外损坏相邻对象。
+  if (super != nullptr && super->object_size > size) size = super->object_size;
+  k->object_size = size;
   all->push_back(k);
   return k;
 }
@@ -722,7 +708,34 @@ Value CtxCreateConfigurationContext(VMState& state, VObject* self, const Value* 
   }
   VObject* obj = state.linker->AllocObject(cls);
   if (obj == nullptr) return r;
-  std::memset(obj->field_data(), 0, 8);
+  std::memset(obj->field_data(), 0, 24);
+  {
+    // 继承 Context 字段：mPackageName@0 / mApplicationContext@8 从源 Context
+    // 沿 mBase 链解析后写入，保证新 Context 的包名/应用上下文语义完整。
+    bool ok_tmp = true;
+    Value pkg{};
+    if (!self) {
+      // no-op
+    } else {
+      VObject* c = self;
+      while (c != nullptr && pkg.ref == nullptr) {
+        VField* nf = FindInstanceField(c->klass, "mPackageName");
+        if (nf != nullptr) pkg.ref = GetRefField(c, nf->offset);
+        if (pkg.ref != nullptr) break;
+        VField* bf = FindInstanceField(c->klass, "mBase");
+        c = bf != nullptr ? reinterpret_cast<VObject*>(GetRefField(c, bf->offset)) : nullptr;
+      }
+    }
+    if (pkg.ref == nullptr) {
+      bool ok2 = true;
+      pkg = CtxGetPackageName(state, self, nullptr, 0, &ok2);
+    }
+    if (pkg.ref != nullptr) std::memcpy(obj->field_data(), &pkg.ref, sizeof(pkg.ref));
+    Value app_ctx = CtxGetApplicationContext(state, self, nullptr, 0, &ok_tmp);
+    if (app_ctx.ref != nullptr) {
+      std::memcpy(obj->field_data() + 8, &app_ctx.ref, sizeof(app_ctx.ref));
+    }
+  }
   VObject* res = nullptr;
   VObject* ctx_res = nullptr;
   {
@@ -756,7 +769,7 @@ Value CtxCreateConfigurationContext(VMState& state, VObject* self, const Value* 
     }
   }
   ObjHeader* res_ref = reinterpret_cast<ObjHeader*>(res);
-  std::memcpy(obj->field_data(), &res_ref, sizeof(res_ref));
+  std::memcpy(obj->field_data() + 16, &res_ref, sizeof(res_ref));
   r.ref = obj;
   return r;
 }
@@ -769,7 +782,7 @@ Value VmConfigCtxGetResources(VMState& state, VObject* self, const Value* args, 
   (void)n;
   *ok = true;
   Value r{};
-  if (self != nullptr) std::memcpy(&r.ref, self->field_data(), sizeof(r.ref));
+  if (self != nullptr) std::memcpy(&r.ref, self->field_data() + 16, sizeof(r.ref));
   if (r.ref == nullptr) {
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
     r.ref = reinterpret_cast<ObjHeader*>(g_context_resources);
@@ -1735,8 +1748,6 @@ void SetContextProcessNameOverride(const std::string& name) {
   g_ctx_process_name_override = name;
 }
 namespace {
-std::string g_ctx_apk_path;
-std::string g_ctx_native_lib_dir;
 }  // namespace
 void SetContextApkPath(const std::string& path) {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
@@ -1986,7 +1997,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                                 "PRODUCT",      "HARDWARE",  "FINGERPRINT", "ID",
                                 "DISPLAY",      "TYPE",      "TAGS",       "BOARD",
                                 "BOOTLOADER",   "HOST",      "USER",       "SERIAL",
-                                "CPU_ABI",      "CPU_ABI2"};
+                                "CPU_ABI",      "CPU_ABI2",  "SOC_MODEL",  "SOC_MANUFACTURER"};
     for (const char* n : kBuildStrs) AddStaticField(build, n, "Ljava/lang/String;");
     // ABI 数组面（Baidu Map/SoLoader 等 <clinit> 直接读 SUPPORTED_ABIS；
     // 缺失即 NoSuchFieldError → clinit 失败 → messagePump 中止）
@@ -2052,7 +2063,9 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     set_prop(build, "USER", "ro.build.user", "android-build");
     set_str(build, "SERIAL", u"unknown");
     set_prop(build, "CPU_ABI", "ro.product.cpu.abi", kDefaultAbi);
-    set_prop(build, "CPU_ABI2", "ro.product.cpu.abi2", "");
+    set_prop(build, "CPU_ABI2", "ro.product.cpu.abi2", "unknown");
+    set_prop(build, "SOC_MODEL", "ro.soc.model", kDefaultModel);
+    set_prop(build, "SOC_MANUFACTURER", "ro.soc.manufacturer", "Google");
     set_prop(build_ver, "SDK", "ro.build.version.sdk", "35");
     set_prop(build_ver, "RELEASE", "ro.build.version.release", "15");
     set_prop(build_ver, "CODENAME", "ro.build.version.codename", "REL");
@@ -2374,7 +2387,8 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     struct OsConstDef { const char* name; int32_t value; };
     static const OsConstDef kOsConsts[] = {
         {"_SC_NPROCESSORS_CONF", 96}, {"_SC_NPROCESSORS_ONLN", 97},
-        {"_SC_PAGESIZE", 39}, {"R_OK", 4}, {"W_OK", 2}, {"X_OK", 1},
+        {"_SC_PAGESIZE", 39}, {"_SC_PAGE_SIZE", 40}, {"_SC_CLK_TCK", 6},
+        {"R_OK", 4}, {"W_OK", 2}, {"X_OK", 1},
         {"F_OK", 0}, {"SEEK_SET", 0}, {"SEEK_CUR", 1}, {"SEEK_END", 2},
         {"SIGHUP", 1}, {"SIGINT", 2}, {"SIGQUIT", 3}, {"SIGILL", 4},
         {"SIGTRAP", 5}, {"SIGABRT", 6}, {"SIGBUS", 7}, {"SIGFPE", 8},
@@ -2446,13 +2460,18 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsGetPpid);
     AddIntrinsicMethod(os_cls, "lseek",
                        {"Ljava/io/FileDescriptor;", "J", "I"}, "J", stat, OsLseek);
+    AddIntrinsicMethod(os_cls, "setenv",
+                       {"Ljava/lang/String;", "Ljava/lang/String;", "Z"}, "V", stat,
+                       OsSetenv);
   }
   VClass* errno_ex = MakeClass(linker, &all, "Landroid/system/ErrnoException;",
-                               linker->FindClass("Ljava/lang/Exception;"), 32, pub);
+                               linker->FindClass("Ljava/lang/Exception;"), 48, pub);
   if (errno_ex != nullptr) {
-    // Throwable 布局：detailMessage@0 + cause@8（异常壳最小 <init> 面）→ 本类字段续排
-    AddInstanceField(errno_ex, "functionName", "Ljava/lang/String;", 16);
-    AddInstanceField(errno_ex, "errno", "I", 24);
+    // Throwable 布局：detailMessage@0 + cause@8 + stackTrace@16 +
+    // suppressedExceptions@24（共 32 字节）→ 本类字段从 @32 续排，不能复用
+    // 16/24 槽位，否则会覆盖 Throwable.stackTrace/suppressed、printStackTrace 崩溃。
+    AddInstanceField(errno_ex, "functionName", "Ljava/lang/String;", 32);
+    AddInstanceField(errno_ex, "errno", "I", 40);
     AddIntrinsicMethod(errno_ex, "<init>", {"Ljava/lang/String;", "I"}, "V", ctor,
                        ErrnoExceptionInit);
   }
@@ -3024,6 +3043,11 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                         "Landroid/util/DisplayMetrics;"},
                        "V", pub, ResUpdateConfiguration);
     AddMethodSkeleton(resources, "<init>", {}, "V", ctor);
+    AddIntrinsicMethod(resources, "<init>",
+                       {"Landroid/content/res/AssetManager;", "Landroid/util/DisplayMetrics;",
+                        "Landroid/content/res/Configuration;"},
+                       "V", ctor, ResInitWithConfig);
+    AddIntrinsicMethod(resources, "<init>", {"Ljava/lang/ClassLoader;"}, "V", ctor, NoOp);
     // android.content.res.Resources$Theme（内建内嵌类：主题面骨架）
     VClass* theme = MakeClass(linker, &all, "Landroid/content/res/Resources$Theme;", object, 16,
                               kAccPublic);
@@ -3112,6 +3136,9 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(resources, "getInteger", {"I"}, "I", pub, ResGetInteger);
     AddIntrinsicMethod(resources, "getInteger", {"I", "I"}, "I", pub, ResGetInteger);
     AddIntrinsicMethod(resources, "openRawResource", {"I"}, "Ljava/io/InputStream;", pub,
+                       ResOpenRawResource);
+    AddIntrinsicMethod(resources, "openRawResource",
+                       {"I", "Landroid/util/TypedValue;"}, "Ljava/io/InputStream;", pub,
                        ResOpenRawResource);
     AddIntrinsicMethod(resources, "getResourceName", {"I"}, "Ljava/lang/String;", pub,
                        ResResourceName);
@@ -3343,6 +3370,8 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        VmHostFontsCreateFromFamily);
     AddIntrinsicMethod(vm_fonts, "createFromFile", {"Ljava/lang/String;", "I"}, "J", stat,
                        VmHostFontsCreateFromFile);
+    AddIntrinsicMethod(vm_fonts, "materializeAssetFont", {"Ljava/lang/String;"},
+                       "Ljava/lang/String;", stat, VmHostFontsMaterializeAssetFont);
     AddIntrinsicMethod(vm_fonts, "restyle", {"J", "I"}, "J", stat, VmHostFontsRestyle);
     AddIntrinsicMethod(vm_fonts, "createFromResource", {"I", "I"}, "J", stat,
                        VmHostFontsCreateFromResource);
@@ -3650,10 +3679,12 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx, "createDisplayContext", {"Landroid/view/Display;"},
                        "Landroid/content/Context;", pub, CtxReturnSelf);
     // 独立配置上下文（createConfigurationContext 落点；资源表字段态）
+    // 继承 Context 的 mPackageName@0 / mApplicationContext@8，自有资源字段必须
+    // 从 16 起排，不能与 mPackageName 重叠（否则 getPackageName 返回 Resources）。
     VClass* vm_config_ctx =
-        MakeClass(linker, &all, "Landroid/content/VmConfigurationContext;", ctx, 8, pub);
+        MakeClass(linker, &all, "Landroid/content/VmConfigurationContext;", ctx, 24, pub);
     if (vm_config_ctx != nullptr) {
-      AddInstanceField(vm_config_ctx, "mResources", "Landroid/content/res/Resources;", 0);
+      AddInstanceField(vm_config_ctx, "mResources", "Landroid/content/res/Resources;", 16);
       AddIntrinsicMethod(vm_config_ctx, "getResources", {},
                          "Landroid/content/res/Resources;", pub, VmConfigCtxGetResources);
     }
@@ -3739,6 +3770,17 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     // ContentResolver 面（§31.7 B 档：CRUD 路由钩子单例，AOSP ContextImpl.mResolver）
     AddIntrinsicMethod(ctx, "getContentResolver", {}, "Landroid/content/ContentResolver;", pub,
                        CtxGetContentResolver);
+    // startActivity/startActivities：AOSP 经 AMS 拉起目标 Activity 的 Context 面；
+    // 非 Activity Context 同样必须真实入队，不能退化为 NoOp API 桩。
+    AddIntrinsicMethod(ctx, "startActivity", {"Landroid/content/Intent;"}, "V", pub,
+                       CtxStartActivity);
+    AddIntrinsicMethod(ctx, "startActivity", {"Landroid/content/Intent;", "Landroid/os/Bundle;"},
+                       "V", pub, CtxStartActivity);
+    AddIntrinsicMethod(ctx, "startActivities", {"[Landroid/content/Intent;"}, "V", pub,
+                       CtxStartActivities);
+    AddIntrinsicMethod(ctx, "startActivities",
+                       {"[Landroid/content/Intent;", "Landroid/os/Bundle;"}, "V", pub,
+                       CtxStartActivities);
   }
 
   // ---- android.content.ContextWrapper（mBase；attachBaseContext 语义落点） ----
@@ -3750,6 +3792,19 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx_wrapper, "<init>", {"Landroid/content/Context;"}, "V", ctor, CWInitBase);
     AddIntrinsicMethod(ctx_wrapper, "attachBaseContext", {"Landroid/content/Context;"}, "V",
                        kAccProtected, CWAttachBaseContext);
+    // ContextWrapper.startActivity(s)：AOSP 委派 mBase；VM 统一落到 AMS 启动语义，
+    // 避免 Application/ContextThemeWrapper 命中 NoOp 桩（如 LarkContext.getApplication()
+    // 作为非 Activity Context 调 startActivity 静默丢弃登录 Intent）。
+    AddIntrinsicMethod(ctx_wrapper, "startActivity", {"Landroid/content/Intent;"}, "V", pub,
+                       CtxStartActivity);
+    AddIntrinsicMethod(ctx_wrapper, "startActivity",
+                       {"Landroid/content/Intent;", "Landroid/os/Bundle;"}, "V", pub,
+                       CtxStartActivity);
+    AddIntrinsicMethod(ctx_wrapper, "startActivities", {"[Landroid/content/Intent;"}, "V", pub,
+                       CtxStartActivities);
+    AddIntrinsicMethod(ctx_wrapper, "startActivities",
+                       {"[Landroid/content/Intent;", "Landroid/os/Bundle;"}, "V", pub,
+                       CtxStartActivities);
   }
 
   VClass* ctx_theme = nullptr;
@@ -3833,6 +3888,10 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        "Landroid/app/Application;", stat, VmHostActivityGetApplication);
     AddIntrinsicMethod(vm_activity, "setContentView", {"Landroid/app/Activity;", "I"}, "V", stat,
                        VmHostActivitySetContentView);
+    AddIntrinsicMethod(vm_activity, "addContentView",
+                       {"Landroid/app/Activity;", "Landroid/view/View;",
+                        "Landroid/view/ViewGroup$LayoutParams;"},
+                       "V", stat, VmHostActivityAddContentView);
     AddIntrinsicMethod(vm_activity, "startActivity",
                        {"Landroid/app/Activity;", "Landroid/content/Intent;"}, "V", stat,
                        VmHostActivityStartActivity);
@@ -3915,10 +3974,49 @@ Value VmClassLoaderGet(VMState& state, VObject*, const Value*, size_t,
   return result;
 }
 
-Value CtxGetClassLoaderIntrinsic(VMState& state, VObject*, const Value*, size_t,
+// AOSP 语义：Context.getClassLoader() 的权威落点是
+// ContextImpl.mPackageInfo(LoadedApk).mClassLoader。应用/框架可经反射替换该字段
+// （动态模块 auto-init ClassLoader 等），这里沿 mBase/mPackageInfo 链读取。
+VObject* ExtractContextClassLoaderObject(VObject* context) {
+  VObject* obj = context;
+  for (int depth = 0; obj != nullptr && obj->klass != nullptr && depth < 8; ++depth) {
+    if (VField* cl = FindInstanceField(obj->klass, "mClassLoader")) {
+      ObjHeader* ref = GetRefField(obj, cl->offset);
+      if (ref != nullptr) return reinterpret_cast<VObject*>(ref);
+    }
+    if (VField* pkg = FindInstanceField(obj->klass, "mPackageInfo")) {
+      ObjHeader* ref = GetRefField(obj, pkg->offset);
+      if (ref != nullptr) {
+        VObject* pi = reinterpret_cast<VObject*>(ref);
+        if (pi->klass != nullptr) {
+          if (VField* cl = FindInstanceField(pi->klass, "mClassLoader")) {
+            ObjHeader* lref = GetRefField(pi, cl->offset);
+            if (lref != nullptr) return reinterpret_cast<VObject*>(lref);
+          }
+        }
+      }
+    }
+    if (VField* base = FindInstanceField(obj->klass, "mBase")) {
+      ObjHeader* ref = GetRefField(obj, base->offset);
+      if (ref == nullptr) break;
+      VObject* next = reinterpret_cast<VObject*>(ref);
+      if (next == obj) break;
+      obj = next;
+      continue;
+    }
+    break;
+  }
+  return nullptr;
+}
+
+Value CtxGetClassLoaderIntrinsic(VMState& state, VObject* self, const Value*, size_t,
                                  bool* ok) {
   *ok = true;
   Value result{};
+  if (VObject* installed = ExtractContextClassLoaderObject(self)) {
+    result.ref = reinterpret_cast<ObjHeader*>(installed);
+    return result;
+  }
   auto* loader = state.linker->loaders().default_app();
   if (loader != nullptr) {
     result.ref = reinterpret_cast<ObjHeader*>(loader->loader_object);
@@ -3927,6 +4025,18 @@ Value CtxGetClassLoaderIntrinsic(VMState& state, VObject*, const Value*, size_t,
 }
 
 }  // namespace
+
+VObject* SyncAppClassLoaderFromContext(VMState& state, VObject* context) {
+  if (state.linker == nullptr || context == nullptr) return nullptr;
+  VObject* loader_obj = ExtractContextClassLoaderObject(context);
+  if (loader_obj == nullptr) return nullptr;
+  classpath::LoaderRegistry& reg = state.linker->loaders();
+  if (reg.Lookup(loader_obj) == nullptr) return nullptr;
+  if (reg.default_app()->loader_object != loader_obj) {
+    reg.default_app()->loader_object = loader_obj;
+  }
+  return loader_obj;
+}
 
 void RegisterFrameworkBuiltins(ClassLinker* linker) {
   if (linker == nullptr) return;
@@ -4174,6 +4284,9 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
     AddIntrinsicMethod(vm_fonts, "createFromFile",
                        {"Ljava/lang/String;", "I"}, "J", stat,
                        VmHostFontsCreateFromFile);
+    AddIntrinsicMethod(vm_fonts, "materializeAssetFont",
+                       {"Ljava/lang/String;"}, "Ljava/lang/String;", stat,
+                       VmHostFontsMaterializeAssetFont);
     AddIntrinsicMethod(vm_fonts, "restyle", {"J", "I"}, "J", stat,
                        VmHostFontsRestyle);
     AddIntrinsicMethod(vm_fonts, "createFromResource", {"I", "I"}, "J", stat,
@@ -4534,8 +4647,16 @@ bool PumpLooperQueuesCount(VMState& state, std::string* error, size_t* dispatche
 }
 
 bool PumpLooperQueuesRealtime(VMState& state, std::string* error, size_t* dispatched) {
+  return PumpLooperQueuesRealtimeBudget(state, error, dispatched, 1024, false);
+}
+
+bool PumpLooperQueuesRealtimeBudget(VMState& state, std::string* error,
+                                    size_t* dispatched, size_t max_messages,
+                                    bool time_budget) {
   std::string local;
-  if (PumpQueuesRealtime(state, &local, dispatched)) return true;
+  if (PumpQueuesRealtimeBudget(state, &local, dispatched, max_messages, time_budget)) {
+    return true;
+  }
   std::string diag = local;
   if (state.HasPendingException()) {
     auto [descriptor, message] = ConsumePendingExceptionText(state);

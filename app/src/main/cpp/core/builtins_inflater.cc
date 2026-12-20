@@ -87,25 +87,43 @@ Value InflaterInflate(VMState &state, VObject *self, const Value *args,
   // 未 setInput 时 guest 传 input==null/len==0：这是合法状态（needsInput），
   // 不是数据格式错误——旧实现直接返回 -1，导致 Inflater 抛 DataFormatException，
   // GZIPInputStream 读头即失败（OkHttp publicsuffix 资源解码中断的根因）。
+  //
+  // 性能/语义：guest byte[] 是步长 1 的连续存储（ART 同型），直接以 guest
+  // 数组内存作为 zlib next_in/next_out，不再每次调用分配并整段拷贝剩余输入。
+  // 旧实现每次调用复制整段剩余压缩输入：大 ZIP entry 用 512B 输出缓冲解压时
+  // 退化为 O(n^2)（实测 Kwai 资源解压线程持续 100% CPU 数分钟）。
   std::vector<uint8_t> inbuf;
+  const uint8_t* in_ptr = nullptr;
   if (in == nullptr) {
     if (in_len != 0 || in_off != 0)
       return r;
+  } else if (in->elem_size == 1 && in_off >= 0 && in_len >= 0 &&
+             in_off <= in->length - in_len) {
+    in_ptr = in->data() + static_cast<size_t>(in_off);
   } else if (!ReadByteArray(in, in_off, in_len, &inbuf)) {
     return r;
+  } else {
+    in_ptr = inbuf.empty() ? nullptr : inbuf.data();
   }
   std::vector<uint8_t> outbuf;
-  if (out_len > 0)
+  uint8_t* out_ptr = nullptr;
+  if (out->elem_size == 1 && out_off >= 0 && out_len >= 0 &&
+      out_off <= out->length - out_len) {
+    out_ptr = out->data() + static_cast<size_t>(out_off);
+  } else if (out_len > 0) {
     outbuf.resize(static_cast<size_t>(out_len));
-  h->zs.next_in = inbuf.empty() ? nullptr : inbuf.data();
-  h->zs.avail_in = static_cast<uInt>(inbuf.size());
-  h->zs.next_out = outbuf.empty() ? nullptr : outbuf.data();
-  h->zs.avail_out = static_cast<uInt>(outbuf.size());
+    out_ptr = outbuf.data();
+  }
+  h->zs.next_in = const_cast<uint8_t*>(in_ptr);
+  h->zs.avail_in = static_cast<uInt>(in_len);
+  h->zs.next_out = out_ptr;
+  h->zs.avail_out = static_cast<uInt>(out_len);
   int rc = inflate(&h->zs, Z_SYNC_FLUSH);
-  int made = static_cast<int>(outbuf.size() - h->zs.avail_out);
+  int made = out_len - static_cast<int>(h->zs.avail_out);
   h->remaining = static_cast<int>(h->zs.avail_in);
-  if (made > 0)
+  if (made > 0 && out_ptr != out->data() + out_off) {
     WriteByteArray(outbuf.data(), out, out_off, made);
+  }
   if (rc == Z_STREAM_END) {
     h->finished = true;
     r.i = made;
@@ -284,10 +302,16 @@ Value DeflaterDeflate(VMState &state, VObject *self, const Value *args,
   int params = args[8].i;
   if (h == nullptr || !h->inited || out == nullptr) return r;
   std::vector<uint8_t> inbuf;
+  const uint8_t* in_ptr = nullptr;
   if (in == nullptr) {
     if (in_len != 0 || in_off != 0) return r;
+  } else if (in->elem_size == 1 && in_off >= 0 && in_len >= 0 &&
+             in_off <= in->length - in_len) {
+    in_ptr = in->data() + static_cast<size_t>(in_off);
   } else if (!ReadByteArray(in, in_off, in_len, &inbuf)) {
     return r;
+  } else {
+    in_ptr = inbuf.empty() ? nullptr : inbuf.data();
   }
   if (params != 0) {
     int strategy = (params >> 1) & 3;
@@ -295,15 +319,24 @@ Value DeflaterDeflate(VMState &state, VObject *self, const Value *args,
     deflateParams(&h->zs, level, strategy);
   }
   std::vector<uint8_t> outbuf;
-  if (out_len > 0) outbuf.resize(static_cast<size_t>(out_len));
-  h->zs.next_in = inbuf.empty() ? nullptr : inbuf.data();
-  h->zs.avail_in = static_cast<uInt>(inbuf.size());
-  h->zs.next_out = outbuf.empty() ? nullptr : outbuf.data();
-  h->zs.avail_out = static_cast<uInt>(outbuf.size());
+  uint8_t* out_ptr = nullptr;
+  if (out->elem_size == 1 && out_off >= 0 && out_len >= 0 &&
+      out_off <= out->length - out_len) {
+    out_ptr = out->data() + static_cast<size_t>(out_off);
+  } else if (out_len > 0) {
+    outbuf.resize(static_cast<size_t>(out_len));
+    out_ptr = outbuf.data();
+  }
+  h->zs.next_in = const_cast<uint8_t*>(in_ptr);
+  h->zs.avail_in = static_cast<uInt>(in_len);
+  h->zs.next_out = out_ptr;
+  h->zs.avail_out = static_cast<uInt>(out_len);
   int rc = deflate(&h->zs, flush);
-  int made = static_cast<int>(outbuf.size() - h->zs.avail_out);
+  int made = out_len - static_cast<int>(h->zs.avail_out);
   h->remaining = static_cast<int>(h->zs.avail_in);
-  if (made > 0) WriteByteArray(outbuf.data(), out, out_off, made);
+  if (made > 0 && out_ptr != out->data() + out_off) {
+    WriteByteArray(outbuf.data(), out, out_off, made);
+  }
   if (rc == Z_STREAM_END) {
     h->finished = true;
     r.i = made;

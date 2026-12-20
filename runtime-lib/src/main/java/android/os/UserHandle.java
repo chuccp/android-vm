@@ -14,6 +14,10 @@ public final class UserHandle {
         return SYSTEM_USER;
     }
 
+    public static int myUserId() {
+        return 0;
+    }
+
     public static UserHandle getUserHandleForUid(int uid) {
         return new UserHandle(uid / 100000);
     }

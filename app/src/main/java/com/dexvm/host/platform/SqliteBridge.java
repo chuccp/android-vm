@@ -61,6 +61,8 @@ public final class SqliteBridge {
     static final int OP_SET_MAXIMUM_SIZE = 23;
     static final int OP_GET_PAGE_SIZE = 24;
     static final int OP_SET_PAGE_SIZE = 25;
+    static final int OP_RESET_SESSION = 26;
+    static final int OP_LANE_SHUTDOWN = -100;
 
     // Cursor.FIELD_TYPE_* values are the wire value type tags.
     static final int VAL_NULL = 0;
@@ -157,6 +159,10 @@ public final class SqliteBridge {
                         continue;
                     }
                 }
+                if (job.op == OP_LANE_SHUTDOWN) {
+                    closeAll();
+                    return;
+                }
                 byte[] response;
                 try {
                     response = handle(job.dbId, job.op, job.payload);
@@ -175,10 +181,24 @@ public final class SqliteBridge {
         }
 
         private void closeAll() {
-            for (SQLiteDatabase db : dbs.values()) {
-                closeDatabase(db);
+            for (Map.Entry<Long, SQLiteDatabase> e : dbs.entrySet()) {
+                OPEN_PARAMS.remove(e.getKey());
+                closeDatabase(e.getValue());
             }
             dbs.clear();
+        }
+
+        void shutdownNow() {
+            queue.clear();
+            queue.offer(new Job(-1, OP_LANE_SHUTDOWN, new byte[0], -1));
+            thread.interrupt();
+            try {
+                thread.join(1500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            // 若 lane 执行 SQLite 长调用未及时退出，也先把已登记的连接关掉。
+            closeAll();
         }
 
         SQLiteDatabase dbFor(long dbId) {
@@ -424,6 +444,20 @@ public final class SqliteBridge {
         }
     }
 
+    private static void resetAllLanes() {
+        java.util.Set<Lane> snapshot = new java.util.HashSet<>();
+        synchronized (LANES_LOCK) {
+            snapshot.addAll(DB_LANES.values());
+            snapshot.addAll(LANES.values());
+            DB_LANES.clear();
+            LANES.clear();
+            OPEN_PARAMS.clear();
+        }
+        for (Lane lane : snapshot) {
+            if (lane != null) lane.shutdownNow();
+        }
+    }
+
     private static void onRequest(byte[] request) {
         try {
             In header = new In(request);
@@ -432,6 +466,11 @@ public final class SqliteBridge {
             int op = header.i32();
             int payloadLen = header.i32();
             byte[] payload = header.bytesExact(payloadLen);
+            if (op == OP_RESET_SESSION) {
+                resetAllLanes();
+                NativeBridge.nativeSqliteComplete(id, Out.ok().toByteArray());
+                return;
+            }
             // Android SQLiteDatabase 的语义是：一个 SQLiteDatabase 对象的
             // 连接池/事务由内部串行化，close() 后连接全部释放。桥接层按
             // guest 线程分 lane 会在多线程共享同一 SQLiteDatabase 时为每个

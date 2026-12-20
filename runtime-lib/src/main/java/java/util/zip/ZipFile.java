@@ -8,6 +8,8 @@ import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.Charset;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.NoSuchElementException;
 
 public class ZipFile implements Closeable {
@@ -27,6 +29,7 @@ public class ZipFile implements Closeable {
     private final String name;
     private final boolean deleteOnClose;
     private Record[] records = new Record[16];
+    private final Map<String, Record> recordIndex = new HashMap<>();
     private int recordCount;
     private byte[] comment;
     private boolean closed;
@@ -138,6 +141,7 @@ public class ZipFile implements Closeable {
                 record.entry = entry;
                 record.localOffset = readUnsignedInt(directory, fixed + 42);
                 records[index] = record;
+                recordIndex.put(entry.getName(), record);
                 recordCount = index + 1;
             }
         } finally {
@@ -146,11 +150,7 @@ public class ZipFile implements Closeable {
     }
 
     private Record findRecord(String entryName) {
-        for (int index = 0; index < recordCount; index++) {
-            Record record = records[index];
-            if (record.entry.getName().equals(entryName)) return record;
-        }
-        return null;
+        return recordIndex.get(entryName);
     }
 
     public String getName() {
@@ -259,6 +259,7 @@ public class ZipFile implements Closeable {
             try {
                 inflater.setInput(compressed);
                 while (!inflater.finished()) {
+                    int remainingBefore = inflater.getRemaining();
                     int count = inflater.inflate(buffer);
                     if (count > 0) {
                         output.write(buffer, 0, count);
@@ -266,6 +267,8 @@ public class ZipFile implements Closeable {
                         throw new ZipException("preset dictionary required");
                     } else if (inflater.needsInput()) {
                         throw new ZipException("truncated compressed entry");
+                    } else if (inflater.getRemaining() == remainingBefore) {
+                        throw new ZipException("inflater made no progress");
                     }
                 }
             } catch (DataFormatException error) {
@@ -296,9 +299,7 @@ public class ZipFile implements Closeable {
             }
             if (position >= data.length) return -1;
             int count = Math.min(length, data.length - position);
-            for (int index = 0; index < count; index++) {
-                bytes[offset + index] = data[position + index];
-            }
+            System.arraycopy(data, position, bytes, offset, count);
             position += count;
             return count;
         }

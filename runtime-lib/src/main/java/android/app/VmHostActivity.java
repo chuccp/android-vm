@@ -17,6 +17,9 @@ public final class VmHostActivity {
 
     public static native void setContentView(Activity activity, int layoutResId);
 
+    public static native void addContentView(Activity activity, View view,
+                                             android.view.ViewGroup.LayoutParams params);
+
     public static native void startActivity(Activity activity, Intent intent);
 
     public static native void startActivityForResult(Activity activity, Intent intent,

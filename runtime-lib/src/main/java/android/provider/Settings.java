@@ -22,7 +22,9 @@ public final class Settings {
         VALUES.put("screen_brightness_mode", "0");
         VALUES.put("user_setup_complete", "1");
         VALUES.put("device_provisioned", "1");
-        VALUES.put("development_settings_enabled", "0");
+        VALUES.put("development_settings_enabled", "1");
+        VALUES.put("adb_enabled", "1");
+        VALUES.put("adb_wifi_enabled", "0");
     }
 
     private static synchronized String rawGet(String name) {
@@ -251,8 +253,30 @@ public final class Settings {
             return parseLong(rawGet(name), def);
         }
 
+        public static long getLong(ContentResolver resolver, String name)
+                throws SettingNotFoundException {
+            String v = rawGet(name);
+            if (v == null) throw new SettingNotFoundException(name);
+            try {
+                return Long.parseLong(v);
+            } catch (NumberFormatException e) {
+                throw new SettingNotFoundException(name);
+            }
+        }
+
         public static float getFloat(ContentResolver resolver, String name, float def) {
             return parseFloat(rawGet(name), def);
+        }
+
+        public static float getFloat(ContentResolver resolver, String name)
+                throws SettingNotFoundException {
+            String v = rawGet(name);
+            if (v == null) throw new SettingNotFoundException(name);
+            try {
+                return Float.parseFloat(v);
+            } catch (NumberFormatException e) {
+                throw new SettingNotFoundException(name);
+            }
         }
 
         public static boolean putString(ContentResolver resolver, String name, String value) {
@@ -320,8 +344,30 @@ public final class Settings {
             return parseLong(rawGet(name), def);
         }
 
+        public static long getLong(ContentResolver resolver, String name)
+                throws SettingNotFoundException {
+            String v = rawGet(name);
+            if (v == null) throw new SettingNotFoundException(name);
+            try {
+                return Long.parseLong(v);
+            } catch (NumberFormatException e) {
+                throw new SettingNotFoundException(name);
+            }
+        }
+
         public static float getFloat(ContentResolver resolver, String name, float def) {
             return parseFloat(rawGet(name), def);
+        }
+
+        public static float getFloat(ContentResolver resolver, String name)
+                throws SettingNotFoundException {
+            String v = rawGet(name);
+            if (v == null) throw new SettingNotFoundException(name);
+            try {
+                return Float.parseFloat(v);
+            } catch (NumberFormatException e) {
+                throw new SettingNotFoundException(name);
+            }
         }
 
         public static boolean putString(ContentResolver resolver, String name, String value) {

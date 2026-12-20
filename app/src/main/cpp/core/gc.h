@@ -34,8 +34,14 @@ void ResetExternalRootVisitors();
 // 追加一个外部根提供者（互不覆盖：点击登记表 + Dialog 窗口登记表等）。
 // 相同 (fn, ctx) 幂等；GC 标记期持有同一互斥锁。
 void AddExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx);
+// 多会话：把 visitor 绑定到指定 Heap，仅该堆 CollectGarbage 时调用（GC 不
+// 触碰其他 AppProcess 的 bridge/framework 根表，避免并发修改竞态/UAF）。
+void AddExternalRootVisitorForHeap(void* heap, ExternalRootVisitorFn fn, void* ctx);
+void RemoveExternalRootVisitorForHeap(void* heap, ExternalRootVisitorFn fn, void* ctx);
 // 移除一个外部根提供者（Carrier 退出 / 会话结束时的对称收口）。
 void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx);
+// 会话收尾：摘掉该 VMState 的 GC 触发回调与外部根 visitor。
+void GcDetach(runtime::VMState& state);
 
 // 全局 STW 屏障接缝（docs/multi-carrier-coroutine-implementation.md §9.4）：
 // 多 Carrier 下 CollectGarbage 在 Mark/Sweep 前调用 begin（阻塞至全部 P 到达

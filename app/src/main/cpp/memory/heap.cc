@@ -407,7 +407,7 @@ void* Heap::AllocRawLocked(size_t size) {
 }
 
 bool Heap::IsHeapStartLocked(const void* p) const {
-  return FindAllocationLocked(p) != nullptr;
+  return IsHeapStartLockedFast(p);
 }
 
 uint32_t Heap::ObjectIdentityLocked(const void* p) const {

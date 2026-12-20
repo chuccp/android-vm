@@ -74,6 +74,7 @@ bool PathMatchesLibrary(const std::string &candidate, const std::string &name) {
 
 std::vector<uint64_t>
 NativeRuntime::DlopenModuleScope(uint64_t root_base) const {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   std::vector<uint64_t> scope;
   std::set<uint64_t> visited;
   std::deque<uint64_t> pending;
@@ -107,6 +108,7 @@ NativeRuntime::DlopenModuleScope(uint64_t root_base) const {
 }
 
 uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   constexpr int kRtldGlobal = 0x100;
   dl_error_ = 0;
   const std::string path = path_address == 0 ? std::string() : [&] {
@@ -230,6 +232,7 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
 }
 
 uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   dl_error_ = 0;
   if (name_address == 0) {
     dl_error_ = AllocateGuestString("nativevm: dlsym null symbol", nullptr);
@@ -296,6 +299,7 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
 
 int NativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
                                   std::string *error) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   dl_error_ = 0;
   if (handle == 0 || handle == 1)
     return 0;
@@ -366,6 +370,7 @@ int NativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
 
 bool NativeRuntime::UnloadGuestLibrary(uint64_t module_base,
                                        std::string *error) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   auto module = std::find_if(
       modules_.begin(), modules_.end(),
       [&](const auto &candidate) { return candidate->base() == module_base; });
@@ -492,11 +497,74 @@ int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
   return static_cast<int64_t>(modules_.size());
 }
 
+void NativeRuntime::BuildModuleExternalSymbols(
+    const std::vector<uint8_t> &elf,
+    std::map<std::string, uint64_t, std::less<>> *external,
+    std::set<std::string> *external_ifuncs) const {
+  // 平台/兼容符号作为兜底。
+  *external = external_symbols_;
+  external_ifuncs->clear();
+  // 全局组按加载顺序先到先得（libmsaoaidsec 等私有打包的 libc++abi 导出
+  // 不能覆盖更早加载的 libc++_shared）。
+  for (const auto &entry : exports_) {
+    (*external)[entry.first] = entry.second.address;
+    if (entry.second.is_ifunc)
+      external_ifuncs->insert(entry.first);
+  }
+  // 本地依赖组（DT_NEEDED 的 BFS 闭包）优先于无关全局模块。
+  std::vector<std::string> needed;
+  std::string ignored;
+  if (!ElfImage::ReadDependencies(elf, &needed, &ignored))
+    return;
+  std::map<std::string, uint64_t, std::less<>> local_symbols;
+  std::set<std::string> local_ifuncs;
+  std::set<uint64_t> visited;
+  std::deque<std::string> pending;
+  for (const std::string &name : needed) {
+    if (!IsPlatformLibraryDependency(name))
+      pending.push_back(name);
+  }
+  while (!pending.empty()) {
+    const std::string name = std::move(pending.front());
+    pending.pop_front();
+    if (name.empty() || name.find('/') != std::string::npos ||
+        IsPlatformLibraryDependency(name))
+      continue;
+    const auto module = std::find_if(
+        modules_.begin(), modules_.end(), [&](const auto &candidate) {
+          return candidate->soname() == name ||
+                 PathMatchesLibrary(candidate->guest_path(), name);
+        });
+    if (module == modules_.end())
+      continue;
+    if (!visited.insert((*module)->base()).second)
+      continue;
+    for (const auto &symbol : (*module)->symbols()) {
+      // BFS 先到先得；版本化别名由 ElfImage 内部按版本查找。
+      if (local_symbols.find(symbol.first) == local_symbols.end()) {
+        local_symbols.emplace(symbol.first, symbol.second.address);
+        if (symbol.second.is_ifunc)
+          local_ifuncs.insert(symbol.first);
+      }
+    }
+    for (const std::string &child : (*module)->needed()) {
+      if (!IsPlatformLibraryDependency(child))
+        pending.push_back(child);
+    }
+  }
+  for (const auto &entry : local_symbols) {
+    (*external)[entry.first] = entry.second;
+  }
+  for (const auto &name : local_ifuncs)
+    external_ifuncs->insert(name);
+}
+
 NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
                                      const std::string &guest_path,
                                      bool run_initializers,
                                      bool exported_initializers_only,
                                      bool allow_unresolved_symbols) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   NativeLoadResult result;
   std::string error;
   if (next_module_generation_ == 0) {
@@ -606,13 +674,9 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     }
     external_symbols_["__stack_chk_guard"] = guard_address;
   }
-  std::map<std::string, uint64_t, std::less<>> external = external_symbols_;
+  std::map<std::string, uint64_t, std::less<>> external;
   std::set<std::string> external_ifuncs;
-  for (const auto &entry : exports_) {
-    external[entry.first] = entry.second.address;
-    if (entry.second.is_ifunc)
-      external_ifuncs.insert(entry.first);
-  }
+  BuildModuleExternalSymbols(elf, &external, &external_ifuncs);
   std::unique_ptr<ElfImage> image = ElfImage::Load(
       address_space_, elf, guest_path, external, generation, &error,
       external_ifuncs,
@@ -646,6 +710,14 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   }
   result.module_base = image->base();
   result.module_generation = image->generation();
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmInit",
+                      "%s run_initializers=%d exported=%d allow=%d inits=%zu",
+                      guest_path.c_str(), run_initializers ? 1 : 0,
+                      exported_initializers_only ? 1 : 0,
+                      allow_unresolved_symbols ? 1 : 0,
+                      image->initializers().size());
+#endif
   if (run_initializers) {
     std::vector<uint64_t> exported_addresses;
     if (exported_initializers_only) {
@@ -654,13 +726,18 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
       }
     }
     for (uint64_t initializer : image->initializers()) {
-#if defined(__ANDROID__)
-#endif
       if (exported_initializers_only &&
           std::find(exported_addresses.begin(), exported_addresses.end(),
                     initializer) == exported_addresses.end()) {
         continue;
       }
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmRunInit",
+                          "%s initializer=0x%llx count=%zu",
+                          guest_path.c_str(),
+                          static_cast<unsigned long long>(initializer),
+                          image->initializers().size());
+#endif
       NativeCallResult init = CallInternal(initializer, {});
       result.initializer_steps += init.steps;
       if (!init.ok) {
@@ -670,7 +747,8 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     }
   }
   for (const auto &symbol : image->symbols()) {
-    exports_[symbol.first] = symbol.second;
+    // 全局导出保持加载顺序先到先得；后加载模块不能反向覆盖已解析符号。
+    exports_.emplace(symbol.first, symbol.second);
   }
   dl_global_modules_.insert(image->base());
   modules_.push_back(std::move(image));
@@ -683,6 +761,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
 NativeLoadResult NativeRuntime::LoadWithDependencies(
     const std::vector<uint8_t> &elf, const std::string &guest_path,
     GuestLibraryResolver resolver, bool run_initializers) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   NativeLoadResult result;
   if (!resolver) {
     result.error = "nativevm: null Guest dependency resolver";
@@ -904,6 +983,33 @@ NativeRuntime::CallInternal(uint64_t address,
   // 加固库计算/等待循环（实测 umeng Spy.getNativeID）当成失败终止。
   A64CallResult run =
       current->cpu().CallNested(address, arguments, count, 1ull << 40);
+  NativeCallResult result;
+  result.ok = run.ok;
+  result.value = run.value;
+  result.float_value = current->cpu().ReadFloat(0);
+  result.double_value = current->cpu().ReadDouble(0);
+  result.steps = run.steps;
+  result.first_pc = run.first_pc;
+  result.last_pc = run.last_pc;
+  result.error = std::move(run.error);
+  result.termination = run.termination;
+  return result;
+}
+
+NativeCallResult
+NativeRuntime::CallInternalAbi(uint64_t address,
+                               const uint64_t *gp, size_t gp_count,
+                               const uint64_t *fp, size_t fp_count,
+                               const uint64_t *stack, size_t stack_count) {
+  GuestThread *current = threads_->Current();
+  if (current == nullptr) {
+    std::vector<uint64_t> flat;
+    for (size_t i = 0; i < gp_count; ++i) flat.push_back(gp[i]);
+    for (size_t i = 0; i < stack_count; ++i) flat.push_back(stack[i]);
+    return CallAddress(address, flat);
+  }
+  A64CallResult run = current->cpu().CallTypedNested(
+      address, gp, gp_count, fp, fp_count, stack, stack_count, 1ull << 40);
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;

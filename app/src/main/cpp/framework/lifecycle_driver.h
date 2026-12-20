@@ -119,6 +119,10 @@ class LifecycleDriver {
 
  private:
   bool Fail(const std::string& reason);  // 失败原因（phase 前缀由 Run 统一加）
+  // 主线程 onPostResume 之后内容视图可能尚未 setContentView：按真实 Looper
+  // 语义持续 pump 主线程到期消息，并处理期间 startActivity 的切换，直到
+  // 当前 Activity 内容视图就绪或超时。
+  bool WaitForActivityContent(int timeout_ms);
   // guest 异常 -> "descriptor: message"（detailMessage），并清 pending。
   std::string TakeExceptionDiagnosis();
   bool CallVirtualOn(dexvm::runtime::VObject* obj, const char* name,

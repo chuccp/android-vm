@@ -64,11 +64,20 @@ final class GuestPresentationController {
         shell.runTitleView.setText(title);
         shell.runStatusView.setText(status);
         shell.guestCardView.setVisibility(View.GONE);
-        shell.guestFloatingLog.setVisibility(View.VISIBLE);
+        shell.setFloatingLogExpanded(false);
     }
 
     void showDesktop() {
-        shell.guestFloatingLog.setVisibility(View.VISIBLE);
+    }
+
+    /** 从桌面恢复后台运行中的任务：不重建 Scene，直接切回已有 Guest 画面。 */
+    void resumeBackgroundGuest(String title) {
+        shell.desktopView.setVisibility(View.GONE);
+        shell.runningView.setVisibility(View.VISIBLE);
+        shell.runTitleView.setText(title);
+        shell.runStatusView.setText("运行中");
+        enterFullscreen();
+        showGuestContent();
     }
 
     void showSplash(ApkEntry entry) {
@@ -78,7 +87,6 @@ final class GuestPresentationController {
         surfaceHost.showSurface(splash);
         startingWindowApplied = false;
         shell.guestCardView.setVisibility(View.VISIBLE);
-        shell.guestFloatingLog.setVisibility(View.VISIBLE);
     }
 
     void onProgressTick() {
@@ -121,7 +129,6 @@ final class GuestPresentationController {
 
     void showStandaloneLog() {
         shell.guestCardView.setVisibility(View.GONE);
-        shell.guestFloatingLog.setVisibility(View.VISIBLE);
         shell.setFloatingLogExpanded(true);
     }
 
@@ -131,7 +138,6 @@ final class GuestPresentationController {
             return;
         }
         shell.guestCardView.setVisibility(View.VISIBLE);
-        shell.guestFloatingLog.setVisibility(View.VISIBLE);
     }
 
     void appendError(String message) {

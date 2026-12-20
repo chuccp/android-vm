@@ -474,6 +474,11 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.background_resource_id == b.background_resource_id &&
          a.guest_image_resource == b.guest_image_resource &&
          a.guest_background_resource == b.guest_background_resource &&
+         std::equal(std::begin(a.compound_drawable_side),
+                    std::end(a.compound_drawable_side),
+                    std::begin(b.compound_drawable_side)) &&
+         a.compound_drawable_padding == b.compound_drawable_padding &&
+         a.compound_drawable_tint == b.compound_drawable_tint &&
          a.image_scale_type == b.image_scale_type && a.input_type == b.input_type &&
          a.background_tint == b.background_tint &&
          a.text_gravity == b.text_gravity &&
@@ -839,6 +844,15 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     node.guest_background_resource = IntProp(view, kPropBackgroundResource, 0);
     node.guest_image_resource = IntProp(view, kPropImageResource, 0);
+    if (const PropValue* cdp = FindProp(view, kPropCompoundDrawables)) {
+      if (cdp->bytes.size() >= sizeof(int32_t) * 6) {
+        int32_t packed[6];
+        std::memcpy(packed, cdp->bytes.data(), sizeof(packed));
+        for (int i = 0; i < 4; ++i) node.compound_drawable_side[i] = packed[i];
+        node.compound_drawable_padding = packed[4];
+        node.compound_drawable_tint = static_cast<uint32_t>(packed[5]);
+      }
+    }
     node.image_scale_type = IntProp(view, kPropImageScaleType, 0);
     node.input_type = IntProp(view, kPropViewInputType, 0);
     node.flags = IntProp(view, kPropVisibility, 0) == 0 ? SceneNodeFlags::kSceneNodeVisible : 0;
@@ -927,6 +941,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     if (const PropValue* hint = FindProp(view, kPropHint);
         hint != nullptr && !hint->s.empty()) {
       AddStringProperty(&node, render::ScenePropertyKey::kHintText, hint->s);
+    }
+    if (const PropValue* custom_font = FindProp(view, kPropCustomFont);
+        custom_font != nullptr && !custom_font->s.empty()) {
+      AddStringProperty(&node, render::ScenePropertyKey::kCustomFont, custom_font->s);
     }
     if (int32_t hint_color = IntProp(view, kPropTextColorHint, 0); hint_color != 0) {
       AddU32Property(&node, render::ScenePropertyKey::kHintColor,
@@ -1262,7 +1280,8 @@ bool IsKnownPropertyKey(uint16_t key) {
   return key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformWidget)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintText)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintColor);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintColor)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCustomFont);
 }
 
 bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
@@ -1273,7 +1292,8 @@ bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
       key == static_cast<uint16_t>(Key::kHintColor)) {
     return type == Type::kU32;
   }
-  if (key == static_cast<uint16_t>(Key::kHintText)) {
+  if (key == static_cast<uint16_t>(Key::kHintText) ||
+      key == static_cast<uint16_t>(Key::kCustomFont)) {
     return type == Type::kStringUtf8;
   }
   return true;
@@ -1436,6 +1456,9 @@ void WriteNode(std::vector<uint8_t>* out, const render::SceneNode& node) {
   PutU32(out, node.background_resource_id);
   PutI32(out, node.guest_image_resource);
   PutI32(out, node.guest_background_resource);
+  for (int i = 0; i < 4; ++i) PutI32(out, node.compound_drawable_side[i]);
+  PutI32(out, node.compound_drawable_padding);
+  PutU32(out, node.compound_drawable_tint);
   PutI32(out, node.image_scale_type);
   PutI32(out, node.input_type);
   PutString(out, node.text);
@@ -1561,6 +1584,12 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
       !in.U32(&node->background_resource_id) ||
       !in.I32(&node->guest_image_resource) ||
       !in.I32(&node->guest_background_resource) ||
+      !in.I32(&node->compound_drawable_side[0]) ||
+      !in.I32(&node->compound_drawable_side[1]) ||
+      !in.I32(&node->compound_drawable_side[2]) ||
+      !in.I32(&node->compound_drawable_side[3]) ||
+      !in.I32(&node->compound_drawable_padding) ||
+      !in.U32(&node->compound_drawable_tint) ||
       !in.I32(&node->image_scale_type) || !in.I32(&node->input_type) ||
       !in.String(&node->text) || !in.F32(&node->text_size) ||
       !in.U32(&node->text_color) || !in.I32(&node->text_gravity) ||

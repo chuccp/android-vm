@@ -134,6 +134,7 @@ struct GuestVmState {
   std::map<VObject*, VObject*> view_tree_observers;
   std::set<VObject*> layout_requested_views;
   bool layout_requested = false;
+  bool draw_requested = false;
   bool window_focused = false;
   bool view_attached = false;
   std::map<VObject*, int> view_selected;

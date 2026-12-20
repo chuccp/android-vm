@@ -37,6 +37,7 @@ public class LinearLayout extends ViewGroup {
     }
 
     private int mGravity = -1;
+    private float mWeightSum = 0f;
 
     /** AOSP 同形：子项对齐（自定义容器常直接调用）。 */
     public void setGravity(int gravity) {
@@ -54,6 +55,11 @@ public class LinearLayout extends ViewGroup {
     }
 
     public void setWeightSum(float weightSum) {
+        mWeightSum = weightSum;
+    }
+
+    public float getWeightSum() {
+        return mWeightSum;
     }
 
     public void setShowDividers(int showDividers) {
@@ -155,11 +161,20 @@ public class LinearLayout extends ViewGroup {
 
         // 第二遍：weight 子项按主轴剩余空间精确下发（AOSP：剩余 = 自身主轴 - 已用）。
         if (totalWeight > 0f) {
+            // AOSP：剩余空间按父规格给出的主轴尺寸计算（heightSize/widthSize），
+            // 不是自身 wrap 后的 measuredHeight —— 根容器 match_parent 收到
+            // AT_MOST 规格且只有 0dp+weight 子项时，自身 measuredHeight 先算出 0，
+            // 若拿它当剩余空间，weight 子项永远拿不到高度（Dialog 根 LinearLayout
+            // 高度变 0）。AOSP measureVertical 用 heightSize - mTotalLength 分配。
             final int mainSize = vertical
-                    ? measuredHeight - padV : measuredWidth - padH;
+                    ? MeasureSpec.getSize(heightMeasureSpec) - padV
+                    : MeasureSpec.getSize(widthMeasureSpec) - padH;
             int remaining = Math.max(mainSize - mainUsed, 0);
             int consumed = 0;
-            float weightLeft = totalWeight;
+            // AOSP：mWeightSum（android:weightSum）> 0 时作为权重分母，
+            // 只分配对应比例，剩余空间保留（Dialog 根 weightSum=2、单子项 weight=1
+            // 时子卡片只占可用高度一半并居中）。
+            final float weightDenom = mWeightSum > 0f ? mWeightSum : totalWeight;
             for (int i = 0; i < getChildCount(); i++) {
                 View child = getChildAt(i);
                 if (child == null || child.getVisibility() == GONE) continue;
@@ -168,17 +183,38 @@ public class LinearLayout extends ViewGroup {
                 if (weight <= 0f) continue;
                 final int cw = lp.width;
                 final int ch = lp.height;
-                if ((vertical ? ch : cw) != 0) continue;  // 第一遍已按固有尺寸测过
-                final int share = weightLeft <= 0f ? 0
-                        : (int) (remaining * (weight / totalWeight));
-                weightLeft -= weight;
+                int ml = 0, mt = 0, mr = 0, mb = 0;
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                    ml = mlp.leftMargin;
+                    mt = mlp.topMargin;
+                    mr = mlp.rightMargin;
+                    mb = mlp.bottomMargin;
+                }
+                final int share = weightDenom <= 0f ? 0
+                        : (int) (remaining * (weight / weightDenom));
                 consumed += share;
-                final int childWidthSpec = vertical
-                        ? ViewGroup.getChildMeasureSpec(widthMeasureSpec, padH, cw)
-                        : MeasureSpec.makeMeasureSpec(share, MeasureSpec.EXACTLY);
-                final int childHeightSpec = vertical
-                        ? MeasureSpec.makeMeasureSpec(share, MeasureSpec.EXACTLY)
-                        : ViewGroup.getChildMeasureSpec(heightMeasureSpec, padV, ch);
+                // AOSP measureVertical/measureHorizontal 第二遍：weight 子项都按
+                // 自身已测主轴尺寸 + share 重新 EXACTLY 测量（不只是 0dp 子项）。
+                // 已固定高度的 weight 子项同样要吃掉剩余空间，否则后面的兄弟
+                // 会跟着上移、底部留大片空白（隐私弹框的正文 TextView 即
+                // height=53dp + weight=1）。
+                final boolean zeroMain = (vertical ? ch : cw) == 0;
+                final int childWidthSpec;
+                final int childHeightSpec;
+                if (vertical) {
+                    final int h = zeroMain
+                            ? share : child.getMeasuredHeight() + share;
+                    childWidthSpec = ViewGroup.getChildMeasureSpec(
+                            widthMeasureSpec, padH + ml + mr, cw);
+                    childHeightSpec = MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY);
+                } else {
+                    final int w = zeroMain
+                            ? share : child.getMeasuredWidth() + share;
+                    childWidthSpec = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY);
+                    childHeightSpec = ViewGroup.getChildMeasureSpec(
+                            heightMeasureSpec, padV + mt + mb, ch);
+                }
                 child.measure(childWidthSpec, childHeightSpec);
             }
             if (vertical) {

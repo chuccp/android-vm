@@ -30,6 +30,8 @@ public class Intent implements Cloneable, Parcelable {
     private int mFlags;
     private Bundle mExtras;
     private Uri mData;
+    private String mType;
+    private ArrayList<String> mCategories;
 
     public Intent() {
     }
@@ -76,7 +78,10 @@ public class Intent implements Cloneable, Parcelable {
             mComponentPackage = other.mComponentPackage;
             mFlags = other.mFlags;
             mData = other.mData;
+            mType = other.mType;
             mExtras = other.mExtras == null ? null : new Bundle(other.mExtras);
+            mCategories = other.mCategories == null ? null
+                    : new ArrayList<String>(other.mCategories);
         }
     }
 
@@ -104,6 +109,14 @@ public class Intent implements Cloneable, Parcelable {
 
     public Uri getData() { return mData; }
     public String getDataString() { return mData == null ? null : mData.toString(); }
+    public String getScheme() { return mData == null ? null : mData.getScheme(); }
+    public String getType() { return mType; }
+    public Intent setType(String type) { mType = type; return this; }
+    public Intent setDataAndType(Uri data, String type) {
+        mData = data;
+        mType = type;
+        return this;
+    }
     public Intent setData(Uri data) { mData = data; return this; }
 
     /**
@@ -111,8 +124,35 @@ public class Intent implements Cloneable, Parcelable {
      * category 是否真正参与解析由宿主 PackageManager 面处理。
      */
     public Intent addCategory(String category) {
+        if (category == null) {
+            return this;
+        }
+        if (mCategories == null) {
+            mCategories = new ArrayList<String>();
+        }
+        if (!mCategories.contains(category)) {
+            mCategories.add(category);
+        }
         return this;
     }
+
+    public void removeCategory(String category) {
+        if (mCategories != null) {
+            mCategories.remove(category);
+            if (mCategories.isEmpty()) {
+                mCategories = null;
+            }
+        }
+    }
+
+    public boolean hasCategory(String category) {
+        return category != null && mCategories != null && mCategories.contains(category);
+    }
+
+    public ArrayList<String> getCategories() {
+        return mCategories;
+    }
+
 
     public String getPackage() {
         return mPackage;

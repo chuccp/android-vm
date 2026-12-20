@@ -167,16 +167,40 @@ public final class Choreographer {
             }
         }
         synchronized (mCallbacks) {
+            // 只有即将到期（当前帧/下一帧）的回调才表示需要连续 VSYNC；
+            // 仅剩远期 delayed 回调时不应把帧循环钉在 60fps。
+            long horizon = System.nanoTime() + 16_000_000L;
+            boolean pendingSoon = false;
+            for (int i = 0; i < mCallbacks.size(); i++) {
+                if (mCallbacks.get(i).dueNanos <= horizon) {
+                    pendingSoon = true;
+                    break;
+                }
+            }
             scheduleHandlerFrameLocked();
-            return !mCallbacks.isEmpty();
+            return pendingSoon;
         }
     }
 
     private void scheduleHandlerFrameLocked() {
-        if (mLooper == Looper.getMainLooper()) return;
         if (mHandlerScheduled || mCallbacks.isEmpty()) return;
+        long now = System.nanoTime();
+        long delayMillis;
+        if (mLooper == Looper.getMainLooper()) {
+            // 主线程的即时回调由 VM session frame loop 驱动；只有远期
+            // delayed 回调需要通过主 Handler 在到期时唤醒 Looper。
+            long earliest = Long.MAX_VALUE;
+            for (int i = 0; i < mCallbacks.size(); i++) {
+                long due = mCallbacks.get(i).dueNanos;
+                if (due < earliest) earliest = due;
+            }
+            if (earliest <= now + 16_000_000L) return;
+            delayMillis = (earliest - now) / 1_000_000L;
+            if (delayMillis < 1L) delayMillis = 1L;
+        } else {
+            delayMillis = mFrameDelayMs < 0 ? 0 : mFrameDelayMs;
+        }
         mHandlerScheduled = true;
-        long delay = mFrameDelayMs < 0 ? 0 : mFrameDelayMs;
-        mHandler.postDelayed(mHandlerFrame, delay);
+        mHandler.postDelayed(mHandlerFrame, delayMillis);
     }
 }

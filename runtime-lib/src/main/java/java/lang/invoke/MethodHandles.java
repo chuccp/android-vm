@@ -158,6 +158,33 @@ public class MethodHandles {
 
         // ---- MethodHandle 面（marker 目标） ----
 
+        /** AOSP/JLI：把反射 Method 转成 MethodHandle（实例/静态按修饰符定 refKind）。 */
+        public MethodHandle unreflect(java.lang.reflect.Method m)
+                throws IllegalAccessException {
+            Objects.requireNonNull(m, "null method");
+            m.setAccessible(true);
+            boolean isStatic = Modifier.isStatic(m.getModifiers());
+            int refKind = isStatic ? MemberName.REF_invokeStatic
+                    : MemberName.REF_invokeVirtual;
+            if (m.getDeclaringClass().isInterface() && !isStatic) {
+                refKind = MemberName.REF_invokeInterface;
+            }
+            MethodType type = MethodType.methodType(m.getReturnType(), m.getParameterTypes());
+            MemberName mn = new MemberName(m.getDeclaringClass(), m.getName(),
+                    type.descriptorString(), refKind);
+            return new MethodHandle.Direct(mn, type);
+        }
+
+        public MethodHandle unreflectConstructor(java.lang.reflect.Constructor<?> c)
+                throws IllegalAccessException {
+            Objects.requireNonNull(c, "null constructor");
+            c.setAccessible(true);
+            MethodType type = MethodType.methodType(c.getDeclaringClass(), c.getParameterTypes());
+            MemberName mn = new MemberName(c.getDeclaringClass(), "<init>",
+                    type.descriptorString(), MemberName.REF_newInvokeSpecial);
+            return new MethodHandle.Direct(mn, type);
+        }
+
         public MethodHandle findVirtual(Class<?> refc, String name, MethodType type)
                 throws NoSuchMethodException, IllegalAccessException {
             return FindMethod(refc, name, type, MemberName.REF_invokeVirtual);

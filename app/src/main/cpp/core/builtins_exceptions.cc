@@ -36,6 +36,9 @@
 #include <poll.h>
 #include <arpa/inet.h>
 
+#include <android/log.h>
+#include <sys/system_properties.h>
+
 #include "core/exception.h"
 
 #include "core/class_linker.h"
@@ -57,10 +60,35 @@ using namespace object_access;
 // ---- Throwable 构造器/消息面（detailMessage 布局，docs 02 章 6.2）----
 
 // 抛出面栈捕获（fillInStackTrace 语义；实现见本文件后部「Throwable 抛出面」节）
+
+namespace {
+void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
+#if defined(__ANDROID__)
+  std::string message;
+  if (msg_obj != nullptr && msg_obj->klass != nullptr) {
+    VString* vs = reinterpret_cast<VString*>(msg_obj);
+    // 仅转换长度合理且看起来像 VString 的对象，避免非 String 参数误读。
+    if (vs->length >= 0 && vs->length < 4096) {
+      for (int i = 0; i < vs->length && message.size() < 160; ++i) {
+        uint16_t c = static_cast<uint16_t>(vs->chars()[i]);
+        message.push_back(c < 128 ? static_cast<char>(c) : '?');
+      }
+    }
+  }
+  __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s",
+                      self != nullptr && self->klass != nullptr
+                          ? self->klass->descriptor.c_str()
+                          : "?",
+                      message.c_str());
+#endif
+}
+}  // namespace
+
 void ThrowableCaptureStack(VMState& state, VObject* self);
 
 Value ThrowableInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n;
+  DiagThrowableCtor(self, nullptr);
   // OpenJDK：<init> 链隐式 fillInStackTrace（栈快照捕获）
   ThrowableCaptureStack(state, self);
   (void)ok;
@@ -69,6 +97,7 @@ Value ThrowableInit(VMState& state, VObject* self, const Value* args, size_t n, 
 
 Value ThrowableInitMsg(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   // java.lang.Throwable.<init>(String)：detailMessage = message（可空）
+  DiagThrowableCtor(self, (n >= 1 && args[0].ref != nullptr) ? args[0].ref : nullptr);
   ThrowableCaptureStack(state, self);
   VField* f = FindDetailMessage(self->klass);
   if (f != nullptr) {
@@ -91,6 +120,7 @@ VField* FindCauseField(VClass* k) {
 
 }  // namespace
 Value ThrowableInitCause(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  DiagThrowableCtor(self, nullptr);
   // java.lang.Throwable.<init>(Throwable)：cause = t、detailMessage = t.toString()
   // （AOSP/Java 口径：message 缺省为 cause 的字符串形——被包装异常诊断可见根因）
   (void)ok;
@@ -192,6 +222,7 @@ Value AssertionErrorInitObject(VMState& state, VObject* self, const Value* args,
 
 Value ThrowableInitMsgCause(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok) {
+  DiagThrowableCtor(self, (n >= 1 && args[0].ref != nullptr) ? args[0].ref : nullptr);
   // <init>(String, Throwable)：detailMessage = msg、cause = t（lib 异常壳构造链落点）
   ThrowableCaptureStack(state, self);
   VField* f = FindDetailMessage(self->klass);
@@ -343,6 +374,23 @@ VObject* MakeStackTraceElement(VMState& state, VClass* ste_cls, const std::strin
 
 void ThrowableCaptureStack(VMState& state, VObject* self) {
   if (self == nullptr || self->klass == nullptr) return;
+#if defined(__ANDROID__)
+  {
+    char dbgv[8] = {0};
+    if (__system_property_get("debug.dexvm.throwstack", dbgv) > 0 && dbgv[0] == '1') {
+      int nfr = 0;
+      for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend() && nfr < 14; ++it, ++nfr) {
+        const Frame* ff = *it;
+        if (ff == nullptr || ff->method == nullptr) continue;
+        const VMethod* fm = ff->method;
+        __android_log_print(ANDROID_LOG_WARN, "DexVmThrowStack", "[%d] %s.%s pc=%u", nfr,
+                            fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
+                            fm->name.c_str(), ff->dex_pc);
+      }
+      __android_log_print(ANDROID_LOG_WARN, "DexVmThrowStack", "--- end throwable=%s", self->klass->descriptor.c_str());
+    }
+  }
+#endif
   VClass* arr_k = state.linker->FindClass("[Ljava/lang/StackTraceElement;");
   VClass* ste_cls = state.linker->FindClass("Ljava/lang/StackTraceElement;");
   if (arr_k == nullptr || ste_cls == nullptr) {
@@ -392,6 +440,16 @@ Value ThrowableGetStackTrace(VMState& state, VObject* self, const Value* args, s
   VArray* stored = reinterpret_cast<VArray*>(
       GetRefSlot(self, self->klass != nullptr ? self->klass : arr_k, "stackTrace"));
   int32_t len = stored != nullptr ? stored->length : 0;
+  if (stored != nullptr &&
+      (!state.heap->IsHeapPointer(stored) || len < 0 || len > (1 << 20))) {
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmThrowable",
+                        "bad stackTrace self=%p klass=%s stored=%p isheap=%d len=%d",
+                        (void*)self,
+                        self->klass != nullptr ? self->klass->descriptor.c_str() : "?",
+                        (void*)stored, (int)state.heap->IsHeapPointer(stored), (int)len);
+    stored = nullptr;
+    len = 0;
+  }
   VArray* copy = state.linker->AllocArray(arr_k, len);  // OpenJDK：返回克隆
   if (copy == nullptr) {
     ThrowOOM(state, "getStackTrace");
@@ -578,6 +636,12 @@ bool ThrowablePrintBody(VMState& state, VObject* self, VObject* target,
     }
   }
   // 因果链（防 initCause 环）
+  if (self == nullptr || self->klass == nullptr ||
+      !state.heap->IsHeapPointer(self)) {
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmThrowable",
+                        "bad throwable self=%p", (void*)self);
+    if (self == nullptr) return false;
+  }
   VObject* cause = reinterpret_cast<VObject*>(GetRefSlot(self, self->klass, "cause"));
   if (cause != nullptr && cause != self) {
     for (VObject* s : *seen) {

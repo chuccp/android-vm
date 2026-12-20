@@ -8,6 +8,19 @@ public interface WindowManager extends ViewManager {
 
     void removeViewImmediate(View view);
 
+    /** AOSP API 30 公开面：当前窗口的度量信息。 */
+    default WindowMetrics getCurrentWindowMetrics() {
+        Display d = getDefaultDisplay();
+        int w = d != null ? d.getWidth() : 0;
+        int h = d != null ? d.getHeight() : 0;
+        return new WindowMetrics(new android.graphics.Rect(0, 0, w, h),
+                new WindowInsets(), d != null ? d.getResourcesDensity() : 1.0f);
+    }
+
+    default WindowMetrics getMaximumWindowMetrics() {
+        return getCurrentWindowMetrics();
+    }
+
     class LayoutParams extends ViewGroup.LayoutParams {
         public static final int FIRST_APPLICATION_WINDOW = 1;
         public static final int LAST_APPLICATION_WINDOW = 99;
@@ -194,5 +207,10 @@ public interface WindowManager extends ViewManager {
         public String debug(String prefix) {
             return prefix + "WindowManager.LayoutParams";
         }
+    }
+
+    class BadTokenException extends RuntimeException {
+        public BadTokenException() {}
+        public BadTokenException(String name) { super(name); }
     }
 }

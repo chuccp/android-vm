@@ -99,7 +99,44 @@ public final class Debug {
         public int getTotalSharedClean() { return totalSharedClean; }
         public int getTotalSwappablePss() { return totalSwappablePss; }
         public String getMemoryStats(int[] stat) { return null; }
-        public boolean getMemoryStat(String name, java.util.Map<String, String> stats) { return false; }
+
+        /** AOSP API 23+：内存分类统计映射；未采集字段按 0 投影。 */
+        public java.util.Map<String, String> getMemoryStats() {
+            java.util.Map<String, String> map = new java.util.HashMap<>();
+            map.put("pss", String.valueOf(totalPss));
+            map.put("uss", String.valueOf(getTotalUss()));
+            map.put("swappable-pss", String.valueOf(totalSwappablePss));
+            map.put("private-dirty", String.valueOf(totalPrivateDirty));
+            map.put("private-clean", String.valueOf(totalPrivateClean));
+            map.put("shared-dirty", String.valueOf(totalSharedDirty));
+            map.put("shared-clean", String.valueOf(totalSharedClean));
+            map.put("swapped-out", String.valueOf(totalSwappedOut));
+            map.put("swapped-out-pss", String.valueOf(totalSwappedOutPss));
+            map.put("native-pss", String.valueOf(nativePss));
+            map.put("native-private-dirty", String.valueOf(nativePrivateDirty));
+            map.put("native-private-clean", String.valueOf(nativePrivateClean));
+            map.put("native-shared-dirty", String.valueOf(nativeSharedDirty));
+            map.put("native-shared-clean", String.valueOf(nativeSharedClean));
+            map.put("runtime-pss", String.valueOf(dalvikPss));
+            map.put("runtime-private-dirty", String.valueOf(dalvikPrivateDirty));
+            map.put("runtime-private-clean", String.valueOf(dalvikPrivateClean));
+            map.put("runtime-shared-dirty", String.valueOf(dalvikSharedDirty));
+            map.put("runtime-shared-clean", String.valueOf(dalvikSharedClean));
+            return map;
+        }
+
+        public String getMemoryStat(String name) {
+            if (name == null) return null;
+            return getMemoryStats().get(name);
+        }
+
+        public boolean getMemoryStat(String name, java.util.Map<String, String> stats) {
+            if (name == null || stats == null) return false;
+            String value = getMemoryStats().get(name);
+            if (value == null) return false;
+            stats.put(name, value);
+            return true;
+        }
         public void setRunTime(long uptime, long elapsedRealtime) {}
         public void writeToParcel(android.os.Parcel dest, int flags) {
             dest.writeInt(dalvikPss);

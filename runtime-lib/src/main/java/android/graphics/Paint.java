@@ -647,25 +647,61 @@ public class Paint {
         getTextBounds(new String(text, index, count), 0, count, bounds);
     }
 
-    public float[] getTextWidths(String text, float[] widths) {
+    public int getTextWidths(String text, float[] widths) {
         return getTextWidths(text, 0, text == null ? 0 : text.length(), widths);
     }
 
-    public float[] getTextWidths(String text, int start, int end, float[] widths) {
-        if (text == null) return new float[0];
-        int n = Math.max(0, end - start);
-        if (widths == null || widths.length < n) {
-            widths = new float[n];
-        }
-        int cell = 8 * gridScale();
-        for (int i = 0; i < n; i++) {
-            widths[i] = text.charAt(start + i) == '\n' ? 0 : cell;
-        }
-        return widths;
+    public int getTextWidths(String text, int start, int end, float[] widths) {
+        return getTextWidths((CharSequence) text, start, end, widths);
     }
 
-    public float[] getTextWidths(CharSequence text, int start, int end, float[] widths) {
-        return getTextWidths(text.toString(), start, end, widths);
+    /**
+     * 逐字符前进宽度（AOSP Paint.getTextWidths）：优先宿主字体真实测量，
+     * 桥不可用时回落网格口径。调用方（如单行标题截断）依赖它与
+     * measureText 同口径，否则会多截/少截字符造成换行裁切。
+     */
+    public int getTextWidths(CharSequence text, int start, int end, float[] widths) {
+        if (text == null) return 0;
+        if (start < 0) start = 0;
+        if (end > text.length()) end = text.length();
+        int n = Math.max(0, end - start);
+        boolean host = VmHostFonts.available();
+        int cell = 8 * gridScale();
+        int i = 0;
+        while (i < n) {
+            char c = text.charAt(start + i);
+            if (c == '\n') {
+                if (widths != null && i < widths.length) widths[i] = 0f;
+                i++;
+                continue;
+            }
+            int step = 1;
+            if (Character.isHighSurrogate(c) && i + 1 < n
+                    && Character.isLowSurrogate(text.charAt(start + i + 1))) {
+                step = 2;
+            }
+            float w;
+            if (host) {
+                w = VmHostFonts.measureText(fontHandle(),
+                        text.subSequence(start + i, start + i + step).toString(),
+                        this.mTextSize);
+                w = w >= 0f ? w * this.mTextScaleX : cell;
+            } else {
+                w = cell * this.mTextScaleX;
+            }
+            if (widths != null) {
+                if (i < widths.length) widths[i] = w;
+                if (step == 2 && i + 1 < widths.length) widths[i + 1] = 0f;
+            }
+            i += step;
+        }
+        return n;
+    }
+
+    public int getTextWidths(char[] text, int index, int count, float[] widths) {
+        if (text == null) return 0;
+        int n = Math.max(0, count);
+        return getTextWidths(new String(text, index, Math.min(count, text.length - index)), 0, n, widths);
     }
 
     /** 断字：在宽度内可容纳字符数（网格口径；measuredWidth 可空）。 */

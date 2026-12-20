@@ -54,8 +54,7 @@ public class ParseUtil {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
             || (c >= '0' && c <= '9') || "-_.!~*'()".indexOf(c) >= 0
             || c == '/' || c == ':' || c == '@' || c == '&' || c == '='
-            || c == '+' || c == '$' || c == ',' || c == ';' || c == '?'
-            || c == '#' || c == '%';
+            || c == '+' || c == '$' || c == ',' || c == ';' || c == '?';
     }
 
     public static String encodePath(String path) {
@@ -72,6 +71,8 @@ public class ParseUtil {
                 sb.append(c);
             } else if (c == ' ') {
                 sb.append("%20");
+            } else if (c == '%') {
+                sb.append("%25");
             } else {
                 byte[] bytes = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
                 for (byte b : bytes) {

@@ -224,7 +224,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     }
     return finish(set_result(handle));
   }
-  if (name == "readdir") {
+  if (name == "readdir" || name == "readdir64") {
     GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
     if (directory == nullptr) {
       set_syscall_error(EBADF);
@@ -271,6 +271,28 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       return finish(set_result(0));
     }
     return finish(set_result(directory->entry_buffer));
+  }
+  if (name == "dirfd") {
+    GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
+    if (directory == nullptr) {
+      set_syscall_error(EBADF);
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    if (directory->stream == nullptr) {
+      set_syscall_error(ENOTSUP);
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    if (directory->guest_fd < 0) {
+      const int host_fd = ::dirfd(directory->stream);
+      const int duplicate = host_fd >= 0 ? ::dup(host_fd) : -1;
+      if (duplicate < 0) {
+        set_syscall_error(errno == 0 ? EBADF : errno);
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      }
+      directory->guest_fd = static_cast<int>(
+          syscalls_->RegisterGuestFd(duplicate, true, "", 0));
+    }
+    return finish(set_result(static_cast<uint64_t>(directory->guest_fd)));
   }
   if (name == "readdir_r") {
     GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));

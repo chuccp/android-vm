@@ -26,4 +26,7 @@ final class VmTls {
 
     /** 关闭宿主连接（释放宿主 SSLSocket）。 */
     static native void close(long handle);
+
+    /** 宿主系统信任锚投影（cert=/cert_san= 行编码，X509TrustManager.acceptedIssuers 语义）。 */
+    static native String trustAnchors();
 }

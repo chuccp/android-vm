@@ -5,6 +5,7 @@
 namespace dexvm::runtime {
 
 Value ResGetConfiguration(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ResInitWithConfig(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 VObject* AllocResources(VMState& state, const std::string& apk_path, const std::string& package_name);
 Value ResGetColor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThemeSetTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

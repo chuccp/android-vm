@@ -8,6 +8,7 @@ namespace dexvm::runtime {
 enum class SkiaPathRequestOp : int {
   kBoolean = 1,
   kRasterize = 2,
+  kDecodeImage = 3,
 };
 
 struct SkiaShaderSpec {
@@ -46,6 +47,14 @@ bool RequestSkiaPathRaster(const std::vector<float>& path, int fill_type,
                            bool anti_alias, std::vector<int32_t>* pixels,
                            const SkiaShaderSpec* shader = nullptr,
                            int timeout_ms = 5000);
+
+// Decode image bytes with the host platform codecs (android.graphics.
+// BitmapFactory: HEIF/HEIC/AVIF/WebP/PNG/JPEG...). Used as a generic fallback
+// when NDK AImageDecoder does not support a format present on the host.
+bool RequestHostImageDecode(const std::vector<uint8_t>& data, int sample,
+                            bool just_bounds, int* out_width, int* out_height,
+                            std::vector<int32_t>* out_pixels,
+                            int timeout_ms = 8000);
 
 uint64_t HostSkiaPathNextRequest();
 std::vector<uint8_t> HostSkiaPathRequestBytes(uint64_t id);

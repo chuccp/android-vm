@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <limits>
 
 namespace dexvm::nativevm {
 namespace {
@@ -120,6 +121,10 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   for (const BinaryLongDouble& entry : kBinaryLongDouble) {
     visitor(entry.name);
   }
+  visitor("modf");
+  visitor("modff");
+  visitor("frexp");
+  visitor("frexpf");
   visitor("ilogbf");
   visitor("fma");
   visitor("fmaf");
@@ -131,6 +136,16 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   visitor("lrintf");
   visitor("llrint");
   visitor("llrintf");
+  // C11 <fenv.h> 常用浮点环境接口（AArch64 bionic ABI）。React Native/Fabric
+  // 及其依赖会引用这些符号；当前 VM 不维护 guest 浮点环境状态，按默认
+  // round-to-nearest、无异常状态实现。
+  visitor("feclearexcept");
+  visitor("feraiseexcept");
+  visitor("fetestexcept");
+  visitor("fegetround");
+  visitor("fesetround");
+  visitor("nan");
+  visitor("nanf");
 }
 
 bool IsGuestMathSymbol(const std::string& name) {
@@ -143,6 +158,15 @@ bool IsGuestMathSymbol(const std::string& name) {
 
 bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
                            std::string* error) {
+  (void)error;
+  if (name == "nan") {
+    cpu.SetDoubleReturn(std::numeric_limits<double>::quiet_NaN());
+    return true;
+  }
+  if (name == "nanf") {
+    cpu.SetFloatReturn(std::numeric_limits<float>::quiet_NaN());
+    return true;
+  }
   for (const UnaryDouble& entry : kUnaryDouble) {
     if (name == entry.name) {
       cpu.SetDoubleReturn(entry.function(cpu.ReadDouble(0)));
@@ -221,6 +245,22 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
   }
   if (name == "lrintf" || name == "llrintf") {
     cpu.SetReturnValue(static_cast<uint64_t>(::llrintf(cpu.ReadFloat(0))));
+    return true;
+  }
+  if (name == "feclearexcept" || name == "feraiseexcept") {
+    cpu.SetReturnValue(0);
+    return true;
+  }
+  if (name == "fetestexcept") {
+    cpu.SetReturnValue(0);
+    return true;
+  }
+  if (name == "fegetround") {
+    cpu.SetReturnValue(0);  // FE_TONEAREST
+    return true;
+  }
+  if (name == "fesetround") {
+    cpu.SetReturnValue(0);
     return true;
   }
   if (error != nullptr) *error = "nativevm: unsupported Guest math symbol";

@@ -102,9 +102,6 @@ inline uint64_t A64JitLastUnsupportedPc() {
   return A64JitUnsupportedPcStorage().load(std::memory_order_relaxed);
 }
 std::string A64JitFallbackTopString();
-void RecordNativeBlockTrace(uint64_t entry_pc, uint64_t exit_pc,
-                            uint32_t terminator);
-std::string NativeBlockTraceString();
 inline uint32_t A64JitLastUnsupportedInstruction() {
   return A64JitUnsupportedInstructionStorage().load(std::memory_order_relaxed);
 }
@@ -147,6 +144,9 @@ struct A64JitBlockMeta {
   const NativeInstructionLocation* instructions = nullptr;
   size_t instruction_count = 0;
   uint64_t block_pc = 0;
+  // Host register holding guest x18 while this block executes; -1 when the
+  // block never touches guest x18 and host x18 stays the JIT frame pointer.
+  int guest_x18_host_reg = -1;
 };
 
 
@@ -176,6 +176,16 @@ public:
                      uint64_t max_steps = 1000000) {
     return Call(guest_pc, arguments.begin(), arguments.size(), max_steps);
   }
+  // AAPCS64/JNI typed call：gp 写入 x0..x7，fp 写入 v0..v7（原始位型），
+  // 超出寄存器的 GP/FP 参数按声明顺序依次放入 stack（每槽 8 字节）。
+  A64CallResult CallTyped(uint64_t guest_pc, const uint64_t *gp, size_t gp_count,
+                          const uint64_t *fp, size_t fp_count,
+                          const uint64_t *stack_arguments, size_t stack_count,
+                          uint64_t max_steps = 1000000);
+  A64CallResult CallTypedNested(uint64_t guest_pc, const uint64_t *gp, size_t gp_count,
+                                const uint64_t *fp, size_t fp_count,
+                                const uint64_t *stack_arguments, size_t stack_count,
+                                uint64_t max_steps = 1000000);
   A64CallResult CallNested(uint64_t guest_pc,
                            const std::vector<uint64_t> &arguments,
                            uint64_t max_steps = 1000000);

@@ -101,6 +101,7 @@ int EmitGuestLog(int priority, const std::string &tag,
 struct NativeRuntime::GuestDirectoryState {
   DIR *stream = nullptr;
   uint64_t entry_buffer = 0;
+  int guest_fd = -1;
   std::vector<std::string> virtual_names;
   size_t virtual_index = 0;
 
@@ -204,9 +205,12 @@ struct NativeRuntime::ExternalCallContext {
     return set_result(UINT64_MAX);
   }
   bool raise_guest_abort() {
-    if (signals_ != nullptr && current_thread != nullptr &&
-        !signals_->Deliver(6, current_thread, cpu, error)) {
-      return false;
+    // abort() 语义：投递 SIGABRT；即使 guest 处理器返回或自身再次崩溃，
+    // abort 也不能返回调用方，直接终止当前 guest 线程而不是把错误冒泡成
+    // 宿主侧的 external call 失败。
+    if (signals_ != nullptr && current_thread != nullptr) {
+      std::string ignored;
+      signals_->Deliver(6, current_thread, cpu, &ignored);
     }
     cpu.RequestThreadExit(128 + 6);
     return true;

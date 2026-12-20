@@ -2,6 +2,8 @@ package com.dexvm.host.platform;
 
 import com.dexvm.host.NativeBridge;
 
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 
@@ -31,6 +33,7 @@ public final class FontBridge {
     static final int OP_RESTYLE = 3;
     static final int OP_MEASURE_TEXT = 4;
     static final int OP_FONT_METRICS = 5;
+    static final int OP_DRAW_TEXT = 6;
 
     private static final Map<Long, Typeface> TYPEFACES = new HashMap<>();
 
@@ -119,6 +122,10 @@ public final class FontBridge {
                         metrics = new int[5];
                         metricsOk = fontMetrics(base, size, metrics);
                         break;
+                    case OP_DRAW_TEXT: {
+                        drawTextToBitmap(id, base, size);
+                        continue;
+                    }
                     default:
                         break;
                 }
@@ -180,6 +187,41 @@ public final class FontBridge {
             return PAINTS.get().prepare(handle, sizePx).measureText(text);
         } catch (Throwable t) {
             return -1f;
+        }
+    }
+
+    /** Canvas(Bitmap).drawText：用宿主真字体把文本光栅化进透明位图并回传像素。 */
+    private static void drawTextToBitmap(long id, long base, float sizePx) {
+        int width = Math.max(0, NativeBridge.nativeFontWidth(id));
+        int height = Math.max(0, NativeBridge.nativeFontHeight(id));
+        int[] pixels = null;
+        if (width > 0 && height > 0 && width <= 4096 && height <= 4096
+                && (long) width * height <= 4L * 1024 * 1024) {
+            try {
+                Bitmap bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                Paint p = PAINTS.get().prepare(base, sizePx);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(NativeBridge.nativeFontColor(id));
+                float scaleX = NativeBridge.nativeFontScaleX(id);
+                p.setTextScaleX(scaleX > 0f ? scaleX : 1f);
+                int align = NativeBridge.nativeFontAlign(id);
+                p.setTextAlign(align == 1 ? Paint.Align.CENTER
+                        : align == 2 ? Paint.Align.RIGHT : Paint.Align.LEFT);
+                String text = NativeBridge.nativeFontText(id);
+                canvas.drawText(text, NativeBridge.nativeFontX(id),
+                        NativeBridge.nativeFontY(id), p);
+                pixels = new int[width * height];
+                bmp.getPixels(pixels, 0, width, 0, 0, width, height);
+                bmp.recycle();
+            } catch (Throwable t) {
+                pixels = null;
+            }
+        }
+        try {
+            NativeBridge.nativeFontCompletePixels(id, pixels, width, height);
+        } catch (Throwable t) {
+            // worker 退出语义：native 端已释放则会忽略未知 id。
         }
     }
 

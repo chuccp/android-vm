@@ -17,6 +17,9 @@
 //   - Thread.allThreads 静态数组经类静态根覆盖（挂起 task 的 Thread peer 保活）。
 // SoftReference 清除语义后置（无 ReferenceProcessor，docs 02 章 6.10）。
 #include "core/gc.h"
+#include <android/log.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <pthread.h>
 
@@ -34,6 +37,7 @@
 #include "guest_jni/jni_env.h"
 #include "core/execution_context.h"
 #include "core/interpreter.h"
+#include "core/builtins_api/thread.h"
 #include "core/vm_types.h"
 #include "memory/heap.h"
 
@@ -74,17 +78,78 @@ namespace {
 // 一律走 *Locked 接口，不得调用取锁的公共接口（§8.1）。
 struct Marker {
   mem::Heap* heap;
-  std::unordered_set<void*> class_set;  // VClass 对象集合（判别类对象）
-  std::unordered_set<void*> marked;
-  std::vector<ObjHeader*> worklist;
+  std::unordered_set<void*> class_set;  // VClass 对象集合（判别类对象；null klass 兜底）
+  ObjHeader* class_class = nullptr;     // Ljava/lang/Class; 镜像类（O(1) 判别）
+  // 标记集合使用开放寻址线性探测（与 ART mark bitmap 同量级：每对象 O(1)
+  // 位图/槽访问，零逐节点 malloc）。旧实现用 std::unordered_set<void*>：
+  // 每轮 GC 为几十万对象逐个分配/释放哈希节点（scudo 热点），启动 26 轮 GC
+  // 额外产生数百万次小分配。
+  std::vector<void*> mark_slots;
+  size_t mark_count = 0;
+  std::vector<ObjHeader*> worklist;  // 同时保存全部已标对象，传递闭包后即 live 列表
+
+  static inline size_t HashPtr(const void* p) {
+    uint64_t x = reinterpret_cast<uintptr_t>(p) >> 4;
+    x *= 0x9E3779B97F4A7C15ull;
+    return static_cast<size_t>(x ^ (x >> 32));
+  }
+
+  void InitTables(size_t expected) {
+    size_t cap = 1024;
+    while (cap < expected * 2 + 16) cap <<= 1;
+    mark_slots.assign(cap, nullptr);
+    mark_count = 0;
+    worklist.clear();
+    worklist.reserve(expected + 1024);
+    class_set.reserve(expected / 16 + 1024);
+  }
+
+  void GrowMarkSlots() {
+    const size_t cap = mark_slots.size() * 2;
+    std::vector<void*> next(cap, nullptr);
+    const size_t mask = cap - 1;
+    for (void* p : mark_slots) {
+      if (p == nullptr) continue;
+      size_t i = HashPtr(p) & mask;
+      while (next[i] != nullptr) i = (i + 1) & mask;
+      next[i] = p;
+    }
+    mark_slots.swap(next);
+  }
+
+  bool MarkSetInsert(void* p) {
+    if ((mark_count + 1) * 10 >= mark_slots.size() * 7) GrowMarkSlots();
+    const size_t mask = mark_slots.size() - 1;
+    size_t i = HashPtr(p) & mask;
+    for (;;) {
+      void* cur = mark_slots[i];
+      if (cur == nullptr) {
+        mark_slots[i] = p;
+        mark_count++;
+        return true;
+      }
+      if (cur == p) return false;
+      i = (i + 1) & mask;
+    }
+  }
 
   void Mark(ObjHeader* obj) {
-    if (obj == nullptr || marked.count(obj) || !heap->IsHeapStartLocked(obj)) return;
-    marked.insert(obj);
+    if (obj == nullptr) return;
+    // 廉价位图判别在前：保守栈扫描的绝大多数 word 不是堆对象起点，
+    // 避免对每个字做哈希与 alloc_table_ 探测。
+    if (!heap->IsHeapStartLockedFast(obj)) return;
+    if (!MarkSetInsert(obj)) return;
     worklist.push_back(obj);
   }
 
-  bool IsClass(const ObjHeader* obj) const { return class_set.count(const_cast<ObjHeader*>(obj)); }
+  bool IsClass(const ObjHeader* obj) const {
+    // 快速路径：VClass 对象（含 Class 自身）klass 槽均指向 class_class。
+    // 普通实例的 klass 不可能是 class_class；仅极少数 klass 尚未挂载的
+    // 类对象走 class_set 哈希兜底。
+    if (class_class != nullptr && obj->klass == class_class) return true;
+    if (obj->klass != nullptr) return false;
+    return class_set.count(const_cast<ObjHeader*>(obj)) != 0;
+  }
 
   void MarkClass(VClass* k) {
     Mark(reinterpret_cast<ObjHeader*>(k));
@@ -110,6 +175,21 @@ struct Marker {
     VClass* k = obj->klass;
     Mark(reinterpret_cast<ObjHeader*>(k));
     if (k == nullptr) return;
+    if (class_set.count(k) == 0) {
+      uint64_t w[6] = {0};
+      std::memcpy(w, obj, sizeof(w));
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmGcBadClass",
+                          "obj=%p k=%p obj_size=%zu k_size=%zu kw0=%p kw1=%p "
+                          "w0=%p w1=%p w2=%p w3=%p w4=%p w5=%p",
+                          obj, k, heap->AllocationSizeLocked(obj),
+                          heap->AllocationSizeLocked(k),
+                          k ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(k)) : nullptr,
+                          k ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(k) + 8)) : nullptr,
+                          reinterpret_cast<void*>(w[0]), reinterpret_cast<void*>(w[1]),
+                          reinterpret_cast<void*>(w[2]), reinterpret_cast<void*>(w[3]),
+                          reinterpret_cast<void*>(w[4]), reinterpret_cast<void*>(w[5]));
+      return;
+    }
     if (k->is_array) {
       if (k->component_type != nullptr &&
           (k->component_type->descriptor[0] == 'L' || k->component_type->descriptor[0] == '[')) {
@@ -129,15 +209,26 @@ struct Marker {
     // （CheckRef "dirty reference"，位型=reclaimed-block 死对象槽形态）。
     // Referent 语义不变：docs 口径「referent 视为强引用（GC 不清扫）」，
     // Reference.referent 随继承链一并强标（与 RefGet/RefClear intrinsic 一致）。
-    VObject* vobj = reinterpret_cast<VObject*>(obj);
-    for (VClass* c = k; c != nullptr; c = c->super_class) {
-      for (auto& f : c->instance_fields) {
-        if (f.is_static) continue;
-        const std::string& t = f.type_descriptor;
-        if (!t.empty() && (t[0] == 'L' || t[0] == '[')) {
-          Mark(*reinterpret_cast<ObjHeader**>(vobj->field_data() + f.offset));
+    // 引用槽偏移按类缓存一次：首次标记沿 super_class 链预计算，
+    // 后续对象直接按偏移表扫描（对齐 ART 每类引用映射，避免每次
+    // 遍历字段表并做字段类型字符串判别）。
+    if (!k->gc_ref_offsets_ready) {
+      k->gc_ref_offsets_ready = true;
+      k->gc_ref_field_offsets.clear();
+      for (VClass* c = k; c != nullptr; c = c->super_class) {
+        for (auto& f : c->instance_fields) {
+          if (f.is_static) continue;
+          const std::string& t = f.type_descriptor;
+          if (!t.empty() && (t[0] == 'L' || t[0] == '[')) {
+            k->gc_ref_field_offsets.push_back(
+                static_cast<uint32_t>(sizeof(ObjHeader) + f.offset));
+          }
         }
       }
+    }
+    uint8_t* base = reinterpret_cast<uint8_t*>(obj);
+    for (uint32_t off : k->gc_ref_field_offsets) {
+      Mark(*reinterpret_cast<ObjHeader**>(base + off));
     }
   }
 };
@@ -147,7 +238,15 @@ struct Marker {
 // VM 级注册表（§7.3）：不再是 thread_local —— GC owner 必须枚举全部 Carrier
 // 安装的外部根访问器；只看本线程那一份会漏标其他 M 持有的桥接引用。
 std::mutex g_external_root_mu;
-std::vector<std::pair<ExternalRootVisitorFn, void*>> g_external_root_visitors;
+struct ExternalRootEntry {
+  ExternalRootVisitorFn fn = nullptr;
+  void* ctx = nullptr;
+  void* heap = nullptr;  // nullptr = 旧单会话/测试口径（参与任意堆 GC）
+};
+std::vector<ExternalRootEntry> g_external_root_visitors;
+// 全局 GC 串行锁：STW 标志/屏障是进程级，多会话堆共存时同一时刻只允许一个
+// CollectGarbage 走 Mark/Sweep；另一会话的 GC 请求排队等待。
+std::mutex g_gc_serial_mu;
 
 void MarkExternalRoot(void* mark_ctx, void* obj) {
   static_cast<Marker*>(mark_ctx)->Mark(reinterpret_cast<ObjHeader*>(obj));
@@ -200,17 +299,41 @@ thread_local std::vector<ReadableVma> g_readable_vmas;
 void LoadReadableVmas() {
   g_readable_vmas.clear();
 #if !defined(__APPLE__)
-  std::FILE* f = std::fopen("/proc/self/maps", "r");
-  if (f == nullptr) return;
-  char line[320];
-  while (std::fgets(line, sizeof(line), f) != nullptr) {
+  // 直接 read(2) 读 /proc/self/maps：GC 期间 fd 可能紧张，stdio fopen 失败会
+  // 留下空表并让 ScanRangeWords 退回不裁剪的原样扫描（读到 guard/空洞页会
+  // SIGSEGV_MAPERR）。失败时保留空表即可，但 ScanRangeWords 必须跳过而不是裸扫。
+  int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  std::string data;
+  char buf[8192];
+  ssize_t n = 0;
+  while ((n = ::read(fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
+  ::close(fd);
+  size_t pos = 0;
+  while (pos < data.size()) {
+    size_t eol = data.find('\n', pos);
+    if (eol == std::string::npos) eol = data.size();
     unsigned long long lo = 0, hi = 0;
     char perm[8] = {};
-    if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) == 3 && perm[0] == 'r') {
+    if (std::sscanf(data.c_str() + pos, "%llx-%llx %7s", &lo, &hi, perm) == 3 &&
+        perm[0] == 'r') {
       g_readable_vmas.push_back({static_cast<uintptr_t>(lo), static_cast<uintptr_t>(hi)});
     }
+    pos = eol + 1;
   }
-  std::fclose(f);
+#endif
+}
+
+// 当前精确 SP（aarch64）；保守扫描从函数帧最底部开始，确保序言保存的
+// callee-saved 寄存器（可能位于局部变量 &marker 以下）也被覆盖。
+uintptr_t CurrentStackPointerForScan() {
+#if defined(__aarch64__)
+  uintptr_t sp = 0;
+  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  return sp;
+#else
+  volatile char anchor = 0;
+  return reinterpret_cast<uintptr_t>(&anchor);
 #endif
 }
 
@@ -229,7 +352,10 @@ void ScanRangeWords(const void* base, size_t bytes, Marker& m) {
   uintptr_t lo = reinterpret_cast<uintptr_t>(base);
   uintptr_t hi = lo + bytes;
   if (g_readable_vmas.empty()) {
+#if defined(__APPLE__)
     ScanWordsIn(base, reinterpret_cast<const void*>(hi), m);
+#endif
+    // Android/Linux：ms 表不可用时宁可少扫（漏标风险）也不跨 guard/空洞页裸读。
     return;
   }
   for (const ReadableVma& v : g_readable_vmas) {
@@ -312,8 +438,9 @@ struct GcInProgressGuard {
 void MarkJniStrongRoot(void* ctx, void* obj);
 
 void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
-  auto* guest = static_cast<runtime::GuestVmState*>(ctx);
-  if (guest == nullptr) return;
+  auto* state = static_cast<runtime::VMState*>(ctx);
+  if (state == nullptr) return;
+  auto* guest = &state->guest;
   for (const auto& [view, entry] : guest->click_entries) {
     (void)view;
     if (entry.listener != nullptr) mark(mark_ctx, entry.listener);
@@ -341,7 +468,7 @@ void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
       if (binding.intent != nullptr) mark(mark_ctx, binding.intent);
     }
   }
-  dexvm::jni::VisitJniStrongRoots(&MarkJniStrongRoot, mark_ctx);
+  dexvm::jni::VisitJniStrongRootsForState(state, &MarkJniStrongRoot, mark_ctx);
 }
 
 void MarkJniStrongRoot(void* ctx, void* obj) {
@@ -352,13 +479,31 @@ void MarkJniStrongRoot(void* ctx, void* obj) {
 
 void GcAttach(VMState& state) {
   if (state.heap == nullptr) return;
-  ResetExternalRootVisitors();
-  AddExternalRootVisitor(&MarkGuestVmStateRoots, &state.guest);
+  // 清理同一 Heap 地址可能残留的旧会话 visitor（栈上 Heap 地址复用安全），
+  // 不清其他常驻 AppProcess 的 visitor。
+  {
+    std::lock_guard<std::mutex> lk(g_external_root_mu);
+    g_external_root_visitors.erase(
+        std::remove_if(g_external_root_visitors.begin(), g_external_root_visitors.end(),
+                       [&](const ExternalRootEntry& e) { return e.heap == state.heap; }),
+        g_external_root_visitors.end());
+  }
+  AddExternalRootVisitorForHeap(state.heap, &MarkGuestVmStateRoots, &state);
   state.heap->SetGcTrigger(
       [](void* ctx) {
         CollectGarbage(*static_cast<VMState*>(ctx));
       },
       &state);
+}
+
+void GcDetach(VMState& state) {
+  if (state.heap == nullptr) return;
+  state.heap->SetGcTrigger(nullptr, nullptr);
+  std::lock_guard<std::mutex> lk(g_external_root_mu);
+  g_external_root_visitors.erase(
+      std::remove_if(g_external_root_visitors.begin(), g_external_root_visitors.end(),
+                     [&](const ExternalRootEntry& e) { return e.heap == state.heap; }),
+      g_external_root_visitors.end());
 }
 
 namespace {
@@ -376,7 +521,7 @@ void SetGcStwHooks(bool (*begin)(), void (*end)()) {
 void SetExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
   std::lock_guard<std::mutex> lk(g_external_root_mu);
   g_external_root_visitors.clear();
-  if (fn != nullptr) g_external_root_visitors.emplace_back(fn, ctx);
+  if (fn != nullptr) g_external_root_visitors.push_back(ExternalRootEntry{fn, ctx, nullptr});
 }
 
 void ResetExternalRootVisitors() {
@@ -388,17 +533,36 @@ void AddExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
   if (fn == nullptr) return;
   std::lock_guard<std::mutex> lk(g_external_root_mu);
   for (const auto& entry : g_external_root_visitors) {
-    if (entry.first == fn && entry.second == ctx) return;
+    if (entry.heap == nullptr && entry.fn == fn && entry.ctx == ctx) return;
   }
-  g_external_root_visitors.emplace_back(fn, ctx);
+  g_external_root_visitors.push_back(ExternalRootEntry{fn, ctx, nullptr});
+}
+
+void AddExternalRootVisitorForHeap(void* heap, ExternalRootVisitorFn fn, void* ctx) {
+  if (fn == nullptr || heap == nullptr) return;
+  std::lock_guard<std::mutex> lk(g_external_root_mu);
+  for (const auto& entry : g_external_root_visitors) {
+    if (entry.heap == heap && entry.fn == fn && entry.ctx == ctx) return;
+  }
+  g_external_root_visitors.push_back(ExternalRootEntry{fn, ctx, heap});
+}
+
+void RemoveExternalRootVisitorForHeap(void* heap, ExternalRootVisitorFn fn, void* ctx) {
+  std::lock_guard<std::mutex> lk(g_external_root_mu);
+  g_external_root_visitors.erase(
+      std::remove_if(g_external_root_visitors.begin(), g_external_root_visitors.end(),
+                     [&](const ExternalRootEntry& e) {
+                       return e.heap == heap && e.fn == fn && e.ctx == ctx;
+                     }),
+      g_external_root_visitors.end());
 }
 
 void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
   std::lock_guard<std::mutex> lk(g_external_root_mu);
   g_external_root_visitors.erase(
       std::remove_if(g_external_root_visitors.begin(), g_external_root_visitors.end(),
-                     [&](const std::pair<ExternalRootVisitorFn, void*>& e) {
-                       return e.first == fn && e.second == ctx;
+                     [&](const ExternalRootEntry& e) {
+                       return e.heap == nullptr && e.fn == fn && e.ctx == ctx;
                      }),
       g_external_root_visitors.end());
 }
@@ -406,6 +570,10 @@ void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
 size_t CollectGarbage(VMState& state) {
   mem::Heap* heap = state.heap;
   if (heap == nullptr || state.linker == nullptr) return 0;
+  // 当前(GC owner)线程的 callee-saved 寄存器快照：保守栈扫描看不到寄存器里的
+  // 引用，而 CollectGarbage 的序言也可能把调用方寄存器保存到 &marker 以下。
+  uint64_t self_saved_regs[runtime::ExecutionContext::kGcSavedRegWords] = {};
+  runtime::CaptureCalleeSavedRegisters(self_saved_regs);
   // 已有 GC owner 在跑：并发请求不启动第二个 owner（§14.3），等待本轮 GC
   // 结束后返回 0，让分配失败重试链复用这轮 GC 的回收结果（ART
   // AllocateInternalWithGc 的 WaitForGC 语义）。等待期间标记
@@ -415,6 +583,8 @@ size_t CollectGarbage(VMState& state) {
     runtime::ExecutionContext* ec = runtime::CurrentExecutionContext();
     bool prev_blocked = false;
     if (ec != nullptr) {
+      runtime::SaveGcRegisters(ec);
+      runtime::RecordCurrentGuestStackTopForGc();
       prev_blocked = ec->blocked_at_safepoint.exchange(true, std::memory_order_acq_rel);
     }
     {
@@ -425,10 +595,13 @@ size_t CollectGarbage(VMState& state) {
     }
     if (ec != nullptr) {
       ec->blocked_at_safepoint.store(prev_blocked, std::memory_order_release);
+      if (!prev_blocked) runtime::ClearGcRegisters(ec);
     }
     return 0;
   }
   GcInProgressGuard gc_guard(state.gc_in_progress);  // 早退路径也复位
+  // 多会话：不同 VMState 的堆可同时存活；进程级 STW 标志/屏障要求 GC 串行。
+  std::lock_guard<std::mutex> gc_serial(g_gc_serial_mu);
   // 全局 STW 屏障（§9.4）：多 Carrier 下先让全部 P 到达同一 epoch 并选举 owner。
   bool (*begin_stw)() = nullptr;
   void (*end_stw)() = nullptr;
@@ -450,10 +623,20 @@ size_t CollectGarbage(VMState& state) {
   mem::Heap::GcExclusiveLock gc_lock(*heap);
   size_t used_before = heap->bytes_allocated_locked();
 
-  Marker m{heap, {}, {}, {}};
+  Marker m{heap, {}, nullptr, {}, 0, {}};
+  {
+    const size_t live = heap->live_count_locked();
+    m.InitTables(live + m.class_set.size());
+  }
 
   // 类对象集合（用于判别 VClass）
-  for (VClass* k : state.linker->all_classes()) m.class_set.insert(k);
+  m.class_set.reserve(state.linker->all_classes().size() * 2 + 16);
+  for (VClass* k : state.linker->all_classes()) {
+    m.class_set.insert(k);
+    if (k != nullptr && k->descriptor == "Ljava/lang/Class;") {
+      m.class_class = reinterpret_cast<ObjHeader*>(k);
+    }
+  }
 
   // 根：全部类（含其静态引用 + class_loader）
   for (VClass* k : state.linker->all_classes()) m.MarkClass(k);
@@ -474,7 +657,8 @@ size_t CollectGarbage(VMState& state) {
   {
     std::lock_guard<std::mutex> lk(g_external_root_mu);
     for (const auto& entry : g_external_root_visitors) {
-      entry.first(entry.second, &MarkExternalRoot, &m);
+      if (entry.heap != nullptr && entry.heap != heap) continue;
+      entry.fn(entry.ctx, &MarkExternalRoot, &m);
     }
   }
 
@@ -485,26 +669,31 @@ size_t CollectGarbage(VMState& state) {
     struct FrameScan {
       Marker* m;
       mem::Heap* heap;
+      VMState* state = nullptr;
       void Scan(const std::vector<runtime::Frame*>& stack) const {
         for (runtime::Frame* f : stack) {
           if (f == nullptr) continue;
           for (size_t i = 0; i + 1 < f->regs.size(); i += 2) {
             uintptr_t v = static_cast<uintptr_t>(f->regs[i]) |
                           (static_cast<uintptr_t>(f->regs[i + 1]) << 32);
-            if (heap->IsHeapStartLocked(reinterpret_cast<void*>(v))) {
-              m->Mark(reinterpret_cast<ObjHeader*>(v));
-            }
+            m->Mark(reinterpret_cast<ObjHeader*>(v));
           }
         }
       }
-    } fs{&m, heap};
+    } fs{&m, heap, &state};
     fs.Scan(state.frame_stack.get());
     fs.Scan(state.frame_stack.Fallback());
     runtime::ForEachExecutionContext(
         [](runtime::ExecutionContext* ctx, void* arg) {
           const FrameScan* scan = static_cast<const FrameScan*>(arg);
+          if (ctx == nullptr || ctx->state != scan->state) return;
           scan->Scan(ctx->frame_stack);
           scan->m->Mark(ctx->pending_exception);
+          const uint32_t n = ctx->gc_saved_reg_count.load(std::memory_order_acquire);
+          const uint32_t limit = static_cast<uint32_t>(runtime::ExecutionContext::kGcSavedRegWords);
+          for (uint32_t i = 0; i < n && i < limit; ++i) {
+            scan->m->Mark(reinterpret_cast<ObjHeader*>(ctx->gc_saved_regs[i]));
+          }
         },
         &fs);
   }
@@ -533,10 +722,15 @@ size_t CollectGarbage(VMState& state) {
         // 宿主栈全量（调度面冻结帧；低于当前 SP 的残区仅过度保活，无害）
         ScanRangeWords(reinterpret_cast<const void*>(host.base), host.top - host.base, m);
       } else if (sp_addr >= host.base && sp_addr < host.top) {
-        ScanRangeWords(sp, host.top - sp_addr, m);
+        uintptr_t scan_lo = sp_addr;
+        const uintptr_t real_sp = CurrentStackPointerForScan();
+        if (real_sp < scan_lo && real_sp >= host.base) scan_lo = real_sp;
+        ScanRangeWords(reinterpret_cast<const void*>(scan_lo), host.top - scan_lo, m);
       }
     }
     for (auto& [b, n] : ranges) ScanRangeWords(b, n, m);
+    // 本(GC owner)线程 callee-saved 寄存器快照（保守栈扫描不可见部分）。
+    ScanWordsIn(self_saved_regs, self_saved_regs + runtime::ExecutionContext::kGcSavedRegWords, m);
   }
 
   // 根：保守静态根扫描（仍存在的纯宿主/兼容全局；Guest 侧表由
@@ -573,17 +767,16 @@ size_t CollectGarbage(VMState& state) {
     }
   }
 
-  // 传递闭包
-  while (!m.worklist.empty()) {
-    ObjHeader* obj = m.worklist.back();
-    m.worklist.pop_back();
-    m.Process(obj);
+  // 传递闭包（按下标遍历：Process 新 Mark 的对象追加到 worklist 尾部；
+  // 结束后 worklist 本身即全部存活对象列表，无需再复制）
+  for (size_t i = 0; i < m.worklist.size(); ++i) {
+    m.Process(m.worklist[i]);
   }
 
   // 清扫
   std::vector<void*> live;
-  live.reserve(m.marked.size());
-  for (void* p : m.marked) live.push_back(p);
+  live.reserve(m.worklist.size());
+  for (ObjHeader* p : m.worklist) live.push_back(p);
   heap->SweepLocked(live);
 
   // 持独占锁期间 used_ 只减不增（嵌套分配直接失败、其他线程阻塞在 mu_），

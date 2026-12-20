@@ -235,6 +235,11 @@ final class SceneReader {
         node.backgroundResourceId = in.getInt();
         node.guestImageResource = in.getInt();
         node.guestBackgroundResource = in.getInt();
+        for (int i = 0; i < node.compoundDrawableSide.length; i++) {
+            node.compoundDrawableSide[i] = in.getInt();
+        }
+        node.compoundDrawablePadding = in.getInt();
+        node.compoundDrawableTint = in.getInt();
         node.imageScaleType = in.getInt();
         node.inputType = in.getInt();
         node.text = readString(in);
@@ -363,7 +368,8 @@ final class SceneReader {
                 }
                 node.typedProperties.put(key,
                         new SceneTypedProperty(key, type, payload));
-            } else if (key == SceneSemantics.PROPERTY_KEY_HINT_TEXT) {
+            } else if (key == SceneSemantics.PROPERTY_KEY_HINT_TEXT
+                    || key == SceneSemantics.PROPERTY_KEY_CUSTOM_FONT) {
                 if (type != SceneSemantics.PROPERTY_TYPE_STRING_UTF8) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }

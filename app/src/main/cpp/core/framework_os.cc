@@ -8,8 +8,15 @@
 // 读写由 g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）。
 
 #include "core/framework_builtins.h"
+#include "core/session_data.h"
+#include "core/scope_state.h"
 
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -29,8 +36,11 @@ constexpr int ANDROID_LOG_FATAL = 7;
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -64,6 +74,133 @@ using object_access::SetIField;
 using object_access::SetLField;
 using object_access::SetRefField;
 
+// ---- 会话事件循环唤醒原语（Android/Linux: eventfd + epoll；其他平台: cv）----
+// 每 VMState 一份（多 AppProcess 常驻：后台会话的 looper 等待/唤醒互不串扰）。
+namespace {
+struct GuestEventLoopState {
+  std::mutex mu;
+#if defined(__linux__)
+  int epfd = -1;
+  int fd = -1;
+  ~GuestEventLoopState() {
+    if (epfd >= 0) close(epfd);
+    if (fd >= 0) close(fd);
+  }
+#else
+  std::condition_variable cv;
+  bool pending = false;
+#endif
+};
+
+GuestEventLoopState& EventLoopFor(VMState* state) {
+  VMState* owner = state != nullptr ? state : scope::CurrentVMState();
+  return SessionDataFor<GuestEventLoopState>(owner);
+}
+}  // namespace
+
+void GuestEventLoopInit() {
+  GuestEventLoopState& el = EventLoopFor(nullptr);
+  std::lock_guard<std::mutex> lock(el.mu);
+#if defined(__linux__)
+  if (el.epfd >= 0) return;
+  int epfd = epoll_create1(EPOLL_CLOEXEC);
+  if (epfd < 0) return;
+  int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (efd < 0) {
+    close(epfd);
+    return;
+  }
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = efd;
+  if (epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev) != 0) {
+    close(efd);
+    close(epfd);
+    return;
+  }
+  el.epfd = epfd;
+  el.fd = efd;
+#else
+  el.pending = false;
+#endif
+}
+
+void GuestEventLoopClose() {
+  GuestEventLoopState& el = EventLoopFor(nullptr);
+  std::lock_guard<std::mutex> lock(el.mu);
+#if defined(__linux__)
+  if (el.epfd >= 0) {
+    close(el.epfd);
+    el.epfd = -1;
+  }
+  if (el.fd >= 0) {
+    close(el.fd);
+    el.fd = -1;
+  }
+#else
+  el.pending = false;
+#endif
+}
+
+void GuestEventLoopWakeForState(VMState* state);
+int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms);
+
+void GuestEventLoopWake() { GuestEventLoopWakeForState(nullptr); }
+
+void GuestEventLoopWakeForState(VMState* state) {
+  GuestEventLoopState& el = EventLoopFor(state);
+  std::lock_guard<std::mutex> lock(el.mu);
+#if defined(__linux__)
+  if (el.fd >= 0) {
+    uint64_t one = 1;
+    ssize_t ignored = write(el.fd, &one, sizeof(one));
+    (void)ignored;
+  }
+#else
+  el.pending = true;
+  el.cv.notify_all();
+#endif
+}
+
+// timeout_ms < 0 = 无限等待；返回 1=被事件唤醒，0=超时，-1=未初始化/错误。
+int GuestEventLoopWaitMs(int timeout_ms) { return GuestEventLoopWaitMsForState(nullptr, timeout_ms); }
+
+int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms) {
+  GuestEventLoopState& el = EventLoopFor(state);
+  std::unique_lock<std::mutex> lock(el.mu);
+#if defined(__linux__)
+  if (el.epfd < 0 || el.fd < 0) {
+    lock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(
+        timeout_ms < 0 ? 50 : (timeout_ms > 50 ? 50 : timeout_ms)));
+    return 0;
+  }
+  // epoll_wait 前先释放锁，避免唤醒被互斥锁序列化。
+  int epfd = el.epfd;
+  int efd = el.fd;
+  lock.unlock();
+  epoll_event ev{};
+  int n = epoll_wait(epfd, &ev, 1, timeout_ms);
+  if (n > 0) {
+    uint64_t value = 0;
+    ssize_t ignored = read(efd, &value, sizeof(value));
+    (void)ignored;
+    return 1;
+  }
+  return 0;
+#else
+  if (timeout_ms < 0) {
+    el.cv.wait(lock, [&] { return el.pending; });
+  } else {
+    el.cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                   [&] { return el.pending; });
+  }
+  if (!el.pending) return 0;
+  el.pending = false;
+  return 1;
+#endif
+}
+
 // ---- 宽字段槽（J） ----
 namespace {
 std::string ProjectGuestPath(const std::string& path) {
@@ -88,7 +225,6 @@ std::string ProjectGuestPath(const std::string& path) {
 
 // SystemClock.uptimeMillis 基准（真实时钟，自首次取用；注册时复位）
 }  // namespace
-uint64_t g_uptime_anchor_us = 0;  // 进程级共享；锁 = g_ctx_state_mutex
 
 namespace {
 int64_t UptimeNowMs() {
@@ -194,6 +330,7 @@ void QueueInsert(VObject* q, VObject* msg, int64_t when) {
   VObject* head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
   if (head == nullptr) {
     SetRefField(q, kMqMessages, reinterpret_cast<ObjHeader*>(msg));
+    GuestEventLoopWake();
     return;
   }
   VObject* prev = nullptr;
@@ -208,6 +345,7 @@ void QueueInsert(VObject* q, VObject* msg, int64_t when) {
   } else {
     MsgSetNext(prev, msg);
   }
+  GuestEventLoopWake();
 }
 
 // sendMessageAtFrontOfQueue 语义：绝对队头（when=0）
@@ -217,6 +355,7 @@ void QueueInsertFront(VObject* q, VObject* msg) {
   VObject* head = reinterpret_cast<VObject*>(GetRefField(q, kMqMessages));
   MsgSetNext(msg, head);
   SetRefField(q, kMqMessages, reinterpret_cast<ObjHeader*>(msg));
+  GuestEventLoopWake();
 }
 
 // MessageQueue.next() 核心：队头出队。when=0 / <=now 立即；未来消息按虚拟
@@ -531,6 +670,12 @@ Value VmLooperNoteIdleRun(VMState& state, VObject*, const Value*, size_t, bool* 
   return Value{};
 }
 
+Value VmLooperWake(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  GuestEventLoopWake();
+  return Value{};
+}
+
 namespace {
 
 // Handler 投递（AOSP sendMessageAtTime 收敛面）
@@ -610,6 +755,7 @@ VObject* PumpCurrentThread(VMState& state) {
   return nullptr;
 }
 
+
 // 单队列排空（when 升序；延迟消息虚拟时间出队）。收敛上限 kPumpDispatchLimit
 // （应用重试自投递循环的排空边界；剩余消息下泵点续排）。
 bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* error) {
@@ -630,6 +776,25 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       RecycleMessage(state, msg);
       continue;
     }
+#if defined(__ANDROID__)
+    {
+      VObject* callback = nullptr;
+      VField* cb_field = FindInstanceField(msg->klass, "callback");
+      if (cb_field != nullptr)
+        callback = reinterpret_cast<VObject*>(GetRefField(msg, cb_field->offset));
+      int32_t what = 0;
+      VField* what_field = FindInstanceField(msg->klass, "what");
+      if (what_field != nullptr) what = GetIField(msg, what_field->offset);
+      __android_log_print(
+          ANDROID_LOG_INFO, "DexVmPump",
+          "dispatch handler=%s callback=%s what=%d",
+          target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
+          callback != nullptr && callback->klass != nullptr
+              ? callback->klass->descriptor.c_str()
+              : "(none)",
+          what);
+    }
+#endif
     if (!DispatchMessage(state, target, msg)) {  // AOSP loopOnce：异常不回收
       if (error != nullptr) {
         *error = std::string("message dispatch failed in pump: ") +
@@ -648,6 +813,25 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
 // 消息挤到主线程生命周期链上执行（启动慢/主线程被后台工作占满的根因）。
 // all_loopers=true 仅供宿主测试做"虚拟时间跨线程推进"（非 Android 语义面）。
 }  // namespace
+int64_t NextLooperMessageDelayMs(VMState& state, bool* has_message) {
+  if (has_message != nullptr) *has_message = false;
+  VObject* thread = PumpCurrentThread(state);
+  if (thread == nullptr) return -1;
+  auto it = state.guest.thread_looper.find(thread);
+  if (it == state.guest.thread_looper.end() || it->second == nullptr) return -1;
+  VObject* q = LooperQueue(it->second);
+  if (q == nullptr) return -1;
+  VField* q_messages = q->klass != nullptr ? FindInstanceField(q->klass, "mMessages") : nullptr;
+  if (q_messages == nullptr) return -1;
+  VObject* head = reinterpret_cast<VObject*>(GetRefField(q, q_messages->offset));
+  if (head == nullptr) return -1;
+  VField* when_field = head->klass != nullptr ? FindInstanceField(head->klass, "when") : nullptr;
+  if (when_field == nullptr) return -1;
+  if (has_message != nullptr) *has_message = true;
+  int64_t delay = GetLField(head, when_field->offset) - UptimeNowMs();
+  return delay > 0 ? delay : 0;
+}
+
 size_t IdleHandlerRuns(VMState& state) { return state.guest.idle_handler_runs; }
 
 bool PostRunnableToMainLooper(VMState& state, VObject* runnable) {
@@ -678,9 +862,17 @@ bool PostRunnableToMainLooper(VMState& state, VObject* runnable) {
 
 // 实时泵（常驻会话）：只出队到期消息（postDelayed 按真实时间等待，不虚拟
 // 推进——应用自投递重试不会形成消息洪水）；无到期消息即返回。
-bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* error) {
+bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched,
+                  std::string* error, size_t max_messages, bool time_budget) {
+  const auto deadline =
+      time_budget ? std::chrono::steady_clock::now() + std::chrono::milliseconds(16)
+                  : std::chrono::steady_clock::time_point::max();
+  size_t budget = 0;
   while (true) {
-    if (*dispatched >= kPumpDispatchLimit) break;
+    if (*dispatched >= kPumpDispatchLimit || budget >= max_messages ||
+        std::chrono::steady_clock::now() >= deadline) {
+      break;
+    }
     bool qok = true;
     VObject* msg = QueueNextDue(state, q, &qok);
     if (!qok) {
@@ -696,6 +888,25 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       RecycleMessage(state, msg);
       continue;
     }
+#if defined(__ANDROID__)
+    {
+      VObject* callback = nullptr;
+      VField* cb_field = FindInstanceField(msg->klass, "callback");
+      if (cb_field != nullptr)
+        callback = reinterpret_cast<VObject*>(GetRefField(msg, cb_field->offset));
+      int32_t what = 0;
+      VField* what_field = FindInstanceField(msg->klass, "what");
+      if (what_field != nullptr) what = GetIField(msg, what_field->offset);
+      __android_log_print(
+          ANDROID_LOG_INFO, "DexVmPump",
+          "due handler=%s callback=%s what=%d",
+          target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
+          callback != nullptr && callback->klass != nullptr
+              ? callback->klass->descriptor.c_str()
+              : "(none)",
+          what);
+    }
+#endif
     if (!DispatchMessage(state, target, msg)) {
       if (error != nullptr) {
         *error = std::string("message dispatch failed in pump: ") +
@@ -704,12 +915,15 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       return false;
     }
     (*dispatched)++;
+    budget++;
     RecycleMessage(state, msg);
   }
   return true;
 }
 
-bool PumpQueuesRealtime(VMState& state, std::string* error, size_t* dispatched_out) {
+bool PumpQueuesRealtimeBudget(VMState& state, std::string* error,
+                              size_t* dispatched_out, size_t max_messages,
+                              bool time_budget) {
   if (state.guest.pumping) return true;
   state.guest.pumping = true;
   size_t dispatched = 0;
@@ -722,11 +936,18 @@ bool PumpQueuesRealtime(VMState& state, std::string* error, size_t* dispatched_o
   bool ok = true;
   if (looper != nullptr) {
     VObject* q = LooperQueue(looper);
-    if (q != nullptr) ok = PumpDueQueue(state, q, &dispatched, error);
+    if (q != nullptr) {
+      ok = PumpDueQueue(state, q, &dispatched, error, max_messages, time_budget);
+    }
   }
   state.guest.pumping = false;
   if (dispatched_out != nullptr) *dispatched_out = dispatched;
   return ok;
+}
+
+bool PumpQueuesRealtime(VMState& state, std::string* error, size_t* dispatched_out) {
+  return PumpQueuesRealtimeBudget(state, error, dispatched_out,
+                                  kPumpDispatchLimit, false);
 }
 
 bool PumpQueues(VMState& state, std::string* error, bool all_loopers, size_t* dispatched_out) {
@@ -2226,6 +2447,21 @@ Value OsSysconf(VMState& state, VObject* self, const Value* args, size_t n, bool
     r.l = -1;
   }
   return r;
+}
+
+Value OsSetenv(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  *ok = true;
+  if (n >= 3) {
+    const std::string name = Mutf8Arg(args[0]);
+    const std::string value = Mutf8Arg(args[1]);
+    const bool overwrite = args[2].i != 0;
+    if (!name.empty() && name.find('=') == std::string::npos) {
+      ::setenv(name.c_str(), value.c_str(), overwrite ? 1 : 0);
+    }
+  }
+  return Value{};
 }
 
 Value OsAccess(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

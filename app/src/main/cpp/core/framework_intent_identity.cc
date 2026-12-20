@@ -1,6 +1,7 @@
 // Intent filters, ComponentName and pending Activity launches.
 
 #include "core/framework_app_common.h"
+#include "core/session_data.h"
 
 #include <atomic>
 #include <deque>
@@ -24,10 +25,20 @@ struct ActivityRuntimeState {
   bool auto_started = false;
   bool got_input = false;
 };
-std::atomic<int> g_lifecycle_dispatch_depth{0};
-std::unordered_map<ObjHeader*, ActivityRuntimeState> g_activity_states;
-ObjHeader* g_foreground_activity = nullptr;
-std::unordered_set<std::string> g_auto_dismissed_classes;
+// 每 VMState 一份（多 AppProcess 常驻：前台 Activity/生命周期分发态隔离）。
+struct IntentActivitySessionState {
+  std::atomic<int> lifecycle_dispatch_depth{0};
+  std::unordered_map<ObjHeader*, ActivityRuntimeState> activity_states;
+  ObjHeader* foreground_activity = nullptr;
+  std::unordered_set<std::string> auto_dismissed_classes;
+};
+inline IntentActivitySessionState& IntentState() {
+  return SessionData<IntentActivitySessionState>();
+}
+#define g_lifecycle_dispatch_depth (IntentState().lifecycle_dispatch_depth)
+#define g_activity_states (IntentState().activity_states)
+#define g_foreground_activity (IntentState().foreground_activity)
+#define g_auto_dismissed_classes (IntentState().auto_dismissed_classes)
 std::string NormalizeClassKey(const std::string& c) {
   if (c.size() > 2 && c[0] == 'L' && c.back() == ';') return c;
   std::string r;
@@ -280,8 +291,15 @@ struct PendingActivityLaunch {
   bool from_lifecycle = false;
   int request_code = -1;
 };
-std::deque<PendingActivityLaunch> g_pending_launches;
-std::deque<VObject*> g_pending_finishes;
+struct IntentPendingSessionState {
+  std::deque<PendingActivityLaunch> launches;
+  std::deque<VObject*> finishes;
+};
+inline IntentPendingSessionState& IntentPendingState() {
+  return SessionData<IntentPendingSessionState>();
+}
+#define g_pending_launches (IntentPendingState().launches)
+#define g_pending_finishes (IntentPendingState().finishes)
 
 }  // namespace
 
@@ -309,6 +327,9 @@ void NoteUserInputForForeground() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   if (g_foreground_activity != nullptr) {
     g_activity_states[g_foreground_activity].got_input = true;
+    // 新的显式用户手势说明前台已恢复交互：先前因“无用户输入即结束”被标记的
+    // 自动拉起类应重新允许由后续用户操作触发，否则后续显式点击会被永久抑制。
+    g_auto_dismissed_classes.clear();
   }
 }
 void NoteActivityFinished(VObject* activity) {
@@ -662,5 +683,14 @@ Value ATCurrentPackageName(VMState& state, VObject* self, const Value* args, siz
   }
   return r;
 }
+
+void ResetIntentIdentitySessionCaches() {
+  g_activity_states.clear();
+  g_foreground_activity = nullptr;
+  g_pending_launches.clear();
+  g_pending_finishes.clear();
+  g_auto_dismissed_classes.clear();
+}
+
 
 }  // namespace dexvm::runtime

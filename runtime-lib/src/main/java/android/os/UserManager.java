@@ -112,12 +112,14 @@ public class UserManager {
         return false;
     }
 
+    // VM 内项目始终运行在已解锁的主用户（user 0）上（与真实 Android 应用进程
+    // 仅在用户解锁后启动的语义一致；directBootAware 除外）。
     public boolean isSystemUser() {
-        return false;
+        return true;
     }
 
     public boolean isAdminUser() {
-        return false;
+        return true;
     }
 
     public boolean isDemoUser() {
@@ -141,23 +143,23 @@ public class UserManager {
     }
 
     public boolean isUserForeground() {
-        return false;
+        return true;
     }
 
     public boolean isUserUnlocked() {
-        return false;
+        return true;
     }
 
     public boolean isUserUnlocked(android.os.UserHandle a0) {
-        return false;
+        return a0 == null || a0.getIdentifier() == 0;
     }
 
     public android.os.Bundle getUserRestrictions() {
-        return null;
+        return new android.os.Bundle();
     }
 
     public android.os.Bundle getUserRestrictions(android.os.UserHandle a0) {
-        return null;
+        return new android.os.Bundle();
     }
 
     public void setUserRestrictions(android.os.Bundle a0) {

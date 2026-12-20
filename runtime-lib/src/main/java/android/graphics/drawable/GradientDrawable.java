@@ -38,10 +38,13 @@ public class GradientDrawable extends Drawable {
     private float[] mCornerRadii;
     private int mStrokeWidth;
     private int mStrokeColor;
+    private android.content.res.ColorStateList mStrokeColorStateList;
     private float mDashWidth;
     private float mDashGap;
     private int mGradientType;
     private int mAlpha = 255;
+    private int mIntrinsicWidth;
+    private int mIntrinsicHeight;
 
     public GradientDrawable() {
     }
@@ -98,6 +101,21 @@ public class GradientDrawable extends Drawable {
         return mColors == null ? null : mColors.clone();
     }
 
+    public void setIntrinsicSize(int width, int height) {
+        mIntrinsicWidth = width;
+        mIntrinsicHeight = height;
+    }
+
+    @Override
+    public int getIntrinsicWidth() {
+        return mIntrinsicWidth;
+    }
+
+    @Override
+    public int getIntrinsicHeight() {
+        return mIntrinsicHeight;
+    }
+
     public void setShape(int shape) {
         mShape = shape;
     }
@@ -121,6 +139,15 @@ public class GradientDrawable extends Drawable {
     public void setStroke(int width, int color) {
         mStrokeWidth = width;
         mStrokeColor = color;
+        mStrokeColorStateList = null;
+    }
+
+    public void setStroke(int width, android.content.res.ColorStateList colorStateList) {
+        mStrokeWidth = width;
+        mStrokeColorStateList = colorStateList;
+        if (colorStateList != null) {
+            mStrokeColor = colorStateList.getDefaultColor();
+        }
     }
 
     public void setStroke(int width, int color, float dashWidth, float dashGap) {

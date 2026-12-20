@@ -13,6 +13,7 @@
 
 #include "core/interpreter.h"
 #include "core/framework_builtins.h"
+#include "core/session_data.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/framework_api/view.h"
 #include "core/lib_object_factory.h"
@@ -39,11 +40,21 @@ using dexvm::runtime::Value;
 
 namespace {
 
-std::mutex g_overscroll_mu;
-bool g_has_overscroll = false;
-uint32_t g_overscroll_object_id = 0;
-int32_t g_overscroll_x = 0;
-int32_t g_overscroll_y = 0;
+struct OverscrollSessionState {
+  std::mutex mu;
+  bool has_overscroll = false;
+  uint32_t overscroll_object_id = 0;
+  int32_t overscroll_x = 0;
+  int32_t overscroll_y = 0;
+};
+inline OverscrollSessionState& OverscrollState() {
+  return dexvm::runtime::SessionData<OverscrollSessionState>();
+}
+#define g_overscroll_mu (OverscrollState().mu)
+#define g_has_overscroll (OverscrollState().has_overscroll)
+#define g_overscroll_object_id (OverscrollState().overscroll_object_id)
+#define g_overscroll_x (OverscrollState().overscroll_x)
+#define g_overscroll_y (OverscrollState().overscroll_y)
 
 int32_t TouchViewInt(VObject* view, const char* name, int32_t fallback = 0) {
   if (view == nullptr) return fallback;
@@ -162,7 +173,8 @@ bool IsTouchableGuestView(VObject* view) {
 }
 
 bool HitGuestView(VMState& state, VObject* view, float parent_x, float parent_y,
-                  float x, float y, TouchHit* hit) {
+                  float x, float y, TouchHit* hit, VObject** fallback = nullptr,
+                  float* fallback_x = nullptr, float* fallback_y = nullptr) {
   if (view == nullptr || TouchViewInt(view, "mVisibility") != 0) return false;
   const float left = parent_x + TouchViewInt(view, "mLeft") +
                      TouchViewFloat(view, "mTranslationX");
@@ -185,11 +197,22 @@ bool HitGuestView(VMState& state, VObject* view, float parent_x, float parent_y,
       for (int32_t i = children->length - 1; i >= 0; --i) {
         VObject* child = reinterpret_cast<VObject*>(GetArrRef(children, i));
         if (HitGuestView(state, child, child_parent_x, child_parent_y,
-                         x, y, hit)) return true;
+                         x, y, hit, fallback, fallback_x, fallback_y)) return true;
       }
     }
   }
-  if (!IsTouchableGuestView(view)) return false;
+  if (!IsTouchableGuestView(view)) {
+    // Android ViewGroup dispatch still offers unhandled touches to the
+    // view itself, whose onTouchEvent may consume them without the view
+    // flags considered by IsTouchableGuestView. Keep the deepest in-bounds
+    // view as a fallback so custom drawn widgets remain reachable.
+    if (fallback != nullptr && *fallback == nullptr) {
+      *fallback = view;
+      if (fallback_x != nullptr) *fallback_x = x - left;
+      if (fallback_y != nullptr) *fallback_y = y - top;
+    }
+    return false;
+  }
   hit->view = view;
   hit->local_x = x - left;
   hit->local_y = y - top;
@@ -458,8 +481,15 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
   if (state.guest.pointer_capture_view == nullptr &&
       (action == 0 || target == nullptr)) {
     TouchHit hit;
-    if (!HitGuestView(state, content, 0.0f, 0.0f, event.xs[0], event.ys[0], &hit)) {
-      return "touch-miss";
+    VObject* fallback = nullptr;
+    float fallback_x = 0.0f;
+    float fallback_y = 0.0f;
+    if (!HitGuestView(state, content, 0.0f, 0.0f, event.xs[0], event.ys[0], &hit,
+                      &fallback, &fallback_x, &fallback_y)) {
+      if (fallback == nullptr) return "touch-miss";
+      hit.view = fallback;
+      hit.local_x = fallback_x;
+      hit.local_y = fallback_y;
     }
     target = hit.view;
     local_x = hit.local_x;
@@ -553,9 +583,14 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
   VObject* activation_target = gesture_target;
   if (action == 1 && activation_target == nullptr) {
     TouchHit activation_hit;
+    VObject* fallback = nullptr;
+    float fallback_x = 0.0f;
+    float fallback_y = 0.0f;
     if (HitGuestView(state, content, 0.0f, 0.0f, event.xs[0], event.ys[0],
-                     &activation_hit)) {
+                     &activation_hit, &fallback, &fallback_x, &fallback_y)) {
       activation_target = activation_hit.view;
+    } else if (fallback != nullptr) {
+      activation_target = fallback;
     }
   }
   if (action == 1 && activation_target != nullptr &&
@@ -824,6 +859,22 @@ std::string DispatchGuestKeyEvent(VMState* vm_state, VObject* content,
       if (handled.i != 0) status = "activity-onkey-handled";
     } else if (vm_state->HasPendingException()) {
       vm_state->ClearException();
+    }
+  }
+
+  // Android Activity 的默认返回语义：BACK 抬起且窗口/焦点链未消费时调用
+  // Activity.onBackPressed()（子类可 override；默认实现 finish 当前 Activity）。
+  if (status == "unhandled" && source.key_code == 4 && source.action == 1 &&
+      activity != nullptr) {
+    Value ignored{};
+    if (CallVirtual(*vm_state, activity, "onBackPressed", {}, "V", nullptr, 0,
+                    &ignored)) {
+      status = "activity-onBackPressed";
+    } else {
+      if (vm_state->HasPendingException()) vm_state->ClearException();
+      // 默认 Activity.onBackPressed 语义：finish 当前 Activity 回退到栈内上一页。
+      dexvm::runtime::SetPendingActivityFinish(*vm_state, activity);
+      status = "activity-finish-default";
     }
   }
 

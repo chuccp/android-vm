@@ -148,21 +148,28 @@ void NativeDispatchKeyEvent(JNIEnv*, jclass, jint action, jint key_code,
                             jint source, jint flags) {
   dexvm::session::SessionState& session =
       dexvm::session::CurrentSessionState();
-  std::lock_guard<std::mutex> lock(session.mu);
-  if (!session.active) return;
-  dexvm::session::GuestKeyEvent event;
-  event.action = action;
-  event.key_code = key_code;
-  event.repeat_count = repeat_count;
-  event.down_time = down_time;
-  event.event_time = event_time;
-  event.meta_state = meta_state;
-  event.device_id = device_id;
-  event.scan_code = scan_code;
-  event.source = source;
-  event.flags = flags;
-  if (session.key_events.size() >= 256) session.key_events.pop_front();
-  session.key_events.push_back(event);
+  void* waiter = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(session.mu);
+    if (!session.active) return;
+    dexvm::session::GuestKeyEvent event;
+    event.action = action;
+    event.key_code = key_code;
+    event.repeat_count = repeat_count;
+    event.down_time = down_time;
+    event.event_time = event_time;
+    event.meta_state = meta_state;
+    event.device_id = device_id;
+    event.scan_code = scan_code;
+    event.source = source;
+    event.flags = flags;
+    if (session.key_events.size() >= 256) session.key_events.pop_front();
+    session.key_events.push_back(event);
+    waiter = session.waiting_task;
+  }
+  if (waiter != nullptr) {
+    dexvm::runtime::VmThreadWakeHandle(waiter);
+  }
 }
 
 void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_time,
@@ -171,20 +178,27 @@ void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_ti
   if (axes == nullptr || env->functions->GetArrayLength(env, axes) < 64) return;
   dexvm::session::SessionState& session =
       dexvm::session::CurrentSessionState();
-  std::lock_guard<std::mutex> lock(session.mu);
-  if (!session.active) return;
-  dexvm::session::GenericMotionEvent event;
-  event.action = action;
-  event.down_time = down_time;
-  event.event_time = event_time;
-  event.meta_state = meta_state;
-  event.source = source;
-  event.flags = flags;
-  env->functions->GetFloatArrayRegion(env, axes, 0, 64, event.axes);
-  if (session.generic_motion_events.size() >= 128) {
-    session.generic_motion_events.pop_front();
+  void* waiter = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(session.mu);
+    if (!session.active) return;
+    dexvm::session::GenericMotionEvent event;
+    event.action = action;
+    event.down_time = down_time;
+    event.event_time = event_time;
+    event.meta_state = meta_state;
+    event.source = source;
+    event.flags = flags;
+    env->functions->GetFloatArrayRegion(env, axes, 0, 64, event.axes);
+    if (session.generic_motion_events.size() >= 128) {
+      session.generic_motion_events.pop_front();
+    }
+    session.generic_motion_events.push_back(event);
+    waiter = session.waiting_task;
   }
-  session.generic_motion_events.push_back(event);
+  if (waiter != nullptr) {
+    dexvm::runtime::VmThreadWakeHandle(waiter);
+  }
 }
 
 void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,

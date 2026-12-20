@@ -36,6 +36,11 @@ struct PathRequest {
   bool success = false;
   std::vector<float> result_path;
   std::vector<int32_t> pixels;
+  int sample = 1;
+  int just_bounds = 0;
+  int image_width = 0;
+  int image_height = 0;
+  std::vector<uint8_t> image_bytes;
 };
 
 std::mutex g_mu;
@@ -159,6 +164,31 @@ bool RequestSkiaPathRaster(const std::vector<float>& path, int fill_type,
   return true;
 }
 
+bool RequestHostImageDecode(const std::vector<uint8_t>& data, int sample,
+                            bool just_bounds, int* out_width, int* out_height,
+                            std::vector<int32_t>* out_pixels, int timeout_ms) {
+  if (data.empty() || out_width == nullptr || out_height == nullptr) return false;
+  std::shared_ptr<PathRequest> request;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    request = std::make_shared<PathRequest>();
+    request->id = g_next_id++;
+    request->op = SkiaPathRequestOp::kDecodeImage;
+    request->sample = std::max(1, sample);
+    request->just_bounds = just_bounds ? 1 : 0;
+    request->image_bytes = data;
+    g_pending.push_back(request);
+    g_inflight[request->id] = request;
+  }
+  g_cv.notify_all();
+  request = WaitForResult(request->id, timeout_ms);
+  if (request == nullptr || !request->success) return false;
+  *out_width = request->image_width;
+  *out_height = request->image_height;
+  if (out_pixels != nullptr) *out_pixels = request->pixels;
+  return true;
+}
+
 uint64_t HostSkiaPathNextRequest() {
   std::unique_lock<std::mutex> lock(g_mu);
   g_cv.wait(lock, [] { return !g_pending.empty(); });
@@ -174,6 +204,13 @@ std::vector<uint8_t> HostSkiaPathRequestBytes(uint64_t id) {
   const PathRequest& request = *found->second;
   std::vector<uint8_t> out;
   out.push_back(static_cast<uint8_t>(request.op));
+  if (request.op == SkiaPathRequestOp::kDecodeImage) {
+    PutI32(&out, request.sample);
+    PutI32(&out, request.just_bounds);
+    PutI32(&out, static_cast<int32_t>(request.image_bytes.size()));
+    out.insert(out.end(), request.image_bytes.begin(), request.image_bytes.end());
+    return out;
+  }
   PutFloats(&out, request.path_a);
   PutI32(&out, request.fill_a);
   if (request.op == SkiaPathRequestOp::kBoolean) {
@@ -219,6 +256,24 @@ void HostSkiaPathComplete(uint64_t id, const std::vector<uint8_t>& response) {
   std::shared_ptr<PathRequest> request = found->second;
   size_t cursor = 0;
   request->success = cursor < response.size() && response[cursor++] != 0;
+  if (request->op == SkiaPathRequestOp::kDecodeImage) {
+    if (request->success && cursor + 8 <= response.size()) {
+      request->image_width = ReadI32(response, &cursor);
+      request->image_height = ReadI32(response, &cursor);
+      ReadI32(response, &cursor);  // decoded pixel width
+      ReadI32(response, &cursor);  // decoded pixel height
+      const int pixels = ReadI32(response, &cursor);
+      if (pixels > 0 && pixels <= 16777216) {
+        request->pixels.reserve(static_cast<size_t>(pixels));
+        for (int i = 0; i < pixels && cursor + 4 <= response.size(); i++) {
+          request->pixels.push_back(ReadI32(response, &cursor));
+        }
+      }
+    }
+    request->done = true;
+    g_cv.notify_all();
+    return;
+  }
   if (request->success) {
     int count = ReadI32(response, &cursor);
     request->result_path.reserve(static_cast<size_t>(std::max(0, count)));
