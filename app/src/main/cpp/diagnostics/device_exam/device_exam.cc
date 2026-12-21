@@ -101,14 +101,14 @@ void GuestStackSampleOne(dexvm::runtime::ExecutionContext* ctx, void* arg) {
   if (ctx->interpreter_depth.load(std::memory_order_relaxed) <= 0) return;
   const bool blocked = false;
   uint32_t raw_depth = ctx->sample_depth.load(std::memory_order_acquire);
-  if (raw_depth < 4) return;
+  if (raw_depth < 20) return;
   uint32_t sd = raw_depth;
   if (sd > dexvm::runtime::ExecutionContext::kSampleStackMax) {
     sd = dexvm::runtime::ExecutionContext::kSampleStackMax;
   }
   if (sd == 0) return;
   int* printed = static_cast<int*>(arg);
-  if (*printed >= 48) return;
+  if (*printed >= 16) return;
   ++*printed;
   std::string line;
   const int kShow = 26;

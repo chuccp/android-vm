@@ -1,6 +1,7 @@
 package android.app;
 
 import android.content.ComponentName;
+import android.content.pm.ActivityInfo;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -165,14 +166,31 @@ public class ActivityManager {
         ArrayList<RunningAppProcessInfo> result = new ArrayList<>();
         String packageName = ActivityThread.currentPackageName();
         if (packageName == null || packageName.isEmpty()) return result;
+        // 当前进程名按顶部 Activity 的 manifest android:process 投影（AOSP 中
+        // 声明了 android:process 的 Activity 运行在对应进程，例如 :safemode）。
+        String procName = packageName;
+        String topClass = sTopClass;
+        if (topClass != null && !topClass.isEmpty()) {
+            try {
+                Application app = ActivityThread.currentApplication();
+                if (app != null) {
+                    ActivityInfo ai = app.getPackageManager().getActivityInfo(
+                            new ComponentName(packageName, topClass), 0);
+                    if (ai != null && ai.processName != null && !ai.processName.isEmpty()) {
+                        procName = ai.processName;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         int uid = android.os.Process.myUid();
         int pid = android.os.Process.myPid();
         RunningAppProcessInfo main = new RunningAppProcessInfo(
-                packageName, pid, new String[]{packageName});
+                procName, pid, new String[]{packageName});
         main.uid = uid;
         main.importance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
         result.add(main);
-        String workerName = packageName + ":worker";
+        String workerName = procName + ":worker";
         RunningAppProcessInfo worker = new RunningAppProcessInfo(
                 workerName, pid + 1, new String[]{packageName});
         worker.uid = uid;

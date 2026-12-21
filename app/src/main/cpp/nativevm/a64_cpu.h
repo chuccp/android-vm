@@ -16,6 +16,10 @@
 
 namespace dexvm::nativevm {
 
+void SetDiagThrowPc(uint64_t pc);
+int DiagTlsHeldMutexCount();
+void DiagTlsResetHeld();
+
 enum class A64CallTermination {
   kReturned,
   kExited,
@@ -198,6 +202,9 @@ public:
   }
 
   uint64_t ReadX(int index) const;
+  bool ReadGuestMemory(uint64_t address, void* out, size_t size) const {
+    return address_space_.Read(address, out, size);
+  }
   float ReadFloat(int index) const;
   double ReadDouble(int index) const;
   void SetReturnValue(uint64_t value) { WriteX(0, value); }

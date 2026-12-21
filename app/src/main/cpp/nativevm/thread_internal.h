@@ -17,6 +17,16 @@ struct GuestCleanupHandler {
 };
 
 struct GuestMutexState {
+  struct DiagEvent {
+    char op = 0;
+    uint32_t tid = 0;
+    int host = 0;
+    uint32_t owner = 0;
+    unsigned depth = 0;
+    uint64_t lr = 0;
+    uint64_t fp = 0;
+    uint64_t caller = 0;
+  };
   std::recursive_timed_mutex native;
   int type = 0;
   int protocol = 0;
@@ -25,6 +35,8 @@ struct GuestMutexState {
   std::atomic<bool> not_recoverable{false};
   uint32_t owner_tid = 0;
   unsigned depth = 0;
+  DiagEvent diag[32];
+  unsigned diag_next = 0;
 };
 
 struct GuestSpinState {

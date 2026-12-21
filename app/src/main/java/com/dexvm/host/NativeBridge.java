@@ -130,6 +130,8 @@ public final class NativeBridge {
 
     public static native boolean nativeAppProcessIsRunning(int processId);
 
+    public static native boolean nativeAppProcessSelfExited(int processId);
+
     public static native void nativeStopAppProcess(int processId);
 
     /** 多会话后台驻留：协作挂起/恢复指定 AppProcess 的 guest 会话（保留 VM/UI 状态）。 */

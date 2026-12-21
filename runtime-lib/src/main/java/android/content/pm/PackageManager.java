@@ -67,6 +67,11 @@ public class PackageManager {
         return false;
     }
 
+    public ActivityInfo getActivityInfo(ComponentName component, int flags)
+            throws NameNotFoundException {
+        throw new NameNotFoundException(String.valueOf(component));
+    }
+
     public Intent getLaunchIntentForPackage(String packageName) {
         return null;
     }

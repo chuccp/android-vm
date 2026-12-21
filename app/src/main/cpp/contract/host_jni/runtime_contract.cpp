@@ -3933,6 +3933,7 @@ jstring NativeRunAppProcess(JNIEnv* env, jclass, jint id, jstring runtime_dex_pa
     }
     process->session.running = true;
     process->session.active = false;
+    process->session.self_exited = false;
   }
   dexvm::session::BindCurrentAppProcess(process);
   std::string result = RunApkLifecycleImpl(boot_path, app_path);
@@ -3963,6 +3964,13 @@ jboolean NativeAppProcessIsRunning(JNIEnv*, jclass, jint id) {
   if (process == nullptr) return JNI_FALSE;
   std::lock_guard<std::mutex> lk(process->session.mu);
   return process->session.running ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean NativeAppProcessSelfExited(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return JNI_FALSE;
+  std::lock_guard<std::mutex> lk(process->session.mu);
+  return process->session.self_exited ? JNI_TRUE : JNI_FALSE;
 }
 
 void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
@@ -4339,6 +4347,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(NativeSetActiveAppProcess)},
     {"nativeAppProcessIsRunning", "(I)Z",
      reinterpret_cast<void*>(NativeAppProcessIsRunning)},
+    {"nativeAppProcessSelfExited", "(I)Z",
+     reinterpret_cast<void*>(NativeAppProcessSelfExited)},
     {"nativeStopAppProcess", "(I)V", reinterpret_cast<void*>(NativeStopAppProcess)},
     {"nativeSuspendAppProcess", "(I)V", reinterpret_cast<void*>(NativeSuspendAppProcess)},
     {"nativeResumeAppProcess", "(I)V", reinterpret_cast<void*>(NativeResumeAppProcess)},

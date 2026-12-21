@@ -1,8 +1,10 @@
 #include "nativevm/native_runtime.h"
+#include "nativevm/a64_cpu.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <ctype.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -758,6 +760,10 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     // 全局导出保持加载顺序先到先得；后加载模块不能反向覆盖已解析符号。
     exports_.emplace(symbol.first, symbol.second);
   }
+  auto cxa_throw = exports_.find("__cxa_throw");
+  if (cxa_throw != exports_.end() && cxa_throw->second.address != 0) {
+    SetDiagThrowPc(cxa_throw->second.address);
+  }
   dl_global_modules_.insert(image->base());
   modules_.push_back(std::move(image));
   next_module_generation_ =
@@ -931,6 +937,12 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
       existing->SetJniEnv(guest_jni_env_);
       existing->SetJniAttached(true);
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmAttach",
+                        "existing host=%d g_tid=%u main=%d name=%s",
+                        static_cast<int>(::gettid()), existing->tid(),
+                        existing->is_main() ? 1 : 0, name.c_str());
+#endif
     return true;
   }
   GuestThread *thread = nullptr;
@@ -939,8 +951,21 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
     thread = main_thread_;
   } else {
     thread = threads_->Create(error);
-    if (thread == nullptr) return false;
+    if (thread == nullptr) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmAttach",
+                          "create failed host=%d err=%s", static_cast<int>(::gettid()),
+                          error != nullptr ? error->c_str() : "");
+#endif
+      return false;
+    }
   }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmAttach",
+                      "new host=%d g_tid=%u main=%d name=%s",
+                      static_cast<int>(::gettid()), thread->tid(),
+                      thread->is_main() ? 1 : 0, name.c_str());
+#endif
   if (thread == nullptr) return false;
   if (guest_jni_env_ != 0) {
     thread->SetJniEnv(guest_jni_env_);
@@ -952,6 +977,28 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
   return true;
 }
 
+bool NativeRuntime::EnsureCurrentJavaThreadAttached() {
+  if (threads_->Current() != nullptr) return true;
+  if (current_java_thread_provider_ == nullptr) return false;
+  uint64_t peer = 0;
+  bool is_main = false;
+  const char *name = nullptr;
+  if (!current_java_thread_provider_(current_java_thread_provider_ctx_, &peer,
+                                     &is_main, &name)) {
+    return false;
+  }
+  std::string error;
+  if (!AttachJavaThread(peer, is_main, name != nullptr ? name : "", &error)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmAttach",
+                        "lazy attach failed host=%d: %s",
+                        static_cast<int>(::gettid()), error.c_str());
+#endif
+    return false;
+  }
+  return threads_->Current() != nullptr;
+}
+
 bool NativeRuntime::BindCurrentJavaPeer(uint64_t peer) {
   GuestThread *thread = threads_->Current();
   if (thread == nullptr) return false;
@@ -961,6 +1008,14 @@ bool NativeRuntime::BindCurrentJavaPeer(uint64_t peer) {
 
 void NativeRuntime::DetachJavaThread() {
   GuestThread *thread = threads_->Current();
+#if defined(__ANDROID__)
+  if (thread != nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmAttach",
+                        "detach host=%d g_tid=%u main=%d",
+                        static_cast<int>(::gettid()), thread->tid(),
+                        thread->is_main() ? 1 : 0);
+  }
+#endif
   if (thread == nullptr) return;
   if (thread->is_main()) {
     // main GuestThread 跨会话复用；只解除当前 OS 线程绑定。
@@ -982,6 +1037,9 @@ NativeCallResult
 NativeRuntime::CallInternal(uint64_t address,
                             const uint64_t *arguments, size_t count) {
   GuestThread *current = threads_->Current();
+  if (current == nullptr && EnsureCurrentJavaThreadAttached()) {
+    current = threads_->Current();
+  }
   if (current == nullptr) {
     std::vector<uint64_t> copied;
     if (count != 0) copied.assign(arguments, arguments + count);
@@ -991,6 +1049,22 @@ NativeRuntime::CallInternal(uint64_t address,
   // 加固库计算/等待循环（实测 umeng Spy.getNativeID）当成失败终止。
   A64CallResult run =
       current->cpu().CallNested(address, arguments, count, 1ull << 40);
+#if defined(__ANDROID__)
+  if (!run.ok || run.termination != A64CallTermination::kReturned) {
+    static std::atomic<int> fail_logs{0};
+    if (fail_logs.fetch_add(1) < 80) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmCallEnd",
+                          "host=%d g_tid=%u ok=%d term=%d entry=0x%llx first=0x%llx last=0x%llx steps=%llu err=%s",
+                          static_cast<int>(::gettid()), current->tid(),
+                          run.ok ? 1 : 0, static_cast<int>(run.termination),
+                          static_cast<unsigned long long>(address),
+                          static_cast<unsigned long long>(run.first_pc),
+                          static_cast<unsigned long long>(run.last_pc),
+                          static_cast<unsigned long long>(run.steps),
+                          run.error.c_str());
+    }
+  }
+#endif
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;
@@ -1010,6 +1084,9 @@ NativeRuntime::CallInternalAbi(uint64_t address,
                                const uint64_t *fp, size_t fp_count,
                                const uint64_t *stack, size_t stack_count) {
   GuestThread *current = threads_->Current();
+  if (current == nullptr && EnsureCurrentJavaThreadAttached()) {
+    current = threads_->Current();
+  }
   if (current == nullptr) {
     std::vector<uint64_t> flat;
     for (size_t i = 0; i < gp_count; ++i) flat.push_back(gp[i]);
@@ -1018,6 +1095,24 @@ NativeRuntime::CallInternalAbi(uint64_t address,
   }
   A64CallResult run = current->cpu().CallTypedNested(
       address, gp, gp_count, fp, fp_count, stack, stack_count, 1ull << 40);
+#if defined(__ANDROID__)
+  if (DiagTlsHeldMutexCount() > 0) {
+    static std::atomic<int> held_logs{0};
+    if (held_logs.fetch_add(1) < 40) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmHeld",
+                          "host=%d g_tid=%u held=%d ok=%d term=%d entry=0x%llx first=0x%llx last=0x%llx value=0x%llx err=%s",
+                          static_cast<int>(::gettid()), current->tid(),
+                          DiagTlsHeldMutexCount(), run.ok ? 1 : 0,
+                          static_cast<int>(run.termination),
+                          static_cast<unsigned long long>(address),
+                          static_cast<unsigned long long>(run.first_pc),
+                          static_cast<unsigned long long>(run.last_pc),
+                          static_cast<unsigned long long>(run.value),
+                          run.error.c_str());
+    }
+    DiagTlsResetHeld();
+  }
+#endif
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;

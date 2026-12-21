@@ -171,7 +171,14 @@ inline int HostOpenFlags(int guest_flags) {
 inline int HostProtection(int guest_protection) {
   int protection = PROT_NONE;
   if ((guest_protection & kLinuxProtRead) != 0) protection |= PROT_READ;
-  if ((guest_protection & kLinuxProtWrite) != 0) protection |= PROT_WRITE;
+  if ((guest_protection & kLinuxProtWrite) != 0) {
+    protection |= PROT_WRITE;
+    // Linux/arm64 的页表不存在只写权限：mmap/mprotect 请求 PROT_WRITE 时
+    // 映射实际可读可写（bionic 原生库常以 PROT_WRITE|MAP_SHARED 建共享缓存
+    // 后直接读取）。guest 地址空间权限判定需同口径，否则 memcpy 等会误判
+    // 为不可读（实证：libAliHALogEngine cache mmap 614400 后 memcpy fault）。
+    protection |= PROT_READ;
+  }
   if ((guest_protection & kLinuxProtExec) != 0) protection |= PROT_READ;
   return protection;
 }

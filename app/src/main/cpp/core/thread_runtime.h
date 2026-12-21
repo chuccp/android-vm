@@ -51,6 +51,10 @@ bool CurrentGuestThreadStackBounds(uintptr_t* low, uintptr_t* high);
 void GuestStacksVisitForGc(void (*add)(void*, size_t, void*), void* arg);
 // 当前 guest 线程身份句柄（VmThreadContext*，供诊断/owner 标记）。
 void* CurrentGuestThreadHandle();
+// 当前 OS 线程对应的 Java guest 线程身份（JNI native 调用前补齐 GuestThread
+// 原生上下文用）。只返回真正挂接了 JNIEnv 的 Java 线程；轻量 GC 挂接线程返回 false。
+bool CurrentGuestJavaThreadNativeIdentity(uint64_t* peer, bool* is_main,
+                                          const char** name);
 
 // 外部等待接缝（UI 事件循环 / TLS 桥等）：在指定 guest 线程的阻塞等待上
 // 等待谓词成立或超时；不依赖协程调度器。

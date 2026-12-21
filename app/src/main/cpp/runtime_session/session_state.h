@@ -51,6 +51,7 @@ struct SessionState {
   bool running = false;
   bool active = false;
   bool stop_requested = false;
+  bool self_exited = false;  // guest Process.killProcess(self) 语义
   bool reset_ui_requested = false;
   uint32_t pending_object_click = 0;
   uint32_t pending_focus_object = 0;

@@ -36,6 +36,7 @@
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 #include "native_binding/guest_native_jni_runtime.h"
 #include "native_binding/guest_native_search.h"
 #include "guest_jni/jni_env.h"
@@ -1144,6 +1145,12 @@ bool NativeManager::LoadGuestNativeLibrary(
     nativevm::SetGuestExecutionCancellationCheck(
         &dexvm::runtime::GuestExecutionCancelled);
     native_runtime_ = std::make_unique<nativevm::NativeRuntime>();
+    native_runtime_->SetCurrentJavaThreadProvider(
+        [](void*, uint64_t* peer, bool* is_main, const char** name) {
+          return dexvm::runtime::CurrentGuestJavaThreadNativeIdentity(
+              peer, is_main, name);
+        },
+        nullptr);
     native_runtime_->SetProcessIdentity(
         guest_process_package_, guest_process_data_root_, guest_process_pid_,
         guest_process_parent_pid_, guest_process_uid_,

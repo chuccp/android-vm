@@ -4,6 +4,11 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <atomic>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <unistd.h>
+#endif
 
 #include "nativevm/thread_internal.h"
 
@@ -18,6 +23,9 @@ struct GuestBlockSafeScope {
 }
 
 namespace dexvm::nativevm {
+namespace { thread_local int g_diag_tls_held = 0; }
+int DiagTlsHeldMutexCount() { return g_diag_tls_held; }
+void DiagTlsResetHeld() { g_diag_tls_held = 0; }
 int GuestThreadManager::MutexAttrInit(uint64_t address) {
   if (address == 0)
     return EINVAL;
@@ -134,6 +142,49 @@ int GuestThreadManager::MutexDestroy(uint64_t address) {
   return 0;
 }
 
+static std::atomic<int> g_diag_mtx_logs{0};
+static std::atomic<uint64_t> g_diag_dump_addr{0};
+static inline void DiagMtx(const char* fmt, ...);
+static inline uint64_t MtxGuestCaller(GuestThread* thread) {
+  uint64_t fp = thread->cpu().ReadX(29);
+  uint64_t prev = 0, ret = 0;
+  if (fp == 0 || !thread->cpu().ReadGuestMemory(fp, &prev, 8) || prev == 0 ||
+      !thread->cpu().ReadGuestMemory(prev + 8, &ret, 8)) return 0;
+  return ret;
+}
+static inline void MtxDiagPush(GuestMutexState* state, char op, uint32_t tid,
+                               uint32_t owner, unsigned depth, uint64_t lr,
+                               uint64_t fp, uint64_t caller) {
+  if (state == nullptr) return;
+  unsigned slot = state->diag_next++ & 31u;
+  state->diag[slot].op = op;
+  state->diag[slot].tid = tid;
+  state->diag[slot].host = static_cast<int>(::gettid());
+  state->diag[slot].owner = owner;
+  state->diag[slot].depth = depth;
+  state->diag[slot].lr = lr;
+  state->diag[slot].fp = fp;
+  state->diag[slot].caller = caller;
+}
+#if defined(__ANDROID__)
+static void MtxDiagDump(GuestMutexState* state, uint64_t address, unsigned count) {
+  unsigned start = state->diag_next >= count ? state->diag_next - count : 0;
+  __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                      "hist addr=0x%llx next=%u",
+                      static_cast<unsigned long long>(address), state->diag_next);
+  for (unsigned i = 0; i < count; ++i) {
+    const GuestMutexState::DiagEvent& e = state->diag[(start + i) & 31u];
+    if (e.op == 0) continue;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                        "hist addr=0x%llx #%u op=%c tid=%u host=%d owner=%u depth=%u lr=0x%llx fp=0x%llx caller=0x%llx",
+                        static_cast<unsigned long long>(address), start + i, e.op,
+                        e.tid, e.host, e.owner, e.depth,
+                        static_cast<unsigned long long>(e.lr),
+                        static_cast<unsigned long long>(e.fp),
+                        static_cast<unsigned long long>(e.caller));
+  }
+}
+#endif
 int GuestThreadManager::AcquireMutex(
     uint64_t address, GuestThread *thread,
     std::chrono::system_clock::time_point deadline, bool timed,
@@ -146,10 +197,23 @@ int GuestThreadManager::AcquireMutex(
   {
     std::lock_guard<std::mutex> lock(sync_mutex_);
     auto &entry = mutexes_[address];
-    if (!entry)
+    if (!entry) {
       entry = std::make_shared<GuestMutexState>();
+      // bionic 静态初始化互斥量语义：未经过 pthread_mutex_init 的静态
+      // pthread_mutex_t 在首 32 位里编码类型（PTHREAD_MUTEX_KIND_OFFSET_NP=14，
+      // PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP = (1<<14)）。锁字低 14 位为 0
+      // 表示尚未被使用，据此还原递归/错误检查类型，避免递归静态锁被当成普通锁
+      // 返回 EDEADLK（实证：libsgmainso 的递归静态锁 pthread_mutex_lock 自锁）。
+      uint32_t raw = 0;
+      if (thread->cpu().ReadGuestMemory(address, &raw, 4) &&
+          (raw & 0x3FFFu) == 0) {
+        uint32_t kind = (raw >> 14) & 0x3u;
+        if (kind == 1 || kind == 2) entry->type = static_cast<int>(kind);
+      }
+    }
     state = entry;
   }
+  int spins = 0;
   for (;;) {
     if (thread->should_cancel_at_point())
       return ECANCELED;
@@ -171,13 +235,78 @@ int GuestThreadManager::AcquireMutex(
       if (timed && std::chrono::system_clock::now() >= deadline) {
         return ETIMEDOUT;
       }
+      ++spins;
+#if defined(__ANDROID__)
+      if (spins == 25) {
+        uint64_t caller = 0;
+        thread->cpu().ReadGuestMemory(thread->cpu().ReadX(31) + 8, &caller, 8);
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                            "wait tid=%u host=%d addr=0x%llx owner=%u depth=%u lr=0x%llx caller=0x%llx",
+                            thread->tid(), static_cast<int>(::gettid()),
+                            static_cast<unsigned long long>(address),
+                            state->owner_tid, state->depth,
+                            static_cast<unsigned long long>(thread->cpu().ReadX(30)),
+                            static_cast<unsigned long long>(caller));
+        uint64_t expected = 0;
+        if (g_diag_dump_addr.compare_exchange_strong(expected, address)) {
+          MtxDiagDump(state.get(), address, 32);
+        }
+      }
+#endif
       continue;
     }
+#if defined(__ANDROID__)
+    if (spins >= 25) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                          "got tid=%u host=%d addr=0x%llx spins=%d newowner=%u",
+                          thread->tid(), static_cast<int>(::gettid()),
+                          static_cast<unsigned long long>(address), spins,
+                          state->owner_tid);
+    }
+#endif
     if (state->not_recoverable) {
       state->native.unlock();
       return ENOTRECOVERABLE;
     }
     if (state->owner_tid == thread->tid() && state->type != 1) {
+#if defined(__ANDROID__)
+      static std::atomic<int> self_logs{0};
+      int self_idx = self_logs.fetch_add(1);
+      if (self_idx < 30) {
+        uint64_t guest_caller = 0;
+        thread->cpu().ReadGuestMemory(thread->cpu().ReadX(31) + 8,
+                                      &guest_caller, 8);
+        __android_log_print(
+            ANDROID_LOG_INFO, "DexVmMtx",
+            "SELF tid=%u host=%d addr=0x%llx type=%d depth=%u lr=0x%llx caller=0x%llx",
+            thread->tid(), static_cast<int>(::gettid()),
+            static_cast<unsigned long long>(address), state->type,
+            state->depth,
+            static_cast<unsigned long long>(thread->cpu().ReadX(30)),
+            static_cast<unsigned long long>(guest_caller));
+        if (self_idx < 10) {
+          uint64_t fp = thread->cpu().ReadX(29);
+          for (int fi = 0; fi < 14 && fp != 0; ++fi) {
+            uint64_t prev = 0, ret = 0;
+            if (!thread->cpu().ReadGuestMemory(fp, &prev, 8) ||
+                !thread->cpu().ReadGuestMemory(fp + 8, &ret, 8) ||
+                prev == fp) {
+              break;
+            }
+            __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                                "SELFFRAME tid=%u #%d fp=0x%llx ret=0x%llx",
+                                thread->tid(), fi,
+                                static_cast<unsigned long long>(fp),
+                                static_cast<unsigned long long>(ret));
+            fp = prev;
+          }
+        }
+      }
+#endif
+      if (state->diag[(state->diag_next - 1) & 31u].op != 'D') {
+        MtxDiagPush(state.get(), 'D', thread->tid(), state->owner_tid,
+                    state->depth, thread->cpu().ReadX(30), thread->cpu().ReadX(29), MtxGuestCaller(thread));
+      }
       state->native.unlock();
       return nonblocking ? EBUSY : EDEADLK;
     }
@@ -187,6 +316,20 @@ int GuestThreadManager::AcquireMutex(
       state->owner_tid = thread->tid();
       state->depth = 1;
     }
+    ++g_diag_tls_held;
+    MtxDiagPush(state.get(), 'A', thread->tid(), state->owner_tid,
+                state->depth, thread->cpu().ReadX(30), thread->cpu().ReadX(29), MtxGuestCaller(thread));
+#if defined(__ANDROID__)
+    if (thread->is_main() && g_diag_mtx_logs.fetch_add(1) < 4000) {
+      uint64_t caller = 0;
+      thread->cpu().ReadGuestMemory(thread->cpu().ReadX(31) + 8, &caller, 8);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                          "ACQ tid=%u host=%d addr=0x%llx depth=%u caller=0x%llx",
+                          thread->tid(), static_cast<int>(::gettid()),
+                          static_cast<unsigned long long>(address), state->depth,
+                          static_cast<unsigned long long>(caller));
+    }
+#endif
     return state->inconsistent ? EOWNERDEAD : 0;
   }
 }
@@ -214,13 +357,44 @@ int GuestThreadManager::MutexUnlock(uint64_t address, GuestThread *thread) {
   {
     std::lock_guard<std::mutex> lock(sync_mutex_);
     auto found = mutexes_.find(address);
-    if (found == mutexes_.end() || thread == nullptr)
+    if (found == mutexes_.end() || thread == nullptr) {
+#if defined(__ANDROID__)
+      static std::atomic<int> early_logs{0};
+      if (early_logs.fetch_add(1) < 40) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                            "UNLOCK_MISS addr=0x%llx thread=%p cur=%p",
+                            static_cast<unsigned long long>(address),
+                            static_cast<void*>(thread),
+                            static_cast<void*>(Current()));
+      }
+#endif
       return EPERM;
+    }
     state = found->second;
   }
-  if (state->owner_tid != thread->tid() || state->depth == 0)
+  if (state->owner_tid != thread->tid() || state->depth == 0) {
+    MtxDiagPush(state.get(), 'X', thread->tid(), state->owner_tid,
+                state->depth, thread->cpu().ReadX(30), thread->cpu().ReadX(29), MtxGuestCaller(thread));
+#if defined(__ANDROID__)
+    if (thread != nullptr && thread->is_main() && g_diag_mtx_logs.fetch_add(1) < 4000) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                          "RELFAIL tid=%u host=%d addr=0x%llx owner=%u depth=%u",
+                          thread->tid(), static_cast<int>(::gettid()),
+                          static_cast<unsigned long long>(address),
+                          state->owner_tid, state->depth);
+    }
+#endif
     return EPERM;
+  }
   --state->depth;
+#if defined(__ANDROID__)
+  if (thread->is_main() && g_diag_mtx_logs.fetch_add(1) < 4000) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+                        "REL tid=%u host=%d addr=0x%llx depth=%u",
+                        thread->tid(), static_cast<int>(::gettid()),
+                        static_cast<unsigned long long>(address), state->depth);
+  }
+#endif
   const bool needs_recovery_check =
       state->depth == 0 && state->inconsistent && state->robust;
   if (state->depth == 0) {
@@ -230,6 +404,9 @@ int GuestThreadManager::MutexUnlock(uint64_t address, GuestThread *thread) {
       state->not_recoverable = true;
     }
   }
+  if (state->depth == 0 && g_diag_tls_held > 0) --g_diag_tls_held;
+  MtxDiagPush(state.get(), 'R', thread->tid(), state->owner_tid,
+              state->depth, thread->cpu().ReadX(30), thread->cpu().ReadX(29), MtxGuestCaller(thread));
   state->native.unlock();
   return needs_recovery_check ? ENOTRECOVERABLE : 0;
 }

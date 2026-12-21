@@ -150,6 +150,9 @@ struct VmThreadContext {
   std::atomic<int> host_tid{0};
   // 原生上下文（GuestThread/JNIEnv）生命周期 token
   void* native_token = nullptr;
+  // Java 线程名缓存：native runtime 激活晚于线程入口时，首次 JNI 调用前按需
+  // 挂接 GuestThread 需要使用与线程入口一致的名字。
+  std::string java_name;
   // OS 栈边界（GC 保守扫描 / 栈护栏）
   std::atomic<uintptr_t> stack_low{0};
   std::atomic<uintptr_t> stack_high{0};
@@ -687,6 +690,7 @@ void EnterThreadEnv(VmThreadContext* ctx) {
     if (ctx->native_token == nullptr) {
       std::string name = ctx->state != nullptr ? ThreadPeerName(*ctx->state, ctx->thread)
                                                : std::string("Thread");
+      ctx->java_name = name;
       ctx->native_token = hooks->enter(
           static_cast<uint32_t>(ctx->tid),
           reinterpret_cast<uint64_t>(ctx->thread), name.c_str(), ctx->is_main,
@@ -1270,6 +1274,17 @@ bool CurrentGuestThreadStackBounds(uintptr_t* low, uintptr_t* high) {
 }
 
 void* CurrentGuestThreadHandle() { return g_current_ctx; }
+bool CurrentGuestJavaThreadNativeIdentity(uint64_t* peer, bool* is_main,
+                                          const char** name) {
+  VmThreadContext* ctx = g_current_ctx;
+  if (ctx == nullptr || ctx->native_token == nullptr) return false;
+  if (peer != nullptr) *peer = reinterpret_cast<uint64_t>(ctx->thread);
+  if (is_main != nullptr) *is_main = ctx->is_main;
+  if (name != nullptr) {
+    *name = ctx->java_name.empty() ? nullptr : ctx->java_name.c_str();
+  }
+  return true;
+}
 VMState* CurrentSessionState() {
   return scope::CurrentVMState();
 }
@@ -1539,6 +1554,7 @@ void* GuestThreadAttachCurrentLazy(VMState* state) {
   SetCurrentCtx(ctx);
   RecordStackBounds(ctx);
   std::string thread_name = "Thread-" + std::to_string(ctx->tid);
+  ctx->java_name = thread_name;
   VObject* peer = state != nullptr
                       ? CreateAttachedNativeThreadPeer(*state, ctx, thread_name)
                       : nullptr;

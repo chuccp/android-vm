@@ -184,8 +184,14 @@ bool VClass::IsAssignableFrom(VClass* other) const {
         if (stack[i] == c) return;
       }
       if (n == cap) {
-        overflow.assign(stack, stack + n);
-        overflow.reserve(cap * 2);
+        // 注意：二次扩容时 stack 已指向 overflow.data()，不能用
+        // overflow.assign(stack, stack + n) 对自身区间赋值（UB，扩容会
+        // 使源迭代器悬空并污染元素指针，实证淘宝接口图 >256 项时崩溃在
+        // 守卫页）。先拷贝进独立 vector 再 swap。
+        std::vector<VClass*> next;
+        next.reserve(cap * 2);
+        next.insert(next.end(), stack, stack + n);
+        overflow.swap(next);
         stack = overflow.data();
         cap = overflow.capacity();
       }

@@ -2206,6 +2206,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
   if (process != nullptr) {
     AddIntrinsicMethod(process, "myPid", {}, "I", stat, ProcessMyPid);
     AddIntrinsicMethod(process, "myTid", {}, "I", stat, ProcessMyTid);
+    AddIntrinsicMethod(process, "killProcess", {"I"}, "V", stat, ProcessKillProcess);
     AddIntrinsicMethod(process, "myUid", {}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(process, "myProcessName", {}, "Ljava/lang/String;", stat,
                        AppGetProcessName);
@@ -4260,6 +4261,7 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   if (vm_process != nullptr) {
     AddIntrinsicMethod(vm_process, "myPid", {}, "I", stat, ProcessMyPid);
     AddIntrinsicMethod(vm_process, "myTid", {}, "I", stat, ProcessMyTid);
+    AddIntrinsicMethod(vm_process, "killProcess", {"I"}, "V", stat, ProcessKillProcess);
     AddIntrinsicMethod(vm_process, "myUid", {}, "I", stat, ProcessMyUid);
     AddIntrinsicMethod(vm_process, "myProcessName", {}, "Ljava/lang/String;", stat,
                        AppGetProcessName);

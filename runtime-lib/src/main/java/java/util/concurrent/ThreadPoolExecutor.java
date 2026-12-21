@@ -115,12 +115,16 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
             // 分段任务）会在重试超时后抛 RejectedExecutionException，invokeAll
             // 立即返回，DownloadLaunchRunnable 误判完成并命中断言
             // "sofar[x] not equal total[y]" 放弃整包。
-            if (!offered && workerCount < maximumPoolSize) {
-                addWorker();
-            }
-            if ((workerCount == 0
-                    || (workerCount < corePoolSize && activeCount >= workerCount))
+            if (!offered) {
+                if (workerCount < maximumPoolSize) {
+                    addWorker();
+                }
+            } else if ((workerCount == 0 || workerCount < corePoolSize)
                     && workerCount < maximumPoolSize) {
+                // JDK 语义：只要当前 worker 数低于 corePoolSize，提交任务就要
+                // 补足核心 worker；不能等 activeCount 追平，否则突发提交时只
+                // 创建一个 worker，后续任务排在线程池队列里长期饥饿，依赖多个
+                // worker 并行的任务图（如淘宝启动 TaskScheduler）会永久卡死。
                 addWorker();
             }
             if (!offered) {
@@ -476,7 +480,9 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                             if (shutdown) {
                                 return;
                             }
-                            if (workerCount > corePoolSize) {
+                            // JDK allowCoreThreadTimeOut 语义：开启后核心线程
+                            // 空闲超时同样退出；未开启时仅非核心线程退出。
+                            if (allowCoreTimeout || workerCount > corePoolSize) {
                                 return;
                             }
                         }
@@ -513,6 +519,12 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                     removeWorker(this);
                     if (shutdown && workerCount == 0) {
                         terminated();
+                    } else if (!shutdown && !workQueue.isEmpty()
+                            && workerCount < Math.max(1, corePoolSize)) {
+                        // 空闲 worker 超时退出与 execute() 并发时，任务可能已入队
+                        // 但补 worker 判断早于退出完成；退出时兜底补足，避免队列
+                        // 残留任务无人消费。
+                        addWorker();
                     }
                 }
             }

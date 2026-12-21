@@ -3727,7 +3727,9 @@ void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
                            std::set<VObject*>* visible_views) {
   if (view == nullptr || view->klass == nullptr) return;
   if (ViewI(view, "mVisibility") != 0) return;  // INVISIBLE / GONE 不绘制
-  visible_views->insert(view);
+  // 防御 mChildren 异常环（历史脏状态/复用池残留）：已访问视图不再递归，
+  // 否则每帧 CollectGuestDrawSites 会无限递归烧满 CPU。
+  if (!visible_views->insert(view).second) return;
   if (GuestViewOwnsCanvasDraw(view) || GuestViewOwnsCanvasDispatchDraw(view)) {
     sites->push_back(GuestDrawCaptureSite{view, ox, oy});
   }

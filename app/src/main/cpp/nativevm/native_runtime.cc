@@ -1504,6 +1504,22 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                       address_space_.WritableBytesFrom(destination) >= count;
     if (!fast && (!address_space_.IsReadable(source, count) ||
                   !address_space_.IsWritable(destination, count))) {
+#if defined(__ANDROID__)
+      static std::atomic<int> memcpy_fault_logs{0};
+      if (memcpy_fault_logs.fetch_add(1) < 12) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMemcpyFault",
+                            "dst=0x%llx src=0x%llx count=%llu dst_ok=%d src_ok=%d dst_avail=%zu src_avail=%zu sp=0x%llx lr=0x%llx",
+                            static_cast<unsigned long long>(destination),
+                            static_cast<unsigned long long>(source),
+                            static_cast<unsigned long long>(count),
+                            address_space_.IsWritable(destination, count) ? 1 : 0,
+                            address_space_.IsReadable(source, count) ? 1 : 0,
+                            address_space_.WritableBytesFrom(destination),
+                            address_space_.ReadableBytesFrom(source, count),
+                            static_cast<unsigned long long>(cpu.ReadX(31 & 31)),
+                            static_cast<unsigned long long>(cpu.ReadX(30)));
+      }
+#endif
       if (error != nullptr) *error = "nativevm: memcpy memory fault";
       return false;
     }
@@ -1854,6 +1870,10 @@ NativeRuntime::CallExport(const std::string &name,
   if (!FindExport(name, &symbol)) {
     result.error = "nativevm: export not found: " + name;
     return result;
+  }
+  if (threads_->Current() == nullptr) EnsureCurrentJavaThreadAttached();
+  if (threads_->Current() != nullptr) {
+    return CallInternal(symbol.address, arguments);
   }
   return CallAddress(symbol.address, arguments);
 }

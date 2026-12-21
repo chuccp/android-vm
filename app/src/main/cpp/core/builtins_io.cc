@@ -350,6 +350,13 @@ VObject* FISDescriptor(VMState& state, VObject* self, bool* ok) {
 }
 }  // namespace
 
+// 供其他文件系统 intrinsic（RandomAccessFile 等）共用 /proc/<guest>/... 投影。
+bool ReadGuestVirtualFile(VMState &state, const std::string &path,
+                          std::string *content) {
+  if (content == nullptr) return false;
+  return GuestProcContent(path, content, state.guest.vm_parent_process_id);
+}
+
 int32_t FDHostFd(VObject* fdobj) {
   if (fdobj == nullptr) return -1;
   VField* f = FindInstField(fdobj->klass, "fd");

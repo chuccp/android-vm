@@ -912,6 +912,26 @@ Value CtxGetStringArgs(VMState& state, VObject* self, const Value* args, size_t 
   return ResGetStringArgs(state, res, args, n, ok);
 }
 
+// 临时 GC 根：多对象装配期（AllocArray -> InitializeClass/AllocObject/InvokeMethod）
+// 中间产物只存在于 C++ 局部指针，主动 GC 会把尚未挂到最终对象上的数组/对象回收，
+// 槽位复用后字段指向他类对象（曾表现为 TypedArray.mRsrcs 指向 StringBuilder）。
+struct TempPinSet {
+  VMState& state;
+  std::vector<void*> objs;
+  explicit TempPinSet(VMState& s) : state(s) {}
+  void add(void* obj) {
+    if (obj == nullptr || state.heap == nullptr) return;
+    state.heap->Pin(obj);
+    objs.push_back(obj);
+  }
+  ~TempPinSet() {
+    if (state.heap == nullptr) return;
+    for (void* obj : objs) state.heap->Unpin(obj);
+  }
+  TempPinSet(const TempPinSet&) = delete;
+  TempPinSet& operator=(const TempPinSet&) = delete;
+};
+
 // Context.obtainStyledAttributes 族：AOSP = getTheme().obtainStyledAttributes。
 // 主题/样式表层（theme -> defStyleAttr -> defStyleRes 解析链）后置；当前最小面 =
 // 空值 TypedArray（所有 getter 回落 defValue —— AOSP「主题未声明该属性」同值），
@@ -963,13 +983,21 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
     length = reinterpret_cast<VArray*>(attrs_ref)->length;
   }
   // rsrcs = 请求的 attr id 表（零值 = 未解析）
+  TempPinSet pins(state);
   VArray* rsrcs = state.linker->AllocArray(int_arr, length);
-  VArray* data = state.linker->AllocArray(int_arr, length * 6);
-  if (rsrcs == nullptr || data == nullptr) {
+  if (rsrcs == nullptr) {
     state.ThrowNew("Ljava/lang/OutOfMemoryError;", "obtainStyledAttributes");
     *ok = false;
     return r;
   }
+  pins.add(rsrcs);
+  VArray* data = state.linker->AllocArray(int_arr, length * 6);
+  if (data == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "obtainStyledAttributes");
+    *ok = false;
+    return r;
+  }
+  pins.add(data);
   // AttributeSet 值面：VM 的 VmAttributeSet 按资源 id 携带 XML 属性（含名称被
   // 混淆的 app 属性），按 AOSP obtainStyledAttributes 口径用 styleable 里的
   // attr id 做匹配并填充 TypedArray（ConstraintLayout 等库构造器据此解析约束）。
@@ -1178,6 +1206,7 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
     *ok = false;
     return r;
   }
+  pins.add(ta);
   VMethod* ctor = nullptr;
   for (auto& m : ta_cls->direct_methods) {
     if (m.name == "<init>" && m.param_types.size() == 4) {
@@ -1210,6 +1239,7 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
     VArray* arr = str_arr != nullptr
                       ? state.linker->AllocArray(str_arr, static_cast<int32_t>(vm_attr_strings.size()))
                       : nullptr;
+    pins.add(arr);
     if (arr != nullptr) {
       for (size_t i = 0; i < vm_attr_strings.size(); i++) {
         ObjHeader* sv = reinterpret_cast<ObjHeader*>(state.linker->AllocString(
@@ -1403,8 +1433,12 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
     return nullptr;
   }
   VArray* rsrcs = state.linker->AllocArray(int_arr, length);
+  if (rsrcs == nullptr) return nullptr;
+  TempPinSet pins(state);
+  pins.add(rsrcs);
   VArray* data = state.linker->AllocArray(int_arr, length * 6);
-  if (rsrcs == nullptr || data == nullptr) return nullptr;
+  if (data == nullptr) return nullptr;
+  pins.add(data);
   auto t_bt_total0 = std::chrono::steady_clock::now();
   g_theme_diag = ThemeResolveDiag{};
   std::vector<std::string> strings;
@@ -1471,6 +1505,7 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
 #endif
   VObject* ta = state.linker->AllocObject(ta_cls);
   if (ta == nullptr) return nullptr;
+  pins.add(ta);
   VMethod* ctor = nullptr;
   for (auto& m : ta_cls->direct_methods) {
     if (m.name == "<init>" && m.param_types.size() == 4) {
@@ -1493,6 +1528,7 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
     VArray* arr = str_arr != nullptr
                       ? state.linker->AllocArray(str_arr, static_cast<int32_t>(strings.size()))
                       : nullptr;
+    pins.add(arr);
     if (arr != nullptr) {
       for (size_t i = 0; i < strings.size(); i++) {
         ObjHeader* s = reinterpret_cast<ObjHeader*>(state.linker->AllocString(

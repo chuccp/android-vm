@@ -741,6 +741,17 @@ public class MainActivity extends Activity {
         boolean wasActive = activeTask == task;
         GuestAppTask next = wasActive ? pendingTask : null;
         if (wasActive) pendingTask = null;
+        boolean guestSelfExited = false;
+        if (processId > 0) {
+            try {
+                guestSelfExited = NativeBridge.nativeAppProcessSelfExited(processId);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (guestSelfExited && wasActive) {
+            // 应用内 Process.killProcess(self) / System.exit：进程终止即离开前台回到桌面。
+            sessionExitRequested = true;
+        }
         if (!destroyed && wasActive) finishRun(task.entry.label, result);
         if (processId > 0) {
             try {

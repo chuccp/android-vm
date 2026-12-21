@@ -59,6 +59,7 @@ Value OsSetenv(VMState& state, VObject* self, const Value* args, size_t n, bool*
 Value OsSymlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsStatvfs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ProcessKillProcess(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyTid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyUserHandle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

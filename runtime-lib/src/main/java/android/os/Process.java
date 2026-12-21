@@ -66,6 +66,7 @@ public class Process {
     }
 
     public static void killProcess(int pid) {
+        VmProcess.killProcess(pid);
     }
 
     public static void sendSignal(int pid, int signal) {

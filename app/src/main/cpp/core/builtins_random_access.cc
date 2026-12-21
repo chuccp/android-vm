@@ -38,6 +38,14 @@ Value RafNativePrepare(VMState &state, VObject *self, const Value *args,
   }
   std::string path = Mutf8Arg(args[0]);
   bool writable = args[1].i != 0;
+  // 虚拟 procfs 只读文件（如 /proc/<guest_pid>/stat）：与 FileInputStream 同口径
+  // 走 GuestProcContent 投影，而不是宿主真实 /proc 路径。
+  std::string virtual_content;
+  if (!writable && ReadGuestVirtualFile(state, path, &virtual_content)) {
+    r.i = 1;
+    *ok = true;
+    return r;
+  }
   int flags = writable ? (O_RDWR | O_CREAT) : O_RDONLY;
   int fd = ::open(GuestPathToHost(path).c_str(), flags, 0666);
   r.i = fd >= 0 ? 1 : 0;
@@ -57,6 +65,12 @@ Value RafNativeSize(VMState &state, VObject *self, const Value *args, size_t n,
     return r;
   }
   std::string path = Mutf8Arg(args[0]);
+  std::string virtual_content;
+  if (ReadGuestVirtualFile(state, path, &virtual_content)) {
+    r.l = static_cast<int64_t>(virtual_content.size());
+    *ok = true;
+    return r;
+  }
   struct stat st;
   r.l = ::stat(GuestPathToHost(path).c_str(), &st) == 0 ? static_cast<int64_t>(st.st_size) : 0;
   *ok = true;
@@ -88,6 +102,25 @@ Value RafNativeReadAt(VMState &state, VObject *self, const Value *args,
     r.i = 0;
     *ok = true;
     return r;
+  }
+  {
+    std::string virtual_content;
+    if (ReadGuestVirtualFile(state, path, &virtual_content)) {
+      if (pos < 0) pos = 0;
+      const size_t start = static_cast<size_t>(pos);
+      if (start >= virtual_content.size()) {
+        r.i = -1;
+        *ok = true;
+        return r;
+      }
+      int32_t count = static_cast<int32_t>(virtual_content.size() - start);
+      if (count > len) count = len;
+      ArrSetBytes(target, off, count,
+                  reinterpret_cast<const uint8_t *>(virtual_content.data() + start));
+      r.i = count;
+      *ok = true;
+      return r;
+    }
   }
   int fd = ::open(GuestPathToHost(path).c_str(), O_RDONLY);
   if (fd < 0) {

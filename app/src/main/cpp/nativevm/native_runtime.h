@@ -92,6 +92,15 @@ public:
   void SetGuestLibraryResolver(GuestLibraryResolver resolver) {
     guest_library_resolver_ = std::move(resolver);
   }
+  // 当前 OS 线程的 Java 线程身份提供者（由 JNI/运行时层安装）：native runtime
+  // 激活晚于 Java 线程启动时，首次进入 guest native 代码前按需补齐 GuestThread。
+  using CurrentJavaThreadProvider = bool (*)(void* ctx, uint64_t* peer,
+                                             bool* is_main, const char** name);
+  void SetCurrentJavaThreadProvider(CurrentJavaThreadProvider provider,
+                                    void* ctx) {
+    current_java_thread_provider_ = provider;
+    current_java_thread_provider_ctx_ = ctx;
+  }
   bool FindExport(const std::string &name, GuestSymbol *symbol) const;
   bool FindExportInModule(const std::string &name, uint32_t module_generation,
                           GuestSymbol *symbol) const;
@@ -164,6 +173,7 @@ private:
   bool HandleExternal(uint64_t token, A64Cpu &cpu, std::string *error);
   bool HandleGuestSyscall(A64Cpu &cpu, std::string *error);
   bool EnsureMainThread(std::string *error);
+  bool EnsureCurrentJavaThreadAttached();
   bool InitializeGuestStdio(std::string *error);
   bool InitializeGuestTimeGlobals(std::string *error);
   bool ResolveIfuncs(ElfImage &image, std::string *error);
@@ -204,6 +214,8 @@ private:
   std::unique_ptr<GuestSignalDispatcher> signals_;
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;
   GuestThread *main_thread_ = nullptr;
+  CurrentJavaThreadProvider current_java_thread_provider_ = nullptr;
+  void *current_java_thread_provider_ctx_ = nullptr;
   std::map<std::string, uint64_t, std::less<>> external_symbols_;
   struct ExternalNameEntry {
     std::string name;

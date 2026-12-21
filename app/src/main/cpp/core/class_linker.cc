@@ -444,9 +444,12 @@ bool ClassLinker::GetClassGenericSignature(VClass* klass, std::string* out) {
 }
 
 VClass* ClassLinker::PrimitiveClass(char type) {
-  runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
-  auto it = primitive_classes_.find(type);
-  if (it != primitive_classes_.end()) return it->second;
+  {
+    runtime_lib::VmSharedLock lock(class_mu_);
+    auto it = primitive_classes_.find(type);
+    if (it != primitive_classes_.end()) return it->second;
+  }
+  // 锁外分配/构造，避免 Heap::Alloc 触发 GC 后回调 AllClassesSnapshot 自锁。
   VClass* k = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass), true));
   if (k == nullptr) return nullptr;
   new (k) VClass();
@@ -455,22 +458,31 @@ VClass* ClassLinker::PrimitiveClass(char type) {
   k->primitive_type = type;
   k->object_size = sizeof(ObjHeader);
   k->status = ClassStatus::kInitialized;
-  // 类镜像面：与 FindArrayClass 同口径，基元 Class 也是 java.lang.Class 实例。
-  // 缺这个槽时对象引用会被引用检查当脏引用清成 null——实证：int.class 出现在
-  // 反射参数数组里变成 null，getMethod("getPixel", int.class, int.class) 抛
-  // NullPointerException: parameter type is null。
-  auto cls_it = class_table_.find("Ljava/lang/Class;");
-  if (cls_it != class_table_.end()) k->klass = cls_it->second;
-  primitive_classes_[type] = k;
-  all_classes_.push_back(k);
+  {
+    runtime_lib::VmSharedLock lock(class_mu_);
+    auto cls_it = class_table_.find("Ljava/lang/Class;");
+    if (cls_it != class_table_.end()) k->klass = cls_it->second;
+  }
+  {
+    runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
+    auto it = primitive_classes_.find(type);
+    if (it != primitive_classes_.end()) return it->second;
+    primitive_classes_[type] = k;
+    all_classes_.push_back(k);
+  }
   return k;
 }
 
 VClass* ClassLinker::FindArrayClass(VClass* component) {
-  runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
   std::string desc = "[" + component->descriptor;
-  auto it = array_classes_.find(desc);
-  if (it != array_classes_.end()) return it->second;
+  {
+    runtime_lib::VmSharedLock lock(class_mu_);
+    auto it = array_classes_.find(desc);
+    if (it != array_classes_.end()) return it->second;
+  }
+  // 不在持有 class_mu_ 期间分配：Heap::Alloc 可能触发 GC，而 GC 的
+  // AllClassesSnapshot 需要再次拿 class_mu_（自锁死锁）。对齐 DefineClass：
+  // 锁外构造完成后在写锁内二次查重发布。
   VClass* k = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass), true));
   if (k == nullptr) return nullptr;
   new (k) VClass();
@@ -480,15 +492,23 @@ VClass* ClassLinker::FindArrayClass(VClass* component) {
   k->class_loader = component->class_loader;
   k->object_size = sizeof(VArray);
   k->status = ClassStatus::kInitialized;
-  // 数组 super = java.lang.Object（若可用）
-  auto obj_it = class_table_.find("Ljava/lang/Object;");
-  if (obj_it != class_table_.end()) k->super_class = obj_it->second;
-  // 类镜像面：klass 槽挂 class_class（Class.getName/toString/instanceof 面
-  // ——镜像即对象,checkcast/接口派发按 java.lang.Class 实例走正常路径）
-  auto cls_it = class_table_.find("Ljava/lang/Class;");
-  if (cls_it != class_table_.end()) k->klass = cls_it->second;
-  array_classes_[desc] = k;
-  all_classes_.push_back(k);
+  {
+    runtime_lib::VmSharedLock lock(class_mu_);
+    // 数组 super = java.lang.Object（若可用）
+    auto obj_it = class_table_.find("Ljava/lang/Object;");
+    if (obj_it != class_table_.end()) k->super_class = obj_it->second;
+    // 类镜像面：klass 槽挂 class_class（Class.getName/toString/instanceof 面
+    // ——镜像即对象,checkcast/接口派发按 java.lang.Class 实例走正常路径）
+    auto cls_it = class_table_.find("Ljava/lang/Class;");
+    if (cls_it != class_table_.end()) k->klass = cls_it->second;
+  }
+  {
+    runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
+    auto it = array_classes_.find(desc);
+    if (it != array_classes_.end()) return it->second;
+    array_classes_[desc] = k;
+    all_classes_.push_back(k);
+  }
   return k;
 }
 

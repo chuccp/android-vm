@@ -11,6 +11,8 @@ public final class VmProcess {
 
     public static native int myUid();
 
+    public static native void killProcess(int pid);
+
     public static native String myProcessName();
 
     public static native String currentProcessName();

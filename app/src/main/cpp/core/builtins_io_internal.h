@@ -11,6 +11,8 @@
 
 namespace dexvm::runtime {
 
+bool ReadGuestVirtualFile(VMState &state, const std::string &path,
+                           std::string *content);
 bool ArrGetBytes(VArray *array, int32_t offset, int32_t length, uint8_t *dst);
 void ArrSetBytes(VArray *array, int32_t offset, int32_t length,
                  const uint8_t *src);

@@ -8,6 +8,8 @@
 // 读写由 g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）。
 
 #include "core/diag_log.h"
+#include "core/thread_runtime.h"
+#include "runtime_session/app_process_manager.h"
 #include "core/framework_builtins.h"
 #include "core/session_data.h"
 #include "core/scope_state.h"
@@ -2137,6 +2139,30 @@ Value HandlerHasCallbacks(VMState& state, VObject* self, const Value* args, size
 
 // ---- android.os.Process / UserHandle ----
 
+Value ProcessKillProcess(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1) return r;
+  const int32_t pid = args[0].i;
+  const int32_t my_pid = state.guest.vm_process_id != 0
+                             ? state.guest.vm_process_id
+                             : static_cast<int32_t>(::getpid());
+  if (pid != my_pid) return r;  // 单进程 VM：无权限/不存在的外部 pid 忽略
+  if (auto process = dexvm::session::CurrentAppProcess()) {
+    std::lock_guard<std::mutex> lk(process->session.mu);
+    process->session.self_exited = true;
+    process->session.stop_requested = true;
+  } else {
+    dexvm::session::SessionState& session = dexvm::session::CurrentSessionState();
+    std::lock_guard<std::mutex> lk(session.mu);
+    session.self_exited = true;
+    session.stop_requested = true;
+  }
+  dexvm::runtime::RequestGuestSessionStopForState(&state);
+  return r;
+}
+
 Value ProcessMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   (void)args;
@@ -2645,10 +2671,11 @@ Value SCElapsedRealtime(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   Value r{};
-  // Android elapsedRealtime ≈ 自开机（含深睡）；宿主墙钟为可观察投影
-  r.l = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count();
+  // AOSP：elapsedRealtime 是自开机起的单调时钟，与 uptimeMillis 同基准（仅
+  // 多计深睡，唤醒态近似相等），绝不是 Unix epoch 墙钟。旧实现返回墙钟会让
+  // 应用用 elapsedRealtime 计算的 Handler when 变成 1.7e12，主 Looper 永远
+  // 排不到期，延迟消息队列无限增长并把 enqueueMessage 拖成 O(n) 100% CPU。
+  r.l = UptimeNowMs();
   return r;
 }
 
@@ -2659,9 +2686,7 @@ Value SCElapsedRealtimeNanos(VMState& state, VObject* self, const Value* args, s
   (void)n;
   *ok = true;
   Value r{};
-  r.l = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count();
+  r.l = UptimeNowMs() * 1000000LL;
   return r;
 }
 

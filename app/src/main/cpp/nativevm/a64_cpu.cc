@@ -33,6 +33,8 @@
 
 namespace dexvm::nativevm {
 using namespace a64_internal;
+namespace { std::atomic<uint64_t> g_diag_throw_pc{0}; }
+void SetDiagThrowPc(uint64_t pc) { g_diag_throw_pc.store(pc, std::memory_order_relaxed); }
 
 A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
                                                    std::string* error) {
@@ -111,6 +113,30 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     }
   }
   const uint64_t current_pc = context_.pc;
+#if defined(__ANDROID__)
+  if (current_pc != 0 && current_pc == g_diag_throw_pc.load(std::memory_order_relaxed)) {
+    static std::atomic<int> throw_logs{0};
+    if (throw_logs.fetch_add(1) < 40) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmThrowHit",
+                          "tid=%u host=%d lr=0x%llx x0=0x%llx x2=0x%llx",
+                          static_cast<int>(::gettid()),
+                          static_cast<unsigned long long>(ReadX(30)),
+                          static_cast<unsigned long long>(ReadX(0)),
+                          static_cast<unsigned long long>(ReadX(2)));
+      uint64_t fp = ReadX(29);
+      for (int i = 0; i < 12 && fp != 0; ++i) {
+        uint64_t prev = 0, ret = 0;
+        if (!ReadGuestMemory(fp, &prev, 8) || !ReadGuestMemory(fp + 8, &ret, 8) ||
+            prev == fp) break;
+        __android_log_print(ANDROID_LOG_INFO, "DexVmThrowHit",
+                            " frame#%d fp=0x%llx ret=0x%llx", i,
+                            static_cast<unsigned long long>(fp),
+                            static_cast<unsigned long long>(ret));
+        fp = prev;
+      }
+    }
+  }
+#endif
   static const bool trace = std::getenv("DEXVM_A64_TRACE") != nullptr;
   if (trace) {
     std::fprintf(stderr,
