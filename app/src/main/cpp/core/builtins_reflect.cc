@@ -1400,13 +1400,6 @@ bool MarshalReflectArgs(VMState &state, VMethod *m, VArray *argv,
         return false;
     }
     full->push_back(pv);
-    if (m->name == "nativeSetOsmssFunctionBridge") {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-                          "MarshalReflect %s arg[%zu] type=%s obj=%s l=%lld hex=0x%llx",
-                          m->name.c_str(), i, pt.c_str(),
-                          (a && a->klass) ? a->klass->descriptor.c_str() : "null",
-                          (long long)pv.l, (unsigned long long)pv.l);
-    }
   }
   return true;
 }
@@ -1767,11 +1760,6 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
     full.push_back(s);
   }
   bool marshal_ok = MarshalReflectArgs(state, m, argv, &full);
-  if (m->name == "nativeSetOsmssFunctionBridge") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-        "Method.invoke %s marshal_ok=%d full_n=%zu pending=%d", m->name.c_str(),
-        marshal_ok ? 1 : 0, full.size(), state.HasPendingException() ? 1 : 0);
-  }
   if (!marshal_ok) {
     *ok = false;
     return Value{};
@@ -1787,11 +1775,6 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
   }
   Value r{};
   bool inv_ok = InvokeMethod(state, resolved, full.data(), full.size(), &r);
-  if (m->name == "nativeSetOsmssFunctionBridge") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-        "Method.invoke %s inv_ok=%d pending=%d", m->name.c_str(), inv_ok ? 1 : 0,
-        state.HasPendingException() ? 1 : 0);
-  }
   if (!inv_ok) {
     ObjHeader *cause = state.pending_exception;
     state.ClearException();
@@ -2559,10 +2542,6 @@ Value ClsGetDeclaredMethodCommon(VMState &state, VObject *self,
     return Value{};
   }
   VMethod *m = LookupDeclaredMethod(k, name, ptypes, public_only);
-  if (name == "nativeSetOsmssFunctionBridge") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "getDeclaredMethod %s.%s found=%d",
-                        ClassName(k).c_str(), name.c_str(), m != nullptr ? 1 : 0);
-  }
   if (m == nullptr) {
     state.ThrowNew("Ljava/lang/NoSuchMethodException;",
                    ClassName(k) + "." + name);

@@ -232,6 +232,21 @@ public final class Formatter implements Closeable, Flushable {
     public Formatter format(Locale l, String format, Object ... args) {
         ensureOpen();
 
+        // AOSP 上 java.util.regex 走 ICU 原生匹配；本 VM 的 regex 由解释执行的
+        // re2j 提供，Formatter.parse 每次 find() 成本极高（日志 String.format
+        // 热点）。这里对最常见的顺序参数 %s/%d/%x/%o/%b/%c/%%/%n 做等价
+        // 直接解析，复杂格式（参数索引、日期时间、浮点、Formattable 等）仍
+        // 回退到原 OpenJDK 实现，保持异常与边界语义不变。
+        String fast = formatFast(l, format, args);
+        if (fast != null) {
+            try {
+                a.append(fast);
+            } catch (IOException x) {
+                lastException = x;
+            }
+            return this;
+        }
+
         int last = -1;
 
         int lasto = -1;
@@ -299,6 +314,213 @@ public final class Formatter implements Closeable, Flushable {
             }
         }
         return al;
+    }
+
+    private static String groupDecimalDigits(String digits) {
+        int len = digits.length();
+        if (len <= 3) return digits;
+        StringBuilder out = new StringBuilder(len + len / 3);
+        int first = len % 3;
+        if (first == 0) first = 3;
+        out.append(digits, 0, first);
+        for (int p = first; p < len; p += 3) {
+            out.append(',');
+            out.append(digits, p, p + 3);
+        }
+        return out.toString();
+    }
+
+    private static String formatFast(Locale l, String format, Object[] args) {
+        if (format == null) return null;
+        int len = format.length();
+        int argIndex = 0;
+        StringBuilder sb = new StringBuilder(len + 32);
+        int i = 0;
+        while (i < len) {
+            char ch = format.charAt(i);
+            if (ch != '%') {
+                int next = format.indexOf('%', i);
+                if (next < 0) next = len;
+                sb.append(format, i, next);
+                i = next;
+                continue;
+            }
+            i++;
+            if (i >= len) return null;
+            char c0 = format.charAt(i);
+            if (c0 == '%') {
+                sb.append('%');
+                i++;
+                continue;
+            }
+            if (c0 == 'n') {
+                sb.append(System.lineSeparator());
+                i++;
+                continue;
+            }
+            boolean left = false, zero = false, plus = false, space = false, comma = false;
+            while (i < len) {
+                char fc = format.charAt(i);
+                if (fc == '-') {
+                    left = true;
+                    i++;
+                } else if (fc == '0') {
+                    zero = true;
+                    i++;
+                } else if (fc == '+') {
+                    plus = true;
+                    i++;
+                } else if (fc == ' ') {
+                    space = true;
+                    i++;
+                } else if (fc == ',') {
+                    comma = true;
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            int width = -1;
+            int wstart = i;
+            while (i < len && format.charAt(i) >= '0' && format.charAt(i) <= '9') i++;
+            if (i > wstart) {
+                if (i < len && format.charAt(i) == '$') return null;  // 显式参数索引
+                width = 0;
+                for (int k = wstart; k < i; k++) {
+                    width = width * 10 + (format.charAt(k) - '0');
+                    if (width > 1000000) return null;
+                }
+            }
+            int precision = -1;
+            if (i < len && format.charAt(i) == '.') {
+                i++;
+                int pstart = i;
+                while (i < len && format.charAt(i) >= '0' && format.charAt(i) <= '9') i++;
+                if (i == pstart) return null;
+                precision = 0;
+                for (int k = pstart; k < i; k++) {
+                    precision = precision * 10 + (format.charAt(k) - '0');
+                    if (precision > 1000000) return null;
+                }
+            }
+            if (i >= len) return null;
+            char conv = format.charAt(i++);
+            if (conv == '%' || conv == 'n' || conv == 't' || conv == 'T') return null;
+            boolean upper = false;
+            char lc = conv;
+            if (lc >= 'A' && lc <= 'Z') {
+                upper = true;
+                lc = (char) (lc + 32);
+            }
+            if (lc != 's' && lc != 'd' && lc != 'x' && lc != 'o'
+                    && lc != 'b' && lc != 'c') {
+                return null;
+            }
+            Object arg;
+            if (args == null) {
+                arg = null;
+            } else {
+                if (argIndex >= args.length) return null;  // 交给原实现抛缺参异常
+                arg = args[argIndex++];
+            }
+            if (arg == null) return null;
+            String signPrefix = "";
+            String body;
+            boolean numeric = false;
+            if (lc == 's') {
+                if (zero || plus || space || comma) return null;
+                if (arg instanceof Formattable) return null;
+                body = String.valueOf(arg);
+                if (precision >= 0 && precision < body.length()) {
+                    body = body.substring(0, precision);
+                }
+                if (upper) body = body.toUpperCase(l != null ? l : Locale.getDefault());
+            } else if (lc == 'b') {
+                if (zero || plus || space || comma || precision >= 0) return null;
+                if (arg instanceof Boolean) {
+                    body = arg.toString();
+                } else {
+                    body = "true";
+                }
+                if (upper) body = body.toUpperCase(Locale.ROOT);
+            } else if (lc == 'c') {
+                if (zero || plus || space || comma || precision >= 0) return null;
+                if (arg instanceof Character) {
+                    body = String.valueOf(((Character) arg).charValue());
+                } else if (arg instanceof Byte || arg instanceof Short || arg instanceof Integer) {
+                    int cp = ((Number) arg).intValue();
+                    if (cp < 0 || cp > 0x10ffff) return null;
+                    body = new String(Character.toChars(cp));
+                } else {
+                    return null;
+                }
+                if (upper) body = body.toUpperCase(l != null ? l : Locale.getDefault());
+            } else {
+                if (!(arg instanceof Byte || arg instanceof Short
+                        || arg instanceof Integer || arg instanceof Long)) {
+                    return null;
+                }
+                numeric = true;
+                long value = ((Number) arg).longValue();
+                if (lc == 'd') {
+                    if (precision >= 0 && left) return null;
+                    body = Long.toString(value);
+                    boolean neg = body.charAt(0) == '-';
+                    if (neg) body = body.substring(1);
+                    if (comma) body = groupDecimalDigits(body);
+                    if (precision > body.length()) {
+                        StringBuilder z = new StringBuilder(precision);
+                        for (int p = body.length(); p < precision; p++) z.append('0');
+                        z.append(body);
+                        body = z.toString();
+                    }
+                    signPrefix = neg ? "-" : (plus ? "+" : (space ? " " : ""));
+                } else {
+                    if (plus || space || comma || precision >= 0) return null;
+                    long unsigned;
+                    if (arg instanceof Byte) {
+                        unsigned = value & 0xffL;
+                    } else if (arg instanceof Short) {
+                        unsigned = value & 0xffffL;
+                    } else if (arg instanceof Integer) {
+                        unsigned = value & 0xffffffffL;
+                    } else {
+                        unsigned = value;
+                    }
+                    if (lc == 'x') {
+                        body = Long.toHexString(unsigned);
+                        if (upper) {
+                            StringBuilder ub = new StringBuilder(body.length());
+                            for (int p = 0; p < body.length(); p++) {
+                                char d = body.charAt(p);
+                                ub.append(d >= 'a' && d <= 'f' ? (char) (d - 32) : d);
+                            }
+                            body = ub.toString();
+                        }
+                    } else {
+                        body = Long.toOctalString(unsigned);
+                    }
+                }
+            }
+            int bodyLen = signPrefix.length() + body.length();
+            if (width > bodyLen) {
+                int pad = width - bodyLen;
+                if (left) {
+                    sb.append(signPrefix).append(body);
+                    for (int p = 0; p < pad; p++) sb.append(' ');
+                } else if (zero && numeric && !left) {
+                    sb.append(signPrefix);
+                    for (int p = 0; p < pad; p++) sb.append('0');
+                    sb.append(body);
+                } else {
+                    for (int p = 0; p < pad; p++) sb.append(' ');
+                    sb.append(signPrefix).append(body);
+                }
+            } else {
+                sb.append(signPrefix).append(body);
+            }
+        }
+        return sb.toString();
     }
 
     private static void checkText(String s, int start, int end) {

@@ -673,6 +673,7 @@ void EnterThreadEnv(VmThreadContext* ctx) {
   if (ctx == nullptr) return;
   ctx->session_generation = CurrentGuestSessionGeneration();
   ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ctx->exec_ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_relaxed);
   ctx->exec_ctx->state = ctx->state;
   ctx->exec_ctx->session_generation = ctx->session_generation;
   InstallExecutionContext(ctx->exec_ctx);
@@ -1426,6 +1427,7 @@ void* VmThreadAttachCurrentForGc(VMState* state) {
     g_all_ctxs.push_back(ctx);
   }
   ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ctx->exec_ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_relaxed);
   ctx->exec_ctx->state = state;
   ctx->exec_ctx->session_generation = ctx->session_generation;
   InstallExecutionContext(ctx->exec_ctx);
@@ -1530,6 +1532,7 @@ void* GuestThreadAttachCurrentLazy(VMState* state) {
     g_all_ctxs.push_back(ctx);
   }
   ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ctx->exec_ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_relaxed);
   ctx->exec_ctx->state = state;
   ctx->exec_ctx->session_generation = ctx->session_generation;
   InstallExecutionContext(ctx->exec_ctx);

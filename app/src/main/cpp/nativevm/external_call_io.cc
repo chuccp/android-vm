@@ -1,12 +1,6 @@
 // External ABI dispatch: DispatchFileThreadDl.
 #include "nativevm/external_call.h"
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#include <atomic>
-#endif
-
-
 extern "C" void DexVmGuestNativeBlockBegin();
 extern "C" void DexVmGuestNativeBlockEnd();
 namespace {
@@ -24,17 +18,7 @@ bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
     *handled = true;
     return value;
   };
-#if defined(__ANDROID__)
-  {
-    static std::atomic<uint64_t> hot_calls{0};
-    const uint64_t hc = hot_calls.fetch_add(1, std::memory_order_relaxed);
-    if ((hc & 0x3ffff) == 0 || hc < 40) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmHot", "ext n=%llu tid=%d name=%s",
-                          (unsigned long long)hc, gettid(), name.c_str());
-    }
-  }
-#endif
-  if (name == "read" || name == "__read_chk" || name == "write" ||
+if (name == "read" || name == "__read_chk" || name == "write" ||
       name == "__write_chk" || name == "close" || name == "lseek" ||
       name == "lseek64" ||
       name == "readv" || name == "writev" || name == "preadv" ||

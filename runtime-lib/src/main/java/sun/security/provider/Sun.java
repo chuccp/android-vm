@@ -39,5 +39,11 @@ public final class Sun extends Provider {
                 "sun.security.provider.AesCipherSpi", null, null));
         putService(new Service(this, "KeyGenerator", "AES",
                 "sun.security.provider.AesKeyGenerator", null, null));
+        // RSA 面（Android javax.crypto.Cipher / KeyFactory 常见语义）：
+        // PKCS#1 v1.5 公钥加密/私钥解密（TLog/安全 SDK/证书链）
+        putService(new Service(this, "KeyFactory", "RSA",
+                "sun.security.provider.RSAKeyFactorySpi", null, null));
+        putService(new Service(this, "Cipher", "RSA",
+                "sun.security.provider.RSACipherSpi", null, null));
     }
 }

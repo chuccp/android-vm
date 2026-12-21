@@ -78,6 +78,8 @@ struct ExecutionContext {
   static constexpr size_t kSampleStackMax = 192;
   std::atomic<const VMethod*> sample_methods[kSampleStackMax]{};
   std::atomic<uint32_t> sample_depth{0};
+  // 宿主 OS tid（诊断采样输出关联 top/debuggerd 线程）
+  std::atomic<int> host_tid{0};
 };
 
 // 诊断栈采样开关：默认关闭，避免每次 guest 方法调用的 sample_depth 原子写

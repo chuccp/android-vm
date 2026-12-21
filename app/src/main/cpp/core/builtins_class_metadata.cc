@@ -539,13 +539,6 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
   std::string desc = classpath::DotToDescriptor(dot);
   VObject *loader = (n > 2) ? static_cast<VObject *>(args[2].ref) : nullptr;
   VClass *k = state.linker->FindClass(&state, loader, desc);
-  if (dot.find("SecurityGuardMainPlugin") != std::string::npos ||
-      dot.find("SecurityGuardManager") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-        "forName %s loader=%p cls=%s -> %s last_error=%s", dot.c_str(), (void*)loader,
-        (loader && loader->klass) ? loader->klass->descriptor.c_str() : "null",
-        k ? "ok" : "null", state.linker->last_error().c_str());
-  }
   if (dot.find("servertransaction") != std::string::npos) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "forName %s -> %s pending=%d", dot.c_str(), k ? "ok" : "null", (int)state.HasPendingException());
   }
@@ -571,13 +564,6 @@ Value ClsGetClassLoader(VMState &state, VObject *self, const Value *args,
   (void)args;
   (void)n;
   VClass *k = reinterpret_cast<VClass *>(self);
-  if (k != nullptr && (k->descriptor == "Lcom/alibaba/wireless/security/framework/IRouterComponent;" ||
-                       k->descriptor == "Lcom/alibaba/wireless/security/mainplugin/SecurityGuardMainPlugin;" ||
-                       k->descriptor == "Lcom/alibaba/wireless/security/framework/e;")) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "getClassLoader %s loader=%p cls=%s",
-                        k->descriptor.c_str(), (void*)k->class_loader,
-                        (k->class_loader && k->class_loader->klass) ? k->class_loader->klass->descriptor.c_str() : "null");
-  }
   Value r{};
   if (k != nullptr && k->class_loader != nullptr) {
     r.ref = k->class_loader;

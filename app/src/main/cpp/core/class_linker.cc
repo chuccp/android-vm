@@ -799,13 +799,6 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     if (it != class_table_.end()) return it->second;
   }
 
-  if (descriptor == "Lcom/alibaba/wireless/security/mainplugin/SecurityGuardMainPlugin;" ||
-      descriptor == "Lcom/alibaba/wireless/security/framework/IRouterComponent;") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "define %s loader=%p cls=%s dex=%p",
-                        descriptor.c_str(), (void*)loader,
-                        (loader && loader->klass) ? loader->klass->descriptor.c_str() : "null",
-                        (void*)dex);
-  }
   VClass* klass = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass), true));
   if (klass == nullptr) {
     last_error_ = "oom: class " + descriptor;

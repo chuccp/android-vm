@@ -132,12 +132,6 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
   std::string desc = classpath::DotToDescriptor(name);
   classpath::LoaderRegistry& reg = state.linker->loaders();
   classpath::LoaderState* st = reg.Lookup(self);
-  if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-        "deleg enter self=%p cls=%s st=%p parent=%p", (void*)self,
-        (self && self->klass) ? self->klass->descriptor.c_str() : "null", (void*)st,
-        st ? (void*)st->parent : nullptr);
-  }
   classpath::LoaderState* parent =
       st != nullptr ? (st->parent != nullptr ? st->parent : reg.boot()) : reg.boot();
 
@@ -145,13 +139,6 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
   if (parent->loader_object != nullptr && parent->loader_object != self) {
     std::u16string udot = DecodeModifiedUtf8(name);
     VClass* k = CallJavaLoadClass(state, parent->loader_object, udot);
-    if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
-      ObjHeader* e = state.pending_exception;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-          "after parent.loadClass k=%p pending=%d ex=%p excls=%s", (void*)k,
-          state.HasPendingException() ? 1 : 0, (void*)e,
-          (e && e->klass) ? e->klass->descriptor.c_str() : "null");
-    }
     if (state.HasPendingException()) {
       // 仅吞 ClassNotFoundException（模板语义）；其余异常传递
       ObjHeader* ex = state.pending_exception;
@@ -173,9 +160,6 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
     return r;
   }
 
-  if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "after clear pending=%d", state.HasPendingException() ? 1 : 0);
-  }
   // 2. 自身 findClass
   if (VClass* k = FindClassOwnDex(state, self, desc)) {
     Value r{};
@@ -183,17 +167,6 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
     return r;
   }
   // 3. broken 模板终点：ClassNotFoundException
-  if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
-    classpath::LoaderState* pst = parent->loader_object != nullptr ? reg.Lookup(parent->loader_object) : nullptr;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-        "CNFE %s self=%s st=%p(parent=%p dex=%zu) parent=%p(pobj=%s pst=%p boot=%d dex=%zu)",
-        name.c_str(),
-        (self && self->klass) ? self->klass->descriptor.c_str() : "null",
-        (void*)st, st ? (void*)st->parent : nullptr, st ? st->dex_files.size() : 0,
-        (void*)parent,
-        (parent->loader_object && parent->loader_object->klass) ? parent->loader_object->klass->descriptor.c_str() : "null",
-        (void*)pst, parent->is_boot ? 1 : 0, parent->dex_files.size());
-  }
   state.ThrowNew("Ljava/lang/ClassNotFoundException;", name);
   *ok = false;
   return Value{};
@@ -220,10 +193,6 @@ Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bo
     VMethod* m = self->klass->FindInterfaceImpl(&probe);
     if (m != nullptr && m->declaring != nullptr &&
         m->declaring->descriptor != "Ljava/lang/ClassLoader;") {
-      if (n >= 1 && Mutf8Arg(args[0]) == "com.alibaba.wireless.security.open.SecurityGuardManager") {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "loadClass override decl=%s self=%p",
-                            m->declaring->descriptor.c_str(), (void*)self);
-      }
       Value full[3] = {};
       full[0].ref = self;
       full[1] = n >= 1 ? args[0] : Value{};
@@ -251,14 +220,6 @@ Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bo
 
   classpath::LoaderState* parent =
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
-  if (parent_obj != nullptr && parent_obj->klass != nullptr && reg.Lookup(parent_obj) != nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
-        "BdlInit self_cls=%s dex=%s parent_obj=%p cls=%s pst=%p pst_parent=%p boot=%d",
-        self->klass ? self->klass->descriptor.c_str() : "null", dex_path.c_str(),
-        (void*)parent_obj, parent_obj->klass->descriptor.c_str(),
-        (void*)reg.Lookup(parent_obj), (void*)reg.Lookup(parent_obj)->parent,
-        reg.Lookup(parent_obj)->is_boot ? 1 : 0);
-  }
   classpath::LoaderState* st = reg.CreateLoader(parent, lib_path);
 
   for (const std::string& seg : SplitPathList(dex_path)) {

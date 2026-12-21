@@ -420,23 +420,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
 
 GuestSyscallResult GuestSyscallDispatcher::Write(uint64_t fd, uint64_t address,
                                                  uint64_t count) {
-#if defined(__ANDROID__)
-  static std::atomic<uint64_t> wr_hot{0};
-  const uint64_t whc = wr_hot.fetch_add(1, std::memory_order_relaxed);
-  if ((whc & 0x3ffff) == 0 || (fd == 2 && whc < 64)) {
-    char sample[48] = {};
-    size_t sl = count > 0 ? static_cast<size_t>(count) : 0;
-    if (sl > 40) sl = 40;
-    if (address != 0 && sl > 0) address_space_.Read(address, sample, sl);
-    for (size_t i = 0; i < sl; ++i) if (sample[i] < 0x20 || sample[i] > 0x7e) sample[i] = '.';
-    sample[sl] = 0;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmHot",
-                        "write n=%llu tid=%d fd=%llu count=%llu sample=%s",
-                        (unsigned long long)whc, gettid(),
-                        (unsigned long long)fd, (unsigned long long)count, sample);
-  }
-#endif
-  std::shared_ptr<EventState> event;
+std::shared_ptr<EventState> event;
   bool timer = false;
   bool signal_fd = false;
   int flags = 0;
