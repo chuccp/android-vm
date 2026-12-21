@@ -355,7 +355,7 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     *ok = false;
     return r;
   }
-  void *mem = state.linker->heap()->Alloc(sizeof(VClass));
+  void *mem = state.linker->heap()->Alloc(sizeof(VClass), true);
   if (mem == nullptr) {
     ThrowOOM(state, "proxy class");
     *ok = false;

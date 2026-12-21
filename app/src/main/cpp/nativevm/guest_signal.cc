@@ -627,18 +627,6 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
         SetErrno(current, EINVAL);
         return UINT64_MAX;
       }
-      uint64_t dbg0=0,dbg1=0,dbg2=0,dbg3=0;
-      if (cpu.ReadX(1)) {
-        address_space_.ReadU64(cpu.ReadX(1), &dbg0);
-        address_space_.ReadU64(cpu.ReadX(1)+8, &dbg1);
-        address_space_.ReadU64(cpu.ReadX(1)+16, &dbg2);
-        address_space_.ReadU64(cpu.ReadX(1)+24, &dbg3);
-      }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
-          "sigaction ext sig=%d new=%llx q=%llx,%llx,%llx,%llx",
-          signal_number, (unsigned long long)cpu.ReadX(1),
-          (unsigned long long)dbg0,(unsigned long long)dbg1,
-          (unsigned long long)dbg2,(unsigned long long)dbg3);
       uint64_t old_flags = 0;
       uint64_t old_handler = 0;
       uint64_t old_mask = 0;

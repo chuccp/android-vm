@@ -48,6 +48,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/diag_log.h"
 #include "nativevm/guest_format.h"
 #include "nativevm/guest_math.h"
 #include "nativevm/guest_string.h"
@@ -231,14 +232,14 @@ struct NativeRuntime::ExternalCallContext {
     }
     if (result.error != 0) {
 #if defined(__ANDROID__)
-      if (number == syscall_numbers::kMmap) {
+      if (dexvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kMmap) {
         __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
                             "mmap failed errno=%d length=%llu flags=0x%llx",
                             result.error,
                             static_cast<unsigned long long>(arguments[1]),
                             static_cast<unsigned long long>(arguments[3]));
       }
-      if (number == syscall_numbers::kOpenAt) {
+      if (dexvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kOpenAt) {
         __android_log_print(
             ANDROID_LOG_ERROR, "DexVmNative",
             "openat failed errno=%d dirfd=%lld flags=0x%llx", result.error,

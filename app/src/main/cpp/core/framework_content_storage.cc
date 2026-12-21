@@ -859,6 +859,38 @@ Value CtxGetPackageManager(VMState& state, VObject* self, const Value* args, siz
   return r;
 }
 
+namespace {
+VField* FindInfoField(VObject* info, const char* name) {
+  if (info == nullptr || info->klass == nullptr) return nullptr;
+  for (VClass* k = info->klass; k != nullptr; k = k->super_class) {
+    for (VField& f : k->instance_fields) {
+      if (f.name == name) return &f;
+    }
+  }
+  return nullptr;
+}
+
+void SetAppInfoString(VMState& state, VObject* info, const char* name,
+                      const std::string& value) {
+  if (value.empty() || state.linker == nullptr) return;
+  VField* f = FindInfoField(info, name);
+  if (f == nullptr || f->type_descriptor != "Ljava/lang/String;") return;
+  VString* text = state.linker->AllocString(std::u16string(value.begin(), value.end()));
+  if (text != nullptr) {
+    SetRefField(info, f->offset, reinterpret_cast<ObjHeader*>(text));
+  }
+}
+
+std::string GetAppInfoString(VObject* info, const char* name) {
+  VField* f = FindInfoField(info, name);
+  if (f == nullptr || f->type_descriptor != "Ljava/lang/String;") return std::string();
+  ObjHeader* value = nullptr;
+  std::memcpy(&value, info->field_data() + f->offset, sizeof(value));
+  if (value == nullptr) return std::string();
+  return static_cast<VString*>(value)->ToModifiedUtf8();
+}
+}  // namespace
+
 Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n,
                             bool* ok) {
   (void)self;
@@ -876,17 +908,18 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
       VObject* created = state.linker->AllocObject(info_class);
       if (created != nullptr) {
         const std::string name = state.guest.current_process_name;
-        for (const VField& field : info_class->instance_fields) {
-          if (field.name != "packageName" || field.type_descriptor != "Ljava/lang/String;") {
-            continue;
-          }
-          VString* text = state.linker->AllocString(
-              std::u16string(name.begin(), name.end()));
-          if (text != nullptr) {
-            std::memcpy(created->field_data() + field.offset, &text, sizeof(text));
-          }
-          break;
-        }
+        SetAppInfoString(state, created, "packageName", name);
+        // AOSP：已安装应用的 ApplicationInfo 路径身份必须完整；缺失时
+        // Context.getPackageCodePath()/getPackageResourcePath() 会得到 null，
+        // native 层按空路径打开 APK 直接失败（SecurityGuard 126 即由此触发）。
+        const std::string code_path = name.empty() ? std::string()
+                                                   : "/data/app/" + name + "/base.apk";
+        SetAppInfoString(state, created, "sourceDir", code_path);
+        SetAppInfoString(state, created, "publicSourceDir", code_path);
+        const std::string data_dir = name.empty() ? std::string()
+                                                  : "/data/user/0/" + name;
+        SetAppInfoString(state, created, "dataDir", data_dir);
+        SetAppInfoString(state, created, "processName", name);
         std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
         if (g_context_app_info == nullptr) g_context_app_info = created;
         app_info = g_context_app_info;
@@ -1010,6 +1043,46 @@ std::string ContextPackageNameFast() {
   return ContextPackageName();
 }
 }  // namespace
+
+Value CtxGetPackageCodePath(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  VObject* app = GetContextApplicationInfo();
+  std::string pkg = app != nullptr ? GetAppInfoString(app, "packageName") : std::string();
+  if (pkg.empty()) pkg = ContextPackageName();
+  if (pkg.empty()) pkg = state.guest.current_process_name;
+  std::string source = app != nullptr ? GetAppInfoString(app, "sourceDir") : std::string();
+  // AOSP ContextImpl.getPackageCodePath() 返回 ApplicationInfo.sourceDir。
+  // sourceDir 必须是 guest 虚拟路径（/data/app/<pkg>/base.apk）；若历史装配
+  // 写入了宿主私有路径，则按包名规范化回 guest 路径。
+  std::string result;
+  const std::string guest_code = pkg.empty() ? std::string()
+                                             : "/data/app/" + pkg + "/base.apk";
+  if (!source.empty() && source.rfind("/data/app/", 0) == 0) {
+    result = source;
+  } else {
+    result = guest_code;
+  }
+  if (result.empty()) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "no package code path");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  VString* text = state.linker != nullptr
+                      ? state.linker->AllocString(std::u16string(result.begin(), result.end()))
+                      : nullptr;
+  if (text == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "packageCodePath");
+    *ok = false;
+    return r;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(text);
+  *ok = true;
+  return r;
+}
 
 bool GuestPathAllowed(const std::string& path) {
   const std::string& guest_root = CtxDataRoot();

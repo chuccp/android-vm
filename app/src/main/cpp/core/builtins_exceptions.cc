@@ -61,6 +61,8 @@ using namespace object_access;
 
 // 抛出面栈捕获（fillInStackTrace 语义；实现见本文件后部「Throwable 抛出面」节）
 
+void DumpJavaStackForDiag(const char* tag);
+
 namespace {
 void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
 #if defined(__ANDROID__)
@@ -75,11 +77,13 @@ void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
       }
     }
   }
-  __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s",
-                      self != nullptr && self->klass != nullptr
-                          ? self->klass->descriptor.c_str()
-                          : "?",
-                      message.c_str());
+  const char* desc = self != nullptr && self->klass != nullptr
+                         ? self->klass->descriptor.c_str()
+                         : "?";
+  __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s", desc, message.c_str());
+  if (message == "Index 0 0" || message.find("inflate not implemented") != std::string::npos) {
+    DumpJavaStackForDiag(message == "Index 0 0" ? "ioobe" : "inflate");
+  }
 #endif
 }
 }  // namespace

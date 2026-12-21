@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "core/guest_thread_tls.h"
+
 namespace dexvm::runtime {
 
 struct ObjHeader;
@@ -63,15 +65,29 @@ struct ExecutionContext {
     const void* resolved = nullptr;
     void* impl = nullptr;
   };
-  static constexpr size_t kDispatchCacheSize = 128;
+  // 2 路组相联：256 组 × 2 = 512 项（16KB/线程）。单路 128 项在滚动列表
+  // 场景（一次滑动涉及数百个不同的 (接收者类, 解析方法) 对）冲突严重，
+  // 未命中会退到全局条带锁 + 向量线性扫描 + 字符串签名比较。
+  static constexpr size_t kDispatchCacheSets = 256;
+  static constexpr size_t kDispatchCacheWays = 2;
+  static constexpr size_t kDispatchCacheSize = kDispatchCacheSets * kDispatchCacheWays;
   DispatchCacheEntry dispatch_cache[kDispatchCacheSize];
+  // 诊断采样：当前线程正在解释执行的 Java 方法栈（只读快照，诊断 watchdog
+  // 无锁读取用于定位主线程长时间卡在哪个 guest 方法）。写入仅在
+  // ExecuteFrameWithSlots 进出时各一次，正常执行路径成本可忽略。
+  static constexpr size_t kSampleStackMax = 192;
+  std::atomic<const VMethod*> sample_methods[kSampleStackMax]{};
+  std::atomic<uint32_t> sample_depth{0};
 };
 
+// 诊断栈采样开关：默认关闭，避免每次 guest 方法调用的 sample_depth 原子写
+// 进入正常执行热路径；仅在诊断（debug.dexvm.stacksample=1）时由采样线程置位。
+extern std::atomic<bool> g_guest_stack_sampler_on;
+
 // 当前 OS 线程绑定的执行上下文；非 guest 线程为 nullptr。
-// inline + extern thread_local：解释器每条指令都会读 pending_exception，
-// 不能退化成跨 TU 函数调用。
-extern thread_local ExecutionContext* g_execution_context_tls;
-inline ExecutionContext* CurrentExecutionContext() { return g_execution_context_tls; }
+// 存放在 GuestHotTls 唯一 TLS 结构里：热路径一次解析即可同时取得
+// ExecutionContext / VMState / 挂接句柄，避免每次访问都过 TLS resolver。
+inline ExecutionContext* CurrentExecutionContext() { return g_guest_hot_tls.exec_ctx; }
 // 把 last_throw_sites 格式化为 last_throw_backtrace（仅在读取诊断栈时调用）。
 void MaterializeThrowBacktrace(ExecutionContext& ctx);
 // 安装并返回旧值（nullptr = 卸下）。

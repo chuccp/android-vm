@@ -17,6 +17,11 @@ public class URLDecoder {
         return decode(text, Charset.forName(charsetName));
     }
 
+    /** Java 10+/Android 33 的 decode(String) 重载：按 UTF-8 解码。 */
+    public static String decode(String text) {
+        return decode(text, Charset.forName("UTF-8"));
+    }
+
     public static String decode(String text, Charset charset) {
         Objects.requireNonNull(text);
         Objects.requireNonNull(charset);

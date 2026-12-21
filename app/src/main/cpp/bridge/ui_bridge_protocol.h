@@ -14,6 +14,7 @@
 // Host presenter 声明依赖 VM 对象类型；宿主物化器（Java）按同一线格式解析。
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -174,6 +175,7 @@ enum PropKey : uint16_t {
   kPropCompoundDrawables = 104, // kBytes — TextView compound drawables:
                                 //         6 x i32 [start, top, end, bottom, padding, tint]
   kPropCustomFont = 105,        // kString — 自定义字体文件绝对路径（Typeface.mFontFile）
+  kPropOverlayDraw = 106,       // kBytes  — guest ViewGroup dispatchDraw 覆盖自绘命令流
 };
 
 struct PropValue {
@@ -283,6 +285,13 @@ class ViewSnapshotBuilder {
     snapshot.frame_token_ = frame_token;
     snapshot.captured_at_nanos_ = captured_at_nanos;
     snapshot.revision_ = revision;
+    // 属性按键稳定排序：FindProp 在快照/scene 构建的热路径上按 key 二分
+    // 查找（每节点 30~60 个属性、每帧十余次查询），取代线性扫描；stable
+    // 保证同 key 重复项的相对次序与插入序一致（FindProp 仍取首个）。
+    for (ViewNode& node : nodes) {
+      std::stable_sort(node.props.begin(), node.props.end(),
+                       [](const Prop& a, const Prop& b) { return a.key < b.key; });
+    }
     snapshot.nodes_ = std::move(nodes);
     snapshot.windows_ = std::move(windows);
     snapshot.damage_ = std::move(damage);

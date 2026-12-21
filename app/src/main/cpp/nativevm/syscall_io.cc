@@ -1,6 +1,7 @@
 #include <android/log.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include "core/diag_log.h"
 #include "nativevm/syscall_runtime.h"
 #include "nativevm/guest_signal.h"
 #include "nativevm/syscall_internal.h"
@@ -419,6 +420,22 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
 
 GuestSyscallResult GuestSyscallDispatcher::Write(uint64_t fd, uint64_t address,
                                                  uint64_t count) {
+#if defined(__ANDROID__)
+  static std::atomic<uint64_t> wr_hot{0};
+  const uint64_t whc = wr_hot.fetch_add(1, std::memory_order_relaxed);
+  if ((whc & 0x3ffff) == 0 || (fd == 2 && whc < 64)) {
+    char sample[48] = {};
+    size_t sl = count > 0 ? static_cast<size_t>(count) : 0;
+    if (sl > 40) sl = 40;
+    if (address != 0 && sl > 0) address_space_.Read(address, sample, sl);
+    for (size_t i = 0; i < sl; ++i) if (sample[i] < 0x20 || sample[i] > 0x7e) sample[i] = '.';
+    sample[sl] = 0;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmHot",
+                        "write n=%llu tid=%d fd=%llu count=%llu sample=%s",
+                        (unsigned long long)whc, gettid(),
+                        (unsigned long long)fd, (unsigned long long)count, sample);
+  }
+#endif
   std::shared_ptr<EventState> event;
   bool timer = false;
   bool signal_fd = false;
@@ -484,6 +501,25 @@ GuestSyscallResult GuestSyscallDispatcher::Write(uint64_t fd, uint64_t address,
   if (SyscallCancelled(threads_)) return GuestSyscallResult::Error(EINTR);
   struct stat st{};
   const bool regular = ::fstat(host_fd, &st) == 0 && S_ISREG(st.st_mode);
+#if defined(__ANDROID__)
+  if (dexvm::runtime::VerboseDiagnosticsEnabled()) {
+    static std::atomic<uint64_t> wr_logs{0};
+    if ((wr_logs.fetch_add(1, std::memory_order_relaxed) & 0x3ff) == 0) {
+      const size_t sample_len = std::min<size_t>(static_cast<size_t>(count),
+                                                 regular ? 0 : 48);
+      std::string sample;
+      if (sample_len > 0)
+        sample.assign(static_cast<const char*>(reinterpret_cast<const void*>(address)),
+                      sample_len);
+      for (char& ch : sample) if (static_cast<unsigned char>(ch) < 0x20) ch = '.';
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSysWr",
+                          "fd=%llu host_fd=%d count=%llu regular=%d mode=%o sample=%s",
+                          static_cast<unsigned long long>(fd), host_fd,
+                          static_cast<unsigned long long>(count), regular ? 1 : 0,
+                          static_cast<unsigned>(st.st_mode), sample.c_str());
+    }
+  }
+#endif
   if (!regular && !WaitHostFdReady(host_fd, POLLOUT, threads_)) {
     return GuestSyscallResult::Error(SyscallCancelled(threads_) ? EINTR : errno);
   }

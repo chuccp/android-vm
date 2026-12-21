@@ -60,6 +60,7 @@
 #include "core/builtins_api/classloader.h"
 #include "vm/virtual_invoke.h"
 #include "core/framework_builtins.h"
+#include "core/framework_api/misc.h"
 
 namespace dexvm::runtime {
 using namespace object_access;
@@ -131,18 +132,26 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
   std::string desc = classpath::DotToDescriptor(name);
   classpath::LoaderRegistry& reg = state.linker->loaders();
   classpath::LoaderState* st = reg.Lookup(self);
-#if defined(__ANDROID__)
-  if (name.find("SugarHolder$a") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmClDiag", "CLLoadClass self=%p st=%p dexes=%zu parent=%p", static_cast<void*>(self), static_cast<void*>(st), st ? st->dex_files.size() : 0, st ? static_cast<void*>(st->parent) : nullptr);
+  if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+        "deleg enter self=%p cls=%s st=%p parent=%p", (void*)self,
+        (self && self->klass) ? self->klass->descriptor.c_str() : "null", (void*)st,
+        st ? (void*)st->parent : nullptr);
   }
-#endif
   classpath::LoaderState* parent =
       st != nullptr ? (st->parent != nullptr ? st->parent : reg.boot()) : reg.boot();
 
   // 1. 双亲委派：parent.loadClass 虚拟调用（ART Java 模板）；boot 无对象走原生链
   if (parent->loader_object != nullptr && parent->loader_object != self) {
-    std::u16string udot(name.begin(), name.end());
+    std::u16string udot = DecodeModifiedUtf8(name);
     VClass* k = CallJavaLoadClass(state, parent->loader_object, udot);
+    if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
+      ObjHeader* e = state.pending_exception;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+          "after parent.loadClass k=%p pending=%d ex=%p excls=%s", (void*)k,
+          state.HasPendingException() ? 1 : 0, (void*)e,
+          (e && e->klass) ? e->klass->descriptor.c_str() : "null");
+    }
     if (state.HasPendingException()) {
       // 仅吞 ClassNotFoundException（模板语义）；其余异常传递
       ObjHeader* ex = state.pending_exception;
@@ -164,6 +173,9 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
     return r;
   }
 
+  if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "after clear pending=%d", state.HasPendingException() ? 1 : 0);
+  }
   // 2. 自身 findClass
   if (VClass* k = FindClassOwnDex(state, self, desc)) {
     Value r{};
@@ -171,6 +183,17 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
     return r;
   }
   // 3. broken 模板终点：ClassNotFoundException
+  if (name == "com.alibaba.wireless.security.open.SecurityGuardManager") {
+    classpath::LoaderState* pst = parent->loader_object != nullptr ? reg.Lookup(parent->loader_object) : nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+        "CNFE %s self=%s st=%p(parent=%p dex=%zu) parent=%p(pobj=%s pst=%p boot=%d dex=%zu)",
+        name.c_str(),
+        (self && self->klass) ? self->klass->descriptor.c_str() : "null",
+        (void*)st, st ? (void*)st->parent : nullptr, st ? st->dex_files.size() : 0,
+        (void*)parent,
+        (parent->loader_object && parent->loader_object->klass) ? parent->loader_object->klass->descriptor.c_str() : "null",
+        (void*)pst, parent->is_boot ? 1 : 0, parent->dex_files.size());
+  }
   state.ThrowNew("Ljava/lang/ClassNotFoundException;", name);
   *ok = false;
   return Value{};
@@ -197,6 +220,10 @@ Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bo
     VMethod* m = self->klass->FindInterfaceImpl(&probe);
     if (m != nullptr && m->declaring != nullptr &&
         m->declaring->descriptor != "Ljava/lang/ClassLoader;") {
+      if (n >= 1 && Mutf8Arg(args[0]) == "com.alibaba.wireless.security.open.SecurityGuardManager") {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "loadClass override decl=%s self=%p",
+                            m->declaring->descriptor.c_str(), (void*)self);
+      }
       Value full[3] = {};
       full[0].ref = self;
       full[1] = n >= 1 ? args[0] : Value{};
@@ -224,6 +251,14 @@ Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bo
 
   classpath::LoaderState* parent =
       parent_obj != nullptr ? reg.LookupOrCreate(parent_obj, reg.boot()) : reg.boot();
+  if (parent_obj != nullptr && parent_obj->klass != nullptr && reg.Lookup(parent_obj) != nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+        "BdlInit self_cls=%s dex=%s parent_obj=%p cls=%s pst=%p pst_parent=%p boot=%d",
+        self->klass ? self->klass->descriptor.c_str() : "null", dex_path.c_str(),
+        (void*)parent_obj, parent_obj->klass->descriptor.c_str(),
+        (void*)reg.Lookup(parent_obj), (void*)reg.Lookup(parent_obj)->parent,
+        reg.Lookup(parent_obj)->is_boot ? 1 : 0);
+  }
   classpath::LoaderState* st = reg.CreateLoader(parent, lib_path);
 
   for (const std::string& seg : SplitPathList(dex_path)) {
@@ -254,6 +289,49 @@ Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bo
 // optDir 在前（DexClassLoader 4 参）/ libPath 在前（BaseDexClassLoader 4 参）不同序：
 // 统一按 BdlInitCore 的 (dexPath, -, libPath, parent) 槽位映射
 }  // namespace
+// BaseDexClassLoader.findLibrary(String)：按 AOSP DexPathList.findLibrary 语义，
+// 在 loader 的 nativeLibraryDirectories（native_library_path，':' 分隔）中查
+// <libname>.so；命中返回 guest 可见绝对路径，未命中返回 null（由上层继续沿
+// parent ClassLoader 查找）。
+Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  std::string libname = (n >= 1 && !IsNullArg(args[0])) ? Mutf8Arg(args[0]) : "";
+  if (libname.empty() || self == nullptr || state.linker == nullptr) return Value{};
+  classpath::LoaderState* st = state.linker->loaders().Lookup(self);
+  if (st == nullptr) return Value{};
+  auto probe_dir = [&](const std::string& dir) -> std::string {
+    if (dir.empty()) return "";
+    std::string host_dir = dexvm::runtime::GuestPathToHost(dir);
+    if (host_dir.empty() || host_dir.rfind("/.dexvm-denied-host-path", 0) == 0) return "";
+    const std::string candidate = host_dir + "/" + libname + ".so";
+    if (::access(candidate.c_str(), R_OK) != 0) return "";
+    return dexvm::runtime::HostPathToGuest(candidate);
+  };
+  std::string found;
+  const std::string& lib_path = st->native_library_path;
+  size_t start = 0;
+  while (start <= lib_path.size()) {
+    size_t colon = lib_path.find(':', start);
+    if (colon == std::string::npos) colon = lib_path.size();
+    found = probe_dir(lib_path.substr(start, colon - start));
+    if (!found.empty()) break;
+    if (colon == lib_path.size()) break;
+    start = colon + 1;
+  }
+  if (found.empty()) {
+    // 设备安装布局：Context 的 nativeLibraryDir 也属于该类加载器可查目录
+    // （AOSP Runtime 安装时会把它加入 DexPathList；此处做等价兜底）。
+    found = probe_dir(dexvm::runtime::GetContextNativeLibDir());
+  }
+  if (found.empty()) return Value{};
+  const std::u16string found_u16(found.begin(), found.end());
+  VString* s = state.linker->AllocString(found_u16);
+  if (s == nullptr) return Value{};
+  Value r{};
+  r.ref = s;
+  return r;
+}
+
 Value BDCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   // (String dexPath, String optDir, String libPath, ClassLoader parent)
   return BdlInitCore(state, self, args, n, ok);
@@ -840,6 +918,30 @@ Value NoopClinit(VMState& state, VObject* self, const Value* args, size_t n, boo
   (void)n;
   *ok = true;
   return Value{};
+}
+
+// java.io.ObjectStreamClass.hasStaticInitializer(Class)：类自身是否声明了 <clinit>
+// （OpenJDK ObjectStreamClass 序列化描述符语义；ART 由 libcore 提供该 native）。
+// 此前缺失导致调用点 UnsatisfiedLinkError（androidx FragmentStateAdapter 子布局
+// 失败）。Class 镜像即 VClass 自身（同 ClassGetName 约定）。
+Value ObjectStreamClassHasStaticInitializer(VMState& state, VObject* self,
+                                            const Value* args, size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  bool has = false;
+  if (n >= 1 && args[0].ref != nullptr) {
+    VClass* k = reinterpret_cast<VClass*>(args[0].ref);
+    for (const auto& m : k->direct_methods) {
+      if (m.name == "<clinit>") {
+        has = true;
+        break;
+      }
+    }
+  }
+  if (ok != nullptr) *ok = true;
+  Value r{};
+  r.i = has ? 1 : 0;
+  return r;
 }
 
 // lib ServiceLoader$ModuleServicesLookupIterator.iteratorFor(ClassLoader)：

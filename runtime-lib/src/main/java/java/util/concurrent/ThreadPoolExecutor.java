@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
-public class ThreadPoolExecutor implements ExecutorService {
+public class ThreadPoolExecutor extends AbstractExecutorService {
     private int corePoolSize;
     private int maximumPoolSize;
     private long keepAliveMillis;
@@ -157,25 +157,6 @@ public class ThreadPoolExecutor implements ExecutorService {
             }
             notifyAll();
         }
-    }
-
-    @Override
-    public <T> Future<T> submit(Callable<T> task) {
-        FutureTask<T> future = new FutureTask<T>(task);
-        execute(future);
-        return future;
-    }
-
-    @Override
-    public <T> Future<T> submit(Runnable task, T result) {
-        FutureTask<T> future = new FutureTask<T>(task, result);
-        execute(future);
-        return future;
-    }
-
-    @Override
-    public Future<?> submit(Runnable task) {
-        return submit(task, null);
     }
 
     @Override

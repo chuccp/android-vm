@@ -24,7 +24,49 @@ std::string VString::ToModifiedUtf8() const {
   return out;
 }
 
-bool VMethod::IsStatic() const { return (access_flags & 0x8) != 0; }
+
+std::u16string DecodeModifiedUtf8(std::string_view bytes) {
+  std::u16string out;
+  out.reserve(bytes.size());
+  size_t i = 0;
+  while (i < bytes.size()) {
+    uint8_t b0 = static_cast<uint8_t>(bytes[i]);
+    if (b0 < 0x80) {
+      out.push_back(static_cast<char16_t>(b0));
+      i++;
+    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < bytes.size()) {
+      uint8_t b1 = static_cast<uint8_t>(bytes[i + 1]);
+      uint16_t cp = static_cast<uint16_t>(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+      out.push_back(static_cast<char16_t>(cp));
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < bytes.size()) {
+      uint8_t b1 = static_cast<uint8_t>(bytes[i + 1]);
+      uint8_t b2 = static_cast<uint8_t>(bytes[i + 2]);
+      uint16_t cp = static_cast<uint16_t>(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) |
+                                          (b2 & 0x3F));
+      out.push_back(static_cast<char16_t>(cp));
+      i += 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < bytes.size()) {
+      uint8_t b1 = static_cast<uint8_t>(bytes[i + 1]);
+      uint8_t b2 = static_cast<uint8_t>(bytes[i + 2]);
+      uint8_t b3 = static_cast<uint8_t>(bytes[i + 3]);
+      uint32_t cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) |
+                    (b3 & 0x3F);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        cp -= 0x10000;
+        out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+        out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+      } else {
+        out.push_back(static_cast<char16_t>(0xFFFD));
+      }
+      i += 4;
+    } else {
+      out.push_back(static_cast<char16_t>(0xFFFD));
+      i++;
+    }
+  }
+  return out;
+}
 
 bool VMethod::IsDirect() const {
   // static / private / <init> / <clinit>
@@ -128,11 +170,33 @@ bool VClass::IsAssignableFrom(VClass* other) const {
   if (other == this) return true;
   if (other == nullptr) return false;
   if (IsInterface()) {
-    for (VClass* k = other; k != nullptr; k = k->super_class) {
-      if (k == this) return true;
-      for (VClass* iface : k->interfaces) {
-        if (iface == this || IsAssignableFrom(iface)) return true;
+    // Iterative traversal with a visited set: interface graphs loaded from
+    // shared/obfuscated dex can contain duplicate or cyclic links, and deep
+    // recursive walking would overflow the native stack during dispatch.
+    VClass* local_stack[128];
+    VClass** stack = local_stack;
+    size_t cap = sizeof(local_stack) / sizeof(local_stack[0]);
+    size_t n = 0;
+    std::vector<VClass*> overflow;
+    auto push = [&](VClass* c) {
+      if (c == nullptr) return;
+      for (size_t i = 0; i < n; ++i) {
+        if (stack[i] == c) return;
       }
+      if (n == cap) {
+        overflow.assign(stack, stack + n);
+        overflow.reserve(cap * 2);
+        stack = overflow.data();
+        cap = overflow.capacity();
+      }
+      stack[n++] = c;
+    };
+    push(other);
+    while (n > 0) {
+      VClass* c = stack[--n];
+      if (c == this) return true;
+      push(c->super_class);
+      for (VClass* iface : c->interfaces) push(iface);
     }
     return false;
   }

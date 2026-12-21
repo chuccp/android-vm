@@ -216,7 +216,7 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/albums");
             }
         }
 
@@ -240,7 +240,7 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/artists");
             }
 
             public final class Albums implements android.provider.BaseColumns {
@@ -249,7 +249,7 @@ public final class MediaStore {
                 }
 
                 public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-                    return null;
+                    return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/artists/" + a1 + "/albums");
                 }
             }
         }
@@ -289,11 +289,11 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/genres");
             }
 
             public static android.net.Uri getContentUriForAudioId(java.lang.String a0, int a1) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/media/" + a1);
             }
 
             public final class Members implements android.provider.MediaStore.Audio.AudioColumns {
@@ -307,7 +307,7 @@ public final class MediaStore {
                 }
 
                 public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-                    return null;
+                    return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/genres/" + a1 + "/members");
                 }
             }
         }
@@ -331,15 +331,15 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/media");
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/media/" + a1);
             }
 
             public static android.net.Uri getContentUriForPath(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/external/audio/media");
             }
         }
 
@@ -355,7 +355,7 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/playlists");
             }
 
             public final class Members implements android.provider.MediaStore.Audio.AudioColumns {
@@ -371,7 +371,7 @@ public final class MediaStore {
                 }
 
                 public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-                    return null;
+                    return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/audio/playlists/" + a1 + "/members");
                 }
 
                 public static boolean moveItem(android.content.ContentResolver a0, long a1, int a2, int a3) {
@@ -413,11 +413,11 @@ public final class MediaStore {
         }
 
         public static android.net.Uri getContentUri(java.lang.String a0) {
-            return null;
+            return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/downloads");
         }
 
         public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-            return null;
+            return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/downloads/" + a1);
         }
     }
 
@@ -427,11 +427,11 @@ public final class MediaStore {
         }
 
         public static android.net.Uri getContentUri(java.lang.String a0) {
-            return null;
+            return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/file");
         }
 
         public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-            return null;
+            return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/file/" + a1);
         }
 
         public interface FileColumns extends android.provider.MediaStore.MediaColumns {
@@ -503,11 +503,11 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/images/media");
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/images/media/" + a1);
             }
         }
 
@@ -556,7 +556,7 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/images/thumbnails");
             }
 
             public static android.util.Size getKindSize(int a0) {
@@ -651,11 +651,11 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/video/media");
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0, long a1) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/video/media/" + a1);
             }
         }
 
@@ -691,7 +691,7 @@ public final class MediaStore {
             }
 
             public static android.net.Uri getContentUri(java.lang.String a0) {
-                return null;
+                return android.net.Uri.parse("content://media/" + (a0 == null ? "external" : a0) + "/video/thumbnails");
             }
 
             public static android.util.Size getKindSize(int a0) {

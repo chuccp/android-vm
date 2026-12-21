@@ -23,6 +23,38 @@ import android.widget.TextView;
  */
 public class AlertDialog extends Dialog {
 
+    private CharSequence mMessage;
+    private Button mPositiveButton;
+    private Button mNegativeButton;
+    private Button mNeutralButton;
+
+    /** AOSP AlertDialog.setMessage：显示/更新正文内容。 */
+    public void setMessage(CharSequence message) {
+        mMessage = message;
+        if (message != null && getContext() != null) {
+            LinearLayout root = new LinearLayout(getContext());
+            root.setOrientation(LinearLayout.VERTICAL);
+            TextView tv = new TextView(getContext());
+            tv.setText(message);
+            tv.setPadding(48, 48, 48, 48);
+            root.addView(tv);
+            setContentView(root);
+        }
+    }
+
+    public void setMessage(int resId) {
+        setMessage(getContext() != null ? getContext().getText(resId) : null);
+    }
+
+    public Button getButton(int whichButton) {
+        switch (whichButton) {
+            case DialogInterface.BUTTON_POSITIVE: return mPositiveButton;
+            case DialogInterface.BUTTON_NEGATIVE: return mNegativeButton;
+            case DialogInterface.BUTTON_NEUTRAL: return mNeutralButton;
+            default: return null;
+        }
+    }
+
     protected AlertDialog(Context context) {
         super(context);
     }
@@ -170,6 +202,9 @@ public class AlertDialog extends Dialog {
                 if (text == null) text = "OK";
             }
             Button button = new Button(mContext);
+            if (listener == mPositiveListener && text == mPositiveText) dialog.mPositiveButton = button;
+            else if (listener == mNegativeListener && text == mNegativeText) dialog.mNegativeButton = button;
+            else if (listener == mNeutralListener && text == mNeutralText) dialog.mNeutralButton = button;
             button.setText(text);
             button.setPadding(0, Math.round(12f * density), 0, 0);
             if (listener != null) {

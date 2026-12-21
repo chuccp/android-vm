@@ -69,6 +69,16 @@ public class Dialog implements DialogInterface, Window.Callback {
         return mContext;
     }
 
+    private android.window.OnBackInvokedDispatcher mBackInvokedDispatcher;
+
+    /** AOSP API 33+：Dialog.getOnBackInvokedDispatcher 恒非空（预测返回分发器）。 */
+    public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher() {
+        if (mBackInvokedDispatcher == null) {
+            mBackInvokedDispatcher = new android.window.WindowOnBackInvokedDispatcher();
+        }
+        return mBackInvokedDispatcher;
+    }
+
     public Window getWindow() {
         return mWindow;
     }
@@ -370,7 +380,8 @@ public class Dialog implements DialogInterface, Window.Callback {
 
     @Override
     public void onWindowAttributesChanged(WindowManager.LayoutParams attrs) {
-        if (mWindow != null && attrs != null) mWindow.setAttributes(attrs);
+        // AOSP Dialog.onWindowAttributesChanged 为空实现：窗口参数更新由
+        // Window 侧（updateViewLayout 语义）完成，见 Window.dispatchWindowAttributesChanged。
     }
 
     @Override

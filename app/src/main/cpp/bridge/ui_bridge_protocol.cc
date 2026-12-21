@@ -7,6 +7,7 @@
 
 #include "bridge/scene_protocol.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -77,6 +78,10 @@ dexvm::runtime::ObjHeader* GuestViewRef(dexvm::runtime::VMState& state,
   return out.ref;
 }
 
+// 每类一次解析的 getter 字段偏移由 ui_bridge_protocol.cc 里的类信息缓存
+// 提供（见 QuickClassInfo）；未覆盖 View 基类实现的 getter 直接读字段，
+// 被子类覆盖则退回真实虚调用。
+
 }  // namespace
 
 #if defined(__ANDROID__)
@@ -107,35 +112,186 @@ using dexvm::runtime::VObject;
 using dexvm::runtime::VString;
 using namespace dexvm::runtime::object_access;
 
+// 视图类元信息缓存：快照导出每帧要对每个节点判定 ViewGroup/ImageView/
+// ScrollView 等继承事实、布局种类，并读取若干 View 状态 getter。这些事实
+// 只取决于 VClass（类定义后不变），这里按类缓存一次，替代每帧几十次沿
+// 父类链的 std::string 比较。
+struct QuickClassInfo {
+  VClass* klass = nullptr;
+  std::string desc;  // 校验缓存命中（VClass 地址可能被复用）
+  int32_t off_enabled = -1;
+  int32_t off_selected = -1;
+  int32_t off_activated = -1;
+  int32_t off_rotation = -1;
+  int32_t off_important_for_accessibility = -1;
+  int32_t off_accessibility_live_region = -1;
+  int32_t off_fits_system_windows = -1;
+  int32_t off_background = -1;
+  bool background_overridden = false;
+  int8_t layout_kind = 0;
+  uint8_t scroll_hint = 0;
+  bool is_view_group = false;
+  bool is_image_view = false;
+  bool is_web_view = false;
+  bool is_text_clock = false;
+  bool is_text_view = false;
+  bool is_toolbar = false;
+  bool is_view_animator = false;
+  bool is_surface_view = false;
+  bool is_grid_layout = false;
+  bool is_stack_view = false;
+  bool is_edit_text_like = false;
+};
+
+// 判定 Android 框架 View 的无参 getter 在 receiver 类上是否仍解析到
+// android.view.View 的基类实现；是则返回对应字段偏移（读字段与执行
+// View.java 的 getter 字节码语义一致），被子类覆盖则返回 false 走真实
+// 虚调用，保持多态语义。
+bool BaseViewGetterFieldOffset(VClass* klass, const char* method_name,
+                               const char* return_type, const char* field_name,
+                               int32_t* out_offset) {
+  for (VClass* k = klass; k != nullptr; k = k->super_class) {
+    bool found = false;
+    for (const auto& m : k->virtual_methods) {
+      if (!m.param_types.empty()) continue;
+      if (m.name != method_name) continue;
+      if (m.return_type != return_type) continue;
+      found = true;
+      break;
+    }
+    if (!found) continue;
+    if (k->descriptor != "Landroid/view/View;") return false;
+    VField* f = FindInstanceFieldLit(klass, field_name);
+    if (f == nullptr) return false;
+    *out_offset = static_cast<int32_t>(f->offset);
+    return true;
+  }
+  return false;
+}
+
+QuickClassInfo& ClassInfoFor(VClass* klass) {
+  constexpr size_t kSlots = 512;
+  static thread_local QuickClassInfo cache[kSlots] = {};
+  uint64_t h = (reinterpret_cast<uintptr_t>(klass) >> 4) * 11400714819323198485ull;
+  QuickClassInfo& slot = cache[(h >> 55) & (kSlots - 1)];
+  if (slot.klass == klass && klass != nullptr && slot.desc == klass->descriptor) return slot;
+  QuickClassInfo fresh;
+  fresh.klass = klass;
+  if (klass != nullptr) fresh.desc = klass->descriptor;
+  if (klass != nullptr) {
+    bool horizontal = false;
+    bool vertical = false;
+    for (VClass* k = klass; k != nullptr; k = k->super_class) {
+      const std::string& d = k->descriptor;
+      if (d == "Landroid/view/ViewGroup;") fresh.is_view_group = true;
+      if (d == "Landroid/widget/ImageView;") fresh.is_image_view = true;
+      if (d == "Landroid/webkit/WebView;") fresh.is_web_view = true;
+      if (d == "Landroid/widget/TextClock;") fresh.is_text_clock = true;
+      if (d == "Landroid/widget/TextView;") fresh.is_text_view = true;
+      if (d == "Landroid/widget/Toolbar;" ||
+          d == "Landroidx/appcompat/widget/Toolbar;") {
+        fresh.is_toolbar = true;
+      }
+      if (d == "Landroid/widget/ViewAnimator;") fresh.is_view_animator = true;
+      if (d == "Landroid/view/SurfaceView;" || d == "Landroid/view/TextureView;") {
+        fresh.is_surface_view = true;
+      }
+      if (d == "Landroid/widget/GridLayout;") fresh.is_grid_layout = true;
+      if (d == "Landroid/widget/StackView;") fresh.is_stack_view = true;
+      if (d == "Landroid/widget/EditText;" ||
+          d == "Landroid/widget/AutoCompleteTextView;") {
+        fresh.is_edit_text_like = true;
+      }
+      if (fresh.layout_kind == 0) {
+        if (d == "Landroid/widget/LinearLayout;" ||
+            d == "Landroidx/appcompat/widget/LinearLayoutCompat;") {
+          fresh.layout_kind = 1;
+        } else if (d == "Landroid/widget/FrameLayout;") {
+          fresh.layout_kind = 2;
+        } else if (d == "Landroid/widget/RelativeLayout;") {
+          fresh.layout_kind = 3;
+        } else if (d == "Landroid/widget/ScrollView;" ||
+                   d == "Landroid/widget/HorizontalScrollView;") {
+          fresh.layout_kind = 4;
+        }
+      }
+      if (d.find("HorizontalScrollView") != std::string::npos ||
+          d.find("HorizontalListView") != std::string::npos ||
+          d.find("HorizontalGridView") != std::string::npos) {
+        horizontal = true;
+      }
+      if (d.find("ScrollView") != std::string::npos ||
+          d.find("ListView") != std::string::npos ||
+          d.find("GridView") != std::string::npos ||
+          d.find("RecyclerView") != std::string::npos ||
+          d.find("NestedScrollView") != std::string::npos) {
+        vertical = true;
+      }
+    }
+    fresh.scroll_hint = horizontal ? 1 : (vertical ? 2 : 0);
+    BaseViewGetterFieldOffset(klass, "isEnabled", "Z", "mEnabled", &fresh.off_enabled);
+    BaseViewGetterFieldOffset(klass, "isSelected", "Z", "mSelected", &fresh.off_selected);
+    BaseViewGetterFieldOffset(klass, "isActivated", "Z", "mActivated", &fresh.off_activated);
+    BaseViewGetterFieldOffset(klass, "getRotation", "F", "mRotation", &fresh.off_rotation);
+    BaseViewGetterFieldOffset(klass, "getImportantForAccessibility", "I",
+                              "mImportantForAccessibility",
+                              &fresh.off_important_for_accessibility);
+    BaseViewGetterFieldOffset(klass, "getAccessibilityLiveRegion", "I",
+                              "mAccessibilityLiveRegion",
+                              &fresh.off_accessibility_live_region);
+    BaseViewGetterFieldOffset(klass, "getFitsSystemWindows", "Z", "mFitsSystemWindows",
+                              &fresh.off_fits_system_windows);
+    // View.getBackground 快路径：mBackground 非空时等价返回字段；为空时仍走
+    // 真实 guest 方法（runtime-lib 会按 mBackgroundColor 补建 ColorDrawable
+    // 并缓存回字段，保持非 null 契约）。被子类覆盖则保持虚调用。
+    for (VClass* k = klass; k != nullptr; k = k->super_class) {
+      bool declares = false;
+      for (const auto& m : k->virtual_methods) {
+        if (!m.param_types.empty() || m.name != "getBackground" ||
+            m.return_type != "Landroid/graphics/drawable/Drawable;") continue;
+        declares = true;
+        break;
+      }
+      if (!declares) continue;
+      if (k->descriptor != "Landroid/view/View;") {
+        fresh.background_overridden = true;
+      } else if (VField* f = FindInstanceFieldLit(k, "mBackground")) {
+        fresh.off_background = static_cast<int32_t>(f->offset);
+      }
+      break;
+    }
+  }
+  slot = fresh;
+#if defined(__ANDROID__)
+  {
+    static std::atomic<int> qci_logs{0};
+    if (fresh.klass != nullptr && qci_logs.fetch_add(1, std::memory_order_relaxed) < 14) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmQCI",
+                          "%s en=%d sel=%d act=%d rot=%d imp=%d live=%d fits=%d vg=%d iv=%d lay=%d",
+                          fresh.klass->descriptor.c_str(), fresh.off_enabled,
+                          fresh.off_selected, fresh.off_activated, fresh.off_rotation,
+                          fresh.off_important_for_accessibility,
+                          fresh.off_accessibility_live_region,
+                          fresh.off_fits_system_windows, (int)fresh.is_view_group,
+                          (int)fresh.is_image_view, (int)fresh.layout_kind);
+    }
+  }
+#endif
+  return slot;
+}
+
 // 真正的可滚动容器判定要走 guest 类继承链：ZHTabLayout 等自定义类的
 // simple name 不含 ScrollView，但父类是 HorizontalScrollView。
 static int32_t ScrollAxisHintForView(VObject* view) {
-  bool horizontal = false;
-  bool vertical = false;
-  for (VClass* klass = view != nullptr ? view->klass : nullptr;
-       klass != nullptr; klass = klass->super_class) {
-    const std::string& d = klass->descriptor;
-    if (d.find("HorizontalScrollView") != std::string::npos ||
-        d.find("ViewPager") != std::string::npos) {
-      horizontal = true;
-    }
-    if (d.find("ScrollView") != std::string::npos ||
-        d.find("ListView") != std::string::npos ||
-        d.find("GridView") != std::string::npos ||
-        d.find("RecyclerView") != std::string::npos ||
-        d.find("NestedScrollView") != std::string::npos) {
-      vertical = true;
-    }
-  }
-  if (horizontal) return 1;
-  if (vertical) return 2;
-  return 0;
+  if (view == nullptr || view->klass == nullptr) return 0;
+  return ClassInfoFor(view->klass).scroll_hint;
 }
 
 // ---- 字段槽读取（8 字节槽；同 core/framework_view.cc 约定）----
 
 VField* FindField(VClass* klass, const char* name) {
-  return dexvm::runtime::object_access::FindInstanceField(klass, name);
+  // 名字均为字面量：走指针对缓存的快速路径（不重复哈希/比较字符串）。
+  return dexvm::runtime::object_access::FindInstanceFieldLit(klass, name);
 }
 
 int32_t LocalGetIField(VObject* o, uint32_t off) {
@@ -149,44 +305,23 @@ float LocalGetFField(VObject* o, uint32_t off) {
 // 容器布局语义（宿主 fallback measure/layout 的类事实）：按真实父类链判定，
 // 不用类名后缀猜（FeedSearchView 等自定义容器名不含 Frame/Linear）。
 int32_t LayoutKindOf(VObject* view) {
-  if (view == nullptr) return 0;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/widget/LinearLayout;") return 1;
-    // appcompat 线性容器（ZHLinearLayout/ZHMainTabContainer 的父类）：
-    // 不是 android.widget.LinearLayout 子类，但布局语义相同。
-    if (k->descriptor == "Landroidx/appcompat/widget/LinearLayoutCompat;") return 1;
-    if (k->descriptor == "Landroid/widget/FrameLayout;") return 2;
-    if (k->descriptor == "Landroid/widget/RelativeLayout;") return 3;
-    if (k->descriptor == "Landroid/widget/ScrollView;" ||
-        k->descriptor == "Landroid/widget/HorizontalScrollView;") {
-      return 4;
-    }
-  }
-  return 0;
+  if (view == nullptr || view->klass == nullptr) return 0;
+  return ClassInfoFor(view->klass).layout_kind;
 }
 
 bool IsViewGroupInstance(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/view/ViewGroup;") return true;
-  }
-  return false;
+  return ClassInfoFor(view->klass).is_view_group;
 }
 
 bool IsImageViewInstance(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/widget/ImageView;") return true;
-  }
-  return false;
+  return ClassInfoFor(view->klass).is_image_view;
 }
 
 bool IsWebViewInstance(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
-  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/webkit/WebView;") return true;
-  }
-  return false;
+  return ClassInfoFor(view->klass).is_web_view;
 }
 
 int32_t ViewI(VObject* v, const char* name) {
@@ -252,6 +387,31 @@ int32_t EnumOrdinal(ObjHeader* value) {
   if (value == nullptr || value->klass == nullptr) return 0;
   VField* f = FindField(value->klass, "ordinal");
   return f != nullptr ? LocalGetIField(reinterpret_cast<VObject*>(value), f->offset) : 0;
+}
+
+// 解析 Drawable 当前生效的 guest 资源 id：StateListDrawable 先按 AOSP
+// 状态选择语义取 current（mCurrentDrawable 或 mDrawables[mCurrentIndex]），
+// 再让 ResolveGuestDrawableResource 在对象图中找已登记资源（如
+// VectorDrawableCompat 占位）。避免直接把整个状态列表交给图遍历时
+// 命中非当前分支。
+uint32_t ResolveCurrentDrawableResource(ObjHeader* drawable) {
+  if (drawable == nullptr || drawable->klass == nullptr) return 0;
+  VObject* d = reinterpret_cast<VObject*>(drawable);
+  const std::string& desc = d->klass->descriptor;
+  if (desc == "Landroid/graphics/drawable/StateListDrawable;") {
+    ObjHeader* current = ViewRef(d, "mCurrentDrawable");
+    if (current == nullptr) {
+      int32_t index = ViewI(d, "mCurrentIndex");
+      VArray* data = reinterpret_cast<VArray*>(ViewRef(d, "mDrawables"));
+      if (data != nullptr && data->length > 0) {
+        if (index < 0 || index >= data->length) index = data->length - 1;
+        std::memcpy(&current, data->data() + static_cast<size_t>(index) * 8,
+                    sizeof(current));
+      }
+    }
+    return ResolveCurrentDrawableResource(current);
+  }
+  return dexvm::runtime::ResolveGuestDrawableResource(d);
 }
 
 void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int depth) {
@@ -523,7 +683,17 @@ std::vector<uint8_t> EncodeBitmapPixels(ObjHeader* bitmap_ref) {
   }
   PutI32(&out, width);
   PutI32(&out, height);
-  for (int32_t i = 0; i < width * height; i++) PutI32(&out, ArrayI(buffer, i));
+  const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+  const size_t base = out.size();
+  out.resize(base + pixel_count * 4);
+  if (buffer->elem_size_bytes() == 4) {
+    std::memcpy(out.data() + base, buffer->data(), pixel_count * 4);
+  } else {
+    for (size_t i = 0; i < pixel_count; i++) {
+      int32_t v = static_cast<int32_t>(buffer->load_raw(static_cast<int32_t>(i)));
+      std::memcpy(out.data() + base + i * 4, &v, 4);
+    }
+  }
   return out;
 }
 
@@ -810,7 +980,8 @@ void PutDrawCmd(std::vector<uint8_t>& b, const DrawCommand& c) {
   PutU32(b, c.color);
   if (c.op == DrawOp::kDrawText) {
     PutStr16(b, c.text);
-  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath) {
+  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath ||
+             c.op == DrawOp::kFillRectGradient) {
     PutU32(b, static_cast<uint32_t>(c.bits.size()));
     for (uint32_t px : c.bits) PutU32(b, px);
   } else {
@@ -828,7 +999,8 @@ DrawCommand GetDrawCmd(Reader& r) {
   c.color = r.U32();
   if (c.op == DrawOp::kDrawText) {
     c.text = r.Str16();
-  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath) {
+  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath ||
+             c.op == DrawOp::kFillRectGradient) {
     uint32_t bits_len = r.U32();
     if (!r.Need(static_cast<size_t>(bits_len) * 4)) {
       r.ok = false;
@@ -886,9 +1058,18 @@ std::vector<uint8_t> SerializeDraw(const std::vector<DrawCommand>& draw) {
 // ---- 节点属性 diff ----
 
 const Prop* FindProp(const ViewNode& nd, uint16_t key) {
-  for (const Prop& pr : nd.props) {
-    if (pr.key == key) return &pr;
+  // props 已按 key 稳定排序（ViewSnapshotBuilder::Build）：二分查找首个匹配。
+  size_t lo = 0;
+  size_t hi = nd.props.size();
+  while (lo < hi) {
+    const size_t mid = lo + ((hi - lo) >> 1);
+    if (nd.props[mid].key < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
   }
+  if (lo < nd.props.size() && nd.props[lo].key == key) return &nd.props[lo];
   return nullptr;
 }
 
@@ -1373,6 +1554,16 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
   BeginGuestSnapshotWalk(state);
   std::map<uint32_t, VObject*> used_ids;
   std::set<VObject*> visited_views;
+  long long sx_text = 0, sx_span = 0, sx_bg = 0, sx_draw = 0, sx_img = 0, sx_extra = 0;
+  long long sx_t0 = 0;
+  size_t sx_nodes = 0;
+  auto sx_us = []() {
+    return (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  auto sx_begin = [&]() { sx_t0 = sx_us(); };
+  auto sx_end = [&](long long& acc) { acc += sx_us() - sx_t0; };
   std::function<void(VObject*, uint32_t, uint32_t)> walk =
       [&](VObject* view, uint32_t parent_id, uint32_t child_index) {
         if (view == nullptr) return;
@@ -1380,6 +1571,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // （或出现在多条窗口登记里）。重复遍历必须跳过，否则会沿用同一
         // object_id 产出重复节点，导致宿主 SceneReader 整帧拒绝。
         if (!visited_views.insert(view).second) return;
+        sx_nodes++;
         ViewNode nd;
         uint32_t object_id = StableViewId(state.heap, view);
         auto clash = used_ids.find(object_id);
@@ -1402,7 +1594,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         nd.class_name = slash == std::string::npos
                             ? desc.substr(0, semi)
                             : desc.substr(slash + 1, semi - slash - 1);
-
+        const QuickClassInfo& cinfo = ClassInfoFor(view->klass);
         auto add = [&](uint16_t key, PropValue v) {
           Prop pr;
           pr.key = key;
@@ -1429,24 +1621,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             }
           }
         }
-        ObjHeader* text_ref = ViewRef(view, "mText");
+        // AOSP 中只有 TextView 家族把 mText 作为界面文本渲染；自定义 View
+        // 可以声明同名字段（如底部导航项保存标签文案）但不会由框架绘制，
+        // 不能导出成宿主可见文本行，否则会出现重复/错误的文字叠层。
+        ObjHeader* text_ref = cinfo.is_text_view ? ViewRef(view, "mText") : nullptr;
         if (text_ref != nullptr) {
           // 注意：target-app 的 strings.xml 里 xml_toggle="ToggleButton"、
           // xml_checkedtext="CheckedTextView" —— 文本与类名相同是应用自己的
           // 取值，不能当"类名误当文本"过滤掉（过滤会让 CheckedTextView 那行
           // 只剩勾选标记、标签消失）。
+          sx_begin();
           add(kPropText, PropValue::String(TextToString(state, text_ref)));
+          sx_end(sx_text);
+          sx_begin();
           std::vector<uint8_t> spans = EncodeTextSpans(state, text_ref);
+          sx_end(sx_span);
           if (!spans.empty()) add(kPropTextSpans, PropValue::Bytes(std::move(spans)));
         }
-        bool text_clock = false;
-        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-          if (k->descriptor == "Landroid/widget/TextClock;") {
-            text_clock = true;
-            break;
-          }
-        }
-        if (text_clock) {
+        if (cinfo.is_text_clock) {
           if (ObjHeader* time_zone = ViewRef(view, "timeZone")) {
             add(kPropTextClockTimeZone,
                 PropValue::String(TextToString(state, time_zone)));
@@ -1460,14 +1652,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                 PropValue::String(TextToString(state, format_12)));
           }
         }
-        bool view_animator = false;
-        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-          if (k->descriptor == "Landroid/widget/ViewAnimator;") {
-            view_animator = true;
-            break;
-          }
-        }
-        if (view_animator && FindField(view->klass, "displayedChild") != nullptr) {
+        if (cinfo.is_view_animator && FindField(view->klass, "displayedChild") != nullptr) {
           add(kPropDisplayedChild, PropValue::Int(ViewI(view, "displayedChild")));
         }
         NoteGuestView(state, view, object_id);  // object_id -> view 映射（点击回灌查路）
@@ -1505,22 +1690,41 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         add(kPropTextColorHint, PropValue::Int(ViewI(view, "mHintTextColor")));
         add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
-        add(kPropBackgroundResource,
-            PropValue::Int(dexvm::runtime::GetViewBackgroundResource(state, view)));
+        int32_t background_res = dexvm::runtime::GetViewBackgroundResource(state, view);
         add(kPropBackgroundTint,
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(state, view)));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
         add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
-        if (ObjHeader* bg_drawable = GuestViewRef(state, view, "getBackground", "Landroid/graphics/drawable/Drawable;")) {
+        ObjHeader* bg_drawable = nullptr;
+        if (cinfo.off_background >= 0 && !cinfo.background_overridden) {
+          bg_drawable = GetRefField(view, static_cast<uint32_t>(cinfo.off_background));
+          if (bg_drawable == nullptr) {
+            // 首次（mBackground==null）：走真实方法补齐 ColorDrawable 契约。
+            bg_drawable = GuestViewRef(state, view, "getBackground",
+                                       "Landroid/graphics/drawable/Drawable;");
+          }
+        } else {
+          bg_drawable = GuestViewRef(state, view, "getBackground",
+                                     "Landroid/graphics/drawable/Drawable;");
+        }
+        if (background_res == 0 && bg_drawable != nullptr) {
+          background_res = static_cast<int32_t>(
+              ResolveCurrentDrawableResource(bg_drawable));
+        }
+        add(kPropBackgroundResource, PropValue::Int(background_res));
+        if (bg_drawable != nullptr) {
+          sx_begin();
           dexvm::runtime::RefreshViewDrawableState(state, view);
           std::vector<uint8_t> encoded;
           EncodeDrawableSpec(bg_drawable, &encoded, 0);
+          sx_end(sx_bg);
           // kind=0 表示 guest Drawable 暂无可编码规格；不要下发空规格，
           // 否则宿主会把它当成"背景资源解码失败"并覆盖真实背景/画红框。
           const bool has_spec =
               !encoded.empty() && !(encoded.size() == 1 && encoded[0] == 0);
           if (has_spec) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
         }
+        sx_begin();
         auto custom_draw = state.guest.view_draws.find(view);
         if (custom_draw != state.guest.view_draws.end()) {
           std::vector<uint8_t> encoded;
@@ -1529,6 +1733,13 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           // 上一帧仍有焦点时的覆盖层。
           add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
         }
+        auto overlay_draw = state.guest.view_overlay_draws.find(view);
+        if (overlay_draw != state.guest.view_overlay_draws.end()) {
+          std::vector<uint8_t> encoded;
+          for (const DrawCommand& command : overlay_draw->second) PutDrawCmd(encoded, command);
+          add(kPropOverlayDraw, PropValue::Bytes(std::move(encoded)));
+        }
+        sx_end(sx_draw);
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
         add(kPropTextStyle, PropValue::Int(dexvm::runtime::GetViewTextStyle(state, view)));
         add(kPropFontFamily,
@@ -1538,7 +1749,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (!custom_font.empty()) {
           add(kPropCustomFont, PropValue::String(custom_font));
         }
-        if (FindField(view->klass, "mText") != nullptr) {
+        if (cinfo.is_text_view && FindField(view->klass, "mText") != nullptr) {
           add(kPropIncludeFontPadding,
               PropValue::Bool(dexvm::runtime::GetViewIncludeFontPadding(state, view)));
           std::vector<uint8_t> spacing;
@@ -1549,7 +1760,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               PropValue::Float(dexvm::runtime::GetViewLetterSpacing(state, view)));
         }
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
-        add(kPropRotation, PropValue::Float(GuestViewFloat(state, view, "getRotation", 0.0f)));
+        add(kPropRotation, PropValue::Float(
+            cinfo.off_rotation >= 0
+                ? LocalGetFField(view, static_cast<uint32_t>(cinfo.off_rotation))
+                : GuestViewFloat(state, view, "getRotation", 0.0f)));
         add(kPropElevation, PropValue::Float(dexvm::runtime::GetViewElevation(state, view)));
         add(kPropTranslationZ,
             PropValue::Float(dexvm::runtime::GetViewTranslationZ(state, view)));
@@ -1599,8 +1813,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           // 以及 Fresco 等把实际 Drawable 藏在 holder/hierarchy/Drawable[] 内的
           // 容器）：登记过 resId 时投影给宿主，由宿主持 guest APK 真实资源表
           // 装载（XML vector/shape/位图的通用出画通路）。
-          image_res = static_cast<int32_t>(dexvm::runtime::ResolveGuestDrawableResource(
-              reinterpret_cast<VObject*>(drawable)));
+          image_res = static_cast<int32_t>(ResolveCurrentDrawableResource(drawable));
         }
         {
           // TextView compound drawables（drawableStart/End/Top/Bottom）：
@@ -1643,6 +1856,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         // 通用 Drawable 持有者解析：mDrawable 指向的层级/Drawable[] 内实际
         // 绘制的 BitmapDrawable（Fresco/DrawableWrapper 等）。
+        sx_begin();
         VObject* bitmap_drawable = drawable != nullptr
             ? dexvm::runtime::FindGuestBitmapDrawableInGraph(
                   reinterpret_cast<VObject*>(drawable))
@@ -1657,8 +1871,15 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           VArray* encoded = reinterpret_cast<VArray*>(ViewRef(bitmap, "mEncodedBytes"));
           if (encoded != nullptr && encoded->length > 0 && encoded->length <= (8 << 20)) {
             std::vector<uint8_t> bytes;
-            bytes.reserve(static_cast<size_t>(encoded->length));
-            for (int32_t i = 0; i < encoded->length; i++) bytes.push_back(ArrayU8(encoded, i));
+            const int32_t n = encoded->length;
+            bytes.resize(static_cast<size_t>(n));
+            if (encoded->elem_size_bytes() == 1) {
+              // byte[] guest 数组按紧凑 1 字节元素连续排布：整块拷贝，
+              // 不再逐字节做边界检查的 load_raw（大图每帧数百 KB）。
+              std::memcpy(bytes.data(), encoded->data(), static_cast<size_t>(n));
+            } else {
+              for (int32_t i = 0; i < n; i++) bytes[i] = ArrayU8(encoded, i);
+            }
             add(kPropImageBytes, PropValue::Bytes(std::move(bytes)));
             image_payload_emitted = true;
           } else {
@@ -1689,14 +1910,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             }
           }
         }
-        bool surface_view = FindField(view->klass, "mSurface") != nullptr;
-        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-          if (k->descriptor == "Landroid/view/SurfaceView;" ||
-              k->descriptor == "Landroid/view/TextureView;") {
-            surface_view = true;
-            break;
-          }
-        }
+        sx_end(sx_img);
+        const bool surface_view =
+            cinfo.is_surface_view || FindField(view->klass, "mSurface") != nullptr;
         if (surface_view) {
           ObjHeader* surface_ref = ViewRef(view, "mSurface");
           ObjHeader* surface_bitmap = nullptr;
@@ -1777,17 +1993,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (FindField(view->klass, "mNumColumns") != nullptr) {
           add(kPropGridColumns, PropValue::Int(ViewI(view, "mNumColumns")));
         }
-        if (FindField(view->klass, "columnCount") != nullptr) {
-          bool grid_layout = false;
-          for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-            if (k->descriptor == "Landroid/widget/GridLayout;") {
-              grid_layout = true;
-              break;
-            }
-          }
-          if (grid_layout) {
-            add(kPropGridColumns, PropValue::Int(ViewI(view, "columnCount")));
-          }
+        if (cinfo.is_grid_layout && FindField(view->klass, "columnCount") != nullptr) {
+          add(kPropGridColumns, PropValue::Int(ViewI(view, "columnCount")));
         }
         if (FindField(view->klass, "mSelectedPosition") != nullptr) {
           int32_t selected_position = -1;
@@ -1801,14 +2008,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           add(kPropAdapterItems, PropValue::String(std::move(joined_items)));
           add(kPropAdapterSelection, PropValue::Int(selected_position));
         }
-        bool stack_view = false;
-        for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
-          if (k->descriptor == "Landroid/widget/StackView;") {
-            stack_view = true;
-            break;
-          }
-        }
-        if (stack_view && FindField(view->klass, "mAdapter") != nullptr) {
+        if (cinfo.is_stack_view && FindField(view->klass, "mAdapter") != nullptr) {
           int32_t selected_position = -1;
           std::vector<std::string> adapter_items =
               dexvm::runtime::ProjectGuestSpinnerItems(state, view, &selected_position);
@@ -1843,6 +2043,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           add(kPropDrawerOpen, PropValue::Bool(ViewI(view, "mDrawerOpen") != 0));
         }
         // Toolbar：标题/子标题/导航点击/菜单项标题（宿主真 Toolbar 重建）。
+        // 仅真实 Toolbar 家族才把 mTitle 当标题；普通自定义 View 也可能
+        // 声明 mTitle 保存自身标签（如底部导航项），不能导出成可见标题。
+        if (cinfo.is_toolbar) {
         if (VString* title = AsGuestString(ViewRef(view, "mTitle"))) {
           add(kPropText, PropValue::String(Utf16ToUtf8(title->chars(), title->length)));
         }
@@ -1864,6 +2067,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           if (titles != nullptr) {
             add(kPropMenuItems, PropValue::String(JoinStringArray(titles)));
           }
+        }
         }
         // AutoCompleteTextView：建议项镜像（宿主重建原生下拉项）。
         if (VArray* suggestions = reinterpret_cast<VArray*>(ViewRef(view, "mSuggestions"))) {
@@ -1893,20 +2097,38 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         bool focused = dexvm::runtime::IsViewFocused(state, view);
         add(kPropFocused, PropValue::Bool(focused));
         add(kPropFocusable, PropValue::Bool(dexvm::runtime::IsViewFocusable(state, view)));
-        add(kPropEnabled, PropValue::Bool(GuestViewBool(state, view, "isEnabled", true)));
-        add(kPropSelected, PropValue::Bool(GuestViewBool(state, view, "isSelected", false)));
-        add(kPropActivated, PropValue::Bool(GuestViewBool(state, view, "isActivated", false)));
+        add(kPropEnabled,
+            PropValue::Bool(cinfo.off_enabled >= 0
+                                ? LocalGetIField(view, static_cast<uint32_t>(cinfo.off_enabled)) != 0
+                                : GuestViewBool(state, view, "isEnabled", true)));
+        add(kPropSelected,
+            PropValue::Bool(cinfo.off_selected >= 0
+                                ? LocalGetIField(view, static_cast<uint32_t>(cinfo.off_selected)) != 0
+                                : GuestViewBool(state, view, "isSelected", false)));
+        add(kPropActivated,
+            PropValue::Bool(cinfo.off_activated >= 0
+                                ? LocalGetIField(view, static_cast<uint32_t>(cinfo.off_activated)) != 0
+                                : GuestViewBool(state, view, "isActivated", false)));
         std::string content_description =
             dexvm::runtime::GetViewContentDescriptionText(state, view);
         if (!content_description.empty()) {
           add(kPropContentDescription, PropValue::String(content_description));
         }
         add(kPropAccessibilityImportance,
-            PropValue::Int(GuestViewInt(state, view, "getImportantForAccessibility", 0)));
+            PropValue::Int(cinfo.off_important_for_accessibility >= 0
+                               ? LocalGetIField(view, static_cast<uint32_t>(
+                                                            cinfo.off_important_for_accessibility))
+                               : GuestViewInt(state, view, "getImportantForAccessibility", 0)));
         add(kPropAccessibilityLiveRegion,
-            PropValue::Int(GuestViewInt(state, view, "getAccessibilityLiveRegion", 0)));
+            PropValue::Int(cinfo.off_accessibility_live_region >= 0
+                               ? LocalGetIField(view, static_cast<uint32_t>(
+                                                            cinfo.off_accessibility_live_region))
+                               : GuestViewInt(state, view, "getAccessibilityLiveRegion", 0)));
         add(kPropFitsSystemWindows,
-            PropValue::Bool(GuestViewBool(state, view, "getFitsSystemWindows", false)));
+            PropValue::Bool(cinfo.off_fits_system_windows >= 0
+                                ? LocalGetIField(view, static_cast<uint32_t>(
+                                                          cinfo.off_fits_system_windows)) != 0
+                                : GuestViewBool(state, view, "getFitsSystemWindows", false)));
         add(kPropNextFocusUp, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 0)));
         add(kPropNextFocusDown, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 1)));
         add(kPropNextFocusLeft, PropValue::Int(dexvm::runtime::GetViewNextFocusId(state, view, 2)));
@@ -1988,6 +2210,19 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
   RebuildChildren(snap.nodes);  // children 向量（由 parent_id 重建）
   snap.windows = dexvm::framework::WindowManagerFor(state).Snapshot();
   EndGuestSnapshotWalk(state);
+  {
+    const long long sx_total =
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count() -
+        snap.captured_at_nanos / 1000000LL;
+    if (sx_total >= 30 && ViewTreeLoggingEnabled()) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSnap",
+                          "nodes=%zu total=%lldms text=%lld span=%lld bg=%lld draw=%lld img=%lld",
+                          sx_nodes, sx_total, sx_text / 1000, sx_span / 1000, sx_bg / 1000,
+                          sx_draw / 1000, sx_img / 1000);
+    }
+  }
   return snap.Build();
 }
 

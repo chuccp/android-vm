@@ -145,6 +145,8 @@ public class TelephonyManager {
     public int getSimState(int slotIndex) { return SIM_STATE_READY; }
     public int getPhoneType() { return PHONE_TYPE_NONE; }
     public int getNetworkType() { return NETWORK_TYPE_UNKNOWN; }
+
+    public int getDataNetworkType() { return getNetworkType(); }
     public int getDataState() { return DATA_DISCONNECTED; }
     public int getCallState() { return CALL_STATE_IDLE; }
     public boolean isDataEnabled() { return false; }

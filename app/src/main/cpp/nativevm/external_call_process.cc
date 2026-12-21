@@ -504,6 +504,27 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     GuestSyscallResult selected =
         syscalls_->PSelect(cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2),
                            cpu.ReadX(3), cpu.ReadX(4), name == "pselect", 0);
+#if defined(__ANDROID__)
+    {
+      static std::atomic<uint64_t> sel_hot{0};
+      const uint64_t sc = sel_hot.fetch_add(1, std::memory_order_relaxed);
+      if ((sc & 0x3fff) == 0 || sc < 12) {
+        uint64_t ts0 = 0, ts1 = 0;
+        const uint64_t tvp = cpu.ReadX(4);
+        if (tvp != 0) {
+          address_space_.ReadU64(tvp, &ts0);
+          address_space_.ReadU64(tvp + 8, &ts1);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmHot",
+                            "select n=%llu tid=%d nfds=%llu tvp=%llx ts=(%llx,%llx) err=%d val=%llu",
+                            (unsigned long long)sc, gettid(),
+                            (unsigned long long)cpu.ReadX(0),
+                            (unsigned long long)tvp,
+                            (unsigned long long)ts0, (unsigned long long)ts1,
+                            selected.error, (unsigned long long)selected.value);
+      }
+    }
+#endif
     return finish(selected.error != 0 ? set_syscall_error(selected.error)
                                       : set_result(selected.value));
   }

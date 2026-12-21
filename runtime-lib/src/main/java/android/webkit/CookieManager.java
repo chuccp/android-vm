@@ -64,7 +64,13 @@ public class CookieManager {
     public void removeSessionCookies() { mCookies.clear(); }
     public void removeSessionCookie() { mCookies.clear(); }
     public void removeAllCookie() { mCookies.clear(); }
+    /** AOSP hidden/SystemApi: drop cookies whose expiry has passed (jar keeps no expired entries). */
+    public void removeExpiredCookie() {}
     public void flush() {}
+
+    private static boolean sAcceptFileSchemeCookies = false;
+    public static boolean allowFileSchemeCookies() { return sAcceptFileSchemeCookies; }
+    public static void setAcceptFileSchemeCookies(boolean accept) { sAcceptFileSchemeCookies = accept; }
 
     private static String hostOf(String url) {
         int scheme = url.indexOf("://");

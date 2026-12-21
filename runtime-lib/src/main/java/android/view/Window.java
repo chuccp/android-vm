@@ -105,6 +105,7 @@ public class Window {
     public static final int FEATURE_ACTION_BAR = 8;
     public static final int FEATURE_ACTION_BAR_OVERLAY = 9;
     public static final int FEATURE_ACTION_MODE_OVERLAY = 10;
+    public static final int FEATURE_CONTEXT_MENU = 6;
 
     public static final int ID_ANDROID_CONTENT = 0x01020002;
 
@@ -154,14 +155,17 @@ public class Window {
     public void setFlags(int flags, int mask) {
         WindowManager.LayoutParams attrs = getAttributes();
         attrs.flags = (attrs.flags & ~mask) | (flags & mask);
+        dispatchWindowAttributesChanged();
     }
 
     public void addFlags(int flags) {
         getAttributes().flags |= flags;
+        dispatchWindowAttributesChanged();
     }
 
     public void clearFlags(int flags) {
         getAttributes().flags &= ~flags;
+        dispatchWindowAttributesChanged();
     }
 
     private int mStatusBarColor = 0;
@@ -245,15 +249,19 @@ public class Window {
     }
 
     public int getLayoutWidthForVm() {
-        return mLayoutWidth;
+        // AOSP：WindowManager.LayoutParams 是窗口尺寸/位置的唯一来源；
+        // 应用常通过 getAttributes().width=... / setAttributes() 调整窗口
+        // （如底部菜单在 onStart 里设 width/height=MATCH_PARENT、gravity=BOTTOM），
+        // 必须与 getAttributes() 同步，否则 Dialog 登记仍用旧的 WRAP_CONTENT。
+        return mAttributes != null ? mAttributes.width : mLayoutWidth;
     }
 
     public int getLayoutHeightForVm() {
-        return mLayoutHeight;
+        return mAttributes != null ? mAttributes.height : mLayoutHeight;
     }
 
     public int getLayoutGravityForVm() {
-        return mLayoutGravity;
+        return mAttributes != null ? mAttributes.gravity : mLayoutGravity;
     }
 
     public float getDimAmount() {
@@ -289,10 +297,13 @@ public class Window {
 
     public void setSoftInputMode(int mode) {
         getAttributes().softInputMode = mode;
+        dispatchWindowAttributesChanged();
     }
 
     public void setGravity(int gravity) {
         this.mLayoutGravity = gravity;
+        getAttributes().gravity = gravity;
+        dispatchWindowAttributesChanged();
     }
 
     public void setLayout(int width, int height) {
@@ -301,6 +312,7 @@ public class Window {
         WindowManager.LayoutParams attrs = getAttributes();
         attrs.width = width;
         attrs.height = height;
+        dispatchWindowAttributesChanged();
     }
 
     public void setWindowAnimations(int resId) {
@@ -316,6 +328,20 @@ public class Window {
 
     public void setAttributes(WindowManager.LayoutParams a) {
         this.mAttributes = a;
+        if (a != null) {
+            this.mLayoutWidth = a.width;
+            this.mLayoutHeight = a.height;
+            this.mLayoutGravity = a.gravity;
+        }
+        dispatchWindowAttributesChanged();
+    }
+
+    private void dispatchWindowAttributesChanged() {
+        // AOSP：窗口已 attach 时 setAttributes/setLayout 等会走
+        // WindowManager.updateViewLayout；这里通知 VM 窗口登记按新 LayoutParams 重排。
+        android.app.VmHostDialog.updateWindow(this, getLayoutWidthForVm(),
+                getLayoutHeightForVm(), getLayoutGravityForVm());
+        if (mCallback != null) mCallback.onWindowAttributesChanged(getAttributes());
     }
 
     public WindowManager.LayoutParams getAttributes() {

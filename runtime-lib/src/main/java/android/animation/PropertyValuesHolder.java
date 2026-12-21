@@ -10,11 +10,13 @@ public final class PropertyValuesHolder {
     private static final int MODE_FLOAT = 0;
     private static final int MODE_OBJECT = 1;
     private static final int MODE_KEYFRAMES = 2;
+    private static final int MODE_INT = 3;
 
     private final String mPropertyName;
     private final Property mProperty;
     private final int mMode;
     private final float[] mFloatValues;
+    private final int[] mIntValues;
     private final Object[] mObjectValues;
     private final Keyframe[] mKeyframes;
     private final TypeEvaluator mEvaluator;
@@ -24,10 +26,19 @@ public final class PropertyValuesHolder {
     private PropertyValuesHolder(String propertyName, Property property, int mode,
                                  float[] floatValues, Object[] objectValues,
                                  Keyframe[] keyframes, TypeEvaluator evaluator) {
+        this(propertyName, property, mode, floatValues, null, objectValues,
+                keyframes, evaluator);
+    }
+
+    private PropertyValuesHolder(String propertyName, Property property, int mode,
+                                 float[] floatValues, int[] intValues,
+                                 Object[] objectValues, Keyframe[] keyframes,
+                                 TypeEvaluator evaluator) {
         mPropertyName = propertyName;
         mProperty = property;
         mMode = mode;
         mFloatValues = floatValues;
+        mIntValues = intValues;
         mObjectValues = objectValues;
         mKeyframes = keyframes;
         mEvaluator = evaluator;
@@ -35,6 +46,16 @@ public final class PropertyValuesHolder {
 
     public static PropertyValuesHolder ofFloat(String propertyName, float... values) {
         return new PropertyValuesHolder(propertyName, null, MODE_FLOAT, values,
+                null, null, null);
+    }
+
+    public static PropertyValuesHolder ofInt(String propertyName, int... values) {
+        return new PropertyValuesHolder(propertyName, null, MODE_INT, null, values,
+                null, null, null);
+    }
+
+    static PropertyValuesHolder ofPropertyInt(Property property, int... values) {
+        return new PropertyValuesHolder(null, property, MODE_INT, null, values,
                 null, null, null);
     }
 
@@ -88,6 +109,18 @@ public final class PropertyValuesHolder {
     }
 
     private Object valueAt(float fraction) {
+        if (mMode == MODE_INT) {
+            if (mIntValues == null || mIntValues.length == 0) return Integer.valueOf(0);
+            if (mIntValues.length == 1) return Integer.valueOf(mIntValues[0]);
+            float scaled = clamp(fraction) * (mIntValues.length - 1);
+            int index = (int) scaled;
+            if (index >= mIntValues.length - 1) {
+                return Integer.valueOf(mIntValues[mIntValues.length - 1]);
+            }
+            float local = scaled - index;
+            return Integer.valueOf((int) (mIntValues[index]
+                    + (mIntValues[index + 1] - mIntValues[index]) * local));
+        }
         if (mMode == MODE_FLOAT) {
             if (mFloatValues == null || mFloatValues.length == 0) return null;
             if (mFloatValues.length == 1) return Float.valueOf(mFloatValues[0]);

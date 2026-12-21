@@ -95,9 +95,14 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     context_.pc += 4;
     *handled = true; return true;
   }
-  const uint32_t fp_estimate = instruction & 0xFF20FC00u;
-  if (fp_estimate == 0x5E20D800u || fp_estimate == 0x7E20D800u) {
-    const bool reciprocal = fp_estimate == 0x5E20D800u;
+  // FRECPE/FRECPX/FRSQRTE（标量，S/D）：encoding class 区分 bits[23:21]，
+  // 旧掩码 0xFF20FC00 忽略了 size 位，会把标量 SCVTF/UCVTF（0x5E61D800 /
+  // 0x7E61D800）误判成单精度 FRECPE 并写成 +inf/NaN。
+  const uint32_t fp_estimate = instruction & 0xFFE0FC00u;
+  if (fp_estimate == 0x5EA0D800u || fp_estimate == 0x5EE0D800u ||
+      fp_estimate == 0x7EA0D800u || fp_estimate == 0x7EE0D800u) {
+    const bool reciprocal =
+        fp_estimate == 0x5EA0D800u || fp_estimate == 0x5EE0D800u;
     const unsigned type = (instruction >> 22) & 0x1u;
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
@@ -543,6 +548,73 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     }
     context_.pc += 4;
     *handled = true; return true;
+  }
+  // FCVTZS/FCVTZU（向量与标量形式）：浮点 -> 有符号/无符号整数，零舍入，
+  // 越界/NaN 按 ARM 语义饱和（NaN→0，正溢出→MAX，负溢出→MIN）。标量形式
+  // 写 D/S 低 64/32 位并清零寄存器其余字节；向量形式按 Q 与元素宽度逐 lane。
+  if ((instruction & 0xCFBFFFFFu) == 0x4EA1B801u) {
+    const bool scalar_form = (instruction & 0x10000000u) != 0;
+    const bool unsigned_result = (instruction & 0x20000000u) != 0;
+    const bool wide = (instruction & 0x00400000u) != 0;  // D(64) vs S(32)
+    const bool q_bit = (instruction & 0x40000000u) != 0;
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const size_t elem_size = wide ? 8u : 4u;
+    size_t lanes = 1;
+    if (!scalar_form) {
+      const size_t total_bytes = q_bit ? 16u : 8u;
+      lanes = total_bytes / elem_size;
+    }
+    uint8_t src_bytes[16];
+    std::memcpy(src_bytes, context_.vector[source], 16);
+    uint8_t* out = context_.vector[destination];
+    std::memset(out, 0, 16);
+    auto saturate = [&](long double x) -> uint64_t {
+      if (x != x) return 0;
+      if (unsigned_result) {
+        if (wide) {
+          if (x <= 0.0L) return 0;
+          const long double lim = 18446744073709551616.0L;  // 2^64
+          if (x >= lim) return std::numeric_limits<uint64_t>::max();
+          return static_cast<uint64_t>(x);
+        }
+        if (x <= 0.0L) return 0;
+        const long double lim = 4294967296.0L;  // 2^32
+        if (x >= lim) return std::numeric_limits<uint32_t>::max();
+        return static_cast<uint32_t>(x);
+      }
+      if (wide) {
+        const long double hi = 9223372036854775808.0L;  // 2^63
+        if (x >= hi) return static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        if (x <= -hi) return static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+        return static_cast<uint64_t>(static_cast<int64_t>(x));
+      }
+      const long double hi = 2147483648.0L;  // 2^31
+      if (x >= hi) return static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+      if (x <= -hi) return static_cast<uint32_t>(std::numeric_limits<int32_t>::min());
+      return static_cast<uint32_t>(static_cast<int32_t>(x));
+    };
+    for (size_t lane = 0; lane < lanes; lane++) {
+      long double x = 0.0L;
+      if (wide) {
+        double d = 0.0;
+        std::memcpy(&d, src_bytes + lane * 8u, sizeof(d));
+        x = static_cast<long double>(d);
+      } else {
+        float f = 0.0f;
+        std::memcpy(&f, src_bytes + lane * 4u, sizeof(f));
+        x = static_cast<long double>(f);
+      }
+      const uint64_t bits = saturate(std::trunc(x));
+      if (wide) {
+        for (size_t b = 0; b < 8; b++) out[lane * 8u + b] = static_cast<uint8_t>(bits >> (8 * b));
+      } else {
+        for (size_t b = 0; b < 4; b++) out[lane * 4u + b] = static_cast<uint8_t>(bits >> (8 * b));
+      }
+    }
+    context_.pc += 4;
+    *handled = true;
+    return true;
   }
   if ((instruction & 0xFF200000u) == 0x1F000000u) {
     const bool double_precision = (instruction & 0x00400000u) != 0;
@@ -2173,6 +2245,35 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     }
     context_.pc += 4;
     *handled = true; return true;
+  }
+  // Scalar SCVTF/UCVTF（标量形式，整数源在 SIMD&FP 寄存器低 32/64 位）：
+  // bits[29]=U，bits[22]=size(0=Sd/32 位，1=Dd/64 位)，bits[28]=1 标量位。
+  // 此前只覆盖 GPR 源（0x1E220000）与向量形式（0x0E21D800/0x0E61D800），
+  // 标量形式 0x5E21D800/0x5E61D800 会落到未处理指令，导致 guest 线程异常。
+  const uint32_t scalar_to_fp_class = instruction & 0xFFBFFC00u;
+  if (scalar_to_fp_class == 0x5E21D800u ||
+      scalar_to_fp_class == 0x7E21D800u) {
+    const bool unsigned_value = scalar_to_fp_class == 0x7E21D800u;
+    const unsigned scalar_type = (instruction >> 22) & 0x1u;
+    const size_t lane_size = scalar_type == 1 ? 8u : 4u;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint64_t integer = 0;
+    std::memcpy(&integer, context_.vector[source], lane_size);
+    const long double value =
+        unsigned_value
+            ? (scalar_type == 1 ? static_cast<long double>(integer)
+                                : static_cast<long double>(
+                                      static_cast<uint32_t>(integer)))
+            : static_cast<long double>(
+                  scalar_type == 1 ? static_cast<int64_t>(integer)
+                                   : static_cast<int32_t>(
+                                         static_cast<uint32_t>(integer)));
+    std::memset(context_.vector[destination], 0, 16);
+    WriteVectorFp(context_, destination, 0, scalar_type, value);
+    context_.pc += 4;
+    *handled = true;
+    return true;
   }
   const bool vector_signed_to_fp =
       vector_fp_unary == 0x0E21D800u || vector_fp_unary == 0x0E61D800u;

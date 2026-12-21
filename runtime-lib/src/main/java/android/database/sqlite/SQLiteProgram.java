@@ -1,7 +1,7 @@
 package android.database.sqlite;
 
 /** AOSP SQLiteProgram bind-argument storage (typed). */
-public abstract class SQLiteProgram {
+public abstract class SQLiteProgram extends SQLiteClosable {
     protected final SQLiteDatabase mDatabase;
     protected final String mSql;
     protected final Object[] mBindArgs;
@@ -67,7 +67,8 @@ public abstract class SQLiteProgram {
         for (int i = 0; i < mBindArgs.length; i++) mBindArgs[i] = null;
     }
 
-    public void close() {
+    @Override
+    protected void onAllReferencesReleased() {
         mClosed = true;
     }
 

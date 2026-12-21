@@ -21,6 +21,7 @@ public class NotificationChannel implements Parcelable {
     private final String mId;
     private CharSequence mName;
     private String mDescription;
+    private int mLockscreenVisibility = -1;
     private int mImportance = IMPORTANCE_DEFAULT;
     private boolean mVibrationEnabled;
     private long[] mVibration;
@@ -28,6 +29,7 @@ public class NotificationChannel implements Parcelable {
     private int mLightColor;
     private boolean mLights;
     private boolean mShowBadge = true;
+    private boolean mBypassDnd;
 
     public NotificationChannel(String id, CharSequence name, int importance) {
         this.mId = id;
@@ -72,6 +74,14 @@ public class NotificationChannel implements Parcelable {
         return this.mSound;
     }
 
+    public void setLockscreenVisibility(int lockscreenVisibility) {
+        this.mLockscreenVisibility = lockscreenVisibility;
+    }
+
+    public int getLockscreenVisibility() {
+        return this.mLockscreenVisibility;
+    }
+
     public void enableVibration(boolean vibration) {
         this.mVibrationEnabled = vibration;
     }
@@ -110,6 +120,14 @@ public class NotificationChannel implements Parcelable {
 
     public boolean canShowBadge() {
         return this.mShowBadge;
+    }
+
+    public void setBypassDnd(boolean bypassDnd) {
+        this.mBypassDnd = bypassDnd;
+    }
+
+    public boolean canBypassDnd() {
+        return this.mBypassDnd;
     }
 
     public void setGroup(String groupId) {

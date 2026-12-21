@@ -92,6 +92,16 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     if (name == "invalidate") {
       return ViewInvalidate(state, target_view, args + 1, n - 1, ok);
     }
+    if (name == "invalidateViewProperty") {
+      // AOSP View.invalidateViewProperty：纯位置/属性变化只重合成，不重录显示列表。
+      RequestGuestDraw(state);
+      return Value{};
+    }
+    if (name == "invalidateDisplayList") {
+      // AOSP View.invalidateDisplayList：只把该 View 的显示列表（自绘命令流）标脏。
+      state.guest.draw_capture_dirty.insert(target_view);
+      return Value{};
+    }
     if (name == "measure") {
       if (n >= 3) SyncHostViewMeasure(target_view, args[1].i, args[2].i);
       return Value{};

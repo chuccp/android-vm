@@ -1645,12 +1645,14 @@ Value ViewIsLayoutRequested(VMState &state, VObject *self, const Value *args,
 
 Value ViewInvalidate(VMState &state, VObject *self, const Value *args, size_t n,
                      bool *ok) {
-  (void)self;
   (void)args;
   (void)n;
   *ok = true;
   // AOSP View.invalidate 只调度绘制（performDraw），不触发 measure/layout。
   RequestGuestDraw(state);
+  // AOSP View.invalidateInternal：把该 View 的显示列表标脏，下一帧只重录它
+  // （而不是整棵视图树的 draw）。
+  if (self != nullptr) state.guest.draw_capture_dirty.insert(self);
   return Value{};
 }
 

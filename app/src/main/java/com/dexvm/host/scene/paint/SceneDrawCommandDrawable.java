@@ -4,12 +4,17 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 
 import java.nio.ByteBuffer;
@@ -34,6 +39,8 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_DRAW_ROUND_RECT = 14;
     private static final int OP_SAVE_LAYER_ALPHA = 15;
     private static final int OP_CLIP_PATH = 16;
+    private static final int OP_FILL_RECT_GRADIENT = 17;
+    private static final PorterDuff.Mode[] PORTER_MODES = PorterDuff.Mode.values();
 
 
     private final List<Command> commands;
@@ -79,6 +86,31 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     for (int i = 0; i < pixels.length; i++) pixels[i] = in.getInt();
                     command.bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                     command.bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+                } else if (command.op == OP_FILL_RECT_GRADIENT) {
+                    long count = Integer.toUnsignedLong(in.getInt());
+                    int stopCount = command.i[3];
+                    if (stopCount < 2 || stopCount > 64 || count < 10
+                            || count != 10L + 2L * stopCount
+                            || in.remaining() < count * 4L) {
+                        return null;
+                    }
+                    int[] words = new int[(int) count];
+                    for (int i = 0; i < words.length; i++) words[i] = in.getInt();
+                    command.shaderParams = new float[4];
+                    for (int i = 0; i < 4; i++) {
+                        command.shaderParams[i] = Float.intBitsToFloat(words[i]);
+                    }
+                    command.shaderMatrix = new float[6];
+                    for (int i = 0; i < 6; i++) {
+                        command.shaderMatrix[i] = Float.intBitsToFloat(words[4 + i]);
+                    }
+                    command.gradientColors = new int[stopCount];
+                    command.gradientPositions = new float[stopCount];
+                    for (int i = 0; i < stopCount; i++) {
+                        command.gradientColors[i] = words[10 + i];
+                        command.gradientPositions[i] =
+                                Float.intBitsToFloat(words[10 + stopCount + i]);
+                    }
                 } else if (command.op == OP_CLIP_PATH) {
                     long count = Integer.toUnsignedLong(in.getInt());
                     if (count <= 0 || count > 8_000_000L
@@ -151,6 +183,9 @@ public final class SceneDrawCommandDrawable extends Drawable {
                 case OP_FILL_RECT:
                     drawRect(canvas, state, command);
                     break;
+                case OP_FILL_RECT_GRADIENT:
+                    drawGradientRect(canvas, state, command);
+                    break;
                 case OP_DRAW_TEXT:
                     drawText(canvas, state, command);
                     break;
@@ -178,6 +213,49 @@ public final class SceneDrawCommandDrawable extends Drawable {
         paint.setStyle(Paint.Style.FILL);
         applyColor(command.color);
         canvas.drawRect(command.f[0], command.f[1], command.f[2], command.f[3], paint);
+        canvas.restore();
+    }
+
+    /** AOSP Canvas.drawRect(rect, paint) + Paint.shader/locMatrix/xfermode 语义。 */
+    private void drawGradientRect(Canvas canvas, State state, Command command) {
+        if (command.gradientColors == null || command.shaderParams == null) return;
+        int gradientType = command.i[0];
+        int tileMode = command.i[1];
+        int blendMode = command.i[2];
+        Shader.TileMode tile = tileMode == 1 ? Shader.TileMode.REPEAT
+                : tileMode == 2 ? Shader.TileMode.MIRROR : Shader.TileMode.CLAMP;
+        Shader shader = null;
+        if (gradientType == 1) {
+            shader = new LinearGradient(command.shaderParams[0], command.shaderParams[1],
+                    command.shaderParams[2], command.shaderParams[3],
+                    command.gradientColors, command.gradientPositions, tile);
+        } else if (gradientType == 2) {
+            shader = new RadialGradient(command.shaderParams[0], command.shaderParams[1],
+                    command.shaderParams[2], command.gradientColors,
+                    command.gradientPositions, tile);
+        }
+        if (shader == null) return;
+        if (command.i[4] != 0 && command.shaderMatrix != null) {
+            float[] v = command.shaderMatrix;
+            Matrix local = new Matrix();
+            local.setValues(new float[] {
+                    v[0], v[2], v[4],
+                    v[1], v[3], v[5],
+                    0f, 0f, 1f
+            });
+            shader.setLocalMatrix(local);
+        }
+        begin(canvas, state);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setAlpha(alpha);
+        paint.setColorFilter(colorFilter);
+        paint.setColor(Color.BLACK);
+        paint.setShader(shader);
+        paint.setXfermode(blendMode >= 0 && blendMode < PORTER_MODES.length
+                ? new PorterDuffXfermode(PORTER_MODES[blendMode]) : null);
+        canvas.drawRect(command.f[0], command.f[1], command.f[2], command.f[3], paint);
+        paint.setShader(null);
+        paint.setXfermode(null);
         canvas.restore();
     }
 
@@ -318,6 +396,10 @@ public final class SceneDrawCommandDrawable extends Drawable {
         String text;
         Bitmap bitmap;
         float[] pathCommands;
+        float[] shaderParams;
+        float[] shaderMatrix;
+        int[] gradientColors;
+        float[] gradientPositions;
 
         Matrix matrix() {
             Matrix value = new Matrix();

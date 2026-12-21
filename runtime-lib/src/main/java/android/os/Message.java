@@ -137,6 +137,8 @@ public final class Message {
         this.target = target;
     }
 
+    public Message nextForDebug() { return next; }
+
     public long getWhen() {
         return when;
     }

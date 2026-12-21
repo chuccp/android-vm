@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <unwind.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -417,19 +418,39 @@ bool MethodSignatureMatches(const VMethod& m, const char* sig) {
          std::memcmp(m.return_type.data(), p, return_len) == 0;
 }
 
-VMethod* FindMethod(VClass* klass, const char* name, const char* sig, bool want_static) {
-  if (klass == nullptr || name == nullptr || sig == nullptr) return nullptr;
-  for (VClass* k = klass; k != nullptr; k = k->super_class) {
-    for (std::vector<VMethod>* list : {&k->direct_methods, &k->virtual_methods}) {
-      for (auto& m : *list) {
-        if (m.name == name && m.IsStatic() == want_static &&
-            MethodSignatureMatches(m, sig)) {
-          return &m;
-        }
+VMethod* FindMethodInHierarchy(VClass* klass, const char* name, const char* sig,
+                                bool want_static, std::vector<VClass*>& visited) {
+  if (klass == nullptr) return nullptr;
+  if (std::find(visited.begin(), visited.end(), klass) != visited.end()) return nullptr;
+  visited.push_back(klass);
+  for (std::vector<VMethod>* list : {&klass->direct_methods, &klass->virtual_methods}) {
+    for (auto& m : *list) {
+      if (m.name == name && m.IsStatic() == want_static &&
+          MethodSignatureMatches(m, sig)) {
+        return &m;
       }
     }
   }
+  // JNI GetMethodID/GetStaticMethodID 与 ART ClassLinker::FindMethod 一致：
+  // 沿父类链向上，同时解析接口（含接口继承）声明的抽象/default/static 方法。
+  // dex 中实现类不会重复声明接口方法，只查 super_class 会在接口方法上误报
+  // NoSuchMethodError（libsgmain.so JNI_OnLoad GetMethodID(List.toArray) 实锤）。
+  if (VMethod* m = FindMethodInHierarchy(klass->super_class, name, sig, want_static,
+                                          visited)) {
+    return m;
+  }
+  for (VClass* iface : klass->interfaces) {
+    if (VMethod* m = FindMethodInHierarchy(iface, name, sig, want_static, visited)) {
+      return m;
+    }
+  }
   return nullptr;
+}
+
+VMethod* FindMethod(VClass* klass, const char* name, const char* sig, bool want_static) {
+  if (klass == nullptr || name == nullptr || sig == nullptr) return nullptr;
+  std::vector<VClass*> visited;
+  return FindMethodInHierarchy(klass, name, sig, want_static, visited);
 }
 
 VField* FindField(VClass* klass, const char* name, const char* sig, bool want_static) {
@@ -604,14 +625,22 @@ _Unwind_Reason_Code UnwindLogCb(_Unwind_Context* ctx, void* arg) {
 // do_virtual=false：CallNonvirtual 语义（methodID 本体直调，跳过覆盖实现）。
 // native_fn 已登记：走 native trampoline（SetEntryPointFromJni 等价桩）。
 
-static thread_local std::string g_jni_call_ring[12];
+static constexpr size_t kSecCallRingCap = 64;
+static thread_local std::string g_jni_call_ring[kSecCallRingCap];
 static thread_local size_t g_jni_call_ring_i = 0;
-static thread_local std::string g_jni_op_ring[32];
+static bool SecTraceRingActive() {
+  return NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos;
+}
+static constexpr size_t kSecOpRingCap = 64;
+static thread_local std::string g_jni_op_ring[kSecOpRingCap];
 static thread_local size_t g_jni_op_ring_i = 0;
+static bool SecTraceRingActiveForOps() {
+  return NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos;
+}
 static void RecordJniOp(const std::string& op) {
-  if (!dexvm::runtime::ThrowProbeAllEnabled()) return;
-  if (NativeCurrentGuestMethod().find("cL") == std::string::npos) return;
-  g_jni_op_ring[g_jni_op_ring_i++ % 32] = op;
+  const std::string& cm = NativeCurrentGuestMethod();
+  if (cm.find("cL") == std::string::npos && cm.find("doCommandNative") == std::string::npos) return;
+  g_jni_op_ring[g_jni_op_ring_i++ % kSecOpRingCap] = op;
 }
 
 bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* args,
@@ -634,7 +663,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
                     target->declaring != nullptr ? target->declaring->descriptor.c_str() : "?",
                     target->name.c_str(), reinterpret_cast<void*>(receiver));
     }
-    g_jni_call_ring[g_jni_call_ring_i++ % 12] = rb;
+    g_jni_call_ring[g_jni_call_ring_i++ % kSecCallRingCap] = rb;
   }
   if (target == nullptr) {
     st.ThrowNew("Ljava/lang/NoSuchMethodError;", "null methodID");
@@ -686,7 +715,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
                             target->name.c_str(), reinterpret_cast<void*>(receiver),
                             NativeCurrentGuestMethod().c_str());
         for (int ri = 0; ri < 12; ++ri) {
-          const std::string& rs = g_jni_call_ring[(g_jni_call_ring_i + 12 - 1 - ri) % 12];
+          const std::string& rs = g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1 - ri) % kSecCallRingCap];
           if (!rs.empty()) {
             __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "  jni_prev[%d] %s", ri, rs.c_str());
           }
@@ -702,7 +731,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
           }
         }
         for (int ri = 0; ri < 32; ++ri) {
-          const std::string& rs = g_jni_op_ring[(g_jni_op_ring_i + 32 - 1 - ri) % 32];
+          const std::string& rs = g_jni_op_ring[(g_jni_op_ring_i + kSecOpRingCap - 1 - ri) % kSecOpRingCap];
           if (!rs.empty()) {
             __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "  jop_prev[%d] %s", ri, rs.c_str());
           }
@@ -800,6 +829,30 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
                           target->name.c_str(), sig.c_str(), argc, argstr.c_str());
     }
     bool ok = dexvm::runtime::InvokeMethod(st, target, full, argc + 1, result);
+    if (ok && result != nullptr &&
+        (SecTraceRingActive() || target->name == "getPackageCodePath" ||
+         target->name == "getAbsolutePath" || target->name == "getFilesDir" ||
+         target->name == "intValue" || target->name == "get" || target->name == "toString" ||
+         target->name == "booleanValue" || target->name == "toArray")) {
+      std::string tail = " -> ";
+      const bool ref_ret = !target->return_type.empty() &&
+                           (target->return_type[0] == 'L' || target->return_type[0] == '[');
+      if (ref_ret && result->ref != nullptr && result->ref->klass != nullptr) {
+        const std::string& d = result->ref->klass->descriptor;
+        if (d == "Ljava/lang/String;") {
+          std::string v = reinterpret_cast<VString*>(result->ref)->ToModifiedUtf8();
+          if (v.size() > 180) v.resize(180);
+          tail += "\"" + v + "\"";
+        } else {
+          tail += d;
+        }
+      } else if (ref_ret) {
+        tail += "null";
+      } else {
+        tail += "val=" + std::to_string(result->l);
+      }
+      g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
+    }
     if (log_jackson) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmJackson", "ret %s ok=%d res=%p cls=%s pending=%s msg=%s",
                           target->name.c_str(), ok ? 1 : 0, result ? (void*)result->ref : nullptr,
@@ -1021,6 +1074,7 @@ jclass JniFindClass(JNIEnv* env, const char* name) {
   // GetClassLoader 优先级（override -> 当前帧声明类 loader -> system -> boot）
   std::string desc = NormalizeJniClassDescriptor(name);
   VClass* k = e->vmstate->linker->FindClass(GetEffectiveClassLoader(e), desc);
+  RecordJniOp("FindClass " + desc + (k != nullptr ? " OK" : " FAIL"));
 #if DEXVM_CALL_DIAGNOSTICS
   { std::string d = desc; d += k != nullptr ? " ok" : " FAIL"; DEXVM_JNI_DIAG("FindClass", d); }
 #endif
@@ -1052,6 +1106,7 @@ jboolean JniIsAssignableFrom(JNIEnv* env, jclass clazz1, jclass clazz2) {
 jint JniThrow(JNIEnv* env, jthrowable obj) {
   JNIEnvExt* e = Ext(env);
   ObjHeader* ex = DecodeObj(e, obj);
+  RecordJniOp(std::string("Throw ") + (ex && ex->klass ? ex->klass->descriptor : "null"));
   if (ex == nullptr) {
     e->vmstate->ThrowNew("Ljava/lang/NullPointerException;", "throw null");
     return JNI_ERR;
@@ -1063,6 +1118,7 @@ jint JniThrow(JNIEnv* env, jthrowable obj) {
 jint JniThrowNew(JNIEnv* env, jclass clazz, const char* msg) {
   JNIEnvExt* e = Ext(env);
   VClass* k = DecodeClass(e, clazz);
+  RecordJniOp(std::string("ThrowNew ") + (k ? k->descriptor : "?") + " msg=" + (msg ? msg : "null"));
   if (k == nullptr) {
     e->vmstate->ThrowNew("Ljava/lang/NullPointerException;", "ThrowNew null class");
     return JNI_ERR;
@@ -1101,7 +1157,9 @@ jthrowable JniExceptionOccurred(JNIEnv* env) {
 }
 
 jboolean JniExceptionCheck(JNIEnv* env) {
-  return Ext(env)->vmstate->HasPendingException() ? JNI_TRUE : JNI_FALSE;
+  jboolean r = Ext(env)->vmstate->HasPendingException() ? JNI_TRUE : JNI_FALSE;
+  RecordJniOp(std::string("ExceptionCheck=") + (r ? "true" : "false"));
+  return r;
 }
 
 void JniExceptionDescribe(JNIEnv* env) {
@@ -1247,6 +1305,33 @@ jobject NewObjectCommon(JNIEnvExt* e, jclass clazz, jmethodID methodID,
   }
   if (!EnsureInitialized(e, k)) return nullptr;
   VMethod* ctor = DecodeMethodId(methodID);
+  {
+    std::string nd = "NewObject " + k->descriptor + " ctor=" + (ctor ? ctor->name : std::string("?")) + " argc=" + std::to_string(vargs.size());
+    for (size_t ai = 0; ai < vargs.size() && ai < 4; ++ai) {
+      const bool ref_arg = ctor != nullptr && ai < ctor->param_types.size() &&
+                           !ctor->param_types[ai].empty() &&
+                           (ctor->param_types[ai][0] == 'L' || ctor->param_types[ai][0] == '[');
+      if (!ref_arg) {
+        nd += " a" + std::to_string(ai) + "=#";
+        int32_t iv = 0;
+        std::memcpy(&iv, &vargs[ai].l, sizeof(iv));
+        nd += std::to_string(iv);
+        continue;
+      }
+      ObjHeader* ao = vargs[ai].ref;
+      if (ao && ao->klass) {
+        nd += " a" + std::to_string(ai) + "=" + ao->klass->descriptor;
+        if (ao->klass->descriptor == "Ljava/lang/String;") {
+          std::string sv = reinterpret_cast<VString*>(ao)->ToModifiedUtf8();
+          if (sv.size() > 60) sv.resize(60);
+          nd += "(\"" + sv + "\")";
+        }
+      } else {
+        nd += " a" + std::to_string(ai) + "=null";
+      }
+    }
+    RecordJniOp(nd);
+  }
   // String 构造面：ART 中 <init> 是真实构造器，JNI NewObject 与解释器同语义；
   // 本 VM 的 String 为 VString 布局、<init> 是骨架，直调 InvokeMethod 只会得到
   // 空串（加固 native new String(byte[]) 重建字符串常量的失败根因）。统一由
@@ -1329,8 +1414,19 @@ jobject NewObjectCommon(JNIEnvExt* e, jclass clazz, jmethodID methodID,
     if (ctor->jni_native_fn != nullptr) {
       if (!InvokeNativeTrampoline(e, ctor, obj, vargs.data(), vargs.size(), &dummy)) return nullptr;
     } else if (!dexvm::runtime::InvokeMethod(*e->vmstate, ctor, args.data(), args.size(), &dummy)) {
+      RecordJniOp("NewObject ctor THREW " + std::string(e->vmstate->pending_exception && e->vmstate->pending_exception->klass ? e->vmstate->pending_exception->klass->descriptor : "?"));
       return nullptr;
     }
+  }
+  {
+    std::string nd = "NewObject -> " + k->descriptor;
+    for (const auto& f : k->instance_fields) {
+      if (f.type_descriptor == "I" && (f.name == "a" || f.name == "code" || f.name == "errorCode")) {
+        int32_t fv = 0; std::memcpy(&fv, obj->field_data() + f.offset, sizeof(fv));
+        nd += " " + f.name + "=" + std::to_string(fv);
+      }
+    }
+    RecordJniOp(nd);
   }
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive() && k->descriptor == "Ljava/lang/String;") {
@@ -1377,6 +1473,7 @@ jclass JniGetObjectClass(JNIEnv* env, jobject obj) {
     dexvm::runtime::ThrowNullPointerException(*e->vmstate, "GetObjectClass null");
     return nullptr;
   }
+  RecordJniOp("GetObjectClass " + (o->klass ? o->klass->descriptor : std::string("?")));
   return FromHandle<jclass>(e->Locals().Add(reinterpret_cast<ObjHeader*>(o->klass)));
 }
 
@@ -1394,9 +1491,7 @@ jmethodID JniGetMethodID(JNIEnv* env, jclass clazz, const char* name, const char
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VMethod* m = FindMethod(k, name, sig, /*want_static=*/false);
-  if (dexvm::runtime::ThrowProbeAllEnabled() && NativeCurrentGuestMethod().find("cL") != std::string::npos) {
-    RecordJniOp("GetMethodID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (m ? " OK" : " FAIL"));
-  }
+  RecordJniOp("GetMethodID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (m ? " OK" : " FAIL"));
 #if DEXVM_CALL_DIAGNOSTICS
   {
     std::string d = k->descriptor + " " + (name != nullptr ? name : "?") +
@@ -1406,8 +1501,8 @@ jmethodID JniGetMethodID(JNIEnv* env, jclass clazz, const char* name, const char
 #endif
   if (m == nullptr) {
     e->vmstate->ThrowNew("Ljava/lang/NoSuchMethodError;",
-                         std::string(name != nullptr ? name : "") + " " +
-                             std::string(sig != nullptr ? sig : ""));
+                         std::string("No virtual method ") + (name != nullptr ? name : "") +
+                             (sig != nullptr ? sig : "") + " in class " + k->descriptor);
     return nullptr;
   }
   return EncodeMethodId(m);
@@ -1427,8 +1522,8 @@ jmethodID JniGetStaticMethodID(JNIEnv* env, jclass clazz, const char* name, cons
 #endif
   if (m == nullptr) {
     e->vmstate->ThrowNew("Ljava/lang/NoSuchMethodError;",
-                         std::string(name != nullptr ? name : "") + " " +
-                             std::string(sig != nullptr ? sig : ""));
+                         std::string("No static method ") + (name != nullptr ? name : "") +
+                             (sig != nullptr ? sig : "") + " in class " + k->descriptor);
     return nullptr;
   }
   return EncodeMethodId(m);
@@ -1459,6 +1554,28 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const Value* args,
   }
 #endif
   bool ok = InvokeJni(e, m, obj, args, argc, result, do_virtual);
+  if (ok && m != nullptr && result != nullptr &&
+      (SecTraceRingActive() || m->name == "getPackageCodePath" ||
+       m->name == "getAbsolutePath" || m->name == "getFilesDir" ||
+       m->name == "intValue" || m->name == "get" || m->name == "toString" ||
+       m->name == "booleanValue" || m->name == "toArray")) {
+    std::string tail = " -> ";
+    if (m->return_type == "Ljava/lang/String;") {
+      if (result->ref != nullptr && result->ref->klass != nullptr &&
+          result->ref->klass->descriptor == "Ljava/lang/String;") {
+        std::string v = reinterpret_cast<VString*>(result->ref)->ToModifiedUtf8();
+        if (v.size() > 180) v.resize(180);
+        tail += "\"" + v + "\"";
+      } else {
+        tail += "null";
+      }
+    } else if (m->return_type == "Ljava/io/File;") {
+      tail += (result->ref != nullptr && result->ref->klass != nullptr) ? result->ref->klass->descriptor : "null";
+    } else {
+      tail += "val=" + std::to_string(result->l);
+    }
+    g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
+  }
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
     std::string d = DiagMethodDesc(m);
@@ -1652,6 +1769,7 @@ jfieldID JniGetFieldID(JNIEnv* env, jclass clazz, const char* name, const char* 
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VField* f = FindField(k, name, sig, /*want_static=*/false);
+  RecordJniOp("GetFieldID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (f ? " OK" : " FAIL"));
 #if DEXVM_CALL_DIAGNOSTICS
   {
     std::string d = k->descriptor + " " + (name != nullptr ? name : "?") +
@@ -1683,6 +1801,7 @@ jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
   }
   ObjHeader* value =
       reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(LoadSlot(slot)));
+  RecordJniOp("GetObjectField " + (f ? f->name : std::string("?")) + " -> " + (value && value->klass ? value->klass->descriptor : "null"));
 #if DEXVM_CALL_DIAGNOSTICS
   DEXVM_JNI_DIAG("GetObjectField",
                  DiagObjDesc(e, obj) + " " +
@@ -1730,7 +1849,9 @@ jboolean JniGetBooleanField(JNIEnv* env, jobject obj, jfieldID fid) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
-  return slot == nullptr ? JNI_FALSE : ((LoadSlot(slot) & 0xffu) != 0 ? JNI_TRUE : JNI_FALSE);
+  jboolean r = slot == nullptr ? JNI_FALSE : ((LoadSlot(slot) & 0xffu) != 0 ? JNI_TRUE : JNI_FALSE);
+  RecordJniOp("GetBooleanField " + (f ? f->name : std::string("?")) + " -> " + (r ? "true" : "false"));
+  return r;
 }
 void JniSetBooleanField(JNIEnv* env, jobject obj, jfieldID fid, jboolean v) {
   JNIEnvExt* e = Ext(env);
@@ -1780,7 +1901,9 @@ jint JniGetIntField(JNIEnv* env, jobject obj, jfieldID fid) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
-  return slot == nullptr ? 0 : static_cast<jint>(LoadSlot(slot));
+  jint r = slot == nullptr ? 0 : static_cast<jint>(LoadSlot(slot));
+  RecordJniOp("GetIntField " + (f ? f->name : std::string("?")) + " -> " + std::to_string(r));
+  return r;
 }
 void JniSetIntField(JNIEnv* env, jobject obj, jfieldID fid, jint v) {
   JNIEnvExt* e = Ext(env);
@@ -1792,7 +1915,9 @@ jlong JniGetLongField(JNIEnv* env, jobject obj, jfieldID fid) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
-  return slot == nullptr ? 0 : static_cast<jlong>(LoadSlot(slot));
+  jlong r = slot == nullptr ? 0 : static_cast<jlong>(LoadSlot(slot));
+  RecordJniOp("GetLongField " + (f ? f->name : std::string("?")) + " -> " + std::to_string(r));
+  return r;
 }
 void JniSetLongField(JNIEnv* env, jobject obj, jfieldID fid, jlong v) {
   JNIEnvExt* e = Ext(env);
@@ -1848,7 +1973,7 @@ jobject JniGetStaticObjectField(JNIEnv* env, jclass, jfieldID fid) {
   Value* slot = (f != nullptr) ? StaticSlot(e, f) : nullptr;
   if (slot == nullptr) return nullptr;
   jobject h = EncodeObj(e, reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(slot->l)));
-  if (dexvm::runtime::ThrowProbeAllEnabled() && NativeCurrentGuestMethod().find("cL") != std::string::npos) {
+  {
     ObjHeader* fv = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(slot->l));
     RecordJniOp("GetStaticObjectField " + (f && f->declaring ? f->declaring->descriptor : "?") + "." +
                 (f ? f->name : "?") + " -> " + (fv && fv->klass ? fv->klass->descriptor : "null"));
@@ -2003,6 +2128,7 @@ jfieldID JniGetStaticFieldID(JNIEnv* env, jclass clazz, const char* name, const 
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VField* f = FindField(k, name, sig, /*want_static=*/true);
+  RecordJniOp("GetStaticFieldID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (f ? " OK" : " FAIL"));
 #if DEXVM_CALL_DIAGNOSTICS
   {
     std::string d = k->descriptor + " " + (name != nullptr ? name : "?") +
@@ -2028,6 +2154,7 @@ static bool DebugJniStringsActive() {
 
 jstring JniNewStringUTF(JNIEnv* env, const char* bytes) {
   JNIEnvExt* e = Ext(env);
+  RecordJniOp(std::string("NewStringUTF \"") + std::string(bytes ? bytes : "null", bytes ? std::min<size_t>(std::strlen(bytes), 80) : 4) + "\"");
   if (bytes == nullptr) {
     if (DebugJniStringsActive()) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmJniStrC", "NewStringUTF native=%s bytes=NULL", NativeCurrentGuestMethod().c_str());
@@ -2113,7 +2240,9 @@ VString* DecodeString(JNIEnvExt* e, jstring str) {
 
 jsize JniGetStringLength(JNIEnv* env, jstring str) {
   VString* s = DecodeString(Ext(env), str);
-  return s == nullptr ? 0 : s->length;
+  jsize r = s == nullptr ? 0 : s->length;
+  RecordJniOp("GetStringLength " + std::to_string(r));
+  return r;
 }
 
 const jchar* JniGetStringChars(JNIEnv* env, jstring str, jboolean* isCopy) {
@@ -2145,6 +2274,7 @@ jsize JniGetStringUTFLength(JNIEnv* env, jstring str) {
 
 const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   VString* s = DecodeString(Ext(env), str);
+  RecordJniOp("GetStringUTFChars str=" + std::to_string(reinterpret_cast<uintptr_t>(str)));
   if (DebugJniStringsActive()) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmJniStr", "GetStringUTFChars str=%p s=%p", str, (void*)s);
   }
@@ -2166,6 +2296,11 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   if (buf == nullptr) return nullptr;
   char* end = EncodeMutf8(s->chars(), len, buf);
   *end = '\0';
+  if (SecTraceRingActiveForOps()) {
+    std::string sv(buf, static_cast<size_t>(end - buf));
+    if (sv.size() > 100) sv.resize(100);
+    RecordJniOp("  utf8=\"" + sv + "\"");
+  }
 #if DEXVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
     std::string d = "\"" + std::string(buf, end - buf).substr(0, 64) +
@@ -2214,7 +2349,9 @@ void JniGetStringUTFRegion(JNIEnv* env, jstring str, jsize start, jsize len, cha
 
 jsize JniGetArrayLength(JNIEnv* env, jarray array) {
   VArray* a = DecodeArray(Ext(env), array, "GetArrayLength");
-  return a == nullptr ? 0 : a->length;
+  jsize r = a == nullptr ? 0 : a->length;
+  RecordJniOp("GetArrayLength " + std::to_string(r));
+  return r;
 }
 
 jobjectArray JniNewObjectArray(JNIEnv* env, jsize length, jclass elementClass,
@@ -2250,10 +2387,8 @@ jobject JniGetObjectArrayElement(JNIEnv* env, jobjectArray array, jsize index) {
   }
   ObjHeader* elem = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(LoadSlot(arr->data() + index * 8)));
   jobject eh = EncodeObj(e, elem);
-  if (dexvm::runtime::ThrowProbeAllEnabled() && NativeCurrentGuestMethod().find("cL") != std::string::npos) {
-    RecordJniOp("GetObjectArrayElement idx=" + std::to_string(index) + " -> " +
-                (elem && elem->klass ? elem->klass->descriptor : "null"));
-  }
+  RecordJniOp("GetObjectArrayElement idx=" + std::to_string(index) + " -> " +
+              (elem && elem->klass ? elem->klass->descriptor : "null"));
   return eh;
 }
 
@@ -2274,6 +2409,8 @@ void JniSetObjectArrayElement(JNIEnv* env, jobjectArray array, jsize index, jobj
     return;
   }
   StoreSlot(arr->data() + index * 8, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(val)));
+  RecordJniOp("SetObjectArrayElement idx=" + std::to_string(index) + " <- " +
+              (val && val->klass ? val->klass->descriptor : "null"));
 }
 
 #define DEFINE_ARRAY_FAMILY(Type, Name, Prim, NarrowKind)                                     \
@@ -2829,6 +2966,26 @@ const JNIInvokeInterface kVmTable = {
 
 }  // namespace
 
+std::string DumpJniCallRing() {
+  std::string out;
+  for (int i = 0; i < static_cast<int>(kSecCallRingCap); ++i) {
+    const std::string& rs =
+        g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1 - i) % kSecCallRingCap];
+    if (!rs.empty()) { out += rs; out += '\n'; }
+  }
+  return out;
+}
+
+std::string DumpJniOpRing() {
+  std::string out;
+  for (int i = 0; i < static_cast<int>(kSecOpRingCap); ++i) {
+    const std::string& rs =
+        g_jni_op_ring[(g_jni_op_ring_i + kSecOpRingCap - 1 - i) % kSecOpRingCap];
+    if (!rs.empty()) { out += rs; out += '\n'; }
+  }
+  return out;
+}
+
 // =====================================================================
 // JNIEnvExt / JavaVMExt + 编解码 + 公共辅助
 // =====================================================================
@@ -2955,6 +3112,10 @@ const runtime::VmThreadLifecycleHooks kJniLifecycleHooks = {
     &JniLifecycleLeave,
 };
 }  // namespace
+
+JNIEnvExt* EnsureCurrentThreadJNIEnv(VMState* state) {
+  return EnsureThreadEnvForCurrent(false, state);
+}
 
 void ClearSessionEnvSlot(VMState* state, JNIEnvExt* env) {
   if (state != nullptr && g_session_state.load(std::memory_order_acquire) == state) {

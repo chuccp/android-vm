@@ -2,6 +2,9 @@
 #include "nativevm/syscall_internal.h"
 
 #include <cstdio>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
@@ -70,6 +73,24 @@ bool CanonicalizeHostPath(const std::string &path, bool follow_final,
   return true;
 }
 
+
+#if defined(__ANDROID__)
+template <typename ResolvedT>
+void LogResolve(const ResolvedT &result,
+                bool follow_final, bool write_access) {
+  if (result.error != 0) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmVfs",
+                        "FAIL guest=%s host=%s errno=%d follow=%d write=%d",
+                        result.guest_path.c_str(), result.host_path.c_str(),
+                        result.error, follow_final ? 1 : 0, write_access ? 1 : 0);
+  } else if (result.guest_path.find("SGLib") != std::string::npos ||
+             result.guest_path.find("sgmain") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmVfs", "OK guest=%s host=%s",
+                        result.guest_path.c_str(), result.host_path.c_str());
+  }
+}
+#endif
+
 } // namespace
 
 std::string GuestSyscallDispatcher::ReadString(uint64_t address,
@@ -101,10 +122,16 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
   result.guest_path = path;
   if (result.guest_path.empty()) {
     result.error = ENOENT;
+    #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
     return result;
   }
   if (result.guest_path.size() >= PATH_MAX) {
     result.error = ENAMETOOLONG;
+    #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
     return result;
   }
   if (result.guest_path.front() != '/') {
@@ -115,7 +142,10 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
       if (found == files_.end() || found->second.guest_path.empty() ||
           found->second.guest_path.front() != '/') {
         result.error = EBADF;
-        return result;
+        #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
+    return result;
       }
       base = found->second.guest_path;
       if (base.back() != '/') base.push_back('/');
@@ -148,7 +178,10 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
       if ((::mkdir(cache.c_str(), 0700) != 0 && errno != EEXIST) ||
           (::mkdir(tmp.c_str(), 0700) != 0 && errno != EEXIST)) {
         result.error = errno == 0 ? EIO : errno;
-        return result;
+        #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
+    return result;
       }
       host_path = tmp + result.guest_path.substr(4);
       confinement_root = tmp;
@@ -161,7 +194,10 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
           const std::string external_root = path_data_root_ + "/external";
           if (::mkdir(external_root.c_str(), 0700) != 0 && errno != EEXIST) {
             result.error = errno == 0 ? EIO : errno;
-            return result;
+            #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
+    return result;
           }
           host_path = external_root +
                       result.guest_path.substr(external_prefix.size());
@@ -188,7 +224,10 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
     } else if (result.guest_path.rfind("/proc/", 0) == 0 ||
                result.guest_path == "/proc") {
       result.error = ENOENT;
-      return result;
+      #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
+    return result;
     } else {
       for (const std::string &root :
            {"/system", "/vendor", "/product", "/odm", "/apex", "/data/app"}) {
@@ -203,10 +242,16 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
   }
   if (host_path.empty()) {
     result.error = EACCES;
+    #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
     return result;
   }
   if (read_only && write_access) {
     result.error = EROFS;
+    #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
     return result;
   }
 
@@ -215,12 +260,18 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
     std::array<char, PATH_MAX> resolved_root{};
     if (::realpath(confinement_root.c_str(), resolved_root.data()) == nullptr) {
       result.error = errno == 0 ? EIO : errno;
-      return result;
+      #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
+    return result;
     }
     canonical_root = resolved_root.data();
   }
   if (!CanonicalizeHostPath(host_path, follow_final, &result.host_path,
                             &result.error)) {
+    #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
     return result;
   }
   if (!canonical_root.empty() &&
@@ -228,7 +279,10 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
     result.host_path.clear();
     result.error = EACCES;
   }
-  return result;
+  #if defined(__ANDROID__)
+    LogResolve(result, follow_final, write_access);
+#endif
+    return result;
 }
 
 int GuestSyscallDispatcher::ResolveHostPath(
@@ -716,8 +770,15 @@ GuestSyscallDispatcher::FaccessAt(const Arguments &arguments) {
   if ((flags & ~(kLinuxAtSymlinkNofollow | kLinuxAtEaccess)) != 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
+  const std::string access_path = ReadString(arguments[1]);
+  std::string projected;
+  if (ProjectProcessFile(access_path, &projected)) {
+    if ((arguments[2] & (W_OK | X_OK)) != 0)
+      return GuestSyscallResult::Error(EACCES);
+    return GuestSyscallResult::Ok();
+  }
   const ResolvedPath resolved =
-      ResolvePath(arguments[0], ReadString(arguments[1]),
+      ResolvePath(arguments[0], access_path,
                   (flags & kLinuxAtSymlinkNofollow) == 0,
                   (arguments[2] & W_OK) != 0);
   if (resolved.error != 0) {

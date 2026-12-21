@@ -4,6 +4,13 @@
 
 namespace dexvm::runtime {
 
+namespace detail {
+SessionDataRegistry& SessionDataGlobal() {
+  static SessionDataRegistry registry;
+  return registry;
+}
+}  // namespace detail
+
 void EraseSessionDataFor(VMState* state) {
   if (state == nullptr) return;
   auto& global = detail::SessionDataGlobal();

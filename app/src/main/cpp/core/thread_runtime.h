@@ -40,6 +40,10 @@ VMState* CurrentSessionState();
 uint64_t CurrentGuestSessionGeneration();
 // 当前 OS 线程绑定的 guest 线程/执行上下文是否属于给定 VM 会话且有效。
 bool GuestThreadContextMatches(VMState* state, ExecutionContext* ec);
+// 同上，但由调用方传入已解析的当前线程句柄（GuestHotTls::current_ctx），
+// 避免热路径（每次方法调用）再次经过动态 TLS resolver 重复读取。
+bool GuestThreadContextMatchesCtx(VMState* state, ExecutionContext* ec,
+                                  void* current_ctx_handle);
 
 // 当前 guest 线程 OS 栈边界（StackOverflowError 预检）。
 bool CurrentGuestThreadStackBounds(uintptr_t* low, uintptr_t* high);

@@ -162,6 +162,23 @@ public class Logger {
         doLog(record);
     }
 
+    public void logp(Level l, String sourceClass, String sourceMethod, String msg) {
+        log(l, msg);
+    }
+
+    public void logp(Level l, String sourceClass, String sourceMethod, String msg, Object param1) {
+        log(l, msg, param1);
+    }
+
+    public void logp(Level l, String sourceClass, String sourceMethod, String msg, Object[] params) {
+        log(l, msg, params);
+    }
+
+    public void logp(Level l, String sourceClass, String sourceMethod, String msg,
+                     Throwable thrown) {
+        log(l, msg, thrown);
+    }
+
     public void log(LogRecord record) {
         if (record == null || record.getLevel() == null || !isLoggable(record.getLevel())) {
             return;

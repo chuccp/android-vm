@@ -23,4 +23,12 @@ public final class VmHostDialog {
 
     /** 摘除该弹窗登记的窗口根。 */
     public static native void dismiss(Object dialog);
+
+    /**
+     * 窗口显示后属性变更（AOSP WindowManager.updateViewLayout 语义）：
+     * 应用常先 show 再在 onStart 里调整 WindowManager.LayoutParams，窗口根需要
+     * 按新尺寸/gravity 重新 measure/layout。按 Window 实例定位已登记窗口，
+     * 窗口未登记（show 之前）时忽略。
+     */
+    public static native void updateWindow(Object window, int width, int height, int gravity);
 }

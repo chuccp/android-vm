@@ -312,6 +312,25 @@ Value CtxStartActivities(VMState& state, VObject* self, const Value* args, size_
 
 // attach(Context, ActivityThread, Instrumentation, Intent)：ActivityThread
 // 驱动的最小 attach 语义（AOSP hidden attach 的收敛面，docs 19.3）。
+// Java 字段遮蔽语义：框架字段按框架声明类解析。guest Activity 子类可以声明
+// 与框架同名的实例字段（如 BaseActivity.mContentView），它和 Activity.mContentView
+// 是两个不同的槽位；native 侧读写框架槽位时不能从动态子类开始找。
+VField* FindActivityDeclaredField(VObject* activity, const char* name) {
+  if (activity != nullptr && activity->klass != nullptr) {
+    for (VClass* k = activity->klass; k != nullptr; k = k->super_class) {
+      if (k->descriptor == "Landroid/app/Activity;") {
+        for (VClass* d = k; d != nullptr; d = d->super_class) {
+          for (VField& f : d->instance_fields) {
+            if (f.name == name) return &f;
+          }
+        }
+        return nullptr;
+      }
+    }
+  }
+  return activity != nullptr ? FindInstanceField(activity->klass, name) : nullptr;
+}
+
 Value ActAttach(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   if (n >= 1) {
@@ -335,15 +354,15 @@ Value ActAttach(VMState& state, VObject* self, const Value* args, size_t n, bool
     }
   }
   if (n >= 2) {
-    VField* thread_f = FindInstanceField(self->klass, "mActivityThread");
+    VField* thread_f = FindActivityDeclaredField(self, "mActivityThread");
     if (thread_f != nullptr) SetRefField(self, thread_f->offset, args[1].ref);
   }
   if (n >= 3) {
-    VField* instr_f = FindInstanceField(self->klass, "mInstrumentation");
+    VField* instr_f = FindActivityDeclaredField(self, "mInstrumentation");
     if (instr_f != nullptr) SetRefField(self, instr_f->offset, args[2].ref);
   }
   if (n >= 4) {
-    VField* intent_f = FindInstanceField(self->klass, "mIntent");
+    VField* intent_f = FindActivityDeclaredField(self, "mIntent");
     if (intent_f != nullptr) SetRefField(self, intent_f->offset, args[3].ref);
   }
   return Value{};
@@ -353,7 +372,7 @@ Value ActSetContentView(VMState& state, VObject* self, const Value* args, size_t
   (void)state;
   *ok = true;
   if (n >= 1) {
-    VField* cv_f = FindInstanceField(self->klass, "mContentView");
+    VField* cv_f = FindActivityDeclaredField(self, "mContentView");
     if (cv_f != nullptr) SetRefField(self, cv_f->offset, args[0].ref);
   }
   return Value{};
@@ -366,7 +385,7 @@ Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)n;
   *ok = true;
   Value r{};
-  VField* win_f = FindInstanceField(self->klass, "mWindow");
+  VField* win_f = FindActivityDeclaredField(self, "mWindow");
   if (win_f == nullptr) return r;
   VObject* existing = reinterpret_cast<VObject*>(GetRefField(self, win_f->offset));
   if (existing != nullptr) {
@@ -510,7 +529,7 @@ VObject* WindowOwnerActivity(VMState& state, VObject* window) {
 
 void SetActivityContentView(VObject* activity, VObject* view) {
   if (activity == nullptr) return;
-  if (VField* f = FindInstanceField(activity->klass, "mContentView")) {
+  if (VField* f = FindActivityDeclaredField(activity, "mContentView")) {
     SetRefField(activity, f->offset, reinterpret_cast<ObjHeader*>(view));
   }
 }
@@ -663,7 +682,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
     // 时挂入内容父容器。
     VObject* existing = nullptr;
     if (activity != nullptr) {
-      if (VField* f = FindInstanceField(activity->klass, "mContentView")) {
+      if (VField* f = FindActivityDeclaredField(activity, "mContentView")) {
         existing = reinterpret_cast<VObject*>(GetRefField(activity, f->offset));
       }
     } else {
@@ -693,11 +712,11 @@ int ViewGroupChildCount(VObject* view) {
 // 用窗口实际内容容器补齐（仅当容器已有子内容时，避免把空窗口误判为就绪）。
 VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
   if (activity == nullptr) return nullptr;
-  VField* cv_f = FindInstanceField(activity->klass, "mContentView");
+  VField* cv_f = FindActivityDeclaredField(activity, "mContentView");
   VObject* content =
       cv_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(activity, cv_f->offset)) : nullptr;
   if (content != nullptr) return content;
-  VField* win_f = FindInstanceField(activity->klass, "mWindow");
+  VField* win_f = FindActivityDeclaredField(activity, "mWindow");
   VObject* window =
       win_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(activity, win_f->offset)) : nullptr;
   if (window == nullptr) return nullptr;
@@ -779,7 +798,7 @@ Value WindowFindViewById(VMState& state, VObject* self, const Value* args, size_
 
 #endif
   if (activity != nullptr) {
-    if (VField* f = FindInstanceField(activity->klass, "mContentView")) {
+    if (VField* f = FindActivityDeclaredField(activity, "mContentView")) {
       VObject* content = reinterpret_cast<VObject*>(GetRefField(activity, f->offset));
 #if defined(__ANDROID__)
 
@@ -927,12 +946,13 @@ Value WindowSetCallback(VMState& state, VObject* self, const Value* args, size_t
 // Configuration（AOSP 构造后 Resources 持有该配置；资源表身份由宿主 seam
 // 注入的 mApkPath/mPackageName 决定，裸构造对象沿用空身份）。
 Value ResInitWithConfig(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   *ok = true;
   if (self != nullptr && n >= 3 && args[2].ref != nullptr) {
     if (VField* cfg_f = FindInstanceField(self->klass, "mConfiguration")) {
       SetRefField(self, cfg_f->offset, args[2].ref);
     }
+    NotifyGuestLocaleFromConfiguration(
+        state, reinterpret_cast<VObject*>(args[2].ref));
   }
   return Value{};
 }
@@ -993,7 +1013,7 @@ Value ActGetIntent(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)n;
   *ok = true;
   Value r{};
-  VField* intent_f = FindInstanceField(self->klass, "mIntent");
+  VField* intent_f = FindActivityDeclaredField(self, "mIntent");
   if (intent_f != nullptr) r.ref = GetRefField(self, intent_f->offset);
   return r;
 }
@@ -1003,13 +1023,23 @@ Value ActGetApplication(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   Value r{};
-  VField* thread_f = FindInstanceField(self->klass, "mActivityThread");
+  VField* thread_f = FindActivityDeclaredField(self, "mActivityThread");
   VObject* thread =
       thread_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(self, thread_f->offset))
                           : nullptr;
+  VField* app_f = nullptr;
   if (thread != nullptr) {
-    VField* app_f = FindInstanceField(thread->klass, "mInitialApplication");
+    app_f = FindInstanceField(thread->klass, "mInitialApplication");
     if (app_f != nullptr) r.ref = GetRefField(thread, app_f->offset);
+  }
+  if (r.ref == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmAppDiag",
+                        "ActGetApplication null self=%p klass=%s thread_f=%s thread=%p app_f=%s app_off=%u",
+                        self, self->klass ? self->klass->descriptor.c_str() : "?",
+                        thread_f ? "Y" : "N", thread, app_f ? "Y" : "N",
+                        app_f ? app_f->offset : 0u);
+#endif
   }
   (void)state;
   return r;
@@ -1164,10 +1194,12 @@ Value VmHostActivityFinish(VMState& state, VObject*, const Value* args, size_t n
   }
   VObject* activity = reinterpret_cast<VObject*>(args[0].ref);
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_WARN, "DexVmActFinish", "finish %s",
+  __android_log_print(ANDROID_LOG_WARN, "DexVmActFinish", "finish %s obj=%p",
                       activity->klass != nullptr
                           ? activity->klass->descriptor.c_str()
-                          : "?");
+                          : "?", static_cast<void*>(activity));
+  extern void DumpJavaStackForDiag(const char* tag);
+  DumpJavaStackForDiag("actfinish");
 #endif
   SetPendingActivityFinish(state, activity);
   return Value{};

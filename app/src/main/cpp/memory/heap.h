@@ -56,7 +56,10 @@ class Heap {
   // 重试链（gc_trigger_ 回收后重试，至 kMaxGcAttempts）；仍失败返回 nullptr
   //（调用方抛 OutOfMemoryError）。未装 GC 触发器时行为同旧语义（直接 nullptr）。
   // 分配路径在触发 GC 前必须已释放 Heap 锁（§8.1）：GC 自行取独占锁。
-  void* Alloc(size_t size);
+  // keep_pinned=true：分配结果在堆锁内原子加入钉住根，调用方在对象发布/失败
+  // 收尾后必须 Unpin；用于 VClass 等在 guest 代码/GC 可介入前尚未发布到
+  // all_classes_ 的半成品对象（否则并发 GC 会把它当垃圾回收）。
+  void* Alloc(size_t size, bool keep_pinned = false);
 
   // 分配失败 GC 接线：trigger(ctx) = 一轮 mark-sweep（core/gc.cc CollectGarbage）。
   // 单流同步模型下无「在跑 GC」可等待——重试链即刻触发即刻完成；
@@ -152,10 +155,7 @@ class Heap {
   std::vector<void*> PinnedLocked() const;
   size_t bytes_allocated_locked() const;
   size_t live_count_locked() const { return alloc_count_; }
-  size_t AllocationSizeLocked(const void* p) const {
-    const AllocationEntry* e = FindAllocationLocked(p);
-    return e != nullptr ? e->size : 0;
-  }
+  size_t AllocationSizeLocked(const void* p) const;
   void NoteGcRunLocked(size_t freed_bytes);
 
  private:
@@ -169,20 +169,30 @@ class Heap {
     // 对象起点位图：每 kAlign(16) 字节 1 bit，与 region 等长覆盖。
     // 分配/清扫在 mu_ 独占锁内更新，读路径无锁原子读取。
     std::atomic<uint64_t>* starts = nullptr;
+    // 直址分配元数据：每 kAlign(16) 字节槽位一个 uint16，与 region 等长覆盖。
+    // 0 = 非对象起点；否则 size/16（0x7FFF = 大对象，尺寸见 large_allocs_）；
+    // 最高位 kMetaMark 仅 Sweep 标记阶段使用。顺序分配时与对象写入同一缓存行
+    // 推进（替代原开放寻址哈希表：每次分配不再随机探测 64~128MB 表）。
+    uint16_t* meta = nullptr;
   };
-  struct AllocationEntry {
-    void* key = nullptr;
-    uint32_t size = 0;
-    uint32_t identity = 0;
-  };
-  AllocationEntry* FindAllocationLocked(const void* p);
-  const AllocationEntry* FindAllocationLocked(const void* p) const;
-  void InsertAllocationLocked(void* p, size_t size, uint32_t identity = 0);
-  void RehashAllocationsLocked(size_t min_capacity);
+  static constexpr uint16_t kMetaMark = 0x8000;
+  static constexpr uint16_t kMetaLarge = 0x7FFF;
+  // 由地址定位所属 region（无对齐要求）。
+  const Region* RegionContainingLocked(uintptr_t addr) const;
+  // 由对齐地址定位所属 region 与槽位（未落入任何 region 返回 nullptr）。
+  Region* FindRegionLocked(const void* p, size_t* slot_out);
+  const Region* FindRegionLocked(const void* p, size_t* slot_out) const;
+  // 槽位对象字节数（元数据编码 / 大对象表）。
+  size_t SlotSizeLocked(const Region& r, size_t slot) const;
+  void InsertAllocationLocked(void* p, size_t size);
+  // 已知归属 region 与槽位时的登记快路径（分配路径已解析过 region）。
+  void InsertAllocationInRegionLocked(Region* r, size_t slot, void* p, size_t size);
 
   // 纯分配（空闲链复用 + arena bump + 扩区）；失败返回 nullptr，无 GC。
   // 调用方必须持有 mu_ 独占锁。
-  void* AllocRawLocked(size_t size);
+  // deferred_zero：大块空闲链复用返回 true 时，块已从空闲链摘除但尚未清零、
+  // 尚未登记分配元数据/used_；调用方须在锁外 memset 清零后再重新取锁提交登记。
+  void* AllocRawLocked(size_t size, bool* deferred_zero = nullptr);
 
   // p..p+size 是否完全落在某个 region 内（空闲链坏块诊断用）。调用方持锁。
   bool InAnyRegionLocked(const void* p, size_t size) const;
@@ -207,9 +217,13 @@ class Heap {
   size_t region_count_ = 0;
   size_t bump_hint_ = 0;  // 下次 bump 优先尝试的 region（持 mu_）
   std::atomic<size_t> published_region_count_{0};
-  std::vector<AllocationEntry> alloc_table_;
+  // 惰性身份表（仅调用过 ObjectIdentity 的对象有记录）；调用方持独占锁。
+  mutable std::unordered_map<const void*, uint32_t> identities_;
+  // 大对象（> (kMetaLarge-1)*16 字节）尺寸表：极小比例，普通对象不触碰。
+  std::unordered_map<const void*, size_t> large_allocs_;
   size_t alloc_count_ = 0;
   std::unordered_map<size_t, std::vector<void*>> free_lists_;
+  size_t free_block_total_ = 0;
   size_t capacity_;
   size_t used_ = 0;
 

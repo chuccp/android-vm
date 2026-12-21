@@ -6,6 +6,11 @@ namespace dexvm::runtime {
 
 Value AOAIsAccessible(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AOASetAccessible(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ITEGetTargetException(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AOAIsAnnotationPresent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AOAGetAnnotations(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AOAGetDeclaredAnnotations(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value AOAGetAnnotation(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 ObjHeader* ArrRef(const VArray* a, int32_t i);
 Value ArrayGetBoxed(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ArrayGetLength(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

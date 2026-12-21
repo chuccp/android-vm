@@ -368,6 +368,12 @@ final class SceneReader {
                 }
                 node.typedProperties.put(key,
                         new SceneTypedProperty(key, type, payload));
+            } else if (key == SceneSemantics.PROPERTY_KEY_OVERLAY_DRAW) {
+                if (type != SceneSemantics.PROPERTY_TYPE_RESOURCE_REF) {
+                    throw new IllegalArgumentException("scene property type mismatch");
+                }
+                node.typedProperties.put(key,
+                        new SceneTypedProperty(key, type, payload));
             } else if (key == SceneSemantics.PROPERTY_KEY_HINT_TEXT
                     || key == SceneSemantics.PROPERTY_KEY_CUSTOM_FONT) {
                 if (type != SceneSemantics.PROPERTY_TYPE_STRING_UTF8) {

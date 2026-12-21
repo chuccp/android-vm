@@ -1,6 +1,7 @@
 package sun.security.provider;
 
 import java.security.Provider;
+import java.util.Arrays;
 
 /**
  * SUN provider（§31.7 C 档 lib：OpenJDK 公开面形态）。
@@ -20,16 +21,19 @@ public final class Sun extends Provider {
         // 摘要面（okio Buffer.sha256 / MessageDigest.getInstance 链）：
         // SHA-256（FIPS 180-4）、SHA-1（FIPS 180-4）、MD5（RFC 1321）
         putService(new Service(this, "MessageDigest", "SHA-256",
-                "sun.security.provider.SHA256", null, null));
+                "sun.security.provider.SHA256", Arrays.asList("SHA256"), null));
+        // Android 语义：getInstance("SHA") / ("SHA1") 等价于 SHA-1（AndroidOpenSSL
+        // 提供商注册了 "SHA" 别名；OpenJDK SUN provider 未注册，导致大量
+        // Android 应用在 MessageDigest.getInstance("SHA") 处抛 NoSuchAlgorithmException）。
         putService(new Service(this, "MessageDigest", "SHA-1",
-                "sun.security.provider.SHA1", null, null));
+                "sun.security.provider.SHA1", Arrays.asList("SHA", "SHA1"), null));
         putService(new Service(this, "MessageDigest", "MD5",
                 "sun.security.provider.MD5", null, null));
         // HMAC 面（知乎 API 签名/云 ID 请求链）：HmacSHA256 / HmacSHA1
         putService(new Service(this, "Mac", "HmacSHA256",
-                "sun.security.provider.HmacSHA256", null, null));
+                "sun.security.provider.HmacSHA256", Arrays.asList("HMACSHA256"), null));
         putService(new Service(this, "Mac", "HmacSHA1",
-                "sun.security.provider.HmacSHA1", null, null));
+                "sun.security.provider.HmacSHA1", Arrays.asList("HMACSHA1"), null));
         // AES-CBC/ECB + PKCS5Padding + KeyGenerator.AES（纯 Java 实现）
         putService(new Service(this, "Cipher", "AES",
                 "sun.security.provider.AesCipherSpi", null, null));

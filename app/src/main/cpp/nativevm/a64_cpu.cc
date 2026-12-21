@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -694,7 +695,10 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
   size_t recent_count = 0;
   auto make_failure = [&](std::string error, bool* handled) {
 #if defined(__ANDROID__)
-    if (fault_kind_ != A64FaultKind::kNone) {
+    // 同一故障被反复触发时限制诊断日志总量，避免 logd 洪泛拖慢宿主。
+    static std::atomic<int> fault_diag_budget{120};
+    const bool diag_enabled = fault_diag_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
+    if (fault_kind_ != A64FaultKind::kNone && diag_enabled) {
       __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag",
                           "kind=%d err=%s pc=0x%llx sp=0x%llx stack_top=0x%llx x2=0x%llx x10=0x%llx x14=0x%llx x30=0x%llx",
                           static_cast<int>(fault_kind_), error.c_str(),

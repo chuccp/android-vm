@@ -335,8 +335,22 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     public void onTouchModeChanged(boolean a0) {
     }
 
+    private android.widget.LegacyDragScroller mDragScroller;
+
+    private android.widget.LegacyDragScroller dragScroller() {
+        if (mDragScroller == null) {
+            mDragScroller = new android.widget.LegacyDragScroller(this, false);
+        }
+        return mDragScroller;
+    }
+
     public boolean onTouchEvent(android.view.MotionEvent a0) {
-        return false;
+        return dragScroller().onTouchEvent(a0);
+    }
+
+    @Override
+    public void computeScroll() {
+        if (mDragScroller != null) mDragScroller.computeScroll();
     }
 
     public void onOverScrolled(int a0, int a1, boolean a2, boolean a3) {
@@ -378,7 +392,7 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     }
 
     public boolean onInterceptTouchEvent(android.view.MotionEvent a0) {
-        return false;
+        return dragScroller().onInterceptTouchEvent(a0);
     }
 
     public void addTouchables(java.util.ArrayList<android.view.View> a0) {
@@ -455,20 +469,29 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     public void onFilterComplete(int a0) {
     }
 
-    public android.view.ViewGroup.LayoutParams generateDefaultLayoutParams() {
-        return null;
+    @Override
+    protected android.view.ViewGroup.LayoutParams generateDefaultLayoutParams() {
+        return new AbsListView.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
-    public android.view.ViewGroup.LayoutParams generateLayoutParams(android.view.ViewGroup.LayoutParams a0) {
-        return null;
+    @Override
+    protected android.view.ViewGroup.LayoutParams generateLayoutParams(
+            android.view.ViewGroup.LayoutParams p) {
+        return new AbsListView.LayoutParams(
+                p != null ? p.width : android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                p != null ? p.height : android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
-    public android.widget.AbsListView.LayoutParams generateLayoutParams(android.util.AttributeSet a0) {
-        return null;
+    @Override
+    public android.view.ViewGroup.LayoutParams generateLayoutParams(android.util.AttributeSet attrs) {
+        return new AbsListView.LayoutParams(getContext(), attrs);
     }
 
-    public boolean checkLayoutParams(android.view.ViewGroup.LayoutParams a0) {
-        return false;
+    @Override
+    protected boolean checkLayoutParams(android.view.ViewGroup.LayoutParams p) {
+        return p instanceof AbsListView.LayoutParams;
     }
 
     public void setTranscriptMode(int a0) {
@@ -531,18 +554,35 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     public void setSelectionFromTop(int a0, int a1) {
     }
 
-    public class LayoutParams extends android.view.ViewGroup.LayoutParams {
+    public static class LayoutParams extends android.view.ViewGroup.LayoutParams {
 
-        public LayoutParams(android.content.Context a0, android.util.AttributeSet a1) {
+        public int viewType;
+        public boolean isScrap;
+
+        public LayoutParams(android.content.Context context, android.util.AttributeSet attrs) {
+            super(android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (context == null || attrs == null) return;
+            android.content.res.TypedArray a = context.obtainStyledAttributes(attrs,
+                    new int[] { android.R.attr.layout_width, android.R.attr.layout_height });
+            this.width = a.getLayoutDimension(0,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            this.height = a.getLayoutDimension(1,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            a.recycle();
         }
 
-        public LayoutParams(int a0, int a1) {
+        public LayoutParams(int width, int height) {
+            super(width, height);
         }
 
-        public LayoutParams(int a0, int a1, int a2) {
+        public LayoutParams(int width, int height, int viewType) {
+            super(width, height);
+            this.viewType = viewType;
         }
 
-        public LayoutParams(android.view.ViewGroup.LayoutParams a0) {
+        public LayoutParams(android.view.ViewGroup.LayoutParams source) {
+            super(source);
         }
     }
 

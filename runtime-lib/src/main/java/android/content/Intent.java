@@ -6,6 +6,8 @@ import android.net.Uri;
 
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * android.content.Intent 数据面（§31.7 B 档：POJO→lib——Intent 数据面/Bundle
@@ -22,6 +24,11 @@ public class Intent implements Cloneable, Parcelable {
     public static final String EXTRA_INTENT = "android.intent.extra.INTENT";
     public static final String EXTRA_TITLE = "android.intent.extra.TITLE";
     public static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
+    public static final int FLAG_ACTIVITY_SINGLE_TOP = 0x20000000;
+    public static final int FLAG_ACTIVITY_CLEAR_TOP = 0x04000000;
+    public static final int URI_INTENT_SCHEME = 1 << 0;
+    public static final int URI_ANDROID_APP_SCHEME = 1 << 1;
+    public static final int URI_ALLOW_UNSAFE = 1 << 2;
 
     private String mAction;
     private String mPackage;
@@ -31,7 +38,7 @@ public class Intent implements Cloneable, Parcelable {
     private Bundle mExtras;
     private Uri mData;
     private String mType;
-    private ArrayList<String> mCategories;
+    private Set<String> mCategories;
 
     public Intent() {
     }
@@ -81,8 +88,30 @@ public class Intent implements Cloneable, Parcelable {
             mType = other.mType;
             mExtras = other.mExtras == null ? null : new Bundle(other.mExtras);
             mCategories = other.mCategories == null ? null
-                    : new ArrayList<String>(other.mCategories);
+                    : new LinkedHashSet<String>(other.mCategories);
         }
+    }
+
+    /**
+     * AOSP Intent.cloneFilter()（COPY_MODE_FILTER）：保留用于过滤器匹配的
+     * action/data/type/package/component/categories，不复制 flags/extras。
+     */
+    public Intent cloneFilter() {
+        Intent intent = new Intent();
+        intent.mAction = mAction;
+        intent.mData = mData;
+        intent.mType = mType;
+        intent.mPackage = mPackage;
+        intent.mComponentClass = mComponentClass;
+        intent.mComponentPackage = mComponentPackage;
+        intent.mCategories = mCategories == null ? null
+                : new LinkedHashSet<String>(mCategories);
+        return intent;
+    }
+
+    @Override
+    public Object clone() {
+        return new Intent(this);
     }
 
     protected Intent(android.os.Parcel source) {
@@ -111,6 +140,10 @@ public class Intent implements Cloneable, Parcelable {
     public String getDataString() { return mData == null ? null : mData.toString(); }
     public String getScheme() { return mData == null ? null : mData.getScheme(); }
     public String getType() { return mType; }
+
+    public String resolveTypeIfNeeded(android.content.ContentResolver resolver) {
+        return this.mType;
+    }
     public Intent setType(String type) { mType = type; return this; }
     public Intent setDataAndType(Uri data, String type) {
         mData = data;
@@ -128,7 +161,7 @@ public class Intent implements Cloneable, Parcelable {
             return this;
         }
         if (mCategories == null) {
-            mCategories = new ArrayList<String>();
+            mCategories = new LinkedHashSet<String>();
         }
         if (!mCategories.contains(category)) {
             mCategories.add(category);
@@ -149,7 +182,7 @@ public class Intent implements Cloneable, Parcelable {
         return category != null && mCategories != null && mCategories.contains(category);
     }
 
-    public ArrayList<String> getCategories() {
+    public Set<String> getCategories() {
         return mCategories;
     }
 
@@ -304,6 +337,7 @@ public class Intent implements Cloneable, Parcelable {
     }
 
     public Intent putExtra(String name, int value) {
+        if ("abilities".equals(name)) android.util.Log.e("IntentDbg", "putExtra abilities=" + value + " intent=" + System.identityHashCode(this));
         extras().putInt(name, value);
         return this;
     }
@@ -396,7 +430,9 @@ public class Intent implements Cloneable, Parcelable {
     }
 
     public int getIntExtra(String name, int defaultValue) {
-        return mExtras == null ? defaultValue : mExtras.getInt(name, defaultValue);
+        int r = mExtras == null ? defaultValue : mExtras.getInt(name, defaultValue);
+        if ("abilities".equals(name)) android.util.Log.e("IntentDbg", "getIntExtra abilities=" + r + " intent=" + System.identityHashCode(this));
+        return r;
     }
 
     public long getLongExtra(String name, long defaultValue) {
@@ -460,6 +496,88 @@ public class Intent implements Cloneable, Parcelable {
 
     public long[] getLongArrayExtra(String name) {
         return mExtras == null ? null : mExtras.getLongArray(name);
+    }
+
+    public boolean filterEquals(Intent other) {
+        if (other == null) return false;
+        if (this == other) return true;
+        if (!java.util.Objects.equals(mAction, other.mAction)) return false;
+        if (!java.util.Objects.equals(mData, other.mData)) return false;
+        if (!java.util.Objects.equals(mType, other.mType)) return false;
+        if (!java.util.Objects.equals(mComponentPackage, other.mComponentPackage)) return false;
+        if (!java.util.Objects.equals(mComponentClass, other.mComponentClass)) return false;
+        if (!java.util.Objects.equals(mCategories, other.mCategories)) return false;
+        return true;
+    }
+
+    public int filterHashCode() {
+        int result = 17;
+        result = 31 * result + (mAction == null ? 0 : mAction.hashCode());
+        result = 31 * result + (mData == null ? 0 : mData.hashCode());
+        result = 31 * result + (mType == null ? 0 : mType.hashCode());
+        result = 31 * result + (mComponentPackage == null ? 0 : mComponentPackage.hashCode());
+        result = 31 * result + (mComponentClass == null ? 0 : mComponentClass.hashCode());
+        result = 31 * result + (mCategories == null ? 0 : mCategories.hashCode());
+        return result;
+    }
+
+    @Override
+    public int hashCode() {
+        return filterHashCode();
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (!(o instanceof Intent)) return false;
+        Intent other = (Intent) o;
+        return filterEquals(other) && mFlags == other.mFlags
+                && java.util.Objects.equals(mPackage, other.mPackage);
+    }
+
+    public static final class FilterComparison {
+        private final Intent mIntent;
+        private final int mHashCode;
+
+        public FilterComparison(Intent intent) {
+            mIntent = new Intent(intent == null ? new Intent() : intent);
+            mHashCode = mIntent.filterHashCode();
+        }
+
+        public Intent getIntent() {
+            return mIntent;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (obj == this) return true;
+            if (!(obj instanceof FilterComparison)) return false;
+            return mIntent.filterEquals(((FilterComparison) obj).mIntent);
+        }
+
+        @Override
+        public int hashCode() {
+            return mHashCode;
+        }
+    }
+
+    public String toUri(int flags) {
+        StringBuilder sb = new StringBuilder("intent:");
+        if (mAction != null) sb.append("#Intent;action=").append(Uri.encode(mAction)).append(';');
+        if (mCategories != null) {
+            for (String c : mCategories) {
+                if (c != null) sb.append("category=").append(Uri.encode(c)).append(';');
+            }
+        }
+        if (mData != null) sb.append("data=").append(mData.toString()).append(';');
+        if (mType != null) sb.append("type=").append(mType).append(';');
+        if (mPackage != null) sb.append("package=").append(Uri.encode(mPackage)).append(';');
+        if (mComponentPackage != null && mComponentClass != null) {
+            sb.append("component=").append(Uri.encode(mComponentPackage + "/" + mComponentClass)).append(';');
+        }
+        if (mFlags != 0) sb.append("launchFlags=0x").append(Integer.toHexString(mFlags)).append(';');
+        if (mExtras != null && !mExtras.isEmpty()) sb.append("hasExtras=true;");
+        if ((flags & URI_INTENT_SCHEME) != 0) sb.append("end");
+        return sb.toString();
     }
 
     @Override

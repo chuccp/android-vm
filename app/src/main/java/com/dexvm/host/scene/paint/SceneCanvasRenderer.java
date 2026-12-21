@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -57,9 +58,16 @@ final class SceneCanvasRenderer {
             new LinkedHashMap<>(64, 0.75f, true);
     private final LinkedHashMap<Long, Drawable> drawableCache =
             new LinkedHashMap<>(64, 0.75f, true);
+    private final LinkedHashMap<Long, Drawable> overlayDrawCache =
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Drawable> eldest) {
+                    return size() > MAX_DRAW_STREAM_CACHE;
+                }
+            };
     private final LinkedHashMap<Long, Drawable> drawStreamCache =
             new LinkedHashMap<>(64, 0.75f, true);
-    private final LinkedHashMap<Integer, Bitmap> guestBitmapCache =
+    private final LinkedHashMap<Long, Bitmap> guestBitmapCache =
             new LinkedHashMap<>(32, 0.75f, true);
     private final LinkedHashMap<Long, TextLayoutCacheEntry> textLayoutCache =
             new LinkedHashMap<>(64, 0.75f, true);
@@ -87,6 +95,7 @@ final class SceneCanvasRenderer {
                 ? null : new com.dexvm.host.scene.ApkDrawableLoader(context, apkPath);
         drawableCache.clear();
         drawStreamCache.clear();
+        overlayDrawCache.clear();
         guestBitmapCache.clear();
         textLayoutCache.clear();
     }
@@ -123,6 +132,80 @@ final class SceneCanvasRenderer {
                 node.overscroll[0], node.overscroll[1], 1f);
         canvas.restoreToCount(layer);
         canvas.restoreToCount(save);
+    }
+
+    /**
+     * app-owned ViewGroup.dispatchDraw 覆盖绘制（overlay 流）：
+     * 该节点子树绘制完后回放 overlay 命令。AOSP 语义里层的 xfermode（如
+     * Shimmer 的 SRC_IN）作用在子树内容上，故带宽节点的子树先 saveLayer
+     * 隔离成层，overlay 回放后再 restore 合成。
+     */
+    boolean hasOverlayDraw(SceneNode node) {
+        if (node == null) return false;
+        int resourceId = node.overlayDrawResourceId();
+        return resourceId != 0 && resource(resourceId) != null;
+    }
+
+    /** 为带 overlay 流的节点开启子树合成层；返回 save 计数，无 overlay 返回 -1。 */
+    int beginOverlayLayer(Canvas canvas, SceneNode node) {
+        if (!hasOverlayDraw(node)) return -1;
+        final int width = Math.max(0, node.bounds[2] - node.bounds[0]);
+        final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
+        if (width == 0 || height == 0) return -1;
+        if (geometry.effectiveAlpha(node) <= 0f) return -1;
+        float[] origin = geometry.absoluteOrigin(node);
+        float scaleX = geometry.scaleX(node);
+        float scaleY = geometry.scaleY(node);
+        float rotation = geometry.rotationDegrees(node);
+        RectF bounds = new RectF(0, 0, width * scaleX, height * scaleY);
+        if (rotation != 0f) {
+            Matrix matrix = new Matrix();
+            matrix.setRotate(rotation);
+            matrix.mapRect(bounds);
+        }
+        bounds.offset(origin[0], origin[1]);
+        return canvas.saveLayer(bounds, null);
+    }
+
+    void drawOverlay(Canvas canvas, SceneNode node) {
+        Drawable drawable = overlayDrawable(node);
+        if (drawable == null) return;
+        if (geometry.effectiveAlpha(node) <= 0f) return;
+        final int width = Math.max(0, node.bounds[2] - node.bounds[0]);
+        final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
+        if (width == 0 || height == 0) return;
+        int save = canvas.save();
+        float[] origin = geometry.absoluteOrigin(node);
+        canvas.translate(origin[0], origin[1]);
+        float scaleX = geometry.scaleX(node);
+        float scaleY = geometry.scaleY(node);
+        float rotation = geometry.rotationDegrees(node);
+        if (rotation != 0f) canvas.rotate(rotation);
+        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
+            canvas.clipRect(0, 0, width, height);
+        }
+        drawable.setBounds(0, 0, width, height);
+        drawable.draw(canvas);
+        canvas.restoreToCount(save);
+    }
+
+    private Drawable overlayDrawable(SceneNode node) {
+        if (node == null) return null;
+        int resourceId = node.overlayDrawResourceId();
+        if (resourceId == 0) return null;
+        SceneResource overlay = resource(resourceId);
+        if (overlay == null) return null;
+        long cacheKey = resourceCacheKey(resourceId, node.generation);
+        Drawable drawable = overlayDrawCache.get(cacheKey);
+        if (drawable != null) return drawable;
+        drawable = SceneDrawCommandDrawable.decode(overlay.bytes);
+        if (drawable == null) {
+            markError(node, "overlay draw command decode failed");
+            return null;
+        }
+        overlayDrawCache.put(cacheKey, drawable);
+        return drawable;
     }
 
     private boolean isDrawerSurface(SceneNode node, int width, int height) {
@@ -203,6 +286,7 @@ final class SceneCanvasRenderer {
         bitmapCache.keySet().removeIf(key -> !liveKeys.contains(key));
         drawableCache.keySet().removeIf(key -> !liveKeys.contains(key));
         drawStreamCache.keySet().removeIf(key -> !liveKeys.contains(key));
+        overlayDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
         if (changed) textLayoutCache.clear();
     }
 
@@ -222,6 +306,7 @@ final class SceneCanvasRenderer {
         bitmapCache.clear();
         drawableCache.clear();
         drawStreamCache.clear();
+        overlayDrawCache.clear();
         guestBitmapCache.clear();
         textLayoutCache.clear();
     }
@@ -230,6 +315,7 @@ final class SceneCanvasRenderer {
         bitmapCache.remove(key);
         drawableCache.remove(key);
         drawStreamCache.remove(key);
+        overlayDrawCache.remove(key);
     }
 
     private void drawBackground(Canvas canvas, SceneNode node,
@@ -263,6 +349,7 @@ final class SceneCanvasRenderer {
         }
         if (background != null) {
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
+            applyGuestDrawableState(background, node);
             background.setBounds(0, 0, width, height);
             background.draw(canvas);
         } else if (Color.alpha(node.backgroundColor) != 0) {
@@ -405,6 +492,7 @@ final class SceneCanvasRenderer {
                 insets[3] = dh + pad;
             }
             d.setBounds(left, top, left + dw, top + dh);
+            applyGuestDrawableState(d, node);
             if (node.compoundDrawableTint != 0) {
                 d.setColorFilter(new android.graphics.PorterDuffColorFilter(
                         node.compoundDrawableTint,
@@ -627,6 +715,34 @@ final class SceneCanvasRenderer {
         return styled;
     }
 
+    // AOSP View.getDrawableState 等价：由场景节点 flags 还原状态集，
+    // 供 stateful guest drawable（selector 图标/背景等）按选中·可用·聚焦态选条目。
+    private static int guestDrawableStateBits(SceneNode node) {
+        int bits = 0;
+        if ((node.flags & SceneSemantics.FLAG_ENABLED) != 0) bits |= 1;
+        if ((node.flags & SceneSemantics.FLAG_SELECTED) != 0) bits |= 2;
+        if ((node.flags & SceneSemantics.FLAG_FOCUSED) != 0) bits |= 4;
+        if ((node.flags & SceneSemantics.FLAG_CHECKED) != 0 || node.checked) bits |= 8;
+        return bits;
+    }
+
+    private static int[] guestDrawableState(SceneNode node) {
+        int bits = guestDrawableStateBits(node);
+        int[] tmp = new int[4];
+        int n = 0;
+        if ((bits & 1) != 0) tmp[n++] = android.R.attr.state_enabled;
+        if ((bits & 4) != 0) tmp[n++] = android.R.attr.state_focused;
+        if ((bits & 2) != 0) tmp[n++] = android.R.attr.state_selected;
+        if ((bits & 8) != 0) tmp[n++] = android.R.attr.state_checked;
+        return n == 0 ? new int[0] : Arrays.copyOf(tmp, n);
+    }
+
+    private static void applyGuestDrawableState(Drawable drawable, SceneNode node) {
+        if (drawable != null && drawable.isStateful()) {
+            drawable.setState(guestDrawableState(node));
+        }
+    }
+
     private Bitmap imageBitmap(SceneNode node) {
         long cacheKey = resourceCacheKey(node.imageResourceId, node.generation);
         Bitmap bitmap = bitmapCache.get(cacheKey);
@@ -643,10 +759,15 @@ final class SceneCanvasRenderer {
         }
         if (node.guestImageResource != 0 && drawableLoader != null) {
             imageAttempted = true;
-            bitmap = guestBitmapCache.get(node.guestImageResource);
+            final long guestKey =
+                    ((long) node.guestImageResource << 8) | guestDrawableStateBits(node);
+            bitmap = guestBitmapCache.get(guestKey);
             if (bitmap != null) return bitmap;
             Drawable drawable = drawableLoader.load(node.guestImageResource);
             if (drawable != null) {
+                // AOSP Drawable.setState(view 状态集)：StateListDrawable 按
+                // state_selected 等选择命中条目（底部导航选中态实心图标）。
+                applyGuestDrawableState(drawable, node);
                 int width = drawable.getIntrinsicWidth();
                 int height = drawable.getIntrinsicHeight();
                 if (width <= 0 || height <= 0) {
@@ -661,7 +782,7 @@ final class SceneCanvasRenderer {
                 Canvas target = new Canvas(bitmap);
                 drawable.setBounds(0, 0, width, height);
                 drawable.draw(target);
-                guestBitmapCache.put(node.guestImageResource, bitmap);
+                guestBitmapCache.put(guestKey, bitmap);
                 trimMap(guestBitmapCache, MAX_BITMAP_CACHE);
                 return bitmap;
             }

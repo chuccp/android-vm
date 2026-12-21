@@ -15,7 +15,7 @@ import java.util.List;
  * Android SQLiteDatabase facade. All database work is delegated to the host
  * Android SQLite engine through {@link VmHostSqlite} (SqliteBridge).
  */
-public final class SQLiteDatabase {
+public final class SQLiteDatabase extends SQLiteClosable {
     public static final int CONFLICT_ROLLBACK = 1;
     public static final int CONFLICT_ABORT = 2;
     public static final int CONFLICT_FAIL = 3;
@@ -129,7 +129,8 @@ public final class SQLiteDatabase {
     public boolean isOpen() { return mOpen && mDbId != 0; }
     public boolean isReadOnly() { return mReadOnly || (mFlags & OPEN_READONLY) != 0; }
 
-    public void close() {
+    @Override
+    protected void onAllReferencesReleased() {
         if (!mOpen) return;
         mOpen = false;
         long id = mDbId;

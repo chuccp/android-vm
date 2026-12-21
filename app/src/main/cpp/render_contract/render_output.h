@@ -41,6 +41,35 @@ class DrawSink {
   }
   virtual void OnFillRect(float left, float top, float right, float bottom,
                           uint32_t argb) = 0;
+  // 渐变填充矩形（AOSP Canvas.drawRect(rect, Paint) + Paint.shader /
+  // Paint.xfermode 语义）：
+  //   gradient_type: 1 = LinearGradient, 2 = RadialGradient
+  //   shader_params: linear {x0,y0,x1,y1}；radial {cx,cy,r,0}
+  //   colors/positions: stop_count 个（ARGB int / float 0..1）
+  //   tile_mode: 0 CLAMP / 1 REPEAT / 2 MIRROR
+  //   local_matrix: 3x2 {a,b,c,d,e,f}，x'=a*x+c*y+e, y'=b*x+d*y+f
+  //   blend_mode: PorterDuff.Mode ordinal（-1 = SRC_OVER 默认）
+  virtual void OnFillRectGradient(float left, float top, float right,
+                                  float bottom, int32_t gradient_type,
+                                  const float shader_params[4],
+                                  const int32_t* colors, const float* positions,
+                                  int32_t stop_count, int32_t tile_mode,
+                                  const float local_matrix[6],
+                                  bool has_local_matrix, int32_t blend_mode) {
+    (void)left;
+    (void)top;
+    (void)right;
+    (void)bottom;
+    (void)gradient_type;
+    (void)shader_params;
+    (void)colors;
+    (void)positions;
+    (void)stop_count;
+    (void)tile_mode;
+    (void)local_matrix;
+    (void)has_local_matrix;
+    (void)blend_mode;
+  }
   virtual void OnDrawText(const uint16_t* chars, int32_t length, int32_t x,
                           int32_t y, float text_size, uint32_t argb) = 0;
   virtual void OnDrawTextStyled(const uint16_t* chars, int32_t length,

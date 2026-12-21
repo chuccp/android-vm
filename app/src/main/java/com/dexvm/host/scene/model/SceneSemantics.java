@@ -133,6 +133,8 @@ public final class SceneSemantics {
     public static final int PROPERTY_KEY_HINT_TEXT = 3;
     public static final int PROPERTY_KEY_HINT_COLOR = 4;
     public static final int PROPERTY_KEY_CUSTOM_FONT = 5;
+    /** kResourceRef — app-owned ViewGroup dispatchDraw overlay 绘制流资源 id。 */
+    public static final int PROPERTY_KEY_OVERLAY_DRAW = 6;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

@@ -46,19 +46,51 @@ public final class InputDevice implements android.os.Parcelable {
     public static final int SOURCE_TRACKBALL = 65540;
     public static final int SOURCE_UNKNOWN = 0;
 
+    private static final int DEFAULT_DEVICE_ID = 0;
+    private static final android.view.InputDevice DEFAULT_DEVICE =
+            new android.view.InputDevice(
+                    DEFAULT_DEVICE_ID,
+                    "Virtual Touchscreen",
+                    SOURCE_TOUCHSCREEN,
+                    KEYBOARD_TYPE_NONE,
+                    "vm-touchscreen-0",
+                    0x0002,
+                    0x0001);
+
+    private int mId;
+    private String mName;
+    private int mSources;
+    private int mKeyboardType;
+    private String mDescriptor;
+    private int mVendorId;
+    private int mProductId;
+
     public InputDevice() {
+        this(DEFAULT_DEVICE_ID, "Virtual Touchscreen", SOURCE_TOUCHSCREEN,
+                KEYBOARD_TYPE_NONE, "vm-touchscreen-0", 0x0002, 0x0001);
     }
 
-    public static android.view.InputDevice getDevice(int a0) {
-        return null;
+    private InputDevice(int id, String name, int sources, int keyboardType,
+                        String descriptor, int vendorId, int productId) {
+        mId = id;
+        mName = name;
+        mSources = sources;
+        mKeyboardType = keyboardType;
+        mDescriptor = descriptor;
+        mVendorId = vendorId;
+        mProductId = productId;
+    }
+
+    public static android.view.InputDevice getDevice(int id) {
+        return id == DEFAULT_DEVICE_ID ? DEFAULT_DEVICE : null;
     }
 
     public static int[] getDeviceIds() {
-        return null;
+        return new int[] { DEFAULT_DEVICE_ID };
     }
 
     public int getId() {
-        return 0;
+        return mId;
     }
 
     public int getControllerNumber() {
@@ -66,15 +98,15 @@ public final class InputDevice implements android.os.Parcelable {
     }
 
     public int getVendorId() {
-        return 0;
+        return mVendorId;
     }
 
     public int getProductId() {
-        return 0;
+        return mProductId;
     }
 
     public java.lang.String getDescriptor() {
-        return null;
+        return mDescriptor;
     }
 
     public boolean isVirtual() {
@@ -86,19 +118,19 @@ public final class InputDevice implements android.os.Parcelable {
     }
 
     public java.lang.String getName() {
-        return null;
+        return mName;
     }
 
     public int getSources() {
-        return 0;
+        return mSources;
     }
 
-    public boolean supportsSource(int a0) {
-        return false;
+    public boolean supportsSource(int source) {
+        return (mSources & source) == source;
     }
 
     public int getKeyboardType() {
-        return 0;
+        return mKeyboardType;
     }
 
     public android.view.KeyCharacterMap getKeyCharacterMap() {

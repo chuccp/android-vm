@@ -125,6 +125,18 @@ public final class VmContext {
 
     public static native void invalidate(View view);
 
+    /**
+     * AOSP View.invalidateViewProperty：仅位置/属性变化（offsetTopAndBottom 等）
+     * 只重新合成，不重录该 View 的显示列表。
+     */
+    public static native void invalidateViewProperty(View view);
+
+    /**
+     * AOSP 显示列表语义：尺寸变化等需要重录 onDraw/dispatchDraw 的场合，
+     * 把该 View 的显示列表标脏（不额外请求帧，调用方已在 traversal 流程内）。
+     */
+    public static native void invalidateDisplayList(View view);
+
     public static native void measure(View view, int widthSpec, int heightSpec);
 
     public static native boolean post(View view, Runnable action, long delayMillis,

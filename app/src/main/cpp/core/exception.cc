@@ -350,6 +350,16 @@ void ThrowArrayIndexOutOfBoundsException(VMState& state, int32_t index, int32_t 
 
 void ThrowClassCastException(VMState& state, std::string_view from_desc, std::string_view to_desc) {
   std::string msg = std::string(from_desc) + " cannot be cast to " + std::string(to_desc);
+#if defined(__ANDROID__)
+  static int cce_dbg_count = 0;
+  if (to_desc.find("Comparable") != std::string_view::npos && cce_dbg_count < 4) {
+    cce_dbg_count++;
+    __android_log_print(ANDROID_LOG_WARN, "DexVmCCE", "cast fail #%d %s", cce_dbg_count,
+                        msg.c_str());
+    extern void DumpJavaStackForDiag(const char* tag);
+    DumpJavaStackForDiag("cce");
+  }
+#endif
   state.ThrowNew("Ljava/lang/ClassCastException;", msg);
 }
 

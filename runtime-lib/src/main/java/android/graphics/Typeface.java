@@ -22,6 +22,12 @@ public class Typeface {
     public static final int BOLD_ITALIC = 3;
 
     private static Typeface sDefaultTypeface;
+    // AOSP Typeface.create 返回共享/缓存实例：这里按 (family, style) 缓存，
+    // 避免 TextView.setTypeface/measure 热路径反复跨宿主桥接创建字体句柄。
+    private Typeface[] mDerivedCache;
+    private static final Typeface[] sNullFamilyCache = new Typeface[4];
+    private static final java.util.HashMap<String, Typeface> sNamedCache =
+            new java.util.HashMap<String, Typeface>();
 
     public static final Typeface DEFAULT = new Typeface();
     public static final Typeface DEFAULT_BOLD = create(DEFAULT, BOLD);
@@ -82,16 +88,40 @@ public class Typeface {
     /** 家族内风格化创建（AOSP create(Typeface,int) 语义：风格参数，非回退）。 */
     public static Typeface create(Typeface family, int style) {
         int s = style & BOLD_ITALIC;
+        if (family == null) {
+            Typeface cached = sNullFamilyCache[s];
+            if (cached != null) return cached;
+            long h0 = VmHostFonts.available() ? VmHostFonts.createFromFamily(null, s) : 0L;
+            Typeface created = new Typeface(s, h0, null);
+            sNullFamilyCache[s] = created;
+            return created;
+        }
+        Typeface[] cache = family.mDerivedCache;
+        if (cache == null) {
+            cache = new Typeface[4];
+            family.mDerivedCache = cache;
+        } else if (cache[s] != null) {
+            return cache[s];
+        }
         long h = 0L;
         if (VmHostFonts.available()) {
-            if (family != null && family.mNativeHandle != 0) {
+            if (family.mNativeHandle != 0) {
                 h = VmHostFonts.restyle(family.mNativeHandle, s);
             }
-            if (h == 0L) h = VmHostFonts.createFromFamily(null, s);
+            if (h == 0L) {
+                Typeface nullCached = sNullFamilyCache[s];
+                h = nullCached != null ? nullCached.mNativeHandle
+                        : VmHostFonts.createFromFamily(null, s);
+            }
         }
-        String file = family != null ? family.mFontFile : null;
-        if (family != null && family.mStyle == s && family.mNativeHandle == h) return family;
-        return new Typeface(s, h, file);
+        Typeface result;
+        if (family.mStyle == s && family.mNativeHandle == h) {
+            result = family;
+        } else {
+            result = new Typeface(s, h, family.mFontFile);
+        }
+        cache[s] = result;
+        return result;
     }
 
     public static Typeface create(Typeface family, int style, boolean isBold) {
@@ -101,9 +131,20 @@ public class Typeface {
     /** 按 familyName 创建（宿主 Typeface.create(family, style)）。 */
     public static Typeface create(String familyName, int style) {
         int s = style & BOLD_ITALIC;
+        String key = (familyName == null ? "" : familyName) + "#" + s;
+        synchronized (sNamedCache) {
+            Typeface cached = sNamedCache.get(key);
+            if (cached != null) return cached;
+        }
         long h = VmHostFonts.available()
                 ? VmHostFonts.createFromFamily(familyName, s) : 0L;
-        return new Typeface(s, h);
+        Typeface tf = new Typeface(s, h);
+        synchronized (sNamedCache) {
+            Typeface prev = sNamedCache.get(key);
+            if (prev != null) return prev;
+            sNamedCache.put(key, tf);
+        }
+        return tf;
     }
 
     public static Typeface createFromAsset(AssetManager assetMgr, String path) {

@@ -545,6 +545,10 @@ VObject* PMNewApplicationInfo(VMState& state, const std::string& package_name) {
   VObject* info = state.linker->AllocObject(cls);
   if (info == nullptr) return nullptr;
   PMSetStringField(state, info, "packageName", package_name);
+  const std::string guest_code_path = "/data/app/" + package_name + "/base.apk";
+  PMSetStringField(state, info, "sourceDir", guest_code_path);
+  PMSetStringField(state, info, "publicSourceDir", guest_code_path);
+  PMSetStringField(state, info, "dataDir", "/data/user/0/" + package_name);
   PMSetIntField(info, "targetSdkVersion", 35);
   PMSetIntField(info, "minSdkVersion", 31);
   return info;
@@ -1099,7 +1103,50 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
                            ? attr_datas->load_raw(found)
                            : 0;
           int32_t out_data = 0;
-          if (t == 0 || t == 0x03) {  // string (或未类型化的原始字符串)
+          if (t == 0x01 || t == 0x07) {
+            // 资源引用（如 android:title="@string/xxx"）：AOSP 在 TypedArray 里
+            // 保留 rsrc，同时 getText/getString 需解析到目标字符串。
+            // 注意 AOSP 语义：@id/xxx 这类无值条目（Res_value TYPE_NULL）在
+            // TypedArray 中保持 TYPE_REFERENCE + 资源 id，供 getResourceId 读取
+            // （如 android:id="@+id/menu_item"，菜单项 id 不能丢）。
+            const int32_t ref_id = static_cast<int32_t>(d);
+            uint8_t rt = 0;
+            uint32_t rd = 0;
+            std::string rs;
+            std::string verr;
+            bool resolved = seam != nullptr && seam->lookup_value != nullptr &&
+                            !res_apk.empty() &&
+                            seam->lookup_value(res_apk, d, &rt, &rd, &rs, &verr);
+            // @id/xxx 属于标识符型资源（type=id，arsc 内无实际值，aapt2 常写成
+            // boolean false）：AOSP 语义下必须保留 TYPE_REFERENCE + 资源 id，
+            // 不能解析成 0/false，否则 getResourceId()（如 android:id）拿不到 id。
+            bool is_id_ref = false;
+            if (resolved && seam != nullptr && seam->lookup_name != nullptr &&
+                !res_apk.empty()) {
+              std::string rpkg, rtype, rentry, rerr;
+              if (seam->lookup_name(res_apk, ref_id, &rpkg, &rtype, &rentry, &rerr) &&
+                  rtype == "id") {
+                is_id_ref = true;
+              }
+            }
+            if (is_id_ref || !resolved || rt == 0x00) {
+              t = 0x01;
+              out_data = ref_id;
+            } else {
+              t = rt;
+              d = rd;
+              if (t == 0x03) {
+                vm_attr_strings.push_back(rs);
+                out_data = static_cast<int32_t>(vm_attr_strings.size() - 1);
+              } else if (t == 0x05) {
+                int32_t mantissa = static_cast<int32_t>(d & 0xffffff00u) >> 8;
+                out_data = mantissa;
+                t = 0x10;
+              } else {
+                out_data = static_cast<int32_t>(d);
+              }
+            }
+          } else if (t == 0 || t == 0x03) {  // string (或未类型化的原始字符串)
             std::string sv = arr_str(vals, found);
             vm_attr_strings.push_back(sv);
             t = 0x03;
@@ -1215,17 +1262,43 @@ std::string ThemeApkPath(VObject* theme) {
   return s != nullptr ? static_cast<VString*>(s)->ToModifiedUtf8() : "";
 }
 
-bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
-                      uint32_t attr_id, uint8_t* out_type, uint32_t* out_data,
-                      uint32_t* out_rsrc, std::string* out_string) {
+struct ThemeResolveDiag {
+  long long style_calls = 0;
+  long long style_ms = 0;
+  long long scan_items = 0;
+  long long value_calls = 0;
+  long long value_ms = 0;
+  long long attr_ref_calls = 0;
+};
+thread_local ThemeResolveDiag g_theme_diag;
+
+// AOSP ResTable 主题属性解析带引用深度/环路保护（reference loop），
+// 避免 ?attr 自引用或互引用导致宿主栈溢出。深度上限对齐框架常见 32 层。
+constexpr int kMaxThemeAttrResolveDepth = 32;
+struct ThemeResolveStackGuard {
+  std::vector<uint32_t>* stack;
+  ~ThemeResolveStackGuard() { stack->pop_back(); }
+};
+
+bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
+                         uint32_t attr_id, uint8_t* out_type, uint32_t* out_data,
+                         uint32_t* out_rsrc, std::string* out_string, int depth,
+                         std::vector<uint32_t>* attr_stack) {
   const ResourceSeam* seam = GetResourceSeam();
   if (seam == nullptr || seam->lookup_style == nullptr) return false;
+  if (depth >= kMaxThemeAttrResolveDepth) return false;
+  for (uint32_t active : *attr_stack) {
+    if (active == attr_id) return false;
+  }
+  attr_stack->push_back(attr_id);
+  ThemeResolveStackGuard stack_guard{attr_stack};
   // attr -> 首个命中（近者优先：chain 从派生到基类）
   for (uint32_t style_id : *chain) {
     uint32_t cur = style_id;
     for (int depth = 0; depth < 32 && cur != 0; depth++) {
       std::string err;
       const apk::StyleLookup* style = nullptr;
+      auto t_style0 = std::chrono::steady_clock::now();
       if (seam->lookup_style_cached != nullptr) {
         style = seam->lookup_style_cached(apk, cur, &err);
       } else {
@@ -1238,9 +1311,14 @@ bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
           style = &fallback;
         }
       }
+      g_theme_diag.style_calls++;
+      g_theme_diag.style_ms += std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - t_style0)
+                                   .count() / 1000;
       if (style == nullptr) break;
       const uint32_t parent = style->parent;
       for (const auto& it : style->items) {
+        g_theme_diag.scan_items++;
         if (it.name != attr_id) continue;
         uint8_t t = it.type;
         uint32_t d = it.data;
@@ -1251,8 +1329,14 @@ bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
           uint32_t rd = 0;
           std::string rs;
           std::string verr;
-          if (seam->lookup_value != nullptr &&
-              seam->lookup_value(apk, d, &rt, &rd, &rs, &verr)) {
+          auto t_val0 = std::chrono::steady_clock::now();
+          g_theme_diag.value_calls++;
+          bool vok = seam->lookup_value != nullptr &&
+                     seam->lookup_value(apk, d, &rt, &rd, &rs, &verr);
+          g_theme_diag.value_ms += std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - t_val0)
+                                       .count() / 1000;
+          if (vok) {
             t = rt;
             d = rd;
             if (out_string != nullptr) *out_string = rs;
@@ -1262,7 +1346,9 @@ bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
           uint32_t rd = 0;
           uint32_t rr = 0;
           std::string rs;
-          if (ResolveThemeItem(apk, chain, d, &rt, &rd, &rr, &rs)) {
+          g_theme_diag.attr_ref_calls++;
+          if (ResolveThemeItemRec(apk, chain, d, &rt, &rd, &rr, &rs,
+                                  depth + 1, attr_stack)) {
             t = rt;
             d = rd;
             if (out_string != nullptr) *out_string = rs;
@@ -1278,6 +1364,14 @@ bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
     }
   }
   return false;
+}
+
+bool ResolveThemeItem(const std::string& apk, std::vector<uint32_t>* chain,
+                      uint32_t attr_id, uint8_t* out_type, uint32_t* out_data,
+                      uint32_t* out_rsrc, std::string* out_string) {
+  std::vector<uint32_t> attr_stack;
+  return ResolveThemeItemRec(apk, chain, attr_id, out_type, out_data, out_rsrc,
+                             out_string, 0, &attr_stack);
 }
 
 // 主题对象懒建（Activity.getTheme / Context.getTheme 落点）
@@ -1311,6 +1405,8 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
   VArray* rsrcs = state.linker->AllocArray(int_arr, length);
   VArray* data = state.linker->AllocArray(int_arr, length * 6);
   if (rsrcs == nullptr || data == nullptr) return nullptr;
+  auto t_bt_total0 = std::chrono::steady_clock::now();
+  g_theme_diag = ThemeResolveDiag{};
   std::vector<std::string> strings;
   int32_t resolved = 0;
   auto set_i = [&](VArray* a, int32_t idx, int32_t v) {
@@ -1359,6 +1455,18 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
     DEXVM_VERBOSE_LOGI("DexVmTheme",
                         "obtainStyledAttributes len=%d resolved=%d chain=[%s] a0=0x%08x a1=0x%08x",
                         length, resolved, chain_ids.c_str(), a0, a1);
+    const long long bt_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_bt_total0)
+            .count();
+    if (bt_ms >= 20) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmThemeSlow",
+          "bt ms=%lld len=%d resolved=%d chain0=0x%x style_calls=%lld style_ms=%lld "
+          "scan_items=%lld value_calls=%lld value_ms=%lld attr_ref=%lld",
+          bt_ms, length, resolved, chain.empty() ? 0u : chain[0],
+          g_theme_diag.style_calls, g_theme_diag.style_ms, g_theme_diag.scan_items,
+          g_theme_diag.value_calls, g_theme_diag.value_ms, g_theme_diag.attr_ref_calls);
+    }
   }
 #endif
   VObject* ta = state.linker->AllocObject(ta_cls);
@@ -1845,15 +1953,17 @@ std::string ResApkPath(VObject* res) {
 // DisplayMetrics 单例（guest 窗口与宿主视口 1:1；密度跟随宿主 display.*）
 VObject* ResDisplayMetrics(VMState& state, VObject* res) {
   VField* f = FindInstanceField(res->klass, "mDisplayMetrics");
+  VObject* dm = nullptr;
   if (f != nullptr) {
-    VObject* existing = reinterpret_cast<VObject*>(GetRefField(res, f->offset));
-    if (existing != nullptr) return existing;
+    dm = reinterpret_cast<VObject*>(GetRefField(res, f->offset));
   }
-  bool dm_ok = true;
-  VObject* dm = NewLibObject(state, "Landroid/util/DisplayMetrics;", {}, nullptr, 0, &dm_ok);
-  if (dm == nullptr) dm = state.guest.display_metrics_fallback;
-  if (dm == nullptr) return nullptr;
-  state.guest.display_metrics_fallback = dm;
+  if (dm == nullptr) {
+    bool dm_ok = true;
+    dm = NewLibObject(state, "Landroid/util/DisplayMetrics;", {}, nullptr, 0, &dm_ok);
+    if (dm == nullptr) dm = state.guest.display_metrics_fallback;
+    if (dm == nullptr) return nullptr;
+    state.guest.display_metrics_fallback = dm;
+  }
   auto seti = [&](const char* n, int32_t v) {
     if (VField* ff = FindInstanceField(dm->klass, n)) SetIField(dm, ff->offset, v);
   };
@@ -1885,9 +1995,40 @@ Value ResGetDisplayMetrics(VMState& state, VObject* self, const Value* args, siz
 // Resources.updateConfiguration(Configuration, DisplayMetrics)：AOSP 将新配置
 // 合并进当前 Resources 配置并同步 DisplayMetrics。AppCompat 依赖该状态在
 // onConfigurationChanged 后让 getConfiguration().uiMode 收敛，否则无限递归。
+static std::string GuestCfgLocaleField(VMState& state, VObject* cfg, const char* field) {
+  if (cfg == nullptr) return "";
+  VField* lf = FindInstanceField(cfg->klass, "locale");
+  VObject* loc = lf != nullptr
+      ? reinterpret_cast<VObject*>(GetRefField(cfg, lf->offset)) : nullptr;
+  if (loc == nullptr) return "";
+  VField* ff = FindInstanceField(loc->klass, field);
+  ObjHeader* str = ff != nullptr ? GetRefField(loc, ff->offset) : nullptr;
+  return str != nullptr ? static_cast<VString*>(str)->ToModifiedUtf8() : "";
+}
+void SetGuestResourceLocale(const std::string& language, const std::string& country) {
+  if (language.empty()) return;
+  dexvm::hostbridge::SetHostValue("locale.language", language);
+  dexvm::hostbridge::SetHostValue("locale.country", country);
+  std::string tag = language;
+  if (!country.empty()) {
+    tag.push_back('-');
+    tag += country;
+  }
+  dexvm::hostbridge::SetHostValue("locale.tag", tag);
+}
+
+void NotifyGuestLocaleFromConfiguration(VMState& state, VObject* cfg) {
+  SetGuestResourceLocale(GuestCfgLocaleField(state, cfg, "language"),
+                         GuestCfgLocaleField(state, cfg, "country"));
+}
+
 Value ResUpdateConfiguration(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok) {
   *ok = true;
+  if (n >= 1 && args[0].ref != nullptr) {
+    VObject* src_cfg = reinterpret_cast<VObject*>(args[0].ref);
+    NotifyGuestLocaleFromConfiguration(state, src_cfg);
+  }
   if (n >= 1 && args[0].ref != nullptr) {
     bool cfg_ok = true;
     Value existing = ResGetConfiguration(state, self, nullptr, 0, &cfg_ok);
@@ -2024,6 +2165,10 @@ Value ResGetDimension(VMState& state, VObject* self, const Value* args, size_t n
   return r;
 }
 
+namespace {
+Value TryLoadColorStateListXml(VMState& state, const std::string& apk, uint32_t res_id);
+}  // namespace
+
 Value ResGetColorStateList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
@@ -2031,6 +2176,11 @@ Value ResGetColorStateList(VMState& state, VObject* self, const Value* args, siz
   int32_t color = 0;
   std::string err;
   if (!LookupColorValue(ResApkPath(self), static_cast<uint32_t>(args[0].i), &color, &err)) {
+    // 单色查无：再按 res/color/*.xml <selector> 解析（旧实现直接返回 null，
+    // 导致 selector 文本色 / 图标着色表整批丢失）。
+    Value xml = TryLoadColorStateListXml(state, ResApkPath(self),
+                                         static_cast<uint32_t>(args[0].i));
+    if (xml.ref != nullptr) return xml;
     return r;  // 查无：null（AOSP theme-less 且非 color = 抛 NotFound；桥接面取容忍）
   }
   // lib ColorStateList 无 (I) 构造器：走公开工厂 valueOf(int)（单色态表）。
@@ -2448,6 +2598,70 @@ void RegisterGuestDrawableResource(VMState& state, VObject* drawable, uint32_t r
 }
 
 namespace {
+// 线程局部世代戳访问集合：对象图遍历（Drawable/持有者解析等）visited 集。
+// 固定开放寻址表，调用开始时递增世代戳即可复用——零堆分配、零清理，
+// 替代原先每次调用构造 std::set（每个节点一次红黑树节点分配）。
+constexpr size_t kGraphWalkSlots = 8192;
+constexpr size_t kGraphWalkMask = kGraphWalkSlots - 1;
+thread_local ObjHeader* tls_graph_walk_keys[kGraphWalkSlots];
+thread_local uint32_t tls_graph_walk_stamps[kGraphWalkSlots];
+thread_local uint32_t tls_graph_walk_generation = 0;
+
+uint32_t BeginGraphWalk() {
+  if (++tls_graph_walk_generation == 0) {
+    std::memset(tls_graph_walk_stamps, 0, sizeof(tls_graph_walk_stamps));
+    tls_graph_walk_generation = 1;
+  }
+  return tls_graph_walk_generation;
+}
+
+// 返回 true = 本次遍历已访问过；false = 首次插入。
+inline bool GraphWalkVisited(ObjHeader* o, uint32_t generation) {
+  uintptr_t bits = reinterpret_cast<uintptr_t>(o);
+  size_t idx = static_cast<size_t>((bits >> 4) * 0x9e3779b97f4a7c15ull >> 51) & kGraphWalkMask;
+  for (size_t probe = 0; probe < 32; ++probe) {
+    const size_t at = (idx + probe) & kGraphWalkMask;
+    if (tls_graph_walk_stamps[at] != generation) {
+      tls_graph_walk_stamps[at] = generation;
+      tls_graph_walk_keys[at] = o;
+      return false;
+    }
+    if (tls_graph_walk_keys[at] == o) return true;
+  }
+  return true;  // 极端探测溢出按已访问处理（遍历本身有 512 节点上限）
+}
+
+// 引用字段偏移表（每类一次性预计算）：语义与逐字段扫描一致——本类
+// instance_fields 中类型为对象/对象数组的字段，但跳过 Drawable.mCallback
+// （回指 View，会把整棵 View 树拉进搜索）。偏移为相对对象首地址。
+const std::vector<uint32_t>* GraphRefFieldOffsets(VClass* klass) {
+  if (klass == nullptr) return nullptr;
+  if (!klass->graph_ref_offsets_ready.load(std::memory_order_acquire)) {
+    static std::mutex build_mu;
+    std::lock_guard<std::mutex> lk(build_mu);
+    if (!klass->graph_ref_offsets_ready.load(std::memory_order_relaxed)) {
+      auto& offs = klass->graph_ref_field_offsets;
+      offs.clear();
+      for (const VField& f : klass->instance_fields) {
+        if (f.name == "mCallback") continue;
+        if (f.type_descriptor.empty()) continue;
+        const char c = f.type_descriptor[0];
+        if (c == '[') {
+          if (f.type_descriptor.size() < 2 ||
+              (f.type_descriptor[1] != 'L' && f.type_descriptor[1] != '[')) {
+            continue;
+          }
+        } else if (c != 'L') {
+          continue;
+        }
+        offs.push_back(static_cast<uint32_t>(sizeof(ObjHeader) + f.offset));
+      }
+      klass->graph_ref_offsets_ready.store(true, std::memory_order_release);
+    }
+  }
+  return &klass->graph_ref_field_offsets;
+}
+
 // 通用对象图子引用收集：实例字段中的对象、对象数组，以及数组自身的元素。
 // 跳过 Drawable.mCallback（回指 View，会把整棵 View 树拉进搜索）。
 void CollectGuestObjectRefs(ObjHeader* o, std::vector<ObjHeader*>* out) {
@@ -2465,22 +2679,12 @@ void CollectGuestObjectRefs(ObjHeader* o, std::vector<ObjHeader*>* out) {
     }
     return;
   }
-  VObject* v = reinterpret_cast<VObject*>(o);
-  uint8_t* data = v->field_data();
-  for (auto& f : o->klass->instance_fields) {
-    if (f.name == "mCallback") continue;
-    if (f.type_descriptor.empty()) continue;
-    const char c = f.type_descriptor[0];
-    if (c == '[') {
-      if (f.type_descriptor.size() < 2 ||
-          (f.type_descriptor[1] != 'L' && f.type_descriptor[1] != '[')) {
-        continue;
-      }
-    } else if (c != 'L') {
-      continue;
-    }
+  const std::vector<uint32_t>* offs = GraphRefFieldOffsets(o->klass);
+  if (offs == nullptr) return;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(o);
+  for (uint32_t off : *offs) {
     ObjHeader* r = nullptr;
-    std::memcpy(&r, data + f.offset, sizeof(r));
+    std::memcpy(&r, base + off, sizeof(r));
     if (r != nullptr) out->push_back(r);
   }
 }
@@ -2495,10 +2699,10 @@ bool IsBitmapDrawableClass(VClass* k) {
 bool BitmapHasContent(VObject* bmp, int* pixels_out) {
   if (bmp == nullptr || bmp->klass == nullptr) return false;
   int w = 0, h = 0;
-  if (VField* f = FindInstanceField(bmp->klass, "mWidth")) w = GetIField(bmp, f->offset);
-  if (VField* f = FindInstanceField(bmp->klass, "mHeight")) h = GetIField(bmp, f->offset);
+  if (VField* f = FindInstanceFieldLit(bmp->klass, "mWidth")) w = GetIField(bmp, f->offset);
+  if (VField* f = FindInstanceFieldLit(bmp->klass, "mHeight")) h = GetIField(bmp, f->offset);
   if (w <= 0 || h <= 0) return false;
-  if (VField* f = FindInstanceField(bmp->klass, "mEncodedBytes")) {
+  if (VField* f = FindInstanceFieldLit(bmp->klass, "mEncodedBytes")) {
     ObjHeader* enc = GetRefField(bmp, f->offset);
     if (enc != nullptr) {
       VArray* arr = reinterpret_cast<VArray*>(enc);
@@ -2508,7 +2712,7 @@ bool BitmapHasContent(VObject* bmp, int* pixels_out) {
       }
     }
   }
-  if (VField* f = FindInstanceField(bmp->klass, "mBuffer")) {
+  if (VField* f = FindInstanceFieldLit(bmp->klass, "mBuffer")) {
     ObjHeader* buf = GetRefField(bmp, f->offset);
     if (buf != nullptr) {
       VArray* arr = reinterpret_cast<VArray*>(buf);
@@ -2524,20 +2728,37 @@ bool BitmapHasContent(VObject* bmp, int* pixels_out) {
 
 uint32_t ResolveGuestDrawableResource(VObject* drawable) {
   if (drawable == nullptr) return 0;
-  std::lock_guard<std::mutex> lk(g_drawable_res_mu);
-  std::set<ObjHeader*> seen;
-  std::vector<ObjHeader*> queue{reinterpret_cast<ObjHeader*>(drawable)};
-  int visited = 0;
-  for (int depth = 0; depth < 8 && !queue.empty(); depth++) {
-    std::vector<ObjHeader*> next;
-    for (ObjHeader* o : queue) {
-      if (o == nullptr || !seen.insert(o).second) continue;
-      if (++visited > 512) return 0;
-      auto it = g_drawable_res.find(o);
-      if (it != g_drawable_res.end()) return it->second;
-      CollectGuestObjectRefs(o, &next);
+  FrameworkSession& session = FrameworkCurrentSession();
+  std::lock_guard<std::mutex> lk(session.drawable_res_mu);
+  auto& table = session.drawable_res;
+  ObjHeader* root = reinterpret_cast<ObjHeader*>(drawable);
+  auto root_it = table.find(root);
+  if (root_it != table.end()) return root_it->second;
+  const uint32_t generation = BeginGraphWalk();
+  GraphWalkVisited(root, generation);
+  std::vector<ObjHeader*> queue;
+  queue.reserve(16);
+  queue.push_back(root);
+  size_t level_begin = 0;
+  size_t level_end = 1;
+  for (int depth = 0; depth < 8 && level_begin < level_end; depth++) {
+    for (size_t qi = level_begin; qi < level_end; ++qi) {
+      ObjHeader* o = queue[qi];
+      auto it = table.find(o);
+      if (it != table.end()) return it->second;
+      if (queue.size() > 512) return 0;
+      CollectGuestObjectRefs(o, &queue);
     }
-    queue.swap(next);
+    // 新入队的节点去重（原语义：visited 超过 512 个节点即放弃）。
+    size_t write = level_end;
+    for (size_t i = level_end; i < queue.size(); ++i) {
+      if (GraphWalkVisited(queue[i], generation)) continue;
+      queue[write++] = queue[i];
+      if (write > 512) return 0;
+    }
+    queue.resize(write);
+    level_begin = level_end;
+    level_end = queue.size();
   }
   return 0;
 }
@@ -2547,19 +2768,25 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
 // 多候选时取像素面积最大者（占位小图 vs 实际大图）。
 VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
   if (root == nullptr) return nullptr;
-  std::set<ObjHeader*> seen;
-  std::vector<ObjHeader*> queue{reinterpret_cast<ObjHeader*>(root)};
+  const uint32_t generation = BeginGraphWalk();
+  ObjHeader* root_header = reinterpret_cast<ObjHeader*>(root);
+  GraphWalkVisited(root_header, generation);
+  std::vector<ObjHeader*> queue;
+  queue.reserve(16);
+  queue.push_back(root_header);
   VObject* best = nullptr;
   int best_area = -1;
   int visited = 0;
-  for (int depth = 0; depth < 8 && !queue.empty(); ++depth) {
-    std::vector<ObjHeader*> next;
-    for (ObjHeader* o : queue) {
-      if (o == nullptr || !seen.insert(o).second) continue;
+  size_t level_begin = 0;
+  size_t level_end = 1;
+  for (int depth = 0; depth < 8 && level_begin < level_end; ++depth) {
+    for (size_t qi = level_begin; qi < level_end; ++qi) {
+      ObjHeader* o = queue[qi];
+      if (o == nullptr) continue;
       if (++visited > 512) return best;
       if (o->klass != nullptr && !o->klass->is_array && IsBitmapDrawableClass(o->klass)) {
         VObject* v = reinterpret_cast<VObject*>(o);
-        if (VField* bf = FindInstanceField(o->klass, "mBitmap")) {
+        if (VField* bf = FindInstanceFieldLit(o->klass, "mBitmap")) {
           ObjHeader* bh = GetRefField(v, bf->offset);
           if (bh != nullptr) {
             int area = 0;
@@ -2571,9 +2798,17 @@ VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
           }
         }
       }
-      CollectGuestObjectRefs(o, &next);
+      CollectGuestObjectRefs(o, &queue);
     }
-    queue.swap(next);
+    size_t write = level_end;
+    for (size_t i = level_end; i < queue.size(); ++i) {
+      if (GraphWalkVisited(queue[i], generation)) continue;
+      queue[write++] = queue[i];
+      if (write > 512) break;
+    }
+    queue.resize(write);
+    level_begin = level_end;
+    level_end = queue.size();
   }
   return best;
 }
@@ -2700,6 +2935,104 @@ bool ShapeAttrColor(const std::string& apk, const apk::XmlResAttr& a, int32_t* o
     default:
       return false;
   }
+}
+
+// res/color/*.xml <selector>：AOSP ColorStateList.createFromXml 语义
+// （<item android:state_selected="true" android:color="@color/x|#AARRGGBB"/>，
+// 顺序匹配；负值状态 = 该状态必须不存在）。返回 null Value 表示未命中。
+Value TryLoadColorStateListXml(VMState& state, const std::string& apk, uint32_t res_id) {
+  Value none{};
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr)
+    return none;
+  if (state.linker == nullptr) return none;
+  std::string entry, err;
+  std::vector<uint8_t> bytes;
+  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return none;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return none;
+  bool is_selector = false;
+  for (const auto& e : events) {
+    if (e.type == apk::XmlResEvent::kStartTag) {
+      is_selector = e.name == "selector";
+      break;
+    }
+  }
+  if (!is_selector) return none;
+  std::vector<std::vector<int32_t>> specs;
+  std::vector<int32_t> colors;
+  for (const auto& e : events) {
+    if (e.type != apk::XmlResEvent::kStartTag || e.name != "item") continue;
+    std::vector<int32_t> spec;
+    int32_t color = 0;
+    bool has_color = false;
+    for (const auto& a : e.attrs) {
+      if (a.res_id == 0x010101a5u) {  // android:color
+        if (ShapeAttrColor(apk, a, &color)) has_color = true;
+        continue;
+      }
+      if (a.res_id == 0x01010199u || a.res_id == 0x010100d0u) continue;  // drawable / id
+      if (a.res_id == 0) continue;
+      bool value = false;
+      if (a.value_type == 0x12 || a.value_type == 0x10 || a.value_type == 0x11) {
+        value = a.value_data != 0;
+      } else if (a.value_type == 0x03) {
+        value = a.value == "true" || a.value == "-1";
+      } else {
+        continue;
+      }
+      spec.push_back(value ? static_cast<int32_t>(a.res_id)
+                           : -static_cast<int32_t>(a.res_id));
+    }
+    if (!has_color) continue;
+    specs.push_back(std::move(spec));
+    colors.push_back(color);
+  }
+  if (colors.empty()) return none;
+  VClass* int_arr = state.linker->FindClass("[I");
+  VClass* int2_arr = state.linker->FindClass("[[I");
+  VClass* csl_cls = state.linker->FindClass("Landroid/content/res/ColorStateList;");
+  if (int_arr == nullptr || int2_arr == nullptr || csl_cls == nullptr) return none;
+  if (!CheckClassDefinition(state, csl_cls) ||
+      !state.linker->InitializeClass(csl_cls, &state)) {
+    state.ClearException();
+    return none;
+  }
+  const int32_t count = static_cast<int32_t>(colors.size());
+  VArray* state_arr = state.linker->AllocArray(int2_arr, count);
+  VArray* color_arr = state.linker->AllocArray(int_arr, count);
+  if (state_arr == nullptr || color_arr == nullptr) return none;
+  for (int32_t i = 0; i < count; i++) {
+    const auto& spec = specs[static_cast<size_t>(i)];
+    VArray* row = state.linker->AllocArray(int_arr, static_cast<int32_t>(spec.size()));
+    if (row == nullptr) return none;
+    for (size_t j = 0; j < spec.size(); j++) {
+      row->store_raw(static_cast<int32_t>(j),
+                     static_cast<uint64_t>(static_cast<uint32_t>(spec[j])));
+    }
+    state_arr->store_raw(i, reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(row)));
+    color_arr->store_raw(i, static_cast<uint64_t>(static_cast<uint32_t>(colors[static_cast<size_t>(i)])));
+  }
+  VObject* csl = state.linker->AllocObject(csl_cls);
+  if (csl == nullptr) return none;
+  for (auto& m : csl_cls->direct_methods) {
+    if (m.name != "<init>" || m.param_types.size() != 2 ||
+        m.param_types[0] != "[[I" || m.param_types[1] != "[I") continue;
+    Value cargs[3] = {};
+    cargs[0].ref = csl;
+    cargs[1].ref = reinterpret_cast<ObjHeader*>(state_arr);
+    cargs[2].ref = reinterpret_cast<ObjHeader*>(color_arr);
+    Value out{};
+    if (InvokeMethod(state, &m, cargs, 3, &out)) {
+      Value r{};
+      r.ref = csl;
+      return r;
+    }
+    state.ClearException();
+    return none;
+  }
+  return none;
 }
 
 bool ShapeAttrDim(const std::string& apk, const apk::XmlResAttr& a, float* out) {
@@ -3307,6 +3640,9 @@ Value CtxGetColor(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t color = 0;
   std::string err;
   if (!ResolveColorRes(apk, static_cast<uint32_t>(args[0].i), &color, &err)) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag",
+                        "ResGetColor FAIL apk=%s res=0x%08x err=%s",
+                        apk.c_str(), (unsigned)args[0].i, err.c_str());
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;", "getColor: " + err);
     *ok = false;
     return r;
@@ -3333,6 +3669,9 @@ Value ResGetColor(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t color = 0;
   std::string err;
   if (!ResolveColorRes(apk, static_cast<uint32_t>(args[0].i), &color, &err)) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag",
+                        "Res.getColor FAIL apk=%s res=0x%08x err=%s",
+                        apk.c_str(), (unsigned)args[0].i, err.c_str());
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;", "getColor: " + err);
     *ok = false;
     return r;

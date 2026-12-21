@@ -244,10 +244,35 @@ Value ActStartActivityImpl(VMState& state, VObject* self, const Value* args, siz
         else if (cls.empty() && pkg.empty()) cls = "action=" + v;
       }
     }
+    std::string data_str;
+    std::string action_str;
+    int32_t intent_flags = 0;
+    for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
+      for (auto& f : k->instance_fields) {
+        if (f.name == "mFlags") {
+          std::memcpy(&intent_flags, intent->field_data() + f.offset, sizeof(intent_flags));
+        } else if (f.name == "mAction") {
+          if (ObjHeader* s = GetRefField(intent, f.offset)) {
+            action_str = static_cast<VString*>(s)->ToModifiedUtf8();
+          }
+        } else if (f.name == "mData") {
+          if (ObjHeader* u = GetRefField(intent, f.offset)) {
+            if (VField* uf = FindInstanceField(reinterpret_cast<VObject*>(u)->klass,
+                                               "mUriString")) {
+              if (ObjHeader* us = GetRefField(reinterpret_cast<VObject*>(u), uf->offset)) {
+                data_str = static_cast<VString*>(us)->ToModifiedUtf8();
+              }
+            }
+          }
+        }
+      }
+    }
     const bool from_lifecycle = IsLifecycleDispatchActive();
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmIntent", "startActivity %s/%s%s",
-                        pkg.c_str(), cls.c_str(), from_lifecycle ? " [lifecycle]" : "");
+    __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+                        "startActivity %s/%s%s act=%s data=%s flags=0x%x",
+                        pkg.c_str(), cls.c_str(), from_lifecycle ? " [lifecycle]" : "",
+                        action_str.c_str(), data_str.c_str(), intent_flags);
 #else
     std::fprintf(stderr, "startActivity %s/%s%s\n", pkg.c_str(), cls.c_str(),
                  from_lifecycle ? " [lifecycle]" : "");

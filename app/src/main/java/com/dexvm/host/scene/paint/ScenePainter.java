@@ -37,13 +37,20 @@ public final class ScenePainter {
         final View proxy;
         final long z;
         final int order;
+        final boolean overlay;
 
         RenderItem(int nodeId, int renderPath, View proxy, long z, int order) {
+            this(nodeId, renderPath, proxy, z, order, false);
+        }
+
+        RenderItem(int nodeId, int renderPath, View proxy, long z, int order,
+                   boolean overlay) {
             this.nodeId = nodeId;
             this.renderPath = renderPath;
             this.proxy = proxy;
             this.z = z;
             this.order = order;
+            this.overlay = overlay;
         }
     }
 
@@ -62,6 +69,7 @@ public final class ScenePainter {
     private final Paint paint = new Paint();
     private final Paint drawerScrimPaint = new Paint();
     private final List<SceneCanvasBand> renderBands = new ArrayList<>();
+    private final Map<Integer, SceneLayerDimView> dimViews = new java.util.HashMap<>();
     private final List<View> lastOrderedChildren = new ArrayList<>();
     private int renderBandCount;
     private int surfaceProxyCount;
@@ -99,6 +107,7 @@ public final class ScenePainter {
     public void rebuild() {
         if (store.frame() == null) {
             removeAllBands();
+            removeAllDimViews();
             renderBandCount = 0;
             surfaceProxyCount = 0;
             renderInterleaved = false;
@@ -128,11 +137,88 @@ public final class ScenePainter {
             return byOrder != 0 ? byOrder
                     : Integer.compare(left.renderPath, right.renderPath);
         });
+        // app-owned ViewGroup dispatchDraw overlay：AOSP 语义下 overlay 绘制发生在
+        // 该节点子树之后；按树序把 overlay 标记插到子树最后一项之后，band 遇到
+        // 标记时回放 overlay 并关闭节点开启的合成层。
+        List<RenderItem> orderedItems = items;
+        java.util.Set<Integer> overlayNodeIds = new java.util.HashSet<>();
+        for (SceneNode node : nodes) {
+            if (node.isCanvasPath() && renderer.hasOverlayDraw(node)) {
+                overlayNodeIds.add(node.objectId);
+            }
+        }
+        if (!overlayNodeIds.isEmpty()) {
+            Map<Integer, Integer> lastSubtreeIndex = new java.util.HashMap<>();
+            for (int i = 0; i < items.size(); i++) {
+                SceneNode cursor = store.node(items.get(i).nodeId);
+                int guard = 0;
+                while (cursor != null && guard++ < 512) {
+                    if (overlayNodeIds.contains(cursor.objectId)) {
+                        lastSubtreeIndex.put(cursor.objectId, i);
+                    }
+                    if (cursor.parentId <= 0) break;
+                    cursor = store.node(cursor.parentId);
+                }
+            }
+            Map<Integer, RenderItem> itemByNode = new java.util.HashMap<>();
+            for (RenderItem item : items) itemByNode.put(item.nodeId, item);
+            orderedItems = new ArrayList<>(items.size() + lastSubtreeIndex.size());
+            for (int i = 0; i < items.size(); i++) {
+                orderedItems.add(items.get(i));
+                for (Map.Entry<Integer, Integer> entry : lastSubtreeIndex.entrySet()) {
+                    if (entry.getValue() != i) continue;
+                    RenderItem base = itemByNode.get(entry.getKey());
+                    if (base == null) continue;
+                    orderedItems.add(new RenderItem(base.nodeId, base.renderPath, null,
+                            base.z, base.order, true));
+                }
+            }
+        }
+        // 窗口 dim：AOSP WindowManager 在弹层窗口之下、下层窗口之上绘制全屏 dim。
+        // 按 layer 边界把 dim View 插入绘制序列：基座窗口保持可见（被压暗），
+        // 弹层自身背景/文字不被压暗；弹层根透明时下层窗口按真实透明度透出。
+        int minLayerZ = Integer.MAX_VALUE;
+        for (SceneLayer layer : store.frame().layers) {
+            if (!layer.visible) continue;
+            if (layer.zOrder < minLayerZ) minLayerZ = layer.zOrder;
+        }
+        Map<Integer, SceneLayer> dimLayers = new java.util.HashMap<>();
+        for (SceneLayer layer : store.frame().layers) {
+            if (!layer.visible || layer.dimAlpha <= 0f) continue;
+            if (layer.zOrder <= minLayerZ) continue;
+            dimLayers.put(layer.layerId, layer);
+        }
+        java.util.Set<Integer> activeDimViews = new java.util.HashSet<>();
         List<Object> sequence = new ArrayList<>();
         List<Integer> canvas = new ArrayList<>();
-        for (RenderItem item : items) {
+        int lastLayerId = -1;
+        for (RenderItem item : orderedItems) {
+            SceneNode itemNode = store.node(item.nodeId);
+            int layerId = itemNode == null ? 0 : itemNode.layerId;
+            if (layerId != lastLayerId) {
+                SceneLayer dimLayer = dimLayers.get(layerId);
+                if (dimLayer != null && !activeDimViews.contains(layerId)) {
+                    if (!canvas.isEmpty()) {
+                        sequence.add(new ArrayList<>(canvas));
+                        canvas.clear();
+                    }
+                    SceneLayerDimView dimView = dimViews.get(layerId);
+                    if (dimView == null) {
+                        dimView = new SceneLayerDimView(context);
+                        dimViews.put(layerId, dimView);
+                        host.addView(dimView, new FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.MATCH_PARENT));
+                    }
+                    dimView.setDim(dimLayer.dimColor, dimLayer.dimAlpha);
+                    activeDimViews.add(layerId);
+                    sequence.add(dimView);
+                }
+                lastLayerId = layerId;
+            }
             if (item.proxy == null) {
-                canvas.add(item.nodeId);
+                canvas.add(item.overlay
+                        ? SceneCanvasBand.overlayMarker(item.nodeId) : item.nodeId);
                 continue;
             }
             if (!canvas.isEmpty()) {
@@ -142,6 +228,14 @@ public final class ScenePainter {
             sequence.add(item.proxy);
         }
         if (!canvas.isEmpty()) sequence.add(new ArrayList<>(canvas));
+        java.util.List<Integer> staleDims = new ArrayList<>();
+        for (Integer key : dimViews.keySet()) {
+            if (!activeDimViews.contains(key)) staleDims.add(key);
+        }
+        for (Integer key : staleDims) {
+            SceneLayerDimView stale = dimViews.remove(key);
+            if (stale != null) host.removeView(stale);
+        }
 
         int bandCount = 0;
         int proxyCount = 0;
@@ -153,6 +247,8 @@ public final class ScenePainter {
                 bandCount++;
                 if (sawProxy) interleaved = true;
                 sawBand = true;
+            } else if (item instanceof SceneLayerDimView) {
+                // dim 层不属于 widget proxy，也不计入 canvas band
             } else {
                 proxyCount++;
                 if (sawBand) interleaved = true;
@@ -198,6 +294,11 @@ public final class ScenePainter {
         for (SceneCanvasBand band : renderBands) host.removeView(band);
         renderBands.clear();
         lastOrderedChildren.clear();
+    }
+
+    private void removeAllDimViews() {
+        for (SceneLayerDimView dim : dimViews.values()) host.removeView(dim);
+        dimViews.clear();
     }
 
     public void invalidateBands(android.graphics.Rect damage) {
@@ -250,16 +351,6 @@ public final class ScenePainter {
                         headerOrigin[1] + geometry.height(header), paint);
             }
         }
-        SceneLayer top = overlay.activeOverlayLayer();
-        if (top != null) {
-            float[] card = overlay.dialogCardRect(store.node(top.rootId));
-            if (card != null) {
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(Color.WHITE);
-                canvas.drawRoundRect(card[0], card[1], card[2], card[3],
-                        28f, 28f, paint);
-            }
-        }
         for (SceneNode node : store.frame().nodes) {
             if (!geometry.isEffectivelyVisible(node)) continue;
             if (node.backgroundResourceId != 0 || node.guestBackgroundResource != 0
@@ -267,10 +358,8 @@ public final class ScenePainter {
                 renderer.drawNodeBackground(canvas, node);
             }
         }
-        // 遮罩只在 drawOverlay（子视图绘制之后）按 Dialog 卡片矩形挖洞画一次：
-        // AOSP 里 dim 在 Activity 内容之上、Dialog 窗口之下，不能压暗 Dialog
-        // 自身背景/文字；此前 underlay 再叠一层全屏 dim，导致弹框内容被压暗、
-        // 卡片外区域被双重压暗。
+        // dim 由按 layer 边界插入的 SceneLayerDimView 绘制：AOSP 中 dim 位于
+        // 下层窗口内容之上、Dialog 窗口内容之下，不会压暗 Dialog 自身内容。
     }
 
     public void drawOverlay(Canvas canvas) {
@@ -295,7 +384,6 @@ public final class ScenePainter {
                 }
             }
         }
-        drawDialogLayers(canvas);
         drawAdapterErrors(canvas, nodes);
         long overscrollAt = viewport.transientOverscrollAt();
         if (overscrollAt == 0) return;
@@ -308,32 +396,6 @@ public final class ScenePainter {
                 viewport.transientOverscrollX(), viewport.transientOverscrollY(),
                 1f - elapsed / 220f);
         host.postInvalidateOnAnimation();
-    }
-
-    private void drawDialogLayers(Canvas canvas) {
-        if (store.frame() == null) return;
-        paint.setStyle(Paint.Style.FILL);
-        for (SceneLayer layer : store.frame().layers) {
-            if (layer.dimAlpha <= 0f) continue;
-            int alpha = Math.max(0, Math.min(255,
-                    Math.round(layer.dimAlpha * 255f)));
-            paint.setColor(Color.argb(alpha,
-                    Color.red(layer.dimColor),
-                    Color.green(layer.dimColor),
-                    Color.blue(layer.dimColor)));
-            float left = 0f, top = 0f;
-            float right = host.getWidth();
-            float bottom = host.getHeight();
-            float[] card = overlay.dialogCardRect(store.node(layer.rootId));
-            if (card == null) {
-                canvas.drawRect(left, top, right, bottom, paint);
-                continue;
-            }
-            canvas.drawRect(0f, 0f, host.getWidth(), card[1], paint);
-            canvas.drawRect(0f, card[3], host.getWidth(), host.getHeight(), paint);
-            canvas.drawRect(0f, card[1], card[0], card[3], paint);
-            canvas.drawRect(card[2], card[1], host.getWidth(), card[3], paint);
-        }
     }
 
     private void drawAdapterErrors(Canvas canvas, List<SceneNode> nodes) {

@@ -12,9 +12,15 @@ import android.view.ContextThemeWrapper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.ActionMode;
+import android.view.MotionEvent;
+import android.view.accessibility.AccessibilityEvent;
 
 /** Android Activity object state and lifecycle defaults. */
-public class Activity extends ContextThemeWrapper {
+public class Activity extends ContextThemeWrapper implements Window.Callback {
     Intent mIntent;
     ActivityThread mActivityThread;
     Instrumentation mInstrumentation;
@@ -38,6 +44,9 @@ public class Activity extends ContextThemeWrapper {
         mActivityThread = activityThread;
         mInstrumentation = instrumentation;
         mIntent = intent;
+        // AOSP：Activity 创建前由 ActivityThread.H 处理 LAUNCH_ACTIVITY（H 的
+        // mCallback 可能被应用桥接替换）；VM 直接驱动生命周期时补上这一消息面。
+        ActivityThread.dispatchFrameworkLaunchMessage(this);
     }
 
     // AOSP Activity.perform*：由框架生命周期驱动调用，内部按
@@ -217,6 +226,9 @@ public class Activity extends ContextThemeWrapper {
         return mIntent;
     }
 
+    protected void onNewIntent(Intent intent) {
+    }
+
     public void setIntent(Intent intent) {
         mIntent = intent;
     }
@@ -389,5 +401,149 @@ public class Activity extends ContextThemeWrapper {
 
     public void onBackPressed() {
         if (!mFinished) finish();
+    }
+
+    // ---- AOSP Activity 的 Window.Callback / 菜单回调语义 ----
+    // androidx ComponentActivity.onMenuItemSelected 会 invoke-super 到
+    // android.app.Activity.onMenuItemSelected；AOSP Activity 在此按 featureId
+    // 分发到 onOptionsItemSelected/onContextItemSelected。缺失时 Toolbar /
+    // ActionBar 菜单项回调链在基类被截断。
+
+    public boolean onCreateOptionsMenu(Menu menu) {
+        return true;
+    }
+
+    public boolean onPrepareOptionsMenu(Menu menu) {
+        return true;
+    }
+
+    public boolean onOptionsItemSelected(MenuItem item) {
+        return false;
+    }
+
+    public boolean onContextItemSelected(MenuItem item) {
+        return false;
+    }
+
+    public void onOptionsMenuClosed(Menu menu) {
+    }
+
+    public void openOptionsMenu() {
+    }
+
+    public void closeOptionsMenu() {
+    }
+
+    public void invalidateOptionsMenu() {
+    }
+
+    @Override
+    public boolean onCreatePanelMenu(int featureId, Menu menu) {
+        if (featureId == Window.FEATURE_OPTIONS_PANEL) {
+            return onCreateOptionsMenu(menu);
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onPreparePanel(int featureId, View view, Menu menu) {
+        if (featureId == Window.FEATURE_OPTIONS_PANEL) {
+            return onPrepareOptionsMenu(menu);
+        }
+        return true;
+    }
+
+    @Override
+    public boolean onMenuItemSelected(int featureId, MenuItem item) {
+        if (featureId == Window.FEATURE_OPTIONS_PANEL) {
+            return onOptionsItemSelected(item);
+        }
+        if (featureId == Window.FEATURE_CONTEXT_MENU) {
+            return onContextItemSelected(item);
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onMenuOpened(int featureId, Menu menu) {
+        return true;
+    }
+
+    @Override
+    public void onPanelClosed(int featureId, Menu menu) {
+        if (featureId == Window.FEATURE_OPTIONS_PANEL) {
+            onOptionsMenuClosed(menu);
+        }
+    }
+
+    @Override
+    public View onCreatePanelView(int featureId) {
+        return null;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        return false;
+    }
+
+    @Override
+    public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+        return false;
+    }
+
+    @Override
+    public boolean dispatchTrackballEvent(MotionEvent event) {
+        return false;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        return false;
+    }
+
+    @Override
+    public boolean dispatchPopulateAccessibilityEvent(AccessibilityEvent event) {
+        return false;
+    }
+
+    @Override
+    public void onWindowAttributesChanged(WindowManager.LayoutParams attrs) {
+    }
+
+    @Override
+    public void onContentChanged() {
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+    }
+
+    @Override
+    public void onAttachedToWindow() {
+    }
+
+    @Override
+    public void onDetachedFromWindow() {
+    }
+
+    public boolean onSearchRequested() {
+        return false;
+    }
+
+    public boolean onSearchRequested(AccessibilityEvent searchEvent) {
+        return false;
+    }
+
+    @Override
+    public ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
+        return null;
+    }
+
+    @Override
+    public void onActionModeStarted(ActionMode mode) {
+    }
+
+    @Override
+    public void onActionModeFinished(ActionMode mode) {
     }
 }

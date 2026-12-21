@@ -26,7 +26,7 @@ VClass* SqliteMakeClass(ClassLinker* linker, std::vector<VClass*>* all,
                         const char* descriptor, VClass* super, uint32_t instance_bytes,
                         uint32_t access) {
   if (linker == nullptr || linker->heap() == nullptr) return nullptr;
-  void* mem = linker->heap()->Alloc(sizeof(VClass));
+  void* mem = linker->heap()->Alloc(sizeof(VClass), true);
   if (mem == nullptr) return nullptr;
   VClass* k = new (mem) VClass();
   k->status = ClassStatus::kInitialized;

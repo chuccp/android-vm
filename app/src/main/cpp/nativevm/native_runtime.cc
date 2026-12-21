@@ -1,3 +1,4 @@
+#include "core/diag_log.h"
 #include "nativevm/native_runtime.h"
 #include "nativevm/fork_mutex_reset.h"
 
@@ -292,7 +293,14 @@ NativeRuntime::NativeRuntime()
       "getsid",
       "getpgid",
       "getpgrp",
+      "setpgrp",
       "setpgid",
+      "execvp",
+      "mallinfo",
+      "setvbuf",
+      "wctype",
+      "iswctype",
+      "wcsftime",
       "wait",
       "sched_getaffinity",
       "sched_setaffinity",
@@ -557,6 +565,7 @@ NativeRuntime::NativeRuntime()
       "regexec",
       "regfree",
       "compress",
+      "compress2",
       "compressBound",
       "uncompress",
       "deflateBound",
@@ -1914,7 +1923,7 @@ NativeRuntime::CallAddress(uint64_t address,
   result.last_pc = run.last_pc;
   result.error = std::move(run.error);
   result.termination = run.termination;
-  if (!result.ok) {
+  if (!result.ok && dexvm::runtime::VerboseDiagnosticsEnabled()) {
     uint32_t instruction = 0;
     const bool read = address_space_.ReadU32(run.last_pc, &instruction);
 #if defined(__ANDROID__)

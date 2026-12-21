@@ -211,7 +211,12 @@ public class RelativeLayout extends FrameLayout {
     /** AOSP RelativeLayout.getChildMeasureSpec：把已解出的起止边换算为子测量 spec。 */
     private static int childSpecWithEdges(int start, int end, int childSize,
                                           int startMargin, int endMargin,
-                                          int padStart, int padEnd, int parentSize) {
+                                          int padStart, int padEnd, int parentSpec) {
+        final boolean hasStart = start != VALUE_UNSET;
+        final boolean hasEnd = end != VALUE_UNSET;
+        final int parentMode = MeasureSpec.getMode(parentSpec);
+        final int parentSize = parentMode == MeasureSpec.UNSPECIFIED
+                ? -1 : MeasureSpec.getSize(parentSpec);
         int tempStart = start;
         int tempEnd = end;
         if (tempStart == VALUE_UNSET) tempStart = padStart + startMargin;
@@ -226,11 +231,26 @@ public class RelativeLayout extends FrameLayout {
         }
         int maxAvailable = Math.max(0, tempEnd - tempStart);
         if (childSize >= 0) {
-            if (childSize > maxAvailable) childSize = maxAvailable;
+            // 固定尺寸：AOSP getChildMeasureSpec 语义恒为 EXACTLY(childSize)；
+            // 仅当两侧锚点都确定时才按可用区间截断。
+            if (hasStart && hasEnd && childSize > maxAvailable) childSize = maxAvailable;
             return MeasureSpec.makeMeasureSpec(childSize, MeasureSpec.EXACTLY);
         } else if (childSize == ViewGroup.LayoutParams.MATCH_PARENT) {
-            return MeasureSpec.makeMeasureSpec(maxAvailable, MeasureSpec.EXACTLY);
+            if (parentMode == MeasureSpec.UNSPECIFIED) {
+                return MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            }
+            // 两侧锚点都确定（如 BELOW + alignParentBottom）：区间夹出精确尺寸。
+            // 否则按 AOSP getChildMeasureSpec：wrap 父容器下 MATCH_PARENT 子项
+            // 收到 AT_MOST 自然尺寸，不得强行撑满父容器（否则 wrap_content
+            // 容器会被 match_parent 背景子视图撑到整屏，遮住兄弟内容）。
+            final boolean bothEdges = hasStart && hasEnd;
+            final int mode = (parentMode == MeasureSpec.EXACTLY || bothEdges)
+                    ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST;
+            return MeasureSpec.makeMeasureSpec(maxAvailable, mode);
         } else {
+            if (parentMode == MeasureSpec.UNSPECIFIED) {
+                return MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            }
             return MeasureSpec.makeMeasureSpec(maxAvailable, MeasureSpec.AT_MOST);
         }
     }
@@ -486,9 +506,9 @@ public class RelativeLayout extends FrameLayout {
                 if (!needMeasure) continue;
                 int preLx = lx[i], preRx = rx[i], preTy = ty[i], preBy = by[i];
                 int wspec = childSpecWithEdges(lx[i], rx[i], lp.width,
-                        lm, rm, padL, padR, myWidth);
+                        lm, rm, padL, padR, widthMeasureSpec);
                 int hspec = childSpecWithEdges(ty[i], by[i], lp.height,
-                        tm, bm, padT, padB, myHeight);
+                        tm, bm, padT, padB, heightMeasureSpec);
                 c.measure(wspec, hspec);
                 measuredOnce[i] = true;
                 progress = true;

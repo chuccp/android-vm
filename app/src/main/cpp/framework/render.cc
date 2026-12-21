@@ -499,56 +499,78 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
   ViewDrawTeeSink(dexvm::render::DrawSink* outer, dexvm::render::DrawSink* local)
       : outer_(outer), local_(local) {}
 
+  // 捕获子树遮挡：父 ViewGroup 的 dispatchDraw 捕获在进行子 View.draw 期间
+  // 必须静音，否则子视图的绘制会重复进父的 overlay 流。
+  void SetMuted(bool muted) { muted_ = muted; }
+  bool muted() const { return muted_; }
+
   void OnFrameBegin() override {
     if (outer_ != nullptr) outer_->OnFrameBegin();
-    if (local_ != nullptr) local_->OnFrameBegin();
+    if (local_ != nullptr && !muted_) local_->OnFrameBegin();
   }
   void OnSave() override {
     if (outer_ != nullptr) outer_->OnSave();
-    if (local_ != nullptr) local_->OnSave();
+    if (local_ != nullptr && !muted_) local_->OnSave();
   }
   void OnRestore() override {
     if (outer_ != nullptr) outer_->OnRestore();
-    if (local_ != nullptr) local_->OnRestore();
+    if (local_ != nullptr && !muted_) local_->OnRestore();
   }
   void OnRestoreToCount(int32_t count) override {
     if (outer_ != nullptr) outer_->OnRestoreToCount(count);
-    if (local_ != nullptr) local_->OnRestoreToCount(count);
+    if (local_ != nullptr && !muted_) local_->OnRestoreToCount(count);
   }
   void OnTranslate(float dx, float dy) override {
     if (outer_ != nullptr) outer_->OnTranslate(dx, dy);
-    if (local_ != nullptr) local_->OnTranslate(dx, dy);
+    if (local_ != nullptr && !muted_) local_->OnTranslate(dx, dy);
   }
   void OnConcatMatrix(const float m[6]) override {
     if (outer_ != nullptr) outer_->OnConcatMatrix(m);
-    if (local_ != nullptr) local_->OnConcatMatrix(m);
+    if (local_ != nullptr && !muted_) local_->OnConcatMatrix(m);
   }
   void OnSetMatrix(const float m[6]) override {
     if (outer_ != nullptr) outer_->OnSetMatrix(m);
-    if (local_ != nullptr) local_->OnSetMatrix(m);
+    if (local_ != nullptr && !muted_) local_->OnSetMatrix(m);
   }
   void OnClipRect(float l, float t, float r, float b) override {
     if (outer_ != nullptr) outer_->OnClipRect(l, t, r, b);
-    if (local_ != nullptr) local_->OnClipRect(l, t, r, b);
+    if (local_ != nullptr && !muted_) local_->OnClipRect(l, t, r, b);
   }
   void OnClipPath(const float* commands, int32_t count,
                   int32_t fill_type) override {
     if (outer_ != nullptr) outer_->OnClipPath(commands, count, fill_type);
-    if (local_ != nullptr) local_->OnClipPath(commands, count, fill_type);
+    if (local_ != nullptr && !muted_) local_->OnClipPath(commands, count, fill_type);
   }
   void OnSaveLayerAlpha(float l, float t, float r, float b,
                         int32_t alpha) override {
     if (outer_ != nullptr) outer_->OnSaveLayerAlpha(l, t, r, b, alpha);
-    if (local_ != nullptr) local_->OnSaveLayerAlpha(l, t, r, b, alpha);
+    if (local_ != nullptr && !muted_) local_->OnSaveLayerAlpha(l, t, r, b, alpha);
   }
   void OnFillRect(float l, float t, float r, float b, uint32_t argb) override {
     if (outer_ != nullptr) outer_->OnFillRect(l, t, r, b, argb);
-    if (local_ != nullptr) local_->OnFillRect(l, t, r, b, argb);
+    if (local_ != nullptr && !muted_) local_->OnFillRect(l, t, r, b, argb);
+  }
+  void OnFillRectGradient(float l, float t, float r, float b,
+                          int32_t gradient_type, const float shader_params[4],
+                          const int32_t* colors, const float* positions,
+                          int32_t stop_count, int32_t tile_mode,
+                          const float local_matrix[6], bool has_local_matrix,
+                          int32_t blend_mode) override {
+    if (outer_ != nullptr) {
+      outer_->OnFillRectGradient(l, t, r, b, gradient_type, shader_params,
+                                 colors, positions, stop_count, tile_mode,
+                                 local_matrix, has_local_matrix, blend_mode);
+    }
+    if (local_ != nullptr && !muted_) {
+      local_->OnFillRectGradient(l, t, r, b, gradient_type, shader_params,
+                                 colors, positions, stop_count, tile_mode,
+                                 local_matrix, has_local_matrix, blend_mode);
+    }
   }
   void OnDrawText(const uint16_t* chars, int32_t len, int32_t x, int32_t y, float text_size,
                   uint32_t argb) override {
     if (outer_ != nullptr) outer_->OnDrawText(chars, len, x, y, text_size, argb);
-    if (local_ != nullptr) local_->OnDrawText(chars, len, x, y, text_size, argb);
+    if (local_ != nullptr && !muted_) local_->OnDrawText(chars, len, x, y, text_size, argb);
   }
   void OnDrawTextStyled(const uint16_t* chars, int32_t len, int32_t x,
                         int32_t y, float text_size, uint32_t argb,
@@ -557,7 +579,7 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
       outer_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
                                letter_spacing);
     }
-    if (local_ != nullptr) {
+    if (local_ != nullptr && !muted_) {
       local_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
                                letter_spacing);
     }
@@ -567,34 +589,89 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
     if (outer_ != nullptr) {
       outer_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
     }
-    if (local_ != nullptr) {
+    if (local_ != nullptr && !muted_) {
       local_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
     }
   }
   void OnDrawLine(float x0, float y0, float x1, float y1, float stroke, uint32_t argb,
                   int32_t cap) override {
     if (outer_ != nullptr) outer_->OnDrawLine(x0, y0, x1, y1, stroke, argb, cap);
-    if (local_ != nullptr) local_->OnDrawLine(x0, y0, x1, y1, stroke, argb, cap);
+    if (local_ != nullptr && !muted_) local_->OnDrawLine(x0, y0, x1, y1, stroke, argb, cap);
   }
   void OnDrawCircle(float cx, float cy, float r, bool fill, float stroke, uint32_t argb,
                     int32_t style) override {
     if (outer_ != nullptr) outer_->OnDrawCircle(cx, cy, r, fill, stroke, argb, style);
-    if (local_ != nullptr) local_->OnDrawCircle(cx, cy, r, fill, stroke, argb, style);
+    if (local_ != nullptr && !muted_) local_->OnDrawCircle(cx, cy, r, fill, stroke, argb, style);
   }
   void OnDrawRoundRect(float l, float t, float r, float b, float rx, float ry, bool fill,
                        float stroke, uint32_t argb, int32_t style) override {
     if (outer_ != nullptr) outer_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
-    if (local_ != nullptr) local_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
+    if (local_ != nullptr && !muted_) local_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
   }
 
  private:
   dexvm::render::DrawSink* outer_;
   dexvm::render::DrawSink* local_;
+  bool muted_ = false;
 };
+
+// app-owned ViewGroup 覆写 dispatchDraw：其自绘（在 super.dispatchDraw 子树
+// 之后/之前）属于该 View 的绘制内容，AOSP 语义下与子树一起构成 View 输出。
+bool GuestViewOwnsCanvasDispatchDrawUncached(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  const std::vector<std::string> params = {"Landroid/graphics/Canvas;"};
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    const std::string& desc = k->descriptor;
+    if (desc == "Landroid/view/ViewGroup;" || desc == "Landroid/view/View;") {
+      return false;
+    }
+    for (const VMethod& method : k->virtual_methods) {
+      if (method.name == "dispatchDraw" && method.param_types == params) {
+        return desc.rfind("Landroid/", 0) != 0 &&
+               desc.rfind("Landroidx/", 0) != 0;
+      }
+    }
+    for (const VMethod& method : k->direct_methods) {
+      if (!method.IsStatic() && method.name == "dispatchDraw" &&
+          method.param_types == params) {
+        return desc.rfind("Landroid/", 0) != 0 &&
+               desc.rfind("Landroidx/", 0) != 0;
+      }
+    }
+  }
+  return false;
+}
+
+bool GuestViewOwnsCanvasDrawUncached(VObject* view);
+
+// 类级缓存：视图是否拥有 app 自绘（onDraw / dispatchDraw 覆写）。类元数据
+// 不可变，按 VClass* 缓存位掩码，避免每帧对整棵树反复扫描方法表。
+constexpr uint8_t kOwnsCanvasDraw = 1;
+constexpr uint8_t kOwnsCanvasDispatchDraw = 2;
+
+uint8_t GuestViewDrawOwnership(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return 0;
+  static std::unordered_map<VClass*, uint8_t> cache;
+  auto it = cache.find(view->klass);
+  if (it != cache.end()) return it->second;
+  uint8_t flags = 0;
+  if (GuestViewOwnsCanvasDrawUncached(view)) flags |= kOwnsCanvasDraw;
+  if (GuestViewOwnsCanvasDispatchDrawUncached(view)) flags |= kOwnsCanvasDispatchDraw;
+  cache.emplace(view->klass, flags);
+  return flags;
+}
+
+bool GuestViewOwnsCanvasDraw(VObject* view) {
+  return (GuestViewDrawOwnership(view) & kOwnsCanvasDraw) != 0;
+}
+
+bool GuestViewOwnsCanvasDispatchDraw(VObject* view) {
+  return (GuestViewDrawOwnership(view) & kOwnsCanvasDispatchDraw) != 0;
+}
 
 // 叶子自定义 View 按 Android 类型关系识别，不依赖应用类名。ViewGroup 的自绘
 // 会连同子树一起进入 onDraw，当前宿主由子容器物化承接，故不重复投影。
-bool GuestViewOwnsCanvasDraw(VObject* view) {
+bool GuestViewOwnsCanvasDrawUncached(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
   const std::vector<std::string> on_draw_params = {"Landroid/graphics/Canvas;"};
   for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
@@ -725,14 +802,46 @@ struct ViewDrawCapture {
         tee(previous, &recorder) {}
 };
 
-thread_local std::vector<ViewDrawCapture*> g_view_draw_captures;
+// 每线程绘制采集状态：原先三个各自 thread_local 的向量在每次 Begin/End/
+// Push/Pop 调用里被反复访问，libdexvm 以 dlopen DSO 形态加载时每次
+// thread_local 访问都要过一次动态 TLS resolver；合并为单一 TLS 结构体，
+// 每个函数入口取一次引用后所有访问走普通字段寻址。
+struct ViewDrawTlsState;
+
+struct ViewOverlayDrawCapture {
+  VMState& state;
+  VObject* view;
+  Canvas* canvas;
+  dexvm::render::DrawSink* previous;
+  dexvm::render::DrawCommandRecorder recorder;
+  ViewDrawTeeSink tee;
+
+  ViewOverlayDrawCapture(VMState& s, VObject* v, Canvas* c)
+      : state(s), view(v), canvas(c), previous(c->draw_sink()),
+        tee(previous, &recorder) {}
+};
+
+struct ViewDrawTlsState {
+  std::vector<ViewDrawCapture*> draw_captures;
+  std::vector<ViewOverlayDrawCapture*> overlay_captures;
+  std::vector<bool> overlay_suppress_pushed;
+};
+thread_local ViewDrawTlsState g_view_draw_tls;
+inline ViewDrawTlsState& ViewDrawTls() { return g_view_draw_tls; }
 
 void ResetViewDrawCaptures() {
-  for (ViewDrawCapture* frame : g_view_draw_captures) {
+  ViewDrawTlsState& tls = ViewDrawTls();
+  for (ViewDrawCapture* frame : tls.draw_captures) {
     if (frame->canvas != nullptr) frame->canvas->SetDrawSink(frame->previous);
     delete frame;
   }
-  g_view_draw_captures.clear();
+  tls.draw_captures.clear();
+  for (ViewOverlayDrawCapture* frame : tls.overlay_captures) {
+    if (frame->canvas != nullptr) frame->canvas->SetDrawSink(frame->previous);
+    delete frame;
+  }
+  tls.overlay_captures.clear();
+  tls.overlay_suppress_pushed.clear();
 }
 
 Value ViewBeginViewDraw(VMState& state, VObject* self, const Value* args, size_t n,
@@ -746,7 +855,7 @@ Value ViewBeginViewDraw(VMState& state, VObject* self, const Value* args, size_t
   // and groups; only app-owned onDraw implementations are captured.
   ViewDrawCapture* frame = new ViewDrawCapture(state, self, cx);
   frame->canvas->SetDrawSink(&frame->tee);
-  g_view_draw_captures.push_back(frame);
+  ViewDrawTls().draw_captures.push_back(frame);
   Value result{};
   result.i = 1;
   return result;
@@ -759,10 +868,11 @@ Value ViewEndViewDraw(VMState& state, VObject* self, const Value* args, size_t n
   if (args[1].i == 0) return Value{};
   if (args[0].ref == nullptr) return Value{};
   Canvas* cx = UnwrapCanvas(state, args[0].ref);
-  if (cx == nullptr || g_view_draw_captures.empty()) return Value{};
-  ViewDrawCapture* frame = g_view_draw_captures.back();
+  ViewDrawTlsState& tls = ViewDrawTls();
+  if (cx == nullptr || tls.draw_captures.empty()) return Value{};
+  ViewDrawCapture* frame = tls.draw_captures.back();
   if (frame->view != self || frame->canvas != cx) return Value{};
-  g_view_draw_captures.pop_back();
+  tls.draw_captures.pop_back();
   frame->canvas->SetDrawSink(frame->previous);
   if (args[2].i != 0) {
     state.guest.view_draws[self] = frame->recorder.stream();
@@ -770,6 +880,84 @@ Value ViewEndViewDraw(VMState& state, VObject* self, const Value* args, size_t n
     state.guest.view_draws.erase(self);
   }
   delete frame;
+  return Value{};
+}
+
+Value ViewBeginViewOverlayDraw(VMState& state, VObject* self, const Value* args,
+                               size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
+  if (!GuestViewOwnsCanvasDispatchDraw(self)) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  if (cx == nullptr) return Value{};
+  ViewOverlayDrawCapture* frame = new ViewOverlayDrawCapture(state, self, cx);
+  frame->canvas->SetDrawSink(&frame->tee);
+  ViewDrawTls().overlay_captures.push_back(frame);
+  Value result{};
+  result.i = 1;
+  return result;
+}
+
+Value ViewEndViewOverlayDraw(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 3) return Value{};
+  if (args[1].i == 0) return Value{};
+  if (args[0].ref == nullptr) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  ViewDrawTlsState& tls = ViewDrawTls();
+  if (cx == nullptr || tls.overlay_captures.empty()) return Value{};
+  ViewOverlayDrawCapture* frame = tls.overlay_captures.back();
+  if (frame->view != self || frame->canvas != cx) return Value{};
+  tls.overlay_captures.pop_back();
+  frame->canvas->SetDrawSink(frame->previous);
+  if (args[2].i != 0) {
+    state.guest.view_overlay_draws[self] = frame->recorder.stream();
+  } else {
+    state.guest.view_overlay_draws.erase(self);
+  }
+  delete frame;
+  return Value{};
+}
+
+// ViewGroup.drawChild 包裹 child.draw：子视图绘制期间静音当前顶层 overlay
+// 捕获（父 ViewGroup.dispatchDraw 的捕获不应包含子视图输出）。
+Value ViewPushOverlaySuppress(VMState& state, VObject* self, const Value* args,
+                              size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  bool changed = false;
+  ViewDrawTlsState& tls = ViewDrawTls();
+  if (!tls.overlay_captures.empty()) {
+    ViewOverlayDrawCapture* top = tls.overlay_captures.back();
+    if (!top->tee.muted()) {
+      top->tee.SetMuted(true);
+      changed = true;
+    }
+  }
+  tls.overlay_suppress_pushed.push_back(changed);
+  return Value{};
+}
+
+Value ViewPopOverlaySuppress(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  bool changed = false;
+  ViewDrawTlsState& tls = ViewDrawTls();
+  if (!tls.overlay_suppress_pushed.empty()) {
+    changed = tls.overlay_suppress_pushed.back();
+    tls.overlay_suppress_pushed.pop_back();
+  }
+  if (changed && !tls.overlay_captures.empty()) {
+    tls.overlay_captures.back()->tee.SetMuted(false);
+  }
   return Value{};
 }
 
@@ -1700,6 +1888,15 @@ bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
     VField* part = FindInstanceField(value->klass, name);
     return part == nullptr ? 0.0f : GetFField(value, part->offset);
   };
+  auto read_shader_local_matrix = [&]() {
+    VField* lm = FindInstanceField(value->klass, "mLocalMatrix");
+    if (lm == nullptr) return;
+    VObject* matrix = reinterpret_cast<VObject*>(GetRefField(value, lm->offset));
+    if (matrix == nullptr) return;
+    if (MatrixRead6(matrix, shader->local_matrix)) {
+      shader->has_local_matrix = true;
+    }
+  };
   if (descriptor == "Landroid/graphics/LinearGradient;") {
     shader->type = dexvm::runtime::SkiaShaderSpec::Type::kLinear;
     shader->params[0] = read_float("x0");
@@ -1710,6 +1907,7 @@ bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
     if (ReadFloatArrayField(value, "positions", &positions)) {
       shader->positions = std::move(positions);
     }
+    read_shader_local_matrix();
   } else if (descriptor == "Landroid/graphics/RadialGradient;") {
     shader->type = dexvm::runtime::SkiaShaderSpec::Type::kRadial;
     shader->params[0] = read_float("centerX");
@@ -1719,6 +1917,7 @@ bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
     if (ReadFloatArrayField(value, "stops", &positions)) {
       shader->positions = std::move(positions);
     }
+    read_shader_local_matrix();
   } else if (descriptor == "Landroid/graphics/BitmapShader;") {
     shader->type = dexvm::runtime::SkiaShaderSpec::Type::kBitmap;
     VField* bitmap_field = FindInstanceField(value->klass, "mBitmap");
@@ -2421,6 +2620,45 @@ Value CanvasDrawLines(VMState& state, VObject* self, const Value* args, size_t n
   return Value{};
 }
 
+// 录制面（draw sink 在场、非 Canvas(Bitmap) 外置像素面）上的渐变矩形：
+// AOSP Paint(shader + xfermode) 语义直接进 draw 命令流，由宿主 Skia 用
+// Shader/PorterDuffXfermode 复现；无法表达的组合返回 false 走原光栅路径。
+bool TryRecordGradientRect(Canvas* cx, float l, float t, float r, float b,
+                           VObject* paint,
+                           const dexvm::runtime::SkiaShaderSpec& shader) {
+  if (cx == nullptr || cx->draw_sink() == nullptr ||
+      cx->has_external_pixels()) {
+    return false;
+  }
+  if (PaintStyleOrdinal(paint) != 0 || PaintStrokeWidth(paint) > 0.0f) {
+    return false;
+  }
+  int32_t gradient_type = 0;
+  if (shader.type == dexvm::runtime::SkiaShaderSpec::Type::kLinear) {
+    gradient_type = 1;
+  } else if (shader.type == dexvm::runtime::SkiaShaderSpec::Type::kRadial) {
+    gradient_type = 2;
+  } else {
+    return false;
+  }
+  if (shader.colors.empty()) return false;
+  std::vector<float> positions = shader.positions;
+  if (positions.size() != shader.colors.size()) {
+    positions.resize(shader.colors.size());
+    const int32_t n = static_cast<int32_t>(shader.colors.size());
+    for (int32_t i = 0; i < n; ++i) {
+      positions[static_cast<size_t>(i)] =
+          n > 1 ? static_cast<float>(i) / static_cast<float>(n - 1) : 0.0f;
+    }
+  }
+  cx->draw_sink()->OnFillRectGradient(
+      l, t, r, b, gradient_type, shader.params, shader.colors.data(),
+      positions.data(), static_cast<int32_t>(shader.colors.size()),
+      shader.tile_mode, shader.local_matrix, shader.has_local_matrix,
+      shader.blend_mode);
+  return true;
+}
+
 Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Canvas* cx = UnwrapCanvas(state, self);
@@ -2433,6 +2671,10 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
   dexvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) ||
       PaintStyleOrdinal(paint) != 0 || PaintStrokeWidth(paint) > 0.0f) {
+    if (TryRecordGradientRect(cx, args[0].f, args[1].f, args[2].f, args[3].f,
+                              paint, shader)) {
+      return Value{};
+    }
     RasterizePathCommands(
         cx, RectPathCommands(args[0].f, args[1].f, args[2].f, args[3].f),
         0, paint, shader);
@@ -2459,15 +2701,21 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
                             PaintStrokeWidth(paint) > 0.0f;
   if (RectReadI(reinterpret_cast<VObject*>(args[0].ref), ir)) {
     if (complexPaint) {
-      RasterizePathCommands(cx, RectPathCommands(ir[0], ir[1], ir[2], ir[3]),
-                            0, paint, shader);
+      if (!TryRecordGradientRect(cx, ir[0], ir[1], ir[2], ir[3], paint,
+                                 shader)) {
+        RasterizePathCommands(cx, RectPathCommands(ir[0], ir[1], ir[2], ir[3]),
+                              0, paint, shader);
+      }
     } else {
       cx->FillRect(ir[0], ir[1], ir[2], ir[3], PaintColor(paint));
     }
   } else if (RectReadF(reinterpret_cast<VObject*>(args[0].ref), fr)) {
     if (complexPaint) {
-      RasterizePathCommands(cx, RectPathCommands(fr[0], fr[1], fr[2], fr[3]),
-                            0, paint, shader);
+      if (!TryRecordGradientRect(cx, fr[0], fr[1], fr[2], fr[3], paint,
+                                 shader)) {
+        RasterizePathCommands(cx, RectPathCommands(fr[0], fr[1], fr[2], fr[3]),
+                              0, paint, shader);
+      }
     } else {
       cx->FillRectF(fr[0], fr[1], fr[2], fr[3], PaintColor(paint));
     }
@@ -3096,6 +3344,11 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                ViewBeginViewDraw);
   AddIntrinsic(view, "endViewDraw", {"Landroid/graphics/Canvas;", "Z", "Z"}, "V",
                kAccPrivate, ViewEndViewDraw);
+  AddIntrinsic(view, "beginViewOverlayDraw", {"Landroid/graphics/Canvas;"}, "Z",
+               kAccPrivate, ViewBeginViewOverlayDraw);
+  AddIntrinsic(view, "endViewOverlayDraw",
+               {"Landroid/graphics/Canvas;", "Z", "Z"}, "V", kAccPrivate,
+               ViewEndViewOverlayDraw);
   AddIntrinsic(view, "nativePushViewport",
                {"Landroid/graphics/Canvas;", "I", "I"}, "V", kAccPrivate,
                ViewPushViewport);
@@ -3249,6 +3502,12 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view_group, "getClipChildren", {}, "Z", kAccPublic,
                ViewGroupGetClipChildren);
   // AOSP ViewGroup 钩子默认空实现（addView 时 CallVirtual 派发覆写）
+  AddIntrinsic(view_group, "nativePushOverlaySuppress",
+               {"Landroid/graphics/Canvas;"}, "V", kAccPrivate,
+               ViewPushOverlaySuppress);
+  AddIntrinsic(view_group, "nativePopOverlaySuppress",
+               {"Landroid/graphics/Canvas;"}, "V", kAccPrivate,
+               ViewPopOverlaySuppress);
   AddIntrinsic(view_group, "onViewAdded", {"Landroid/view/View;"}, "V", kAccPublic, NoOp);
   AddIntrinsic(view_group, "onViewRemoved", {"Landroid/view/View;"}, "V", kAccPublic, NoOp);
 
@@ -3450,6 +3709,113 @@ void LogTraversalFailure(VMState& state, const char* stage) {
 }
 }  // namespace
 
+namespace {
+
+struct GuestDrawCaptureSite {
+  VObject* view = nullptr;
+  int32_t origin_x = 0;
+  int32_t origin_y = 0;
+};
+
+// AOSP 显示列表（RenderNode / RecordingCanvas）语义的通用绘制路径：
+// 每个 View 的 onDraw / dispatchDraw 只在自身 invalidate、布局变化或新进入
+// 可视树时重新录制；未失效的子树复用上一次录制的命令流（view_draws /
+// view_overlay_draws 跨帧保留），不再每帧重跑整棵视图树的 Java draw()。
+// 坐标系与 ViewGroup.drawChild 一致：child 原点 = 父原点 - 父滚动 + child.mLeft/mTop。
+void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
+                           std::vector<GuestDrawCaptureSite>* sites,
+                           std::set<VObject*>* visible_views) {
+  if (view == nullptr || view->klass == nullptr) return;
+  if (ViewI(view, "mVisibility") != 0) return;  // INVISIBLE / GONE 不绘制
+  visible_views->insert(view);
+  if (GuestViewOwnsCanvasDraw(view) || GuestViewOwnsCanvasDispatchDraw(view)) {
+    sites->push_back(GuestDrawCaptureSite{view, ox, oy});
+  }
+  VField* children_field = FindInstanceField(view->klass, "mChildren");
+  if (children_field == nullptr) return;
+  VArray* children = reinterpret_cast<VArray*>(GetRefField(view, children_field->offset));
+  if (children == nullptr) return;
+  const int32_t scroll_x = ViewI(view, "mScrollX");
+  const int32_t scroll_y = ViewI(view, "mScrollY");
+  for (int32_t i = 0; i < children->length; i++) {
+    ObjHeader* ref = nullptr;
+    std::memcpy(&ref, children->data() + static_cast<size_t>(i) * 8, sizeof(ref));
+    if (ref == nullptr) continue;
+    VObject* child = reinterpret_cast<VObject*>(ref);
+    const int32_t cx = ox - scroll_x + ViewI(child, "mLeft");
+    const int32_t cy = oy - scroll_y + ViewI(child, "mTop");
+    CollectGuestDrawSites(child, cx, cy, sites, visible_views);
+  }
+}
+
+bool SelectiveGuestDraw(VMState& state, VObject* content, Canvas* canvas,
+                        bool force_all) {
+  std::vector<GuestDrawCaptureSite> sites;
+  std::set<VObject*> visible_views;
+  CollectGuestDrawSites(content, 0, 0, &sites, &visible_views);
+  // 已不在可视树上的视图：丢弃陈旧录制（detach 的 View 不再持有显示列表）。
+  for (auto it = state.guest.view_draws.begin(); it != state.guest.view_draws.end();) {
+    if (visible_views.count(it->first) == 0) it = state.guest.view_draws.erase(it);
+    else ++it;
+  }
+  for (auto it = state.guest.view_overlay_draws.begin();
+       it != state.guest.view_overlay_draws.end();) {
+    if (visible_views.count(it->first) == 0) it = state.guest.view_overlay_draws.erase(it);
+    else ++it;
+  }
+  for (auto it = state.guest.draw_capture_dirty.begin();
+       it != state.guest.draw_capture_dirty.end();) {
+    if (visible_views.count(*it) == 0) it = state.guest.draw_capture_dirty.erase(it);
+    else ++it;
+  }
+  VObject* cx = WrapCanvas(state, canvas);
+  if (cx == nullptr) return false;
+  int captured_count = 0;
+  const auto cap_t0 = std::chrono::steady_clock::now();
+  for (const GuestDrawCaptureSite& site : sites) {
+    const bool dirty = force_all || state.guest.draw_capture_dirty.count(site.view) != 0;
+    if (!dirty) continue;
+    const auto site_t0 = std::chrono::steady_clock::now();
+    const int32_t save = canvas->Save();
+    if (site.origin_x != 0 || site.origin_y != 0) {
+      canvas->Translate(site.origin_x, site.origin_y);
+    }
+    Value darg{};
+    darg.ref = cx;
+    const bool ok = CallVirtual(state, site.view, "draw", {"Landroid/graphics/Canvas;"}, "V",
+                                &darg, 1, nullptr);
+    canvas->RestoreToCount(save);
+    const long long site_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - site_t0)
+                                  .count();
+    if (site_ms >= 6) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmDrawSite", "%s %lldms w=%d h=%d origin=(%d,%d)",
+                          site.view->klass != nullptr ? site.view->klass->descriptor.c_str() : "?",
+                          site_ms, ViewI(site.view, "mRight") - ViewI(site.view, "mLeft"),
+                          ViewI(site.view, "mBottom") - ViewI(site.view, "mTop"),
+                          site.origin_x, site.origin_y);
+    }
+    if (!ok) {
+      LogTraversalFailure(state, "draw");
+      state.ClearException();
+      return false;
+    }
+    state.guest.draw_capture_dirty.erase(site.view);
+    captured_count++;
+  }
+  const long long cap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - cap_t0)
+                               .count();
+  if (cap_ms >= 15) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmDraw",
+                        "sites=%zu captured=%d capture=%lldms force=%d",
+                        sites.size(), captured_count, cap_ms, (int)force_all);
+  }
+  return true;
+}
+
+}  // namespace
+
 bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int32_t height,
                        bool do_layout) {
   // setContentView 未调用（无 content view）：不产出绘制面（负例）。
@@ -3484,18 +3850,14 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     trav_t2 = std::chrono::steady_clock::now();
   }
   ResetViewDrawCaptures();
-  state.guest.view_draws.clear();
   Canvas canvas(width, height);
   canvas.BeginFrame();  // 缝A：帧起点（命令流清零）
-  VObject* cx = WrapCanvas(state, &canvas);
-  if (cx == nullptr) return false;
-  Value darg{};
-  darg.ref = cx;
   const auto trav_d0 = std::chrono::steady_clock::now();
-  if (!CallVirtual(state, content_view, "draw", {"Landroid/graphics/Canvas;"}, "V", &darg, 1,
-                   nullptr)) {
-    LogTraversalFailure(state, "draw");
-    state.ClearException();
+  // 显示列表缓存：只重录被 invalidate 的 app-owned 自绘视图；布局帧（do_layout）
+  // 全量重录，保证位置/尺寸变化后的录制一致。
+  // 只重录被 invalidate / 尺寸变化 / 新进入可视树的 app-owned 自绘视图；
+  // 布局位置变化（scroll/offsetTopAndBottom）不触发重录（AOSP RenderNode 语义）。
+  if (!SelectiveGuestDraw(state, content_view, &canvas, /*force_all=*/false)) {
     return false;
   }
   const auto trav_t3 = std::chrono::steady_clock::now();

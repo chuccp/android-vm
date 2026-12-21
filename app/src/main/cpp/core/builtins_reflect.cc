@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <android/log.h>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -1399,6 +1400,13 @@ bool MarshalReflectArgs(VMState &state, VMethod *m, VArray *argv,
         return false;
     }
     full->push_back(pv);
+    if (m->name == "nativeSetOsmssFunctionBridge") {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+                          "MarshalReflect %s arg[%zu] type=%s obj=%s l=%lld hex=0x%llx",
+                          m->name.c_str(), i, pt.c_str(),
+                          (a && a->klass) ? a->klass->descriptor.c_str() : "null",
+                          (long long)pv.l, (unsigned long long)pv.l);
+    }
   }
   return true;
 }
@@ -1421,6 +1429,53 @@ Value AOAIsAccessible(VMState &state, VObject *self, const Value *args,
   Value r{};
   r.i = MirrorAccessible(self) ? 1 : 0;
   return r;
+}
+Value ITEGetTargetException(VMState &state, VObject *self, const Value *args,
+                            size_t n, bool *ok) {
+  (void)state; (void)args; (void)n; (void)ok;
+  Value r{};
+  if (self == nullptr || self->klass == nullptr) return r;
+  VField *tf = FindInstField(self->klass, "target");
+  if (tf != nullptr) {
+    r.ref = reinterpret_cast<ObjHeader *>(
+        static_cast<uintptr_t>(MirrorGet(self, tf->offset)));
+  }
+  return r;
+}
+Value AOAIsAnnotationPresent(VMState &state, VObject *self, const Value *args,
+                             size_t n, bool *ok) {
+  (void)state; (void)self; (void)args; (void)n; (void)ok;
+  // VM 内建不登记注解元数据：无注解（AOSP AnnotatedElement 默认语义）。
+  Value r{};
+  r.i = 0;
+  return r;
+}
+Value AOAGetAnnotation(VMState &state, VObject *self, const Value *args,
+                       size_t n, bool *ok) {
+  (void)state; (void)self; (void)args; (void)n; (void)ok;
+  Value r{};
+  r.ref = nullptr;
+  return r;
+}
+Value AOAGetAnnotations(VMState &state, VObject *self, const Value *args,
+                        size_t n, bool *ok) {
+  (void)self; (void)args; (void)n;
+  Value r{};
+  VClass *ann = state.linker->FindClass("Ljava/lang/annotation/Annotation;");
+  VClass *arr_cls = ann != nullptr ? state.linker->FindArrayClass(ann) : nullptr;
+  if (arr_cls == nullptr) { r.ref = nullptr; return r; }
+  VArray *arr = state.linker->AllocArray(arr_cls, 0);
+  if (arr == nullptr) {
+    ThrowOOM(state, "getAnnotations");
+    *ok = false;
+    return r;
+  }
+  r.ref = arr;
+  return r;
+}
+Value AOAGetDeclaredAnnotations(VMState &state, VObject *self, const Value *args,
+                                size_t n, bool *ok) {
+  return AOAGetAnnotations(state, self, args, n, ok);
 }
 
 // ---- java.lang.reflect.Method / Constructor ----
@@ -1711,7 +1766,13 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
     s.ref = recv;
     full.push_back(s);
   }
-  if (!MarshalReflectArgs(state, m, argv, &full)) {
+  bool marshal_ok = MarshalReflectArgs(state, m, argv, &full);
+  if (m->name == "nativeSetOsmssFunctionBridge") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+        "Method.invoke %s marshal_ok=%d full_n=%zu pending=%d", m->name.c_str(),
+        marshal_ok ? 1 : 0, full.size(), state.HasPendingException() ? 1 : 0);
+  }
+  if (!marshal_ok) {
     *ok = false;
     return Value{};
   }
@@ -1725,7 +1786,13 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
       resolved = impl;
   }
   Value r{};
-  if (!InvokeMethod(state, resolved, full.data(), full.size(), &r)) {
+  bool inv_ok = InvokeMethod(state, resolved, full.data(), full.size(), &r);
+  if (m->name == "nativeSetOsmssFunctionBridge") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL",
+        "Method.invoke %s inv_ok=%d pending=%d", m->name.c_str(), inv_ok ? 1 : 0,
+        state.HasPendingException() ? 1 : 0);
+  }
+  if (!inv_ok) {
     ObjHeader *cause = state.pending_exception;
     state.ClearException();
     WrapInvocationTarget(state, cause);
@@ -2019,6 +2086,10 @@ bool FieldSlotPtr(VMState &state, VObject *self, VObject *recv, uint8_t **out,
     return false;
   }
   if (!MemberAccessible(state, self, f->access_flags, f->declaring)) {
+    if (f->name == "mActivityCallbacks" || f->name == "mIntent" ||
+        f->name == "mInfo" || f->name == "mReferrer" || f->name == "mState") {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "Field.access denied %s.%s flags=%x acc=%d", f->declaring->descriptor.c_str(), f->name.c_str(), f->access_flags, (int)MirrorAccessible(self));
+    }
     state.ThrowNew("Ljava/lang/IllegalAccessException;",
                    f->declaring->descriptor + "." + f->name);
     *ok = false;
@@ -2058,9 +2129,21 @@ Value FieldGet(VMState &state, VObject *self, const Value *args, size_t n,
   ObjHeader *recv = (n > 0) ? args[0].ref : nullptr;
   uint8_t *p = nullptr;
   char type = 'L';
-  if (!FieldSlotPtr(state, self, static_cast<VObject *>(recv), &p, &type, ok))
+  VField *dbg_f = MirrorField(self);
+  bool dbg = dbg_f != nullptr &&
+             (dbg_f->name == "mActivityCallbacks" || dbg_f->name == "mIntent" ||
+              dbg_f->name == "mInfo" || dbg_f->name == "mReferrer" ||
+              dbg_f->name == "mState");
+  if (!FieldSlotPtr(state, self, static_cast<VObject *>(recv), &p, &type, ok)) {
+    if (dbg) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "Field.get FAIL %s.%s ok=%d pending=%d", dbg_f->declaring->descriptor.c_str(), dbg_f->name.c_str(), (int)*ok, (int)state.HasPendingException());
+    }
     return Value{};
+  }
   Value raw = FieldReadSlot(p, type);
+  if (dbg) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "Field.get OK %s.%s type=%c ref=%p", dbg_f->declaring->descriptor.c_str(), dbg_f->name.c_str(), type, type == 'L' ? (void *)raw.ref : nullptr);
+  }
   ObjHeader *boxed = nullptr;
   if (!BoxValue(state, type, raw, &boxed)) {
     *ok = false;
@@ -2373,36 +2456,88 @@ bool SameParams(const VMethod &m, const std::vector<std::string> &params) {
 
 // getDeclaredMethod 语义：本类 direct+virtual（含 private/static）按名+签名匹配
 } // namespace
+namespace {
+// Class.getMethod 语义：按类声明 → 直接超接口闭包 → 超类的顺序查找 public
+// 方法（JVMS 5.4.3.3 方法解析同序）。getDeclaredMethod 只在本类查找。
+VMethod *LookupPublicMethodRec(VClass *klass, const std::string &name,
+                               const std::vector<std::string> &params,
+                               std::set<VClass *> *visited) {
+  if (klass == nullptr || !visited->insert(klass).second)
+    return nullptr;
+  for (auto &m : klass->direct_methods) {
+    if (m.name == name && SameParams(m, params) &&
+        (m.access_flags & 0x1)) {
+      return &m;
+    }
+  }
+  for (auto &m : klass->virtual_methods) {
+    if (m.name == name && SameParams(m, params) &&
+        (m.access_flags & 0x1)) {
+      return &m;
+    }
+  }
+  for (VClass *iface : klass->interfaces) {
+    if (VMethod *m = LookupPublicMethodRec(iface, name, params, visited))
+      return m;
+  }
+  return LookupPublicMethodRec(klass->super_class, name, params, visited);
+}
+
+// Class.getField 语义：public 字段沿类链与超接口闭包解析（JVMS 5.4.3.2：
+// 本类声明 → 超接口递归 → 超类递归）。接口常量（如 SERVICE_NAME）必须能通过
+// 实现类的 Class.getField 取到。
+VField *LookupPublicFieldRec(VClass *klass, const std::string &name,
+                             std::set<VClass *> *visited) {
+  if (klass == nullptr || !visited->insert(klass).second)
+    return nullptr;
+  for (auto &f : klass->instance_fields) {
+    if (f.name == name && (f.access_flags & 0x1))
+      return &f;
+  }
+  for (auto &f : klass->static_fields) {
+    if (f.name == name && (f.access_flags & 0x1))
+      return &f;
+  }
+  for (VClass *iface : klass->interfaces) {
+    if (VField *f = LookupPublicFieldRec(iface, name, visited))
+      return f;
+  }
+  return LookupPublicFieldRec(klass->super_class, name, visited);
+}
+} // namespace
+
 VMethod *LookupDeclaredMethod(VClass *klass, const std::string &name,
                               const std::vector<std::string> &params,
                               bool public_only) {
-  for (VClass *k = klass; k != nullptr;
-       k = (public_only ? k->super_class : nullptr)) {
-    for (auto &m : k->direct_methods) {
-      if (m.name == name && SameParams(m, params) &&
-          (!public_only || (m.access_flags & 0x1))) {
+  if (public_only) {
+    std::set<VClass *> visited;
+    return LookupPublicMethodRec(klass, name, params, &visited);
+  }
+  if (klass != nullptr) {
+    for (auto &m : klass->direct_methods) {
+      if (m.name == name && SameParams(m, params))
         return &m;
-      }
     }
-    for (auto &m : k->virtual_methods) {
-      if (m.name == name && SameParams(m, params) &&
-          (!public_only || (m.access_flags & 0x1))) {
+    for (auto &m : klass->virtual_methods) {
+      if (m.name == name && SameParams(m, params))
         return &m;
-      }
     }
   }
   return nullptr;
 }
 
 VField *LookupField(VClass *klass, const std::string &name, bool public_only) {
-  for (VClass *k = klass; k != nullptr;
-       k = (public_only ? k->super_class : nullptr)) {
-    for (auto &f : k->instance_fields) {
-      if (f.name == name && (!public_only || (f.access_flags & 0x1)))
+  if (public_only) {
+    std::set<VClass *> visited;
+    return LookupPublicFieldRec(klass, name, &visited);
+  }
+  if (klass != nullptr) {
+    for (auto &f : klass->instance_fields) {
+      if (f.name == name)
         return &f;
     }
-    for (auto &f : k->static_fields) {
-      if (f.name == name && (!public_only || (f.access_flags & 0x1)))
+    for (auto &f : klass->static_fields) {
+      if (f.name == name)
         return &f;
     }
   }
@@ -2424,6 +2559,10 @@ Value ClsGetDeclaredMethodCommon(VMState &state, VObject *self,
     return Value{};
   }
   VMethod *m = LookupDeclaredMethod(k, name, ptypes, public_only);
+  if (name == "nativeSetOsmssFunctionBridge") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "getDeclaredMethod %s.%s found=%d",
+                        ClassName(k).c_str(), name.c_str(), m != nullptr ? 1 : 0);
+  }
   if (m == nullptr) {
     state.ThrowNew("Ljava/lang/NoSuchMethodException;",
                    ClassName(k) + "." + name);
@@ -2455,6 +2594,11 @@ Value ClsGetDeclaredFieldCommon(VMState &state, VObject *self,
   VClass *k = reinterpret_cast<VClass *>(self);
   std::string name = (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
   VField *f = LookupField(k, name, public_only);
+  if (name == "mActivityCallbacks" || name == "mIntent" || name == "mInfo" ||
+      name == "mReferrer" || name == "mState" || name == "mMessages" ||
+      name == "next") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "getDeclaredField %s.%s -> %s", ClassName(k).c_str(), name.c_str(), f ? "found" : "null");
+  }
   if (f == nullptr) {
     state.ThrowNew("Ljava/lang/NoSuchFieldException;",
                    ClassName(k) + "." + name);
@@ -2616,6 +2760,26 @@ Value ClsGetMethods(VMState &state, VObject *self, const Value *args, size_t n,
   return r;
 }
 
+namespace {
+void CollectPublicFields(VClass *k, std::vector<VField *> *out,
+                         std::set<std::string> *seen,
+                         std::set<VClass *> *visited) {
+  if (k == nullptr || !visited->insert(k).second)
+    return;
+  for (auto *list : {&k->instance_fields, &k->static_fields}) {
+    for (auto &f : *list) {
+      if ((f.access_flags & kAccPublic) == 0)
+        continue;
+      if (!seen->insert(f.name).second)
+        continue;
+      out->push_back(&f);
+    }
+  }
+  for (VClass *iface : k->interfaces)
+    CollectPublicFields(iface, out, seen, visited);
+  CollectPublicFields(k->super_class, out, seen, visited);
+}
+} // namespace
 Value ClsGetFields(VMState &state, VObject *self, const Value *args, size_t n,
                    bool *ok) {
   (void)args;
@@ -2623,17 +2787,8 @@ Value ClsGetFields(VMState &state, VObject *self, const Value *args, size_t n,
   VClass *k = reinterpret_cast<VClass *>(self);
   std::vector<VField *> fs;
   std::set<std::string> seen;
-  for (VClass *c = k; c != nullptr; c = c->super_class) {
-    for (auto *list : {&c->instance_fields, &c->static_fields}) {
-      for (auto &f : *list) {
-        if ((f.access_flags & kAccPublic) == 0)
-          continue;
-        if (!seen.insert(f.name).second)
-          continue;
-        fs.push_back(&f);
-      }
-    }
-  }
+  std::set<VClass *> visited;
+  CollectPublicFields(k, &fs, &seen, &visited);
   VClass *arr_class = state.linker->FindArrayClass(
       state.linker->FindClass("Ljava/lang/reflect/Field;"));
   VArray *arr =

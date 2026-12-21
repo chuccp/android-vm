@@ -89,7 +89,7 @@ using namespace object_access;
 
 namespace {
 VClass* AllocClass(ClassLinker* linker) {
-  void* mem = linker->heap()->Alloc(sizeof(VClass));
+  void* mem = linker->heap()->Alloc(sizeof(VClass), true);
   if (mem == nullptr) return nullptr;
   VClass* k = new (mem) VClass();
   k->status = ClassStatus::kInitialized;
@@ -512,6 +512,8 @@ void BindWellKnownNatives(VClass* klass) {
        {"Ljava/lang/Object;", "Landroid/view/View;", "I", "I", "I", "F", "Z"}, "V",
        VmDialogShow},
       {"Landroid/app/VmHostDialog;", "dismiss", {"Ljava/lang/Object;"}, "V", VmDialogDismiss},
+      {"Landroid/app/VmHostDialog;", "updateWindow", {"Ljava/lang/Object;", "I", "I", "I"}, "V",
+       VmDialogUpdateWindow},
       // android.widget.PopupMenu 的弹层缝（guest 的 PopupMenu 在 lib，弹层在宿主）。
       {"Landroid/widget/VmHostPopupMenu;", "showMenu",
        {"Ljava/lang/Object;", "Landroid/view/View;", "[Ljava/lang/String;"}, "V",
@@ -533,6 +535,9 @@ void BindWellKnownNatives(VClass* klass) {
       {"Landroid/view/VmHostWindowInsets;", "appliedCount", {"I"}, "I",
        WindowInsetsHostApplied},
       {"Ljava/lang/Float;", "floatToRawIntBits", {"F"}, "I", FloatFloatToRawIntBits},
+      // java.io.ObjectStreamClass native 面：类是否声明 <clinit>（序列化描述符）。
+      {"Ljava/io/ObjectStreamClass;", "hasStaticInitializer", {"Ljava/lang/Class;"}, "Z",
+       ObjectStreamClassHasStaticInitializer},
       {"Ljava/lang/Float;", "intBitsToFloat", {"I"}, "F", FloatIntBitsToFloat},
       {"Ljava/lang/Double;", "doubleToRawLongBits", {"D"}, "J", DoubleDoubleToRawLongBits},
       {"Ljava/lang/Double;", "longBitsToDouble", {"J"}, "D", DoubleLongBitsToDouble},
@@ -1947,6 +1952,8 @@ void RegisterBuiltins(ClassLinker* linker) {
                          "V", ctor, BDCLInit);
       AddIntrinsicMethod(bdcl, "findClass", {"Ljava/lang/String;"}, "Ljava/lang/Class;",
                          kAccProtected, CLFindClass);
+      AddIntrinsicMethod(bdcl, "findLibrary", {"Ljava/lang/String;"}, "Ljava/lang/String;",
+                         kAccPublic, BDCLFindLibrary);
     }
 
     // dalvik/system/DexPathList：PathClassLoader 反射可见的 dex 路径元数据
@@ -2125,6 +2132,10 @@ void RegisterBuiltins(ClassLinker* linker) {
       tf.is_static = false;
       ite->instance_fields.push_back(std::move(tf));
     }
+    if (ite != nullptr) {
+      AddIntrinsicMethod(ite, "getTargetException", {}, "Ljava/lang/Throwable;", pub,
+                         ITEGetTargetException);
+    }
 
     // -- java.lang.reflect 全套（镜像布局契约 guest_jni/reflection.cc：artX @0、
     //    declaringClass @8、accessible @16；docs 29：getDeclaredMethod/setAccessible）--
@@ -2139,6 +2150,10 @@ void RegisterBuiltins(ClassLinker* linker) {
     if (ao != nullptr) {
       AddIntrinsicMethod(ao, "setAccessible", {"Z"}, "V", pub, AOASetAccessible);
       AddIntrinsicMethod(ao, "isAccessible", {}, "Z", pub, AOAIsAccessible);
+      AddIntrinsicMethod(ao, "isAnnotationPresent", {"Ljava/lang/Class;"}, "Z", pub, AOAIsAnnotationPresent);
+      AddIntrinsicMethod(ao, "getAnnotation", {"Ljava/lang/Class;"}, "Ljava/lang/annotation/Annotation;", pub, AOAGetAnnotation);
+      AddIntrinsicMethod(ao, "getAnnotations", {}, "[Ljava/lang/annotation/Annotation;", pub, AOAGetAnnotations);
+      AddIntrinsicMethod(ao, "getDeclaredAnnotations", {}, "[Ljava/lang/annotation/Annotation;", pub, AOAGetDeclaredAnnotations);
     }
     auto add_mirror_fields = [](VClass* k) {
       if (k == nullptr) return;

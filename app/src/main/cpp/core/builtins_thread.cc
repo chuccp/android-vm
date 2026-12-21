@@ -129,6 +129,9 @@ struct VmThreadContext {
   std::thread::id host_id{};
   std::mutex mu;  // 本线程等待锁（配合 g_thread_mu 使用）
   std::condition_variable cv;
+  // 正在 Thread.join 等待本线程结束的上下文（g_thread_mu）。任意线程结束时
+  // 只定向唤醒它的 join 者，不再广播全部上下文。
+  std::vector<VmThreadContext*> joiners;
   ExecutionContext* exec_ctx = nullptr;
   std::atomic<bool> started{false};
   std::atomic<bool> completed{false};
@@ -164,10 +167,16 @@ struct SessionThreadState {
 };
 
 std::mutex g_thread_mu;
-thread_local VmThreadContext* g_current_ctx = nullptr;
+// 收敛到 GuestHotTls 单一 TLS 结构：本文件内沿用旧名（宏展开为热结构字段），
+// 热路径一次解析后可直接读多个字段。
+#define g_current_ctx \
+  (reinterpret_cast<VmThreadContext*>(dexvm::runtime::g_guest_hot_tls.current_ctx))
+inline void SetRawCurrentCtx(VmThreadContext* ctx) {
+  dexvm::runtime::g_guest_hot_tls.current_ctx = ctx;
+}
 
 void SetCurrentCtx(VmThreadContext* ctx) {
-  g_current_ctx = ctx;
+  SetRawCurrentCtx(ctx);
   scope::SetGuestThreadVMState(ctx != nullptr ? ctx->state : nullptr);
 }
 
@@ -182,7 +191,7 @@ std::mutex g_suspend_mu;
 std::condition_variable g_suspend_cv;
 // 仅记录通过 lazy 挂接（原生回调线程首次进入 Java）建立的上下文，
 // 原生 guest pthread carrier 退出时按它解除挂接，避免留下已退出线程的栈范围。
-thread_local void* g_lazy_attach_ctx = nullptr;
+#define g_lazy_attach_ctx (dexvm::runtime::g_guest_hot_tls.lazy_attach_ctx)
 
 std::atomic<uint64_t> g_generation_counter{0};
 std::atomic<bool> g_legacy_stop_requested{false};
@@ -353,14 +362,16 @@ int WaitCtxLocked(std::unique_lock<std::mutex>& ulock, VmThreadContext* me,
       cleanup();
       return 0;
     }
-    // 无期限等待也要能被取消：分片等待并复查取消标志。
-    auto slice_end = timed
-                         ? std::min(tp, std::chrono::steady_clock::now() +
-                                            std::chrono::milliseconds(20))
-                         : std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(20);
+    // 事件驱动等待：所有影响等待谓词的状态变更（interrupt/notify/unpark/
+    // monitor 授予/join 目标结束/suspend/stop/cancel）都在 g_thread_mu 下或
+    // 其后显式 notify 本上下文 cv，不需要分片轮询（轮询会让数百个阻塞线程
+    // 每 20ms 齐醒一次抢占 g_thread_mu，带来明显的调度与唤醒开销）。
     if (me != nullptr) {
-      me->cv.wait_until(ulock, slice_end);
+      if (timed) {
+        me->cv.wait_until(ulock, tp);
+      } else {
+        me->cv.wait(ulock);
+      }
     } else {
       ulock.unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -541,9 +552,10 @@ void FinishThreadCommon(VmThreadContext* ctx, bool notify_main) {
     ctx->completed.store(true, std::memory_order_release);
     ctx->interrupted.store(false, std::memory_order_release);
     ClearMonitorForThreadLocked(ctx);
-    for (VmThreadContext* other : g_all_ctxs) {
-      if (other != ctx) other->cv.notify_all();
+    for (VmThreadContext* joiner : ctx->joiners) {
+      if (joiner != nullptr) joiner->cv.notify_all();
     }
+    ctx->joiners.clear();
   }
   ctx->cv.notify_all();
   if (notify_main) {
@@ -841,7 +853,9 @@ void* MainThreadEntry(void* raw) {
         }
       }
       if (!any_live) break;
-      g_main_wait_cv.wait_for(lock, std::chrono::milliseconds(20));
+      // 线程结束（FinishThreadCommon/入口收尾）会 notify g_main_wait_cv；
+      // 保留较长的兜底超时以覆盖不带锁通知的 host_exited 竞态。
+      g_main_wait_cv.wait_for(lock, std::chrono::milliseconds(200));
     }
   }
   if (state.session_stop_requested.load(std::memory_order_acquire) ||
@@ -1263,12 +1277,17 @@ uint64_t CurrentGuestSessionGeneration() {
   return st != nullptr ? st->session_generation : 0;
 }
 bool GuestThreadContextMatches(VMState* state, ExecutionContext* ec) {
-  if (state == nullptr || ec == nullptr || g_current_ctx == nullptr) return false;
-  if (g_current_ctx->exec_ctx != ec) return false;
+  return GuestThreadContextMatchesCtx(state, ec, g_current_ctx);
+}
+
+bool GuestThreadContextMatchesCtx(VMState* state, ExecutionContext* ec,
+                                  void* current_ctx_handle) {
+  VmThreadContext* ctx = static_cast<VmThreadContext*>(current_ctx_handle);
+  if (state == nullptr || ec == nullptr || ctx == nullptr) return false;
+  if (ctx->exec_ctx != ec) return false;
   const uint64_t gen = state->session_generation;
-  return g_current_ctx->state == state && ec->state == state &&
-         g_current_ctx->session_generation == gen &&
-         ec->session_generation == gen;
+  return ctx->state == state && ec->state == state &&
+         ctx->session_generation == gen && ec->session_generation == gen;
 }
 void* VmThreadCurrentHandle() { return g_current_ctx; }
 
@@ -1410,7 +1429,7 @@ void* VmThreadAttachCurrentForGc(VMState* state) {
   ctx->exec_ctx->state = state;
   ctx->exec_ctx->session_generation = ctx->session_generation;
   InstallExecutionContext(ctx->exec_ctx);
-  g_current_ctx = ctx;
+  SetRawCurrentCtx(ctx);
   RecordStackBounds(ctx);
   return ctx;
 }
@@ -1431,7 +1450,7 @@ void VmThreadDetachCurrentForGc(void* handle) {
     ctx->exec_ctx = nullptr;
     ReleaseExecutionContext(ec);
   }
-  if (g_current_ctx == ctx) g_current_ctx = nullptr;
+  if (g_current_ctx == ctx) SetRawCurrentCtx(nullptr);
   ctx->stack_low.store(0, std::memory_order_release);
   ctx->stack_high.store(0, std::memory_order_release);
 }
@@ -1635,6 +1654,14 @@ void RequestGuestSessionStop() {
 void GuestSessionSuspend(VMState* state) {
   if (state == nullptr) return;
   state->session_suspended.store(true, std::memory_order_release);
+  // 唤醒正在阻塞原语中等待的本会话线程，让它们在 WaitCtxLocked 内观察到
+  // session_suspended 并进入挂起（事件驱动等待不再依赖 20ms 轮询）。
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    for (VmThreadContext* c : g_all_ctxs) {
+      if (c->state == state) c->cv.notify_all();
+    }
+  }
   // 等待本会话仍在解释器内执行的线程到达安全点/挂起点（有界等待）：正常
   // backedge/方法入口/事件循环会在毫秒级 park；阻塞在宿主原生 I/O 的线程
   // 不触碰会话 framework 全局态，可视为已离开 guest。
@@ -1854,9 +1881,13 @@ Value ThreadJoin(VMState& state, VObject* self, const Value* args, size_t n, boo
   }
   long long deadline = millis == 0 ? -1 : NowSteadyMs() + static_cast<long long>(millis);
   std::unique_lock<std::mutex> lock(g_thread_mu);
+  if (target->completed.load(std::memory_order_acquire)) return Value{};
+  target->joiners.push_back(me);
   me->wait_state.store(millis == 0 ? 2 : 3, std::memory_order_release);
   int res = WaitCtxLocked(lock, me, deadline, &PredCompleted, target);
   me->wait_state.store(0, std::memory_order_release);
+  auto& joiners = target->joiners;
+  joiners.erase(std::remove(joiners.begin(), joiners.end(), me), joiners.end());
   (void)res;
   lock.unlock();
   if (ThrowIfInterrupted(state, me, ok)) return Value{};

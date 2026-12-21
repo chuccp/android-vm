@@ -160,9 +160,18 @@ class Reader {
 };
 
 const PropValue* FindProp(const ViewNode& node, uint16_t key) {
-  for (const Prop& prop : node.props) {
-    if (prop.key == key) return &prop.value;
+  // props 已按 key 稳定排序（ViewSnapshotBuilder::Build）：二分查找首个匹配。
+  size_t lo = 0;
+  size_t hi = node.props.size();
+  while (lo < hi) {
+    const size_t mid = lo + ((hi - lo) >> 1);
+    if (node.props[mid].key < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
   }
+  if (lo < node.props.size() && node.props[lo].key == key) return &node.props[lo].value;
   return nullptr;
 }
 
@@ -398,6 +407,20 @@ void AddU32Property(render::SceneNode* node, render::ScenePropertyKey key,
   node->properties.push_back(std::move(property));
 }
 
+void AddResourceRefProperty(render::SceneNode* node,
+                            render::ScenePropertyKey key,
+                            uint32_t resource_id) {
+  render::SceneProperty property;
+  property.key = static_cast<uint16_t>(key);
+  property.type = render::ScenePropertyType::kResourceRef;
+  property.payload.resize(4);
+  property.payload[0] = static_cast<uint8_t>(resource_id);
+  property.payload[1] = static_cast<uint8_t>(resource_id >> 8);
+  property.payload[2] = static_cast<uint8_t>(resource_id >> 16);
+  property.payload[3] = static_cast<uint8_t>(resource_id >> 24);
+  node->properties.push_back(std::move(property));
+}
+
 void AddStringProperty(render::SceneNode* node, render::ScenePropertyKey key,
                        const std::string& value) {
   if (value.empty()) return;
@@ -560,12 +583,30 @@ bool ResourceEqual(const render::SceneResource& a,
 }
 
 uint64_t HashResourceBytes(const std::vector<uint8_t>& bytes) {
-  uint64_t hash = 1469598103934665603ull;
-  for (uint8_t byte : bytes) {
-    hash ^= byte;
-    hash *= 1099511628211ull;
+  // 8 字节字处理的内容哈希：只有内部等价/去重判别用途，不要求逐字节
+  // FNV（逐字节版本对每帧数百 KB 图片资源是显著热点）。
+  const uint8_t* p = bytes.data();
+  const size_t n = bytes.size();
+  uint64_t h = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(n) * 0xff51afd7ed558ccdull);
+  size_t i = 0;
+  while (i + 8 <= n) {
+    uint64_t w = 0;
+    std::memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 0xff51afd7ed558ccdull;
+    h = (h << 31) | (h >> 33);
+    i += 8;
   }
-  return hash;
+  if (i < n) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p + i, n - i);
+    h ^= tail;
+    h *= 0xc4ceb9fe1a85ec53ull;
+  }
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 29;
+  return h;
 }
 
 uint32_t ReadLe32(const std::vector<uint8_t>& bytes, size_t offset) {
@@ -970,6 +1011,23 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
             node.bounds[0], node.bounds[1], node.bounds[2], node.bounds[3]);
       }
     }
+    // AOSP TextView.onDraw：正文为空时绘制 hint 文案（hintTextColor 优先，
+    // 否则沿用正文色）；仅叶子 TextView，不作用于 ViewGroup。
+    if (node.text.empty() && !IsViewGroup(view)) {
+      if (const PropValue* hint = FindProp(view, kPropHint);
+          hint != nullptr && !hint->s.empty()) {
+        node.text = hint->s;
+        if (node.text_size <= 0.0f) {
+          node.text_size = FloatProp(view, kPropTextSize, 0.0f);
+        }
+        if (int32_t hint_color = IntProp(view, kPropTextColorHint, 0);
+            hint_color != 0) {
+          node.text_color = static_cast<uint32_t>(hint_color);
+        } else if (node.text_color == 0) {
+          node.text_color = ColorProp(view, kPropTextColor);
+        }
+      }
+    }
     if (plugin && node.text.empty()) {
       const PropValue* html = FindProp(view, kPropText);
       if (html != nullptr) node.text = html->s;
@@ -1032,6 +1090,19 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       resource.bytes = draw->bytes;
       FinalizeResource(&resource, frame.process_id);
       node.draw_resource_id = resource.resource_id;
+      frame.resources.push_back(std::move(resource));
+    }
+    const PropValue* overlay_draw = FindProp(view, kPropOverlayDraw);
+    if (overlay_draw != nullptr && !overlay_draw->bytes.empty() &&
+        next_resource_id < kSceneMaxResources) {
+      SceneResource resource;
+      resource.resource_id = next_resource_id++;
+      resource.generation = node.node_generation;
+      resource.kind = SceneResourceKind::kDrawStream;
+      resource.bytes = overlay_draw->bytes;
+      FinalizeResource(&resource, frame.process_id);
+      AddResourceRefProperty(&node, render::ScenePropertyKey::kOverlayDrawResource,
+                             resource.resource_id);
       frame.resources.push_back(std::move(resource));
     }
     const PropValue* background = FindProp(view, kPropBackgroundDrawable);
@@ -1281,7 +1352,8 @@ bool IsKnownPropertyKey(uint16_t key) {
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayToken)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintText)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintColor)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCustomFont);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCustomFont)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayDrawResource);
 }
 
 bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
@@ -1295,6 +1367,9 @@ bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
   if (key == static_cast<uint16_t>(Key::kHintText) ||
       key == static_cast<uint16_t>(Key::kCustomFont)) {
     return type == Type::kStringUtf8;
+  }
+  if (key == static_cast<uint16_t>(Key::kOverlayDrawResource)) {
+    return type == Type::kResourceRef;
   }
   return true;
 }

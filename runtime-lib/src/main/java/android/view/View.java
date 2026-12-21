@@ -571,6 +571,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // AOSP View.layout: 只有 bounds 变化或 PFLAG_LAYOUT_REQUIRED 才走
         // onLayout；measures 被 measure cache 跳过时这里也不会白跑子树布局。
         boolean changed = l != mLeft || t != mTop || r != mRight || b != mBottom;
+        final boolean sizeChanged = (r - l) != (mRight - mLeft) || (b - t) != (mBottom - mTop);
         if (changed || mLayoutRequired) {
             mLayoutRequired = false;
             mLeft = l;
@@ -578,6 +579,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             mRight = r;
             mBottom = b;
             mPrivateDirty = true;
+            if (sizeChanged) {
+                // AOSP View.setFrame/sizeChange：尺寸变化使该 View 的显示列表失效
+                // （onDraw 往往依赖宽高），位置变化则不需要重录。
+                try {
+                    VmContext.invalidateDisplayList(this);
+                } catch (Throwable ignored) {
+                }
+            }
             if (mBackground != null) mBackground.setBounds(0, 0, r - l, b - t);
             onLayout(changed, l, t, r, b);
             mLaidOut = true;
@@ -635,7 +644,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (offset != 0) {
             mLeft += offset;
             mRight += offset;
-            invalidate();
+            // AOSP View.offsetLeftAndRight：位置变化只需重新合成，不重录显示列表。
+            try {
+                VmContext.invalidateViewProperty(this);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -643,7 +656,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (offset != 0) {
             mTop += offset;
             mBottom += offset;
-            invalidate();
+            // AOSP View.offsetTopAndBottom：同上，轨迹只改 RenderNode 位置。
+            try {
+                VmContext.invalidateViewProperty(this);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -666,7 +683,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             } finally {
                 endViewDraw(canvas, captureDraw, drawOk);
             }
-            dispatchDraw(canvas);
+            boolean captureOverlay = beginViewOverlayDraw(canvas);
+            boolean overlayOk = false;
+            try {
+                dispatchDraw(canvas);
+                overlayOk = true;
+            } finally {
+                endViewOverlayDraw(canvas, captureOverlay, overlayOk);
+            }
             onDrawForeground(canvas);
             if (mOverlay != null) mOverlay.draw(canvas);
         } finally {
@@ -684,6 +708,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private native void nativeSetBackgroundResource(int resid);
     private native boolean beginViewDraw(Canvas canvas);
     private native void endViewDraw(Canvas canvas, boolean capture, boolean ok);
+    private native boolean beginViewOverlayDraw(Canvas canvas);
+    private native void endViewOverlayDraw(Canvas canvas, boolean capture, boolean ok);
     private native void nativePushViewport(Canvas canvas, int width, int height);
     private native void nativePopViewport(Canvas canvas);
 
@@ -1217,6 +1243,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean performClick() {
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
+        android.util.Log.d("DexVmClick", "performClick cls=" + getClass().getName() + " id=" + getId()
+                + " listener=" + (mOnClickListener == null ? "null" : mOnClickListener.getClass().getName()));
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
         return true;
@@ -1318,39 +1346,104 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean dispatchTouchEvent(MotionEvent event) {
         mUnbufferedDispatchRequested = false;
-        if (!mEnabled) return false;
-        if (mOnTouchListener != null && mOnTouchListener.onTouch(this, event)) return true;
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            if (isClickable()) setPressed(true);
-        } else if (action == MotionEvent.ACTION_UP) {
-            boolean clicked = isClickable() && performClick();
-            setPressed(false);
-            if (clicked) return true;
-        } else if (action == MotionEvent.ACTION_CANCEL) {
-            setPressed(false);
+        // AOSP View.dispatchTouchEvent：OnTouchListener 优先，否则交给 onTouchEvent。
+        boolean result = false;
+        if (mOnTouchListener != null && mEnabled && mOnTouchListener.onTouch(this, event)) {
+            result = true;
         }
-        return onTouchEvent(event);
+        if (!result && onTouchEvent(event)) {
+            result = true;
+        }
+        return result;
+    }
+
+    /** AOSP View.mPrivateFlags PFLAG_CANCEL_NEXT_UP_EVENT（ViewGroup 取消子目标时使用）。 */
+    boolean mCancelNextUpEvent;
+
+    /** AOSP View.mTouchSlop 懒初始化（ViewConfiguration.getScaledTouchSlop）。 */
+    private int mTouchSlop = -1;
+
+    private int touchSlop() {
+        if (mTouchSlop < 0) {
+            ViewConfiguration vc = ViewConfiguration.get(getContext());
+            mTouchSlop = vc != null ? vc.getScaledTouchSlop() : 8;
+            if (mTouchSlop <= 0) mTouchSlop = 8;
+        }
+        return mTouchSlop;
+    }
+
+    /** AOSP View.pointInView：本地坐标是否落在本视图边界（含 slop 容差）内。 */
+    public boolean pointInView(float localX, float localY) {
+        return pointInView(localX, localY, 0f);
+    }
+
+    private boolean pointInView(float localX, float localY, float slop) {
+        return localX >= -slop && localY >= -slop
+                && localX < ((mRight - mLeft) + slop)
+                && localY < ((mBottom - mTop) + slop);
     }
 
     public boolean onTouchEvent(MotionEvent event) {
-        int action = event.getActionMasked();
-        boolean touchable = isClickable() || isLongClickable() || isContextClickable();
-        if (!touchable) return false;
-        if (action == MotionEvent.ACTION_DOWN) {
-            setPressed(true);
-            return true;
+        // AOSP View.onTouchEvent 简版：pressed 状态机 + touch slop + UP 在界内才点击。
+        final boolean clickable = isClickable();
+        final boolean longClickable = isLongClickable();
+        final boolean contextClickable = isContextClickable();
+        if (!clickable && !longClickable && !contextClickable) {
+            return false;
         }
-        if (action == MotionEvent.ACTION_UP) {
-            setPressed(false);
-            if (isClickable()) performClick();
-            return true;
+        final int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
+            android.util.Log.d("DexVmTchV", action + " " + getClass().getName()
+                    + " @" + ((int) event.getX()) + "," + ((int) event.getY())
+                    + " click=" + clickable + " enabled=" + mEnabled + " pressed=" + mPressed);
         }
-        if (action == MotionEvent.ACTION_CANCEL) {
-            setPressed(false);
+        if (!mEnabled) {
+            // AOSP：禁用视图吞掉事件但不产生点击。
+            return clickable || longClickable || contextClickable;
+        }
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: {
+                mHasPerformedLongPress = false;
+                mCancelNextUpEvent = false;
+                setPressed(true);
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (mPressed) {
+                    final float x = event.getX();
+                    final float y = event.getY();
+                    if (!pointInView(x, y, touchSlop())) {
+                        // 移出视图（含 touch slop）→ 取消按下态（AOSP removeLongPressCallback + setPressed(false)）
+                        setPressed(false);
+                    }
+                }
+                break;
+            }
+            case MotionEvent.ACTION_UP: {
+                final boolean wasPressed = mPressed;
+                boolean clickHandled = false;
+                if (wasPressed && !mHasPerformedLongPress && !mCancelNextUpEvent) {
+                    if (clickable) {
+                        clickHandled = performClick();
+                    }
+                }
+                mCancelNextUpEvent = false;
+                setPressed(false);
+                // 无论 click 是否消费，AOSP 对可点击视图的 UP 都返回 true（消费序列）
+                return clickHandled || clickable || longClickable || contextClickable;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                setPressed(false);
+                mCancelNextUpEvent = false;
+                break;
+            }
+            default:
+                break;
         }
         return true;
     }
+
+    boolean mHasPerformedLongPress;
 
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (mOnKeyListener != null && mOnKeyListener.onKey(this, event.getKeyCode(), event)) {
@@ -1688,6 +1781,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         mSelected = selected;
         dispatchSetSelected(selected);
         refreshDrawableState();
+        invalidate();
     }
     public boolean isSelected() { return mSelected; }
     public void setActivated(boolean activated) {
@@ -1695,6 +1789,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         mActivated = activated;
         dispatchSetActivated(activated);
         refreshDrawableState();
+        invalidate();
     }
     public boolean isActivated() { return mActivated; }
 
@@ -1898,14 +1993,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void refreshDrawableState() {
+        boolean changed = false;
         if (mBackground != null && mBackground.isStateful()) {
-            mBackground.setState(getDrawableState());
+            changed |= mBackground.setState(getDrawableState());
             syncBackgroundColorFromDrawable();
         }
         if (mForeground != null && mForeground.isStateful()) {
-            mForeground.setState(getDrawableState());
+            changed |= mForeground.setState(getDrawableState());
         }
         drawableStateChanged();
+        if (changed) invalidate();
     }
 
     public final int[] getDrawableState() {

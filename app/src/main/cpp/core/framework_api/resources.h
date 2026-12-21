@@ -38,6 +38,7 @@ Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, b
 Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+void NotifyGuestLocaleFromConfiguration(VMState& state, VObject* cfg);
 Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetResourcePackageName(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);

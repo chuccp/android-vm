@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "core/class_linker.h"
+#include "diagnostics/device_exam/device_exam_api.h"
 #include "hostbridge/host_values.h"
 #include "bridge/ui_bridge_input.h"
 #include "core/builtins.h"
@@ -426,7 +427,7 @@ constexpr uint32_t kAccInterface = 0x200;
 constexpr uint32_t kAccAbstract = 0x400;
 
 VClass* AllocClass(ClassLinker* linker) {
-  void* mem = linker->heap()->Alloc(sizeof(VClass));
+  void* mem = linker->heap()->Alloc(sizeof(VClass), true);
   if (mem == nullptr) return nullptr;
   VClass* k = new (mem) VClass();
   k->status = ClassStatus::kInitialized;
@@ -1110,25 +1111,68 @@ struct ServiceComponent {
 
 bool ResolveServiceComponent(VMState& state, VObject* intent, ServiceComponent* component) {
   if (intent == nullptr) return false;
+  VObject* component_name = nullptr;
+  std::string class_string;
   Value name{};
-  if (!CallVirtual(state, intent, "getComponent", {}, "Landroid/content/ComponentName;", nullptr,
-                   0, &name) ||
-      name.ref == nullptr) {
-    return false;
+  if (CallVirtual(state, intent, "getComponent", {}, "Landroid/content/ComponentName;", nullptr,
+                  0, &name) &&
+      name.ref != nullptr) {
+    Value class_name{};
+    if (!CallVirtual(state, static_cast<VObject*>(name.ref), "getClassName", {},
+                     "Ljava/lang/String;", nullptr, 0, &class_name) ||
+        class_name.ref == nullptr) {
+      return false;
+    }
+    class_string = Mutf8Arg(class_name);
+    component_name = static_cast<VObject*>(name.ref);
+  } else {
+    // AOSP bindService/startService 隐式 Intent：经 PackageManager 服务解析
+    //（manifest <service><intent-filter> action/category/data/package 匹配）。
+    std::string package_name;
+    if (!dexvm::diagnostics::ResolveServiceComponentInfo(
+            state, reinterpret_cast<ObjHeader*>(intent), &package_name, &class_string) ||
+        class_string.empty() || package_name.empty()) {
+      return false;
+    }
+    VClass* comp_cls = state.linker->FindClass("Landroid/content/ComponentName;");
+    if (comp_cls == nullptr) return false;
+    state.linker->InitializeClass(comp_cls, &state);
+    if (state.pending_exception != nullptr) {
+      state.ClearException();
+      return false;
+    }
+    VMethod* ctor = nullptr;
+    for (VMethod& method : comp_cls->direct_methods) {
+      if (method.name == "<init>" && method.param_types.size() == 2 &&
+          method.param_types[0] == "Ljava/lang/String;" &&
+          method.param_types[1] == "Ljava/lang/String;") {
+        ctor = &method;
+        break;
+      }
+    }
+    if (ctor == nullptr) return false;
+    component_name = state.linker->AllocObject(comp_cls);
+    if (component_name == nullptr) return false;
+    auto make_string = [&](const std::string& text) {
+      std::u16string utf16(text.begin(), text.end());
+      return reinterpret_cast<ObjHeader*>(state.linker->AllocString(utf16));
+    };
+    Value ctor_args[3];
+    ctor_args[0].ref = component_name;
+    ctor_args[1].ref = make_string(package_name);
+    ctor_args[2].ref = make_string(class_string);
+    Value ignored{};
+    if (!InvokeMethod(state, ctor, ctor_args, 3, &ignored)) {
+      state.ClearException();
+      return false;
+    }
   }
-  Value class_name{};
-  if (!CallVirtual(state, static_cast<VObject*>(name.ref), "getClassName", {},
-                   "Ljava/lang/String;", nullptr, 0, &class_name) ||
-      class_name.ref == nullptr) {
-    return false;
-  }
-  std::string class_string = Mutf8Arg(class_name);
   if (class_string.empty()) return false;
   std::string descriptor = "L";
   for (char c : class_string) descriptor.push_back(c == '.' ? '/' : c);
   descriptor.push_back(';');
   component->intent = intent;
-  component->name = static_cast<VObject*>(name.ref);
+  component->name = component_name;
   component->class_name = std::move(class_string);
   component->descriptor = std::move(descriptor);
   return true;
@@ -1937,7 +1981,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(log, "e", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogE);
     AddIntrinsicMethod(log, "v", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogV);
     AddIntrinsicMethod(log, "println", {"I", "Ljava/lang/String;", "Ljava/lang/String;"}, "I",
-                       stat, LogI);
+                       stat, LogPrintln);
     AddIntrinsicMethod(log, "getStackTraceString", {"Ljava/lang/Throwable;"},
                        "Ljava/lang/String;", stat, LogGetStackTraceString);
   }
@@ -3767,6 +3811,10 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        CtxGetPackageManager);
     AddIntrinsicMethod(ctx, "getApplicationInfo", {}, "Landroid/content/pm/ApplicationInfo;", pub,
                        CtxGetApplicationInfo);
+    AddIntrinsicMethod(ctx, "getPackageCodePath", {}, "Ljava/lang/String;", pub,
+                       CtxGetPackageCodePath);
+    AddIntrinsicMethod(ctx, "getPackageResourcePath", {}, "Ljava/lang/String;", pub,
+                       CtxGetPackageCodePath);
     // ContentResolver 面（§31.7 B 档：CRUD 路由钩子单例，AOSP ContextImpl.mResolver）
     AddIntrinsicMethod(ctx, "getContentResolver", {}, "Landroid/content/ContentResolver;", pub,
                        CtxGetContentResolver);
@@ -3792,6 +3840,12 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx_wrapper, "<init>", {"Landroid/content/Context;"}, "V", ctor, CWInitBase);
     AddIntrinsicMethod(ctx_wrapper, "attachBaseContext", {"Landroid/content/Context;"}, "V",
                        kAccProtected, CWAttachBaseContext);
+    // AOSP ContextWrapper 将包路径查询委派给 mBase；此处统一投影当前 app
+    // 的 guest APK 路径，避免落回 api_stubs 的 ReturnNull 桩。
+    AddIntrinsicMethod(ctx_wrapper, "getPackageCodePath", {}, "Ljava/lang/String;", pub,
+                       CtxGetPackageCodePath);
+    AddIntrinsicMethod(ctx_wrapper, "getPackageResourcePath", {}, "Ljava/lang/String;", pub,
+                       CtxGetPackageCodePath);
     // ContextWrapper.startActivity(s)：AOSP 委派 mBase；VM 统一落到 AMS 启动语义，
     // 避免 Application/ContextThemeWrapper 命中 NoOp 桩（如 LarkContext.getApplication()
     // 作为非 Activity Context 调 startActivity 静默丢弃登录 Intent）。
@@ -4752,8 +4806,15 @@ bool IsDefaultReturnIntrinsic(IntrinsicFn fn) {
 void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
                                    const std::string& apk_path,
                                    const std::string& native_lib_dir) {
-  (void)native_lib_dir;
   if (loader == nullptr || state.linker == nullptr) return;
+  // AOSP BaseDexClassLoader 构造：DexPathList 保存 nativeLibraryDirectories，
+  // ClassLoader.findLibrary 从这些目录解析映射名。保持 VM 的 LoaderState 同步，
+  // 否则 SecurityGuard 等按标准路径调用 getMethod("findLibrary") 会拿到 null。
+  if (!native_lib_dir.empty()) {
+    if (classpath::LoaderState* st = state.linker->loaders().Lookup(loader)) {
+      if (st->native_library_path.empty()) st->native_library_path = native_lib_dir;
+    }
+  }
   VClass* dpl_cls = state.linker->FindClass("Ldalvik/system/DexPathList;");
   if (dpl_cls == nullptr) return;
   VObject* dpl = state.linker->AllocObject(dpl_cls);

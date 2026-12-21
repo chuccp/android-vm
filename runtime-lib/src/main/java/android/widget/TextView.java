@@ -432,15 +432,30 @@ public class TextView extends View {
         invalidate();
     }
 
-    /** AOSP TextView.setTextColor(ColorStateList)：保存状态配色并取缺省色。 */
+    /** AOSP TextView.setTextColor(ColorStateList)：保存状态配色并取当前状态色。 */
     public void setTextColor(android.content.res.ColorStateList colors) {
         mTextColorStateList = colors;
         if (colors != null) {
-            mTextColor = colors.getDefaultColor();
+            mTextColor = colors.getColorForState(getDrawableState(), colors.getDefaultColor());
         } else {
             mTextColor = 0xFF717272;
         }
         invalidate();
+    }
+
+    // AOSP TextView.drawableStateChanged：selected/enabled 等状态变化后按状态配色表
+    // 重取文字颜色（底部导航选中项加深等 selector 文本色）。
+    @Override
+    protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        if (mTextColorStateList != null) {
+            int color = mTextColorStateList.getColorForState(
+                    getDrawableState(), mTextColorStateList.getDefaultColor());
+            if (color != mTextColor) {
+                mTextColor = color;
+                invalidate();
+            }
+        }
     }
 
     public android.content.res.ColorStateList getTextColors() {
@@ -501,6 +516,47 @@ public class TextView extends View {
 
     public int getMinLines() {
         return mMinLines;
+    }
+
+    /** AOSP TextView 的 ems 约束（setMaxEms/getMaxEms/setMinEms/getMinEms）。 */
+    private int mMaxEms = -1;
+    private int mMinEms = -1;
+    /** AOSP TextView 字距（setLetterSpacing/getLetterSpacing，单位 em）。 */
+    private float mLetterSpacing = 0f;
+
+    public void setMaxEms(int maxEms) {
+        if (mMaxEms != maxEms) {
+            mMaxEms = maxEms;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public int getMaxEms() {
+        return mMaxEms;
+    }
+
+    public void setMinEms(int minEms) {
+        if (mMinEms != minEms) {
+            mMinEms = minEms;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public int getMinEms() {
+        return mMinEms;
+    }
+
+    public void setLetterSpacing(float letterSpacing) {
+        if (mLetterSpacing != letterSpacing) {
+            mLetterSpacing = letterSpacing;
+            invalidate();
+        }
+    }
+
+    public float getLetterSpacing() {
+        return mLetterSpacing;
     }
 
     public void setSingleLine() {
@@ -649,28 +705,45 @@ public class TextView extends View {
         return mTextPaint;
     }
 
+    /** AOSP TextView.getPaintFlags()/setPaintFlags()：转发到底层 TextPaint。 */
+    public int getPaintFlags() {
+        return mTextPaint.getFlags();
+    }
+
+    public void setPaintFlags(int flags) {
+        if (mTextPaint.getFlags() != flags) {
+            mTextPaint.setFlags(flags);
+            invalidate();
+        }
+    }
+
     protected CharSequence mHint = "";
     private int mHintTextColor = 0;
 
     public void setHint(CharSequence hint) {
         mHint = hint == null ? "" : hint;
+        requestLayout();
+        invalidate();
     }
 
-    /** AOSP TextView.setHint(int)：按资源 ID 设置提示文案。 */
+    /** AOSP TextView.setHint(int)：按资源 ID 设置提示文案（走 View 所属 Context 的资源）。 */
     public void setHint(int resid) {
         if (resid != 0) {
-            // 资源解析需要 Context 的 Resources 面；在无 Context 的控件层保持
-            // 已有提示内容（AOSP 对 0 也等价于清空，这里只处理有效 ID）。
-            android.content.res.Resources res = android.content.res.Resources.getSystem();
+            android.content.res.Resources res = getResources();
+            if (res == null) res = android.content.res.Resources.getSystem();
             if (res != null) {
                 try {
                     setHint(res.getText(resid));
+                    return;
                 } catch (RuntimeException ignored) {
                 }
             }
+            mHint = "";
         } else {
             mHint = "";
         }
+        requestLayout();
+        invalidate();
     }
 
     /** AOSP @hide 布局性能提示；VM 视口/布局按统一路径执行，接收并忽略。 */
@@ -683,10 +756,12 @@ public class TextView extends View {
 
     public void setHintTextColor(int color) {
         mHintTextColor = color;
+        invalidate();
     }
 
     public void setHintTextColor(android.content.res.ColorStateList colors) {
         if (colors != null) mHintTextColor = colors.getDefaultColor();
+        invalidate();
     }
 
     public final int getHintTextColor() {
@@ -727,6 +802,30 @@ public class TextView extends View {
             return mOnEditorActionListener.onEditorAction(this, actionId, event);
         }
         return false;
+    }
+
+    /** AOSP TextView 输入类型（InputType.*）与 TransformationMethod 状态面。 */
+    private int mInputType;
+    private android.text.method.TransformationMethod mTransformationMethod;
+
+    public void setInputType(int type) {
+        mInputType = type;
+    }
+
+    public int getInputType() {
+        return mInputType;
+    }
+
+    public void setRawInputType(int type) {
+        mInputType = type;
+    }
+
+    public void setTransformationMethod(android.text.method.TransformationMethod method) {
+        mTransformationMethod = method;
+    }
+
+    public android.text.method.TransformationMethod getTransformationMethod() {
+        return mTransformationMethod;
     }
 
     public void setImeOptions(int imeOptions) {
@@ -846,6 +945,73 @@ public class TextView extends View {
 
     public int getCompoundDrawablePadding() {
         return mCompoundDrawablePadding;
+    }
+
+    // ---- AOSP TextView 内边距/总内边距语义 ----
+    // 供 TextView.onTouchEvent（点击链接/选择文本命中）及上层布局按文字可视
+    // 区域换算坐标；缺失时调用方会因 NoSuchMethodError 中断整个触摸/滚动链路。
+    public int getCompoundPaddingLeft() {
+        int padding = getPaddingLeft();
+        Drawable[] cds = mCompoundDrawables;
+        if (cds != null && cds[0] != null) {
+            padding += Math.max(0, cds[0].getIntrinsicWidth()) + mCompoundDrawablePadding;
+        }
+        return padding;
+    }
+
+    public int getCompoundPaddingRight() {
+        int padding = getPaddingRight();
+        Drawable[] cds = mCompoundDrawables;
+        if (cds != null && cds[2] != null) {
+            padding += Math.max(0, cds[2].getIntrinsicWidth()) + mCompoundDrawablePadding;
+        }
+        return padding;
+    }
+
+    public int getCompoundPaddingTop() {
+        int padding = getPaddingTop();
+        Drawable[] cds = mCompoundDrawables;
+        if (cds != null && cds[1] != null) {
+            padding += Math.max(0, cds[1].getIntrinsicHeight()) + mCompoundDrawablePadding;
+        }
+        return padding;
+    }
+
+    public int getCompoundPaddingBottom() {
+        int padding = getPaddingBottom();
+        Drawable[] cds = mCompoundDrawables;
+        if (cds != null && cds[3] != null) {
+            padding += Math.max(0, cds[3].getIntrinsicHeight()) + mCompoundDrawablePadding;
+        }
+        return padding;
+    }
+
+    public int getExtendedPaddingTop() {
+        return getCompoundPaddingTop();
+    }
+
+    public int getExtendedPaddingBottom() {
+        return getCompoundPaddingBottom();
+    }
+
+    private int getVerticalOffset(boolean forceNormal) {
+        return 0;
+    }
+
+    public int getTotalPaddingLeft() {
+        return getCompoundPaddingLeft();
+    }
+
+    public int getTotalPaddingRight() {
+        return getCompoundPaddingRight();
+    }
+
+    public int getTotalPaddingTop() {
+        return getExtendedPaddingTop() + getVerticalOffset(true);
+    }
+
+    public int getTotalPaddingBottom() {
+        return getExtendedPaddingBottom() + getVerticalOffset(false);
     }
 
     public enum BufferType {

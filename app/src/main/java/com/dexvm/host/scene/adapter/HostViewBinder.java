@@ -296,7 +296,6 @@ public final class HostViewBinder {
             }
         }
         boolean visible = geometry.isEffectivelyVisible(node);
-        if (visible && overlay.coveredByDialog(node)) visible = false;
         if (visible && editor.isBound(node.objectId)) visible = false;
         if (visible && clip != null && clip.isEmpty()) visible = false;
         if (clip != null) {

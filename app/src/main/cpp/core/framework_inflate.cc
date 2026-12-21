@@ -10,6 +10,7 @@
 // AXML 事件 -> guest View 属性映射（android:* 常用面）。@string/@color/
 // @dimen 经 ResourceSeam.lookup_value 解析（reference 链已由 session 收口）。
 // 不解释：style/theme（?attr/...）、drawable 资源、约束/相对布局规则。
+#include <chrono>
 #include <cmath>
 #include "core/diag_log.h"
 #include "core/exception.h"
@@ -93,6 +94,8 @@ const char* AttrNameById(uint32_t id) {
     case 0x01010034: return "textAppearance";
     case 0x010100ab: return "ellipsize";
     case 0x01010153: return "maxLines";
+    case 0x0101013f: return "minWidth";
+    case 0x01010140: return "minHeight";
     case 0x01010182: return "layout_toLeftOf";
     case 0x01010183: return "layout_toRightOf";
     case 0x01010184: return "layout_above";
@@ -1904,7 +1907,8 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           }
         } else if (name == "hint") {
           std::string s;
-          if (ResolveStringValue(ctx, attr, &s)) {
+          const bool rok = ResolveStringValue(ctx, attr, &s);
+          if (rok) {
             VString* hint = ctx.state.linker->AllocString(Utf8ToUtf16(s));
             if (hint != nullptr) {
               Value arg{};
@@ -1945,6 +1949,18 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else if (name == "fontFamily") {
           std::string family;
           if (ResolveStringValue(ctx, attr, &family)) SetViewFontFamily(ctx.state, view, family);
+        } else if (name == "minHeight") {
+          float px = 0;
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            SetIntFieldByName(view, "mMinimumHeight",
+                              static_cast<int32_t>(std::lround(px)));
+          }
+        } else if (name == "minWidth") {
+          float px = 0;
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            SetIntFieldByName(view, "mMinimumWidth",
+                              static_cast<int32_t>(std::lround(px)));
+          }
         } else if (name == "maxLines") {
           int32_t max_lines = ResolveIntValue(ctx, attr, 0);
           if (max_lines > 0) SetIntFieldByName(view, "mMaxLines", max_lines);
@@ -2416,6 +2432,7 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
     ctx.error = "inflate: resource seam not installed";
     return false;
   }
+  const auto t_inf0 = std::chrono::steady_clock::now();
   std::string entry_path;
   std::vector<uint8_t> bytes;
   std::string err;
@@ -2427,12 +2444,29 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
     }() + " failed: " + err;
     return false;
   }
+  const auto t_inf1 = std::chrono::steady_clock::now();
   std::vector<apk::XmlResEvent> events;
   if (!seam->parse_xml_events(bytes, &events, &err)) {
     ctx.error = "inflate: parse " + entry_path + " failed: " + err;
     return false;
   }
+  const auto t_inf2 = std::chrono::steady_clock::now();
   if (!InflateEvents(ctx, events, parent, lp_root, out_root, out_overrides)) return false;
+  const auto t_inf3 = std::chrono::steady_clock::now();
+  {
+    const long long total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   t_inf3 - t_inf0).count();
+    if (total_ms >= 60) {
+      auto ms = [](std::chrono::steady_clock::time_point a,
+                   std::chrono::steady_clock::time_point b) {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+      };
+      __android_log_print(ANDROID_LOG_INFO, "DexVmInflateSlow",
+          "res=0x%x total=%lldms open=%lld parse=%lld build=%lld events=%zu bytes=%zu",
+          layout_res_id, total_ms, ms(t_inf0, t_inf1), ms(t_inf1, t_inf2),
+          ms(t_inf2, t_inf3), events.size(), bytes.size());
+    }
+  }
   if (out_root != nullptr && *out_root != nullptr) {
     VObject* r0 = *out_root;
     int ch = 0;
@@ -2463,6 +2497,20 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
 
 VObject* ActivityContentView(VObject* activity) {
   if (activity == nullptr) return nullptr;
+  // 字段遮蔽语义：guest 子类可声明自己的 mContentView（如 BaseActivity），
+  // 框架槽位必须从 Activity 声明类解析。
+  for (VClass* k = activity->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/app/Activity;") {
+      for (VClass* d = k; d != nullptr; d = d->super_class) {
+        for (VField& field : d->instance_fields) {
+          if (field.name == "mContentView") {
+            return reinterpret_cast<VObject*>(GetRefField(activity, field.offset));
+          }
+        }
+      }
+      return nullptr;
+    }
+  }
   if (VField* f = FindFieldInChain(activity->klass, "mContentView")) {
     return reinterpret_cast<VObject*>(GetRefField(activity, f->offset));
   }

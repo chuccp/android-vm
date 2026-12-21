@@ -41,6 +41,12 @@ public abstract class Drawable {
     private ColorFilter mColorFilter;
     private int mColorFilterColor;
     private android.graphics.BlendMode mTintBlendMode;
+    // AOSP Drawable 着色面：setTint/setTintList 的当前结果落在 mTintColor，
+    // 并同步到 mColorFilterColor（桥接侧 imageTint 读它）。stateful ColorStateList
+    // 在 setState 时按新状态重解析。
+    private android.content.res.ColorStateList mTintList;
+    private int mTintColor;
+    private PorterDuff.Mode mTintMode = PorterDuff.Mode.SRC_IN;
 
     public Drawable() {
     }
@@ -173,15 +179,25 @@ public abstract class Drawable {
     }
 
     public boolean setState(int[] stateSet) {
-        this.mStateSet = stateSet != null ? stateSet : StateSet.WILD_CARD;
-        return false;
+        int[] next = stateSet != null ? stateSet : StateSet.WILD_CARD;
+        boolean changed = !java.util.Arrays.equals(this.mStateSet, next);
+        this.mStateSet = next;
+        if (mTintList != null) {
+            int color = mTintList.getColorForState(next, mTintList.getDefaultColor());
+            if (color != mTintColor) {
+                mTintColor = color;
+                mColorFilterColor = color;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     public void jumpToCurrentState() {
     }
 
     public boolean isStateful() {
-        return false;
+        return mTintList != null && mTintList.isStateful();
     }
 
     public boolean setVisible(boolean visible, boolean restart) {
@@ -261,12 +277,25 @@ public abstract class Drawable {
     }
 
     public void setTint(int tintColor) {
+        mTintList = null;
+        mTintColor = tintColor;
+        mColorFilterColor = tintColor;
+        invalidateSelf();
     }
 
     public void setTintList(android.content.res.ColorStateList tint) {
+        mTintList = tint;
+        if (tint != null) {
+            mTintColor = tint.getColorForState(getState(), tint.getDefaultColor());
+            mColorFilterColor = mTintColor;
+        } else {
+            mColorFilterColor = 0;
+        }
+        invalidateSelf();
     }
 
     public void setTintMode(PorterDuff.Mode tintMode) {
+        mTintMode = tintMode != null ? tintMode : PorterDuff.Mode.SRC_IN;
     }
 
     public void setTintBlendMode(android.graphics.BlendMode blendMode) {

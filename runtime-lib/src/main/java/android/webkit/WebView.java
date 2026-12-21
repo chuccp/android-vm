@@ -98,6 +98,63 @@ public class WebView extends FrameLayout {
         return mUrl;
     }
 
+    public String getOriginalUrl() {
+        return mUrl;
+    }
+
+    public void postUrl(String url, byte[] postData) {
+        checkNotDestroyed();
+        mUrl = url;
+    }
+
+    /** AOSP WebView.evaluateJavascript：无内核 JS 引擎时回传 JSON "null"，保证回调契约不断。 */
+    public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
+        checkNotDestroyed();
+        if (resultCallback != null) resultCallback.onReceiveValue("null");
+    }
+
+    public void addJavascriptInterface(Object object, String name) {
+        checkNotDestroyed();
+    }
+
+    public void removeJavascriptInterface(String name) {
+        checkNotDestroyed();
+    }
+
+    public String getTitle() {
+        return null;
+    }
+
+    public int getProgress() {
+        return 100;
+    }
+
+    public android.graphics.Bitmap getFavicon() {
+        return null;
+    }
+
+    public int getContentHeight() {
+        return getHeight();
+    }
+
+    public boolean canGoBack() { return false; }
+    public void goBack() { checkNotDestroyed(); }
+    public boolean canGoForward() { return false; }
+    public void goForward() { checkNotDestroyed(); }
+    public boolean canGoBackOrForward(int steps) { return false; }
+    public void goBackOrForward(int steps) { checkNotDestroyed(); }
+    public void clearHistory() { checkNotDestroyed(); }
+    public void clearFormData() {}
+    public boolean canZoomIn() { return false; }
+    public boolean canZoomOut() { return false; }
+    public boolean zoomIn() { return false; }
+    public boolean zoomOut() { return false; }
+    public float getScale() { return 1f; }
+    public void setInitialScale(int scaleInPercent) {}
+    public boolean pageUp(boolean top) { return false; }
+    public boolean pageDown(boolean bottom) { return false; }
+    public void setPictureListener(PictureListener listener) {}
+
     private WebViewClient mWebViewClient;
     private WebChromeClient mWebChromeClient;
     private DownloadListener mDownloadListener;

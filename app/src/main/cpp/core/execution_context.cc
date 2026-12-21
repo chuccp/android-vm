@@ -27,11 +27,12 @@ std::vector<std::shared_ptr<ExecutionContext>> g_retired_contexts;
 
 }  // namespace
 
-thread_local ExecutionContext* g_execution_context_tls = nullptr;
+thread_local GuestHotTls g_guest_hot_tls = {};
+std::atomic<bool> g_guest_stack_sampler_on{false};
 
 ExecutionContext* InstallExecutionContext(ExecutionContext* ctx) {
-  ExecutionContext* prev = g_execution_context_tls;
-  g_execution_context_tls = ctx;
+  ExecutionContext* prev = g_guest_hot_tls.exec_ctx;
+  g_guest_hot_tls.exec_ctx = ctx;
   return prev;
 }
 
@@ -95,7 +96,7 @@ void ReleaseExecutionContext(void* owner) {
     dropped = std::move(it->second);
     g_contexts.erase(it);
   }
-  if (g_execution_context_tls == dropped.get()) g_execution_context_tls = nullptr;
+  if (g_guest_hot_tls.exec_ctx == dropped.get()) g_guest_hot_tls.exec_ctx = nullptr;
   // 与 ForEachExecutionContext 的锁外快照解耦：若 GC 正持有快照，最后一个
   // shared_ptr 在 GC 回调结束后才析构。
 }
@@ -124,9 +125,9 @@ void ResetExecutionContexts(VMState* state) {
       if (match) it = g_extra.erase(it); else ++it;
     }
   }
-  if (state == nullptr || g_execution_context_tls == nullptr ||
-      g_execution_context_tls->state == state) {
-    g_execution_context_tls = nullptr;
+  if (state == nullptr || g_guest_hot_tls.exec_ctx == nullptr ||
+      g_guest_hot_tls.exec_ctx->state == state) {
+    g_guest_hot_tls.exec_ctx = nullptr;
   }
 }
 

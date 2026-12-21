@@ -178,6 +178,11 @@ public final class SkiaPathBridge {
                         bitmapPixels[i] = input.readInt();
                     }
                 }
+                boolean hasLocalMatrix = input.readInt() != 0;
+                float[] localMatrixValues = new float[6];
+                for (int i = 0; i < localMatrixValues.length; i++) {
+                    localMatrixValues[i] = input.readFloat();
+                }
                 Path path = decode(pathA, fillA);
                 Bitmap textureToRecycle = null;
                 Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -195,14 +200,15 @@ public final class SkiaPathBridge {
                 Shader.TileMode[] tileModes = Shader.TileMode.values();
                 Shader.TileMode tile = tileModes[Math.max(0,
                         Math.min(tileMode, tileModes.length - 1))];
+                Shader shader = null;
                 if (shaderType == 1 && colors.length > 0) {
-                    paint.setShader(new LinearGradient(shaderParams[0], shaderParams[1],
+                    shader = new LinearGradient(shaderParams[0], shaderParams[1],
                             shaderParams[2], shaderParams[3], colors,
-                            positions.length == colors.length ? positions : null, tile));
+                            positions.length == colors.length ? positions : null, tile);
                 } else if (shaderType == 2 && colors.length > 0) {
-                    paint.setShader(new RadialGradient(shaderParams[0], shaderParams[1],
+                    shader = new RadialGradient(shaderParams[0], shaderParams[1],
                             shaderParams[2], colors,
-                            positions.length == colors.length ? positions : null, tile));
+                            positions.length == colors.length ? positions : null, tile);
                 } else if (shaderType == 3 && bitmapPixels != null) {
                     Bitmap texture = Bitmap.createBitmap(bitmapWidth, bitmapHeight,
                             Bitmap.Config.ARGB_8888);
@@ -221,9 +227,19 @@ public final class SkiaPathBridge {
                             0f, 0f, 1f
                     });
                     bitmapShader.setLocalMatrix(localMatrix);
-                    paint.setShader(bitmapShader);
+                    shader = bitmapShader;
                     textureToRecycle = texture;
                 }
+                if (shader != null && hasLocalMatrix) {
+                    Matrix shaderMatrix = new Matrix();
+                    shaderMatrix.setValues(new float[] {
+                            localMatrixValues[0], localMatrixValues[2], localMatrixValues[4],
+                            localMatrixValues[1], localMatrixValues[3], localMatrixValues[5],
+                            0f, 0f, 1f
+                    });
+                    shader.setLocalMatrix(shaderMatrix);
+                }
+                if (shader != null) paint.setShader(shader);
                 PorterDuff.Mode[] porterModes = PorterDuff.Mode.values();
                 if (blendMode >= 0 && blendMode < porterModes.length) {
                     paint.setXfermode(new PorterDuffXfermode(porterModes[blendMode]));

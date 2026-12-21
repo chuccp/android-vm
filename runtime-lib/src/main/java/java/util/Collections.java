@@ -1070,6 +1070,69 @@ public class Collections {
         return list;
     }
 
+    public static boolean disjoint(Collection<?> c1, Collection<?> c2) {
+        Collection<?> contains = c2;
+        Collection<?> iterate = c1;
+        if (c1 instanceof Set) {
+            iterate = c2;
+            contains = c1;
+        } else if (!(c2 instanceof Set)) {
+            if (c1.size() > c2.size()) {
+                iterate = c2;
+                contains = c1;
+            }
+        }
+        for (Object e : iterate) {
+            if (contains.contains(e)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static void fill(List<? super Object> list, Object obj) {
+        @SuppressWarnings("unchecked")
+        List<Object> l = (List<Object>) list;
+        for (int i = 0, n = l.size(); i < n; i++) l.set(i, obj);
+    }
+
+    public static void copy(List<? super Object> dest, List<? extends Object> src) {
+        @SuppressWarnings("unchecked")
+        List<Object> d = (List<Object>) dest;
+        int ds = d.size(), ss = src.size();
+        if (ss > ds) throw new IndexOutOfBoundsException("Source does not fit in dest");
+        for (int i = 0; i < ss; i++) d.set(i, src.get(i));
+    }
+
+    public static void rotate(List<Object> list, int distance) {
+        int n = list.size();
+        if (n == 0) return;
+        int m = ((distance % n) + n) % n;
+        if (m == 0) return;
+        List<Object> tmp = new ArrayList<Object>(list);
+        for (int i = 0; i < n; i++) list.set((i + m) % n, tmp.get(i));
+    }
+
+    public static int frequency(Collection<?> c, Object o) {
+        int r = 0;
+        for (Object e : c) {
+            if (o == null ? e == null : o.equals(e)) r++;
+        }
+        return r;
+    }
+
+    public static <T> boolean replaceAll(List<T> list, T oldVal, T newVal) {
+        boolean changed = false;
+        for (int i = 0, n = list.size(); i < n; i++) {
+            Object cur = list.get(i);
+            if (oldVal == null ? cur == null : oldVal.equals(cur)) {
+                list.set(i, newVal);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     public static int indexOfSubList(List<?> source, List<?> target) {
         int sourceSize = source.size();
         int targetSize = target.size();

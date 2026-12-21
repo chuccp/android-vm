@@ -22,6 +22,13 @@ public class ConfigurationInfo implements android.os.Parcelable {
     }
 
     public ConfigurationInfo(android.content.pm.ConfigurationInfo a0) {
+        if (a0 != null) {
+            reqGlEsVersion = a0.reqGlEsVersion;
+            reqInputFeatures = a0.reqInputFeatures;
+            reqKeyboardType = a0.reqKeyboardType;
+            reqNavigation = a0.reqNavigation;
+            reqTouchScreen = a0.reqTouchScreen;
+        }
     }
 
     public java.lang.String toString() {
@@ -36,6 +43,8 @@ public class ConfigurationInfo implements android.os.Parcelable {
     }
 
     public java.lang.String getGlEsVersion() {
-        return null;
+        int major = (reqGlEsVersion & 0xffff0000) >> 16;
+        int minor = reqGlEsVersion & 0xffff;
+        return major + "." + minor;
     }
 }

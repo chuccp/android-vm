@@ -7,6 +7,7 @@
 // （AppProcessManager 只有单个 active_id_），各 Carrier 线程读到同一基准。
 // 读写由 g_ctx_state_mutex 保护（声明见 core/framework_api/misc.h）。
 
+#include "core/diag_log.h"
 #include "core/framework_builtins.h"
 #include "core/session_data.h"
 #include "core/scope_state.h"
@@ -785,14 +786,16 @@ bool PumpOneQueue(VMState& state, VObject* q, size_t* dispatched, std::string* e
       int32_t what = 0;
       VField* what_field = FindInstanceField(msg->klass, "what");
       if (what_field != nullptr) what = GetIField(msg, what_field->offset);
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmPump",
-          "dispatch handler=%s callback=%s what=%d",
-          target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
-          callback != nullptr && callback->klass != nullptr
-              ? callback->klass->descriptor.c_str()
-              : "(none)",
-          what);
+      if (dexvm::runtime::VerboseDiagnosticsEnabled()) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "DexVmPump",
+            "dispatch handler=%s callback=%s what=%d",
+            target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
+            callback != nullptr && callback->klass != nullptr
+                ? callback->klass->descriptor.c_str()
+                : "(none)",
+            what);
+      }
     }
 #endif
     if (!DispatchMessage(state, target, msg)) {  // AOSP loopOnce：异常不回收
@@ -897,14 +900,16 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched,
       int32_t what = 0;
       VField* what_field = FindInstanceField(msg->klass, "what");
       if (what_field != nullptr) what = GetIField(msg, what_field->offset);
-      __android_log_print(
-          ANDROID_LOG_INFO, "DexVmPump",
-          "due handler=%s callback=%s what=%d",
-          target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
-          callback != nullptr && callback->klass != nullptr
-              ? callback->klass->descriptor.c_str()
-              : "(none)",
-          what);
+      if (dexvm::runtime::VerboseDiagnosticsEnabled()) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "DexVmPump",
+            "due handler=%s callback=%s what=%d",
+            target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
+            callback != nullptr && callback->klass != nullptr
+                ? callback->klass->descriptor.c_str()
+                : "(none)",
+            what);
+      }
     }
 #endif
     if (!DispatchMessage(state, target, msg)) {

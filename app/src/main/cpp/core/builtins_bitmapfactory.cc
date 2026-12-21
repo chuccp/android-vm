@@ -104,6 +104,10 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   bool a_decoder_ok = AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) == 0 &&
                       decoder != nullptr;
   if (a_decoder_ok) {
+    // Bitmap.mBuffer 在 VM 内按 AOSP Java Bitmap 公开语义保存非预乘 ARGB；
+    // AImageDecoder 默认输出预乘 RGBA，这里统一要求非预乘，避免白底 alpha 渐变图
+    // 的 RGB 被压缩成 alpha 值后再被宿主 setPixels/draw 当成深灰绘制。
+    AImageDecoder_setUnpremultipliedRequired(decoder, true);
     const AImageDecoderHeaderInfo* header = AImageDecoder_getHeaderInfo(decoder);
     int32_t width = header != nullptr ? AImageDecoderHeaderInfo_getWidth(header) : 0;
     int32_t height = header != nullptr ? AImageDecoderHeaderInfo_getHeight(header) : 0;

@@ -27,6 +27,11 @@ enum class DrawOp : uint8_t {
   kDrawRoundRect = 14,
   kSaveLayerAlpha = 15,
   kClipPath = 16,
+  // 渐变填充矩形（Paint.shader + localMatrix + xfermode）。payload 见 bits：
+  // 前 4 个 u32 是 shader params 的 float 位形，随后 6 个是 local matrix
+  // {a,b,c,d,e,f} 的 float 位形，再后面依次是 stop_count 个 colors 与
+  // stop_count 个 positions（float 位形）。
+  kFillRectGradient = 17,
 };
 
 struct DrawCommand {
@@ -138,6 +143,52 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[3] = bottom;
     command.color = argb;
     stream_.push_back(command);
+  }
+
+  void OnFillRectGradient(float left, float top, float right, float bottom,
+                          int32_t gradient_type, const float shader_params[4],
+                          const int32_t* colors, const float* positions,
+                          int32_t stop_count, int32_t tile_mode,
+                          const float local_matrix[6],
+                          bool has_local_matrix, int32_t blend_mode) override {
+    if (colors == nullptr || stop_count <= 0) return;
+    if (stop_count > 64) stop_count = 64;
+    DrawCommand command;
+    command.op = DrawOp::kFillRectGradient;
+    command.f[0] = left;
+    command.f[1] = top;
+    command.f[2] = right;
+    command.f[3] = bottom;
+    command.i[0] = gradient_type;
+    command.i[1] = tile_mode;
+    command.i[2] = blend_mode;
+    command.i[3] = stop_count;
+    command.i[4] = has_local_matrix ? 1 : 0;
+    auto fbits = [](float value) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &value, sizeof(bits));
+      return bits;
+    };
+    const size_t total = 4 + 6 + static_cast<size_t>(stop_count) * 2;
+    command.bits.resize(total, 0);
+    for (int i = 0; i < 4; ++i) {
+      command.bits[static_cast<size_t>(i)] =
+          shader_params == nullptr ? 0 : fbits(shader_params[i]);
+    }
+    for (int i = 0; i < 6; ++i) {
+      command.bits[4 + static_cast<size_t>(i)] =
+          (has_local_matrix && local_matrix != nullptr)
+              ? fbits(local_matrix[i]) : fbits(i % 3 == 2 ? 0.0f : 1.0f);
+    }
+    for (int i = 0; i < stop_count; ++i) {
+      command.bits[10 + static_cast<size_t>(i)] =
+          static_cast<uint32_t>(colors[i]);
+      command.bits[10 + static_cast<size_t>(stop_count) +
+                   static_cast<size_t>(i)] =
+          positions == nullptr ? 0u
+                               : fbits(positions[i]);
+    }
+    stream_.push_back(std::move(command));
   }
 
   void OnDrawText(const uint16_t* chars, int32_t length, int32_t x, int32_t y,

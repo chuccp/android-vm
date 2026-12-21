@@ -34,6 +34,9 @@ struct SkiaShaderSpec {
   float bitmap_matrix[6] = {1, 0, 0, 1, 0, 0};
   int32_t tile_mode_x = 0;
   int32_t tile_mode_y = 0;
+  // Shader.setLocalMatrix 的 3x2 {a,b,c,d,e,f}（linear/radial 通用）。
+  float local_matrix[6] = {1, 0, 0, 1, 0, 0};
+  bool has_local_matrix = false;
 };
 
 bool RequestSkiaPathBoolean(const std::vector<float>& path_a, int fill_a,

@@ -32,6 +32,7 @@
 #endif
 
 #include "core/builtins_api/thread.h"
+#include "core/diag_log.h"
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter.h"
@@ -993,6 +994,7 @@ void NativeManager::AddGuestNativeSearchPath(const std::string& path) {
   }
 }
 
+static thread_local std::string g_cur_guest_native_desc;
 bool NativeManager::LoadGuestNativeLibrary(
     JNIEnvExt* env, const std::string& path, VObject* class_loader,
     std::string* error_msg) {
@@ -1247,8 +1249,16 @@ bool NativeManager::LoadGuestNativeLibrary(
   VObject* old_override = env->class_loader;
   env->class_loader = class_loader;
   const auto onload_started = std::chrono::steady_clock::now();
+  std::string saved_diag_desc = g_cur_guest_native_desc;
+  if (library_path.find("libsgmainso") != std::string::npos) {
+    const size_t slash_pos = guest_virtual_path.find_last_of('/');
+    g_cur_guest_native_desc =
+        "JNI_OnLoad:" +
+        guest_virtual_path.substr(slash_pos == std::string::npos ? 0 : slash_pos + 1);
+  }
   nativevm::NativeCallResult on_load =
       guest_runtime_->CallJniOnLoadForModule(loaded.module_generation);
+  g_cur_guest_native_desc = std::move(saved_diag_desc);
   const auto onload_finished = std::chrono::steady_clock::now();
   env->class_loader = old_override;
 #if defined(__ANDROID__)
@@ -1263,12 +1273,17 @@ bool NativeManager::LoadGuestNativeLibrary(
                         "%s base=0x%llx", guest_virtual_path.c_str(),
                         static_cast<unsigned long long>(loaded.module_base));
     __android_log_print(ANDROID_LOG_INFO, "DexVmLoad",
-                        "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d",
+                        "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d ver=0x%x term=%d pending=%s",
                         guest_virtual_path.c_str(),
                         static_cast<long long>(load_ms),
                         static_cast<long long>(onload_ms),
                         static_cast<unsigned long long>(on_load.steps),
-                        on_load.ok ? 1 : 0);
+                        on_load.ok ? 1 : 0, static_cast<unsigned>(on_load.value),
+                        static_cast<int>(on_load.termination),
+                        env->vmstate && env->vmstate->pending_exception &&
+                                env->vmstate->pending_exception->klass
+                            ? env->vmstate->pending_exception->klass->descriptor.c_str()
+                            : "-");
   }
 #endif
   if (!on_load.ok) {
@@ -1299,7 +1314,6 @@ bool NativeManager::ResolveGuestNative(VMethod* method) {
 }
 
 
-static thread_local std::string g_cur_guest_native_desc;
 const std::string& NativeCurrentGuestMethod() { return g_cur_guest_native_desc; }
 
 #if defined(__ANDROID__)
@@ -1442,6 +1456,14 @@ bool NativeManager::InvokeGuestNative(
   auto call_started = std::chrono::steady_clock::now();
 #endif
   const bool diag_entered = NativeDiagBegin(method);
+  struct CurGuestMethodGuard {
+    std::string prev;
+    ~CurGuestMethodGuard() { g_cur_guest_native_desc = std::move(prev); }
+  } cur_guest_guard{g_cur_guest_native_desc};
+  g_cur_guest_native_desc =
+      (method->declaring != nullptr ? method->declaring->descriptor + "." : std::string()) +
+      method->name;
+  const bool native_verbose = dexvm::runtime::VerboseDiagnosticsEnabled();
 #if defined(__ANDROID__)
   if (dexvm::runtime::ThrowProbeAllEnabled() && method->name == "cL" && arg_count > 0 &&
       args != nullptr && args[0].ref != nullptr) {
@@ -1470,10 +1492,42 @@ bool NativeManager::InvokeGuestNative(
                         alen, handler_id, arg0cls.c_str(), arg1cls.c_str());
   }
 #endif
+  if (native_verbose && method->name == "nativeSetOsmssFunctionBridge") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative enter %s desc=%s",
+                        g_cur_guest_native_desc.c_str(), (method->access_flags & 0x100) ? "native" : "nonnative");
+  }
+  if (native_verbose && (method->name == "doCommandNative" || method->name == "cL")) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative enter %s",
+                        g_cur_guest_native_desc.c_str());
+    if (method->name == "doCommandNative") {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "enter cmd=%d argc=%zu a1=%p",
+                          arg_count > 0 ? args[0].i : -999, arg_count,
+                          arg_count > 1 ? (void*)args[1].ref : nullptr);
+      if (arg_count > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr) {
+        runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[1].ref);
+        for (int32_t i = 0; i < arr->length && i < 8; ++i) {
+          ObjHeader* e = reinterpret_cast<ObjHeader*>(arr->load_raw(i));
+          __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "  [%d]=%s", i,
+                              e && e->klass ? e->klass->descriptor.c_str() : "null");
+        }
+      }
+    }
+  }
+  if (native_verbose && method->name == "nativeSetOsmssFunctionBridge" && arg_count > 0) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni",
+                        "nativeSetOsmssFunctionBridge raw_l=%lld hex=0x%llx pc=%p jni_fn=%p arg_count=%zu",
+                        (long long)args[0].l, (unsigned long long)args[0].l,
+                        (void*)method->guest_native_pc, method->jni_native_fn, arg_count);
+  }
   DexVmGuestNativeBlockBegin();
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
   DexVmGuestNativeBlockEnd();
+  if (native_verbose && (method->name == "doCommandNative" || method->name == "cL" ||
+      method->name == "nativeSetOsmssFunctionBridge")) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative leave %s ok=%d err=%s",
+                        g_cur_guest_native_desc.c_str(), guest.ok ? 1 : 0, guest.error.c_str());
+  }
 #if defined(__ANDROID__)
   NativeWatchExit(watch_slot);
 #endif
@@ -1490,8 +1544,42 @@ bool NativeManager::InvokeGuestNative(
           reinterpret_cast<jobject>(static_cast<uintptr_t>(guest.value));
       result->ref = DecodeJObject(
           env, returned_handle);
+      if (native_verbose && method->name == "doCommandNative") {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSecRet",
+                            "cmd=%d handle=%p -> ref=%p cls=%s pending=%s",
+                            arg_count > 0 ? args[0].i : -999, returned_handle,
+                            (void*)result->ref,
+                            (result->ref && result->ref->klass)
+                                ? result->ref->klass->descriptor.c_str() : "null",
+                            (env->vmstate && env->vmstate->pending_exception)
+                                ? env->vmstate->pending_exception->klass->descriptor.c_str() : "none");
+        if (result->ref && result->ref->klass &&
+            result->ref->klass->descriptor == "Ljava/lang/Integer;") {
+          for (auto& f : result->ref->klass->instance_fields) {
+            if (f.name == "value") {
+              int32_t iv = 0;
+              std::memcpy(&iv, reinterpret_cast<runtime::VObject*>(result->ref)->field_data() + f.offset, 4);
+              __android_log_print(ANDROID_LOG_INFO, "DexVmSecRet", "  cmd=%d Integer value=%d",
+                                  arg_count > 0 ? args[0].i : -999, iv);
+              break;
+            }
+          }
+        }
+        if (result->ref && result->ref->klass &&
+            result->ref->klass->descriptor == "Ljava/lang/Long;") {
+          for (auto& f : result->ref->klass->instance_fields) {
+            if (f.name == "value") {
+              int64_t lv = 0;
+              std::memcpy(&lv, reinterpret_cast<runtime::VObject*>(result->ref)->field_data() + f.offset, 8);
+              __android_log_print(ANDROID_LOG_INFO, "DexVmSecRet", "  cmd=%d Long value=%lld",
+                                  arg_count > 0 ? args[0].i : -999, (long long)lv);
+              break;
+            }
+          }
+        }
+      }
 #if defined(__ANDROID__)
-      if (result->ref == nullptr && env->vmstate != nullptr &&
+      if (native_verbose && result->ref == nullptr && env->vmstate != nullptr &&
           env->vmstate->pending_exception != nullptr &&
           env->vmstate->pending_exception->klass != nullptr) {
         __android_log_print(
@@ -1502,6 +1590,140 @@ bool NativeManager::InvokeGuestNative(
                 : "?",
             method->name.c_str(),
             env->vmstate->pending_exception->klass->descriptor.c_str());
+        if (env->vmstate->pending_exception->klass->descriptor ==
+            "Lcom/alibaba/wireless/security/open/SecException;") {
+          int32_t cmd = (arg_count > 0) ? args[0].i : -1;
+          int32_t err_code = 0;
+          runtime::VObject* ex_obj =
+              reinterpret_cast<runtime::VObject*>(env->vmstate->pending_exception.get());
+          if (ex_obj != nullptr) {
+            for (const auto& f : ex_obj->klass->instance_fields) {
+              if (f.name == "a" && f.type_descriptor == "I") {
+                std::memcpy(&err_code, ex_obj->field_data() + f.offset, sizeof(int32_t));
+                break;
+              }
+            }
+          }
+          __android_log_print(ANDROID_LOG_INFO, "DexVmSec",
+                              "doCommandNative cmd=%d errorCode=%d argc=%zu", cmd, err_code,
+                              arg_count);
+          {
+            std::string ring = dexvm::jni::DumpJniCallRing();
+            size_t pos = 0;
+            while (pos < ring.size()) {
+              size_t nl = ring.find('\n', pos);
+              if (nl == std::string::npos) nl = ring.size();
+              __android_log_print(ANDROID_LOG_INFO, "DexVmSecJni", "%s",
+                                  ring.substr(pos, nl - pos).c_str());
+              pos = nl + 1;
+            }
+          }
+          {
+            std::string ring = dexvm::jni::DumpJniOpRing();
+            size_t pos = 0;
+            while (pos < ring.size()) {
+              size_t nl = ring.find('\n', pos);
+              if (nl == std::string::npos) nl = ring.size();
+              __android_log_print(ANDROID_LOG_INFO, "DexVmSecOp", "%s",
+                                  ring.substr(pos, nl - pos).c_str());
+              pos = nl + 1;
+            }
+          }
+          if (arg_count >= 2 && args[1].ref != nullptr) {
+            runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[1].ref);
+            const int32_t len = arr->length;
+            for (int32_t i = 0; i < len && i < 16; ++i) {
+              runtime::ObjHeader* e =
+                  reinterpret_cast<runtime::ObjHeader*>(arr->load_raw(i));
+              if (e == nullptr) {
+                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=null", i);
+                continue;
+              }
+              if (e->klass->descriptor == "Ljava/lang/String;") {
+                std::string v = reinterpret_cast<runtime::VString*>(e)->ToModifiedUtf8();
+                if (v.size() > 160) v.resize(160);
+                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=String(%s)", i,
+                                    v.c_str());
+              } else if (e->klass->descriptor == "Ljava/lang/Integer;") {
+                int32_t iv = 0;
+                runtime::VObject* io = reinterpret_cast<runtime::VObject*>(e);
+                for (const auto& f : io->klass->instance_fields) {
+                  if (f.name == "value") {
+                    std::memcpy(&iv, io->field_data() + f.offset, sizeof(iv));
+                    break;
+                  }
+                }
+                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=Integer(%d)", i, iv);
+              } else {
+                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=%s", i,
+                                    e->klass->descriptor.c_str());
+                if (e->klass->descriptor == "Ljava/util/HashMap;") {
+                  auto field_ref = [](runtime::ObjHeader* o, const char* nm) -> runtime::ObjHeader* {
+                    if (o == nullptr || o->klass == nullptr) return nullptr;
+                    for (const auto& f : o->klass->instance_fields) {
+                      if (f.name == nm) {
+                        runtime::ObjHeader* r = nullptr;
+                        std::memcpy(&r, reinterpret_cast<runtime::VObject*>(o)->field_data() + f.offset,
+                                    sizeof(r));
+                        return r;
+                      }
+                    }
+                    return nullptr;
+                  };
+                  auto fmt_val = [](runtime::ObjHeader* v) -> std::string {
+                    if (v == nullptr) return "null";
+                    const std::string& d = v->klass->descriptor;
+                    if (d == "Ljava/lang/String;") {
+                      std::string sv = reinterpret_cast<runtime::VString*>(v)->ToModifiedUtf8();
+                      if (sv.size() > 120) sv.resize(120);
+                      return "\"" + sv + "\"";
+                    }
+                    if (d == "Ljava/lang/Integer;" || d == "Ljava/lang/Long;" ||
+                        d == "Ljava/lang/Boolean;") {
+                      for (const auto& f : v->klass->instance_fields) {
+                        if (f.name == "value") {
+                          int64_t iv = 0;
+                          std::memcpy(&iv, reinterpret_cast<runtime::VObject*>(v)->field_data() + f.offset,
+                                      sizeof(iv));
+                          return d + "(" + std::to_string(iv) + ")";
+                        }
+                      }
+                    }
+                    if (!d.empty() && d[0] == '[') {
+                      runtime::VArray* va = reinterpret_cast<runtime::VArray*>(v);
+                      std::string r = d + " len=" + std::to_string(va->length);
+                      if (d == "[B") {
+                        r += " hex=";
+                        const char* hx = "0123456789abcdef";
+                        int n = std::min<int>(va->length, 24);
+                        for (int bi = 0; bi < n; ++bi) {
+                          uint8_t b = static_cast<uint8_t>(va->load_raw(bi) & 0xff);
+                          r.push_back(hx[b >> 4]);
+                          r.push_back(hx[b & 15]);
+                        }
+                      }
+                      return r;
+                    }
+                    return d;
+                  };
+                  runtime::ObjHeader* node = field_ref(e, "head");
+                  int printed = 0;
+                  while (node != nullptr && printed < 48) {
+                    runtime::ObjHeader* k = field_ref(node, "key");
+                    runtime::ObjHeader* v = field_ref(node, "value");
+                    std::string ks = fmt_val(k), vs = fmt_val(v);
+                    if (ks.size() > 100) ks.resize(100);
+                    if (vs.size() > 160) vs.resize(160);
+                    __android_log_print(ANDROID_LOG_INFO, "DexVmSecMap", "  [%d].%s = %s",
+                                        i, ks.c_str(), vs.c_str());
+                    node = field_ref(node, "next");
+                    ++printed;
+                  }
+                }
+              }
+            }
+          }
+        }
       }
 #endif
     } else if (return_type == 'F') {

@@ -38,6 +38,16 @@ public final class Debug {
         return 0;
     }
 
+    /** AOSP Debug.getRuntimeStat()：返回运行时统计项（无对应后端时按 0 上报）。 */
+    public static String getRuntimeStat(String statName) {
+        if (statName == null || statName.isEmpty()) return null;
+        return "0";
+    }
+
+    public static java.util.Map<String, String> getRuntimeStats() {
+        return new java.util.HashMap<String, String>();
+    }
+
     public static void getMemoryInfo(MemoryInfo memoryInfo) {
         if (memoryInfo == null) return;
         memoryInfo.dalvikPss = 0;

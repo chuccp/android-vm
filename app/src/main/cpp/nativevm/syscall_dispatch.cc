@@ -1,3 +1,4 @@
+#include "core/diag_log.h"
 #include "nativevm/syscall_runtime.h"
 
 #include <atomic>
@@ -5,6 +6,7 @@
 #include <android/log.h>
 #endif
 #include "nativevm/guest_signal.h"
+#include "native_binding/native_manager.h"
 #include "nativevm/syscall_internal.h"
 
 namespace dexvm::nativevm {
@@ -30,6 +32,19 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
                                                     const Arguments &arguments,
                                                     A64Cpu &cpu,
                                                     GuestThread *thread) {
+#if defined(__ANDROID__)
+  if (dexvm::runtime::VerboseDiagnosticsEnabled() &&
+      dexvm::jni::NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmSecSys",
+                        "nr=%llu a0=%llx a1=%llx a2=%llx a3=%llx a4=%llx",
+                        static_cast<unsigned long long>(number),
+                        static_cast<unsigned long long>(arguments[0]),
+                        static_cast<unsigned long long>(arguments[1]),
+                        static_cast<unsigned long long>(arguments[2]),
+                        static_cast<unsigned long long>(arguments[3]),
+                        static_cast<unsigned long long>(arguments[4]));
+  }
+#endif
   switch (number) {
   case kPoll:
     return Poll(arguments[0], arguments[1], static_cast<int>(arguments[2]));

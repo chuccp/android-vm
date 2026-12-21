@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/interpreter.h"
@@ -28,6 +29,8 @@ struct LifecycleConfig {
   std::string application_class;  // 空 = android.app.Application（AOSP 默认）
   std::vector<ProviderSpec> providers;
   std::string activity_class;  // 空 = 跳过 Activity 阶段
+  // manifest android:launchMode（已展开的全限定类名 -> 0..3；AOSP 语义）
+  std::unordered_map<std::string, int> activity_launch_modes;
 };
 
 // 从 ManifestInfo 生成配置（相对名按包名展开；providers 按 initOrder 降序）。
@@ -157,6 +160,7 @@ class LifecycleDriver {
   // AOSP ActivityRecord 栈：startActivity 把旧 Activity 压栈（已 pause/stop），
   // finish 栈顶时出栈并 restart/start/resume 前一个。
   std::vector<dexvm::runtime::VObject*> activity_stack_;
+  std::unordered_map<std::string, int> launch_modes_;
 };
 
 }  // namespace dexvm::framework

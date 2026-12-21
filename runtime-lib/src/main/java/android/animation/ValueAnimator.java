@@ -20,6 +20,7 @@ public class ValueAnimator extends Animator {
     private static final int VALUE_FLOAT = 0;
     private static final int VALUE_ARGB = 1;
     private static final int VALUE_OBJECT = 2;
+    private static final int VALUE_INT = 3;
 
     public interface AnimatorUpdateListener {
         void onAnimationUpdate(ValueAnimator animation);
@@ -75,16 +76,8 @@ public class ValueAnimator extends Animator {
 
     public static ValueAnimator ofInt(int... values) {
         ValueAnimator a = new ValueAnimator();
-        a.mValueMode = VALUE_FLOAT;
-        if (values == null) {
-            a.setValues();
-        } else {
-            float[] converted = new float[values.length];
-            for (int i = 0; i < values.length; i++) {
-                converted[i] = values[i];
-            }
-            a.setValues(converted);
-        }
+        a.mValueMode = VALUE_INT;
+        a.mIntValues = values;
         return a;
     }
 
@@ -119,14 +112,8 @@ public class ValueAnimator extends Animator {
     }
 
     public void setIntValues(int... values) {
-        mValueMode = VALUE_FLOAT;
-        if (values == null) {
-            mValues = null;
-            return;
-        }
-        float[] converted = new float[values.length];
-        for (int i = 0; i < values.length; i++) converted[i] = values[i];
-        mValues = converted;
+        mValueMode = VALUE_INT;
+        mIntValues = values;
     }
 
     public float[] getValues() {
@@ -383,6 +370,18 @@ public class ValueAnimator extends Animator {
     }
 
     private Object valueAt(float fraction) {
+        if (mValueMode == VALUE_INT) {
+            if (mIntValues == null || mIntValues.length == 0) return Integer.valueOf(0);
+            if (mIntValues.length == 1) return Integer.valueOf(mIntValues[0]);
+            float scaled = fraction * (mIntValues.length - 1);
+            int index = (int) scaled;
+            if (index >= mIntValues.length - 1) {
+                return Integer.valueOf(mIntValues[mIntValues.length - 1]);
+            }
+            float local = scaled - index;
+            return Integer.valueOf((int) (mIntValues[index]
+                    + (mIntValues[index + 1] - mIntValues[index]) * local));
+        }
         if (mValueMode == VALUE_ARGB && mIntValues != null && mIntValues.length > 0) {
             if (mIntValues.length == 1) return mIntValues[0];
             float scaled = fraction * (mIntValues.length - 1);

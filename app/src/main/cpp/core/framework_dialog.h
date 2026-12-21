@@ -23,6 +23,9 @@ int32_t GuestWindowHeight();
 // Dialog.show(...) / Dialog.dismiss(...)：VmLayoutHost intrinsic 实现体。
 Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// Dialog 显示后 WindowManager.LayoutParams 变更（setAttributes/setLayout 等）：
+// 按 AOSP WindowManager.updateViewLayout 语义重算窗口尺寸/位置并更新窗口根 bounds。
+Value VmDialogUpdateWindow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
 // PopupWindow 叠加窗口：内容根按 (x,y) 定位（guest 坐标 = 锚点下方/指定点），
 // 宽高意图同 Dialog（MATCH_PARENT=-1 / WRAP_CONTENT=-2 / px）；token 为宿主

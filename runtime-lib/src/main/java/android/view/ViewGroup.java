@@ -20,6 +20,7 @@ import java.util.ArrayList;
  */
 public abstract class ViewGroup extends View implements ViewParent {
 
+
     /** AOSP 同形：子视图容器（导出侧按名读取）。 */
     private View[] mChildren = new View[0];
 
@@ -114,6 +115,46 @@ public abstract class ViewGroup extends View implements ViewParent {
         return mLayoutTransition;
     }
 
+    // AOSP ViewGroup.dispatchSetSelected：容器选中态变化向整棵子树传播
+    // （每个子 View.setSelected 再沿自己的 dispatchSetSelected 递归）。
+    // 底部导航 TabLayout 只对 customView（容器）调用 setSelected(true)，
+    // 图标/标题 ImageView·TextView 的 selector（state_selected）依赖这层传播。
+    @Override
+    protected void dispatchSetSelected(boolean selected) {
+        final View[] children = mChildren;
+        if (children == null) return;
+        for (int i = 0; i < children.length; i++) {
+            final View child = children[i];
+            if (child != null) child.setSelected(selected);
+        }
+    }
+
+    // AOSP ViewGroup.dispatchSetActivated：同上，activated 状态整棵子树传播。
+    @Override
+    protected void dispatchSetActivated(boolean activated) {
+        final View[] children = mChildren;
+        if (children == null) return;
+        for (int i = 0; i < children.length; i++) {
+            final View child = children[i];
+            if (child != null) child.setActivated(activated);
+        }
+    }
+
+    // AOSP ViewGroup.dispatchSetPressed：可点击子视图自行表达按下态，
+    // 其余子视图跟随父容器 pressed。
+    @Override
+    protected void dispatchSetPressed(boolean pressed) {
+        final View[] children = mChildren;
+        if (children == null) return;
+        for (int i = 0; i < children.length; i++) {
+            final View child = children[i];
+            if (child == null) continue;
+            if (!pressed || (!child.isClickable() && !child.isLongClickable())) {
+                child.setPressed(pressed);
+            }
+        }
+    }
+
     @Override
     protected void dispatchDraw(Canvas canvas) {
         final int count = childCountInternal();
@@ -133,10 +174,18 @@ public abstract class ViewGroup extends View implements ViewParent {
         if (child == null || child.mVisibility != VISIBLE) return false;
         final int save = canvas.save();
         canvas.translate(child.mLeft, child.mTop);
-        child.draw(canvas);
+        nativePushOverlaySuppress(canvas);
+        try {
+            child.draw(canvas);
+        } finally {
+            nativePopOverlaySuppress(canvas);
+        }
         canvas.restoreToCount(save);
         return true;
     }
+
+    private native void nativePushOverlaySuppress(Canvas canvas);
+    private native void nativePopOverlaySuppress(Canvas canvas);
 
     public View getChildAt(int index) {
         if (mChildren == null || index < 0 || index >= mChildren.length) return null;
@@ -963,8 +1012,251 @@ public abstract class ViewGroup extends View implements ViewParent {
     public void requestChildFocus(View child, View focused) {
     }
 
+    // ================= AOSP ViewGroup touch dispatch =================
+
+    /** AOSP ViewGroup.FLAG_DISALLOW_INTERCEPT */
+    private static final int FLAG_DISALLOW_INTERCEPT = 0x80000;
+
+    private int mGroupFlags;
+    private TouchTarget mFirstTouchTarget;
+
+    private static final class TouchTarget {
+        View child;
+        TouchTarget next;
+        int pointerIdBits;
+
+        static TouchTarget obtain(View child, int pointerIdBits) {
+            TouchTarget t = new TouchTarget();
+            t.child = child;
+            t.pointerIdBits = pointerIdBits;
+            return t;
+        }
+    }
+
+    private static final int ALL_POINTER_ID_BITS = 0xffffffff;
+
     @Override
     public void requestDisallowInterceptTouchEvent(boolean disallowIntercept) {
+        if (disallowIntercept == ((mGroupFlags & FLAG_DISALLOW_INTERCEPT) != 0)) {
+            // We're already in this state, assume our ancestors are too
+            return;
+        }
+        if (disallowIntercept) {
+            mGroupFlags |= FLAG_DISALLOW_INTERCEPT;
+        } else {
+            mGroupFlags &= ~FLAG_DISALLOW_INTERCEPT;
+        }
+        // Pass it up to our parent
+        if (mParent != null) {
+            mParent.requestDisallowInterceptTouchEvent(disallowIntercept);
+        }
+    }
+
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        return false;
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        return super.onTouchEvent(event);
+    }
+
+    private void clearTouchTargets() {
+        TouchTarget target = mFirstTouchTarget;
+        while (target != null) {
+            TouchTarget next = target.next;
+            target.child = null;
+            target.next = null;
+            target = next;
+        }
+        mFirstTouchTarget = null;
+    }
+
+    private void cancelAndClearTouchTargets(MotionEvent event) {
+        if (mFirstTouchTarget != null) {
+            boolean syntheticAction = false;
+            if (event == null) {
+                syntheticAction = true;
+                long now = android.os.SystemClock.uptimeMillis();
+                event = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0.0f, 0.0f, 0);
+            }
+            for (TouchTarget target = mFirstTouchTarget; target != null; target = target.next) {
+                resetCancelNextUpFlag(target.child);
+                dispatchTransformedTouchEvent(event, true, target.child);
+            }
+            if (syntheticAction) {
+                event.recycle();
+            }
+            clearTouchTargets();
+        }
+    }
+
+    private void resetTouchState() {
+        clearTouchTargets();
+        resetCancelNextUpFlag(this);
+        mGroupFlags &= ~FLAG_DISALLOW_INTERCEPT;
+    }
+
+    private static boolean resetCancelNextUpFlag(View view) {
+        if (view != null && view.mCancelNextUpEvent) {
+            view.mCancelNextUpEvent = false;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 把父坐标系事件变换到 child 本地坐标并派发。
+     * child==null 时按 AOSP 语义交给 super.dispatchTouchEvent（即本容器自身）。
+     */
+    private boolean dispatchTransformedTouchEvent(MotionEvent event, boolean cancel, View child) {
+        final int oldAction = event.getAction();
+        boolean handled;
+        if (cancel || oldAction == MotionEvent.ACTION_CANCEL) {
+            event.setAction(MotionEvent.ACTION_CANCEL);
+            if (child == null) {
+                handled = super.dispatchTouchEvent(event);
+            } else {
+                handled = child.dispatchTouchEvent(event);
+            }
+            event.setAction(oldAction);
+            return handled;
+        }
+        if (child == null) {
+            return super.dispatchTouchEvent(event);
+        }
+        final float offsetX = mScrollX - child.mLeft - child.mTranslationX;
+        final float offsetY = mScrollY - child.mTop - child.mTranslationY;
+        if (offsetX != 0.0f || offsetY != 0.0f) {
+            event.offsetLocation(offsetX, offsetY);
+        }
+        handled = child.dispatchTouchEvent(event);
+        if (offsetX != 0.0f || offsetY != 0.0f) {
+            event.offsetLocation(-offsetX, -offsetY);
+        }
+        return handled;
+    }
+
+    private boolean isTransformedTouchPointInView(float x, float y, View child) {
+        final float localX = x + mScrollX - child.mLeft - child.mTranslationX;
+        final float localY = y + mScrollY - child.mTop - child.mTranslationY;
+        return child.pointInView(localX, localY);
+    }
+
+    private TouchTarget getTouchTarget(View child) {
+        for (TouchTarget target = mFirstTouchTarget; target != null; target = target.next) {
+            if (target.child == child) return target;
+        }
+        return null;
+    }
+
+    private void addTouchTarget(View child, int pointerIdBits) {
+        TouchTarget target = TouchTarget.obtain(child, pointerIdBits);
+        target.next = mFirstTouchTarget;
+        mFirstTouchTarget = target;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        final int action = ev.getAction();
+        final int actionMasked = action & MotionEvent.ACTION_MASK;
+
+        // Handle initial down.
+        if (actionMasked == MotionEvent.ACTION_DOWN) {
+            cancelAndClearTouchTargets(ev);
+            resetTouchState();
+        }
+
+        // Check for interception.
+        final boolean intercepted;
+        boolean alreadyDispatchedToNewTouchTarget = false;
+        if (actionMasked == MotionEvent.ACTION_DOWN || mFirstTouchTarget != null) {
+            final boolean disallowIntercept = (mGroupFlags & FLAG_DISALLOW_INTERCEPT) != 0;
+            if (!disallowIntercept) {
+                intercepted = onInterceptTouchEvent(ev);
+                ev.setAction(action); // restore action in case it was changed
+            } else {
+                intercepted = false;
+            }
+        } else {
+            // There are no touch targets and this action is not an initial down
+            // so this view group continues to intercept touches.
+            intercepted = true;
+        }
+
+        // DexVmDiagTemp: touch path trace (remove after tab diagnostics).
+        if (actionMasked == MotionEvent.ACTION_DOWN || actionMasked == MotionEvent.ACTION_UP) {
+            android.util.Log.d("DexVmTch", "VG " + actionMasked + " " + getClass().getName()
+                    + " @" + ((int) ev.getX()) + "," + ((int) ev.getY())
+                    + " pos=" + mLeft + "," + mTop + " " + getWidth() + "x" + getHeight()
+                    + " kids=" + mChildrenCount + " inter=" + intercepted
+                    + " target=" + (mFirstTouchTarget == null ? "null" : mFirstTouchTarget.child.getClass().getName()));
+        }
+        // Check for cancelation.
+        final boolean canceled = resetCancelNextUpFlag(this)
+                || actionMasked == MotionEvent.ACTION_CANCEL;
+
+        boolean handled = false;
+        boolean interceptedFinal = intercepted || canceled;
+
+        if (!interceptedFinal && actionMasked == MotionEvent.ACTION_DOWN) {
+            // Walk children from front (topmost) to back.
+            final View[] children = mChildren;
+            final int count = mChildrenCount;
+            for (int i = count - 1; i >= 0; i--) {
+                final View child = children[i];
+                if (child == null || child.mVisibility != VISIBLE) continue;
+                if (!isTransformedTouchPointInView(ev.getX(), ev.getY(), child)) continue;
+                TouchTarget newTouchTarget = getTouchTarget(child);
+                if (newTouchTarget != null) {
+                    continue; // 已有目标的 child 不重复抢
+                }
+                if (dispatchTransformedTouchEvent(ev, false, child)) {
+                    addTouchTarget(child, ALL_POINTER_ID_BITS);
+                    alreadyDispatchedToNewTouchTarget = true;
+                    handled = true;
+                    break;
+                }
+            }
+        }
+
+        if (mFirstTouchTarget == null) {
+            // No touch targets so treat this as an ordinary view.
+            handled = dispatchTransformedTouchEvent(ev, canceled, null) || handled;
+        } else {
+            TouchTarget predecessor = null;
+            TouchTarget target = mFirstTouchTarget;
+            while (target != null) {
+                final TouchTarget next = target.next;
+                if (alreadyDispatchedToNewTouchTarget && target == mFirstTouchTarget) {
+                    handled = true;
+                } else {
+                    final boolean cancelChild = resetCancelNextUpFlag(target.child) || interceptedFinal;
+                    if (dispatchTransformedTouchEvent(ev, cancelChild, target.child)) {
+                        handled = true;
+                    }
+                    if (cancelChild) {
+                        if (predecessor == null) {
+                            mFirstTouchTarget = next;
+                        } else {
+                            predecessor.next = next;
+                        }
+                        target.child = null;
+                        target.next = null;
+                        target = null;
+                        continue;
+                    }
+                }
+                predecessor = target;
+                target = next;
+            }
+        }
+
+        // Clean up after the event.
+        if (canceled || actionMasked == MotionEvent.ACTION_UP) {
+            resetTouchState();
+        }
+        return handled;
     }
 
     @Override
@@ -1042,7 +1334,8 @@ public abstract class ViewGroup extends View implements ViewParent {
         }
 
         /** 与 AOSP R.styleable.ViewGroup_Layout 同序：0=layout_width，1=layout_height。 */
-        private static final int[] LAYOUT_ATTRIBUTES = new int[] { 0, 0 };
+        private static final int[] LAYOUT_ATTRIBUTES = new int[] {
+            android.R.attr.layout_width, android.R.attr.layout_height };
 
         /**
          * AOSP 同形：从 XML 读 layout_width / layout_height。

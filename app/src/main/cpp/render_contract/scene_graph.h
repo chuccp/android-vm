@@ -155,6 +155,7 @@ enum class ScenePropertyKey : uint16_t {
   kHintText = 3,        // kStringUtf8 — TextView/EditText hint 文案
   kHintColor = 4,       // kU32 — TextView/EditText hint 颜色 ARGB
   kCustomFont = 5,      // kStringUtf8 — TextView 自定义字体文件绝对路径
+  kOverlayDrawResource = 6,  // kResourceRef — app-owned dispatchDraw overlay 命令流
 };
 
 struct SceneProperty {

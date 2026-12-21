@@ -9,6 +9,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 #include "core/session_data.h"
 
@@ -50,7 +51,7 @@ struct FrameworkSession {
   std::map<std::string, VObject*> resources_by_apk;
   int32_t app_theme_res_id = 0;
   std::mutex drawable_res_mu;
-  std::map<ObjHeader*, uint32_t> drawable_res;
+  std::unordered_map<ObjHeader*, uint32_t> drawable_res;
   uint64_t uptime_anchor_us = 0;
 };
 

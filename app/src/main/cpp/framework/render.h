@@ -83,6 +83,7 @@ class Canvas {
   void RestoreToCount(int32_t count);
   bool ClipRectF(float l, float t, float r, float b);
   // Canvas(Bitmap)：外置像素面（VM 堆 int[] 直写）。
+  bool has_external_pixels() const { return ext_pixels_ != nullptr; }
   void SetExternalPixels(uint32_t* px, int32_t w, int32_t h);
   void SetBitmapOwner(runtime::VObject* bitmap) { bitmap_owner_ = bitmap; }
   runtime::VObject* bitmap_owner() const { return bitmap_owner_; }

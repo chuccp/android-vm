@@ -7,10 +7,12 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <utility>
 
+#include "core/diag_log.h"
 #include "core/class_linker.h"
 #include "core/vm_types.h"
 #include "guest_jni/jni_env.h"
@@ -88,8 +90,17 @@ GuestNativeJniRuntime::GuestNativeJniRuntime(
     : runtime_(runtime), session_env_(env) {}
 
 JNIEnvExt* GuestNativeJniRuntime::Env() const {
-  JNIEnvExt* current = CurrentJNIEnv();
-  return current != nullptr ? current : session_env_;
+  // 线程专属 JNIEnv 一旦在这里建立就绑定到该 OS 线程：所有 JNI 调用的
+  // local ref 都落在同一张线程表中。此前 g_thread_env 为空时回落到会话
+  // env，首次 Java 回调的 JniLifecycleEnter 又新建 env 并改写 g_thread_env，
+  // 导致 native 线程在调用前后缓存的 local ref 全部失效（libsgmainso worker
+  // 线程 readFromSPUnified 后 GetStringUTFChars 报 JNI invalid reference）。
+  JNIEnvExt* current = CurrentThreadJNIEnv();
+  if (current != nullptr) return current;
+  runtime::VMState* state = session_env_ != nullptr ? session_env_->vmstate : nullptr;
+  JNIEnvExt* env = EnsureCurrentThreadJNIEnv(state);
+  if (env != nullptr) return env;
+  return session_env_;
 }
 
 thread_local std::map<uint64_t, GuestNativeJniRuntime::BorrowedString>
@@ -538,8 +549,53 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
                           error);
   }
   const size_t offset = static_cast<size_t>(target);
+#if defined(__ANDROID__)
+  const std::string& cur_method = NativeCurrentGuestMethod();
+  const bool sec_cmd = cur_method.find("doCommandNative") != std::string::npos;
+  const bool sg_onload = cur_method.find("libsgmainso") != std::string::npos;
+  const bool sec_verbose = dexvm::runtime::VerboseDiagnosticsEnabled();
+  if (sec_verbose && (sec_cmd || sg_onload)) {
+    char extra[384];
+    extra[0] = '\0';
+    if (offset == offsetof(JNINativeInterface, FindClass) ||
+        offset == offsetof(JNINativeInterface, NewStringUTF)) {
+      const std::string str = GuestString(cpu.ReadX(1));
+      std::snprintf(extra, sizeof(extra), " str=%.160s", str.c_str());
+    } else if (offset == offsetof(JNINativeInterface, GetMethodID) ||
+               offset == offsetof(JNINativeInterface, GetStaticMethodID) ||
+               offset == offsetof(JNINativeInterface, GetFieldID) ||
+               offset == offsetof(JNINativeInterface, GetStaticFieldID)) {
+      const uint64_t name_arg = offset == offsetof(JNINativeInterface, GetStaticMethodID) ? 2 : 2;
+      const uint64_t sig_arg = 3;
+      const std::string name = GuestString(cpu.ReadX(name_arg));
+      const std::string sig = GuestString(cpu.ReadX(sig_arg));
+      std::snprintf(extra, sizeof(extra), " name=%.80s sig=%.120s",
+                    name.c_str(), sig.c_str());
+    }
+    __android_log_print(ANDROID_LOG_INFO,
+                        sg_onload ? "DexVmSecOnLoad" : "DexVmSecJniCall",
+                        "off=%zu a1=%llx a2=%llx a3=%llx a4=%llx%s%s",
+                        offset,
+                        static_cast<unsigned long long>(cpu.ReadX(1)),
+                        static_cast<unsigned long long>(cpu.ReadX(2)),
+                        static_cast<unsigned long long>(cpu.ReadX(3)),
+                        static_cast<unsigned long long>(cpu.ReadX(4)), extra,
+                        sg_onload ? (" cur=" + cur_method).c_str() : "");
+  }
+#endif
   std::string call_error;
-  if (DispatchMethodCall(offset, cpu, &call_error)) return true;
+  if (DispatchMethodCall(offset, cpu, &call_error)) {
+    if (sec_verbose && sec_cmd &&
+        (offset == offsetof(JNINativeInterface, CallStaticBooleanMethod) ||
+         offset == offsetof(JNINativeInterface, CallStaticIntMethod) ||
+         offset == offsetof(JNINativeInterface, CallIntMethod) ||
+         offset == offsetof(JNINativeInterface, CallObjectMethod) ||
+         offset == offsetof(JNINativeInterface, NewObject))) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSecJniRet", "off=%zu ret=%llx",
+                          offset, static_cast<unsigned long long>(cpu.ReadX(0)));
+    }
+    return true;
+  }
   if (!call_error.empty()) {
     if (error != nullptr) *error = std::move(call_error);
     return false;

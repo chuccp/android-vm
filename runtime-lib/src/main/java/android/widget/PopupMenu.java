@@ -356,8 +356,7 @@ public class PopupMenu {
         }
 
         @Override
-        public MenuItem setShowAsAction(int actionEnum) {
-            return this;
+        public void setShowAsAction(int actionEnum) {
         }
 
         @Override

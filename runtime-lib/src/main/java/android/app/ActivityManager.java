@@ -17,9 +17,13 @@ public class ActivityManager {
 
     public static class RunningTaskInfo {
         public int id;
+        public int taskId;
         public ComponentName baseActivity;
         public ComponentName topActivity;
+        public ComponentName origActivity;
         public int numActivities;
+        public int numRunning;
+        public boolean isRunning;
         public CharSequence description;
     }
 
@@ -90,6 +94,25 @@ public class ActivityManager {
         return 256;
     }
 
+    /** AOSP ActivityManager.getDeviceConfigurationInfo()（GLES 能力描述）。 */
+    public android.content.pm.ConfigurationInfo getDeviceConfigurationInfo() {
+        android.content.pm.ConfigurationInfo info = new android.content.pm.ConfigurationInfo();
+        info.reqGlEsVersion = 0x30002;
+        return info;
+    }
+
+    /** AOSP ActivityManager.getProcessMemoryInfo()：按 pid 返回内存快照。 */
+    public android.os.Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) {
+        if (pids == null) return new android.os.Debug.MemoryInfo[0];
+        android.os.Debug.MemoryInfo[] result = new android.os.Debug.MemoryInfo[pids.length];
+        for (int i = 0; i < pids.length; i++) {
+            android.os.Debug.MemoryInfo info = new android.os.Debug.MemoryInfo();
+            android.os.Debug.getMemoryInfo(info);
+            result[i] = info;
+        }
+        return result;
+    }
+
     /** Size of the large application heap in MiB. */
     public int getLargeMemoryClass() {
         return 512;
@@ -103,8 +126,35 @@ public class ActivityManager {
         return 96;
     }
 
+    /**
+     * 当前进程最近前台 Activity 组件（生命周期驱动在 Activity 切到前台时同步；
+     * 等价 AMS ActivityTaskManagerService 的 top-resumed 记录）。Android 5.0+
+     * 的 getRunningTasks 只返回调用方自己的任务，因此这里投影为本进程一个任务。
+     */
+    public static volatile String sTopPackage;
+    public static volatile String sTopClass;
+
     public List<RunningTaskInfo> getRunningTasks(int maxNum) {
-        return new ArrayList<RunningTaskInfo>();
+        ArrayList<RunningTaskInfo> result = new ArrayList<>();
+        if (maxNum <= 0) return result;
+        String pkg = sTopPackage;
+        if (pkg == null || pkg.isEmpty()) pkg = ActivityThread.currentPackageName();
+        if (pkg == null || pkg.isEmpty()) return result;
+        String cls = sTopClass;
+        ComponentName top = (cls != null && !cls.isEmpty())
+                ? new ComponentName(pkg, cls) : null;
+        RunningTaskInfo info = new RunningTaskInfo();
+        info.id = 1;
+        info.taskId = 1;
+        info.baseActivity = top;
+        info.topActivity = top;
+        info.origActivity = top;
+        info.numActivities = 1;
+        info.numRunning = 1;
+        info.isRunning = true;
+        info.description = pkg;
+        result.add(info);
+        return result;
     }
 
     public List<RunningServiceInfo> getRunningServices(int maxNum) {

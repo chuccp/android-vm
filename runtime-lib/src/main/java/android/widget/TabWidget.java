@@ -7,6 +7,7 @@ package android.widget;
  * 无对应后端时不伪造数据。
  */
 public class TabWidget extends android.widget.LinearLayout implements android.view.View.OnFocusChangeListener {
+    private int mSelectedTab = -1;
 
     public TabWidget(android.content.Context a0) {
         super(a0);
@@ -28,15 +29,16 @@ public class TabWidget extends android.widget.LinearLayout implements android.vi
     }
 
     public int getChildDrawingOrder(int a0, int a1) {
-        return 0;
+        return a1;
     }
 
     public android.view.View getChildTabViewAt(int a0) {
-        return null;
+        if (a0 < 0 || a0 >= getChildCount()) return null;
+        return getChildAt(a0);
     }
 
     public int getTabCount() {
-        return 0;
+        return getChildCount();
     }
 
     public void setDividerDrawable(android.graphics.drawable.Drawable a0) {
@@ -76,9 +78,18 @@ public class TabWidget extends android.widget.LinearLayout implements android.vi
     }
 
     public void dispatchDraw(android.graphics.Canvas a0) {
+        super.dispatchDraw(a0);
     }
 
-    public void setCurrentTab(int a0) {
+    public void setCurrentTab(int index) {
+        if (index < 0 || index >= getTabCount() || index == mSelectedTab) return;
+        if (mSelectedTab >= 0) {
+            android.view.View old = getChildTabViewAt(mSelectedTab);
+            if (old != null) old.setSelected(false);
+        }
+        mSelectedTab = index;
+        android.view.View now = getChildTabViewAt(index);
+        if (now != null) now.setSelected(true);
     }
 
     public java.lang.CharSequence getAccessibilityClassName() {
@@ -91,10 +102,19 @@ public class TabWidget extends android.widget.LinearLayout implements android.vi
     public void setEnabled(boolean a0) {
     }
 
-    public void addView(android.view.View a0) {
+    public void addView(android.view.View child) {
+        if (child == null) return;
+        if (child.getLayoutParams() == null) {
+            child.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LayoutParams.MATCH_PARENT, 1.0f));
+        }
+        child.setFocusable(true);
+        super.addView(child);
     }
 
     public void removeAllViews() {
+        super.removeAllViews();
+        mSelectedTab = -1;
     }
 
     public android.view.PointerIcon onResolvePointerIcon(android.view.MotionEvent a0, int a1) {

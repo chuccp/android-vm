@@ -7,6 +7,7 @@ public final class MessageQueue {
     }
 
     private Message mMessages;
+    private int mNextBarrierToken;
     private boolean mQuitting;
     private IdleHandler[] mIdleHandlers = new IdleHandler[0];
 
@@ -55,29 +56,109 @@ public final class MessageQueue {
         return true;
     }
 
-    /** Virtual-time queue step used by Looper.loop and stage-driven guest execution. */
-    synchronized Message next() {
+    /**
+     * AOSP MessageQueue.postSyncBarrier()：插入同步屏障消息（target==null）。
+     * 屏障阻止其后所有同步消息派发，直到 removeSyncBarrier(token)。
+     */
+    public int postSyncBarrier() {
+        return postSyncBarrier(VmLooper.uptimeMillis());
+    }
+
+    private synchronized int postSyncBarrier(long when) {
+        final int token = mNextBarrierToken++;
+        final Message msg = Message.obtain();
+        msg.markInUse();
+        msg.when = when;
+        msg.arg1 = token;
+
+        Message prev = null;
+        Message pos = mMessages;
+        if (when != 0) {
+            while (pos != null && pos.when <= when) {
+                prev = pos;
+                pos = pos.next;
+            }
+        }
+        msg.next = pos;
+        if (prev != null) {
+            prev.next = msg;
+        } else {
+            mMessages = msg;
+        }
+        notifyAll();
+        VmLooper.wake();
+        return token;
+    }
+
+    /** AOSP MessageQueue.removeSyncBarrier(int)：移除指定 token 的同步屏障。 */
+    public synchronized void removeSyncBarrier(int token) {
+        Message prev = null;
+        Message current = mMessages;
+        while (current != null && (current.target != null || current.arg1 != token)) {
+            prev = current;
+            current = current.next;
+        }
+        if (current == null) {
+            throw new IllegalStateException("The specified message queue synchronization "
+                    + " barrier token has not been posted or has already been removed.");
+        }
+        final boolean needWake = prev == null;
+        if (prev != null) {
+            prev.next = current.next;
+        } else {
+            mMessages = current.next;
+        }
+        current.next = null;
+        current.recycleUnchecked();
+        if (needWake) {
+            notifyAll();
+            VmLooper.wake();
+        }
+    }
+
+    /**
+     * 取出 now 时刻可派发的消息；若队首是同步屏障，则只允许越过屏障派发
+     * 异步消息（FLAG_ASYNCHRONOUS），其余同步消息继续被屏障阻挡。
+     */
+    private Message dequeueDueLocked(long now) {
         Message head = mMessages;
-        if (head == null || head.when > VmLooper.uptimeMillis()) {
-            runIdleHandlers();
-            head = mMessages;
-            if (head == null) return null;
+        if (head == null || head.when > now) return null;
+        if (head.target == null) {
+            Message prev = head;
+            Message msg = head.next;
+            while (msg != null && !msg.isAsynchronous()) {
+                prev = msg;
+                msg = msg.next;
+            }
+            if (msg == null || msg.when > now) return null;
+            prev.next = msg.next;
+            msg.next = null;
+            return msg;
         }
         mMessages = head.next;
         head.next = null;
         return head;
     }
 
+    /** Virtual-time queue step used by Looper.loop and stage-driven guest execution. */
+    synchronized Message next() {
+        long now = VmLooper.uptimeMillis();
+        Message head = dequeueDueLocked(now);
+        if (head == null) {
+            runIdleHandlers();
+            head = dequeueDueLocked(VmLooper.uptimeMillis());
+        }
+        return head;
+    }
+
     /** Real-time queue step used by the host session pump. */
     synchronized Message nextDue() {
-        Message head = mMessages;
-        if (head == null || head.when > VmLooper.uptimeMillis()) {
+        long now = VmLooper.uptimeMillis();
+        Message head = dequeueDueLocked(now);
+        if (head == null) {
             runIdleHandlers();
-            head = mMessages;
-            if (head == null || head.when > VmLooper.uptimeMillis()) return null;
+            head = dequeueDueLocked(VmLooper.uptimeMillis());
         }
-        mMessages = head.next;
-        head.next = null;
         return head;
     }
 
@@ -91,22 +172,23 @@ public final class MessageQueue {
             for (;;) {
                 if (Thread.interrupted()) interrupted = true;
                 long now = VmLooper.uptimeMillis();
+                Message msg = dequeueDueLocked(now);
+                if (msg != null) return msg;
                 Message head = mMessages;
                 if (head == null) {
                     runIdleHandlers();
+                    msg = dequeueDueLocked(VmLooper.uptimeMillis());
+                    if (msg != null) return msg;
                     head = mMessages;
-                }
-
-                if (head != null && head.when <= now) {
-                    mMessages = head.next;
-                    head.next = null;
-                    return head;
                 }
                 if (mQuitting) return null;
 
                 try {
                     if (head == null) {
                         wait();
+                    } else if (head.target == null) {
+                        // 同步屏障阻挡：等待 removeSyncBarrier 或新消息入队唤醒。
+                        wait(1L);
                     } else {
                         long delay = head.when - now;
                         wait(delay > 0L ? delay : 1L);
@@ -135,6 +217,34 @@ public final class MessageQueue {
             System.arraycopy(retained, 0, next, 0, write);
             mIdleHandlers = next;
         }
+    }
+
+    public synchronized Message peekForDebug() { return mMessages; }
+
+    /** 从队列摘出消息但不回收（供 ActivityThread 取回待处理事务后派发）。 */
+    public synchronized boolean removeForDispatch(Message message) {
+        if (message == null) return false;
+        Message previous = null;
+        Message current = mMessages;
+        while (current != null) {
+            if (current == message) {
+                if (previous == null) {
+                    mMessages = current.next;
+                } else {
+                    previous.next = current.next;
+                }
+                current.next = null;
+                return true;
+            }
+            previous = current;
+            current = current.next;
+        }
+        return false;
+    }
+
+    /** 回收已派发的事务消息（调用方必须已经从队列摘出）。 */
+    public void recycleDispatched(Message message) {
+        if (message != null) message.recycleUnchecked();
     }
 
     synchronized void quit(boolean safe) {

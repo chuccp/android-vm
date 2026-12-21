@@ -27,24 +27,25 @@ public class Resources {
     public Resources(ClassLoader classLoader) {
     }
 
+    private static boolean sLoggedMetrics;
+
     public DisplayMetrics getDisplayMetrics() {
-        // 密度是宿主提供的值，经 VmContext 取（此前由 native seam 写字段）。
-        if (mDisplayMetrics.density <= 0f) {
-            mDisplayMetrics.density = VmContext.density();
-            mDisplayMetrics.scaledDensity = VmContext.scaledDensity();
-            mDisplayMetrics.densityDpi = VmContext.densityDpi();
-            mDisplayMetrics.xdpi = VmContext.xdpi();
-            mDisplayMetrics.ydpi = VmContext.ydpi();
+        // AOSP：Resources 的 DisplayMetrics 由 ResourcesManager 随窗口/配置
+        // 持续同步。这里由 VmContext（guest 窗口 + 宿主 display 密度）提供
+        // 唯一来源，每次取值都刷新，避免早期读到回退 720x1280 后被永久缓存。
+        DisplayMetrics dm = mDisplayMetrics;
+        dm.density = VmContext.density();
+        dm.scaledDensity = VmContext.scaledDensity();
+        dm.densityDpi = VmContext.densityDpi();
+        dm.xdpi = VmContext.xdpi();
+        dm.ydpi = VmContext.ydpi();
+        dm.widthPixels = VmContext.widthPixels();
+        dm.heightPixels = VmContext.heightPixels();
+        if (!sLoggedMetrics) {
+            sLoggedMetrics = true;
+            android.util.Log.d("DexVmRes", "displayMetrics=" + dm);
         }
-        // 画布尺寸随会话/旋转变化，每次取值都对当前内容根同步（AOSP 里由
-        // ContextImpl 的 ResourcesManager 更新；这里由 Context 面自己给）。
-        if (mDisplayMetrics.widthPixels <= 0) {
-            mDisplayMetrics.widthPixels = VmContext.widthPixels();
-        }
-        if (mDisplayMetrics.heightPixels <= 0) {
-            mDisplayMetrics.heightPixels = VmContext.heightPixels();
-        }
-        return mDisplayMetrics;
+        return dm;
     }
 
     public Configuration getConfiguration() {

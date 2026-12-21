@@ -14,7 +14,7 @@ public class PasswordTransformationMethod implements TransformationMethod {
     private static final PasswordTransformationMethod sInstance =
             new PasswordTransformationMethod();
 
-    public static TransformationMethod getInstance() {
+    public static PasswordTransformationMethod getInstance() {
         return sInstance;
     }
 

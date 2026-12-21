@@ -12,6 +12,15 @@ public class ComponentInfo extends PackageItemInfo {
     public ComponentInfo() {
     }
 
+    /** AOSP ComponentInfo.isEnabled()/setEnabled()。 */
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+    }
+
     public ComponentInfo(ComponentInfo orig) {
         super(orig);
         if (orig == null) return;

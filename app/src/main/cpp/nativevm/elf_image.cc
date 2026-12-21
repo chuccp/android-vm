@@ -30,6 +30,11 @@ constexpr int64_t kDtNeeded = 1;
 constexpr int64_t kDtHash = 4;
 constexpr int64_t kDtGnuHash = 0x6ffffef5;
 constexpr int64_t kDtStrtab = 5;
+constexpr int64_t kDtVersym = 0x6ffffff0;
+constexpr int64_t kDtVerdef = 0x6ffffffc;
+constexpr int64_t kDtVerdefnum = 0x6ffffffd;
+constexpr int64_t kDtVerneed = 0x6ffffffe;
+constexpr int64_t kDtVerneednum = 0x6fffffff;
 constexpr int64_t kDtSymtab = 6;
 constexpr int64_t kDtStrsz = 10;
 constexpr int64_t kDtSyment = 11;
@@ -316,9 +321,19 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
       parsed.sections.push_back(header);
     }
   }
+  // 只有"可用"的 SHT_DYNSYM（offset/size 在文件内、entsize 合法、link 指向
+  // 可读字符串表）才阻止 PT_DYNAMIC 回落。Android 的 ELF loader 按程序头 +
+  // PT_DYNAMIC 装载；加固/去节头产物的 section header 常是伪值（如 all-ones），
+  // 若只看 type/link 会被伪 SHT_DYNSYM 骗过，进而报 missing .dynsym/.dynstr。
+  auto section_readable = [&](const SectionHeader &section) {
+    return section.offset <= data.size() &&
+           section.size <= data.size() - section.offset;
+  };
   bool has_dynamic_symbols = false;
   for (const SectionHeader &section : parsed.sections) {
-    if (section.type == kShtDynsym && section.link < parsed.sections.size()) {
+    if (section.type == kShtDynsym && section.entsize >= 24 &&
+        section_readable(section) && section.link < parsed.sections.size() &&
+        section_readable(parsed.sections[section.link])) {
       has_dynamic_symbols = true;
       break;
     }
@@ -331,6 +346,11 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
     uint64_t symbol_entry_size = 24;
     uint64_t hash_address = 0;
     uint64_t gnu_hash_address = 0;
+    uint64_t versym_address = 0;
+    uint64_t verdef_address = 0;
+    uint64_t verdef_count = 0;
+    uint64_t verneed_address = 0;
+    uint64_t verneed_count = 0;
     for (uint64_t offset = parsed.dynamic_file_offset;
          offset + 16 <= data.size(); offset += 16) {
       DynamicEntry entry;
@@ -345,6 +365,11 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
       if (entry.tag == kDtSyment) symbol_entry_size = entry.value;
       if (entry.tag == kDtHash) hash_address = entry.value;
       if (entry.tag == kDtGnuHash) gnu_hash_address = entry.value;
+      if (entry.tag == kDtVersym) versym_address = entry.value;
+      if (entry.tag == kDtVerdef) verdef_address = entry.value;
+      if (entry.tag == kDtVerdefnum) verdef_count = entry.value;
+      if (entry.tag == kDtVerneed) verneed_address = entry.value;
+      if (entry.tag == kDtVerneednum) verneed_count = entry.value;
     }
     uint64_t strings_offset = 0;
     uint64_t symbols_offset = 0;
@@ -426,6 +451,64 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
       symbols.link = strings_index;
       symbols.entsize = symbol_entry_size;
       parsed.sections.push_back(symbols);
+      const uint32_t symbols_index =
+          static_cast<uint32_t>(parsed.sections.size() - 1);
+      // PT_DYNAMIC 里的 GNU 符号版本信息（DT_VERSYM / DT_VERDEF /
+      // DT_VERNEED）同样合成节视图，供后续版本化符号解析使用。
+      auto vaddr_remaining = [&](uint64_t address, uint64_t *out_offset,
+                                 uint64_t *out_size) {
+        for (const ProgramHeader &header : parsed.programs) {
+          if (header.type != kPtLoad || address < header.vaddr ||
+              address - header.vaddr >= header.filesz) {
+            continue;
+          }
+          const uint64_t relative = address - header.vaddr;
+          if (header.offset > data.size() ||
+              relative > data.size() - header.offset ||
+              header.filesz - relative > data.size() - header.offset - relative) {
+            return false;
+          }
+          *out_offset = header.offset + relative;
+          *out_size = header.filesz - relative;
+          return true;
+        }
+        return false;
+      };
+      if (versym_address != 0) {
+        uint64_t versym_offset = 0;
+        if (VaddrToFileOffset(parsed, data, versym_address,
+                              symbol_count * sizeof(uint16_t),
+                              &versym_offset)) {
+          SectionHeader versym;
+          versym.type = kShtGnuVersym;
+          versym.offset = versym_offset;
+          versym.size = symbol_count * sizeof(uint16_t);
+          versym.link = static_cast<uint32_t>(symbols_index);
+          parsed.sections.push_back(versym);
+        }
+      }
+      if (verdef_address != 0 && verdef_count != 0) {
+        uint64_t verdef_offset = 0, verdef_size = 0;
+        if (vaddr_remaining(verdef_address, &verdef_offset, &verdef_size)) {
+          SectionHeader verdef;
+          verdef.type = kShtGnuVerdef;
+          verdef.offset = verdef_offset;
+          verdef.size = std::min<uint64_t>(verdef_size, 4u << 20);
+          verdef.link = strings_index;
+          parsed.sections.push_back(verdef);
+        }
+      }
+      if (verneed_address != 0 && verneed_count != 0) {
+        uint64_t verneed_offset = 0, verneed_size = 0;
+        if (vaddr_remaining(verneed_address, &verneed_offset, &verneed_size)) {
+          SectionHeader verneed;
+          verneed.type = kShtGnuVerneed;
+          verneed.offset = verneed_offset;
+          verneed.size = std::min<uint64_t>(verneed_size, 4u << 20);
+          verneed.link = strings_index;
+          parsed.sections.push_back(verneed);
+        }
+      }
     }
   }
   return parsed;

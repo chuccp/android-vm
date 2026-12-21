@@ -52,13 +52,30 @@ public class ListView extends AdapterView<ListAdapter> {
         final int widthSize = MeasureSpec.getSize(widthMeasureSpec);
         final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
         int total = 0;
+        final int listPadH = getPaddingLeft() + getPaddingRight();
         for (int i = 0; i < getChildCount(); i++) {
             android.view.View child = getChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
-            int childWidthSpec = MeasureSpec.makeMeasureSpec(
-                    widthMode == MeasureSpec.UNSPECIFIED ? 0 : widthSize,
-                    MeasureSpec.AT_MOST);
-            child.measure(childWidthSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            // AOSP AbsListView.measureScrapChild：子项按自身 LayoutParams 测量；
+            // match_parent 宽度拿 EXACTLY，固定高度拿 EXACTLY，wrap_content 高度
+            // 走 UNSPECIFIED（由子 View 的 onMeasure 决定，例如 TextView 的
+            // minHeight / 多行折行）。此前一律 AT_MOST 宽度 + UNSPECIFIED 高度，
+            // 列表项 TextView 的 match_parent 宽度被压成文字宽、gravity 失效、
+            // 固定高度被忽略（淘宝 More 菜单项挤压/贴左边）。
+            android.view.ViewGroup.LayoutParams lp = child.getLayoutParams();
+            final int cw = lp != null ? lp.width
+                    : android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            final int ch = lp != null ? lp.height
+                    : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+            final int childWidthSpec = android.view.ViewGroup.getChildMeasureSpec(
+                    widthMeasureSpec, listPadH, cw);
+            final int childHeightSpec;
+            if (ch > 0) {
+                childHeightSpec = MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY);
+            } else {
+                childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            }
+            child.measure(childWidthSpec, childHeightSpec);
             total += child.getMeasuredHeight();
         }
         int height = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
@@ -98,5 +115,27 @@ public class ListView extends AdapterView<ListAdapter> {
 
     public void setOnItemClickListener(OnItemClickListener listener) {
         super.setOnItemClickListener(listener);
+    }
+
+    private LegacyDragScroller mDrag;
+
+    private LegacyDragScroller drag() {
+        if (mDrag == null) mDrag = new LegacyDragScroller(this, false);
+        return mDrag;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(android.view.MotionEvent ev) {
+        return drag().onInterceptTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent ev) {
+        return drag().onTouchEvent(ev);
+    }
+
+    @Override
+    public void computeScroll() {
+        if (mDrag != null) mDrag.computeScroll();
     }
 }

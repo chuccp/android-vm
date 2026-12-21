@@ -217,8 +217,27 @@ public class ImageView extends View {
             drawable.setCallback(this);
             drawable.setVisible(getVisibility() == VISIBLE, false);
             drawable.setBounds(0, 0, getWidth(), getHeight());
+            // AOSP ImageView.updateDrawableState：stateful drawable（selector 图标等）
+            // 装载时即按当前 view 状态选态，而不是等到下一次状态变化。
+            if (drawable.isStateful()) drawable.setState(getDrawableState());
         }
         invalidate();
+    }
+
+    // AOSP ImageView.drawableStateChanged：View 状态（selected/pressed/enabled…）
+    // 变化后把新的 drawable state 传给图像 drawable（StateListDrawable/着色表据此换态）。
+    @Override
+    protected void drawableStateChanged() {
+        super.drawableStateChanged();
+        updateDrawableState();
+    }
+
+    private void updateDrawableState() {
+        if (mDrawable != null && mDrawable.isStateful()) {
+            if (mDrawable.setState(getDrawableState())) {
+                invalidate();
+            }
+        }
     }
 
     public Drawable getDrawable() {

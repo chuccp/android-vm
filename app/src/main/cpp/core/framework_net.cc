@@ -65,7 +65,7 @@ Value NetZeroInt(VMState& state, VObject*, const Value*, size_t, bool* ok) {
 }
 
 VClass* AllocClass(ClassLinker* linker) {
-  void* mem = linker->heap()->Alloc(sizeof(VClass));
+  void* mem = linker->heap()->Alloc(sizeof(VClass), true);
   if (mem == nullptr) return nullptr;
   VClass* k = new (mem) VClass();
   k->status = ClassStatus::kInitialized;

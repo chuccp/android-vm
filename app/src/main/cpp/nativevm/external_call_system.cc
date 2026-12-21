@@ -159,6 +159,20 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
   if (name == "getpgrp") {
     return finish(set_result(process_virtual_group_id_));
   }
+  if (name == "setpgrp") {
+    // bionic: int setpgrp(void) { return setpgid(0, 0); } —— 将进程组设为自身 pid。
+    const uint32_t self_pid = process_virtual_pid_ != 0
+                                  ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid());
+    process_virtual_group_id_ = self_pid;
+    if (syscalls_ != nullptr) {
+      syscalls_->SetProcessIdentity(
+          process_virtual_pid_, process_virtual_parent_pid_,
+          process_virtual_uid_, process_virtual_group_id_,
+          process_virtual_session_id_);
+    }
+    return finish(set_result(0));
+  }
   if (name == "setpgid") {
     const int32_t pid_arg = static_cast<int32_t>(cpu.ReadX(0));
     const int32_t group_arg = static_cast<int32_t>(cpu.ReadX(1));

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwctype>
 #include <sys/time.h>
 #include <vector>
 #include <map>
@@ -1505,11 +1506,12 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   if (name == "zlibCompileFlags") {
     return finish(set_result(::zlibCompileFlags()));
   }
-  if (name == "compress" || name == "uncompress") {
+  if (name == "compress" || name == "uncompress" || name == "compress2") {
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t destination_length_address = cpu.ReadX(1);
     const uint64_t source = cpu.ReadX(2);
     const size_t source_length = static_cast<size_t>(cpu.ReadX(3));
+    const int level = name == "compress2" ? static_cast<int>(cpu.ReadX(4)) : Z_DEFAULT_COMPRESSION;
     uint64_t destination_capacity = 0;
     if (!address_space_.ReadU64(destination_length_address,
                                 &destination_capacity) ||
@@ -1527,8 +1529,11 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         name == "compress"
             ? ::compress(destination_bytes.data(), &output_length,
                          source_bytes.data(), source_length)
-            : ::uncompress(destination_bytes.data(), &output_length,
-                           source_bytes.data(), source_length);
+            : name == "compress2"
+                  ? ::compress2(destination_bytes.data(), &output_length,
+                                source_bytes.data(), source_length, level)
+                  : ::uncompress(destination_bytes.data(), &output_length,
+                                 source_bytes.data(), source_length);
     if (result == Z_OK) {
       if (output_length > destination_capacity ||
           !address_space_.Write(destination, destination_bytes.data(),
@@ -1800,6 +1805,65 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   }
   if (name == "__ctype_get_mb_cur_max") {
     return finish(set_result(__ctype_get_mb_cur_max()));
+  }
+  if (name == "setvbuf") {
+    // 仅做兼容：缓冲策略由 guest 自己管理（stdio 封装在宿主持有真实 FILE*）。
+    return finish(set_result(0));
+  }
+  if (name == "mallinfo") {
+    // struct mallinfo（10 个 int，40 字节）由 arm64 AAPCS 通过 x8 间接返回。
+    const uint64_t out = cpu.ReadX(8);
+    if (out != 0) {
+      for (int i = 0; i < 10; ++i) address_space_.WriteU32(out + i * 4, 0);
+    }
+    return finish(set_result(out));
+  }
+  if (name == "execvp") {
+    return finish(set_syscall_error(ENOENT));
+  }
+  if (name == "wctype") {
+    std::string cls, err;
+    if (!ReadGuestCString(address_space_, cpu.ReadX(0), 32, &cls, &err)) {
+      return finish(set_result(0));
+    }
+    int id = 0;
+    if (cls == "alnum") id = 1;
+    else if (cls == "alpha") id = 2;
+    else if (cls == "blank") id = 3;
+    else if (cls == "cntrl") id = 4;
+    else if (cls == "digit") id = 5;
+    else if (cls == "graph") id = 6;
+    else if (cls == "lower") id = 7;
+    else if (cls == "print") id = 8;
+    else if (cls == "punct") id = 9;
+    else if (cls == "space") id = 10;
+    else if (cls == "upper") id = 11;
+    else if (cls == "xdigit") id = 12;
+    return finish(set_result(static_cast<uint64_t>(id)));
+  }
+  if (name == "iswctype") {
+    const std::wint_t wc = static_cast<std::wint_t>(cpu.ReadX(0));
+    const uint64_t id = cpu.ReadX(1);
+    int r = 0;
+    switch (id) {
+      case 1: r = std::iswalnum(wc); break;
+      case 2: r = std::iswalpha(wc); break;
+      case 3: r = std::iswblank(wc); break;
+      case 4: r = std::iswcntrl(wc); break;
+      case 5: r = std::iswdigit(wc); break;
+      case 6: r = std::iswgraph(wc); break;
+      case 7: r = std::iswlower(wc); break;
+      case 8: r = std::iswprint(wc); break;
+      case 9: r = std::iswpunct(wc); break;
+      case 10: r = std::iswspace(wc); break;
+      case 11: r = std::iswupper(wc); break;
+      case 12: r = std::iswxdigit(wc); break;
+      default: r = 0; break;
+    }
+    return finish(set_result(r != 0 ? 1u : 0u));
+  }
+  if (name == "wcsftime") {
+    return finish(set_result(0));
   }
   if (name == "__FD_SET_chk" || name == "__FD_CLR_chk" ||
       name == "__FD_ISSET_chk") {

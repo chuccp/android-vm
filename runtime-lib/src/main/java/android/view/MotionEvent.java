@@ -68,7 +68,7 @@ public final class MotionEvent extends InputEvent {
     private int mMetaState;
     private float mXPrecision = 1.0f;
     private float mYPrecision = 1.0f;
-    private int mDeviceId = -1;
+    private int mDeviceId = 0;
     private int mEdgeFlags;
     private int mSource = 0x1002;  // InputDevice.SOURCE_TOUCHSCREEN
     private int mFlags;
@@ -93,7 +93,7 @@ public final class MotionEvent extends InputEvent {
 
     /** 简化构造（单指针测试面）。 */
     public MotionEvent(long downTime, long eventTime, int action, float x, float y) {
-        this(downTime, eventTime, action, 1, null, null, 0, 0, 1, 1, -1, 0,
+        this(downTime, eventTime, action, 1, null, null, 0, 0, 1, 1, 0, 0,
                 0x1002, 0);
         this.mX[0] = x;
         this.mY[0] = y;
@@ -456,6 +456,11 @@ public final class MotionEvent extends InputEvent {
 
     public final int getDeviceId() {
         return this.mDeviceId;
+    }
+
+    /** AOSP MotionEvent.getDevice()：按 deviceId 关联 InputDevice（-1=虚拟设备）。 */
+    public final android.view.InputDevice getDevice() {
+        return android.view.InputDevice.getDevice(this.mDeviceId);
     }
 
     public final float getXPrecision() {

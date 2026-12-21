@@ -185,6 +185,58 @@ public class MethodHandles {
             return new MethodHandle.Direct(mn, type);
         }
 
+        public MethodHandle unreflectGetter(java.lang.reflect.Field f)
+                throws IllegalAccessException {
+            Objects.requireNonNull(f, "null field");
+            if (!f.isAccessible()
+                    && (!Modifier.isPublic(f.getModifiers())
+                        || !Modifier.isPublic(f.getDeclaringClass().getModifiers()))) {
+                throw new IllegalAccessException(f.toString());
+            }
+            f.setAccessible(true);
+            boolean isStatic = Modifier.isStatic(f.getModifiers());
+            int refKind = isStatic ? MemberName.REF_getStatic : MemberName.REF_getField;
+            MethodType type = isStatic
+                    ? MethodType.methodType(f.getType())
+                    : MethodType.methodType(f.getType(), f.getDeclaringClass());
+            MemberName mn = new MemberName(f.getDeclaringClass(), f.getName(),
+                    FieldDescriptor(f.getType()), refKind);
+            return new MethodHandle.Direct(mn, type);
+        }
+
+        public MethodHandle unreflectSetter(java.lang.reflect.Field f)
+                throws IllegalAccessException {
+            Objects.requireNonNull(f, "null field");
+            if (!f.isAccessible()
+                    && (!Modifier.isPublic(f.getModifiers())
+                        || !Modifier.isPublic(f.getDeclaringClass().getModifiers()))) {
+                throw new IllegalAccessException(f.toString());
+            }
+            f.setAccessible(true);
+            boolean isStatic = Modifier.isStatic(f.getModifiers());
+            int refKind = isStatic ? MemberName.REF_putStatic : MemberName.REF_putField;
+            MethodType type = isStatic
+                    ? MethodType.methodType(void.class, f.getType())
+                    : MethodType.methodType(void.class, new Class<?>[] { f.getDeclaringClass(), f.getType() });
+            MemberName mn = new MemberName(f.getDeclaringClass(), f.getName(),
+                    FieldDescriptor(f.getType()), refKind);
+            return new MethodHandle.Direct(mn, type);
+        }
+
+        private static String FieldDescriptor(Class<?> t) {
+            if (t == int.class) return "I";
+            if (t == long.class) return "J";
+            if (t == float.class) return "F";
+            if (t == double.class) return "D";
+            if (t == boolean.class) return "Z";
+            if (t == byte.class) return "B";
+            if (t == char.class) return "C";
+            if (t == short.class) return "S";
+            String n = t.getName().replace('.', '/');
+            if (n.startsWith("[")) return n;
+            return "L" + n + ";";
+        }
+
         public MethodHandle findVirtual(Class<?> refc, String name, MethodType type)
                 throws NoSuchMethodException, IllegalAccessException {
             return FindMethod(refc, name, type, MemberName.REF_invokeVirtual);

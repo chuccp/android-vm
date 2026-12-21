@@ -139,6 +139,14 @@ public final class ColorStateList implements Parcelable {
         if (stateSet == null) return false;
         for (int s : spec) {
             if (s == 0) break;
+            final boolean mustMatch;
+            if (s > 0) {
+                mustMatch = true;
+            } else {
+                // AOSP StateSet：负值 = 该状态必须不存在。
+                s = -s;
+                mustMatch = false;
+            }
             boolean found = false;
             for (int v : stateSet) {
                 if (v == s) {
@@ -146,7 +154,7 @@ public final class ColorStateList implements Parcelable {
                     break;
                 }
             }
-            if (!found) return false;
+            if (mustMatch != found) return false;
         }
         return true;
     }

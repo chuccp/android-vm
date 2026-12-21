@@ -17,6 +17,8 @@ public final class R {
         private attr() {
         }
 
+        public static final int layout_width = 16842996;
+        public static final int layout_height = 16842997;
         public static final int state_enabled = 16842910;
         public static final int state_focused = 16842908;
         public static final int state_selected = 16842913;

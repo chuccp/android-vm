@@ -4,6 +4,7 @@
 
 namespace dexvm::runtime {
 
+Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value BDCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLFindClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetParent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -31,6 +32,8 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
 bool InvokeVirtualNamed(VMState& state, VObject* obj, const char* name, std::vector<std::string> params, const char* ret, const Value* args, size_t n, Value* out);
 Value MakeURL(VMState& state, const classpath::ResourceHit& hit, bool* ok);
 Value NoopClinit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ObjectStreamClassHasStaticInitializer(VMState& state, VObject* self,
+                                            const Value* args, size_t n, bool* ok);
 Value PCLInit1(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PCLInit2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SLModuleIteratorFor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

@@ -124,6 +124,10 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
 #endif
     return 1;
   }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmDlopen", "dlopen path=%s flags=0x%x",
+                      path.c_str(), flags);
+#endif
   auto existing_handle = dl_handles_.find(path);
   if (existing_handle != dl_handles_.end()) {
     dl_handle_refs_[existing_handle->second]++;
@@ -165,6 +169,10 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
       std::string resolver_error;
       if (!guest_library_resolver_(path, &elf, &resolver_error) ||
           elf.empty()) {
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmDlopen", "dlopen fail path=%s err=%s",
+                            path.c_str(), resolver_error.c_str());
+#endif
         dl_error_ = AllocateGuestString(
             "nativevm: Guest library is not loaded: " + path +
                 (resolver_error.empty() ? std::string()

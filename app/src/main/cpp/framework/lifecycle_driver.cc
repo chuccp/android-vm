@@ -47,6 +47,16 @@ struct LifecycleDispatchScope {
   ~LifecycleDispatchScope() { dexvm::runtime::PopLifecycleDispatch(); }
 };
 
+// AOSP ActivityRecord.finishing：finish() 一旦调用，该实例立即失去复用资格，
+// 后续 startActivity(CLEAR_TOP/singleTop) 不得再向其派发 onNewIntent。
+bool ActivityMarkedFinishing(VObject* activity) {
+  if (activity == nullptr || activity->klass == nullptr) return false;
+  if (VField* f = FindInstanceField(activity->klass, "mFinished")) {
+    return *(activity->field_data() + f->offset) != 0;
+  }
+  return false;
+}
+
 // AOSP PackageParser 相对名展开：'.X' -> pkg.X；含 '.' 原样；否则 pkg.X。
 std::string ExpandName(const std::string& pkg, const std::string& name) {
   if (name.empty()) return name;
@@ -151,6 +161,14 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
     cfg.providers.push_back(std::move(spec));
   }
   cfg.activity_class = ExpandName(manifest.package_name, manifest.launcher_activity);
+  for (const auto& a : manifest.activities) {
+    const std::string full = ExpandName(manifest.package_name, a.name);
+    if (!full.empty() && a.launch_mode != 0) cfg.activity_launch_modes[full] = a.launch_mode;
+    if (!a.target_name.empty() && a.launch_mode != 0) {
+      cfg.activity_launch_modes[ExpandName(manifest.package_name, a.target_name)] =
+          a.launch_mode;
+    }
+  }
   // install Providers by descending initOrder（docs 19.2）
   std::stable_sort(cfg.providers.begin(), cfg.providers.end(),
                    [](const ProviderSpec& a, const ProviderSpec& b) {
@@ -357,6 +375,50 @@ bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) 
   return true;
 }
 
+// 同步 android.app.ActivityManager.getRunningTasks 的顶层任务投影：
+// AOSP 中 getRunningTasks 返回调用方自己的任务并带真实 topActivity/baseActivity
+// 组件（ActivityTaskManagerService 维护 top-resumed）。VM 没有系统服务进程，
+// 由生命周期驱动在 Activity 成为前台时写入最近前台组件。
+static void SyncTopActivityForActivityManager(VMState& state, VObject* base_context,
+                                              VObject* activity) {
+  if (activity == nullptr || activity->klass == nullptr) return;
+  std::string cls = activity->klass->descriptor;
+  if (cls.size() >= 2 && cls.front() == 'L' && cls.back() == ';') {
+    cls = cls.substr(1, cls.size() - 2);
+  }
+  for (char& c : cls) {
+    if (c == '/') c = '.';
+  }
+  std::string pkg;
+  if (base_context != nullptr) {
+    if (VField* f = FindInstanceField(base_context->klass, "mPackageName")) {
+      ObjHeader* s = GetRefField(base_context, f->offset);
+      if (s != nullptr) pkg = static_cast<VString*>(s)->ToModifiedUtf8();
+    }
+  }
+  VClass* am = state.linker->FindClass("Landroid/app/ActivityManager;");
+  if (am == nullptr) {
+    state.ClearException();
+    return;
+  }
+  if (am->static_storage.empty() && !am->static_fields.empty()) {
+    if (!state.linker->InitializeClass(am, &state)) {
+      state.ClearException();
+      return;
+    }
+  }
+  for (auto& sf : am->static_fields) {
+    if (sf.offset >= am->static_storage.size()) continue;
+    if (sf.name == "sTopPackage") {
+      am->static_storage[sf.offset].ref =
+          reinterpret_cast<ObjHeader*>(AllocUtf8String(state, pkg));
+    } else if (sf.name == "sTopClass") {
+      am->static_storage[sf.offset].ref =
+          reinterpret_cast<ObjHeader*>(AllocUtf8String(state, cls));
+    }
+  }
+}
+
 bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* intent,
                                      VObject** out, bool auto_launched, int request_code) {
   LifecycleDispatchScope lifecycle_scope;
@@ -370,6 +432,53 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 #endif
     step_t = now;
   };
+  // AOSP launchMode / Intent flags：栈顶同实例复用（singleTop / singleTask /
+  // singleInstance 或 FLAG_ACTIVITY_SINGLE_TOP），投递 onNewIntent 而非新建。
+  if (activity_ != nullptr && activity_->klass != nullptr && request_code < 0) {
+    std::string desc = activity_->klass->descriptor;
+    std::string dotted;
+    if (desc.size() > 2 && desc.front() == 'L' && desc.back() == ';') {
+      dotted = desc.substr(1, desc.size() - 2);
+      for (char& c : dotted) if (c == '/') c = '.';
+    }
+    int mode = 0;
+    auto lm_it = launch_modes_.find(dotted);
+    if (lm_it != launch_modes_.end()) mode = lm_it->second;
+    int flags = 0;
+    if (intent != nullptr) {
+      VObject* intent_obj = reinterpret_cast<VObject*>(intent);
+      if (VField* ff = FindInstanceField(intent_obj->klass, "mFlags")) {
+        std::memcpy(&flags, intent_obj->field_data() + ff->offset, sizeof(flags));
+      }
+    }
+    const bool same_top = dotted == class_name;
+    const bool top_finishing = ActivityMarkedFinishing(activity_);
+    const bool singleton_mode = (mode == 1 || mode == 2 || mode == 3);
+    const bool flag_single_top = (flags & 0x20000000) != 0;
+    if (same_top && !top_finishing && (singleton_mode || flag_single_top)) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+                          "reuse top via onNewIntent cls=%s mode=%d flags=0x%x",
+                          class_name.c_str(), mode, flags);
+#endif
+      // AOSP Activity.deliverNewIntent：先替换 mIntent，再回调 onNewIntent。
+      if (VField* intent_f = FindInstanceField(activity_->klass, "mIntent")) {
+        SetRefField(activity_, intent_f->offset, intent);
+      }
+      Value ni_arg[1] = {};
+      ni_arg[0].ref = intent;
+      if (!CallVirtualOn(activity_, "onNewIntent", {"Landroid/content/Intent;"}, "V",
+                         ni_arg, 1, nullptr)) {
+        return false;
+      }
+      mark("onNewIntent");
+      CallVirtualOn(activity_, "performResume", {}, "V", nullptr, 0, nullptr);
+      CallVirtualOn(activity_, "onPostResume", {}, "V", nullptr, 0, nullptr);
+      mark("reuse.resume");
+      *out = activity_;
+      return true;
+    }
+  }
   if (activity_ != nullptr) {
     CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
     CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
@@ -380,6 +489,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
   VObject* next_activity = nullptr;
   if (!Instantiate(class_name, &next_activity)) return false;
   dexvm::runtime::SetForegroundActivity(next_activity, auto_launched);
+  SyncTopActivityForActivityManager(state_, base_context_, next_activity);
   mark("instantiate");
   if (VField* intent_f = FindInstanceField(next_activity->klass, "mIntent")) {
     SetRefField(next_activity, intent_f->offset, intent);
@@ -591,6 +701,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   phases_.clear();
   error_.clear();
   ok_ = true;
+  launch_modes_ = config.activity_launch_modes;
   dexvm::runtime::ClearPendingActivityLaunch();  // 起点清（跨轮残留）
   dexvm::runtime::GuestSafepointPoll();  // 主线程 active 期间的 GC 安全点
 
@@ -681,6 +792,10 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
                      return a.init_order > b.init_order;
                    });
 
+  // 冷启动 launch Intent 由驱动提前构建：AOSP 中它在进程启动的
+  // LAUNCH_ACTIVITY 事务里已存在，Application 初始化期间即可被框架/应用读取。
+  VObject* launch_intent = nullptr;
+
   // ---- S4 最小 Framework state（docs 19.1）----
   if (!phase("frameworkState", [&](std::string* reason) {
         using dexvm::runtime::ClassLinker;
@@ -716,11 +831,86 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
           SetRefField(base_context_, pkg_f->offset, reinterpret_cast<ObjHeader*>(pkg));
         }
         // ActivityThread 状态：sCurrentActivityThread / mInstrumentation
-        if (!thread_cls->static_fields.empty()) {
+        // C++ 侧 CurrentActivityThread 固定读 static_storage[0]；同时按名称写 Java
+        // 字段 sCurrentActivityThread，保证两侧看到同一个 ActivityThread 实例。
+        if (!thread_cls->static_storage.empty()) {
           thread_cls->static_storage[0].ref = activity_thread_;
+        }
+        for (auto& sf : thread_cls->static_fields) {
+          if (sf.name == "sCurrentActivityThread") {
+            thread_cls->static_storage[sf.offset].ref = activity_thread_;
+            break;
+          }
         }
         VField* instr_f = FindInstanceField(activity_thread_->klass, "mInstrumentation");
         if (instr_f != nullptr) SetRefField(activity_thread_, instr_f->offset, instrumentation_);
+        // AOSP ActivityThread 启动事务语义：进程主 Looper 队列中挂有待处理的
+        // LAUNCH_ACTIVITY 消息（what=159，obj=ClientTransaction 携带
+        // LaunchActivityItem: mIntent/mInfo/mReferrer/mState），Application
+        // 绑定与初始化期间保持可见，直到启动 Activity 前由驱动派发给 mH。
+        if (!config.activity_class.empty()) {
+          if (!Instantiate("android.content.Intent", &launch_intent)) {
+            *reason = error_;
+            return false;
+          }
+          auto set_intent_str = [&](const char* method, const std::string& value) {
+            Value v{};
+            v.ref = reinterpret_cast<ObjHeader*>(AllocUtf8String(state_, value));
+            return CallVirtualOn(launch_intent, method, {"Ljava/lang/String;"},
+                                 "Landroid/content/Intent;", &v, 1, nullptr);
+          };
+          if (!set_intent_str("setAction", "android.intent.action.MAIN") ||
+              !set_intent_str("addCategory", "android.intent.category.LAUNCHER")) {
+            *reason = error_;
+            return false;
+          }
+          {
+            Value cn[2] = {};
+            cn[0].ref = reinterpret_cast<ObjHeader*>(
+                AllocUtf8String(state_, config.package_name));
+            cn[1].ref = reinterpret_cast<ObjHeader*>(
+                AllocUtf8String(state_, config.activity_class));
+            if (!CallVirtualOn(launch_intent, "setClassName",
+                               {"Ljava/lang/String;", "Ljava/lang/String;"},
+                               "Landroid/content/Intent;", cn, 2, nullptr)) {
+              *reason = error_;
+              return false;
+            }
+          }
+          {
+            Value flags{};
+            flags.i = 0x10200000;  // NEW_TASK | RESET_TASK_IF_NEEDED
+            if (!CallVirtualOn(launch_intent, "addFlags", {"I"},
+                               "Landroid/content/Intent;", &flags, 1, nullptr)) {
+              *reason = error_;
+              return false;
+            }
+          }
+          VObject* activity_info = nullptr;
+          if (!Instantiate("android.content.pm.ActivityInfo", &activity_info)) {
+            *reason = error_;
+            return false;
+          }
+          for (const char* field_name : {"packageName", "processName"}) {
+            VField* f = FindInstanceField(activity_info->klass, field_name);
+            if (f != nullptr) {
+              VString* v = AllocUtf8String(state_, config.package_name);
+              SetRefField(activity_info, f->offset, reinterpret_cast<ObjHeader*>(v));
+            }
+          }
+          Value pl[3] = {};
+          pl[0].ref = reinterpret_cast<ObjHeader*>(launch_intent);
+          pl[1].ref = reinterpret_cast<ObjHeader*>(activity_info);
+          pl[2].ref = nullptr;  // referrer
+          if (!CallVirtualOn(activity_thread_, "installPendingLaunch",
+                             {"Landroid/content/Intent;",
+                              "Landroid/content/pm/ActivityInfo;",
+                              "Ljava/lang/String;"},
+                             "V", pl, 3, nullptr)) {
+            *reason = error_;
+            return false;
+          }
+        }
         return true;
       })) {
     return false;
@@ -740,6 +930,13 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     return false;
   }
 
+  if (activity_thread_ != nullptr) {
+    Value dbg{};
+    dbg.ref = reinterpret_cast<ObjHeader*>(
+        AllocUtf8String(state_, "before-application.attachBaseContext"));
+    CallVirtualOn(activity_thread_, "debugMainQueue", {"Ljava/lang/String;"}, "V", &dbg, 1,
+                  nullptr);
+  }
   if (!phase("application.attachBaseContext", [&](std::string* reason) {
         // getApplicationContext 语义：base 上的 app context = Application（AOSP ContextImpl）
         VField* app_ctx_f = FindInstanceField(base_context_->klass, "mApplicationContext");
@@ -841,58 +1038,33 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 
   // ---- S6：launcher Activity（docs 19.3）----
   if (!config.activity_class.empty()) {
+    // AOSP ActivityThread 在构造 Activity 前处理主队列中的 LAUNCH_ACTIVITY
+    // 事务消息（mH.dispatchMessage）；VM 直接驱动生命周期，这里补派发。
+    if (activity_thread_ != nullptr) {
+      Value disp{};
+      if (!CallVirtualOn(activity_thread_, "dispatchPendingLaunch", {}, "Z", nullptr, 0,
+                         &disp)) {
+        state_.ClearException();
+      }
+    }
     if (!phase("activity.create", [&](std::string* reason) {
           if (!Instantiate(config.activity_class, &activity_)) {
             *reason = error_;
             return false;
           }
           dexvm::runtime::SetForegroundActivity(activity_, false);
+          SyncTopActivityForActivityManager(state_, base_context_, activity_);
           return true;
         })) {
       return false;
     }
     if (!phase("activity.attach", [&](std::string* reason) {
           // AOSP ActivityThread.handleLaunchActivity：每个 Activity 的启动
-          // Intent 非空。Launcher 冷启动传入 ACTION_MAIN + CATEGORY_LAUNCHER +
-          // 显式组件 + NEW_TASK/RESET_TASK_IF_NEEDED，工具体由 guest Intent
-          // 数据面持有（供 getIntent()/getAction()/hasCategory() 等公开语义）。
-          VObject* launch_intent = nullptr;
-          if (!Instantiate("android.content.Intent", &launch_intent)) {
-            *reason = error_;
+          // Intent 非空。Launcher 冷启动使用进程启动事务中记录的 MAIN +
+          // LAUNCHER + 显式组件 + NEW_TASK/RESET_TASK_IF_NEEDED Intent。
+          if (launch_intent == nullptr) {
+            *reason = "launch intent unavailable";
             return false;
-          }
-          auto set_intent_string = [&](const char* method, const std::string& value) {
-            Value v{};
-            v.ref = reinterpret_cast<ObjHeader*>(AllocUtf8String(state_, value));
-            return CallVirtualOn(launch_intent, method, {"Ljava/lang/String;"},
-                                 "Landroid/content/Intent;", &v, 1, nullptr);
-          };
-          if (!set_intent_string("setAction", "android.intent.action.MAIN") ||
-              !set_intent_string("addCategory", "android.intent.category.LAUNCHER")) {
-            *reason = error_;
-            return false;
-          }
-          {
-            Value cn[2] = {};
-            cn[0].ref = reinterpret_cast<ObjHeader*>(
-                AllocUtf8String(state_, config.package_name));
-            cn[1].ref = reinterpret_cast<ObjHeader*>(
-                AllocUtf8String(state_, config.activity_class));
-            if (!CallVirtualOn(launch_intent, "setClassName",
-                               {"Ljava/lang/String;", "Ljava/lang/String;"},
-                               "Landroid/content/Intent;", cn, 2, nullptr)) {
-              *reason = error_;
-              return false;
-            }
-          }
-          {
-            Value flags{};
-            flags.i = 0x10200000;  // NEW_TASK | RESET_TASK_IF_NEEDED
-            if (!CallVirtualOn(launch_intent, "addFlags", {"I"},
-                               "Landroid/content/Intent;", &flags, 1, nullptr)) {
-              *reason = error_;
-              return false;
-            }
           }
           Value args[4] = {};
           args[0].ref = base_context_;
@@ -1173,6 +1345,7 @@ bool LifecycleDriver::ResumePendingActivities() {
                             activity_stack_.size());
 #endif
         dexvm::runtime::SetForegroundActivity(activity_, false);
+        SyncTopActivityForActivityManager(state_, base_context_, activity_);
         if (!CallVirtualOn(activity_, "performRestart", {}, "V", nullptr, 0, nullptr)) {
           CallVirtualOn(activity_, "onRestart", {}, "V", nullptr, 0, nullptr);
         }

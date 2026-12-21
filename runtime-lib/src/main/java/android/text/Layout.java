@@ -11,7 +11,7 @@ import android.graphics.Rect;
  *
  * <p>行模型（render 管线网格口径，docs 10 章 19.4）：行 i 占 y∈[i·10s,(i+1)·10s)，
  * baseline = i·10s+8s；行折断 = 贪心按字符格 8s×8s 折（'\n' 强制断行）。
- * draw(Canvas) 逐行 canvas.drawText（y=行顶，与 Canvas.DrawText 光栅化一致）。
+ * draw(Canvas) 逐行 canvas.drawText，y 取 getLineBaseline(line)（AOSP baseline 语义）。
  */
 public class Layout {
 
@@ -160,6 +160,10 @@ public class Layout {
     public int getLineTop(int line) {
         return (int) (line * this.mLineHeight * this.mSpacingMult
                 + line * this.mSpacingAdd);
+    }
+
+    public int getLineBottom(int line) {
+        return getLineTop(line + 1);
     }
 
     public int getLineDescent(int line) {
@@ -319,7 +323,7 @@ public class Layout {
             int end = getLineEnd(line);
             if (end > start) {
                 String text = this.mText.subSequence(start, end).toString();
-                canvas.drawText(text, getLineLeft(line), getLineTop(line), this.mPaint);
+                canvas.drawText(text, getLineLeft(line), getLineBaseline(line), this.mPaint);
             }
         }
     }

@@ -629,9 +629,11 @@ size_t CollectGarbage(VMState& state) {
     m.InitTables(live + m.class_set.size());
   }
 
-  // 类对象集合（用于判别 VClass）
-  m.class_set.reserve(state.linker->all_classes().size() * 2 + 16);
-  for (VClass* k : state.linker->all_classes()) {
+  // 类对象集合（用于判别 VClass）。先取快照：并发 DefineClass 的
+  // all_classes_.push_back 可能重分配底层数组。
+  std::vector<VClass*> all_classes_snapshot = state.linker->AllClassesSnapshot();
+  m.class_set.reserve(all_classes_snapshot.size() * 2 + 16);
+  for (VClass* k : all_classes_snapshot) {
     m.class_set.insert(k);
     if (k != nullptr && k->descriptor == "Ljava/lang/Class;") {
       m.class_class = reinterpret_cast<ObjHeader*>(k);
@@ -639,7 +641,7 @@ size_t CollectGarbage(VMState& state) {
   }
 
   // 根：全部类（含其静态引用 + class_loader）
-  for (VClass* k : state.linker->all_classes()) m.MarkClass(k);
+  for (VClass* k : all_classes_snapshot) m.MarkClass(k);
 
   // 根：驻留字符串
   for (auto& [key, str] : state.intern->entries()) {
@@ -746,7 +748,7 @@ size_t CollectGarbage(VMState& state) {
   // 创建时显式 Pin；queue 到在队消息链经传递闭包一并保活。
   {
     VClass* looper_cls = nullptr;
-    for (VClass* k : state.linker->all_classes()) {
+    for (VClass* k : all_classes_snapshot) {
       if (k->descriptor == "Landroid/os/Looper;") {
         looper_cls = k;
         break;

@@ -1,3 +1,4 @@
+#include "core/diag_log.h"
 #include "core/thread_runtime.h"
 #include "diagnostics/device_exam/device_exam_api.h"
 
@@ -32,6 +33,7 @@
 #include <zlib.h>
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 #include "bridge/bridge.h"
@@ -54,6 +56,7 @@
 #include "core/builtins_api/tls_bridge.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
+#include "core/execution_context.h"
 #include "core/framework_builtins.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_dialog.h"
@@ -88,6 +91,61 @@ bool GuestDrawRequestPending(VMState& state);
 namespace dexvm::diagnostics {
 
 namespace dexvm = ::dexvm;
+
+// 诊断：每 2s 采样一次各 guest 线程当前解释执行的方法栈，输出
+// DexVmGuestStack。用于定位某 guest 线程长时间 100% CPU / 界面冻结时
+// 卡在哪段 guest 代码（无需停线程，读取解释器维护的无锁方法栈快照）。
+namespace {
+void GuestStackSampleOne(dexvm::runtime::ExecutionContext* ctx, void* arg) {
+  if (ctx == nullptr) return;
+  if (ctx->interpreter_depth.load(std::memory_order_relaxed) <= 0) return;
+  const bool blocked = false;
+  uint32_t raw_depth = ctx->sample_depth.load(std::memory_order_acquire);
+  if (raw_depth < 20) return;
+  uint32_t sd = raw_depth;
+  if (sd > dexvm::runtime::ExecutionContext::kSampleStackMax) {
+    sd = dexvm::runtime::ExecutionContext::kSampleStackMax;
+  }
+  if (sd == 0) return;
+  int* printed = static_cast<int*>(arg);
+  if (*printed >= 16) return;
+  ++*printed;
+  std::string line;
+  const int kShow = 26;
+  for (int i = 0; i < kShow && i < static_cast<int>(sd); ++i) {
+    const dexvm::runtime::VMethod* m =
+        ctx->sample_methods[sd - 1 - i].load(std::memory_order_relaxed);
+    if (m == nullptr) continue;
+    if (!line.empty()) line += "<-";
+    line += m->declaring != nullptr ? m->declaring->descriptor : "?";
+    line += ".";
+    line += m->name;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmGuestStack", "ctx=%p depth=%u%s %s",
+                      static_cast<void*>(ctx), raw_depth, blocked ? " BLOCKED" : "", line.c_str());
+}
+void GuestStackSamplerLoop() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    int printed = 0;
+    dexvm::runtime::ForEachExecutionContext(GuestStackSampleOne, &printed);
+  }
+}
+void StartGuestStackSampler() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+#if defined(__ANDROID__)
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.dexvm.stacksample", value) <= 0 ||
+        std::strcmp(value, "1") != 0) {
+      return;  // 诊断采样默认关闭：采样开关关闭时解释器完全跳过栈采样原子写
+    }
+#endif
+    dexvm::runtime::g_guest_stack_sampler_on.store(true, std::memory_order_release);
+    std::thread(GuestStackSamplerLoop).detach();
+  });
+}
+}  // namespace
 
 using LifecycleGuestRun = dexvm::session::GuestSessionRun;
 using StartingWindowInfo = dexvm::session::StartingWindowState;
@@ -1001,6 +1059,8 @@ using dexvm::runtime::VString;
 struct SemfaceSessionState {
   std::map<std::string, VObject*> activity_registry;
   std::map<std::string, VObject*> service_registry;
+  std::map<std::string, std::vector<dexvm::apk::IntentFilterEntry>> activity_filters;
+  std::map<std::string, std::vector<dexvm::apk::IntentFilterEntry>> service_filters;
   VObject* launcher_activity = nullptr;
 };
 inline SemfaceSessionState& SemfaceState() {
@@ -1015,8 +1075,10 @@ inline SemfaceSessionState& SemfaceStateFor(VMState& state) {
 
 VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service);
 VObject* AppModePackageInfo(VMState& state);
-VObject* ResolveActivityInfo(VMState& state, VObject* intent);
+VObject* ResolveActivityInfo(VMState& state, VObject* intent, int32_t flags = 0);
 VObject* ResolveServiceInfo(VMState& state, VObject* intent);
+bool ResolveServiceComponentInfo(VMState& state, VObject* intent,
+                                 std::string* package_name, std::string* class_name);
 
 constexpr uint32_t kPublic = 0x1;
 constexpr uint32_t kStatic = 0x8;
@@ -1196,12 +1258,111 @@ VObject* AllocGuestList(VMState& state, bool* ok) {
   return list;
 }
 
+namespace {
+uint32_t FindFieldOffsetByShape(VClass* klass, const char* name) {
+  for (VClass* k = klass; k != nullptr; k = k->super_class) {
+    for (const auto& f : k->instance_fields) {
+      if (f.name == name) return f.offset;
+    }
+  }
+  return 0xffffffffu;
+}
+
+void SetStringField(VMState& state, VObject* obj, VClass* klass, const char* name,
+                    const std::string& value) {
+  const uint32_t off = FindFieldOffsetByShape(klass, name);
+  if (off == 0xffffffffu) return;
+  ObjHeader* str = reinterpret_cast<ObjHeader*>(AllocStr(state.linker, value));
+  SetRef(obj, off, str);
+}
+
+// AOSP PackageManager.getPackageArchiveInfo：按给定归档路径解析其
+// AndroidManifest.xml 并返回该归档自身的 PackageInfo；非 APK/无 manifest -> null。
+// SecurityGuard 等动态插件框架用此接口读取插件 APK（例如 libsgmain.so 实为
+// 内含 manifest+dex 的 ZIP）的 application meta-data。
+VObject* BuildArchivePackageInfo(VMState& state, const std::string& guest_path) {
+  if (guest_path.empty() || state.linker == nullptr) return nullptr;
+  const std::string host_path = dexvm::runtime::GuestPathToHost(guest_path);
+  if (host_path.empty() || host_path.rfind("/.dexvm-denied-host-path", 0) == 0) {
+    return nullptr;
+  }
+  std::string err;
+  std::unique_ptr<dexvm::apk::Session> archive =
+      dexvm::apk::Session::OpenArchive(host_path, &err);
+  if (archive == nullptr || !archive->has_manifest()) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                        "getPackageArchiveInfo null path=%s host=%s err=%s",
+                        guest_path.c_str(), host_path.c_str(),
+                        err.empty() ? "not an APK archive" : err.c_str());
+#endif
+    return nullptr;
+  }
+  const dexvm::apk::ManifestInfo& mi = archive->manifest();
+  VClass* pi_cls = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
+  VClass* ai_cls = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
+  if (pi_cls == nullptr || ai_cls == nullptr) return nullptr;
+  VObject* pi = state.linker->AllocObject(pi_cls);
+  VObject* ai = state.linker->AllocObject(ai_cls);
+  if (pi == nullptr || ai == nullptr) return nullptr;
+  if (pi_cls->object_size > sizeof(ObjHeader)) {
+    std::memset(pi->field_data(), 0, pi_cls->object_size - sizeof(ObjHeader));
+  }
+  if (ai_cls->object_size > sizeof(ObjHeader)) {
+    std::memset(ai->field_data(), 0, ai_cls->object_size - sizeof(ObjHeader));
+  }
+  SetStringField(state, pi, pi_cls, "packageName", mi.package_name);
+  SetStringField(state, ai, ai_cls, "packageName", mi.package_name);
+  SetStringField(state, ai, ai_cls, "sourceDir", guest_path);
+  SetStringField(state, ai, ai_cls, "publicSourceDir", guest_path);
+  const uint32_t ai_off = FindFieldOffsetByShape(pi_cls, "applicationInfo");
+  if (ai_off != 0xffffffffu) {
+    SetRef(pi, ai_off, reinterpret_cast<ObjHeader*>(ai));
+  }
+  dexvm::framework::ProjectPackageInfo(state, pi, mi);
+  const uint32_t target_off = FindFieldOffsetByShape(ai_cls, "targetSdkVersion");
+  if (target_off != 0xffffffffu) {
+    const uint32_t v = static_cast<uint32_t>(mi.target_sdk);
+    std::memcpy(ai->field_data() + target_off, &v, sizeof(v));
+  }
+  const uint32_t min_off = FindFieldOffsetByShape(ai_cls, "minSdkVersion");
+  if (min_off != 0xffffffffu) {
+    const uint32_t v = static_cast<uint32_t>(mi.min_sdk);
+    std::memcpy(ai->field_data() + min_off, &v, sizeof(v));
+  }
+  // AOSP parseBaseApplication：hasCode/debuggable/largeHeap -> ApplicationInfo.flags
+  const uint32_t flags_off = FindFieldOffsetByShape(ai_cls, "flags");
+  if (flags_off != 0xffffffffu) {
+    uint32_t flags = 0;
+    if (mi.has_code) flags |= 0x4;
+    if (mi.debuggable) flags |= 0x2;
+    if (mi.large_heap) flags |= 0x1000000;
+    std::memcpy(ai->field_data() + flags_off, &flags, sizeof(flags));
+  }
+  if (!mi.application_meta_data.empty()) {
+    VObject* bundle = dexvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
+    const uint32_t meta_off = FindFieldOffsetByShape(ai_cls, "metaData");
+    if (bundle != nullptr && meta_off != 0xffffffffu) {
+      SetRef(ai, meta_off, reinterpret_cast<ObjHeader*>(bundle));
+    }
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                      "getPackageArchiveInfo pkg=%s ver=%s code=%d meta=%zu path=%s",
+                      mi.package_name.c_str(), mi.version_name.c_str(), mi.version_code,
+                      mi.application_meta_data.size(), guest_path.c_str());
+#endif
+  return pi;
+}
+}  // namespace
+
 Value I_GetPackageArchiveInfo(
-    VMState& state, VObject*, const Value*, size_t, bool* ok) {
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
-  VObject* info = CurrentExam() != nullptr ? CurrentExam()->package_info : nullptr;
-  if (info == nullptr) info = AppModePackageInfo(state);
+  const std::string archive_path =
+      (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
+  VObject* info = BuildArchivePackageInfo(state, archive_path);
   r.ref = reinterpret_cast<ObjHeader*>(info);
   return r;
 }
@@ -1282,6 +1443,16 @@ Value I_GetNameForUid(
   return result;
 }
 
+struct ResolvedActivity {
+  VObject* info = nullptr;
+  int32_t priority = 0;
+};
+int32_t ResolveFlagsArg(const Value* args, size_t n);
+std::vector<ResolvedActivity> QueryActivitiesForIntent(VMState& state, VObject* intent,
+                                                        int32_t flags);
+std::vector<ResolvedActivity> QueryServicesForIntent(VMState& state, VObject* intent,
+                                                      int32_t flags);
+
 Value I_QueryIntentActivities(
     VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
@@ -1290,19 +1461,60 @@ Value I_QueryIntentActivities(
   if (list == nullptr) return result;
   VObject* intent =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  VObject* activity = ResolveActivityInfo(state, intent);
-  if (activity != nullptr) {
-    VObject* resolved = MakeResolveInfo(state, activity, nullptr);
-    if (resolved != nullptr) {
-      Value item{};
-      item.ref = reinterpret_cast<ObjHeader*>(resolved);
-      Value ignored{};
-      if (!dexvm::runtime::InvokeVirtualNamed(
-              state, list, "add", {"Ljava/lang/Object;"}, "Z",
-              &item, 1, &ignored)) {
-        *ok = false;
-        return result;
+  const int32_t flags = ResolveFlagsArg(args, n);
+  auto matches = QueryActivitiesForIntent(state, intent, flags);
+  for (const auto& m : matches) {
+    VObject* resolved = MakeResolveInfo(state, m.info, nullptr);
+    if (resolved == nullptr) continue;
+    if (m.priority != 0) {
+      const uint32_t poff = FindFieldOffsetByShape(resolved->klass, "priority");
+      if (poff != 0xffffffffu) {
+        uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(m.priority));
+        std::memcpy(resolved->field_data() + poff, &slot, sizeof(slot));
       }
+    }
+    Value item{};
+    item.ref = reinterpret_cast<ObjHeader*>(resolved);
+    Value ignored{};
+    if (!dexvm::runtime::InvokeVirtualNamed(
+            state, list, "add", {"Ljava/lang/Object;"}, "Z",
+            &item, 1, &ignored)) {
+      *ok = false;
+      return result;
+    }
+  }
+  result.ref = reinterpret_cast<ObjHeader*>(list);
+  return result;
+}
+
+Value I_QueryIntentServices(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value result{};
+  VObject* list = AllocGuestList(state, ok);
+  if (list == nullptr) return result;
+  VObject* intent =
+      n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  const int32_t flags = ResolveFlagsArg(args, n);
+  auto matches = QueryServicesForIntent(state, intent, flags);
+  for (const auto& m : matches) {
+    VObject* resolved = MakeResolveInfo(state, nullptr, m.info);
+    if (resolved == nullptr) continue;
+    if (m.priority != 0) {
+      const uint32_t poff = FindFieldOffsetByShape(resolved->klass, "priority");
+      if (poff != 0xffffffffu) {
+        uint64_t slot = static_cast<uint64_t>(static_cast<uint32_t>(m.priority));
+        std::memcpy(resolved->field_data() + poff, &slot, sizeof(slot));
+      }
+    }
+    Value item{};
+    item.ref = reinterpret_cast<ObjHeader*>(resolved);
+    Value ignored{};
+    if (!dexvm::runtime::InvokeVirtualNamed(
+            state, list, "add", {"Ljava/lang/Object;"}, "Z",
+            &item, 1, &ignored)) {
+      *ok = false;
+      return result;
     }
   }
   result.ref = reinterpret_cast<ObjHeader*>(list);
@@ -1335,17 +1547,25 @@ VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service) {
   VClass* klass = state.linker->FindClass("Landroid/content/pm/ResolveInfo;");
   VObject* info = klass != nullptr ? state.linker->AllocObject(klass) : nullptr;
   if (info == nullptr) return nullptr;
-  std::memset(info->field_data(), 0, 16);
-  SetRef(info, 0, reinterpret_cast<ObjHeader*>(activity));
-  SetRef(info, 8, reinterpret_cast<ObjHeader*>(service));
+  if (klass->object_size > sizeof(ObjHeader)) {
+    std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
+  }
+  const uint32_t aoff = FindFieldOffsetByShape(klass, "activityInfo");
+  if (aoff != 0xffffffffu) {
+    SetRef(info, aoff, reinterpret_cast<ObjHeader*>(activity));
+  }
+  const uint32_t soff = FindFieldOffsetByShape(klass, "serviceInfo");
+  if (soff != 0xffffffffu) {
+    SetRef(info, soff, reinterpret_cast<ObjHeader*>(service));
+  }
   return info;
 }
 
-std::string IntentComponentClass(VObject* intent) {
+std::string IntentStringField(VObject* intent, const char* field_name) {
   if (intent == nullptr) return {};
   for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
     for (const dexvm::runtime::VField& field : k->instance_fields) {
-      if (field.name != "mComponentClass") continue;
+      if (field.name != field_name) continue;
       ObjHeader* value = nullptr;
       std::memcpy(&value, intent->field_data() + field.offset, sizeof(value));
       return value != nullptr
@@ -1356,30 +1576,502 @@ std::string IntentComponentClass(VObject* intent) {
   return {};
 }
 
-VObject* ResolveActivityInfo(VMState& state, VObject* intent) {
+std::string IntentComponentClass(VObject* intent) {
+  return IntentStringField(intent, "mComponentClass");
+}
+
+std::string IntentDataString(VObject* intent) {
+  if (intent == nullptr) return {};
+  for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
+    for (const dexvm::runtime::VField& field : k->instance_fields) {
+      if (field.name != "mData") continue;
+      ObjHeader* uri_ref = nullptr;
+      std::memcpy(&uri_ref, intent->field_data() + field.offset, sizeof(uri_ref));
+      if (uri_ref == nullptr) return {};
+      VObject* uri = reinterpret_cast<VObject*>(uri_ref);
+      for (VClass* uk = uri->klass; uk != nullptr; uk = uk->super_class) {
+        for (const dexvm::runtime::VField& uf : uk->instance_fields) {
+          if (uf.name != "mUriString") continue;
+          ObjHeader* s = nullptr;
+          std::memcpy(&s, uri->field_data() + uf.offset, sizeof(s));
+          return s != nullptr ? static_cast<VString*>(s)->ToModifiedUtf8() : std::string();
+        }
+      }
+      return {};
+    }
+  }
+  return {};
+}
+
+std::vector<std::string> IntentCategories(VMState& state, VObject* intent) {
+  std::vector<std::string> out;
+  if (intent == nullptr) return out;
+  Value cats{};
+  Value ignored{};
+  if (!dexvm::runtime::InvokeVirtualNamed(state, intent, "getCategories", {},
+                                          "Ljava/util/Set;", nullptr, 0, &cats)) {
+    return out;
+  }
+  if (cats.ref == nullptr) return out;
+  Value arr_val{};
+  if (!dexvm::runtime::InvokeVirtualNamed(
+          state, reinterpret_cast<VObject*>(cats.ref), "toArray", {},
+          "[Ljava/lang/Object;", nullptr, 0, &arr_val)) {
+    return out;
+  }
+  if (arr_val.ref == nullptr) return out;
+  const VArray* arr = reinterpret_cast<const VArray*>(arr_val.ref);
+  const int32_t len = arr->length;
+  for (int32_t i = 0; i < len; i++) {
+    ObjHeader* item = nullptr;
+    std::memcpy(&item, arr->data() + static_cast<size_t>(i) * arr->elem_size_bytes(),
+                sizeof(item));
+    if (item != nullptr) out.push_back(static_cast<VString*>(item)->ToModifiedUtf8());
+  }
+  return out;
+}
+
+int32_t ResolveFlagsArg(const Value* args, size_t n) {
+  if (n < 2) return 0;
+  // Value 是 i/ref 共用 union：primitive int 重载的 flags 是 0x10000 这类小整数，
+  // 对象重载（ResolveInfoFlags）才是堆指针（Android 堆地址 > 4G）。
+  const uint64_t raw_bits = static_cast<uint64_t>(args[1].i);
+  if (raw_bits < 0x100000000ULL) return static_cast<int32_t>(raw_bits);
+  if (args[1].ref == nullptr) return 0;
+  VObject* obj = reinterpret_cast<VObject*>(args[1].ref);
+  for (VClass* k = obj->klass; k != nullptr; k = k->super_class) {
+    for (const dexvm::runtime::VField& f : k->instance_fields) {
+      if (f.name == "mValue" || f.name == "value") {
+        uint64_t raw = 0;
+        std::memcpy(&raw, obj->field_data() + f.offset, sizeof(uint64_t));
+        return static_cast<int32_t>(raw);
+      }
+    }
+  }
+  return 0;
+}
+
+struct ParsedUriParts {
+  std::string scheme;
+  std::string host;
+  int port = -1;
+  std::string path;
+};
+
+bool ParseIntStrict(const std::string& s, int* out) {
+  if (s.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (s[0] == '-' || s[0] == '+') {
+    neg = s[0] == '-';
+    i = 1;
+    if (s.size() == 1) return false;
+  }
+  long long v = 0;
+  for (; i < s.size(); i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    v = v * 10 + (s[i] - '0');
+    if (v > 2147483647LL) return false;
+  }
+  *out = static_cast<int>(neg ? -v : v);
+  return true;
+}
+
+ParsedUriParts ParseUriString(const std::string& uri) {
+  ParsedUriParts p;
+  size_t colon = uri.find(':');
+  if (colon == std::string::npos) {
+    p.path = uri;
+    return p;
+  }
+  p.scheme = uri.substr(0, colon);
+  std::string rest = uri.substr(colon + 1);
+  size_t hash = rest.find('#');
+  if (hash != std::string::npos) rest = rest.substr(0, hash);
+  size_t q = rest.find('?');
+  std::string no_query = q == std::string::npos ? rest : rest.substr(0, q);
+  if (no_query.compare(0, 2, "//") == 0) {
+    std::string after = no_query.substr(2);
+    size_t slash = after.find('/');
+    std::string auth = slash == std::string::npos ? after : after.substr(0, slash);
+    p.path = slash == std::string::npos ? std::string() : after.substr(slash);
+    size_t at = auth.rfind('@');
+    if (at != std::string::npos) auth = auth.substr(at + 1);
+    size_t pc = auth.rfind(':');
+    if (pc != std::string::npos) {
+      p.host = auth.substr(0, pc);
+      int parsed_port = -1;
+      if (ParseIntStrict(auth.substr(pc + 1), &parsed_port)) {
+        p.port = parsed_port;
+      }
+    } else {
+      p.host = auth;
+    }
+  } else {
+    p.path = no_query;
+  }
+  return p;
+}
+
+bool WildcardMatch(const std::string& pattern, const std::string& value) {
+  if (pattern == "*") return true;
+  if (pattern.size() > 2 && pattern[0] == '*' && pattern[1] == '.') {
+    const std::string suffix = pattern.substr(1);  // ".example.com"
+    if (value.size() >= suffix.size() &&
+        value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      return true;
+    }
+    return false;
+  }
+  return pattern == value;
+}
+
+// AOSP IntentFilter 的 pathPattern 匹配：把正则元字符中的 ".*" 当任意序列，
+// "\\." 等转义按字面字符，其余按字面前缀/后缀约束。
+bool PathPatternMatch(const std::string& pattern, const std::string& path) {
+  std::string glob;
+  for (size_t i = 0; i < pattern.size(); i++) {
+    char c = pattern[i];
+    if (c == '\\' && i + 1 < pattern.size()) {
+      glob.push_back(pattern[++i]);
+    } else if (c == '.' && i + 1 < pattern.size() && pattern[i + 1] == '*') {
+      glob.push_back('\x01');
+      i++;
+    } else if (c == '(' || c == ')' || c == '^' || c == '$') {
+      // ignored grouping/anchors
+    } else {
+      glob.push_back(c);
+    }
+  }
+  // 简单通配匹配（\x01 = 任意序列）
+  std::vector<bool> prev(path.size() + 1, false), cur(path.size() + 1, false);
+  prev[0] = true;
+  for (char gc : glob) {
+    std::fill(cur.begin(), cur.end(), false);
+    if (gc == '\x01') {
+      cur[0] = prev[0];
+      for (size_t j = 1; j <= path.size(); j++) cur[j] = prev[j] || cur[j - 1];
+    } else {
+      for (size_t j = 1; j <= path.size(); j++) cur[j] = prev[j - 1] && path[j - 1] == gc;
+    }
+    prev.swap(cur);
+  }
+  return prev[path.size()];
+}
+
+bool MimeMatches(const std::string& filter_type, const std::string& intent_type) {
+  if (filter_type.empty()) return true;
+  if (intent_type.empty()) return false;
+  if (filter_type == intent_type) return true;
+  if (filter_type == "*/*") return true;
+  size_t fs = filter_type.find('/');
+  size_t is = intent_type.find('/');
+  if (fs == std::string::npos || is == std::string::npos) return false;
+  std::string ftype = filter_type.substr(0, fs);
+  std::string itype = intent_type.substr(0, is);
+  if (ftype == "*" || ftype == itype) {
+    std::string fsub = filter_type.substr(fs + 1);
+    return fsub == "*" || fsub == intent_type.substr(is + 1);
+  }
+  return false;
+}
+
+bool IntentFilterMatches(const dexvm::apk::IntentFilterEntry& flt,
+                         const std::string& action,
+                         const std::vector<std::string>& categories,
+                         const std::string& data_str,
+                         const std::string& mime_type,
+                         int32_t flags) {
+  // action
+  if (!action.empty()) {
+    bool found = false;
+    for (const auto& a : flt.actions) {
+      if (a == action) { found = true; break; }
+    }
+    if (!found) return false;
+  } else if (!flt.actions.empty()) {
+    return false;
+  }
+  // category（MATCH_DEFAULT_ONLY 要求 filter 声明 DEFAULT；intent 每个 category 都必须命中）
+  if ((flags & 0x00010000) != 0) {
+    bool has_default = false;
+    for (const auto& c : flt.categories) {
+      if (c == "android.intent.category.DEFAULT") { has_default = true; break; }
+    }
+    if (!has_default) return false;
+  }
+  for (const auto& ic : categories) {
+    bool found = false;
+    for (const auto& fc : flt.categories) {
+      if (fc == ic) { found = true; break; }
+    }
+    if (!found) return false;
+  }
+  // data：按 AOSP IntentFilter.addData* 语义合并同一 <intent-filter> 内全部
+  // <data> 元素——scheme/mime 是集合，authority 是 (host,port) 列表，path 按
+  // scheme 归组（不按单个 <data> 元素做 pair 组合）。
+  std::vector<std::string> schemes;
+  std::vector<std::string> mimes;
+  struct AuthEntry { std::string host; std::string port; };
+  std::vector<AuthEntry> auths;
+  std::vector<const dexvm::apk::IntentFilterData*> path_entries;
+  for (const auto& d : flt.data) {
+    if (!d.scheme.empty()) schemes.push_back(d.scheme);
+    if (!d.host.empty() || !d.port.empty()) auths.push_back({d.host, d.port});
+    if (!d.mime_type.empty()) mimes.push_back(d.mime_type);
+    if (!d.path.empty() || !d.path_prefix.empty() || !d.path_pattern.empty()) {
+      path_entries.push_back(&d);
+    }
+  }
+  const bool has_data = !data_str.empty();
+  const bool has_type = !mime_type.empty();
+  if (schemes.empty() && mimes.empty()) {
+    return !has_data && !has_type;
+  }
+  ParsedUriParts uri = ParseUriString(data_str);
+  if (!schemes.empty()) {
+    if (!has_data) return false;
+    bool scheme_ok = false;
+    for (const auto& s : schemes) {
+      if (s == uri.scheme) { scheme_ok = true; break; }
+    }
+    if (!scheme_ok) return false;
+    if (!auths.empty()) {
+      if (uri.host.empty()) return false;
+      bool host_ok = false;
+      for (const auto& a : auths) {
+        if (a.host.empty() || !WildcardMatch(a.host, uri.host)) continue;
+        if (!a.port.empty()) {
+          int fport = -1;
+          if (!ParseIntStrict(a.port, &fport) || uri.port != fport) continue;
+        }
+        host_ok = true;
+        break;
+      }
+      if (!host_ok) return false;
+    }
+    if (!path_entries.empty()) {
+      bool any_for_scheme = false;
+      bool path_ok = false;
+      for (const auto* p : path_entries) {
+        if (!p->scheme.empty() && p->scheme != uri.scheme) continue;
+        any_for_scheme = true;
+        bool ok = true;
+        if (!p->path.empty() && uri.path != p->path) ok = false;
+        if (ok && !p->path_prefix.empty() &&
+            uri.path.compare(0, p->path_prefix.size(), p->path_prefix) != 0) {
+          ok = false;
+        }
+        if (ok && !p->path_pattern.empty() &&
+            !PathPatternMatch(p->path_pattern, uri.path)) {
+          ok = false;
+        }
+        if (ok) { path_ok = true; break; }
+      }
+      // AOSP：filter 声明了 path 时，若该 scheme 下无 path 约束才放行；
+      // 有约束则必须命中一条。
+      if (any_for_scheme && !path_ok) return false;
+      if (!any_for_scheme) {
+        // path 条目全部绑定到其他 scheme：该 filter 对此 scheme 无 path 约束
+      }
+    }
+  } else if (has_data) {
+    return false;
+  }
+  if (!mimes.empty()) {
+    if (!has_type) return false;
+    bool type_ok = false;
+    for (const auto& m : mimes) {
+      if (MimeMatches(m, mime_type)) { type_ok = true; break; }
+    }
+    if (!type_ok) return false;
+  } else if (has_type) {
+    return false;
+  }
+  return true;
+}
+
+std::vector<ResolvedActivity> QueryActivitiesForIntent(VMState& state, VObject* intent,
+                                                        int32_t flags) {
   SemfaceSessionState& sf = SemfaceStateFor(state);
+  std::vector<ResolvedActivity> out;
+  if (intent == nullptr) return out;
   const std::string component = IntentComponentClass(intent);
   if (!component.empty()) {
     auto found = sf.activity_registry.find(component);
-    if (found != sf.activity_registry.end()) return found->second;
-    return nullptr;
+    if (found != sf.activity_registry.end()) out.push_back({found->second, 0});
+    return out;
   }
-  if (sf.launcher_activity != nullptr) return sf.launcher_activity;
-  return sf.activity_registry.empty()
-             ? nullptr
-             : sf.activity_registry.begin()->second;
+  const std::string action = IntentStringField(intent, "mAction");
+  const std::string data_str = IntentDataString(intent);
+  const std::string mime_type = IntentStringField(intent, "mType");
+  const std::string pkg = IntentStringField(intent, "mPackage");
+  const std::vector<std::string> categories = IntentCategories(state, intent);
+  for (const auto& kv : sf.activity_filters) {
+    auto reg = sf.activity_registry.find(kv.first);
+    if (reg == sf.activity_registry.end()) continue;
+    if (!pkg.empty()) {
+      // 单 app VM：仅当前包满足；其他包无匹配
+      // 通过 ActivityInfo.packageName 校验
+      bool pkg_ok = true;
+      for (VClass* ak = reg->second->klass; ak != nullptr && pkg_ok; ak = ak->super_class) {
+        for (const dexvm::runtime::VField& f : ak->instance_fields) {
+          if (f.name != "packageName") continue;
+          ObjHeader* ps = nullptr;
+          std::memcpy(&ps, reg->second->field_data() + f.offset, sizeof(ps));
+          if (ps != nullptr) {
+            std::string apkg = static_cast<VString*>(ps)->ToModifiedUtf8();
+            if (apkg != pkg) pkg_ok = false;
+          }
+          break;
+        }
+      }
+      if (!pkg_ok) continue;
+    }
+    for (const auto& flt : kv.second) {
+      if (IntentFilterMatches(flt, action, categories, data_str, mime_type, flags)) {
+        out.push_back({reg->second, flt.priority});
+        break;
+      }
+    }
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const ResolvedActivity& a, const ResolvedActivity& b) {
+                     return a.priority > b.priority;
+                   });
+#if defined(__ANDROID__)
+  if (!action.empty() || !data_str.empty()) {
+    std::string names;
+    for (const auto& r : out) {
+      for (VClass* ak = r.info->klass; ak != nullptr; ak = ak->super_class) {
+        bool got = false;
+        for (const dexvm::runtime::VField& f : ak->instance_fields) {
+          if (f.name != "name") continue;
+          ObjHeader* ps = nullptr;
+          std::memcpy(&ps, r.info->field_data() + f.offset, sizeof(ps));
+          if (ps != nullptr) names += static_cast<VString*>(ps)->ToModifiedUtf8() + ",";
+          got = true;
+          break;
+        }
+        if (got) break;
+      }
+    }
+    std::string cats;
+    for (const auto& c : categories) cats += c + ",";
+    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                        "queryIntent act=%s data=%s type=%s flags=0x%x cats=[%s] filters=%zu matches=%zu [%s]",
+                        action.c_str(), data_str.c_str(), mime_type.c_str(), flags,
+                        cats.c_str(), sf.activity_filters.size(), out.size(), names.c_str());
+  }
+#endif
+  return out;
 }
 
-VObject* ResolveServiceInfo(VMState& state, VObject* intent) {
+VObject* ResolveActivityInfo(VMState& state, VObject* intent, int32_t flags) {
+  auto matches = QueryActivitiesForIntent(state, intent, flags);
+  VObject* resolved = matches.empty() ? nullptr : matches.front().info;
+  if (resolved == nullptr && (flags & 0x00010000) == 0) {
+    // 无匹配时不做 launcher 兜底（AOSP：查无即 null）；保留空结果。
+  }
+#if defined(__ANDROID__)
+  const std::string component = IntentComponentClass(intent);
+  const std::string action = IntentStringField(intent, "mAction");
+  const std::string pkg = IntentStringField(intent, "mPackage");
+  const std::string data = IntentDataString(intent);
+  const std::string type = IntentStringField(intent, "mType");
   SemfaceSessionState& sf = SemfaceStateFor(state);
+  __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                      "resolveActivity comp=%s pkg=%s act=%s type=%s data=%s reg=%zu filters=%zu matches=%zu -> %s",
+                      component.c_str(), pkg.c_str(), action.c_str(), type.c_str(),
+                      data.empty() ? "(na)" : data.c_str(), sf.activity_registry.size(),
+                      sf.activity_filters.size(), matches.size(),
+                      resolved != nullptr ? "found" : "null");
+#endif
+  return resolved;
+}
+
+std::vector<ResolvedActivity> QueryServicesForIntent(VMState& state, VObject* intent,
+                                                      int32_t flags) {
+  SemfaceSessionState& sf = SemfaceStateFor(state);
+  std::vector<ResolvedActivity> out;
+  if (intent == nullptr) return out;
   const std::string component = IntentComponentClass(intent);
   if (!component.empty()) {
     auto found = sf.service_registry.find(component);
-    return found != sf.service_registry.end() ? found->second : nullptr;
+    if (found != sf.service_registry.end()) out.push_back({found->second, 0});
+    return out;
   }
-  return sf.service_registry.empty()
-             ? nullptr
-             : sf.service_registry.begin()->second;
+  const std::string action = IntentStringField(intent, "mAction");
+  const std::string data_str = IntentDataString(intent);
+  const std::string mime_type = IntentStringField(intent, "mType");
+  const std::string pkg = IntentStringField(intent, "mPackage");
+  const std::vector<std::string> categories = IntentCategories(state, intent);
+  for (const auto& kv : sf.service_filters) {
+    auto reg = sf.service_registry.find(kv.first);
+    if (reg == sf.service_registry.end()) continue;
+    if (!pkg.empty()) {
+      const uint32_t pkg_off = FindFieldOffsetByShape(reg->second->klass, "packageName");
+      if (pkg_off != 0xffffffffu) {
+        ObjHeader* ps = nullptr;
+        std::memcpy(&ps, reg->second->field_data() + pkg_off, sizeof(ps));
+        if (ps != nullptr && static_cast<VString*>(ps)->ToModifiedUtf8() != pkg) continue;
+      }
+    }
+    for (const auto& flt : kv.second) {
+      if (IntentFilterMatches(flt, action, categories, data_str, mime_type, flags)) {
+        out.push_back({reg->second, flt.priority});
+        break;
+      }
+    }
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const ResolvedActivity& a, const ResolvedActivity& b) {
+                     return a.priority > b.priority;
+                   });
+#if defined(__ANDROID__)
+  if (!action.empty() || !data_str.empty()) {
+    std::string names;
+    for (const auto& r : out) {
+      const uint32_t off = FindFieldOffsetByShape(r.info->klass, "name");
+      if (off != 0xffffffffu) {
+        ObjHeader* ps = nullptr;
+        std::memcpy(&ps, r.info->field_data() + off, sizeof(ps));
+        if (ps != nullptr) names += static_cast<VString*>(ps)->ToModifiedUtf8() + ",";
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                        "queryIntentServices act=%s data=%s type=%s flags=0x%x pkg=%s filters=%zu matches=%zu [%s]",
+                        action.c_str(), data_str.c_str(), mime_type.c_str(), flags,
+                        pkg.c_str(), sf.service_filters.size(), out.size(), names.c_str());
+  }
+#endif
+  return out;
+}
+
+VObject* ResolveServiceInfo(VMState& state, VObject* intent) {
+  auto matches = QueryServicesForIntent(state, intent, 0);
+  return matches.empty() ? nullptr : matches.front().info;
+}
+
+bool ResolveServiceComponentInfo(VMState& state, VObject* intent,
+                                 std::string* package_name, std::string* class_name) {
+  VObject* info = ResolveServiceInfo(state, intent);
+  if (info == nullptr) return false;
+  const uint32_t name_off = FindFieldOffsetByShape(info->klass, "name");
+  const uint32_t pkg_off = FindFieldOffsetByShape(info->klass, "packageName");
+  if (name_off == 0xffffffffu || pkg_off == 0xffffffffu) return false;
+  ObjHeader* name_ref = nullptr;
+  ObjHeader* pkg_ref = nullptr;
+  std::memcpy(&name_ref, info->field_data() + name_off, sizeof(name_ref));
+  std::memcpy(&pkg_ref, info->field_data() + pkg_off, sizeof(pkg_ref));
+  if (name_ref == nullptr || pkg_ref == nullptr) return false;
+  if (class_name != nullptr) {
+    *class_name = static_cast<VString*>(name_ref)->ToModifiedUtf8();
+  }
+  if (package_name != nullptr) {
+    *package_name = static_cast<VString*>(pkg_ref)->ToModifiedUtf8();
+  }
+  return true;
 }
 
 Value I_ResolveActivity(
@@ -1388,9 +2080,10 @@ Value I_ResolveActivity(
   Value result{};
   VObject* intent =
       n > 0 ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
-  VObject* activity = ResolveActivityInfo(state, intent);
-  if (activity != nullptr) {
-    result.ref = MakeResolveInfo(state, activity, nullptr);
+  const int32_t flags = ResolveFlagsArg(args, n);
+  auto matches = QueryActivitiesForIntent(state, intent, flags);
+  if (!matches.empty()) {
+    result.ref = MakeResolveInfo(state, matches.front().info, nullptr);
   }
   return result;
 }
@@ -2125,7 +2818,10 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     k->klass = class_mirror;
     if (existing != nullptr && existing != k) {
       if (existing->object_size > k->object_size) k->object_size = existing->object_size;
-      if (k->super_class == nullptr) k->super_class = existing->super_class;
+      // 既有 boot dex 类的真实父类优先于调用方给的通用 super（如 ServiceInfo
+      // 必须保持 extends ComponentInfo，否则继承字段/方法全部丢失）。
+      if (existing->super_class != nullptr) k->super_class = existing->super_class;
+      else if (k->super_class == nullptr) k->super_class = existing->super_class;
       for (VClass* iface : existing->interfaces) {
         if (iface != nullptr &&
             std::find(k->interfaces.begin(), k->interfaces.end(), iface) == k->interfaces.end()) {
@@ -2311,6 +3007,13 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                  {"Landroid/content/Intent;",
                   "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
                  "Ljava/util/List;", kPublic, I_QueryIntentActivities);
+    AddIntrinsic(pm, "queryIntentServices",
+                 {"Landroid/content/Intent;", "I"}, "Ljava/util/List;",
+                 kPublic, I_QueryIntentServices);
+    AddIntrinsic(pm, "queryIntentServices",
+                 {"Landroid/content/Intent;",
+                  "Landroid/content/pm/PackageManager$ResolveInfoFlags;"},
+                 "Ljava/util/List;", kPublic, I_QueryIntentServices);
     AddIntrinsic(pm, "queryBroadcastReceivers",
                  {"Landroid/content/Intent;", "I"}, "Ljava/util/List;",
                  kPublic, I_QueryBroadcastReceivers);
@@ -2526,6 +3229,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         uint64_t slot = se.exported ? 1 : 0;
         std::memcpy(info->field_data() + 40, &slot, sizeof(slot));
         service_registry[full] = info;
+        SemfaceStateFor(state).service_filters[full] = se.intent_filters;
       }
     }
     // GC 保活：注册表对象钉在 ServiceInfo 静态槽（gc.cc 扫 static_storage；
@@ -2658,6 +3362,14 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         if (!ae.parent_name.empty()) {
           set_ref("parentActivityName", reinterpret_cast<ObjHeader*>(
                                AllocStr(linker, expand_name(package_name, ae.parent_name))));
+        }
+        // activity-alias：targetActivity 指向目标 Activity 全名（AOSP 语义）
+        if (!ae.target_name.empty()) {
+          set_ref("targetActivity", reinterpret_cast<ObjHeader*>(
+                               AllocStr(linker, expand_name(package_name, ae.target_name))));
+        }
+        if (!ae.intent_filters.empty()) {
+          SemfaceStateFor(state).activity_filters[full] = ae.intent_filters;
         }
         activity_registry[full] = info;
       }
@@ -3122,6 +3834,15 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
 
 }  // namespace semface
 
+bool ResolveServiceComponentInfo(dexvm::runtime::VMState& state,
+                                 dexvm::runtime::ObjHeader* intent,
+                                 std::string* package_name,
+                                 std::string* class_name) {
+  return semface::ResolveServiceComponentInfo(
+      state, reinterpret_cast<dexvm::runtime::VObject*>(intent), package_name,
+      class_name);
+}
+
 // 实例字段按名取（超类链回溯；会话 loop 取 Activity.mContentView）。
 dexvm::runtime::VObject* SessionFieldRef(dexvm::runtime::VObject* o, const char* name) {
   if (o == nullptr || o->klass == nullptr) return nullptr;
@@ -3237,6 +3958,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   // mid-flight after 30 minutes and all subsequent input is rejected.
   dexvm::runtime::SetGuestRunBudgetMs(7ll * 24 * 60 * 60 * 1000);
   bool ok = dexvm::runtime::RunGuestMain(*run->state, [&](dexvm::runtime::VMState& s) -> bool {
+    // RunGuestMain 已在新会话起点清空 SessionData；窗口度量必须在那之后、任何
+    // Application/Activity 初始化之前写入本会话 DialogState，否则 guest 会先
+    // 读到默认 720x1280 并把它缓存进设计比例/布局参数。
+    dexvm::runtime::SetDialogHostView(nullptr, run->width, run->height);
     std::vector<std::string> sem_added;
     // 会话数据根：guest Context 文件面 / SharedPreferences 落盘 = 虚拟应用数据
     // 目录（<hostFiles>/apps/<package>；AOSP dataDir 语义）。未显式设置时回落
@@ -3382,6 +4107,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         // 重进才恢复」。这里只记账，窗口结束后立刻补一次。
         bool layout_traversal_pending = false;
         dexvm::runtime::GuestEventLoopInit();
+        StartGuestStackSampler();
         while (true) {
           // 多会话后台挂起：切到后台的 AppProcess 在帧循环入口协作 park（保留
           // 全部 VM/UI/动画状态），切回前台由 GuestSessionResume 唤醒继续。
@@ -3399,7 +4125,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   tick_now.time_since_epoch())
                   .count();
+          const auto diag_frame_t0 = std::chrono::steady_clock::now();
           bool choreographer_pending = ui_dispatcher.BeginFrame(frame_time_nanos);
+          const auto diag_frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - diag_frame_t0)
+                                         .count();
           if (choreographer_pending) {
             const auto extend = tick_now + std::chrono::milliseconds(32);
             if (fast_poll_until < extend) fast_poll_until = extend;
@@ -3613,9 +4343,43 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             ProgressAppend("session ime-action objectId=" +
                            std::to_string(ime_action_object) + ": " + status);
           }
+          const auto diag_touch_t0 = std::chrono::steady_clock::now();
           for (const dexvm::session::TouchEvent& touch : touch_events) {
+            const auto diag_ev_t0 = std::chrono::steady_clock::now();
             std::string status =
                 dexvm::bridge::DispatchGuestTouchEvent(&s, content, touch);
+            {
+              const long long ev_ms =
+                  (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - diag_ev_t0)
+                      .count();
+              if (ev_ms >= 150) {
+                std::string st =
+                    "ev action=" + std::to_string((int)(touch.action & 0xff)) +
+                    " ms=" + std::to_string(ev_ms);
+                if (auto* ectx = dexvm::runtime::CurrentExecutionContext()) {
+                  const bool b = ectx->blocked_at_safepoint.load(std::memory_order_relaxed);
+                  st += b ? " BLOCKED" : "";
+                  const uint32_t raw =
+                      ectx->sample_depth.load(std::memory_order_acquire);
+                  uint32_t sd = raw;
+                  if (sd > dexvm::runtime::ExecutionContext::kSampleStackMax) {
+                    sd = dexvm::runtime::ExecutionContext::kSampleStackMax;
+                  }
+                  st += " depth=" + std::to_string(raw) + " ";
+                  for (uint32_t i = 0; i < 26 && i < sd; ++i) {
+                    const dexvm::runtime::VMethod* m =
+                        ectx->sample_methods[sd - 1 - i].load(std::memory_order_relaxed);
+                    if (m == nullptr) continue;
+                    if (i > 0) st += "<-";
+                    st += m->declaring != nullptr ? m->declaring->descriptor : "?";
+                    st += ".";
+                    st += m->name;
+                  }
+                }
+                __android_log_print(ANDROID_LOG_INFO, "DexVmTouchSlow", "%s", st.c_str());
+              }
+            }
             if ((touch.action & 0xff) == 0 || (touch.action & 0xff) == 1 ||
                 (touch.action & 0xff) == 3) {
               ProgressAppend("session " + status);
@@ -3628,6 +4392,12 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               }
             }
           }
+          const auto diag_touch_ms =
+              touch_events.empty()
+                  ? 0LL
+                  : (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - diag_touch_t0)
+                        .count();
           for (const dexvm::session::GuestKeyEvent& key : key_events) {
             ProgressAppend("session " +
                            dexvm::bridge::DispatchGuestKeyEvent(&s, content, key));
@@ -3783,10 +4553,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               || fields_object != 0 || popup_token != 0 || !touch_events.empty()
               || !key_events.empty() || !generic_motion_events.empty();
           if (had_input) {
-            layout_dirty = true;
-            fast_frames_until = tick_now + std::chrono::milliseconds(1500);
-            // 交互后 300ms 保持 16ms 轮询，让抽屉/菜单这类多级容器尺寸
-            // 变更在动画时间内收敛，而不是退回 50ms 轮询 + 1s 空闲探测。
+            // AOSP：输入事件处理完就在下一次 vsync 做 traversal（本 tick 内完成），
+            // 不再人为把输入帧挡在 1.5s 窗口之外 —— 那样拖拽期间画面不刷新，
+            // 手感就是"下拉很久才有反应"。触摸/语义输入与 measure/layout/draw
+            // 同帧完成，脏标记照常由控件自身的 requestLayout/invalidate 决定。
             fast_poll_until = tick_now + std::chrono::milliseconds(300);
             poll_deadline = tick_now + std::chrono::milliseconds(1200);
           }
@@ -3809,51 +4579,27 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           // had_input 设成 +1500ms）到期才补 traversal —— 实测表现就是
           // "点菜单进去先整块空白，过 1~2 秒画面才出来"。这里把输入窗口就地
           // 收短，让下一个非触摸帧立刻补测（当帧仍带触摸事件，不重入）。
-          if (menu_object != 0 || drawer_object != 0) {
-            fast_frames_until = tick_now;
-          }
-          // MCP `tap_ui`、无障碍动作以及宿主 Host View 的语义 click 都是
-          // 纯语义事件（没有 raw touch/key），不需要等待触摸窗口结束。
-          // 此前只对 menu/drawer 注入做豁免，抽屉菜单项如果是 object click
-          // 就会被 1500ms 的触摸窗口延后布局，表现为切段后先空 1~2 秒。
-          const bool semantic_only_input =
-              had_input && touch_events.empty() && key_events.empty()
-              && generic_motion_events.empty();
-          bool raw_touch_completed = false;
-          for (const auto& touch : touch_events) {
-            if ((touch.action & 0xff) == 1) {
-              raw_touch_completed = true;
-              break;
-            }
-          }
-          // A raw click/tap has now ended. Do not leave its pending layout
-          // behind the 1.5s high-frequency input window: that made a clicked
-          // ExpandableListView only reflow after the window expired, while a
-          // directly installed Android app laid out on the next vsync.
-          if (semantic_only_input || raw_touch_completed) {
-            fast_frames_until = tick_now;
-          }
-          // 抽屉/菜单语义注入不延后 traversal：它不是拖拽中的原始触摸，本帧
-          // 就是"抽屉状态变了、必须当帧布局并出图"的那一帧。此前一律按
-          // defer 处理，等于白丢一整帧（实测多等 33ms 才把抽屉画出来）。
-          const bool semantic_layout_input = drawer_object != 0 || menu_object != 0;
-          const bool defer_traversal =
-              (!semantic_layout_input && !touch_events.empty()) ||
-              tick_now < fast_frames_until;
-          if (defer_traversal) {
-            if (layout_dirty || draw_dirty) layout_traversal_pending = true;
-            layout_dirty = false;
-            draw_dirty = false;
-            invalidated = false;
-          }
+          // 输入不再延后 traversal（defer_traversal 移除）：拖拽/惯性帧与
+          // measure/layout/draw/present 在同一 tick 内完成，与直装 ViewRootImpl
+          // 的 input → vsync → performTraversals 节奏一致。
+          const bool defer_traversal = false;
           const bool forced_traversal =
               (drawer_traversal_pending || layout_traversal_pending) && !defer_traversal;
           const bool probe_due = invalidated || had_input || forced_traversal ||
-              tick_now < fast_frames_until || tick_now < fast_poll_until ||
+              tick_now < fast_poll_until ||
               tick_now - last_idle_probe >= std::chrono::milliseconds(1000);
           const auto diag_probe_t0 = std::chrono::steady_clock::now();
           long long diag_probe_snap_ms = 0, diag_trav_ms = 0, diag_listener_ms = 0,
-                    diag_trav2_ms = 0, diag_final_snap_ms = 0, diag_export_ms = 0;
+                    diag_trav2_ms = 0, diag_final_snap_ms = 0, diag_export_ms = 0,
+                    diag_diff_ms = 0;
+          bool performed_traversal = false;
+          std::string touch_seq;
+          for (const dexvm::session::TouchEvent& te : touch_events) {
+            if (touch_seq.size() < 96) {
+              touch_seq += std::to_string(te.action & 0xff);
+              touch_seq += " ";
+            }
+          }
           auto diag_ms = [](auto a, auto b) {
             return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
           };
@@ -3873,9 +4619,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             if (defer_traversal || (!animating && !invalidated)) {
               auto ts = std::chrono::steady_clock::now();
               probe = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+              diag_probe_snap_ms = diag_ms(ts, std::chrono::steady_clock::now());
+              auto td = std::chrono::steady_clock::now();
               tree_changed =
                   !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
-              diag_probe_snap_ms = diag_ms(ts, std::chrono::steady_clock::now());
+              diag_diff_ms += diag_ms(td, std::chrono::steady_clock::now());
             }
             if (!defer_traversal &&
                 (invalidated || tree_changed || forced_traversal || animating)) {
@@ -3885,6 +4633,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               // 动画/Choreographer 帧只重绘。
               const bool need_layout = layout_dirty || forced_traversal;
               auto tt = std::chrono::steady_clock::now();
+              performed_traversal = true;
               dexvm::framework::PerformTraversals(s, content, run->width, run->height,
                                                   need_layout);
               diag_trav_ms = diag_ms(tt, std::chrono::steady_clock::now());
@@ -3912,8 +4661,29 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                     : std::move(probe);
             if (!defer_traversal && (invalidated || tree_changed || animating))
               diag_final_snap_ms = diag_ms(tfs, std::chrono::steady_clock::now());
+            auto td2 = std::chrono::steady_clock::now();
             dexvm::bridge::ViewPatch patch =
                 dexvm::bridge::DiffSnapshots(last_snap, snap);
+            diag_diff_ms += diag_ms(td2, std::chrono::steady_clock::now());
+            if (dexvm::runtime::VerboseDiagnosticsEnabled() && session_loops % 60 == 0 &&
+                !patch.ops.empty()) {
+              std::string kinds;
+              for (size_t oi = 0; oi < patch.ops.size() && oi < 6; ++oi) {
+                const auto& op = patch.ops[oi];
+                kinds += std::to_string((int)op.op) + ":" + std::to_string(op.handle.object_id) +
+                         ":" + op.class_name + "(";
+                for (size_t pi = 0; pi < op.props.size() && pi < 4; ++pi)
+                  kinds += std::to_string(op.props[pi].key) + ",";
+                kinds += ") ";
+              }
+              __android_log_print(ANDROID_LOG_INFO, "DexVmFrame",
+                  "n=%lld dirty=%d anim=%d ops=%zu snap=%zu fast=%lld kinds=%s",
+                  (long long)session_loops, (int)invalidated, (int)animating,
+                  patch.ops.size(), snap.nodes().size(),
+                  (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                      fast_poll_until - std::chrono::steady_clock::now()).count(),
+                  kinds.c_str());
+            }
             if (session_loops == 79 || session_loops == 80 || session_loops == 81) {
               __android_log_print(ANDROID_LOG_INFO, "DexVmRender",
                   "diag tick=%lld dirty=%d probe_due=%d changed=%d defer=%d ops=%zu snap=%zu last=%zu",
@@ -4010,6 +4780,25 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
           }
           const auto diag_wait_t0 = std::chrono::steady_clock::now();
+          if (had_input || performed_traversal) {
+            const long long tick_total_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(diag_wait_t0 -
+                                                                      tick_now)
+                    .count();
+            if (dexvm::runtime::VerboseDiagnosticsEnabled()) {
+              __android_log_print(ANDROID_LOG_INFO, "DexVmTick",
+                  "in=%d trav=%d begin=%lld touch=%lld[%s] loop=%lld probe=%lld travms=%lld "
+                  "lis=%lld trav2=%lld snap=%lld diff=%lld exp=%lld pump=%lld(%zu) total=%lld",
+                  (int)had_input, (int)performed_traversal, (long long)diag_frame_ms,
+                  (long long)diag_touch_ms, touch_seq.c_str(),
+                  std::chrono::duration_cast<std::chrono::milliseconds>(diag_touch_t0 -
+                                                                        tick_now)
+                      .count(),
+                  diag_probe_snap_ms, diag_trav_ms, diag_listener_ms, diag_trav2_ms,
+                  diag_final_snap_ms, diag_diff_ms, diag_export_ms, (long long)pump_ms,
+                  pumped, tick_total_ms);
+            }
+          }
           ui_dispatcher.ExitUiTask();
           {
             void* self = dexvm::runtime::VmThreadCurrentHandle();
@@ -4024,23 +4813,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = nullptr;
             }
-          }
-          if (session_loops % 10 == 0) {
-            const auto diag_end = std::chrono::steady_clock::now();
-            auto ms = [](auto a, auto b) {
-              return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
-            };
-            __android_log_print(ANDROID_LOG_INFO, "DexVmLoop",
-                "n=%d total=%lld body=%lld probe/trav=%lld wait=%lld pump=%lld pumpn=%zu dirty=%d fast=%d anim=%d pSnap=%lld trav=%lld lis=%lld trav2=%lld fSnap=%lld exp=%lld fps=%d",
-                session_loops, (long long)(ms(diag_loop_t0, diag_end)),
-                (long long)ms(diag_loop_t0, diag_wait_t0),
-                (long long)ms(diag_probe_t0, diag_wait_t0),
-                (long long)ms(diag_wait_t0, diag_end),
-                (long long)ms(tick_now, diag_loop_t0) + pump_ms,
-                pumped, (int)layout_dirty, (int)(diag_wait_t0 < fast_frames_until),
-                (int)animation_active, diag_probe_snap_ms, diag_trav_ms,
-                diag_listener_ms, diag_trav2_ms, diag_final_snap_ms, diag_export_ms,
-                session_presented);
           }
         }
         dexvm::runtime::GuestEventLoopClose();

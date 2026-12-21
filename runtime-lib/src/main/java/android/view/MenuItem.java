@@ -98,7 +98,7 @@ public interface MenuItem {
         boolean onMenuItemActionCollapse(MenuItem item);
     }
 
-    MenuItem setShowAsAction(int actionEnum);
+    void setShowAsAction(int actionEnum);
 
     MenuItem setShowAsActionFlags(int actionEnum);
 

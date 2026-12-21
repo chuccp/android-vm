@@ -45,6 +45,24 @@ struct RequestedPermissionEntry {
   bool sdk_23 = false;
 };
 
+// manifest <intent-filter> 的数据面（AOSP IntentFilter 匹配源）。
+struct IntentFilterData {
+  std::string scheme;
+  std::string host;
+  std::string port;
+  std::string path;
+  std::string path_prefix;
+  std::string path_pattern;
+  std::string mime_type;
+};
+
+struct IntentFilterEntry {
+  std::vector<std::string> actions;
+  std::vector<std::string> categories;
+  std::vector<IntentFilterData> data;
+  int32_t priority = 0;
+};
+
 // manifest 声明的 Provider（docs 19.2 install 顺序：descending initOrder）。
 // 值投影面 = AOSP android.content.pm.ProviderInfo 公开字段语义源：
 // authorities 原串保留（';' 多值不拆，ProviderInfo.authority 同口径）；
@@ -77,7 +95,9 @@ struct ServiceEntry {
   bool exported = false;    // android:exported（缺省 = 含 intent-filter）
   bool enabled = true;      // android:enabled（缺省 true）
   std::vector<MetaEntry> meta_data;  // <meta-data> 子元素（声明序）
+  std::vector<IntentFilterEntry> intent_filters;  // <intent-filter>（隐式解析源）
 };
+
 
 // manifest 声明的 Activity（ActivityInfo 值投影面；getActivityInfo 消费——
 // androidx 兼容初始化/壳组件查询链）。
@@ -92,6 +112,15 @@ struct ActivityEntry {
   int32_t launch_mode = 0;    // android:launchMode
   int32_t config_changes = 0; // android:configChanges
   std::vector<MetaEntry> meta_data;  // <meta-data> 子元素（声明序）
+  std::vector<IntentFilterEntry> intent_filters;  // <intent-filter>（隐式解析源）
+};
+
+// <application><uses-library android:name android:required> 声明。
+// AOSP PackageParser.parseUsesLibrary：required 缺省 true；LoadedApk 会把
+// 系统的共享库 jar 附加到应用 ClassLoader 的 dexPath（如 org.apache.http.legacy）。
+struct UsesLibraryEntry {
+  std::string name;
+  bool required = true;
 };
 
 // 最小 Manifest 信息（binary xml 解析；M4：组件明细补全 providers/launcher；
@@ -132,12 +161,16 @@ struct ManifestInfo {
   std::string application_description;
   std::string application_process_name;
   bool application_enabled = true;
+  std::vector<UsesLibraryEntry> uses_libraries;  // <application><uses-library> 序
 };
 
 class Session {
  public:
   // 打开 APK 或单 .dex；失败返回 nullptr 并写 error
   static std::unique_ptr<Session> Open(const std::string& path, std::string* error);
+  // 按 Android PackageManager.getPackageArchiveInfo 语义只解析归档 Manifest/
+  // 资源（不要求含 classes.dex；非 APK/损坏归档返回 nullptr）。
+  static std::unique_ptr<Session> OpenArchive(const std::string& path, std::string* error);
 
   // DexFile::Open 借用 DexBlob 字节（不拷贝）；Session 销毁时字节退役保活
   // （对照 LoaderRegistry::retired_bytes_ 防悬挂语义），避免 DexFile 悬挂。

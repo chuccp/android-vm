@@ -174,4 +174,26 @@ public class GridView extends AdapterView<ListAdapter> {
     public int getGravity() {
         return mGravity;
     }
+
+    private LegacyDragScroller mDrag;
+
+    private LegacyDragScroller drag() {
+        if (mDrag == null) mDrag = new LegacyDragScroller(this, false);
+        return mDrag;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(android.view.MotionEvent ev) {
+        return drag().onInterceptTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent ev) {
+        return drag().onTouchEvent(ev);
+    }
+
+    @Override
+    public void computeScroll() {
+        if (mDrag != null) mDrag.computeScroll();
+    }
 }

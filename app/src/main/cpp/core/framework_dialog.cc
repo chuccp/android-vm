@@ -59,6 +59,7 @@ constexpr int kGravityEnd = 0x00800005;
 struct DialogEntry {
   VMState* owner = nullptr;
   VObject* dialog = nullptr;
+  VObject* window = nullptr;
   VObject* content = nullptr;
   int32_t width = kWrapContent;
   int32_t height = kWrapContent;
@@ -235,6 +236,12 @@ void LayoutOne(VMState& state, DialogEntry& e) {
     height_size = std::min(e.height, avail_h);
   }
 
+  // AOSP WindowManager.relayoutWindow 走 ViewRootImpl.performTraversals：
+  // 窗口 LayoutParams 变更（如 show 后 setAttributes）会让根 View 进入
+  // FORCE_LAYOUT，即使新 spec 的 EXACTLY 尺寸与旧的 AT_MOST 测量尺寸相同，
+  // View.measure 也必须重新 onMeasure（否则 AT_MOST 下塌缩的子项不会展开）。
+  CallVirtual(state, e.content, "forceLayout", {}, "V", nullptr, 0, nullptr);
+  if (state.HasPendingException()) state.ClearException();
   Value margins[2] = {};
   margins[0].i = MakeSpec(width_size, width_spec_mode);
   margins[1].i = MakeSpec(height_size, height_spec_mode);
@@ -245,12 +252,6 @@ void LayoutOne(VMState& state, DialogEntry& e) {
   }
   int32_t cw = FieldI(e.content, "mMeasuredWidth", 0);
   int32_t ch = FieldI(e.content, "mMeasuredHeight", 0);
-  Diag("measure", "content=" + std::to_string(reinterpret_cast<uintptr_t>(e.content)) +
-                       " lp=" + std::to_string(e.width) + "x" + std::to_string(e.height) +
-                       " gravity=" + std::to_string(e.gravity) + " host=" +
-                       std::to_string(host_w) + "x" + std::to_string(host_h) + " spec=" +
-                       std::to_string(width_size) + "/" + std::to_string(height_size) +
-                       " measured=" + std::to_string(cw) + "x" + std::to_string(ch));
   if (cw <= 0) cw = width_size;
   if (ch <= 0) ch = height_size;
   cw = std::min(cw, host_w);
@@ -340,6 +341,14 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
   DialogEntry entry;
   entry.owner = &state;
   entry.dialog = dialog;
+  entry.window = nullptr;
+  if (dialog->klass != nullptr) {
+    VField* win_field = FindInstanceFieldLit(dialog->klass, "mWindow");
+    if (win_field != nullptr) {
+      ObjHeader* win_ref = GetRefField(dialog, win_field->offset);
+      if (win_ref != nullptr) entry.window = reinterpret_cast<VObject*>(win_ref);
+    }
+  }
   entry.content = content;
   entry.width = n >= 3 ? static_cast<int32_t>(args[2].i) : kWrapContent;
   entry.height = n >= 4 ? static_cast<int32_t>(args[3].i) : kWrapContent;
@@ -377,6 +386,39 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
     }
   }
   // 窗口根出现/内容变化 -> 下一轮 traversal 重绘
+  RequestGuestLayout(state);
+  return Value{};
+}
+
+Value VmDialogUpdateWindow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 4 || args[0].ref == nullptr) return Value{};
+  VObject* window = reinterpret_cast<VObject*>(args[0].ref);
+  const int32_t width = static_cast<int32_t>(args[1].i);
+  const int32_t height = static_cast<int32_t>(args[2].i);
+  const int32_t gravity = static_cast<int32_t>(args[3].i);
+  bool found = false;
+  DialogEntry updated;
+  {
+    std::lock_guard<std::mutex> lk(g_dialog_mu);
+    for (auto& e : Registry()) {
+      if (e.owner == &state && e.window == window) {
+        if (e.width == width && e.height == height && e.gravity == gravity) {
+          found = true;
+          break;
+        }
+        e.width = width;
+        e.height = height;
+        e.gravity = gravity;
+        updated = e;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found || updated.dialog == nullptr) return Value{};
+  LayoutOne(state, updated);
   RequestGuestLayout(state);
   return Value{};
 }

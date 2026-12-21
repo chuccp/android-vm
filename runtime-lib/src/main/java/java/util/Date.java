@@ -78,4 +78,51 @@ public class Date {
     public java.time.Instant toInstant() {
         return java.time.Instant.ofEpochMilli(getTime());
     }
+
+    // ---- legacy java.util.Date getters（AOSP/OpenJDK 语义，本地时区） ----
+    private java.util.Calendar legacyCalendar() {
+        java.util.Calendar c = new java.util.GregorianCalendar();
+        c.setTimeInMillis(millis);
+        return c;
+    }
+
+    @Deprecated
+    public int getYear() {
+        return legacyCalendar().get(java.util.Calendar.YEAR) - 1900;
+    }
+
+    @Deprecated
+    public int getMonth() {
+        return legacyCalendar().get(java.util.Calendar.MONTH);
+    }
+
+    @Deprecated
+    public int getDate() {
+        return legacyCalendar().get(java.util.Calendar.DAY_OF_MONTH);
+    }
+
+    @Deprecated
+    public int getDay() {
+        return legacyCalendar().get(java.util.Calendar.DAY_OF_WEEK) - 1;
+    }
+
+    @Deprecated
+    public int getHours() {
+        return legacyCalendar().get(java.util.Calendar.HOUR_OF_DAY);
+    }
+
+    @Deprecated
+    public int getMinutes() {
+        return legacyCalendar().get(java.util.Calendar.MINUTE);
+    }
+
+    @Deprecated
+    public int getSeconds() {
+        return legacyCalendar().get(java.util.Calendar.SECOND);
+    }
+
+    @Deprecated
+    public int getTimezoneOffset() {
+        return -(java.util.TimeZone.getDefault().getOffset(millis) / 60000);
+    }
 }

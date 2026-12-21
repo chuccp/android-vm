@@ -94,6 +94,7 @@ Value CtxDeviceProtectedContext(VMState& state, VObject* self, const Value* args
 std::string CtxExternalRoot();
 Value CtxGetApplicationContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CtxGetPackageCodePath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetBaseContext(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetCacheDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetCodeCacheDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

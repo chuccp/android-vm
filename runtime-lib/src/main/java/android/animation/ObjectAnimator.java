@@ -41,6 +41,26 @@ public class ObjectAnimator extends ValueAnimator {
         return animator;
     }
 
+    public static ObjectAnimator ofInt(Object target, String propertyName,
+                                       int... values) {
+        ObjectAnimator animator = new ObjectAnimator();
+        animator.mTarget = target;
+        animator.mValues = new PropertyValuesHolder[] {
+                PropertyValuesHolder.ofInt(propertyName, values)
+        };
+        return animator;
+    }
+
+    public static ObjectAnimator ofInt(Object target, Property property,
+                                       int... values) {
+        ObjectAnimator animator = new ObjectAnimator();
+        animator.mTarget = target;
+        animator.mValues = new PropertyValuesHolder[] {
+                PropertyValuesHolder.ofPropertyInt(property, values)
+        };
+        return animator;
+    }
+
     public static ObjectAnimator ofObject(Object target, String propertyName,
                                           TypeEvaluator evaluator,
                                           Object... values) {

@@ -43,6 +43,11 @@ public class Display {
         this.mHeight = height;
     }
 
+    /** AOSP Display.getType()：内置物理/虚拟显示返回 TYPE_UNKNOWN(0) 为默认投影面。 */
+    public int getType() {
+        return 0;
+    }
+
     public int getWidth() {
         return this.mWidth;
     }

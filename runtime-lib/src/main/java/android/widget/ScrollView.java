@@ -2,6 +2,7 @@ package android.widget;
 
 import android.content.Context;
 import android.util.AttributeSet;
+import android.view.MotionEvent;
 import android.view.View;
 /**
  * Guest 侧 android.widget.ScrollView（lib owner）。
@@ -25,6 +26,28 @@ public class ScrollView extends FrameLayout {
 
     public ScrollView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+    }
+
+    private LegacyDragScroller mDrag;
+
+    private LegacyDragScroller drag() {
+        if (mDrag == null) mDrag = new LegacyDragScroller(this, false);
+        return mDrag;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        return drag().onInterceptTouchEvent(ev);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent ev) {
+        return drag().onTouchEvent(ev);
+    }
+
+    @Override
+    public void computeScroll() {
+        if (mDrag != null) mDrag.computeScroll();
     }
 
     private int maxScrollY() {

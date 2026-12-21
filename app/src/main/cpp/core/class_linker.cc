@@ -204,6 +204,11 @@ ClassLinker::~ClassLinker() {
   }
 }
 
+std::vector<VClass*> ClassLinker::AllClassesSnapshot() const {
+  runtime_lib::VmSharedLock lock(class_mu_);
+  return all_classes_;
+}
+
 void ClassLinker::AddBootDexFile(dex::DexFile* dex) {
   loaders_.AttachDex(loaders_.boot(), dex);
   GetOrCreateDexCache(dex);
@@ -442,7 +447,7 @@ VClass* ClassLinker::PrimitiveClass(char type) {
   runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
   auto it = primitive_classes_.find(type);
   if (it != primitive_classes_.end()) return it->second;
-  VClass* k = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass)));
+  VClass* k = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass), true));
   if (k == nullptr) return nullptr;
   new (k) VClass();
   k->descriptor = std::string(1, type);
@@ -466,7 +471,7 @@ VClass* ClassLinker::FindArrayClass(VClass* component) {
   std::string desc = "[" + component->descriptor;
   auto it = array_classes_.find(desc);
   if (it != array_classes_.end()) return it->second;
-  VClass* k = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass)));
+  VClass* k = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass), true));
   if (k == nullptr) return nullptr;
   new (k) VClass();
   k->descriptor = desc;
@@ -563,18 +568,9 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   // 回落失败（ClassNotFoundException 等）不终止查找：清掉挂起异常后继续查
   // app dex —— guest 自己的类只存在于 app 的 6 个 dex 里，若在回落处直接返回
   // 失败，com.* / androidx.* 将永远解析不到。
-  bool diag_a = desc.find("SugarHolder$a") != std::string::npos;
-#if defined(__ANDROID__)
-  if (diag_a) {
-  }
-#endif
   if (loader != nullptr) {
     // 4a. Java loadClass 回落（docs 12 章 22.1）
     VClass* k4a = FindClassViaJavaLoadClass(state, loader, desc);
-#if defined(__ANDROID__)
-    if (diag_a) {
-    }
-#endif
     if (k4a) return k4a;
     if (state != nullptr && state->HasPendingException()) state->ClearException();
   }
@@ -697,7 +693,7 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
   }
 
   std::string dot = classpath::DescriptorToDot(desc);
-  std::u16string udot(dot.begin(), dot.end());
+  std::u16string udot = DecodeModifiedUtf8(dot);
   VString* name = AllocString(udot);
   if (name == nullptr) {
     st->ThrowNew("Ljava/lang/OutOfMemoryError;", "loadClass name alloc failed");
@@ -803,12 +799,22 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     if (it != class_table_.end()) return it->second;
   }
 
-  VClass* klass = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass)));
+  if (descriptor == "Lcom/alibaba/wireless/security/mainplugin/SecurityGuardMainPlugin;" ||
+      descriptor == "Lcom/alibaba/wireless/security/framework/IRouterComponent;") {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCL", "define %s loader=%p cls=%s dex=%p",
+                        descriptor.c_str(), (void*)loader,
+                        (loader && loader->klass) ? loader->klass->descriptor.c_str() : "null",
+                        (void*)dex);
+  }
+  VClass* klass = reinterpret_cast<VClass*>(heap_->Alloc(sizeof(VClass), true));
   if (klass == nullptr) {
     last_error_ = "oom: class " + descriptor;
     return nullptr;
   }
   new (klass) VClass();
+  // VClass 永久钉住（Alloc keep_pinned=true）：类不支持卸载，GC 不得回收/
+  // 复用 VClass 内存；否则并发 GC 扫掉半成品/内建类后块被对象覆盖，解释器
+  // 读 receiver->klass->dispatch_cache 直接 SIGSEGV。
   klass->descriptor = descriptor;
   klass->access_flags = def.access_flags;
   klass->dex_file = dex;
@@ -1010,7 +1016,17 @@ VClass* ClassLinker::ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* 
   // 借 dex 归属 loader 做委派查找（ART：DexCache 按 ClassLoader 注册）
   classpath::LoaderState* st = loaders_.GetDexLoader(dex);
   VObject* loader = st != nullptr ? st->loader_object : nullptr;
-  VClass* k = FindClassImpl(state, loader, dex->GetTypeDescriptor(type_idx));
+  const std::string type_desc(dex->GetTypeDescriptor(type_idx));
+  VClass* k = FindClassImpl(state, loader, type_desc);
+  if (k == nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                        "ResolveTypeFail dex=%p desc=%s st=%p loader=%p default_has=%d boot_has=%d last=%s",
+                        static_cast<void*>(dex), type_desc.c_str(),
+                        static_cast<void*>(st), static_cast<void*>(loader),
+                        loaders_.FindClassDef(loaders_.default_app(), type_desc, nullptr),
+                        loaders_.FindClassDef(loaders_.boot(), type_desc, nullptr),
+                        last_error_.c_str());
+  }
   if (k != nullptr) DexCacheStore(cache->types[type_idx], k);
   return k;
 }
@@ -1185,7 +1201,18 @@ VField* ClassLinker::ResolveField(dex::DexFile* dex, uint32_t field_idx) {
   // FindFieldInInterfaceClosure 注释——PrettyPrinter.DEFAULT_SEPARATORS 形）
   if (found == nullptr) found = FindFieldInInterfaceClosure(klass, name, type);
   if (found != nullptr) DexCacheStore(cache->fields[field_idx], found);
-  else last_error_ = "field not found: " + name;
+  else {
+    std::string chain;
+    for (VClass* k = klass; k != nullptr; k = k->super_class) {
+      if (!chain.empty()) chain += " -> ";
+      chain += k->descriptor;
+      chain += "(if=" + std::to_string(k->instance_fields.size()) +
+               ",sf=" + std::to_string(k->static_fields.size()) + ")";
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmFieldMiss", "class=%s name=%s type=%s chain=%s",
+                        klass->descriptor.c_str(), name.c_str(), type.c_str(), chain.c_str());
+    last_error_ = "field not found: " + name;
+  }
   return found;
 }
 

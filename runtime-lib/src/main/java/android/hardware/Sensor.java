@@ -33,6 +33,10 @@ public final class Sensor {
     public int maxDelay = 0;
     public String stringType = "";
 
+    public int getVersion() {
+        return this.version;
+    }
+
     public int getType() {
         return type;
     }

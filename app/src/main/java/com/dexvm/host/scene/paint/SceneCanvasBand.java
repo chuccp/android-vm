@@ -11,7 +11,9 @@ import com.dexvm.host.scene.model.SceneNode;
 import com.dexvm.host.scene.model.SceneStore;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** One generic Canvas band between host-view proxies in RenderItem order. */
 final class SceneCanvasBand extends View {
@@ -37,34 +39,65 @@ final class SceneCanvasBand extends View {
         invalidate();
     }
 
+    /** 负数列标记：「-1」是宿主代理分隔（不在本列表），<= -2 表示 overlay 回放标记。 */
+    static int overlayMarker(int nodeId) {
+        return -(nodeId + 2);
+    }
+
+    static int overlayNodeId(int marker) {
+        return -marker - 2;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        for (Integer id : nodeIds) {
+        Map<Integer, Integer> overlaySaves = new HashMap<>();
+        for (Integer rawId : nodeIds) {
+            if (rawId != null && rawId <= -2) {
+                int nodeId = overlayNodeId(rawId);
+                SceneNode overlayNode = store.node(nodeId);
+                if (overlayNode != null && overlayNode.isCanvasPath()) {
+                    renderer.drawOverlay(canvas, overlayNode);
+                }
+                Integer restoreTo = overlaySaves.remove(nodeId);
+                if (restoreTo != null) canvas.restoreToCount(restoreTo);
+                continue;
+            }
+            if (rawId == null) continue;
+            int id = rawId;
             SceneNode node = store.node(id);
             if (node == null || !node.isCanvasPath()) continue;
             Rect ancestor = clips.ancestorClip(node);
             Rect viewport = clips.viewportClip(node);
-            RectF hole = clips.overlayHole(node);
             int drawerEdge = clips.drawerClipEdge(node);
             boolean drawerClip = drawerEdge > 0;
-            if (ancestor == null && viewport == null && hole == null && !drawerClip) {
+            boolean clipped = ancestor != null || viewport != null || drawerClip;
+            int save = clipped ? canvas.save() : -1;
+            if (clipped) {
+                if (ancestor != null) canvas.clipRect(ancestor);
+                if (viewport != null) canvas.clipRect(viewport);
+                if (drawerClip) {
+                    if (clips.drawerIsEnd()) {
+                        canvas.clipRect(0, 0, drawerEdge, getHeight());
+                    } else {
+                        canvas.clipRect(drawerEdge, 0, getWidth(), getHeight());
+                    }
+                }
+            }
+            int layerSave = renderer.beginOverlayLayer(canvas, node);
+            if (layerSave >= 0) {
+                // 层与 clip save 都留到 overlay 标记处再 restore。
+                overlaySaves.put(id, clipped ? save : layerSave);
                 renderer.draw(canvas, node);
                 continue;
             }
-            int save = canvas.save();
-            if (ancestor != null) canvas.clipRect(ancestor);
-            if (viewport != null) canvas.clipRect(viewport);
-            if (drawerClip) {
-                if (clips.drawerIsEnd()) {
-                    canvas.clipRect(0, 0, drawerEdge, getHeight());
-                } else {
-                    canvas.clipRect(drawerEdge, 0, getWidth(), getHeight());
-                }
-            }
-            if (hole != null) canvas.clipOutRect(hole);
             renderer.draw(canvas, node);
-            canvas.restoreToCount(save);
+            if (clipped) canvas.restoreToCount(save);
         }
+        // 未闭合的 overlay 层（理论上不会发生）兜底还原。
+        for (Integer restoreTo : overlaySaves.values()) {
+            canvas.restoreToCount(restoreTo);
+        }
+        overlaySaves.clear();
     }
 }

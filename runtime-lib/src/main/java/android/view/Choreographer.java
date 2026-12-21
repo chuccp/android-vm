@@ -163,7 +163,14 @@ public final class Choreographer {
         }
         if (due != null) {
             for (int i = 0; i < due.size(); i++) {
-                due.get(i).callback.doFrame(frameTimeNanos);
+                FrameCallback cb = due.get(i).callback;
+                long t0 = System.nanoTime();
+                cb.doFrame(frameTimeNanos);
+                long ms = (System.nanoTime() - t0) / 1000000L;
+                if (ms >= 8L) {
+                    android.util.Log.d("DexVmChoreo",
+                            "cb=" + cb.getClass().getName() + " ms=" + ms);
+                }
             }
         }
         synchronized (mCallbacks) {

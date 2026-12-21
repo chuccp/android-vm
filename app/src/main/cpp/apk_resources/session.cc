@@ -103,6 +103,11 @@ struct ElemFrame {
   std::string elem;
   std::vector<XmlAttr> attrs;
   std::vector<MetaEntry> metas;  // 子 <meta-data>（application/provider 帧收集）
+  std::vector<UsesLibraryEntry> uses_libraries;  // 子 <uses-library>（application 帧收集）
+  std::vector<IntentFilterEntry> filters;  // 子 <intent-filter>（activity 帧收集）
+  std::vector<std::string> actions;    // intent-filter 帧子 <action>
+  std::vector<std::string> categories; // intent-filter 帧子 <category>
+  std::vector<IntentFilterData> data;  // intent-filter 帧子 <data>
   bool has_intent_filter = false;
   bool launcher = false;  // intent-filter 内含 LAUNCHER category
 };
@@ -388,6 +393,23 @@ std::unique_ptr<Session> Session::Open(const std::string& path, std::string* err
   return s;
 }
 
+std::unique_ptr<Session> Session::OpenArchive(const std::string& path, std::string* error) {
+  std::shared_ptr<const ZipBytes> zip = LoadZipBytes(path, error);
+  if (!zip || zip->data == nullptr) return nullptr;
+  auto s = std::unique_ptr<Session>(new Session());
+  s->path_ = path;
+  if (zip->size < 4 || std::memcmp(zip->data, "PK\x03\x04", 4) != 0) {
+    if (error != nullptr) *error = "not a zip/apk archive: " + path;
+    return nullptr;
+  }
+  if (!s->ParseApk(zip->data, zip->size, error)) return nullptr;
+  if (!s->has_manifest()) {
+    if (error != nullptr) *error = "no AndroidManifest.xml in: " + path;
+    return nullptr;
+  }
+  return s;
+}
+
 // 按名抽取 zip entry（中央目录扫描 + 局部解压；见 session.h 契约）
 namespace {
 }  // namespace
@@ -483,6 +505,9 @@ constexpr uint16_t kResTableTypeChunk = 0x0201;
 constexpr uint8_t kTypeRefString = 0x03;  // Res_value TYPE_STRING（文件引用）
 constexpr uint32_t kNoEntry = 0xFFFFFFFFu;
 constexpr uint16_t kEntryComplex = 0x0001;
+// Android 15+ aapt2 压缩 entry：entry 仅 8 字节，布局为
+// { key: u16, flags(u8)+dataType(u8): u16, data: u32 }，不再跟随 Res_value。
+constexpr uint16_t kEntryCompact = 0x0008;
 constexpr uint8_t kTypeFlagSparse = 0x01;
 constexpr uint8_t kTypeFlagOffset16 = 0x02;
 
@@ -552,6 +577,34 @@ bool ParseComplexEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out
   return true;
 }
 
+// 解析单个 ResTable_entry（含 Res_value 的完整形式，或 compact 8 字节形式）。
+bool ParseResEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out) {
+  if (e + 8 > end) return false;
+  uint16_t flags = Rd16(e + 2);
+  if ((flags & kEntryCompact) != 0) {
+    out->defined = true;
+    out->key_idx = Rd16(e);
+    out->vtype = e[3];
+    out->data = Rd32(e + 4);
+    out->is_string = out->vtype == kTypeRefString;
+    out->str_idx = out->data;
+    return true;
+  }
+  if (e + 12 > end) return false;
+  out->defined = true;
+  out->key_idx = Rd32(e + 4);
+  if ((flags & kEntryComplex) != 0) {
+    if (e + 16 > end) return false;
+    return ParseComplexEntry(e, end, out);
+  }
+  if (e + 16 > end) return false;
+  out->vtype = e[11];
+  out->data = Rd32(e + 12);
+  out->is_string = out->vtype == kTypeRefString;
+  out->str_idx = out->data;
+  return true;
+}
+
 bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
   if (size < 20) return false;
   out->type_id = p[8];
@@ -578,19 +631,9 @@ bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
       uint32_t off = static_cast<uint32_t>(Rd16(pair + 2)) * 4;
       if (idx >= entry_count) continue;
       const uint8_t* e = p + entries_start + off;
-      if (e + 12 > p + size) continue;
+      if (e + 8 > p + size) continue;
       ResSimpleEntry ent;
-      ent.defined = true;
-      ent.key_idx = Rd32(e + 4);
-      if (Rd16(e + 2) & kEntryComplex) {
-        if (!ParseComplexEntry(e, p + size, &ent)) continue;
-        out->entries[idx] = ent;
-        continue;
-      }
-      ent.vtype = e[11];
-      ent.data = Rd32(e + 12);
-      ent.is_string = ent.vtype == kTypeRefString;
-      ent.str_idx = ent.data;
+      if (!ParseResEntry(e, p + size, &ent)) continue;
       out->entries[idx] = ent;
     }
     return true;
@@ -610,19 +653,9 @@ bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
       if (off == kNoEntry) continue;
     }
     const uint8_t* e = p + entries_start + off;
-    if (e + 12 > p + size) continue;
+    if (e + 8 > p + size) continue;
     ResSimpleEntry ent;
-    ent.defined = true;
-    ent.key_idx = Rd32(e + 4);
-    if (Rd16(e + 2) & kEntryComplex) {
-      if (!ParseComplexEntry(e, p + size, &ent)) continue;
-      out->entries[i] = ent;
-      continue;
-    }
-    ent.vtype = e[11];
-    ent.data = Rd32(e + 12);
-    ent.is_string = ent.vtype == kTypeRefString;
-    ent.str_idx = ent.data;
+    if (!ParseResEntry(e, p + size, &ent)) continue;
     out->entries[i] = ent;
   }
   return true;
@@ -735,6 +768,18 @@ const ResTableData* GetResTable(const std::string& apk_path, std::string* error)
   auto inserted = g_tables.emplace(apk_path, std::move(table));
   if (!inserted.second) return inserted.first->second.get();
   return raw;
+}
+
+// 框架资源（package id 0x01，android:）位于系统 framework-res.apk，
+// 不属于任何 guest APK 的资源表；按 AOSP AssetManager 的 framework 资源
+// 查找语义回落到系统框架资源表。
+const std::string& FrameworkResourcesApkPath() {
+  static const std::string path = "/system/framework/framework-res.apk";
+  return path;
+}
+
+const std::string& ResourceApkPathFor(const std::string& apk_path, uint32_t res_id) {
+  return (res_id >> 24) == 0x01 ? FrameworkResourcesApkPath() : apk_path;
 }
 
 const ResPkg* FindPkg(const ResTableData& t, uint32_t id, const std::string& name) {
@@ -1058,6 +1103,15 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
         manifest_.application_description = AttrStr(f, "description");
         manifest_.application_process_name = AttrStr(f, "process");
         manifest_.application_enabled = AttrBool(f, "enabled", true);
+        manifest_.uses_libraries = std::move(f.uses_libraries);
+      } else if (f.elem == "uses-library") {
+        // 归父 <application> 帧；AOSP required 缺省 true。
+        if (!stack.empty() && stack.back().elem == "application") {
+          UsesLibraryEntry lib;
+          lib.name = AttrStr(f, "name");
+          lib.required = AttrBool(f, "required", true);
+          if (!lib.name.empty()) stack.back().uses_libraries.push_back(std::move(lib));
+        }
       } else if (f.elem == "provider") {
         ProviderEntry e;
         e.name = AttrStr(f, "name");
@@ -1090,6 +1144,7 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
           e.exported = AttrBool(f, "exported", f.has_intent_filter);
           e.enabled = AttrBool(f, "enabled", true);
           e.meta_data = std::move(f.metas);
+          e.intent_filters = std::move(f.filters);
           manifest_.services.push_back(std::move(e));
         }
       } else if (f.elem == "activity" || f.elem == "activity-alias") {
@@ -1113,6 +1168,7 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
           AttrInt(f, "launchMode", &e.launch_mode);
           AttrInt(f, "configChanges", &e.config_changes);
           e.meta_data = std::move(f.metas);
+          e.intent_filters = std::move(f.filters);
           manifest_.activities.push_back(std::move(e));
         }
       } else if (f.elem == "meta-data") {
@@ -1128,14 +1184,53 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
           if (BuildMetaEntry(f.attrs, &m)) stack.back().metas.push_back(std::move(m));
         }
       } else if (f.elem == "intent-filter") {
-        if (!stack.empty()) stack.back().has_intent_filter = true;
+        if (!stack.empty()) {
+          stack.back().has_intent_filter = true;
+          IntentFilterEntry flt;
+          flt.actions = std::move(f.actions);
+          flt.categories = std::move(f.categories);
+          flt.data = std::move(f.data);
+          AttrInt(f, "priority", &flt.priority);
+          for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+            if (it->elem == "activity" || it->elem == "activity-alias" ||
+                it->elem == "service" || it->elem == "provider") {
+              it->filters.push_back(std::move(flt));
+              break;
+            }
+          }
+        }
       } else if (f.elem == "category") {
-        if (AttrStr(f, "name") == "android.intent.category.LAUNCHER") {
+        const std::string cname = AttrStr(f, "name");
+        if (!stack.empty() && stack.back().elem == "intent-filter" && !cname.empty()) {
+          stack.back().categories.push_back(cname);
+        }
+        if (cname == "android.intent.category.LAUNCHER") {
           for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
             if (it->elem == "activity") {
               it->launcher = true;
               break;
             }
+          }
+        }
+      } else if (f.elem == "action") {
+        const std::string aname = AttrStr(f, "name");
+        if (!stack.empty() && stack.back().elem == "intent-filter" && !aname.empty()) {
+          stack.back().actions.push_back(aname);
+        }
+      } else if (f.elem == "data") {
+        if (!stack.empty() && stack.back().elem == "intent-filter") {
+          IntentFilterData d;
+          d.scheme = AttrStr(f, "scheme");
+          d.host = AttrStr(f, "host");
+          d.port = AttrStr(f, "port");
+          d.path = AttrStr(f, "path");
+          d.path_prefix = AttrStr(f, "pathPrefix");
+          d.path_pattern = AttrStr(f, "pathPattern");
+          d.mime_type = AttrStr(f, "mimeType");
+          if (!d.scheme.empty() || !d.host.empty() || !d.port.empty() ||
+              !d.path.empty() || !d.path_prefix.empty() || !d.path_pattern.empty() ||
+              !d.mime_type.empty()) {
+            stack.back().data.push_back(std::move(d));
           }
         }
       }
@@ -1280,7 +1375,8 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
                       std::vector<uint8_t>* bytes, std::string* error) {
   if (bytes == nullptr) return false;
   bytes->clear();
-  const ResTableData* table = GetResTable(apk_path, error);
+  const std::string& res_apk = ResourceApkPathFor(apk_path, res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
   if (table == nullptr) return false;
   uint32_t pkg_id = res_id >> 24;
   uint32_t type_id = (res_id >> 16) & 0xFF;
@@ -1326,7 +1422,7 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
 #endif
   std::vector<ResourceHit> hits;
   std::string err;
-  if (!ReadZipResources(apk_path, path, &hits, &err) || hits.empty()) {
+  if (!ReadZipResources(res_apk, path, &hits, &err) || hits.empty()) {
     if (error != nullptr) *error = "resource file read failed: " + path + ": " + err;
     return false;
   }
@@ -1356,7 +1452,9 @@ bool ReadAssetFile(const std::string& apk_path, const std::string& name,
 int32_t LookupResourceId(const std::string& apk_path, const std::string& package_name,
                          const std::string& type, const std::string& entry_name) {
   std::string err;
-  const ResTableData* table = GetResTable(apk_path, &err);
+  const std::string& res_apk =
+      package_name == "android" ? FrameworkResourcesApkPath() : apk_path;
+  const ResTableData* table = GetResTable(res_apk, &err);
   if (table == nullptr) return 0;
   const ResPkg* pkg = FindPkg(*table, 0, package_name);
   if (pkg == nullptr) return 0;
@@ -1408,7 +1506,8 @@ bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::str
                           std::string* error) {
   if (out == nullptr) return false;
   out->clear();
-  const ResTableData* table = GetResTable(apk_path, error);
+  const std::string& res_apk = ResourceApkPathFor(apk_path, res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
   if (table == nullptr) return false;
   const ResSimpleEntry* hit =
       FindResEntryFor(*table, res_id >> 24, (res_id >> 16) & 0xFF, res_id & 0xFFFF);
@@ -1424,7 +1523,8 @@ bool LookupResourceStringArray(const std::string& apk_path, uint32_t res_id,
                                std::vector<std::string>* out, std::string* error) {
   if (out == nullptr) return false;
   out->clear();
-  const ResTableData* table = GetResTable(apk_path, error);
+  const std::string& res_apk = ResourceApkPathFor(apk_path, res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
   if (table == nullptr) return false;
   const ResSimpleEntry* hit =
       FindResEntryFor(*table, res_id >> 24, (res_id >> 16) & 0xFF, res_id & 0xFFFF);
@@ -1444,7 +1544,8 @@ bool LookupResourceStringArray(const std::string& apk_path, uint32_t res_id,
 
 bool LookupResourceName(const std::string& apk_path, uint32_t res_id, std::string* package,
                         std::string* type, std::string* entry, std::string* error) {
-  const ResTableData* table = GetResTable(apk_path, error);
+  const std::string& res_apk = ResourceApkPathFor(apk_path, res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
   if (table == nullptr) return false;
   const uint32_t pkg_id = res_id >> 24;
   const uint32_t type_id = (res_id >> 16) & 0xFF;
@@ -1472,7 +1573,8 @@ bool LookupResourceName(const std::string& apk_path, uint32_t res_id, std::strin
 
 const StyleLookup* LookupResourceStyleCached(const std::string& apk_path, uint32_t style_res_id,
                                              std::string* error) {
-  const ResTableData* table = GetResTable(apk_path, error);
+  const std::string& res_apk = ResourceApkPathFor(apk_path, style_res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
   if (table == nullptr) return nullptr;
   struct Key {
     const ResTableData* table;
@@ -1531,10 +1633,11 @@ bool LookupResourceStyle(const std::string& apk_path, uint32_t style_res_id, uin
 }
 bool LookupResourceValue(const std::string& apk_path, uint32_t res_id, uint8_t* out_type,
                          uint32_t* out_data, std::string* out_string, std::string* error) {
-  const ResTableData* table = GetResTable(apk_path, error);
-  if (table == nullptr) return false;
   uint32_t cur = res_id;
   for (int depth = 0; depth < 16; depth++) {
+    const std::string& res_apk = ResourceApkPathFor(apk_path, cur);
+    const ResTableData* table = GetResTable(res_apk, error);
+    if (table == nullptr) return false;
     const ResSimpleEntry* hit =
         FindResEntryFor(*table, cur >> 24, (cur >> 16) & 0xFF, cur & 0xFFFF);
     if (hit == nullptr) {

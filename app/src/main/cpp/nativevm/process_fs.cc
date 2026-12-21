@@ -205,78 +205,80 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
       }
     }
   }
-  if (path == "/proc/self/cmdline" || path == "/proc/thread-self/cmdline") {
+  const std::string effective_path =
+      process_suffix.empty() ? path : "/proc/self" + process_suffix;
+  if (effective_path == "/proc/self/cmdline" || effective_path == "/proc/thread-self/cmdline") {
     bytes->assign(process_package_name_);
     bytes->push_back('\0');
     return true;
   }
-  const bool status_path =
-      path == "/proc/self/status" || path == "/proc/thread-self/status" ||
-      (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 7 &&
-       path.compare(path.size() - 7, 7, "/status") == 0);
-  if (status_path) {
+  const bool status_effective_path =
+      effective_path == "/proc/self/status" || effective_path == "/proc/thread-self/status" ||
+      (effective_path.rfind("/proc/self/task/", 0) == 0 && effective_path.size() >= 7 &&
+       effective_path.compare(effective_path.size() - 7, 7, "/status") == 0);
+  if (status_effective_path) {
     *bytes = GuestStatusDocument(
         process_package_name_, virtual_pid, virtual_pid, virtual_parent_pid,
         process_virtual_uid_, virtual_group_id, virtual_session_id);
     return true;
   }
-  const bool comm_path =
-      path == "/proc/thread-self/comm" ||
-      (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 5 &&
-       path.compare(path.size() - 5, 5, "/comm") == 0);
-  if (comm_path) {
+  const bool comm_effective_path =
+      effective_path == "/proc/thread-self/comm" ||
+      (effective_path.rfind("/proc/self/task/", 0) == 0 && effective_path.size() >= 5 &&
+       effective_path.compare(effective_path.size() - 5, 5, "/comm") == 0);
+  if (comm_effective_path) {
     *bytes = process_package_name_ + "\n";
     return true;
   }
-  const bool attr_path =
-      path == "/proc/self/attr/current" ||
-      path == "/proc/thread-self/attr/current" ||
-      (path.rfind("/proc/self/task/", 0) == 0 && path.size() >= 13 &&
-       path.compare(path.size() - 13, 13, "/attr/current") == 0);
-  if (attr_path) {
+  const bool attr_effective_path =
+      effective_path == "/proc/self/attr/current" ||
+      effective_path == "/proc/thread-self/attr/current" ||
+      (effective_path.rfind("/proc/self/task/", 0) == 0 && effective_path.size() >= 13 &&
+       effective_path.compare(effective_path.size() - 13, 13, "/attr/current") == 0);
+  if (attr_effective_path) {
     const uint32_t uid = process_virtual_uid_ != 0
                              ? process_virtual_uid_
                              : static_cast<uint32_t>(::getuid());
     *bytes = syscall_internal::GuestSelinuxLabel(uid) + "\n";
     return true;
   }
-  if (path == "/proc/self/cgroup") {
+  if (effective_path == "/proc/self/cgroup") {
     *bytes = "0::/\n";
     return true;
   }
-  if (path == "/proc/self/loginuid") {
+  if (effective_path == "/proc/self/loginuid") {
     *bytes = "4294967295\n";
     return true;
   }
-  if (path == "/proc/self/oom_score") {
+  if (effective_path == "/proc/self/oom_score") {
     *bytes = "0\n";
     return true;
   }
-  if (path == "/proc/self/oom_score_adj") {
+  if (effective_path == "/proc/self/oom_score_adj") {
     *bytes = "0\n";
     return true;
   }
-  if (path == "/proc/self/mountinfo") {
+  if (effective_path == "/proc/self/mountinfo") {
     *bytes = syscall_internal::GuestMountInfoDocument(process_package_name_);
     return true;
   }
-  const bool maps_path =
-      path == "/proc/self/maps" || path == "/proc/thread-self/maps";
-  const bool smaps_path =
-      path == "/proc/self/smaps" || path == "/proc/thread-self/smaps";
-  if (maps_path || smaps_path) {
-    *bytes = syscall_internal::GuestMapsDocument(address_space_, smaps_path);
+  const bool maps_effective_path =
+      effective_path == "/proc/self/maps" || effective_path == "/proc/thread-self/maps";
+  const bool smaps_effective_path =
+      effective_path == "/proc/self/smaps" || effective_path == "/proc/thread-self/smaps";
+  if (maps_effective_path || smaps_effective_path) {
+    *bytes = syscall_internal::GuestMapsDocument(address_space_, smaps_effective_path);
     return true;
   }
-  if (path == "/proc/self/smaps_rollup" ||
-      path == "/proc/thread-self/smaps_rollup") {
+  if (effective_path == "/proc/self/smaps_rollup" ||
+      effective_path == "/proc/thread-self/smaps_rollup") {
     *bytes = "Rss:               0 kB\n"
              "Pss:               0 kB\n"
              "Pss_Anon:          0 kB\n"
              "Pss_File:          0 kB\n";
     return true;
   }
-  if (path == "/proc/meminfo") {
+  if (effective_path == "/proc/meminfo") {
     *bytes = "MemTotal:       2531992 kB\n"
              "MemFree:         215132 kB\n"
              "MemAvailable:    918756 kB\n"
@@ -289,7 +291,7 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
              "SwapFree:             0 kB\n";
     return true;
   }
-  if (path == "/proc/self/pagemap" || path == "/proc/thread-self/pagemap") {
+  if (effective_path == "/proc/self/pagemap" || effective_path == "/proc/thread-self/pagemap") {
     bytes->assign(8, '\0');
     return true;
   }

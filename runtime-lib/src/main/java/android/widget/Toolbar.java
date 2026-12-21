@@ -319,8 +319,7 @@ public class Toolbar extends FrameLayout {
         }
 
         @Override
-        public android.view.MenuItem setShowAsAction(int actionEnum) {
-            return this;
+        public void setShowAsAction(int actionEnum) {
         }
 
         @Override

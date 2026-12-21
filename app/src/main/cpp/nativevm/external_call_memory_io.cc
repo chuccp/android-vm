@@ -1,4 +1,5 @@
 // External ABI dispatch: DispatchMemoryAndStdio.
+#include "core/diag_log.h"
 #include "nativevm/external_call.h"
 #include <sys/mman.h>
 
@@ -476,6 +477,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     } else {
       const int saved_errno = errno == 0 ? EIO : errno;
 #if defined(__ANDROID__)
+      if (dexvm::runtime::VerboseDiagnosticsEnabled())
       __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
                           "fopen failed path=%s mode=%s errno=%d", path.c_str(),
                           mode.c_str(), saved_errno);
@@ -1033,7 +1035,8 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
                             clean.c_str());
       }
     }
-    if (read == 0 && count != 0 && file->error) {
+    if (read == 0 && count != 0 && file->error &&
+        dexvm::runtime::VerboseDiagnosticsEnabled()) {
       __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
                           "fread returned zero size=%llu count=%llu errno=%d",
                           static_cast<unsigned long long>(size),

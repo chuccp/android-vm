@@ -1,6 +1,7 @@
 // 对象模型（语义对照 third_party/art/runtime/mirror/）
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -67,6 +68,11 @@ struct VString : ObjHeader {
   }
   std::string ToModifiedUtf8() const;
 };
+
+// 解码 MUTF-8（DEX class descriptor / 类名等 std::string 外部表示）为 UTF-16。
+// 注意：不能把 UTF-8 字节逐个宽化为 UTF-16 code unit（Cyrillic 等非 ASCII
+// 类名会变成 mojibake，导致 ClassLoader.loadClass 找不到 dex 中真实类）。
+std::u16string DecodeModifiedUtf8(std::string_view bytes);
 
 // 字段值槽（static storage / instance field 统一 8 字节槽）
 //
@@ -140,7 +146,8 @@ struct VMethod {
     return code != nullptr || native_fn != nullptr || jni_native_fn != nullptr ||
            bridge_fn != nullptr || guest_native_pc != 0;
   }
-  bool IsStatic() const;
+  // 热路径每次 invoke 都调用：头文件内联，避免跨 TU 调用开销。
+  bool IsStatic() const { return (access_flags & 0x8) != 0; }
   bool IsDirect() const;  // static/private/constructor
 };
 
@@ -187,7 +194,16 @@ struct VClass : ObjHeader {
   // 重复遍历字段表 + 逐字段字符串类型判别）。
   std::vector<uint32_t> gc_ref_field_offsets;
   bool gc_ref_offsets_ready = false;
+  // 对象图遍历（Drawable/Drawable 持有者解析等）用的引用字段偏移表：
+  // 与本类 instance_fields 中"对象/对象数组"字段一致但跳过 Drawable.mCallback
+  // （回指 View，会把整棵 View 树拉进搜索）。首次使用一次性预计算，
+  // 之后每个被访问对象只按偏移读引用槽，不再逐字段做名称/类型字符串比较。
+  std::vector<uint32_t> graph_ref_field_offsets;
+  std::atomic<bool> graph_ref_offsets_ready{false};
   bool IsAssignableFrom(VClass* other) const;  // this <- other 可赋值
+  // 调试/完整性哨兵：判别伪 VClass 指针（对象字段误当类指针）。
+  static constexpr uint64_t kMagic = 0x56434c4153534d41ull;  // "VCLASSMA"
+  uint64_t vclass_magic = kMagic;
 };
 
 }  // namespace dexvm::runtime

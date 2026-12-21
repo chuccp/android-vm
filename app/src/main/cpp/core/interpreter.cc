@@ -73,8 +73,11 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
 namespace {
 
 // ---- payload 访问 ----
+// 解释器主循环每条指令都调用这些读写器：强制内联，使其折叠成「帧寄存
+// 器基址 + 偏移」的单条访存（不再走函数调用 + payload() 二次调用）。
+#define DEXVM_REG_INLINE inline __attribute__((always_inline))
 
-inline uint64_t GetP(const Frame& f, uint32_t v) {
+DEXVM_REG_INLINE uint64_t GetP(const Frame& f, uint32_t v) {
   return f.regs.payload(v);
 }
 
@@ -117,14 +120,14 @@ inline void NoteVregWrite(const Frame& f, uint32_t v, uint64_t bits) {
 // 倒查 (frame, vreg) 最近写点 → 文本（无命中返回 nullptr）
 const char* VregSrcNote(const Frame& frame, uint32_t vreg, char* buf, size_t buf_sz);
 
-inline void SetP(Frame& f, uint32_t v, uint64_t bits) {
+DEXVM_REG_INLINE void SetP(Frame& f, uint32_t v, uint64_t bits) {
   f.regs.payload(v) = bits;
   NoteVregWrite(f, v, bits);
 }
 
 // wide 值写入（头注释布局不变式：P(v+1) 与 P(v) 同步镜像）。
 // v+1 越出 vreg 文件（return 槽或更后）时只写 P(v)——return 槽不是 wide 对。
-inline void SetWideP(Frame& f, uint32_t v, uint64_t bits) {
+DEXVM_REG_INLINE void SetWideP(Frame& f, uint32_t v, uint64_t bits) {
   SetP(f, v, bits);
   // regs 容量 = 2*(nregs+1)，vreg 文件 = 2*nregs 槽；v+1 必须仍在 vreg 文件内
   if (2 * (v + 1) + 1 < f.regs.size() - 2) {
@@ -132,45 +135,45 @@ inline void SetWideP(Frame& f, uint32_t v, uint64_t bits) {
   }
 }
 
-inline int32_t GetI(const Frame& f, uint32_t v) { return static_cast<int32_t>(GetP(f, v)); }
+DEXVM_REG_INLINE int32_t GetI(const Frame& f, uint32_t v) { return static_cast<int32_t>(GetP(f, v)); }
 
-inline void SetI(Frame& f, uint32_t v, int32_t x) {
+DEXVM_REG_INLINE void SetI(Frame& f, uint32_t v, int32_t x) {
   SetP(f, v, static_cast<uint32_t>(x));  // 零扩展高位
 }
 
-inline int64_t GetL(const Frame& f, uint32_t v) { return static_cast<int64_t>(GetP(f, v)); }
+DEXVM_REG_INLINE int64_t GetL(const Frame& f, uint32_t v) { return static_cast<int64_t>(GetP(f, v)); }
 
-inline void SetL(Frame& f, uint32_t v, int64_t x) { SetWideP(f, v, static_cast<uint64_t>(x)); }
+DEXVM_REG_INLINE void SetL(Frame& f, uint32_t v, int64_t x) { SetWideP(f, v, static_cast<uint64_t>(x)); }
 
-inline ObjHeader* GetRef(const Frame& f, uint32_t v) {
+DEXVM_REG_INLINE ObjHeader* GetRef(const Frame& f, uint32_t v) {
   return reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(GetP(f, v)));
 }
 
-inline void SetRef(Frame& f, uint32_t v, ObjHeader* o) {
+DEXVM_REG_INLINE void SetRef(Frame& f, uint32_t v, ObjHeader* o) {
   SetP(f, v, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(o)));
 }
 
-inline float GetF(const Frame& f, uint32_t v) {
+DEXVM_REG_INLINE float GetF(const Frame& f, uint32_t v) {
   uint32_t bits = static_cast<uint32_t>(GetP(f, v));
   float out;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
 }
 
-inline void SetF(Frame& f, uint32_t v, float x) {
+DEXVM_REG_INLINE void SetF(Frame& f, uint32_t v, float x) {
   uint32_t bits;
   std::memcpy(&bits, &x, sizeof(bits));
   SetP(f, v, bits);
 }
 
-inline double GetD(const Frame& f, uint32_t v) {
+DEXVM_REG_INLINE double GetD(const Frame& f, uint32_t v) {
   uint64_t bits = GetP(f, v);
   double out;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
 }
 
-inline void SetD(Frame& f, uint32_t v, double x) {
+DEXVM_REG_INLINE void SetD(Frame& f, uint32_t v, double x) {
   uint64_t bits;
   std::memcpy(&bits, &x, sizeof(bits));
   SetWideP(f, v, bits);
@@ -1003,6 +1006,32 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
       bytes.push_back(static_cast<uint8_t>(arr->load_raw(offset + i) & 0xffu));
     }
     Utf8ToChars(bytes, &chars);
+  } else if (pt.size() == 4 && pt[0] == "[B" && pt[1] == "I" && pt[2] == "I" &&
+             pt[3] == "I") {
+    // String(byte[] ascii, int hibyte, int offset, int count)：Java/Android 历史 API
+    ObjHeader* src = GetRef(frame, WordReg(cs, 1));
+    if (src != nullptr && !CheckRef(state, frame, src, WordReg(cs, 1), "StringFactory arg")) {
+      return false;
+    }
+    if (src == nullptr) {
+      ThrowNullPointerException(state, "data == null");
+      return false;
+    }
+    VArray* arr = static_cast<VArray*>(src);
+    int32_t hibyte = GetI(frame, WordReg(cs, 2)) & 0xff;
+    int32_t offset = GetI(frame, WordReg(cs, 3));
+    int32_t count = GetI(frame, WordReg(cs, 4));
+    if (offset < 0 || count < 0 || offset > arr->length || count > arr->length - offset) {
+      state.ThrowNew("Ljava/lang/StringIndexOutOfBoundsException;",
+                     "offset=" + std::to_string(offset) + ",count=" + std::to_string(count) +
+                         ",length=" + std::to_string(arr->length));
+      return false;
+    }
+    chars.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; i++) {
+      uint32_t b = static_cast<uint32_t>(arr->load_raw(offset + i) & 0xffu);
+      chars.push_back(static_cast<char16_t>((static_cast<uint32_t>(hibyte) << 8) | b));
+    }
   } else if ((pt.size() == 2 || pt.size() == 4) && pt[0] == "[B" &&
              pt[pt.size() - 1] == "Ljava/nio/charset/Charset;") {
     // String(byte[] / byte[],off,len, Charset)：Okio readString / JSON 解码
@@ -1201,6 +1230,36 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
         return false;
       }
       if (!CheckRef(state, frame, receiver, WordReg(cs, 0), "invoke receiver")) return false;
+      const uintptr_t recv_bits = reinterpret_cast<uintptr_t>(receiver);
+      if (__builtin_expect(recv_bits != 0 && (recv_bits < 0x10000 || (recv_bits & 3) != 0), 0)) {
+        // 诊断面：非法接收者引用（如整型值被当作对象）直接触发宿主 SIGSEGV。
+        // 按 Android/JVM 语义此处应为 NullPointerException，同时输出调用点与
+        // 当前 guest 帧栈，便于定位解释器寄存器/调用语义缺口。
+        std::string where = frame.method != nullptr
+            ? (frame.method->declaring != nullptr ? frame.method->declaring->descriptor : "?")
+                  + ("." + frame.method->name)
+            : "?";
+        char buf[640];
+        int off = std::snprintf(buf, sizeof(buf),
+            "invalid invoke receiver 0x%llx at %s@%u callee=%s",
+            static_cast<unsigned long long>(recv_bits), where.c_str(),
+            frame.dex_pc, MethodSigStr(resolved).c_str());
+        off = std::min(off, static_cast<int>(sizeof(buf)));
+        for (auto it = state.frame_stack.rbegin();
+             it != state.frame_stack.rend() && off + 64 < (int)sizeof(buf); ++it) {
+          Frame* f = *it;
+          if (f == nullptr || f->method == nullptr) continue;
+          const std::string& d = f->method->declaring != nullptr
+              ? f->method->declaring->descriptor : std::string("?");
+          off += std::snprintf(buf + off, sizeof(buf) - off, " <- %s.%s@%u",
+                               d.c_str(), f->method->name.c_str(), f->dex_pc);
+        }
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmBadReceiver", "%s", buf);
+#endif
+        ThrowNullPointerException(state, buf);
+        return false;
+      }
       if (receiver->klass == nullptr) {
         // M4.3 防御：类镜像面——primitive/array 镜像（VClass 自身即对象）的
         // klass 槽未挂 class_class 时，虚调用回落到 resolved 声明类的实现
@@ -1219,21 +1278,71 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
       // (rk, resolved)，无需每次取全局条带锁。
       {
         VClass* rk = receiver->klass;
+        if (__builtin_expect(rk == nullptr || rk->vclass_magic != VClass::kMagic, 0)) {
+#if defined(__ANDROID__)
+          uint64_t rw[6] = {0}, kw[4] = {0};
+          std::memcpy(rw, receiver, sizeof(rw));
+          if (rk != nullptr && state.heap != nullptr && state.heap->IsHeapPointer(rk)) {
+            std::memcpy(kw, rk, sizeof(kw));
+          }
+          __android_log_print(
+              ANDROID_LOG_ERROR, "DexVmBadRk",
+              "receiver=%p rk=%p magic=0x%llx recv_words=%p,%p,%p,%p,%p,%p "
+              "rk_words=%p,%p,%p,%p caller=%s.%s@%u callee=%s",
+              receiver, rk,
+              (rk != nullptr && state.heap != nullptr && state.heap->IsHeapPointer(rk))
+                  ? static_cast<unsigned long long>(rk->vclass_magic) : 0ull,
+              reinterpret_cast<void*>(rw[0]), reinterpret_cast<void*>(rw[1]),
+              reinterpret_cast<void*>(rw[2]), reinterpret_cast<void*>(rw[3]),
+              reinterpret_cast<void*>(rw[4]), reinterpret_cast<void*>(rw[5]),
+              reinterpret_cast<void*>(kw[0]), reinterpret_cast<void*>(kw[1]),
+              reinterpret_cast<void*>(kw[2]), reinterpret_cast<void*>(kw[3]),
+              frame.method != nullptr && frame.method->declaring != nullptr
+                  ? frame.method->declaring->descriptor.c_str() : "?",
+              frame.method != nullptr ? frame.method->name.c_str() : "?", frame.dex_pc,
+              MethodSigStr(resolved).c_str());
+          if (state.linker != nullptr) {
+            auto all = state.linker->AllClassesSnapshot();
+            const VClass* exact = nullptr;
+            const VClass* owner = nullptr;
+            for (VClass* k : all) {
+              if (k == rk) exact = k;
+              if (k != nullptr && k->klass == rk) owner = k;
+            }
+            __android_log_print(ANDROID_LOG_ERROR, "DexVmBadRk",
+                "rk_in_classes=%s exact_desc=%s owner_desc=%s recv_in_heap=%d nclasses=%zu",
+                exact ? "yes" : "no",
+                exact ? exact->descriptor.c_str() : "-",
+                owner ? owner->descriptor.c_str() : "-",
+                (state.heap != nullptr && state.heap->IsHeapPointer(receiver)) ? 1 : 0,
+                all.size());
+          }
+#endif
+          state.ThrowNew("Ljava/lang/InternalError;", "invalid receiver class");
+          return false;
+        }
         // 缓存未命中必须走 FindInterfaceImpl（不能回落 resolved 抽象声明）。
         target = nullptr;
         const uint64_t linker_id =
             state.linker != nullptr ? state.linker->InstanceId() : 0;
-        const size_t slot =
+        const size_t set =
             ((reinterpret_cast<uintptr_t>(rk) >> 4) ^
              (reinterpret_cast<uintptr_t>(resolved) >> 4)) &
-            (ExecutionContext::kDispatchCacheSize - 1);
+            (ExecutionContext::kDispatchCacheSets - 1);
         ExecutionContext::DispatchCacheEntry* cache_entry = nullptr;
+        ExecutionContext::DispatchCacheEntry* cache_way0 = nullptr;
+        ExecutionContext::DispatchCacheEntry* cache_way1 = nullptr;
         if (context != nullptr) {
-          cache_entry = &context->dispatch_cache[slot];
-          if (cache_entry->linker == linker_id &&
-              cache_entry->receiver_class == rk &&
-              cache_entry->resolved == resolved) {
-            target = static_cast<VMethod*>(cache_entry->impl);
+          cache_way0 = &context->dispatch_cache[set * ExecutionContext::kDispatchCacheWays];
+          cache_way1 = cache_way0 + 1;
+          if (cache_way0->linker == linker_id &&
+              cache_way0->receiver_class == rk &&
+              cache_way0->resolved == resolved) {
+            target = static_cast<VMethod*>(cache_way0->impl);
+          } else if (cache_way1->linker == linker_id &&
+                     cache_way1->receiver_class == rk &&
+                     cache_way1->resolved == resolved) {
+            target = static_cast<VMethod*>(cache_way1->impl);
           }
         }
         if (target == nullptr) {
@@ -1292,11 +1401,21 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
             }
           }
         }
-        if (target != nullptr && cache_entry != nullptr) {
-          cache_entry->receiver_class = rk;
-          cache_entry->resolved = resolved;
-          cache_entry->impl = target;
-          cache_entry->linker = linker_id;
+        if (target != nullptr && cache_way0 != nullptr) {
+          // 未命中时把新条目放入 way0，原 way0 降到 way1（近似 LRU）。
+          bool hit_way0 = cache_way0->linker == linker_id &&
+                          cache_way0->receiver_class == rk &&
+                          cache_way0->resolved == resolved;
+          if (!hit_way0) {
+            cache_entry = cache_way0;
+            ExecutionContext::DispatchCacheEntry fresh;
+            fresh.receiver_class = rk;
+            fresh.resolved = resolved;
+            fresh.impl = target;
+            fresh.linker = linker_id;
+            *cache_way1 = *cache_way0;
+            *cache_entry = fresh;
+          }
         }
       }
       break;
@@ -1344,10 +1463,14 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
     if (word >= cs.count) break;
     uint32_t src = WordReg(cs, word);
     Value v{};
-    if (p == "J" || p == "D") {
+    // 直接读描述符首字符与长度，避免 std::string 与字面量比较触发 strlen/
+    // operator== 等库函数调用（每次 invoke 的每个参数都会走到这里）。
+    const size_t plen = p.size();
+    const char p0 = plen != 0 ? p.data()[0] : '\0';
+    if (plen == 1 && (p0 == 'J' || p0 == 'D')) {
       v.l = GetL(frame, src);
       word += 2;
-    } else if (p[0] == 'L' || p[0] == '[') {
+    } else if (p0 == 'L' || p0 == '[') {
       v.ref = GetRef(frame, src);
       if (v.ref != nullptr && !CheckRef(state, frame, v.ref, src, "invoke arg")) return false;
       word += 1;
@@ -1675,6 +1798,117 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
     std::string mname = GuestStringUtf8(GuestFieldRef(mno, "name"));
     std::string mdesc = GuestStringUtf8(GuestFieldRef(mno, "descriptor"));
     int ref_kind = GuestFieldInt(mno, "refKind");
+    // 字段句柄（REF_getField/getStatic/putField/putStatic）：按字段类型描述符
+    // 沿继承链解析并直接读写实例槽/静态槽（java.lang.invoke 字段访问语义）。
+    if (ref_kind >= 1 && ref_kind <= 4 && decl_cls != nullptr) {
+      const bool is_static_kind = (ref_kind == 2 || ref_kind == 4);
+      const bool is_get = (ref_kind <= 2);
+      VField* f = nullptr;
+      for (VClass* k = decl_cls; k != nullptr && f == nullptr; k = k->super_class) {
+        const auto& vec = is_static_kind ? k->static_fields : k->instance_fields;
+        for (const auto& cand : vec) {
+          if (cand.name == mname && cand.type_descriptor == mdesc) {
+            f = const_cast<VField*>(&cand);
+            break;
+          }
+        }
+      }
+      if (f == nullptr) {
+        state.ThrowNew("Ljava/lang/NoSuchFieldError;", decl_cls->descriptor + "." + mname);
+        return false;
+      }
+      if (is_static_kind && !EnsureClassInitialized(state, f->declaring)) return false;
+      char tc = mdesc.empty() ? 'L' : mdesc[0];
+      auto read_slot = [&](uint64_t raw) -> Value {
+        Value out{};
+        switch (tc) {
+          case 'Z': out.i = NarrowRead(Narrow::kBool, raw); break;
+          case 'B': out.i = static_cast<int32_t>(NarrowRead(Narrow::kByte, raw)); break;
+          case 'C': out.i = static_cast<int32_t>(NarrowRead(Narrow::kChar, raw)); break;
+          case 'S': out.i = static_cast<int32_t>(NarrowRead(Narrow::kShort, raw)); break;
+          case 'I': out.i = static_cast<int32_t>(NarrowRead(Narrow::kWord, raw)); break;
+          case 'J': case 'D': out.l = raw; break;
+          default: out.ref = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(raw)); break;
+        }
+        return out;
+      };
+      auto write_value = [&](uint64_t& raw, uint32_t word_index) -> bool {
+        if (word_index >= cs.count) {
+          state.ThrowNew("Ljava/lang/IllegalArgumentException;", "put handle: missing value");
+          return false;
+        }
+        uint32_t src = WordReg(cs, word_index);
+        if (tc == 'J' || tc == 'D') {
+          raw = GetL(frame, src);
+        } else if (tc == 'L' || tc == '[') {
+          ObjHeader* ref = GetRef(frame, src);
+          if (ref != nullptr && !CheckRef(state, frame, ref, src, "put handle")) return false;
+          raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ref));
+        } else {
+          uint64_t bits = GetP(frame, src);
+          switch (tc) {
+            case 'Z': raw = NarrowWrite(Narrow::kBool, bits); break;
+            case 'B': raw = NarrowWrite(Narrow::kByte, bits); break;
+            case 'C': raw = NarrowWrite(Narrow::kChar, bits); break;
+            case 'S': raw = NarrowWrite(Narrow::kShort, bits); break;
+            default: raw = NarrowWrite(Narrow::kWord, bits); break;
+          }
+        }
+        return true;
+      };
+      if (is_get) {
+        if (is_static_kind) {
+          if (f->offset >= f->declaring->static_storage.size()) {
+            state.ThrowNew("Ljava/lang/NoSuchFieldError;", "static storage missing: " + mname);
+            return false;
+          }
+          Value& slot = f->declaring->static_storage[f->offset];
+          *result = read_slot(static_cast<uint64_t>(slot.l));
+        } else {
+          if (arg0_word >= cs.count) {
+            state.ThrowNew("Ljava/lang/IllegalArgumentException;", "get handle: missing receiver");
+            return false;
+          }
+          ObjHeader* obj = GetRef(frame, WordReg(cs, arg0_word));
+          if (obj == nullptr) {
+            ThrowNullPointerException(state, "getField on null: " + mname);
+            return false;
+          }
+          if (!CheckRef(state, frame, obj, WordReg(cs, arg0_word), "get handle receiver")) {
+            return false;
+          }
+          uint64_t raw = LoadSlot(reinterpret_cast<VObject*>(obj)->field_data() + f->offset);
+          *result = read_slot(raw);
+        }
+      } else {
+        uint64_t raw = 0;
+        if (is_static_kind) {
+          if (!write_value(raw, arg0_word)) return false;
+          if (f->offset >= f->declaring->static_storage.size()) {
+            state.ThrowNew("Ljava/lang/NoSuchFieldError;", "static storage missing: " + mname);
+            return false;
+          }
+          f->declaring->static_storage[f->offset].l = static_cast<int64_t>(raw);
+        } else {
+          if (arg0_word + 1 >= cs.count) {
+            state.ThrowNew("Ljava/lang/IllegalArgumentException;", "put handle: missing args");
+            return false;
+          }
+          ObjHeader* obj = GetRef(frame, WordReg(cs, arg0_word));
+          if (obj == nullptr) {
+            ThrowNullPointerException(state, "putField on null: " + mname);
+            return false;
+          }
+          if (!CheckRef(state, frame, obj, WordReg(cs, arg0_word), "put handle receiver")) {
+            return false;
+          }
+          if (!write_value(raw, arg0_word + 1)) return false;
+          StoreSlot(reinterpret_cast<VObject*>(obj)->field_data() + f->offset, raw);
+        }
+        result->l = 0;
+      }
+      return true;
+    }
     VMethod* resolved = ResolveBySig(decl_cls, mname, mdesc);
     if (resolved == nullptr && decl_cls != nullptr && state.linker != nullptr) {
       // 借用父类（host-backed）上的方法可能不在类表里：按方法引用补一条再重试，
@@ -2023,20 +2257,23 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args,
 bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                              VMethod* method, const Value* args,
                              size_t arg_count, Value* result) {
+  // 热路径：进入时一次性解析线程局部热结构，本次调用内所有字段直接按偏移读，
+  // 不再每次访问都过动态 TLS resolver。
+  GuestHotTls& hot = g_guest_hot_tls;
   // 任何 OS 线程进入 Java 代码前必须有 guest 线程上下文：原生 pthread 回调
   // JNI 时若缺失，会出现 monitor owner 为 null / GC 安全点与栈根漏登记 /
   // 多线程共用 fallback frame_stack。宿主桥接线程的 TLS 可能残留上一会话
   // 的 context/ctx（state 不匹配），此时也必须重新按需挂接。
-  if (!GuestThreadContextMatches(&state, CurrentExecutionContext())) {
+  if (__builtin_expect(!GuestThreadContextMatchesCtx(&state, hot.exec_ctx, hot.current_ctx), 0)) {
     DEXVM_VERBOSE_LOGI("DexVmAttachDbg", "Ensure from invoke method=%s cur=%p ctx=%p state=%p tid=%d",
                        method ? method->name.c_str() : "(null)",
-                       CurrentGuestThreadHandle(), CurrentExecutionContext(), &state,
+                       CurrentGuestThreadHandle(), hot.exec_ctx, &state,
                        (int)syscall(SYS_gettid));
     EnsureGuestThreadForJava(&state);
   }
-  context = CurrentExecutionContext();
+  context = hot.exec_ctx;
   // 记录本线程当前处于 guest Java 调用栈内（顶层 0->1 才写原子标志）。
-  static thread_local int t_guest_call_depth = 0;
+  int* t_guest_call_depth = &hot.guest_call_depth;
   struct GuestCallPresence {
     int* depth;
     explicit GuestCallPresence(int* d) : depth(d) {
@@ -2045,16 +2282,23 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     ~GuestCallPresence() {
       if (--(*depth) == 0) GuestThreadSetInGuest(false);
     }
-  } guest_call_presence(&t_guest_call_depth);
-  if (t_guest_call_depth >= 400 && t_guest_call_depth < 430 && method != nullptr) {
+  } guest_call_presence(t_guest_call_depth);
+  if (*t_guest_call_depth >= 400 && *t_guest_call_depth < 430 && method != nullptr) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmRecur", "depth=%d decl=%s name=%s sig=%s",
-                        t_guest_call_depth,
+                        *t_guest_call_depth,
                         method->declaring ? method->declaring->descriptor.c_str() : "(null)",
                         method->name.c_str(), method->return_type.c_str());
   }
   // 方法入口也是 GC 安全点（对齐 ART 解释器方法入口/回边 poll）：纯递归或
   // 长调用链没有回边，只在回边 poll 会让 GC STW 等满兜底超时后并发踩堆。
-  DexVmGuestSafepointPollIfNeeded();
+  // 快路径直接读已解析的 hot 结构 + 全局 atomic，仅 STW/挂起时才进慢路径。
+  {
+    VMState* st = hot.exec_ctx != nullptr ? hot.exec_ctx->state : &state;
+    const bool suspended = st != nullptr && st->session_suspended.load(std::memory_order_relaxed);
+    if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) || suspended, 0)) {
+      DexVmGuestSafepointPollIfNeeded();
+    }
+  }
   Value local_result{};
   if (result == nullptr) result = &local_result;
   result->l = 0;
@@ -2063,9 +2307,12 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   ObjHeader*& pending_exception =
       context != nullptr ? context->pending_exception
                          : state.pending_exception.Fallback();
-  static thread_local bool cancellation_delivered = false;
-  if (!GuestExecutionCancelled()) {
-    cancellation_delivered = false;
+  int* cancellation_delivered = &hot.cancellation_delivered;
+  bool cancelled = (hot.exec_ctx != nullptr && hot.exec_ctx->state == &state)
+                       ? state.execution_cancel_requested.load(std::memory_order_relaxed)
+                       : GuestExecutionCancelled();
+  if (__builtin_expect(!cancelled, 1)) {
+    *cancellation_delivered = 0;
   } else {
     // 以 ThreadDeath 作为收卷中止异常：沿 Java 帧栈正常分发，执行 finally /
     // monitor-exit / ReentrantLock.unlock 等清理，避免线程被硬截断后把锁留给
@@ -2073,8 +2320,8 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     // 每线程只投递一次（对照 JVM Thread.stop 语义）；若 guest 捕获
     // ThreadDeath 后仍继续调用方法，则静默中止调用链，避免每次调用都重新
     // 分配异常形成 GC 风暴/死循环。
-    if (!cancellation_delivered) {
-      cancellation_delivered = true;
+    if (!*cancellation_delivered) {
+      *cancellation_delivered = 1;
       if (!state.HasPendingException()) {
         state.ThrowNew("Ljava/lang/ThreadDeath;", "VM shutdown");
       }
@@ -2353,25 +2600,25 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   return true;
 }
 
-inline VString* CachedString(const VMethod* method, uint32_t idx) {
+__attribute__((always_inline)) inline VString* CachedString(const VMethod* method, uint32_t idx) {
   DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
   return dc != nullptr && idx < dc->strings.size()
              ? DexCacheLoad(dc->strings[idx])
              : nullptr;
 }
-inline VClass* CachedType(const VMethod* method, uint32_t idx) {
+__attribute__((always_inline)) inline VClass* CachedType(const VMethod* method, uint32_t idx) {
   DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
   return dc != nullptr && idx < dc->types.size()
              ? DexCacheLoad(dc->types[idx])
              : nullptr;
 }
-inline VField* CachedField(const VMethod* method, uint32_t idx) {
+__attribute__((always_inline)) inline VField* CachedField(const VMethod* method, uint32_t idx) {
   DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
   return dc != nullptr && idx < dc->fields.size()
              ? DexCacheLoad(dc->fields[idx])
              : nullptr;
 }
-inline VMethod* CachedMethod(const VMethod* method, uint32_t idx) {
+__attribute__((always_inline)) inline VMethod* CachedMethod(const VMethod* method, uint32_t idx) {
   DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
   return dc != nullptr && idx < dc->methods.size()
              ? DexCacheLoad(dc->methods[idx])
@@ -2477,6 +2724,22 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
     }                                                                                  \
     VArray* arr = static_cast<VArray*>(obj);                                           \
     int32_t idx = GetI(frame, idx_reg);                                                \
+    if (__builtin_expect(arr->elem_size > 8, 0)) {                                     \
+      VClass* kc = obj->klass;                                                         \
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmBadArray",                          \
+                          "aget op=%d ptr=%p klass=%p desc=%s len=%d es=%u idx=%d "    \
+                          "pc=%u method=%s.%s",                                        \
+                          static_cast<int>(op), static_cast<void*>(arr),               \
+                          static_cast<void*>(kc),                                      \
+                          kc != nullptr ? kc->descriptor.c_str() : "(null)",           \
+                          arr->length, static_cast<unsigned>(arr->elem_size), idx,     \
+                          frame.dex_pc,                                                \
+                          frame.method && frame.method->declaring                      \
+                              ? frame.method->declaring->descriptor.c_str() : "(?)",   \
+                          frame.method ? frame.method->name.c_str() : "(?)");          \
+      ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);                    \
+      continue;                                                                        \
+    }                                                                                  \
     if (__builtin_expect(static_cast<uint32_t>(idx) >=                                 \
                              static_cast<uint32_t>(arr->length), 0)) {                 \
       ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);                    \
@@ -2518,7 +2781,7 @@ bool ExecuteFrame(VMState& state, Frame& frame) {
 }
 
 namespace {
-inline bool CancelOrYield(VMState& state) {
+inline __attribute__((always_inline)) bool CancelOrYield(VMState& state) {
   if (__builtin_expect(state.execution_cancel_requested.load(std::memory_order_relaxed) ||
                            state.session_stop_requested.load(std::memory_order_relaxed),
                        0)) {
@@ -2594,10 +2857,26 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
   // fiber 换出使各 task 的 push/pop 跨 task 交错，pop_back 会误摘他人帧
   // （悬挂指针 -> CaptureThrowBacktrace 解引用 SIGSEGV）：完成时按身份摘除
   // 自己的帧（frame 地址在其 ExecuteFrame 生存期内唯一）。
+  const bool sampling_frames =
+      context != nullptr &&
+      g_guest_stack_sampler_on.load(std::memory_order_relaxed);
+  if (sampling_frames) {
+    uint32_t sd = context->sample_depth.load(std::memory_order_relaxed);
+    if (sd < ExecutionContext::kSampleStackMax) {
+      context->sample_methods[sd].store(method, std::memory_order_relaxed);
+    }
+    context->sample_depth.store(sd + 1, std::memory_order_release);
+  }
   struct PopGuard {
     std::vector<Frame*>* stack;
     Frame* self;
+    ExecutionContext* context = nullptr;
+    bool sampling = false;
     ~PopGuard() {
+      if (context != nullptr && sampling) {
+        uint32_t sd = context->sample_depth.load(std::memory_order_relaxed);
+        if (sd > 0) context->sample_depth.store(sd - 1, std::memory_order_release);
+      }
       // 常态 LIFO：本帧就是栈顶，O(1) 摘除；仅协程跨 task 交错时线性查找。
       if (!stack->empty() && stack->back() == self) {
         stack->pop_back();
@@ -2610,7 +2889,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         }
       }
     }
-  } guard{&frame_stack, &frame};
+  } guard{&frame_stack, &frame, context, sampling_frames};
 
   for (;;) {
     // 异常停步：当前 frame 查 handler；未命中 unwind 递交 caller

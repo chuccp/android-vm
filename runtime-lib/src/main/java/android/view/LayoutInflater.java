@@ -113,7 +113,10 @@ public abstract class LayoutInflater {
     }
 
     public View inflate(int resource, ViewGroup root, boolean attachToRoot) {
-        throw new UnsupportedOperationException("LayoutInflater.inflate not implemented");
+        // AOSP：inflate 是 LayoutInflater 基类上的具体实现；自定义子类
+        // （如异步 inflater）只覆写 cloneInContext/onCreateView，仍继承
+        // 基类 inflate 并经由自身 Factory/onCreateView 链创建视图。
+        return VmLayoutHost.inflate(this, resource, root, attachToRoot);
     }
 
     public View inflate(XmlPullParser parser, ViewGroup root, boolean attachToRoot) {

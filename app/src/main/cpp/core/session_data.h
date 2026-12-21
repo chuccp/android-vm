@@ -8,6 +8,7 @@
 // EraseSessionDataFor(state) 统一析构。state == nullptr 时退回单一静态实例
 // （桌面单测 / 无 VMState 的旧路径保持原行为）。
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -20,7 +21,7 @@ char* SessionDataEraseStamp();
 namespace detail {
 struct SessionDataEntry {
   VMState* state = nullptr;
-  const void* type = nullptr;
+  const char* type = nullptr;
   void* ptr = nullptr;
   void (*deleter)(void*) = nullptr;
 };
@@ -30,29 +31,33 @@ struct SessionDataRegistry {
   std::vector<SessionDataEntry> entries;
 };
 
-inline SessionDataRegistry& SessionDataGlobal() {
-  static SessionDataRegistry registry;
-  return registry;
-}
+// 单一定义在 session_data.cc：避免 inline 函数内 static 在 hidden visibility
+// 下按调用点/TU 复制，导致同一 VMState 下同一类型拿到多份互不可见的实例。
+SessionDataRegistry& SessionDataGlobal();
 }  // namespace detail
 
 template <typename T>
+const char* SessionDataTypeName() {
+#if defined(__clang__) || defined(__GNUC__)
+  return __PRETTY_FUNCTION__;
+#else
+  return "SessionData";
+#endif
+}
+
+template <typename T>
 T& SessionDataFor(VMState* state) {
-  if (state == nullptr) {
-    static T fallback;
-    return fallback;
-  }
-  static const char type_tag = 0;
+  const char* type_name = SessionDataTypeName<T>();
   auto& global = detail::SessionDataGlobal();
   std::lock_guard<std::mutex> lock(global.mu);
   for (auto& entry : global.entries) {
-    if (entry.state == state && entry.type == &type_tag) {
+    if (entry.state == state && std::strcmp(entry.type, type_name) == 0) {
       return *static_cast<T*>(entry.ptr);
     }
   }
   T* created = new T();
   global.entries.push_back(detail::SessionDataEntry{
-      state, &type_tag, created,
+      state, type_name, created,
       [](void* p) { delete static_cast<T*>(p); }});
   return *created;
 }

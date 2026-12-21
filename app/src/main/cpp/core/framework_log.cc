@@ -68,6 +68,42 @@ Value LogV(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
   return LogPrint(s, o, a, n, ok, 'V');
 }
 
+// AOSP Log.println(int priority, String tag, String msg)：priority 是首参
+// 整型（VERBOSE=2/DEBUG=3/INFO=4/WARN=5/ERROR=6/ASSERT=7），tag/msg 依次后移。
+Value LogPrintln(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
+  (void)o;
+  char level = 'I';
+  if (n >= 1) {
+    switch (a[0].i) {
+      case 2: level = 'V'; break;
+      case 3: level = 'D'; break;
+      case 4: level = 'I'; break;
+      case 5: level = 'W'; break;
+      case 6: level = 'E'; break;
+      case 7: level = 'A'; break;
+      default: level = 'I'; break;
+    }
+  }
+  std::string tag = n >= 2 ? Mutf8Arg(a[1]) : "";
+  std::string msg = n >= 3 ? Mutf8Arg(a[2]) : "";
+  std::fprintf(stderr, "%c/%s: %s\n", level, tag.c_str(), msg.c_str());
+  std::fflush(stderr);
+#if defined(__ANDROID__)
+  int prio = level == 'V'   ? ANDROID_LOG_VERBOSE
+             : level == 'D' ? ANDROID_LOG_DEBUG
+             : level == 'I' ? ANDROID_LOG_INFO
+             : level == 'W' ? ANDROID_LOG_WARN
+             : level == 'A' ? ANDROID_LOG_FATAL
+                            : ANDROID_LOG_ERROR;
+  __android_log_print(prio, tag.c_str(), "%s", msg.c_str());
+#endif
+  (void)s;
+  *ok = true;
+  Value r{};
+  r.i = 0;
+  return r;
+}
+
 // AOSP Log.getStackTraceString(Throwable)：printStackTrace 输出收集为字符串
 // （StringWriter + PrintWriter lib 缝，AOSP 实现形状）；null -> ""。
 Value LogGetStackTraceString(VMState &state, VObject *self, const Value *args,

@@ -54,13 +54,13 @@ struct DexCache {
 // 缓存创建时一次性 resize 后不再变更，元素用 acquire/release 原子访问避免
 // 非原子指针读写竞争。重复解析只会产生同一/幂等结果，后写覆盖即可。
 template <typename T>
-inline T* DexCacheLoad(T* const& slot) {
+__attribute__((always_inline)) inline T* DexCacheLoad(T* const& slot) {
   // 缓存槽只增不复用；ARM64 指针依赖加载保证解引用顺序，普通加载即可
   // 避免每个字段/方法/字符串访问都执行 ldar 屏障。
   return __atomic_load_n(&slot, __ATOMIC_RELAXED);
 }
 template <typename T>
-inline void DexCacheStore(T*& slot, T* value) {
+__attribute__((always_inline)) inline void DexCacheStore(T*& slot, T* value) {
   __atomic_store_n(&slot, value, __ATOMIC_RELEASE);
 }
 
@@ -148,6 +148,9 @@ class ClassLinker {
   InternTable* intern_table() { return intern_; }
   classpath::LoaderRegistry& loaders() { return loaders_; }
   const std::vector<VClass*>& all_classes() const { return all_classes_; }
+  // GC root 快照：持 class_mu_ 共享锁拷贝，避免与并发 DefineClass push_back
+  // 触发的 vector 重分配竞争（迭代期间 UAF/脏指针）。
+  std::vector<VClass*> AllClassesSnapshot() const;
 
   // 实例身份（进程内单调递增；用于跨会话失效缓存——同进程重开 app 时
   // ClassLinker 对象地址可能复用，指针相等不足以判定同一 VM 实例）。

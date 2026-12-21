@@ -573,6 +573,9 @@ void ClearSessionEnvSlot(dexvm::runtime::VMState* state, JNIEnvExt* env);
 JNIEnvExt* CurrentThreadJNIEnv();
 // 派发/回调用：优先当前线程 env，否则回落会话 env。
 JNIEnvExt* CurrentJNIEnv();
+// 为调用线程建立/复用线程专属 JNIEnvExt（对齐 ART：native 线程首次使用 JNI
+// 即拥有稳定的线程局部 local ref 表，不随首次 Java 回调中途切换 env）。
+JNIEnvExt* EnsureCurrentThreadJNIEnv(dexvm::runtime::VMState* state);
 // 兼容旧接口（per-thread env 随线程 detach 释放，当前为空操作）。
 void ReleaseTaskLocalRefs(void* task);
 
@@ -606,5 +609,8 @@ class NativeCallScope {
  private:
   LocalRefTable* table_;  // 进入时确定（按 task 分表）；析构弹同一张表
 };
+
+std::string DumpJniCallRing();
+std::string DumpJniOpRing();
 
 }  // namespace dexvm::jni

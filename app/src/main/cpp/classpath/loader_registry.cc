@@ -6,14 +6,19 @@
 #include "classpath/loader_registry.h"
 
 #include "apk_resources/session.h"
+#include "core/framework_api/misc.h"
 
 namespace dexvm::classpath {
 
 bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>* out,
                       std::string* error) {
-  // apk::Session 兼容单 .dex 与 APK/JAR（zip）两形态
+  // apk::Session 兼容单 .dex 与 APK/JAR（zip）两形态。
+  // DexClassLoader/dexPath 接受 Android guest 路径（例如插件 libsgmain.so
+  // 作为 ZIP 容器位于 /data/app/<pkg>/lib/arm64/），落到宿主文件前须按
+  // Context 安装布局映射，AOSP 上这些路径本来就是进程可直接读的真实文件。
+  const std::string host_path = dexvm::runtime::GuestPathToHost(path);
   std::string err;
-  auto s = apk::Session::Open(path, &err);
+  auto s = apk::Session::Open(host_path, &err);
   if (s == nullptr) {
     if (error != nullptr) *error = err;
     return false;
@@ -29,7 +34,8 @@ void GetLoaderResources(LoaderState* st, const std::string& name, std::vector<Re
   for (const std::string& zip : st->resource_zips) {
     std::vector<ResourceHit> hits;
     std::string err;
-    if (!apk::ReadZipResources(zip, name, &hits, &err)) continue;  // zip 损坏：跳过不致命
+    const std::string host_zip = dexvm::runtime::GuestPathToHost(zip);
+    if (!apk::ReadZipResources(host_zip, name, &hits, &err)) continue;  // zip 损坏：跳过不致命
     for (auto& h : hits) out->push_back(std::move(h));
   }
 }

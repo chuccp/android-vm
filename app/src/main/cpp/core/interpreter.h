@@ -46,15 +46,15 @@ class FrameRegs {
     size_ = n;
   }
 
-  size_t size() const { return size_; }
+  __attribute__((always_inline)) size_t size() const { return size_; }
   uint32_t& operator[](size_t i) { return data_[i]; }
   const uint32_t& operator[](size_t i) const { return data_[i]; }
-  uint32_t* data() { return data_; }
-  const uint32_t* data() const { return data_; }
-  uint64_t& payload(size_t i) {
+  __attribute__((always_inline)) uint32_t* data() { return data_; }
+  __attribute__((always_inline)) const uint32_t* data() const { return data_; }
+  __attribute__((always_inline)) uint64_t& payload(size_t i) {
     return reinterpret_cast<uint64_t*>(data_)[i];
   }
-  const uint64_t& payload(size_t i) const {
+  __attribute__((always_inline)) const uint64_t& payload(size_t i) const {
     return reinterpret_cast<const uint64_t*>(data_)[i];
   }
 

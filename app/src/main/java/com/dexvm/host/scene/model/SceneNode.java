@@ -175,6 +175,13 @@ public final class SceneNode {
         return property == null ? 0 : property.uint32Value();
     }
 
+    /** app-owned ViewGroup dispatchDraw 覆盖自绘命令流资源 id；0 = 无 overlay。 */
+    public int overlayDrawResourceId() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_OVERLAY_DRAW);
+        return property == null ? 0 : property.uint32Value();
+    }
+
     public boolean isVisible() {
         return (flags & SceneSemantics.FLAG_VISIBLE) != 0;
     }

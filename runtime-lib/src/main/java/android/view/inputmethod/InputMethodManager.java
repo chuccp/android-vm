@@ -62,6 +62,15 @@ public class InputMethodManager {
         return false;
     }
 
+    /** AOSP InputMethodManager.getInputMethodList（VM 无系统 IME 服务，返回空列表）。 */
+    public java.util.List<InputMethodInfo> getInputMethodList() {
+        return new java.util.ArrayList<InputMethodInfo>();
+    }
+
+    public java.util.List<InputMethodInfo> getEnabledInputMethodList() {
+        return new java.util.ArrayList<InputMethodInfo>();
+    }
+
     public boolean isAcceptingText() {
         return false;
     }

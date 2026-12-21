@@ -3383,6 +3383,9 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     dexvm::runtime::InternTable& intern = runtime.intern;
     dexvm::runtime::ClassLinker& linker = runtime.linker;
     std::vector<std::unique_ptr<dexvm::apk::Session>> sessions;
+    // uses-library 共享库 jar 的字节所有权（DexFile 借用 Session dex blob 字节，
+    // 需存活到 VM 销毁；独立容器避免改变 sessions.back() = 目标 App 的约定）。
+    std::vector<std::unique_ptr<dexvm::apk::Session>> shared_lib_sessions;
     std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
 
     // 会话作用域必须在 RegisterFrameworkBuiltins 之前绑定：该函数会按
@@ -3600,6 +3603,64 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
     }
     if (result.rfind("FAIL", 0) == 0) break;
 
+    // AOSP <application><uses-library>：PackageManager 把系统共享库（如
+    // org.apache.http.legacy）解析成 /<partition>/framework/<name>.jar，LoadedApk
+    // 再把这些 jar 追加到应用 ClassLoader 的 dexPath（位于应用自身 dex 之后）。
+    // 这里在应用 dex 装载之后附加，保持 DexPathList 的查找顺序与语义。
+    {
+      const auto uses_libraries = sessions.back()->manifest().uses_libraries;
+      if (!uses_libraries.empty()) {
+        static const char* kFrameworkDirs[] = {
+            "/system/framework", "/system_ext/framework", "/product/framework",
+            "/vendor/framework", "/odm/framework"};
+        for (const auto& lib : uses_libraries) {
+          std::string jar_path;
+          struct stat st {};
+          for (const char* dir : kFrameworkDirs) {
+            for (const char* suffix : {".jar", ".boot.jar"}) {
+              std::string candidate = std::string(dir) + "/" + lib.name + suffix;
+              if (stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                jar_path = candidate;
+                break;
+              }
+            }
+            if (!jar_path.empty()) break;
+          }
+          if (jar_path.empty()) {
+            ProgressAppend(std::string("shared library ") + lib.name +
+                           (lib.required ? " missing (required)" : " missing (optional)"));
+            continue;
+          }
+          std::string lib_error;
+          auto lib_session = dexvm::apk::Session::Open(jar_path, &lib_error);
+          if (lib_session == nullptr || lib_session->dex_blobs().empty()) {
+            ProgressAppend(std::string("shared library ") + lib.name + " open failed: " +
+                           (lib_session == nullptr ? lib_error : "no dex"));
+            continue;
+          }
+          int lib_dexes = 0;
+          for (const auto& blob : lib_session->dex_blobs()) {
+            auto dex = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(),
+                                                 &error);
+            if (dex == nullptr) {
+              ProgressAppend(std::string("shared library ") + lib.name + " dex failed: " +
+                             error);
+              break;
+            }
+            linker.AddAppDexFile(dex.get());
+            owned_dex.push_back(std::move(dex));
+            lib_dexes++;
+          }
+          if (lib_dexes > 0) {
+            linker.loaders().default_app()->resource_zips.push_back(jar_path);
+            shared_lib_sessions.push_back(std::move(lib_session));
+            ProgressAppend(std::string("shared library ") + lib.name + " -> " + jar_path +
+                           " dexes=" + std::to_string(lib_dexes));
+          }
+        }
+      }
+    }
+
     dexvm::runtime::VObject* app_loader = nullptr;
     {
       dexvm::runtime::VClass* cl = linker.FindClass("Ldalvik/system/PathClassLoader;");
@@ -3640,9 +3701,14 @@ std::string RunApkLifecycleImpl(const char* boot_path, const char* app_path) {
                 reinterpret_cast<dexvm::runtime::ObjHeader*>(text));
           }
         };
-        set_str("sourceDir", app_path);
-        set_str("publicSourceDir", app_path);
+        // AOSP：ApplicationInfo.sourceDir 是 guest 可见的安装包虚拟路径；
+        // 资源加载由 AllocResources 持有宿主真实 APK 路径，二者不可混用。
+        const std::string guest_code_path =
+            "/data/app/" + cfg.package_name + "/base.apk";
+        set_str("sourceDir", guest_code_path);
+        set_str("publicSourceDir", guest_code_path);
         set_str("packageName", cfg.package_name);
+        set_str("dataDir", "/data/user/0/" + cfg.package_name);
         dexvm::runtime::SetContextApplicationInfo(app_info);
         dexvm::runtime::VObject* installed_resources =
             dexvm::runtime::AllocResources(state, app_path, cfg.package_name);

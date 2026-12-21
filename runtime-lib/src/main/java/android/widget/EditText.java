@@ -100,14 +100,6 @@ public class EditText extends TextView {
         return new android.text.SpannableStringBuilder(text == null ? "" : text.toString());
     }
 
-    public void setInputType(int type) {
-        mInputType = type;
-    }
-
-    public int getInputType() {
-        return mInputType;
-    }
-
     public void setSingleLine(boolean singleLine) {
         mSingleLine = singleLine;
     }
