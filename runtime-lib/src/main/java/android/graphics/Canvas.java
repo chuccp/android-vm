@@ -12,6 +12,15 @@ package android.graphics;
  * Canvas 是本类实例，绘制指令经 {@code VmCanvas} 落到宿主 Canvas。
  */
 public class Canvas {
+    /**
+     * AOSP Canvas.isHardwareAccelerated：VM 的窗口画布由宿主 HWUI/Skia 轨合成，
+     * 与 View.isHardwareAccelerated() 一致返回 true（Compose 等库据此选择
+     * 硬件绘制路径）。
+     */
+    public boolean isHardwareAccelerated() {
+        return true;
+    }
+
     /** VM 侧原生画布句柄（C++ Canvas*）。 */
     private long mNativePtr;
 
@@ -86,6 +95,12 @@ public class Canvas {
     public native void drawText(CharSequence text, int start, int end, float x, float y,
                                 Paint paint);
 
+    public native void drawTextRun(CharSequence text, int start, int end, int contextStart,
+                                   int contextEnd, float x, float y, boolean isRtl, Paint paint);
+
+    public native void drawTextRun(char[] text, int index, int count, int contextIndex,
+                                   int contextCount, float x, float y, boolean isRtl, Paint paint);
+
     public native void drawLine(float startX, float startY, float stopX, float stopY, Paint paint);
 
     public native void drawLines(float[] pts, Paint paint);
@@ -143,6 +158,9 @@ public class Canvas {
     public native boolean getClipBounds(Rect bounds);
 
     public native void setBitmap(Bitmap bitmap);
+
+    /** 将 RenderNode 录制的显示列表按节点属性回放到当前画布命令流。 */
+    public native void drawRenderNode(RenderNode node);
 
     public enum VertexMode {
         TRIANGLES, TRIANGLE_STRIP, TRIANGLE_FAN

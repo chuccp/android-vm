@@ -988,11 +988,50 @@ NativeRuntime::NativeRuntime()
       "glVertexAttrib3fv",
       "glVertexAttrib4fv",
       "glVertexAttribPointer",
+      "glBindBufferBase",
+      "glBlendEquationSeparate",
+      "glBlendFuncSeparate",
+      "glClearDepthf",
+      "glDepthFunc",
+      "glGetAttribLocation",
+      "glGetBooleanv",
+      "glGetUniformBlockIndex",
+      "glGetVertexAttribPointerv",
+      "glGetVertexAttribiv",
+      "glIsEnabled",
+      "glUniformBlockBinding",
       "glViewport",
       "longjmp",
       "srand",
   };
   for (const char *symbol : platform_graphics_symbols) {
+    external_symbols_[symbol] = token;
+    SetExternalName(token, symbol);
+    ++token;
+  }
+  // Android NDK libmediandk（AMediaFormat / AMediaCodec）ABI 符号：libpag 等
+  // 媒体原生库链接期依赖这些平台符号，宿主端通过 libmediandk 桥接实现语义。
+  const char *platform_media_symbols[] = {
+      "AMediaFormat_new",
+      "AMediaFormat_delete",
+      "AMediaFormat_setString",
+      "AMediaFormat_setInt32",
+      "AMediaFormat_setInt64",
+      "AMediaFormat_setFloat",
+      "AMediaFormat_setBuffer",
+      "AMediaCodec_createDecoderByType",
+      "AMediaCodec_configure",
+      "AMediaCodec_start",
+      "AMediaCodec_stop",
+      "AMediaCodec_flush",
+      "AMediaCodec_delete",
+      "AMediaCodec_getInputBuffer",
+      "AMediaCodec_queueInputBuffer",
+      "AMediaCodec_dequeueInputBuffer",
+      "AMediaCodec_dequeueOutputBuffer",
+      "AMediaCodec_releaseOutputBuffer",
+  };
+  for (const char *symbol : platform_media_symbols) {
     external_symbols_[symbol] = token;
     SetExternalName(token, symbol);
     ++token;
@@ -1149,6 +1188,8 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
     return false;
   if (!InitializeGuestTimeGlobals(error))
     return false;
+  if (!InitializeGuestMediaFormatGlobals(error))
+    return false;
   const uint64_t java_vm_table = AllocateGuest(64, 8, error);
   const uint64_t java_vm = AllocateGuest(8, 8, error);
   const uint64_t jni_env = main_thread_->jni_env();
@@ -1201,6 +1242,73 @@ bool NativeRuntime::InitializeGuestTimeGlobals(std::string *error) {
   external_symbols_["timezone"] = slots;
   external_symbols_["tzname"] = slots + 8;
   guest_time_globals_ = slots;
+  return true;
+}
+
+bool NativeRuntime::InitializeGuestMediaFormatGlobals(std::string *error) {
+  if (guest_mediaformat_globals_ != 0) return true;
+  struct MediaFormatKey {
+    const char *symbol;
+    const char *value;
+  };
+  static const MediaFormatKey kKeys[] = {
+      {"AMEDIAFORMAT_KEY_MIME", "mime"},
+      {"AMEDIAFORMAT_KEY_WIDTH", "width"},
+      {"AMEDIAFORMAT_KEY_HEIGHT", "height"},
+      {"AMEDIAFORMAT_KEY_FRAME_RATE", "frame-rate"},
+      {"AMEDIAFORMAT_KEY_MAX_INPUT_SIZE", "max-input-size"},
+      {"AMEDIAFORMAT_KEY_SAMPLE_RATE", "sample-rate"},
+      {"AMEDIAFORMAT_KEY_COLOR_FORMAT", "color-format"},
+      {"AMEDIAFORMAT_KEY_BIT_RATE", "bitrate"},
+      {"AMEDIAFORMAT_KEY_CHANNEL_COUNT", "channel-count"},
+      {"AMEDIAFORMAT_KEY_CHANNEL_MASK", "channel-mask"},
+      {"AMEDIAFORMAT_KEY_I_FRAME_INTERVAL", "i-frame-interval"},
+      {"AMEDIAFORMAT_KEY_DURATION", "duration"},
+      {"AMEDIAFORMAT_KEY_FLAC_COMPRESSION_LEVEL", "flac-compression-level"},
+      {"AMEDIAFORMAT_KEY_AAC_PROFILE", "aac-profile"},
+      {"AMEDIAFORMAT_KEY_LANGUAGE", "language"},
+      {"AMEDIAFORMAT_KEY_MAX_WIDTH", "max-width"},
+      {"AMEDIAFORMAT_KEY_MAX_HEIGHT", "max-height"},
+      {"AMEDIAFORMAT_KEY_REPEAT_PREVIOUS_FRAME_AFTER",
+       "repeat-previous-frame-after"},
+      {"AMEDIAFORMAT_KEY_PUSH_BLANK_BUFFERS_ON_STOP",
+       "push-blank-buffers-on-stop"},
+      {"AMEDIAFORMAT_KEY_IS_ADTS", "is-adts"},
+      {"AMEDIAFORMAT_KEY_IS_AUTOSELECT", "is-autoselect"},
+      {"AMEDIAFORMAT_KEY_IS_DEFAULT", "is-default"},
+      {"AMEDIAFORMAT_KEY_IS_FORCED_SUBTITLE", "is-forced-subtitle"},
+      {"AMEDIAFORMAT_KEY_SEI_CAPTURE_ENABLED", "sei-capture-enabled"},
+      {"AMEDIAFORMAT_KEY_COLOR_RANGE", "color-range"},
+      {"AMEDIAFORMAT_KEY_COLOR_STANDARD", "color-standard"},
+      {"AMEDIAFORMAT_KEY_COLOR_TRANSFER", "color-transfer"},
+      {"AMEDIAFORMAT_KEY_HDR_STATIC_INFO", "hdr-static-info"},
+      {"AMEDIAFORMAT_KEY_STRIDE", "stride"},
+      {"AMEDIAFORMAT_KEY_SLICE_HEIGHT", "slice-height"},
+      {"AMEDIAFORMAT_KEY_CSD", "csd"},
+      {"AMEDIAFORMAT_KEY_CSD_0", "csd-0"},
+      {"AMEDIAFORMAT_KEY_CSD_1", "csd-1"},
+      {"AMEDIAFORMAT_KEY_CSD_2", "csd-2"},
+      {"AMEDIAFORMAT_KEY_CROP_LEFT", "crop-left"},
+      {"AMEDIAFORMAT_KEY_CROP_RIGHT", "crop-right"},
+      {"AMEDIAFORMAT_KEY_CROP_TOP", "crop-top"},
+      {"AMEDIAFORMAT_KEY_CROP_BOTTOM", "crop-bottom"},
+  };
+  const size_t count = sizeof(kKeys) / sizeof(kKeys[0]);
+  const uint64_t slots = AllocateGuest(count * sizeof(uint64_t), 8, error);
+  if (slots == 0) return false;
+  for (size_t index = 0; index < count; ++index) {
+    const uint64_t text = AllocateGuestString(kKeys[index].value, error);
+    if (text == 0 ||
+        !address_space_.WriteU64(slots + index * sizeof(uint64_t), text)) {
+      if (text != 0) ReleaseGuestAllocation(text);
+      ReleaseGuestAllocation(slots);
+      if (error != nullptr)
+        *error = "nativevm: cannot initialize guest media format globals";
+      return false;
+    }
+    external_symbols_[kKeys[index].symbol] = slots + index * sizeof(uint64_t);
+  }
+  guest_mediaformat_globals_ = slots;
   return true;
 }
 

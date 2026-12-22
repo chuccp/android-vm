@@ -13,7 +13,12 @@ import android.content.Context;
 public class ContextImpl extends Context {
     // AOSP ContextImpl.mPackageInfo (LoadedApk)：持有应用 ClassLoader，
     // 供反射替换（如动态模块 auto-init ClassLoader）读取/写回。
-    public Object mPackageInfo = new LoadedApk();
+    public LoadedApk mPackageInfo = new LoadedApk();
+    // AOSP 新版本别名（部分壳/框架按 mLoadedApk 查找同一 LoadedApk）
+    public LoadedApk mLoadedApk = mPackageInfo;
+    // AOSP ContextImpl.mOuterContext：指向所属外层 Context（Application/Activity），
+    // 由 ContextImpl.setOuterContext 设置；壳代码经 JNI 读它定位顶层 Application。
+    public Context mOuterContext;
 
     public ContextImpl() {
         super();

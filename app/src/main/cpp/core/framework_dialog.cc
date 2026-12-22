@@ -373,6 +373,10 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
   }
   RegisterGuestWindow(state, entry);
   EnsureDialogRootsRegistered(state);
+  // AOSP WindowManager.addView -> ViewRootImpl.setView 语义：新窗口根在首次
+  // measure/layout 前先 dispatchAttachedToWindow 整棵树（isAttachedToWindow()、
+  // onAttachedToWindow()、Compose windowRecomposer 查找等都依赖此状态）。
+  DispatchViewAttached(state, content, /*attached=*/true);
   // 布局在锁外做（LayoutOne 会回调 guest 代码）。
   std::vector<DialogEntry> snapshot;
   {
@@ -443,6 +447,9 @@ Value VmDialogDismiss(VMState& state, VObject* self, const Value* args, size_t n
     }
   }
   if (removed) {
+    if (removed_content != nullptr) {
+      DispatchViewAttached(state, removed_content, /*attached=*/false);
+    }
     dexvm::framework::WindowManagerFor(state).RemoveWindow(removed_content);
     RequestGuestLayout(state);
   }
@@ -495,6 +502,10 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
   }
   RegisterGuestWindow(state, entry);
   EnsureDialogRootsRegistered(state);
+  // AOSP WindowManager.addView -> ViewRootImpl.setView 语义：新窗口根在首次
+  // measure/layout 前先 dispatchAttachedToWindow 整棵树（isAttachedToWindow()、
+  // onAttachedToWindow()、Compose windowRecomposer 查找等都依赖此状态）。
+  DispatchViewAttached(state, content, /*attached=*/true);
   // 用登记后的条目布局（替换位置可能不在表尾）；锁外做（回调 guest 代码）。
   std::vector<DialogEntry> snapshot;
   {
@@ -527,6 +538,9 @@ void DismissPopupWindow(VMState& state, VObject* popup) {
     }
   }
   if (removed) {
+    if (removed_content != nullptr) {
+      DispatchViewAttached(state, removed_content, /*attached=*/false);
+    }
     dexvm::framework::WindowManagerFor(state).RemoveWindow(removed_content);
     Diag("dismiss popup", "content=" + std::to_string(reinterpret_cast<uintptr_t>(popup)));
     RequestGuestLayout(state);
@@ -597,6 +611,9 @@ bool CancelDialogByToken(VMState& state, uint32_t token) {
     }
   }
   if (removed) {
+    if (removed_content != nullptr) {
+      DispatchViewAttached(state, removed_content, /*attached=*/false);
+    }
     dexvm::framework::WindowManagerFor(state).RemoveWindow(removed_content);
     RequestGuestLayout(state);
   }

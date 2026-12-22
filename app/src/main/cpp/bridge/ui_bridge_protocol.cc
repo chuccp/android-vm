@@ -1763,6 +1763,12 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (custom_draw != state.guest.view_draws.end()) {
           std::vector<uint8_t> encoded;
           for (const DrawCommand& command : custom_draw->second) PutDrawCmd(encoded, command);
+          if (encoded.size() > (1u << 20)) {
+            __android_log_print(ANDROID_LOG_WARN, "DexVmDrawBig",
+                                "custom_draw view=%s obj=%p bytes=%zu cmds=%zu",
+                                view->klass ? view->klass->descriptor.c_str() : "?",
+                                (void*)view, encoded.size(), custom_draw->second.size());
+          }
           // 空命令流也是有效状态：增量 patch 必须显式下发空值，才能清掉
           // 上一帧仍有焦点时的覆盖层。
           add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
@@ -1771,6 +1777,18 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (overlay_draw != state.guest.view_overlay_draws.end()) {
           std::vector<uint8_t> encoded;
           for (const DrawCommand& command : overlay_draw->second) PutDrawCmd(encoded, command);
+          if (encoded.size() > (1u << 20)) {
+            int opc[24] = {};
+            for (const DrawCommand& command : overlay_draw->second) {
+              int oi = static_cast<int>(command.op);
+              if (oi >= 0 && oi < 24) opc[oi]++;
+            }
+            __android_log_print(ANDROID_LOG_WARN, "DexVmDrawBig",
+                                "overlay_draw view=%s obj=%p bytes=%zu cmds=%zu op save=%d restore=%d fill=%d bmp=%d rnd=%d",
+                                view->klass ? view->klass->descriptor.c_str() : "?",
+                                (void*)view, encoded.size(), overlay_draw->second.size(),
+                                opc[1], opc[2], opc[8], opc[10], opc[18]);
+          }
           add(kPropOverlayDraw, PropValue::Bytes(std::move(encoded)));
         }
         sx_end(sx_draw);

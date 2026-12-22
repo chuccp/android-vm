@@ -2119,6 +2119,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             listener.onViewDetachedFromWindow(this);
         }
         mAttachedToWindow = false;
+        mAttachHandler = null;
     }
 
     public boolean isAttachedToWindow() { return mAttachedToWindow; }
@@ -2183,7 +2184,21 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public android.view.Display getDisplay() {
         return mContext == null ? null : mContext.getDisplay();
     }
-    public android.os.Handler getHandler() { return null; }
+    // AOSP View.getHandler()：返回该 View 所附着窗口的 Handler（ViewRootImpl.mHandler，
+    // 主线程 Looper 上）。Compose WindowRecomposer 等依赖它在 attach 后非空。
+    private android.os.Handler mAttachHandler;
+
+    public android.os.Handler getHandler() {
+        if (!mAttachedToWindow) return null;
+        android.os.Handler h = mAttachHandler;
+        if (h == null) {
+            android.os.Looper main = android.os.Looper.getMainLooper();
+            if (main == null) return null;
+            h = new android.os.Handler(main);
+            mAttachHandler = h;
+        }
+        return h;
+    }
     public void onFinishTemporaryDetach() { }
     public void onStartTemporaryDetach() { }
 

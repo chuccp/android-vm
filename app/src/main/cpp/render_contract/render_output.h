@@ -39,6 +39,9 @@ class DrawSink {
     (void)bottom;
     (void)alpha;
   }
+  // 嵌套 RenderNode 绘制引用（AOSP DisplayList 语义）：只有录制型 sink
+  // （RenderNode 自身显示列表）需要保留引用，物化/回放 sink 默认忽略。
+  virtual void OnDrawRenderNode(void* node) { (void)node; }
   virtual void OnFillRect(float left, float top, float right, float bottom,
                           uint32_t argb) = 0;
   // 渐变填充矩形（AOSP Canvas.drawRect(rect, Paint) + Paint.shader /

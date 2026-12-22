@@ -49,7 +49,7 @@ public final class Log {
     }
 
     public static int w(String tag, String msg, Throwable tr) {
-        return VmHostLog.println(WARN, tag, msg);
+        return VmHostLog.println(WARN, tag, msg + formatThrowable(tr));
     }
 
     public static int e(String tag, String msg) {
@@ -57,7 +57,34 @@ public final class Log {
     }
 
     public static int e(String tag, String msg, Throwable tr) {
-        return VmHostLog.println(ERROR, tag, msg);
+        return VmHostLog.println(ERROR, tag, msg + formatThrowable(tr));
+    }
+
+    /** 与 AOSP Log 一致：随消息输出异常类型、消息与栈帧（供诊断/日志消费）。 */
+    public static String formatThrowable(Throwable tr) {
+        if (tr == null) return "";
+        StringBuilder sb = new StringBuilder("\n");
+        int depth = 0;
+        Throwable cur = tr;
+        while (cur != null && depth < 4) {
+            if (depth > 0) sb.append("Caused by: ");
+            sb.append(cur.toString()).append('\n');
+            StackTraceElement[] st = cur.getStackTrace();
+            if (st != null) {
+                for (int i = 0; i < st.length && i < 40; i++) {
+                    sb.append("    at ").append(st[i]).append('\n');
+                }
+            }
+            Throwable[] sup = cur.getSuppressed();
+            if (sup != null) {
+                for (int i = 0; i < sup.length && i < 4; i++) {
+                    sb.append("    Suppressed: ").append(sup[i]).append('\n');
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return sb.toString();
     }
 
     public static int println(int priority, String tag, String msg) {

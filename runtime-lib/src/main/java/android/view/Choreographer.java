@@ -17,6 +17,8 @@ public final class Choreographer {
         void doFrame(long frameTimeNanos);
     }
 
+    private static final java.util.concurrent.atomic.AtomicInteger CHOREO_DIAG = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger FRAME_LOG = new java.util.concurrent.atomic.AtomicInteger();
     private static final long DEFAULT_FRAME_DELAY_MS = 16L;
     private static final Object sLock = new Object();
     private static Choreographer sMainInstance;
@@ -162,16 +164,40 @@ public final class Choreographer {
             }
         }
         if (due != null) {
+            int fn = FRAME_LOG.incrementAndGet();
+            if (fn <= 24 || fn % 50 == 0) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < due.size() && i < 6; i++) {
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(due.get(i).callback.getClass().getSimpleName());
+                }
+                if (due.size() > 6) sb.append(",+").append(due.size() - 6);
+                android.util.Log.i("DexVmChoreoF", "f=" + fn + " t=" + frameTimeNanos
+                        + " now=" + System.nanoTime() + " due=" + sb
+                        + " rem=" + mCallbacks.size());
+            }
             for (int i = 0; i < due.size(); i++) {
                 FrameCallback cb = due.get(i).callback;
+                if (CHOREO_DIAG.getAndIncrement() < 300) {
+                    android.util.Log.i("DexVmChoreoCb", "doFrame cb=" + cb.getClass().getName()
+                            + " dueN=" + due.size() + " rem=" + mCallbacks.size());
+                }
                 long t0 = System.nanoTime();
-                cb.doFrame(frameTimeNanos);
+                try {
+                    cb.doFrame(frameTimeNanos);
+                } catch (Throwable t) {
+                    android.util.Log.e("DexVmChoreoCb", "doFrame failed cb=" + cb.getClass().getName(), t);
+                    throw t;
+                }
                 long ms = (System.nanoTime() - t0) / 1000000L;
                 if (ms >= 8L) {
                     android.util.Log.d("DexVmChoreo",
                             "cb=" + cb.getClass().getName() + " ms=" + ms);
                 }
             }
+        } else if (CHOREO_DIAG.get() < 300) {
+            android.util.Log.i("DexVmChoreoCb", "no due, pending=" + mCallbacks.size()
+                    + " first=" + (mCallbacks.isEmpty() ? "-" : mCallbacks.get(0).callback.getClass().getName()));
         }
         synchronized (mCallbacks) {
             // 只有即将到期（当前帧/下一帧）的回调才表示需要连续 VSYNC；

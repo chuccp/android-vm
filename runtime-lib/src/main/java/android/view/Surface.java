@@ -91,6 +91,14 @@ public class Surface {
         return new Canvas(pendingBitmap);
     }
 
+    /** AOSP API 30+：向合成器建议帧率（VM 无真实合成器，接受请求不改状态）。 */
+    public void setFrameRate(float frameRate, int compatibility) {
+    }
+
+    /** AOSP API 31+：带变更策略的帧率建议。 */
+    public void setFrameRate(float frameRate, int compatibility, int changeFrameRateStrategy) {
+    }
+
     public Canvas lockHardwareCanvas() {
         return lockCanvas(null);
     }

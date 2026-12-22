@@ -17,10 +17,13 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 
+import com.dexvm.host.scene.model.SceneResource;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntFunction;
 
 /** Replays a guest View's own Canvas draw commands in their local coordinates. */
 public final class SceneDrawCommandDrawable extends Drawable {
@@ -40,6 +43,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_SAVE_LAYER_ALPHA = 15;
     private static final int OP_CLIP_PATH = 16;
     private static final int OP_FILL_RECT_GRADIENT = 17;
+    private static final int OP_DRAW_IMAGE_RESOURCE = 19;
     private static final PorterDuff.Mode[] PORTER_MODES = PorterDuff.Mode.values();
 
 
@@ -54,6 +58,11 @@ public final class SceneDrawCommandDrawable extends Drawable {
     }
 
     public static SceneDrawCommandDrawable decode(byte[] encoded) {
+        return decode(encoded, null);
+    }
+
+    public static SceneDrawCommandDrawable decode(byte[] encoded,
+                                                  IntFunction<SceneResource> resourceLookup) {
         if (encoded == null || encoded.length < 4) return null;
         try {
             ByteBuffer in = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN);
@@ -86,6 +95,14 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     for (int i = 0; i < pixels.length; i++) pixels[i] = in.getInt();
                     command.bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                     command.bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+                } else if (command.op == OP_DRAW_IMAGE_RESOURCE) {
+                    long ignored = Integer.toUnsignedLong(in.getInt());
+                    if (ignored > in.remaining()) return null;
+                    in.position(in.position() + (int) ignored);
+                    if (resourceLookup != null) {
+                        command.bitmap = SceneCanvasRenderer.decodeBitmap(
+                                resourceLookup.apply(command.i[6]));
+                    }
                 } else if (command.op == OP_FILL_RECT_GRADIENT) {
                     long count = Integer.toUnsignedLong(in.getInt());
                     int stopCount = command.i[3];
@@ -133,6 +150,28 @@ public final class SceneDrawCommandDrawable extends Drawable {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    String describe() {
+        java.util.HashMap<Integer, Integer> hist = new java.util.HashMap<>();
+        StringBuilder sample = new StringBuilder();
+        for (Command c : commands) {
+            hist.merge(c.op, 1, Integer::sum);
+            if (sample.length() < 2200 && (c.op == OP_DRAW_TEXT || c.op == OP_DRAW_BITMAP
+                    || c.op == OP_FILL_RECT || c.op == OP_FILL_RECT_GRADIENT
+                    || c.op == OP_SAVE_LAYER_ALPHA)) {
+                sample.append("[op=").append(c.op);
+                if (c.op == OP_DRAW_TEXT) sample.append(" t=").append(c.text.length() > 12 ? c.text.substring(0, 12) : c.text);
+                if (c.op == OP_DRAW_BITMAP) sample.append(" bmp=").append(c.i[0]).append("x").append(c.i[1])
+                        .append("@").append(Math.round(c.f[0])).append(",").append(Math.round(c.f[1]))
+                        .append(",").append(Math.round(c.f[2])).append(",").append(Math.round(c.f[3]));
+                if (c.op == OP_FILL_RECT || c.op == OP_FILL_RECT_GRADIENT)
+                    sample.append(" f=").append(Math.round(c.f[0])).append(",").append(Math.round(c.f[1])).append(",").append(Math.round(c.f[2])).append(",").append(Math.round(c.f[3]));
+                if (c.op == OP_SAVE_LAYER_ALPHA) sample.append(" a=").append(c.i[0]).append(" f=").append(Math.round(c.f[0])).append(",").append(Math.round(c.f[1])).append(",").append(Math.round(c.f[2])).append(",").append(Math.round(c.f[3]));
+                sample.append(" col=").append(Integer.toHexString(c.color)).append("] ");
+            }
+        }
+        return "n=" + commands.size() + " hist=" + hist + " sample=" + sample;
     }
 
     @Override

@@ -1,72 +1,74 @@
 package android.util;
 
-/**
- * Guest 侧 android.util.Range（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
-public final class Range<T> {
+/** Guest 侧 android.util.Range（闭区间，Comparable 端点）。 */
+public final class Range<T extends java.lang.Comparable<? super T>> {
+    private final T mMin;
+    private final T mMax;
 
-    public Range() {
+    public Range(T min, T max) {
+        if (min == null || max == null) throw new NullPointerException("min/max");
+        mMin = min;
+        mMax = max;
     }
 
-    public Range(java.lang.Comparable a0, java.lang.Comparable a1) {
+    public static <T extends java.lang.Comparable<? super T>> android.util.Range<T> create(T min, T max) {
+        return new Range<T>(min, max);
     }
 
-    public static android.util.Range create(java.lang.Comparable a0, java.lang.Comparable a1) {
-        return null;
+    public T getLower() { return mMin; }
+    public T getUpper() { return mMax; }
+
+    public boolean contains(T value) {
+        return mMin.compareTo(value) <= 0 && mMax.compareTo(value) >= 0;
     }
 
-    public java.lang.Comparable getLower() {
-        return null;
+    @SuppressWarnings("unchecked")
+    public boolean contains(android.util.Range<T> range) {
+        return range != null && contains(range.mMin) && contains(range.mMax);
     }
 
-    public java.lang.Comparable getUpper() {
-        return null;
+    public T clamp(T value) {
+        if (value == null) return null;
+        if (mMin.compareTo(value) > 0) return mMin;
+        if (mMax.compareTo(value) < 0) return mMax;
+        return value;
     }
 
-    public boolean contains(java.lang.Comparable a0) {
-        return false;
+    public android.util.Range<T> intersect(T lower, T upper) {
+        T min = mMin.compareTo(lower) >= 0 ? mMin : lower;
+        T max = mMax.compareTo(upper) <= 0 ? mMax : upper;
+        return new Range<T>(min, max);
     }
 
-    public boolean contains(android.util.Range a0) {
-        return false;
+    @SuppressWarnings("unchecked")
+    public android.util.Range<T> intersect(android.util.Range<T> range) {
+        if (range == null) return null;
+        return intersect(range.mMin, range.mMax);
     }
 
-    public boolean equals(java.lang.Object a0) {
-        return false;
+    public android.util.Range<T> extend(T lower, T upper) {
+        T min = mMin.compareTo(lower) <= 0 ? mMin : lower;
+        T max = mMax.compareTo(upper) >= 0 ? mMax : upper;
+        return new Range<T>(min, max);
     }
 
-    public java.lang.Comparable clamp(java.lang.Comparable a0) {
-        return null;
+    @SuppressWarnings("unchecked")
+    public android.util.Range<T> extend(android.util.Range<T> range) {
+        if (range == null) return this;
+        return extend(range.mMin, range.mMax);
     }
 
-    public android.util.Range intersect(android.util.Range a0) {
-        return null;
+    @Override public boolean equals(java.lang.Object o) {
+        if (!(o instanceof Range)) return false;
+        Range<?> other = (Range<?>) o;
+        return mMin.equals(other.mMin) && mMax.equals(other.mMax);
     }
 
-    public android.util.Range intersect(java.lang.Comparable a0, java.lang.Comparable a1) {
-        return null;
+    @Override public int hashCode() {
+        return 31 * mMin.hashCode() + mMax.hashCode();
     }
 
-    public android.util.Range extend(android.util.Range a0) {
-        return null;
-    }
-
-    public android.util.Range extend(java.lang.Comparable a0, java.lang.Comparable a1) {
-        return null;
-    }
-
-    public android.util.Range extend(java.lang.Comparable a0) {
-        return null;
-    }
-
-    public java.lang.String toString() {
-        return null;
-    }
-
-    public int hashCode() {
-        return 0;
+    @Override public java.lang.String toString() {
+        return "[" + mMin + ", " + mMax + "]";
     }
 }

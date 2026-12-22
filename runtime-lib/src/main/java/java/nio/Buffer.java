@@ -176,8 +176,10 @@ public abstract class Buffer {
 
     final int nextPutIndex() {
         int p = position;
-        if (p >= limit)
+        if (p >= limit) {
+            android.util.Log.d("DexVmBuf", "nextPut overflow cls=" + getClass().getName() + " pos=" + p + " lim=" + limit + " cap=" + capacity);
             throw new BufferOverflowException();
+        }
         position = p + 1;
         return p;
     }

@@ -49,7 +49,26 @@ public final class AssetManager {
     }
 
     public String[] list(String path) throws IOException {
-        return new String[0];
+        java.util.ArrayList<String> names = new java.util.ArrayList<>();
+        collectAssetNames(VmAssets.list(path), names);
+        for (int i = 0; i < mAssetPaths.size(); i++) {
+            collectAssetNames(VmAssets.listInApk(mAssetPaths.get(i), path), names);
+        }
+        String[] result = new String[names.size()];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = names.get(i);
+        }
+        return result;
+    }
+
+    private static void collectAssetNames(String[] source, java.util.ArrayList<String> out) {
+        if (source == null) return;
+        for (int i = 0; i < source.length; i++) {
+            String name = source[i];
+            if (name != null && !out.contains(name)) {
+                out.add(name);
+            }
+        }
     }
 
     public InputStream open(String fileName) throws IOException {
@@ -74,6 +93,35 @@ public final class AssetManager {
             return new AssetInputStream(new ByteArrayInputStream(data));
         }
         throw new IOException("AssetManager.open: asset not found: " + fileName);
+    }
+
+    public AssetFileDescriptor openFd(String fileName) throws java.io.FileNotFoundException {
+        return openFd(fileName, 0);
+    }
+
+    public AssetFileDescriptor openFd(String fileName, int accessMode)
+            throws java.io.FileNotFoundException {
+        long[] info = VmAssets.openFd(fileName);
+        if (info == null) {
+            for (int i = 0; i < mAssetPaths.size(); i++) {
+                // split APK 的 fd 面暂只支持 base（asset path 列表语义保留）。
+                info = VmAssets.openFd(fileName);
+                if (info != null) break;
+            }
+        }
+        if (info == null || info.length < 3) {
+            throw new java.io.FileNotFoundException("Asset not found: " + fileName);
+        }
+        try {
+            android.os.ParcelFileDescriptor pfd =
+                    android.os.ParcelFileDescriptor.fromFd((int) info[0]);
+            return new AssetFileDescriptor(pfd, info[1], info[2]);
+        } catch (java.io.IOException e) {
+            java.io.FileNotFoundException fnf =
+                    new java.io.FileNotFoundException("openFd failed: " + fileName);
+            fnf.initCause(e);
+            throw fnf;
+        }
     }
 
     public void close() {

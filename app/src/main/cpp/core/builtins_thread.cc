@@ -323,6 +323,47 @@ void NotifyAllCtxsLocked() {
   for (VmThreadContext* c : g_all_ctxs) c->cv.notify_all();
 }
 
+
+// TEMP DIAG watchdog: dump guest frames of threads blocked in wait primitives.
+static void DumpBlockedWaitersDiag() {
+  std::vector<VmThreadContext*> ctxs;
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    ctxs = g_all_ctxs;
+  }
+  for (VmThreadContext* c : ctxs) {
+    if (c == nullptr || c->state == nullptr) continue;
+    int ws = c->wait_state.load(std::memory_order_relaxed);
+    if (ws == 0) continue;
+    ExecutionContext* ec = c->exec_ctx;
+    if (ec == nullptr) continue;
+    std::string chain;
+    int shown = 0;
+    for (auto it = ec->frame_stack.rbegin(); it != ec->frame_stack.rend() && shown < 10; ++it, ++shown) {
+      Frame* f = *it;
+      if (f == nullptr || f->method == nullptr) continue;
+      if (!chain.empty()) chain += " <- ";
+      if (f->method->declaring != nullptr) chain += f->method->declaring->descriptor;
+      chain += "."; chain += f->method->name; chain += "@"; chain += std::to_string(f->dex_pc);
+    }
+    __android_log_print(ANDROID_LOG_WARN, "DexVmWatchdog",
+                        "host_tid=%d guest_tid=%lld main=%d wait=%d depth=%d chain=%s",
+                        c->host_tid.load(std::memory_order_relaxed), (long long)c->tid,
+                        (int)c->is_main, ws, ec->interpreter_depth.load(std::memory_order_relaxed), chain.c_str());
+  }
+}
+static void StartBlockedWatchdogOnce() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::thread([] {
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        DumpBlockedWaitersDiag();
+      }
+    }).detach();
+  });
+}
+
 // 在 g_thread_mu + ctx->mu 保护下等待：谓词成立、超时、取消或 session stop。
 // 返回值：1 = 谓词成立；0 = 超时；-1 = 取消/stop。
 using PredFn = bool (*)(void*);
@@ -348,6 +389,7 @@ int WaitCtxLocked(std::unique_lock<std::mutex>& ulock, VmThreadContext* me,
       ClearGcRegisters(me->exec_ctx);
     }
   };
+  if (me != nullptr && me->wait_state.load(std::memory_order_relaxed) != 0) StartBlockedWatchdogOnce();
   auto timed = deadline_ms >= 0;
   auto tp = timed ? std::chrono::steady_clock::time_point(
                         std::chrono::milliseconds(deadline_ms))
@@ -575,6 +617,55 @@ void FinishThreadCommon(VmThreadContext* ctx, bool notify_main) {
 }
 
 void ReportUncaught(VMState& state, VmThreadContext* ctx, ObjHeader* ex) {
+#if defined(__ANDROID__)
+  {
+    // 未捕获异常诊断：在交给 app 默认 UncaughtExceptionHandler 之前先如实
+    // 打印异常类型/消息/抛出点，避免 handler 吞掉后无线索。
+    std::string d = ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor
+                                                           : "Ljava/lang/Throwable;";
+    std::string m;
+    if (ex != nullptr) {
+      VMethod mp;
+      mp.name = "getMessage";
+      mp.param_types = {};
+      mp.return_type = "Ljava/lang/String;";
+      VMethod* gm = ex->klass != nullptr ? ex->klass->FindInterfaceImpl(&mp) : nullptr;
+      if (gm != nullptr) {
+        Value self{};
+        self.ref = ex;
+        Value rv{};
+        if (InvokeMethod(state, gm, &self, 1, &rv) && rv.ref != nullptr) {
+          m = static_cast<VString*>(rv.ref)->ToModifiedUtf8();
+        } else if (state.HasPendingException()) {
+          state.ClearException();
+        }
+      }
+    }
+    std::string tn;
+    if (ctx != nullptr && ctx->thread != nullptr && ctx->thread->klass != nullptr) {
+      VMethod np;
+      np.name = "getName";
+      np.param_types = {};
+      np.return_type = "Ljava/lang/String;";
+      VMethod* gn = ctx->thread->klass->FindInterfaceImpl(&np);
+      if (gn != nullptr) {
+        Value self{};
+        self.ref = reinterpret_cast<ObjHeader*>(ctx->thread);
+        Value rv{};
+        if (InvokeMethod(state, gn, &self, 1, &rv) && rv.ref != nullptr) {
+          tn = static_cast<VString*>(rv.ref)->ToModifiedUtf8();
+        } else if (state.HasPendingException()) {
+          state.ClearException();
+        }
+      }
+    }
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmUncaught", "thread=%s ex=%s msg=%s",
+                        tn.c_str(), d.c_str(), m.c_str());
+    for (const std::string& frame : state.last_throw_backtrace) {
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmUncaught", "  at %s", frame.c_str());
+    }
+  }
+#endif
   if (ctx != nullptr && ctx->thread != nullptr && ctx->thread->klass != nullptr) {
     VMethod probe;
     probe.name = "dispatchUncaughtException";

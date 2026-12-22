@@ -125,6 +125,16 @@ class WindowManagerRuntime {
     return FindByRoot(root, &window) ? window.window_id : 0;
   }
 
+  // AOSP InputDispatcher 语义：输入事件投递给当前获得焦点且可见的窗口根。
+  runtime::VObject* FocusedRoot() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& entry : windows_) {
+      const session::GuestWindow& window = entry.second->window();
+      if (window.focus && window.visibility) return entry.second->root();
+    }
+    return nullptr;
+  }
+
   void UpdateBounds(runtime::VObject* root, int32_t left, int32_t top,
                     int32_t right, int32_t bottom) {
     if (root == nullptr) return;

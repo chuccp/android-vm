@@ -87,6 +87,10 @@ class Canvas {
   void SetExternalPixels(uint32_t* px, int32_t w, int32_t h);
   void SetBitmapOwner(runtime::VObject* bitmap) { bitmap_owner_ = bitmap; }
   runtime::VObject* bitmap_owner() const { return bitmap_owner_; }
+  // RenderNode.beginRecording() 返回的录制画布：记录其归属 RenderNode，
+  // drawRenderNode 时改为写入节点引用而非展开（保持嵌套层属性实时生效）。
+  void SetRenderNodeRecorderOwner(void* owner) { render_node_owner_ = owner; }
+  void* render_node_owner() const { return render_node_owner_; }
   int32_t Width() const;
   int32_t Height() const;
   bool GetClipBounds(int32_t out[4]) const;
@@ -143,6 +147,7 @@ class Canvas {
   int32_t ext_w_ = 0;
   int32_t ext_h_ = 0;
   runtime::VObject* bitmap_owner_ = nullptr;
+  void* render_node_owner_ = nullptr;
   // 3x2 仿射：x' = a*x + c*y + e; y' = b*x + d*y + f（m_ = {a,b,c,d,e,f}）
   float m_[6] = {1, 0, 0, 1, 0, 0};
   int32_t clip_l_ = 0;

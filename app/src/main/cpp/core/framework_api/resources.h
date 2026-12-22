@@ -29,6 +29,7 @@ Value ResGetQuantityString(VMState& state, VObject* self, const Value* args, siz
 Value ResGetBoolean(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetInteger(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResOpenRawResource(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ResOpenRawResourceFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResResourceName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResResourceEntryName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResResourceTypeName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -37,6 +38,10 @@ Value ResGetAssets(VMState& state, VObject* self, const Value* args, size_t n, b
 Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmAssetsOpenInApk(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmAssetsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmAssetsListInApk(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmAssetsOpenFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmResOpenRawFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void NotifyGuestLocaleFromConfiguration(VMState& state, VObject* cfg);

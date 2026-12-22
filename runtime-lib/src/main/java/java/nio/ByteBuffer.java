@@ -85,11 +85,23 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
 
     public ByteBuffer put(byte[] src, int offset, int length) {
         checkBounds(offset, length, src.length);
-        if (length > remaining())
+        if (length > remaining()) {
+            android.util.Log.d("DexVmBuf", "put[] overflow cls=" + getClass().getName() + " len=" + length + " off=" + offset + " pos=" + position() + " lim=" + limit() + " rem=" + remaining() + " cap=" + capacity());
             throw new BufferOverflowException();
+        }
         int end = offset + length;
-        for (int i = offset; i < end; i++)
-            put(src[i]);
+        int __sp = position();
+        int __sl = limit();
+        try {
+            for (int i = offset; i < end; i++)
+                put(src[i]);
+        } catch (BufferOverflowException __e) {
+            android.util.Log.d("DexVmBuf", "put[] mid overflow cls=" + getClass().getName()
+                    + " len=" + length + " startPos=" + __sp + " startLim=" + __sl
+                    + " nowPos=" + position() + " nowLim=" + limit() + " cap=" + capacity()
+                    + " thread=" + Thread.currentThread().getName());
+            throw __e;
+        }
         return this;
     }
 
@@ -419,15 +431,15 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
 
         @Override public CharBuffer asCharBuffer() { throw uoe(); }
 
-        @Override public ShortBuffer asShortBuffer() { throw uoe(); }
+        @Override public ShortBuffer asShortBuffer() { return new ShortBuffer(this); }
 
-        @Override public IntBuffer asIntBuffer() { throw uoe(); }
+        @Override public IntBuffer asIntBuffer() { return new IntBuffer(this); }
 
-        @Override public LongBuffer asLongBuffer() { throw uoe(); }
+        @Override public LongBuffer asLongBuffer() { return new LongBuffer(this); }
 
-        @Override public FloatBuffer asFloatBuffer() { throw uoe(); }
+        @Override public FloatBuffer asFloatBuffer() { return new FloatBuffer(this); }
 
-        @Override public DoubleBuffer asDoubleBuffer() { throw uoe(); }
+        @Override public DoubleBuffer asDoubleBuffer() { return new DoubleBuffer(this); }
 
         private static UnsupportedOperationException uoe() {
             return new UnsupportedOperationException("view surface");

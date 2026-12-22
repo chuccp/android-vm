@@ -201,6 +201,12 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         return window;
     }
 
+    /** AOSP Activity.getWindowManager：窗口系统服务（VM 桥接 WindowManager）。 */
+    public WindowManager getWindowManager() {
+        Window window = mWindow != null ? mWindow : getWindow();
+        return window != null ? window.getWindowManager() : null;
+    }
+
     private android.window.OnBackInvokedDispatcher mBackInvokedDispatcher;
 
     /** AOSP API 33+：Activity.getOnBackInvokedDispatcher 恒非空（委托窗口预测返回分发器）。 */

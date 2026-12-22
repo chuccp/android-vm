@@ -592,7 +592,13 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     // 4a. Java loadClass 回落（docs 12 章 22.1）
     VClass* k4a = FindClassViaJavaLoadClass(state, loader, desc);
     if (k4a) return k4a;
-    if (state != nullptr && state->HasPendingException()) state->ClearException();
+    // Java loadClass 是回退探测而非最终结论：其抛出的 CNFE 必须清理后再走
+    // app dex 链。state 为空（ResolveType/ResolveMethod 等解析路径）时
+    // FindClassViaJavaLoadClass 内部借 CurrentSessionState 执行，异常挂在
+    // 同一线程状态上——必须用同一 VMState 清理，否则 CNFE 残留会把随后
+    // 成功解析的类调用整体判为异常（DefaultTrackSelector$SpatializerWrapperV32）。
+    VMState* eff_state = state != nullptr ? state : CurrentSessionState();
+    if (eff_state != nullptr && eff_state->HasPendingException()) eff_state->ClearException();
   }
   // 4b. app loader 链：最后一级。loader 可以是应用安装的子 ClassLoader
   // （如动态模块 ClassLoader，自身无 dex、parent 指向原 app loader）；此时
@@ -1100,11 +1106,11 @@ VString* ClassLinker::ResolveString(dex::DexFile* dex, uint32_t string_idx) {
   return interned;
 }
 
-VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx) {
+VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMState* state) {
   DexCache* cache = GetOrCreateDexCache(dex);
   if (VMethod* cached = DexCacheLoad(cache->methods[method_idx])) return cached;
   const dex::MethodId& mid = dex->GetMethodId(method_idx);
-  VClass* klass = ResolveType(dex, mid.class_idx);
+  VClass* klass = ResolveType(dex, mid.class_idx, state);
   if (klass == nullptr) {
 #if defined(__ANDROID__)
     {

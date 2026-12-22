@@ -1282,4 +1282,36 @@ public class Collections {
     public static <K, V> Map<K, V> synchronizedMap(Map<K, V> values, Object mutex) {
         return values;
     }
+
+    public static <T> T max(java.util.Collection<? extends T> coll, java.util.Comparator<? super T> comp) {
+        java.util.Iterator<? extends T> it = coll.iterator();
+        if (!it.hasNext()) return null;
+        T best = it.next();
+        while (it.hasNext()) {
+            T v = it.next();
+            if (comp.compare(v, best) > 0) best = v;
+        }
+        return best;
+    }
+
+    public static <T> T min(java.util.Collection<? extends T> coll, java.util.Comparator<? super T> comp) {
+        java.util.Iterator<? extends T> it = coll.iterator();
+        if (!it.hasNext()) return null;
+        T best = it.next();
+        while (it.hasNext()) {
+            T v = it.next();
+            if (comp.compare(v, best) < 0) best = v;
+        }
+        return best;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T extends java.lang.Object & java.lang.Comparable<? super T>> T max(java.util.Collection<? extends T> coll) {
+        return max(coll, (java.util.Comparator<? super T>) java.util.Comparator.naturalOrder());
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T extends java.lang.Object & java.lang.Comparable<? super T>> T min(java.util.Collection<? extends T> coll) {
+        return min(coll, (java.util.Comparator<? super T>) java.util.Comparator.naturalOrder());
+    }
 }

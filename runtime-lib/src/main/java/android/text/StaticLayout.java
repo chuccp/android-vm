@@ -29,6 +29,12 @@ public class StaticLayout extends Layout {
                 ellipsize, ellipsizedWidth);
     }
 
+    public boolean isFallbackLineSpacingEnabled() {
+        return false;
+    }
+
+    public int getHeight() { return super.getHeight(); }
+
     /** 构建器（AOSP StaticLayout.Builder 面）。 */
     public static final class Builder {
         private final CharSequence mText;
@@ -46,6 +52,11 @@ public class StaticLayout extends Layout {
         private int mMaxLines = Integer.MAX_VALUE;
         private TextUtils$TruncateAt mEllipsize;
         private int mEllipsizedWidth;
+        private int[] mLeftIndents;
+        private int[] mRightIndents;
+        private int mJustificationMode;
+        private boolean mUseLineSpacingFromFallbacks = true;
+        private android.graphics.text.LineBreakConfig mLineBreakConfig;
 
         private Builder(CharSequence source, int start, int end, TextPaint paint, int maxWidth) {
             this.mText = source != null ? source : "";
@@ -126,6 +137,31 @@ public class StaticLayout extends Layout {
 
         public Builder setHyphenationFrequency(int hyphenationFrequency) {
             this.mHyphenationFrequency = hyphenationFrequency;
+            return this;
+        }
+
+        public Builder setIndents(int[] leftIndents, int[] rightIndents) {
+            this.mLeftIndents = leftIndents;
+            this.mRightIndents = rightIndents;
+            return this;
+        }
+
+        public Builder setJustificationMode(int justificationMode) {
+            this.mJustificationMode = justificationMode;
+            return this;
+        }
+
+        public Builder setUseLineSpacingFromFallbacks(boolean useLineSpacingFromFallbacks) {
+            this.mUseLineSpacingFromFallbacks = useLineSpacingFromFallbacks;
+            return this;
+        }
+
+        public Builder setFlags(int flags, int mask) {
+            return this;
+        }
+
+        public Builder setLineBreakConfig(android.graphics.text.LineBreakConfig lineBreakConfig) {
+            this.mLineBreakConfig = lineBreakConfig;
             return this;
         }
 

@@ -83,15 +83,15 @@ class DirectByteBuffer extends MappedByteBuffer {
 
     @Override public CharBuffer asCharBuffer() { throw uoe(); }
 
-    @Override public ShortBuffer asShortBuffer() { throw uoe(); }
+    @Override public ShortBuffer asShortBuffer() { return new ShortBuffer(this); }
 
-    @Override public IntBuffer asIntBuffer() { throw uoe(); }
+    @Override public IntBuffer asIntBuffer() { return new IntBuffer(this); }
 
-    @Override public LongBuffer asLongBuffer() { throw uoe(); }
+    @Override public LongBuffer asLongBuffer() { return new LongBuffer(this); }
 
-    @Override public FloatBuffer asFloatBuffer() { throw uoe(); }
+    @Override public FloatBuffer asFloatBuffer() { return new FloatBuffer(this); }
 
-    @Override public DoubleBuffer asDoubleBuffer() { throw uoe(); }
+    @Override public DoubleBuffer asDoubleBuffer() { return new DoubleBuffer(this); }
 
     private static UnsupportedOperationException uoe() {
         return new UnsupportedOperationException("view surface");

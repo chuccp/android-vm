@@ -36,6 +36,9 @@ public final class MessageQueue {
 
         message.when = front ? 0 : when;
         message.next = null;
+        if (Thread.currentThread().getName() != null && Thread.currentThread().getName().indexOf("ExoPlayer") >= 0 || (message.target != null && message.what == 1)) {
+            android.util.Log.d("DexVmMq", "enqueue thread=" + Thread.currentThread().getName() + " what=" + message.what + " when=" + when + " q=" + System.identityHashCode(this) + " head=" + (mMessages != null ? mMessages.when : -1));
+        }
         message.markInUse();
         if (front || mMessages == null || when < mMessages.when) {
             message.next = mMessages;
@@ -173,7 +176,12 @@ public final class MessageQueue {
                 if (Thread.interrupted()) interrupted = true;
                 long now = VmLooper.uptimeMillis();
                 Message msg = dequeueDueLocked(now);
-                if (msg != null) return msg;
+                if (msg != null) {
+                    if (Thread.currentThread().getName() != null && Thread.currentThread().getName().indexOf("ExoPlayer") >= 0) {
+                        android.util.Log.d("DexVmMq", "dequeue thread=" + Thread.currentThread().getName() + " what=" + msg.what + " q=" + System.identityHashCode(this));
+                    }
+                    return msg;
+                }
                 Message head = mMessages;
                 if (head == null) {
                     runIdleHandlers();
@@ -182,6 +190,9 @@ public final class MessageQueue {
                     head = mMessages;
                 }
                 if (mQuitting) return null;
+                if (Thread.currentThread().getName() != null && Thread.currentThread().getName().indexOf("FrameReleaseChoreographer") >= 0) {
+                    android.util.Log.d("DexVmMqDiag", "loop q=" + System.identityHashCode(this) + " now=" + now + " head=" + (head != null ? head.when : -1) + " target=" + (head != null && head.target != null));
+                }
 
                 try {
                     if (head == null) {

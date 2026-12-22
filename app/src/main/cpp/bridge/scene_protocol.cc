@@ -1,4 +1,5 @@
 #include "bridge/scene_protocol.h"
+#include "render_contract/draw_model.h"
 
 #include <android/log.h>
 
@@ -633,6 +634,109 @@ void FinalizeResource(render::SceneResource* resource, uint32_t process_id) {
   }
 }
 
+uint64_t ImageResourceKey(const std::vector<uint8_t>& bytes) {
+  uint64_t h = HashResourceBytes(bytes);
+  h ^= static_cast<uint64_t>(bytes.size()) * 0x9e3779b97f4a7c15ull;
+  return h != 0 ? h : 1;
+}
+
+int32_t ReadLeI32(const std::vector<uint8_t>& bytes, size_t offset) {
+  uint32_t raw = ReadLe32(bytes, offset);
+  int32_t value = 0;
+  std::memcpy(&value, &raw, sizeof(value));
+  return value;
+}
+
+// Draw 命令流里的 kDrawBitmap 内联携带整张位图像素（可达数十 MB）。把它
+// 提升为 SceneFrame 的 kImagePixels 资源并按内容哈希去重，命令只保留
+// resource_id（写入 i[6]），保持 AOSP 式共享位图语义而不重复搬运像素。
+bool ExtractDrawStreamBitmapResources(
+    const std::vector<uint8_t>& src, std::vector<uint8_t>* dst,
+    render::SceneFrame* frame, uint32_t* next_resource_id,
+    std::unordered_map<uint64_t, uint32_t>* image_cache) {
+  using render::DrawOp;
+  using render::SceneResource;
+  using render::SceneResourceKind;
+  dst->clear();
+  dst->reserve(std::min<size_t>(src.size(), 4096));
+  size_t off = 0;
+  while (off < src.size()) {
+    if (src.size() - off < 60) return false;
+    const uint8_t op = src[off];
+    size_t payload_len = 0;
+    if (op == static_cast<uint8_t>(DrawOp::kDrawText)) {
+      if (src.size() - off < 58) return false;
+      const uint16_t text_bytes = static_cast<uint16_t>(
+          src[off + 56] | (static_cast<uint16_t>(src[off + 57]) << 8));
+      payload_len = 2 + static_cast<size_t>(text_bytes);
+    } else {
+      const uint32_t count = ReadLe32(src, off + 56);
+      if (static_cast<uint64_t>(count) * 4ull >
+          static_cast<uint64_t>(src.size() - off - 60)) {
+        return false;
+      }
+      payload_len = 4 + static_cast<size_t>(count) * 4;
+    }
+    if (off + 56 + payload_len > src.size()) return false;
+    bool handled = false;
+    if (op == static_cast<uint8_t>(DrawOp::kDrawBitmap)) {
+      const int32_t sw = ReadLeI32(src, off + 20);
+      const int32_t sh = ReadLeI32(src, off + 24);
+      const uint32_t count = ReadLe32(src, off + 56);
+      if (sw > 0 && sh > 0 && count > 0 && count <= 16777216u &&
+          static_cast<uint64_t>(count) ==
+              static_cast<uint64_t>(sw) * static_cast<uint64_t>(sh)) {
+        std::vector<uint8_t> img(8 + static_cast<size_t>(count) * 4);
+        img[0] = static_cast<uint8_t>(sw);
+        img[1] = static_cast<uint8_t>(sw >> 8);
+        img[2] = static_cast<uint8_t>(sw >> 16);
+        img[3] = static_cast<uint8_t>(sw >> 24);
+        img[4] = static_cast<uint8_t>(sh);
+        img[5] = static_cast<uint8_t>(sh >> 8);
+        img[6] = static_cast<uint8_t>(sh >> 16);
+        img[7] = static_cast<uint8_t>(sh >> 24);
+        std::memcpy(img.data() + 8, src.data() + off + 60,
+                    static_cast<size_t>(count) * 4);
+        const uint64_t key = ImageResourceKey(img);
+        uint32_t rid = 0;
+        auto found = image_cache->find(key);
+        if (found != image_cache->end()) rid = found->second;
+        if (rid == 0 && next_resource_id != nullptr &&
+            *next_resource_id < kSceneMaxResources) {
+          SceneResource resource;
+          resource.resource_id = (*next_resource_id)++;
+          resource.generation = 0;
+          resource.kind = SceneResourceKind::kImagePixels;
+          resource.bytes = std::move(img);
+          FinalizeResource(&resource, frame->process_id);
+          rid = resource.resource_id;
+          frame->resources.push_back(std::move(resource));
+          (*image_cache)[key] = rid;
+        }
+        if (rid != 0) {
+          const size_t base = dst->size();
+          dst->insert(dst->end(), src.begin() + static_cast<ptrdiff_t>(off),
+                      src.begin() + static_cast<ptrdiff_t>(off + 56));
+          (*dst)[base] = static_cast<uint8_t>(DrawOp::kDrawImageResource);
+          (*dst)[base + 44] = static_cast<uint8_t>(rid);
+          (*dst)[base + 45] = static_cast<uint8_t>(rid >> 8);
+          (*dst)[base + 46] = static_cast<uint8_t>(rid >> 16);
+          (*dst)[base + 47] = static_cast<uint8_t>(rid >> 24);
+          PutU32(dst, 0);
+          handled = true;
+        }
+      }
+    }
+    if (!handled) {
+      dst->insert(dst->end(), src.begin() + static_cast<ptrdiff_t>(off),
+                  src.begin() +
+                      static_cast<ptrdiff_t>(off + 56 + payload_len));
+    }
+    off += 56 + payload_len;
+  }
+  return true;
+}
+
 render::SceneContentKind ContentKindFor(render::SceneNodeKind kind) {
   using render::SceneContentKind;
   using render::SceneNodeKind;
@@ -779,6 +883,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   }
 
   uint32_t next_resource_id = 1;
+  std::unordered_map<uint64_t, uint32_t> image_resource_cache;
   for (const ViewNode& view : snapshot.nodes()) {
     if (frame.nodes.size() >= kSceneMaxNodes) break;
     SceneNode node;
@@ -1110,11 +1215,14 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
 
     if (draw != nullptr && !draw->bytes.empty() && next_resource_id < kSceneMaxResources) {
+      std::vector<uint8_t> compact;
+      const bool compacted = ExtractDrawStreamBitmapResources(
+          draw->bytes, &compact, &frame, &next_resource_id, &image_resource_cache);
       SceneResource resource;
       resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawStream;
-      resource.bytes = draw->bytes;
+      resource.bytes = compacted ? std::move(compact) : draw->bytes;
       FinalizeResource(&resource, frame.process_id);
       node.draw_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
@@ -1122,11 +1230,15 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const PropValue* overlay_draw = FindProp(view, kPropOverlayDraw);
     if (overlay_draw != nullptr && !overlay_draw->bytes.empty() &&
         next_resource_id < kSceneMaxResources) {
+      std::vector<uint8_t> compact;
+      const bool compacted = ExtractDrawStreamBitmapResources(
+          overlay_draw->bytes, &compact, &frame, &next_resource_id,
+          &image_resource_cache);
       SceneResource resource;
       resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawStream;
-      resource.bytes = overlay_draw->bytes;
+      resource.bytes = compacted ? std::move(compact) : overlay_draw->bytes;
       FinalizeResource(&resource, frame.process_id);
       AddResourceRefProperty(&node, render::ScenePropertyKey::kOverlayDrawResource,
                              resource.resource_id);
@@ -1162,17 +1274,35 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
         : surface_pixels != nullptr && !surface_pixels->bytes.empty()
               ? surface_pixels
               : nullptr;
-    if (image_bytes != nullptr && next_resource_id < kSceneMaxResources) {
-      SceneResource resource;
-      resource.resource_id = next_resource_id++;
-      resource.generation = node.node_generation;
-      resource.kind = image != nullptr || surface_pixels != nullptr
-                          ? SceneResourceKind::kImagePixels
-                          : SceneResourceKind::kEncodedImage;
-      resource.bytes = image_bytes->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      node.image_resource_id = resource.resource_id;
-      frame.resources.push_back(std::move(resource));
+    if (image_bytes != nullptr) {
+      const bool raw_pixels = image != nullptr || surface_pixels != nullptr;
+      if (raw_pixels) {
+        const uint64_t key = ImageResourceKey(image_bytes->bytes);
+        uint32_t rid = 0;
+        auto found = image_resource_cache.find(key);
+        if (found != image_resource_cache.end()) rid = found->second;
+        if (rid == 0 && next_resource_id < kSceneMaxResources) {
+          SceneResource resource;
+          resource.resource_id = next_resource_id++;
+          resource.generation = node.node_generation;
+          resource.kind = SceneResourceKind::kImagePixels;
+          resource.bytes = image_bytes->bytes;
+          FinalizeResource(&resource, frame.process_id);
+          rid = resource.resource_id;
+          frame.resources.push_back(std::move(resource));
+          image_resource_cache[key] = rid;
+        }
+        if (rid != 0) node.image_resource_id = rid;
+      } else if (next_resource_id < kSceneMaxResources) {
+        SceneResource resource;
+        resource.resource_id = next_resource_id++;
+        resource.generation = node.node_generation;
+        resource.kind = SceneResourceKind::kEncodedImage;
+        resource.bytes = image_bytes->bytes;
+        FinalizeResource(&resource, frame.process_id);
+        node.image_resource_id = resource.resource_id;
+        frame.resources.push_back(std::move(resource));
+      }
     }
     // A SurfaceView/TextureView whose guest side only produced a CPU bitmap
     // (no live external Surface) has no plugin window to own the picture.

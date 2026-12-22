@@ -212,6 +212,16 @@ struct ResourceSeam {
   // 资产缝：assets/<name> 原始字节（AssetManager.open 语义源；查无返回 false）。
   bool (*open_asset_file)(const std::string& apk_path, const std::string& name,
                           std::vector<uint8_t>* bytes, std::string* error);
+  // 资产目录列表：assets/<path>/ 直接子项（AssetManager.list 语义源）。
+  bool (*list_asset_dir)(const std::string& apk_path, const std::string& path,
+                         std::vector<std::string>* out, std::string* error);
+  // 资产 fd 区间：assets/<name> 的 APK fd + [offset, offset+length)（AssetManager.openFd 语义源）。
+  bool (*open_asset_fd)(const std::string& apk_path, const std::string& name, int* fd,
+                        long long* start_offset, long long* length, std::string* error);
+  // 资源 fd 缝：resId 对应 APK 内 stored entry 的 fd/offset/length
+  //（Resources.openRawResourceFd 语义源）。
+  bool (*open_resource_fd)(const std::string& apk_path, uint32_t res_id, int* fd,
+                           long long* start_offset, long long* length, std::string* error);
 };
 void SetResourceSeam(const ResourceSeam& seam);
 // 当前资源缝（LayoutInflater 面 @color/@dimen/@string 解析取用；可能为空表）。

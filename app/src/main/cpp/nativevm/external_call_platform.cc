@@ -24,6 +24,7 @@
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #define DEXVM_ZLOG(...) __android_log_print(ANDROID_LOG_INFO, "DexVmZlib", __VA_ARGS__)
 #else
 #define DEXVM_ZLOG(...) ((void)0)
@@ -139,6 +140,95 @@ uint64_t NextAssetHandle() {
   static uint64_t next = 0x41420000ull;
   std::lock_guard<std::mutex> lock(AssetTableMutex());
   return next++;
+}
+
+
+// Android NDK libmediandk 宿主桥接：AMediaFormat / AMediaCodec。
+// 句柄用 VM 内部 ID 表示，宿主对象地址不出现在 guest 地址空间。
+struct GuestMediaCodecEntry {
+  void *host = nullptr;
+  uint64_t guest_buffer = 0;
+  size_t guest_buffer_size = 0;
+  std::unordered_map<uint64_t, std::pair<void *, size_t>> input_buffers;
+};
+
+struct HostMediaApi {
+  void *lib = nullptr;
+  void *(*format_new)() = nullptr;
+  void (*format_delete)(void *) = nullptr;
+  void (*format_setString)(void *, const char *, const char *) = nullptr;
+  void (*format_setInt32)(void *, const char *, int32_t) = nullptr;
+  void (*format_setInt64)(void *, const char *, int64_t) = nullptr;
+  void (*format_setFloat)(void *, const char *, float) = nullptr;
+  void (*format_setBuffer)(void *, const char *, const void *, size_t) = nullptr;
+  void *(*codec_createDecoderByType)(const char *) = nullptr;
+  int (*codec_configure)(void *, void *, void *, void *, uint32_t) = nullptr;
+  int (*codec_start)(void *) = nullptr;
+  int (*codec_stop)(void *) = nullptr;
+  int (*codec_flush)(void *) = nullptr;
+  int (*codec_delete)(void *) = nullptr;
+  void *(*codec_getInputBuffer)(void *, uint64_t, uint64_t *) = nullptr;
+  int (*codec_queueInputBuffer)(void *, uint64_t, int64_t, uint64_t, uint64_t,
+                                uint32_t) = nullptr;
+  int64_t (*codec_dequeueInputBuffer)(void *, int64_t) = nullptr;
+  int64_t (*codec_dequeueOutputBuffer)(void *, void *, int64_t) = nullptr;
+  int (*codec_releaseOutputBuffer)(void *, uint64_t, uint32_t) = nullptr;
+};
+
+HostMediaApi &HostMedia() {
+  static HostMediaApi api = [] {
+    HostMediaApi a;
+    void *lib = ::dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
+    if (lib == nullptr) return a;
+    a.lib = lib;
+#define DEXVM_LOAD_MEDIA(field, symbol) \
+  a.field = reinterpret_cast<decltype(a.field)>(::dlsym(lib, symbol))
+    DEXVM_LOAD_MEDIA(format_new, "AMediaFormat_new");
+    DEXVM_LOAD_MEDIA(format_delete, "AMediaFormat_delete");
+    DEXVM_LOAD_MEDIA(format_setString, "AMediaFormat_setString");
+    DEXVM_LOAD_MEDIA(format_setInt32, "AMediaFormat_setInt32");
+    DEXVM_LOAD_MEDIA(format_setInt64, "AMediaFormat_setInt64");
+    DEXVM_LOAD_MEDIA(format_setFloat, "AMediaFormat_setFloat");
+    DEXVM_LOAD_MEDIA(format_setBuffer, "AMediaFormat_setBuffer");
+    DEXVM_LOAD_MEDIA(codec_createDecoderByType,
+                     "AMediaCodec_createDecoderByType");
+    DEXVM_LOAD_MEDIA(codec_configure, "AMediaCodec_configure");
+    DEXVM_LOAD_MEDIA(codec_start, "AMediaCodec_start");
+    DEXVM_LOAD_MEDIA(codec_stop, "AMediaCodec_stop");
+    DEXVM_LOAD_MEDIA(codec_flush, "AMediaCodec_flush");
+    DEXVM_LOAD_MEDIA(codec_delete, "AMediaCodec_delete");
+    DEXVM_LOAD_MEDIA(codec_getInputBuffer, "AMediaCodec_getInputBuffer");
+    DEXVM_LOAD_MEDIA(codec_queueInputBuffer, "AMediaCodec_queueInputBuffer");
+    DEXVM_LOAD_MEDIA(codec_dequeueInputBuffer,
+                     "AMediaCodec_dequeueInputBuffer");
+    DEXVM_LOAD_MEDIA(codec_dequeueOutputBuffer,
+                     "AMediaCodec_dequeueOutputBuffer");
+    DEXVM_LOAD_MEDIA(codec_releaseOutputBuffer,
+                     "AMediaCodec_releaseOutputBuffer");
+#undef DEXVM_LOAD_MEDIA
+    return a;
+  }();
+  return api;
+}
+
+std::mutex &MediaNdkMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::unordered_map<uint64_t, void *> &GuestMediaFormats() {
+  static std::unordered_map<uint64_t, void *> formats;
+  return formats;
+}
+
+std::unordered_map<uint64_t, GuestMediaCodecEntry> &GuestMediaCodecs() {
+  static std::unordered_map<uint64_t, GuestMediaCodecEntry> codecs;
+  return codecs;
+}
+
+uint64_t &NextMediaHandle() {
+  static uint64_t next = 0x4d45444130000001ull;
+  return next;
 }
 
 } // namespace
@@ -434,6 +524,244 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     if (next < 0) next = 0;
     entry.offset = static_cast<size_t>(next);
     return finish(set_result(static_cast<uint64_t>(next)));
+  }
+  if (name.rfind("AMediaFormat_", 0) == 0 ||
+      name.rfind("AMediaCodec_", 0) == 0) {
+    HostMediaApi &api = HostMedia();
+    std::lock_guard<std::mutex> lock(MediaNdkMutex());
+    if (name == "AMediaFormat_new") {
+      uint64_t result = 0;
+      if (api.format_new != nullptr) {
+        void *format = api.format_new();
+        if (format != nullptr) {
+          result = NextMediaHandle()++;
+          GuestMediaFormats()[result] = format;
+        }
+      }
+      return finish(set_result(result));
+    }
+    if (name == "AMediaFormat_delete") {
+      const uint64_t handle = cpu.ReadX(0);
+      auto it = GuestMediaFormats().find(handle);
+      if (it != GuestMediaFormats().end()) {
+        if (api.format_delete != nullptr) api.format_delete(it->second);
+        GuestMediaFormats().erase(it);
+      }
+      return finish(set_result(0));
+    }
+    if (name == "AMediaFormat_setString" ||
+        name == "AMediaFormat_setInt32" ||
+        name == "AMediaFormat_setInt64" ||
+        name == "AMediaFormat_setFloat" ||
+        name == "AMediaFormat_setBuffer") {
+      auto it = GuestMediaFormats().find(cpu.ReadX(0));
+      if (it == GuestMediaFormats().end()) return finish(set_result(0));
+      void *format = it->second;
+      const std::string key = read_string(cpu.ReadX(1));
+      if (name == "AMediaFormat_setString") {
+        const std::string value = read_string(cpu.ReadX(2));
+        if (api.format_setString != nullptr)
+          api.format_setString(format, key.c_str(), value.c_str());
+      } else if (name == "AMediaFormat_setInt32") {
+        if (api.format_setInt32 != nullptr)
+          api.format_setInt32(format, key.c_str(),
+                              static_cast<int32_t>(cpu.ReadX(2)));
+      } else if (name == "AMediaFormat_setInt64") {
+        if (api.format_setInt64 != nullptr)
+          api.format_setInt64(format, key.c_str(),
+                              static_cast<int64_t>(cpu.ReadX(2)));
+      } else if (name == "AMediaFormat_setFloat") {
+        const uint32_t bits = static_cast<uint32_t>(cpu.ReadX(2));
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        if (api.format_setFloat != nullptr)
+          api.format_setFloat(format, key.c_str(), value);
+      } else {
+        const uint64_t data = cpu.ReadX(2);
+        const uint64_t size = cpu.ReadX(3);
+        if (size > (1ull << 26)) return finish(set_result(0));
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        if (size != 0 &&
+            !address_space_.Read(data, bytes.data(), bytes.size())) {
+          return finish(set_result(0));
+        }
+        if (api.format_setBuffer != nullptr)
+          api.format_setBuffer(format, key.c_str(),
+                               size != 0 ? bytes.data() : nullptr,
+                               static_cast<size_t>(size));
+      }
+      return finish(set_result(0));
+    }
+    if (name == "AMediaCodec_createDecoderByType") {
+      const std::string mime = read_string(cpu.ReadX(0));
+      uint64_t result = 0;
+      if (api.codec_createDecoderByType != nullptr) {
+        void *codec = api.codec_createDecoderByType(mime.c_str());
+        if (codec != nullptr) {
+          result = NextMediaHandle()++;
+          GuestMediaCodecEntry entry;
+          entry.host = codec;
+          GuestMediaCodecs()[result] = std::move(entry);
+        }
+      }
+      return finish(set_result(result));
+    }
+    if (name == "AMediaCodec_configure") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      auto format = GuestMediaFormats().find(cpu.ReadX(1));
+      if (it == GuestMediaCodecs().end()) return finish(set_result(-1));
+      void *host_format =
+          format != GuestMediaFormats().end() ? format->second : nullptr;
+      int status = -1;
+      if (api.codec_configure != nullptr) {
+        status = api.codec_configure(
+            it->second.host, host_format,
+            reinterpret_cast<void *>(cpu.ReadX(2)),
+            reinterpret_cast<void *>(cpu.ReadX(3)),
+            static_cast<uint32_t>(cpu.ReadX(4)));
+      }
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
+    }
+    if (name == "AMediaCodec_start" || name == "AMediaCodec_stop" ||
+        name == "AMediaCodec_flush") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      if (it == GuestMediaCodecs().end()) return finish(set_result(-1));
+      int status = 0;
+      if (name == "AMediaCodec_start" && api.codec_start != nullptr)
+        status = api.codec_start(it->second.host);
+      else if (name == "AMediaCodec_stop" && api.codec_stop != nullptr)
+        status = api.codec_stop(it->second.host);
+      else if (name == "AMediaCodec_flush" && api.codec_flush != nullptr)
+        status = api.codec_flush(it->second.host);
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
+    }
+    if (name == "AMediaCodec_delete") {
+      const uint64_t handle = cpu.ReadX(0);
+      auto it = GuestMediaCodecs().find(handle);
+      if (it != GuestMediaCodecs().end()) {
+        if (it->second.guest_buffer != 0)
+          ReleaseGuestAllocation(it->second.guest_buffer);
+        if (api.codec_delete != nullptr) api.codec_delete(it->second.host);
+        GuestMediaCodecs().erase(it);
+      }
+      return finish(set_result(0));
+    }
+    if (name == "AMediaCodec_getInputBuffer") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      const uint64_t index = cpu.ReadX(1);
+      const uint64_t out_size_ptr = cpu.ReadX(2);
+      if (it == GuestMediaCodecs().end() ||
+          api.codec_getInputBuffer == nullptr) {
+        if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, 0);
+        return finish(set_result(0));
+      }
+      uint64_t host_size = 0;
+      void *host_buffer =
+          api.codec_getInputBuffer(it->second.host, index, &host_size);
+      if (host_buffer == nullptr || host_size == 0) {
+        if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, 0);
+        return finish(set_result(0));
+      }
+      if (it->second.guest_buffer == 0 ||
+          it->second.guest_buffer_size < host_size) {
+        if (it->second.guest_buffer != 0)
+          ReleaseGuestAllocation(it->second.guest_buffer);
+        std::string alloc_error;
+        const uint64_t buffer = AllocateGuest(
+            static_cast<size_t>(host_size), 16, &alloc_error);
+        if (buffer == 0) {
+          if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, 0);
+          return finish(set_result(0));
+        }
+        it->second.guest_buffer = buffer;
+        it->second.guest_buffer_size = static_cast<size_t>(host_size);
+      }
+      it->second.input_buffers[index] =
+          std::make_pair(host_buffer, static_cast<size_t>(host_size));
+      if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, host_size);
+      return finish(set_result(it->second.guest_buffer));
+    }
+    if (name == "AMediaCodec_queueInputBuffer") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      const uint64_t index = cpu.ReadX(1);
+      const int64_t offset = static_cast<int64_t>(cpu.ReadX(2));
+      const uint64_t size = cpu.ReadX(3);
+      const uint64_t time = cpu.ReadX(4);
+      const uint32_t flags = static_cast<uint32_t>(cpu.ReadX(5));
+      if (it == GuestMediaCodecs().end() ||
+          api.codec_queueInputBuffer == nullptr ||
+          it->second.guest_buffer == 0) {
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      }
+      auto buffer_it = it->second.input_buffers.find(index);
+      if (buffer_it == it->second.input_buffers.end() || offset < 0 ||
+          static_cast<uint64_t>(offset) + size > buffer_it->second.second) {
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      }
+      if (size != 0) {
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        if (!address_space_.Read(it->second.guest_buffer +
+                                     static_cast<uint64_t>(offset),
+                                 bytes.data(), bytes.size())) {
+          return finish(set_result(static_cast<uint64_t>(-1)));
+        }
+        std::memcpy(static_cast<uint8_t *>(buffer_it->second.first) + offset,
+                    bytes.data(), bytes.size());
+      }
+      const int status = api.codec_queueInputBuffer(
+          it->second.host, index, offset, size, time, flags);
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
+    }
+    if (name == "AMediaCodec_dequeueInputBuffer") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      if (it == GuestMediaCodecs().end() ||
+          api.codec_dequeueInputBuffer == nullptr) {
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      }
+      const int64_t result = api.codec_dequeueInputBuffer(
+          it->second.host, static_cast<int64_t>(cpu.ReadX(1)));
+      return finish(set_result(static_cast<uint64_t>(result)));
+    }
+    if (name == "AMediaCodec_dequeueOutputBuffer") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      const uint64_t info_ptr = cpu.ReadX(1);
+      if (it == GuestMediaCodecs().end() ||
+          api.codec_dequeueOutputBuffer == nullptr) {
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      }
+      struct {
+        int32_t offset;
+        int32_t size;
+        int64_t presentation_time_us;
+        uint32_t flags;
+      } info{};
+      const int64_t result = api.codec_dequeueOutputBuffer(
+          it->second.host, &info, static_cast<int64_t>(cpu.ReadX(2)));
+      if (result >= 0 && info_ptr != 0) {
+        uint8_t raw[24] = {};
+        std::memcpy(raw, &info.offset, 4);
+        std::memcpy(raw + 4, &info.size, 4);
+        std::memcpy(raw + 8, &info.presentation_time_us, 8);
+        std::memcpy(raw + 16, &info.flags, 4);
+        address_space_.Write(info_ptr, raw, sizeof(raw));
+      }
+      return finish(set_result(static_cast<uint64_t>(result)));
+    }
+    if (name == "AMediaCodec_releaseOutputBuffer") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      if (it == GuestMediaCodecs().end() ||
+          api.codec_releaseOutputBuffer == nullptr) {
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      }
+      const int status = api.codec_releaseOutputBuffer(
+          it->second.host, cpu.ReadX(1), cpu.ReadX(2) != 0 ? 1u : 0u);
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
+    }
+    return finish(set_result(0));
   }
   // 图形/Windowing 平台符号：当前 nativevm 未桥接 GPU 上下文，统一
   // 以失败/空结果返回，让上层（例如 PAG 的 EGL 初始化）走无 GPU 降级路径。

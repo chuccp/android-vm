@@ -68,6 +68,7 @@
 #include "diagnostics/progress_log.h"
 #include "framework/lifecycle_driver.h"
 #include "framework/render.h"
+#include "framework/view_root_runtime.h"
 #include "framework/ui_dispatcher.h"
 #include "guest_jni/jni_env.h"
 #include "memory/heap.h"
@@ -4433,8 +4434,15 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           const auto diag_touch_t0 = std::chrono::steady_clock::now();
           for (const dexvm::session::TouchEvent& touch : touch_events) {
             const auto diag_ev_t0 = std::chrono::steady_clock::now();
-            std::string status =
-                dexvm::bridge::DispatchGuestTouchEvent(&s, content, touch);
+            // AOSP：输入事件按窗口焦点投递（Dialog/Popup 获得焦点时不由底层
+          // Activity 根接收），无焦点窗口回退到会话内容根。
+          dexvm::runtime::VObject* touch_target = content;
+          if (dexvm::runtime::VObject* focused =
+                  dexvm::framework::WindowManagerFor(s).FocusedRoot()) {
+            touch_target = focused;
+          }
+          std::string status =
+              dexvm::bridge::DispatchGuestTouchEvent(&s, touch_target, touch);
             {
               const long long ev_ms =
                   (long long)std::chrono::duration_cast<std::chrono::milliseconds>(

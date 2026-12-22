@@ -3137,7 +3137,7 @@ bool ReifyAnnoValue(VMState &state, dex::DexFile *dex, const DexAnnoVal &v,
     return *out != nullptr;
   }
   case DexAnnoVal::K::kMethod: {
-    VMethod *m = state.linker->ResolveMethod(dex, v.idx);
+    VMethod *m = state.linker->ResolveMethod(dex, v.idx, &state);
     if (m == nullptr)
       return false;
     *out = MakeMethodMirror(state, m);

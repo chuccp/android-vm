@@ -11,6 +11,11 @@ import android.content.VmClassLoader;
  */
 public class LoadedApk {
     public ClassLoader mClassLoader;
+    // AOSP LoadedApk 核心字段：顶层 Application 与包信息（加固壳会经 JNI
+    // 在 ContextImpl.mPackageInfo 上替换 mApplication 来切换真实 Application）
+    public Application mApplication;
+    public android.content.pm.ApplicationInfo mApplicationInfo;
+    public String mPackageName;
 
     public LoadedApk() {
         mClassLoader = VmClassLoader.get();

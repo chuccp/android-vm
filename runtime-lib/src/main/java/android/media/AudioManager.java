@@ -42,6 +42,30 @@ public class AudioManager {
 
     private int mMusicVolume = 8;
     private int mRingerMode = RINGER_MODE_NORMAL;
+    private static final java.util.concurrent.atomic.AtomicInteger sNextSessionId =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+
+    /** API 21+：分配新的音频会话 ID（AOSP 语义：返回 >0 的唯一 ID；本 VM 无真实音频会话，仅发号）。 */
+    public int generateAudioSessionId() {
+        return sNextSessionId.getAndIncrement();
+    }
+
+    /** API 1+：查询某流是否静音（本 VM 无真实音频流，仅维护 mute 状态位）。 */
+    private final java.util.HashMap<Integer, Boolean> mMuteStates = new java.util.HashMap<>();
+
+    public boolean isStreamMute(int streamType) {
+        Boolean b = mMuteStates.get(streamType);
+        return b != null && b;
+    }
+
+    /** API 28+：流最小音量（AOSP 语义：通常为 0）。 */
+    public void setStreamMute(int streamType, boolean mute) {
+        mMuteStates.put(streamType, mute);
+    }
+
+    public int getStreamMinVolume(int streamType) {
+        return 0;
+    }
 
     public int getStreamVolume(int streamType) {
         return streamType == STREAM_MUSIC ? mMusicVolume : 0;
@@ -60,6 +84,11 @@ public class AudioManager {
         mMusicVolume += direction == ADJUST_RAISE ? 1 : (direction == ADJUST_LOWER ? -1 : 0);
         if (mMusicVolume < 0) mMusicVolume = 0;
         if (mMusicVolume > 15) mMusicVolume = 15;
+    }
+
+    /** API 32+：返回空间音频控制器；本 VM 无空间音频硬件，形态对象恒可用但能力为 false。 */
+    public Spatializer getSpatializer() {
+        return new Spatializer();
     }
 
     public boolean isMusicActive() {

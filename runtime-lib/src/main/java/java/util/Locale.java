@@ -67,6 +67,59 @@ public final class Locale implements java.io.Serializable {
         return getDisplayCountry();
     }
 
+    private static final String[] ISO_LANGUAGES = {
+        "aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az",
+        "ba", "be", "bg", "bh", "bi", "bm", "bn", "bo", "br", "bs", "ca", "ce",
+        "ch", "co", "cr", "cs", "cu", "cv", "cy", "da", "de", "dv", "dz", "ee",
+        "el", "en", "eo", "es", "et", "eu", "fa", "ff", "fi", "fj", "fo", "fr",
+        "fy", "ga", "gd", "gl", "gn", "gu", "gv", "ha", "he", "hi", "ho", "hr",
+        "ht", "hu", "hy", "hz", "ia", "id", "ie", "ig", "ii", "ik", "in", "io",
+        "is", "it", "iu", "iw", "ja", "ji", "jv", "jw", "ka", "kg", "ki", "kj",
+        "kk", "kl", "km", "kn", "ko", "kr", "ks", "ku", "kv", "kw", "ky", "la",
+        "lb", "lg", "li", "ln", "lo", "lt", "lu", "lv", "mg", "mh", "mi", "mk",
+        "ml", "mn", "mo", "mr", "ms", "mt", "my", "na", "nb", "nd", "ne", "ng",
+        "nl", "nn", "no", "nr", "nv", "ny", "oc", "oj", "om", "or", "os", "pa",
+        "pi", "pl", "ps", "pt", "qu", "rm", "rn", "ro", "ru", "rw", "sa", "sc",
+        "sd", "se", "sg", "sh", "si", "sk", "sl", "sm", "sn", "so", "sq", "sr",
+        "ss", "st", "su", "sv", "sw", "ta", "te", "tg", "th", "ti", "tk", "tl",
+        "tn", "to", "tr", "ts", "tt", "tw", "ty", "ug", "uk", "ur", "uz", "ve",
+        "vi", "vo", "wa", "wo", "xh", "yi", "yo", "za", "zh", "zu"
+    };
+
+    private static final String[] ISO_COUNTRIES = {
+        "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT",
+        "AU", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI",
+        "BJ", "BL", "BM", "BN", "BO", "BQ", "BR", "BS", "BT", "BV", "BW", "BY",
+        "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN",
+        "CO", "CR", "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM",
+        "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "FI", "FJ", "FK",
+        "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI", "GL",
+        "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK", "HM",
+        "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR",
+        "IS", "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM", "KN",
+        "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK", "LR", "LS",
+        "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH", "MK",
+        "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV", "MW",
+        "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP",
+        "NR", "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL", "PM",
+        "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU", "RW",
+        "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL", "SM",
+        "SN", "SO", "SR", "SS", "ST", "SV", "SX", "SY", "SZ", "TC", "TD", "TF",
+        "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TR", "TT", "TV", "TW",
+        "TZ", "UA", "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI",
+        "VN", "VU", "WF", "WS", "YE", "YT", "ZA", "ZM", "ZW"
+    };
+
+    /** AOSP 同形：ISO 639 语言代码全集（返回副本，防调用方修改内部表）。 */
+    public static String[] getISOLanguages() {
+        return ISO_LANGUAGES.clone();
+    }
+
+    /** AOSP 同形：ISO 3166 国家/地区代码全集。 */
+    public static String[] getISOCountries() {
+        return ISO_COUNTRIES.clone();
+    }
+
     public static Locale getDefault() {
         if (defaultOverridden) return defaultLocale;
         Locale host = hostLocale();
@@ -122,6 +175,57 @@ public final class Locale implements java.io.Serializable {
             variant = remaining.toString();
         }
         return new Locale(language, country, variant);
+    }
+
+    private static final String[][] ISO3_LANG = {
+        {"en", "eng"}, {"zh", "zho"}, {"fr", "fra"}, {"de", "deu"}, {"es", "spa"},
+        {"ja", "jpn"}, {"ko", "kor"}, {"ru", "rus"}, {"it", "ita"}, {"pt", "por"},
+        {"ar", "ara"}, {"hi", "hin"}, {"th", "tha"}, {"vi", "vie"}, {"id", "ind"},
+        {"ms", "msa"}, {"nl", "nld"}, {"sv", "swe"}, {"no", "nor"}, {"da", "dan"},
+        {"fi", "fin"}, {"pl", "pol"}, {"tr", "tur"}, {"uk", "ukr"}, {"cs", "ces"},
+        {"sk", "slk"}, {"hu", "hun"}, {"ro", "ron"}, {"el", "ell"}, {"he", "heb"},
+        {"iw", "heb"}, {"in", "ind"}, {"ji", "yid"}, {"fa", "fas"}, {"ur", "urd"},
+        {"bn", "ben"}, {"ta", "tam"}, {"te", "tel"}, {"mr", "mar"}, {"gu", "guj"},
+        {"kn", "kan"}, {"ml", "mal"}, {"pa", "pan"}, {"my", "mya"}, {"km", "khm"},
+        {"lo", "lao"}, {"sr", "srp"}, {"hr", "hrv"}, {"bg", "bul"}, {"lt", "lit"},
+        {"lv", "lav"}, {"et", "est"}, {"sl", "slv"}, {"ca", "cat"}, {"eu", "eus"},
+        {"gl", "glg"}, {"af", "afr"}, {"sw", "swa"}, {"am", "amh"}, {"zu", "zul"},
+        {"und", "und"}
+    };
+
+    private static final String[][] ISO3_CTRY = {
+        {"CN", "CHN"}, {"TW", "TWN"}, {"HK", "HKG"}, {"MO", "MAC"}, {"US", "USA"},
+        {"GB", "GBR"}, {"JP", "JPN"}, {"KR", "KOR"}, {"DE", "DEU"}, {"FR", "FRA"},
+        {"IT", "ITA"}, {"ES", "ESP"}, {"RU", "RUS"}, {"CA", "CAN"}, {"AU", "AUS"},
+        {"IN", "IND"}, {"BR", "BRA"}, {"MX", "MEX"}, {"SG", "SGP"}, {"MY", "MYS"},
+        {"TH", "THA"}, {"VN", "VNM"}, {"ID", "IDN"}, {"PH", "PHL"}, {"NL", "NLD"},
+        {"SE", "SWE"}, {"NO", "NOR"}, {"DK", "DNK"}, {"FI", "FIN"}, {"PL", "POL"},
+        {"TR", "TUR"}, {"UA", "UKR"}, {"CH", "CHE"}, {"AT", "AUT"}, {"BE", "BEL"},
+        {"IE", "IRL"}, {"PT", "PRT"}, {"GR", "GRC"}, {"IL", "ISR"}, {"AE", "ARE"},
+        {"SA", "SAU"}, {"ZA", "ZAF"}, {"NZ", "NZL"}, {"AR", "ARG"}, {"CL", "CHL"}
+    };
+
+    private static String lookup3(String[][] table, String code) {
+        for (int i = 0; i < table.length; i++) {
+            if (table[i][0].equals(code)) return table[i][1];
+        }
+        return null;
+    }
+
+    /** AOSP 同形：语言的 ISO 639-2/T 三字母代码。 */
+    public String getISO3Language() {
+        String v = lookup3(ISO3_LANG, language);
+        if (v != null) return v;
+        if (language.length() == 3) return language;
+        return language;
+    }
+
+    /** AOSP 同形：国家/地区的 ISO 3166-1 三字母代码。 */
+    public String getISO3Country() {
+        String v = lookup3(ISO3_CTRY, country);
+        if (v != null) return v;
+        if (country.length() == 3) return country;
+        return country;
     }
 
     public String getLanguage() {

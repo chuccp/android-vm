@@ -635,6 +635,9 @@ void InstallResourceSeam() {
       &apk::LookupResourceStyleCached,
       &apk::LookupResourceName,
       &apk::ReadAssetFile,
+      &apk::ListAssetDir,
+      &apk::OpenAssetFd,
+      &apk::OpenResourceFd,
   });
 }
 
@@ -925,6 +928,34 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
         state_.guest.initial_application = application_;
         VField* app_f = FindInstanceField(activity_thread_->klass, "mInitialApplication");
         if (app_f != nullptr) SetRefField(activity_thread_, app_f->offset, application_);
+        // AOSP：ContextImpl.mOuterContext 指向 Application（setOuterContext 语义）
+        if (base_context_ != nullptr) {
+          if (VField* outer_f = FindInstanceField(base_context_->klass, "mOuterContext")) {
+            SetRefField(base_context_, outer_f->offset,
+                        reinterpret_cast<ObjHeader*>(application_));
+          }
+        }
+        // AOSP ContextImpl.mPackageInfo(LoadedApk).mApplication 指向当前顶层 Application；
+        // 加固壳会在 onCreate 中经 JNI 将 mApplication 替换为真实 Application。
+        if (base_context_ != nullptr) {
+          VField* pkg_f = FindInstanceField(base_context_->klass, "mPackageInfo");
+          if (pkg_f != nullptr) {
+            VObject* lapk =
+                reinterpret_cast<VObject*>(GetRefField(base_context_, pkg_f->offset));
+            if (lapk != nullptr && lapk->klass != nullptr) {
+              if (VField* app_f2 = FindInstanceField(lapk->klass, "mApplication")) {
+                SetRefField(lapk, app_f2->offset, reinterpret_cast<ObjHeader*>(application_));
+              }
+              if (VField* name_f = FindInstanceField(lapk->klass, "mPackageName")) {
+                VString* pkg_name = AllocUtf8String(state_, config.package_name);
+                if (pkg_name != nullptr) {
+                  SetRefField(lapk, name_f->offset,
+                              reinterpret_cast<ObjHeader*>(pkg_name));
+                }
+              }
+            }
+          }
+        }
         return true;
       })) {
     return false;

@@ -4,10 +4,26 @@ import android.content.VmContext;
 import android.util.DisplayMetrics;
 import android.graphics.drawable.Drawable;
 import android.util.TypedValue;
+import android.os.ParcelFileDescriptor;
+import java.io.IOException;
 import java.io.InputStream;
 
 /** Guest resource surface with host-independent defaults. */
 public class Resources {
+    /** AOSP Resources.NotFoundException。 */
+    public static class NotFoundException extends RuntimeException {
+        public NotFoundException() {
+        }
+
+        public NotFoundException(String name) {
+            super(name);
+        }
+
+        public NotFoundException(String name, Exception cause) {
+            super(name, cause);
+        }
+    }
+
     // Field offsets 0/8 are populated by the native resource seam with the
     // active APK path and package name. Keep these first in the object layout.
     private String mApkPath;
@@ -81,6 +97,27 @@ public class Resources {
 
     public InputStream openRawResource(int id, TypedValue value) {
         return openRawResource(id);
+    }
+
+    public AssetFileDescriptor openRawResourceFd(int id) throws NotFoundException {
+        long[] info = VmResources.openRawFd(this, id);
+        if (info == null || info.length < 3) {
+            throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id));
+        }
+        try {
+            ParcelFileDescriptor pfd = ParcelFileDescriptor.fromFd((int) info[0]);
+            return new AssetFileDescriptor(pfd, info[1], info[2]);
+        } catch (IOException e) {
+            NotFoundException nf =
+                    new NotFoundException("Resource ID #0x" + Integer.toHexString(id));
+            nf.initCause(e);
+            throw nf;
+        }
+    }
+
+    public AssetFileDescriptor openRawResourceFd(int id, TypedValue value)
+            throws NotFoundException {
+        return openRawResourceFd(id);
     }
 
     public float getDimension(int id) {

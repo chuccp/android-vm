@@ -95,6 +95,13 @@ void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
     return;
   }
   __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s", desc, message.c_str());
+  if (std::string(desc).find("DiagnosticCoroutineContextException") != std::string::npos) {
+    DumpJavaStackForDiag("coroex");
+  }
+  if (std::string(desc) == "Ljava/lang/Throwable;" && message.empty()) {
+    static int bare_n = 0;
+    if (bare_n++ < 4) DumpJavaStackForDiag("barethrow");
+  }
   if (message == "Index 0 0" || message.find("inflate not implemented") != std::string::npos) {
     DumpJavaStackForDiag(message == "Index 0 0" ? "ioobe" : "inflate");
   }
@@ -103,6 +110,7 @@ void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
 }  // namespace
 
 void ThrowableCaptureStack(VMState& state, VObject* self);
+namespace { std::string ThrowableFrameLine(VObject* ste); }
 
 Value ThrowableInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n;
@@ -538,6 +546,40 @@ Value ThrowableAddSuppressed(VMState& state, VObject* self, const Value* args, s
   }
   std::memcpy(grown->data() + static_cast<size_t>(len) * 8, &ex, sizeof(ex));
   SetRefSlot(self, self->klass, "suppressedExceptions", grown);
+  if (self != nullptr && self->klass != nullptr &&
+      ex != nullptr && ex->klass != nullptr &&
+      ex->klass->descriptor.find("DiagnosticCoroutineContextException") !=
+          std::string::npos) {
+    __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "coroutine failed: %s",
+                        self->klass->descriptor.c_str());
+    VArray* arr = reinterpret_cast<VArray*>(GetRefSlot(self, self->klass, "stackTrace"));
+    for (int32_t i = 0; arr != nullptr && i < arr->length; i++) {
+      ObjHeader* ste = nullptr;
+      std::memcpy(&ste, arr->data() + static_cast<size_t>(i) * 8, sizeof(ste));
+      if (ste == nullptr) continue;
+      __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "%s",
+                          ThrowableFrameLine(reinterpret_cast<VObject*>(ste)).c_str());
+    }
+    VObject* msg = reinterpret_cast<VObject*>(
+        GetRefSlot(self, self->klass, "detailMessage"));
+    if (msg != nullptr && msg->klass != nullptr &&
+        msg->klass->descriptor == "Ljava/lang/String;") {
+      VString* vs = reinterpret_cast<VString*>(msg);
+      std::string text;
+      for (int i = 0; vs->length >= 0 && i < vs->length && text.size() < 240; ++i) {
+        uint16_t c = static_cast<uint16_t>(vs->chars()[i]);
+        text.push_back(c < 128 ? static_cast<char>(c) : '?');
+      }
+      __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "cause msg=%s",
+                          text.c_str());
+    }
+    VObject* cause = reinterpret_cast<VObject*>(
+        GetRefSlot(self, self->klass, "cause"));
+    if (cause != nullptr && cause->klass != nullptr) {
+      __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "cause class=%s",
+                          cause->klass->descriptor.c_str());
+    }
+  }
   return Value{};
 }
 

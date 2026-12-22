@@ -16,6 +16,17 @@ public class ValueAnimator extends Animator {
     public static final int RESTART = 1;
     public static final int REVERSE = 2;
     public static final int INFINITE = -1;
+    // AOSP ValueAnimator：全局动画开关（areAnimatorsEnabled API 26 公开；
+    // setAreAnimatorsEnabled 为 @hide，框架/应用经兼容包装调用）
+    private static volatile boolean sAnimatorsEnabled = true;
+
+    public static boolean areAnimatorsEnabled() {
+        return sAnimatorsEnabled;
+    }
+
+    public static void setAreAnimatorsEnabled(boolean enabled) {
+        sAnimatorsEnabled = enabled;
+    }
 
     private static final int VALUE_FLOAT = 0;
     private static final int VALUE_ARGB = 1;

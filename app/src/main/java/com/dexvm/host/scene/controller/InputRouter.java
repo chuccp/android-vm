@@ -58,6 +58,7 @@ public final class InputRouter {
     private VelocityTracker velocityTracker;
     private SceneNode scrollTarget;
     private boolean modalGesture;
+    private boolean modalRawGuest;
     private boolean overlayOutsideGesture;
     private int gestureHitObjectId;
     private boolean rawTouchCancelled;
@@ -124,6 +125,7 @@ public final class InputRouter {
         rawTouchCancelled = false;
         rawTouchSuppressed = false;
         rawGuestGesture = false;
+        modalRawGuest = false;
         drawerScrimTap = false;
         overlayOutsideGesture = false;
         hostRangeObjectId = 0;
@@ -240,6 +242,7 @@ public final class InputRouter {
         int action = event.getActionMasked();
         if (action != MotionEvent.ACTION_DOWN
                 && gestureHitObjectId != 0 && !rawTouchCancelled
+                && !rawGuestGesture
                 && store.node(gestureHitObjectId) == null) {
             rawTouchCancelled = true;
             pressedHostClickObjectId = 0;
@@ -450,6 +453,7 @@ public final class InputRouter {
             pressedNavObjectId = 0;
             rawTouchSuppressed = false;
             rawGuestGesture = false;
+            modalRawGuest = false;
             drawerScrimTap = false;
             hostRangeObjectId = 0;
             hostRangeIsRating = false;
@@ -575,8 +579,11 @@ public final class InputRouter {
                 }
                 return true;
             }
+            // 模态弹层内命中的是普通 guest 内容（Compose/自定义绘制，无宿主可消费的
+// 语义控件）时，原始触摸仍必须下发给 guest，由 guest 自己做命中测试。
+            modalRawGuest = modalGesture && !rawTouchSuppressed && pressedHostClickObjectId == 0;
             rawGuestGesture =
-                    !rawTouchSuppressed && !modalGesture && !drawerScrimTap;
+                    !rawTouchSuppressed && (!modalGesture || modalRawGuest) && !drawerScrimTap;
             android.util.Log.i("DexVmInDbg", "DOWN end rawGuest=" + rawGuestGesture
                     + " suppressed=" + rawTouchSuppressed + " modal=" + modalGesture
                     + " drawerScrim=" + drawerScrimTap + " hit=" + gestureHitObjectId
@@ -682,6 +689,7 @@ public final class InputRouter {
             scrollTarget = null;
             rawTouchSuppressed = false;
             rawGuestGesture = false;
+            modalRawGuest = false;
             drawerScrimTap = false;
         }
         host.performClick();
@@ -956,7 +964,7 @@ public final class InputRouter {
     }
 
     private void dispatchRawTouch(MotionEvent event) {
-        if (modalGesture || event == null) return;
+        if ((modalGesture && !modalRawGuest) || event == null) return;
         int count = Math.min(16, event.getPointerCount());
         float[] xs = new float[count];
         float[] ys = new float[count];
@@ -976,7 +984,7 @@ public final class InputRouter {
     }
 
     private void dispatchRawTouchCancel(MotionEvent source) {
-        if (modalGesture || source == null) return;
+        if ((modalGesture && !modalRawGuest) || source == null) return;
         MotionEvent cancel = MotionEvent.obtain(source);
         try {
             cancel.setAction(MotionEvent.ACTION_CANCEL);

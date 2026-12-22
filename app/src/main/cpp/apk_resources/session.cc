@@ -1449,6 +1449,185 @@ bool ReadAssetFile(const std::string& apk_path, const std::string& name,
   return true;
 }
 
+// AOSP AssetManager.list(path)：列出 APK zip 中 assets/<path>/ 下的直接子项
+// （文件与子目录名，去重、不含更深层级）。APK 里资产路径固定以 "assets/" 为根；
+// path 为空 = assets 根。目录不存在/无子项时 out 为空（AssetManager 侧返回空数组）。
+bool ListAssetDir(const std::string& apk_path, const std::string& path,
+                  std::vector<std::string>* out, std::string* error) {
+  if (out == nullptr) return false;
+  out->clear();
+  std::shared_ptr<const ZipBytes> zip_holder = LoadZipBytes(apk_path, error);
+  if (!zip_holder) return false;
+  const ZipView zip{zip_holder->data, zip_holder->size};
+  if (zip.size() < 22) {
+    if (error != nullptr) *error = "zip too small";
+    return false;
+  }
+  size_t eocd = 0;
+  bool found = false;
+  size_t scan_start = zip.size() >= 65557 ? zip.size() - 65557 : 0;
+  for (size_t i = zip.size() - 22 + 1; i-- > scan_start;) {
+    if (Rd32(zip.data() + i) == kZipSigEocd) {
+      eocd = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    if (error != nullptr) *error = "zip EOCD not found";
+    return false;
+  }
+  uint16_t entry_count = Rd16(zip.data() + eocd + 10);
+  uint32_t cd_off = Rd32(zip.data() + eocd + 16);
+  std::string rel = path;
+  while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+  while (!rel.empty() && rel.back() == '/') rel.pop_back();
+  std::string prefix = "assets/";
+  if (!rel.empty()) prefix += rel + "/";
+  size_t p = cd_off;
+  for (uint16_t i = 0; i < entry_count; i++) {
+    if (p + 46 > zip.size() || Rd32(zip.data() + p) != kZipSigCentral) {
+      if (error != nullptr) *error = "bad central directory";
+      return false;
+    }
+    uint16_t name_len = Rd16(zip.data() + p + 28);
+    uint16_t extra_len = Rd16(zip.data() + p + 30);
+    uint16_t comment_len = Rd16(zip.data() + p + 32);
+    if (p + 46 + name_len > zip.size()) {
+      if (error != nullptr) *error = "bad central directory name";
+      return false;
+    }
+    std::string entry_name(reinterpret_cast<const char*>(zip.data() + p + 46), name_len);
+    p += 46 + name_len + extra_len + comment_len;
+    if (entry_name.size() <= prefix.size() ||
+        entry_name.compare(0, prefix.size(), prefix) != 0) {
+      continue;
+    }
+    std::string rest = entry_name.substr(prefix.size());
+    size_t slash = rest.find('/');
+    std::string child = slash == std::string::npos ? rest : rest.substr(0, slash);
+    if (child.empty() || child == "." || child == "..") continue;
+    if (std::find(out->begin(), out->end(), child) == out->end()) {
+      out->push_back(std::move(child));
+    }
+  }
+  return true;
+}
+
+namespace {
+bool OpenZipEntryFd(const std::string& apk_path, const std::string& entry_name, int* fd,
+                    long long* start_offset, long long* length, std::string* error) {
+  if (fd == nullptr || start_offset == nullptr || length == nullptr) return false;
+  auto LocalRd16 = [](const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+  };
+  auto LocalRd32 = [](const uint8_t* p) {
+    return static_cast<uint32_t>(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+  };
+  constexpr uint32_t kEocdSig = 0x06054b50;
+  constexpr uint32_t kCentralSig = 0x02014b50;
+  constexpr uint32_t kLocalSig = 0x04034b50;
+  *fd = -1;
+  FILE* f = std::fopen(apk_path.c_str(), "rb");
+  if (f == nullptr) {
+    if (error != nullptr) *error = "cannot open apk: " + apk_path;
+    return false;
+  }
+  auto fail = [&](const std::string& msg) {
+    std::fclose(f);
+    if (error != nullptr) *error = msg;
+    return false;
+  };
+  std::fseek(f, 0, SEEK_END);
+  long fsize = std::ftell(f);
+  if (fsize < 22) return fail("apk too small");
+  size_t tail = static_cast<size_t>(fsize) >= 65557 ? 65557 : static_cast<size_t>(fsize);
+  std::fseek(f, fsize - static_cast<long>(tail), SEEK_SET);
+  std::vector<uint8_t> buf(tail);
+  if (std::fread(buf.data(), 1, tail, f) != tail) return fail("tail read failed");
+  size_t eocd = std::string::npos;
+  for (size_t i = tail - 22 + 1; i-- > 0;) {
+    if (LocalRd32(buf.data() + i) == kEocdSig) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd == std::string::npos) return fail("zip EOCD not found");
+  uint16_t entry_count = LocalRd16(buf.data() + eocd + 10);
+  uint32_t cd_off = LocalRd32(buf.data() + eocd + 16);
+  std::vector<uint8_t> cd;
+  // central directory 一般远小于文件；按需读整个 cd 区（到 EOCD 或末尾）。
+  std::fseek(f, static_cast<long>(cd_off), SEEK_SET);
+  long cd_size = std::ftell(f) >= 0 ? (fsize - static_cast<long>(cd_off)) : 0;
+  if (cd_size <= 0 || cd_size > 64 * 1024 * 1024) return fail("bad central directory offset");
+  cd.resize(static_cast<size_t>(cd_size));
+  if (std::fread(&cd[0], 1, cd.size(), f) != cd.size()) return fail("central directory read failed");
+  size_t p = 0;
+  for (uint16_t i = 0; i < entry_count; i++) {
+    if (p + 46 > cd.size() || LocalRd32(cd.data() + p) != kCentralSig) {
+      return fail("bad central directory");
+    }
+    uint16_t method = LocalRd16(cd.data() + p + 10);
+    uint32_t compressed_size = LocalRd32(cd.data() + p + 20);
+    uint32_t uncompressed_size = LocalRd32(cd.data() + p + 24);
+    uint16_t name_len = LocalRd16(cd.data() + p + 28);
+    uint16_t extra_len = LocalRd16(cd.data() + p + 30);
+    uint16_t comment_len = LocalRd16(cd.data() + p + 32);
+    uint32_t local_off = LocalRd32(cd.data() + p + 42);
+    if (p + 46 + name_len > cd.size()) return fail("bad central directory name");
+    std::string ename(reinterpret_cast<const char*>(cd.data() + p + 46), name_len);
+    p += 46 + name_len + extra_len + comment_len;
+    if (ename != entry_name) continue;
+    if (method != 0) return fail("asset is compressed: " + entry_name);
+    uint8_t lh[30];
+    std::fseek(f, static_cast<long>(local_off), SEEK_SET);
+    if (std::fread(lh, 1, 30, f) != 30) return fail("local header read failed");
+    if (LocalRd32(lh) != kLocalSig) return fail("bad local header");
+    uint16_t lname = LocalRd16(lh + 26);
+    uint16_t lextra = LocalRd16(lh + 28);
+    long long data_off = static_cast<long long>(local_off) + 30 + lname + lextra;
+    if (data_off + compressed_size > fsize) return fail("entry data out of range");
+    std::fclose(f);
+    int hostfd = ::open(apk_path.c_str(), O_RDONLY);
+#ifdef O_CLOEXEC
+    if (hostfd >= 0) ::fcntl(hostfd, F_SETFD, FD_CLOEXEC);
+#endif
+    if (hostfd < 0) {
+      if (error != nullptr) *error = "open apk fd failed";
+      return false;
+    }
+    *fd = hostfd;
+    *start_offset = data_off;
+    *length = compressed_size != 0 ? compressed_size : uncompressed_size;
+    return true;
+  }
+  return fail("entry not found: " + entry_name);
+}
+}  // namespace
+
+bool OpenAssetFd(const std::string& apk_path, const std::string& name, int* fd,
+                 long long* start_offset, long long* length, std::string* error) {
+  std::string rel = name;
+  while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+  return OpenZipEntryFd(apk_path, "assets/" + rel, fd, start_offset, length, error);
+}
+
+bool OpenResourceFd(const std::string& apk_path, uint32_t res_id, int* fd,
+                    long long* start_offset, long long* length, std::string* error) {
+  std::string entry;
+  std::vector<uint8_t> bytes;
+  std::string err;
+  if (!ReadResourceFile(apk_path, res_id, &entry, &bytes, &err)) {
+    if (error != nullptr) *error = err;
+    return false;
+  }
+  if (entry.empty()) {
+    if (error != nullptr) *error = "empty resource entry path";
+    return false;
+  }
+  return OpenZipEntryFd(apk_path, entry, fd, start_offset, length, error);
+}
+
 bool ReadApkSigningCertificate(const std::string& apk_path, std::vector<uint8_t>* cert,
                                std::string* error) {
   if (cert == nullptr) return false;

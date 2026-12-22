@@ -306,6 +306,58 @@ public class Layout {
         return 0;
     }
 
+    /** 首行上方额外内边距（AOSP includePad 语义；本行模型 ascent 与行顶齐平，故为 0）。 */
+    public int getTopPadding() {
+        return 0;
+    }
+
+    /** 末行下方额外内边距（AOSP includePad 语义）。 */
+    public int getBottomPadding() {
+        return 0;
+    }
+
+    public float getSpacingAdd() {
+        return this.mSpacingAdd;
+    }
+
+    public float getSpacingMultiplier() {
+        return this.mSpacingMult;
+    }
+
+    public Alignment getAlignment() {
+        return this.mAlignment;
+    }
+
+    public Alignment getParagraphAlignment(int line) {
+        return this.mAlignment;
+    }
+
+    public void getSelectionPath(int start, int end, Path dest) {
+        if (dest == null) return;
+        dest.reset();
+        if (end <= start) return;
+        int len = this.mText.length();
+        if (start < 0) start = 0;
+        if (end > len) end = len;
+        if (end <= start) return;
+        int firstLine = getLineForOffset(start);
+        int lastLine = getLineForOffset(end - 1);
+        for (int line = firstLine; line <= lastLine; line++) {
+            int ls = getLineStart(line);
+            int le = getLineEnd(line);
+            int s = Math.max(start, ls);
+            int e = Math.min(end, le);
+            float x1 = getPrimaryHorizontal(s);
+            float x2 = getPrimaryHorizontal(e);
+            float top = getLineTop(line);
+            float bottom = getLineBottom(line);
+            if (e == end && lastLine > line || end == le) {
+                // selection rectangle for full line segment
+            }
+            dest.addRect(Math.min(x1, x2), top, Math.max(x1, x2), bottom, Path.Direction.CW);
+        }
+    }
+
     public int getEllipsisStart(int line) {
         return -1;
     }

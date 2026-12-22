@@ -24,6 +24,8 @@
 #include <vector>
 
 #if defined(__ANDROID__)
+#include <android/bitmap.h>
+#include <android/imagedecoder.h>
 #include <android/log.h>
 #endif
 
@@ -33,6 +35,7 @@
 #include "core/framework_builtins.h"
 #include "core/framework_dialog.h"
 #include "core/guest_metrics.h"
+#include "core/execution_context.h"
 #include "core/intrinsic.h"
 #include "core/view_diag.h"
 #include "core/skia_path_worker.h"
@@ -615,6 +618,35 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
   bool muted_ = false;
 };
 
+// 平台/AndroidX 标准控件由宿主按属性与资源物化（文本/图片/进度等），
+// 其覆写的 onDraw/dispatchDraw 不再进入 guest 显示列表，避免双重绘制。
+// 注意这里不是“跳过所有 androidx”：Compose 之类的自绘容器没有可物化的
+// 宿主语义，必须走 guest Canvas 显示列表，否则整块内容不可见。
+bool PlatformClassHostMaterialized(const std::string& desc) {
+  if (desc.rfind("Landroid/", 0) != 0 && desc.rfind("Landroidx/", 0) != 0 &&
+      desc.rfind("Landroid/support/", 0) != 0) {
+    return false;  // app-owned class：始终由 guest 自绘
+  }
+  static const char* const kWidgetSuffixes[] = {
+      "TextView;", "ImageView;", "Button;", "EditText;",
+      "AutoCompleteTextView;", "SearchView;", "Toolbar;", "CheckBox;",
+      "RadioButton;", "Switch;", "SwitchCompat;", "ToggleButton;",
+      "CheckedTextView;", "SeekBar;", "ProgressBar;", "RatingBar;",
+      "NumberPicker;", "DatePicker;", "TimePicker;", "CalendarView;",
+      "RecyclerView;", "ListView;", "GridView;", "ExpandableListView;",
+      "ViewPager;", "ViewPager2;", "Spinner;", "StackView;",
+      "WebView;", "SurfaceView;", "TextureView;", "VideoView;",
+  };
+  for (const char* suffix : kWidgetSuffixes) {
+    const size_t n = std::strlen(suffix);
+    if (desc.size() >= n &&
+        desc.compare(desc.size() - n, n, suffix) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // app-owned ViewGroup 覆写 dispatchDraw：其自绘（在 super.dispatchDraw 子树
 // 之后/之前）属于该 View 的绘制内容，AOSP 语义下与子树一起构成 View 输出。
 bool GuestViewOwnsCanvasDispatchDrawUncached(VObject* view) {
@@ -627,15 +659,13 @@ bool GuestViewOwnsCanvasDispatchDrawUncached(VObject* view) {
     }
     for (const VMethod& method : k->virtual_methods) {
       if (method.name == "dispatchDraw" && method.param_types == params) {
-        return desc.rfind("Landroid/", 0) != 0 &&
-               desc.rfind("Landroidx/", 0) != 0;
+        return !PlatformClassHostMaterialized(desc);
       }
     }
     for (const VMethod& method : k->direct_methods) {
       if (!method.IsStatic() && method.name == "dispatchDraw" &&
           method.param_types == params) {
-        return desc.rfind("Landroid/", 0) != 0 &&
-               desc.rfind("Landroidx/", 0) != 0;
+        return !PlatformClassHostMaterialized(desc);
       }
     }
   }
@@ -685,8 +715,7 @@ bool GuestViewOwnsCanvasDrawUncached(VObject* view) {
           return FindInstanceField(view->klass, "mDrawable") != nullptr &&
                  GetRefField(view, FindInstanceField(view->klass, "mDrawable")->offset) != nullptr;
         }
-        return desc.rfind("Landroid/", 0) != 0
-            && desc.rfind("Landroidx/", 0) != 0;
+        return !PlatformClassHostMaterialized(desc);
       }
     }
     for (const VMethod& method : k->direct_methods) {
@@ -696,8 +725,7 @@ bool GuestViewOwnsCanvasDrawUncached(VObject* view) {
           VField* df = FindInstanceField(view->klass, "mDrawable");
           return df != nullptr && GetRefField(view, df->offset) != nullptr;
         }
-        return desc.rfind("Landroid/", 0) != 0
-            && desc.rfind("Landroidx/", 0) != 0;
+        return !PlatformClassHostMaterialized(desc);
       }
     }
   }
@@ -1728,8 +1756,8 @@ Value CanvasTranslate(VMState& state, VObject* self, const Value* args, size_t n
     return Value{};
   }
   if (n >= 2) {
-    cx->Translate(static_cast<int32_t>(std::lround(args[0].f)),
-                  static_cast<int32_t>(std::lround(args[1].f)));
+    // AOSP translate(float,float) 保留浮点平移（Compose 等按亚像素坐标布局）。
+    cx->TranslateF(args[0].f, args[1].f);
   }
   return Value{};
 }
@@ -2161,6 +2189,88 @@ void CopyBitmapEncodedBytes(VObject* target, VObject* source) {
   }
 }
 
+// 资源侧位图（Resources.getDrawable / 头解）在 VM 内只挂 mEncodedBytes，
+// 一旦被 Canvas 像素级消费（drawBitmap / Canvas(Bitmap) / setBitmap），按 AOSP
+// 语义此刻位图必须可绘制：惰性解码并回填 mBuffer（ARGB int[]）。
+bool EnsureBitmapPixels(VMState& state, VObject* bmp) {
+  if (bmp == nullptr || bmp->klass == nullptr) return false;
+  VField* pf = FindInstanceField(bmp->klass, "mBuffer");
+  if (pf == nullptr) return false;
+  if (GetRefField(bmp, pf->offset) != nullptr) return true;
+  VArray* enc = BitmapEncodedBytes(bmp);
+  if (enc == nullptr || enc->length <= 0 || enc->length > (64 << 20)) return false;
+  if (state.linker == nullptr) return false;
+  std::vector<int32_t> argb;
+  int32_t decoded_w = 0;
+  int32_t decoded_h = 0;
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(enc->data());
+  const size_t size = static_cast<size_t>(enc->length);
+#if defined(__ANDROID__)
+  AImageDecoder* decoder = nullptr;
+  if (AImageDecoder_createFromBuffer(data, size, &decoder) == 0 && decoder != nullptr) {
+    AImageDecoder_setUnpremultipliedRequired(decoder, true);
+    const AImageDecoderHeaderInfo* header = AImageDecoder_getHeaderInfo(decoder);
+    const int32_t width = header != nullptr ? AImageDecoderHeaderInfo_getWidth(header) : 0;
+    const int32_t height = header != nullptr ? AImageDecoderHeaderInfo_getHeight(header) : 0;
+    if (width > 0 && height > 0 &&
+        static_cast<int64_t>(width) * height <= 16'777'216 &&
+        AImageDecoder_setAndroidBitmapFormat(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) == 0) {
+      const size_t stride = AImageDecoder_getMinimumStride(decoder);
+      if (stride >= static_cast<size_t>(width) * 4) {
+        std::vector<uint8_t> rgba(stride * static_cast<size_t>(height));
+        if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) == 0) {
+          argb.resize(static_cast<size_t>(width) * height);
+          for (int32_t y = 0; y < height; ++y) {
+            const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
+            for (int32_t x = 0; x < width; ++x) {
+              const uint8_t* px = row + static_cast<size_t>(x) * 4;
+              argb[static_cast<size_t>(y) * width + x] =
+                  (static_cast<int32_t>(px[3]) << 24) |
+                  (static_cast<int32_t>(px[0]) << 16) |
+                  (static_cast<int32_t>(px[1]) << 8) |
+                  static_cast<int32_t>(px[2]);
+            }
+          }
+          decoded_w = width;
+          decoded_h = height;
+        }
+      }
+    }
+    AImageDecoder_delete(decoder);
+  }
+#endif
+  if (argb.empty()) {
+    int hw = 0;
+    int hh = 0;
+    std::vector<int32_t> host;
+    if (!dexvm::runtime::RequestHostImageDecode(std::vector<uint8_t>(data, data + size), 1, false,
+                                &hw, &hh, &host) || host.empty() || hw <= 0 || hh <= 0) {
+      return false;
+    }
+    argb.swap(host);
+    decoded_w = hw;
+    decoded_h = hh;
+  }
+  if (argb.empty() || decoded_w <= 0 || decoded_h <= 0) return false;
+  static std::atomic<int> ensure_diag{0};
+  int ediag = ensure_diag.fetch_add(1);
+  if (ediag < 30) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBind", "ensurePixels#%d %dx%d tid=%d", ediag, decoded_w, decoded_h, (int)(size_t)pthread_self());
+  }
+  VClass* int_arr = state.linker->FindClass("[I");
+  if (int_arr == nullptr) { state.ClearException(); return false; }
+  VArray* pixels = state.linker->AllocArray(int_arr, static_cast<int32_t>(argb.size()));
+  if (pixels == nullptr) { state.ClearException(); return false; }
+  for (size_t i = 0; i < argb.size(); ++i) {
+    pixels->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(argb[i]));
+  }
+  ObjHeader* ref = reinterpret_cast<ObjHeader*>(pixels);
+  std::memcpy(bmp->field_data() + pf->offset, &ref, sizeof(ref));
+  if (VField* wf = FindInstanceField(bmp->klass, "mWidth")) SetIField(bmp, wf->offset, decoded_w);
+  if (VField* hf = FindInstanceField(bmp->klass, "mHeight")) SetIField(bmp, hf->offset, decoded_h);
+  return true;
+}
+
 // Rect/RectF 字段读取
 bool RectReadI(VObject* ro, int32_t out[4]) {
   static const char* kNames[4] = {"left", "top", "right", "bottom"};
@@ -2204,9 +2314,11 @@ Value CanvasCtorBitmap(VMState& state, VObject* self, const Value* args, size_t 
     int32_t w = 0;
     int32_t h = 0;
     const int32_t* buf = nullptr;
-    if (BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) && buf != nullptr) {
+    VObject* bmp = reinterpret_cast<VObject*>(args[0].ref);
+    EnsureBitmapPixels(state, bmp);
+    if (BitmapRead(bmp, &w, &h, &buf) && buf != nullptr) {
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
-      cx->SetBitmapOwner(reinterpret_cast<VObject*>(args[0].ref));
+      cx->SetBitmapOwner(bmp);
     }
   }
   VField* f = FindInstanceField(self->klass, "mNativePtr");
@@ -2225,11 +2337,422 @@ Value CanvasSetBitmap(VMState& state, VObject* self, const Value* args, size_t n
     int32_t w = 0;
     int32_t h = 0;
     const int32_t* buf = nullptr;
-    if (BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) && buf != nullptr) {
+    VObject* bmp = reinterpret_cast<VObject*>(args[0].ref);
+    EnsureBitmapPixels(state, bmp);
+    if (BitmapRead(bmp, &w, &h, &buf) && buf != nullptr) {
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
-      cx->SetBitmapOwner(reinterpret_cast<VObject*>(args[0].ref));
+      cx->SetBitmapOwner(bmp);
     }
   }
+  return Value{};
+}
+
+// ---- RenderNode / RecordingCanvas（AOSP 显示列表语义）----
+struct GuestRenderNode {
+  dexvm::render::DrawCommandRecorder recorder;
+  Canvas* recording_canvas = nullptr;
+  int32_t rec_w = -1;
+  int32_t rec_h = -1;
+  bool has_display_list = false;
+  // Java 侧属性快照：由 RenderNode 的 nativeSyncState() 在 setter 后同步。
+  // 嵌套显示列表只保存 GuestRenderNode*，回放时读取这里的最新值，
+  // 保证父层未重录时子层 alpha/transform/clip 仍实时生效。
+  int32_t left = 0;
+  int32_t top = 0;
+  int32_t right = 0;
+  int32_t bottom = 0;
+  float alpha = 1.0f;
+  float tx = 0.0f;
+  float ty = 0.0f;
+  float sx = 1.0f;
+  float sy = 1.0f;
+  float rz = 0.0f;
+  float px = 0.0f;
+  float py = 0.0f;
+  bool pivot_set = false;
+  bool clip_to_bounds = false;
+  bool clip_set = false;
+  int32_t clip_l = 0;
+  int32_t clip_t = 0;
+  int32_t clip_r = 0;
+  int32_t clip_b = 0;
+};
+
+static std::atomic<int> g_cd_rect{0}, g_cd_rr{0}, g_cd_text{0}, g_cd_bmp{0}, g_cd_total{0};
+GuestRenderNode* UnwrapRenderNode(VObject* obj) {
+  if (obj == nullptr || obj->klass == nullptr) return nullptr;
+  VField* f = FindInstanceField(obj->klass, "mNativePtr");
+  if (f == nullptr) return nullptr;
+  return reinterpret_cast<GuestRenderNode*>(GetLField(obj, f->offset));
+}
+
+VObject* WrapCanvasWithDesc(VMState& state, const char* desc, Canvas* native) {
+  if (native == nullptr) return nullptr;
+  VClass* k = state.linker->FindClass(desc);
+  if (k == nullptr) return nullptr;
+  VField* slot = FindInstanceField(k, "mNativePtr");
+  if (slot == nullptr) return nullptr;
+  VObject* o = state.linker->AllocObject(k);
+  if (o == nullptr) return nullptr;
+  SetLField(o, slot->offset, reinterpret_cast<int64_t>(native));
+  return o;
+}
+
+int32_t RenderNodeFieldI(VObject* obj, const char* name, int32_t def) {
+  VField* f = FindInstanceField(obj->klass, name);
+  return f != nullptr ? GetIField(obj, f->offset) : def;
+}
+
+float RenderNodeFieldF(VObject* obj, const char* name, float def) {
+  VField* f = FindInstanceField(obj->klass, name);
+  return f != nullptr ? GetFField(obj, f->offset) : def;
+}
+
+bool RenderNodeFieldZ(VObject* obj, const char* name, bool def) {
+  VField* f = FindInstanceField(obj->klass, name);
+  return f != nullptr ? GetIField(obj, f->offset) != 0 : def;
+}
+
+// Java RenderNode 属性 -> GuestRenderNode 原生快照（setter 后由 nativeSyncState 调用）。
+void SyncRenderNodeFields(VObject* node, GuestRenderNode* rn) {
+  if (node == nullptr || rn == nullptr || node->klass == nullptr) return;
+  rn->left = RenderNodeFieldI(node, "mLeft", 0);
+  rn->top = RenderNodeFieldI(node, "mTop", 0);
+  rn->right = RenderNodeFieldI(node, "mRight", 0);
+  rn->bottom = RenderNodeFieldI(node, "mBottom", 0);
+  rn->alpha = RenderNodeFieldF(node, "mAlpha", 1.0f);
+  rn->tx = RenderNodeFieldF(node, "mTranslationX", 0.0f);
+  rn->ty = RenderNodeFieldF(node, "mTranslationY", 0.0f);
+  rn->sx = RenderNodeFieldF(node, "mScaleX", 1.0f);
+  rn->sy = RenderNodeFieldF(node, "mScaleY", 1.0f);
+  rn->rz = RenderNodeFieldF(node, "mRotationZ", 0.0f);
+  rn->px = RenderNodeFieldF(node, "mPivotX", 0.0f);
+  rn->py = RenderNodeFieldF(node, "mPivotY", 0.0f);
+  rn->pivot_set = RenderNodeFieldZ(node, "mPivotSet", false);
+  rn->clip_to_bounds = RenderNodeFieldZ(node, "mClipToBounds", false);
+  rn->clip_set = RenderNodeFieldZ(node, "mClipSet", false);
+  rn->clip_l = RenderNodeFieldI(node, "mClipLeft", 0);
+  rn->clip_t = RenderNodeFieldI(node, "mClipTop", 0);
+  rn->clip_r = RenderNodeFieldI(node, "mClipRight", 0);
+  rn->clip_b = RenderNodeFieldI(node, "mClipBottom", 0);
+}
+
+// 将录制的显示列表命令回放到上层画布 sink（绘制命令流协议）。
+void DrawGuestRenderNodeToSink(GuestRenderNode* rn,
+                               dexvm::render::DrawSink* sink,
+                               int32_t fallback_w, int32_t fallback_h);
+void ReplayRenderNodeCommands(const std::vector<dexvm::render::DrawCommand>& stream,
+                              dexvm::render::DrawSink* sink) {
+  using dexvm::render::DrawOp;
+  for (const auto& cmd : stream) {
+    switch (cmd.op) {
+      case DrawOp::kFrameBegin:
+        break;
+      case DrawOp::kSave:
+        sink->OnSave();
+        break;
+      case DrawOp::kRestore:
+        sink->OnRestore();
+        break;
+      case DrawOp::kRestoreToCount:
+        sink->OnRestoreToCount(cmd.i[0]);
+        break;
+      case DrawOp::kTranslate:
+        sink->OnTranslate(cmd.f[0], cmd.f[1]);
+        break;
+      case DrawOp::kConcatMatrix: {
+        float m[6] = {cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
+                      static_cast<float>(cmd.i[0]) / 4096.0f,
+                      static_cast<float>(cmd.i[1]) / 4096.0f};
+        sink->OnConcatMatrix(m);
+        break;
+      }
+      case DrawOp::kSetMatrix: {
+        float m[6] = {cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
+                      static_cast<float>(cmd.i[0]) / 4096.0f,
+                      static_cast<float>(cmd.i[1]) / 4096.0f};
+        sink->OnSetMatrix(m);
+        break;
+      }
+      case DrawOp::kClipRect:
+        sink->OnClipRect(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3]);
+        break;
+      case DrawOp::kClipPath: {
+        if (cmd.bits.empty()) break;
+        std::vector<float> floats(cmd.bits.size());
+        std::memcpy(floats.data(), cmd.bits.data(),
+                    cmd.bits.size() * sizeof(uint32_t));
+        sink->OnClipPath(floats.data(), static_cast<int32_t>(floats.size()),
+                         cmd.i[0]);
+        break;
+      }
+      case DrawOp::kSaveLayerAlpha:
+        sink->OnSaveLayerAlpha(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3], cmd.i[0]);
+        break;
+      case DrawOp::kDrawRenderNode:
+        if (cmd.render_node != nullptr) {
+          DrawGuestRenderNodeToSink(static_cast<GuestRenderNode*>(cmd.render_node),
+                                    sink, 0, 0);
+        }
+        break;
+      case DrawOp::kFillRect:
+        sink->OnFillRect(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3], cmd.color);
+        break;
+      case DrawOp::kFillRectGradient: {
+        const int32_t stop_count = cmd.i[3];
+        if (stop_count <= 0 || stop_count > 64) break;
+        float shader_params[4] = {};
+        float local_matrix[6] = {1, 0, 0, 1, 0, 0};
+        auto fbits = [](uint32_t bits) {
+          float v = 0.0f;
+          std::memcpy(&v, &bits, sizeof(v));
+          return v;
+        };
+        if (cmd.bits.size() >= 10u + static_cast<size_t>(stop_count) * 2u) {
+          for (int k = 0; k < 4; ++k) shader_params[k] = fbits(cmd.bits[k]);
+          for (int k = 0; k < 6; ++k) local_matrix[k] = fbits(cmd.bits[4 + k]);
+        }
+        std::vector<int32_t> colors(static_cast<size_t>(stop_count));
+        std::vector<float> positions(static_cast<size_t>(stop_count));
+        for (int32_t k = 0; k < stop_count; ++k) {
+          colors[static_cast<size_t>(k)] =
+              cmd.bits.size() > 10u + static_cast<size_t>(k)
+                  ? static_cast<int32_t>(cmd.bits[10u + static_cast<size_t>(k)])
+                  : 0;
+          positions[static_cast<size_t>(k)] =
+              cmd.bits.size() > 10u + static_cast<size_t>(stop_count) +
+                                      static_cast<size_t>(k)
+                  ? fbits(cmd.bits[10u + static_cast<size_t>(stop_count) +
+                                   static_cast<size_t>(k)])
+                  : 0.0f;
+        }
+        sink->OnFillRectGradient(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3], cmd.i[0],
+                                 shader_params, colors.data(), positions.data(),
+                                 stop_count, cmd.i[1], local_matrix,
+                                 cmd.i[4] != 0, cmd.i[2]);
+        break;
+      }
+      case DrawOp::kDrawText: {
+        const uint16_t* chars =
+            cmd.text.empty() ? nullptr
+                             : reinterpret_cast<const uint16_t*>(cmd.text.data());
+        sink->OnDrawTextStyled(chars, static_cast<int32_t>(cmd.text.size()),
+                               cmd.i[0], cmd.i[1], cmd.f[0], cmd.color, cmd.i[2],
+                               static_cast<float>(cmd.i[3]) / 4096.0f);
+        break;
+      }
+      case DrawOp::kDrawBitmap: {
+        const int32_t* pixels =
+            cmd.bits.empty() ? nullptr
+                             : reinterpret_cast<const int32_t*>(cmd.bits.data());
+        sink->OnDrawBitmap(cmd.i[0], cmd.i[1], cmd.i[2], cmd.i[3], cmd.i[4],
+                           cmd.i[5], cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
+                           pixels);
+        break;
+      }
+      case DrawOp::kDrawLine:
+        sink->OnDrawLine(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
+                         static_cast<float>(cmd.i[0]) / 4096.0f, cmd.color,
+                         cmd.i[1]);
+        break;
+      case DrawOp::kDrawCircle:
+        sink->OnDrawCircle(cmd.f[0], cmd.f[1], cmd.f[2], cmd.i[0] != 0,
+                           static_cast<float>(cmd.i[1]) / 4096.0f, cmd.color,
+                           cmd.i[2]);
+        break;
+      case DrawOp::kDrawRoundRect:
+        sink->OnDrawRoundRect(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
+                              static_cast<float>(cmd.i[0]) / 4096.0f,
+                              static_cast<float>(cmd.i[1]) / 4096.0f,
+                              cmd.i[2] != 0,
+                              static_cast<float>(cmd.i[3]) / 4096.0f, cmd.color,
+                              cmd.i[4]);
+        break;
+    }
+  }
+}
+
+Value RenderNodeNativeInit(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  VField* f = FindInstanceField(self->klass, "mNativePtr");
+  if (f == nullptr) return Value{};
+  GuestRenderNode* rn = new GuestRenderNode();
+  SetLField(self, f->offset, reinterpret_cast<int64_t>(rn));
+  SyncRenderNodeFields(self, rn);
+  static std::atomic<int64_t> next_id{1};
+  VField* uid = FindInstanceField(self->klass, "mUniqueId");
+  if (uid != nullptr) SetLField(self, uid->offset, next_id.fetch_add(1));
+  return Value{};
+}
+
+Value RenderNodeSyncState(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  GuestRenderNode* rn = UnwrapRenderNode(self);
+  if (rn != nullptr) SyncRenderNodeFields(self, rn);
+  return Value{};
+}
+
+Value RenderNodeBeginRecording(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  *ok = true;
+  GuestRenderNode* rn = UnwrapRenderNode(self);
+  if (rn == nullptr) return Value{};
+  SyncRenderNodeFields(self, rn);
+  int32_t w = -1;
+  int32_t h = -1;
+  if (n >= 2) {
+    w = args[0].i;
+    h = args[1].i;
+  } else {
+    const int32_t left = RenderNodeFieldI(self, "mLeft", 0);
+    const int32_t top = RenderNodeFieldI(self, "mTop", 0);
+    const int32_t right = RenderNodeFieldI(self, "mRight", 0);
+    const int32_t bottom = RenderNodeFieldI(self, "mBottom", 0);
+    w = right - left;
+    h = bottom - top;
+  }
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
+  rn->recorder.Clear();
+  if (rn->recording_canvas == nullptr || rn->rec_w != w || rn->rec_h != h) {
+    Canvas* rec = new Canvas(w, h);
+    rn->recording_canvas = rec;
+    rn->rec_w = w;
+    rn->rec_h = h;
+  }
+  rn->recording_canvas->SetDrawSink(&rn->recorder);
+  rn->recording_canvas->SetRenderNodeRecorderOwner(rn);
+  rn->has_display_list = true;
+  VObject* obj =
+      WrapCanvasWithDesc(state, "Landroid/graphics/RecordingCanvas;", rn->recording_canvas);
+  Value v{};
+  v.ref = obj;
+  return v;
+}
+
+Value RenderNodeEndRecording(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  GuestRenderNode* rn = UnwrapRenderNode(self);
+  if (rn == nullptr) return Value{};
+  if (rn->recording_canvas != nullptr) {
+    rn->recording_canvas->SetDrawSink(nullptr);
+    rn->recording_canvas->SetRenderNodeRecorderOwner(nullptr);
+  }
+  return Value{};
+}
+
+Value RenderNodeHasDisplayList(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  GuestRenderNode* rn = UnwrapRenderNode(self);
+  Value v{};
+  v.i = rn != nullptr && rn->has_display_list ? 1 : 0;
+  return v;
+}
+
+Value RenderNodeDiscardDisplayList(VMState& state, VObject* self, const Value* args,
+                                   size_t n, bool* ok) {
+  (void)state;
+  (void)args;
+  (void)n;
+  *ok = true;
+  GuestRenderNode* rn = UnwrapRenderNode(self);
+  if (rn != nullptr) {
+    rn->has_display_list = false;
+    rn->recorder.Clear();
+    if (rn->recording_canvas != nullptr) {
+    rn->recording_canvas->SetDrawSink(nullptr);
+    rn->recording_canvas->SetRenderNodeRecorderOwner(nullptr);
+  }
+  }
+  return Value{};
+}
+
+void DrawGuestRenderNodeToSink(GuestRenderNode* rn, dexvm::render::DrawSink* sink,
+                               int32_t fallback_w, int32_t fallback_h) {
+  if (rn == nullptr || sink == nullptr || !rn->has_display_list) return;
+  int32_t w = rn->right - rn->left;
+  int32_t h = rn->bottom - rn->top;
+  if (w <= 0) w = fallback_w > 0 ? fallback_w : rn->rec_w;
+  if (h <= 0) h = fallback_h > 0 ? fallback_h : rn->rec_h;
+  const float alpha = rn->alpha;
+  const float tx = rn->tx;
+  const float ty = rn->ty;
+  const float sx = rn->sx;
+  const float sy = rn->sy;
+  const float rz = rn->rz;
+  float px = rn->pivot_set ? rn->px : 0.0f;
+  float py = rn->pivot_set ? rn->py : 0.0f;
+
+  sink->OnSave();
+  int restores = 1;
+  if (rn->left + tx != 0.0f || rn->top + ty != 0.0f) {
+    sink->OnTranslate(static_cast<float>(rn->left) + tx,
+                      static_cast<float>(rn->top) + ty);
+  }
+  if (rn->clip_to_bounds && w > 0 && h > 0) {
+    sink->OnClipRect(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
+  } else if (rn->clip_set) {
+    sink->OnClipRect(static_cast<float>(rn->clip_l),
+                     static_cast<float>(rn->clip_t),
+                     static_cast<float>(rn->clip_r),
+                     static_cast<float>(rn->clip_b));
+  }
+  if (alpha < 0.999f) {
+    const int32_t a = static_cast<int32_t>(std::lround(
+        std::max(0.0f, std::min(1.0f, alpha)) * 255.0f));
+    sink->OnSaveLayerAlpha(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), a);
+    restores += 1;
+  }
+  if (sx != 1.0f || sy != 1.0f || rz != 0.0f) {
+    if (px != 0.0f || py != 0.0f) sink->OnTranslate(px, py);
+    const float rad = rz * 3.14159265358979323846f / 180.0f;
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
+    const float m[6] = {c * sx, s * sx, -s * sy, c * sy, 0.0f, 0.0f};
+    sink->OnConcatMatrix(m);
+    if (px != 0.0f || py != 0.0f) sink->OnTranslate(-px, -py);
+  }
+  ReplayRenderNodeCommands(rn->recorder.stream(), sink);
+  for (int i = 0; i < restores; ++i) sink->OnRestore();
+}
+
+Value CanvasDrawRenderNode(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 1 || args[0].ref == nullptr) return Value{};
+  VObject* node = reinterpret_cast<VObject*>(args[0].ref);
+  GuestRenderNode* rn = UnwrapRenderNode(node);
+  if (rn == nullptr || !rn->has_display_list) return Value{};
+  dexvm::render::DrawSink* sink = cx->draw_sink();
+  if (sink == nullptr) return Value{};
+  // AOSP：RenderNode 录制期间 drawRenderNode 只写入子节点引用；回放时再按
+  // 子节点当前属性展开，故父层不重录也能反映子层 alpha/transform 变化。
+  if (cx->render_node_owner() != nullptr) {
+    sink->OnDrawRenderNode(rn);
+    return Value{};
+  }
+  DrawGuestRenderNodeToSink(rn, sink, cx->Width(), cx->Height());
   return Value{};
 }
 
@@ -2347,6 +2870,33 @@ Value CanvasSave(VMState& state, VObject* self, const Value* args, size_t n, boo
   return r;
 }
 
+static std::atomic<int> g_bind_call{0};
+static inline void BindDiag(const char* what, Canvas* cx, const void* self, const Value* args, size_t n) {
+  int seq = g_bind_call.fetch_add(1);
+  if (seq < 5000) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBind",
+        "#%d %s cx=%p self=%p sink=%p w=%d h=%d", seq, what, (void*)cx, self,
+        (void*)cx->draw_sink(), cx->Width(), cx->Height());
+  }
+}
+static void LayerAlphaDiag(VMState& state, int32_t alpha, const char* fn) {
+  (void)state;
+  if (alpha != 0) return;
+  static std::atomic<int> n{0};
+  if (n.fetch_add(1) >= 6) return;
+  __android_log_print(ANDROID_LOG_INFO, "DexVmLayerDiag", "%s alpha=0", fn);
+  runtime::ExecutionContext* ctx = runtime::CurrentExecutionContext();
+  if (ctx == nullptr) return;
+  int depth = static_cast<int>(ctx->frame_stack.size());
+  for (int i = depth - 1, k = 0; i >= 0 && k < 10; --i, ++k) {
+    const runtime::Frame* f = ctx->frame_stack[static_cast<size_t>(i)];
+    if (f == nullptr || f->method == nullptr || f->method->declaring == nullptr) continue;
+    __android_log_print(ANDROID_LOG_INFO, "DexVmLayerDiag", "  at %s.%s@%u",
+                        f->method->declaring->descriptor.c_str(),
+                        f->method->name.c_str(), f->dex_pc);
+  }
+}
+
 Value CanvasSaveLayerPaint(VMState& state, VObject* self, const Value* args,
                            size_t n, bool* ok) {
   *ok = true;
@@ -2356,8 +2906,9 @@ Value CanvasSaveLayerPaint(VMState& state, VObject* self, const Value* args,
     return Value{};
   }
   Value r{};
-  r.i = cx->SaveLayerAlpha(args[0].f, args[1].f, args[2].f, args[3].f,
-                           PaintAlpha(reinterpret_cast<VObject*>(args[4].ref)));
+  int32_t la = PaintAlpha(reinterpret_cast<VObject*>(args[4].ref));
+  LayerAlphaDiag(state, la, "saveLayerPaint");
+  r.i = cx->SaveLayerAlpha(args[0].f, args[1].f, args[2].f, args[3].f, la);
   return r;
 }
 
@@ -2369,12 +2920,14 @@ Value CanvasSaveLayerRectF(VMState& state, VObject* self, const Value* args,
     *ok = false;
     return Value{};
   }
+  BindDiag("saveLayerRectF", cx, (const void*)self, args, n);
   float bounds[4] = {0, 0, static_cast<float>(cx->Width()),
                      static_cast<float>(cx->Height())};
   if (args[0].ref != nullptr) {
     RectReadF(reinterpret_cast<VObject*>(args[0].ref), bounds);
   }
   int32_t alpha = PaintAlpha(reinterpret_cast<VObject*>(args[1].ref));
+  LayerAlphaDiag(state, alpha, "saveLayerRectF");
   Value r{};
   r.i = cx->SaveLayerAlpha(bounds[0], bounds[1], bounds[2], bounds[3], alpha);
   return r;
@@ -2388,6 +2941,7 @@ Value CanvasSaveLayerAlpha(VMState& state, VObject* self, const Value* args,
     *ok = false;
     return Value{};
   }
+  BindDiag("saveLayerAlpha", cx, (const void*)self, args, n);
   float bounds[4] = {0, 0, static_cast<float>(cx->Width()),
                      static_cast<float>(cx->Height())};
   int32_t alpha = 255;
@@ -2403,6 +2957,7 @@ Value CanvasSaveLayerAlpha(VMState& state, VObject* self, const Value* args,
     bounds[3] = args[3].f;
     alpha = std::max(0, std::min(255, args[4].i));
   }
+  LayerAlphaDiag(state, alpha, "saveLayerAlpha");
   Value r{};
   r.i = cx->SaveLayerAlpha(bounds[0], bounds[1], bounds[2], bounds[3], alpha);
   return r;
@@ -2439,6 +2994,7 @@ Value CanvasClipRectF4(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return Value{};
   }
+  BindDiag("clipRectF4", cx, (const void*)self, args, n);
   Value r{};
   if (n >= 4) {
     r.i = cx->ClipRectF(args[0].f, args[1].f, args[2].f, args[3].f) ? 1 : 0;
@@ -2528,6 +3084,7 @@ Value CanvasClipPath(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
+  BindDiag("clipPath", cx, (const void*)self, args, n);
   std::vector<float> commands;
   int32_t fill_type = 0;
   if (!ReadPathCommands(state, reinterpret_cast<VObject*>(args[0].ref),
@@ -2551,6 +3108,15 @@ Value CanvasDrawText4(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
+  BindDiag("drawText4", cx, (const void*)self, args, n);
+  if (cx->draw_sink() != nullptr) {
+    g_cd_text++; g_cd_total++;
+    static std::atomic<int> td{0};
+    if (td.fetch_add(1) < 40) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "drawText cx=%p sink=%p w=%d h=%d",
+                          (void*)cx, (void*)cx->draw_sink(), cx->Width(), cx->Height());
+    }
+  }
   if (n < 4 || args[0].ref == nullptr) return Value{};
   VString* text = reinterpret_cast<VString*>(args[0].ref);
   VObject* paint = n >= 4 ? reinterpret_cast<VObject*>(args[3].ref) : nullptr;
@@ -2570,6 +3136,7 @@ Value CanvasDrawText6(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
+  BindDiag("drawText6", cx, (const void*)self, args, n);
   if (n < 6 || args[0].ref == nullptr) return Value{};
   // (text, start, end, x, y, paint) —— text 可为 String 或 char[]。
   int32_t start = args[1].i;
@@ -2598,11 +3165,83 @@ Value CanvasDrawText6(VMState& state, VObject* self, const Value* args, size_t n
     chars = tl_buf.data();
     len = end - start;
   } else {
-    // CharSequence 非 String（Spannable 等）：toString 缝后置——画空（缺口显式）。
-    return Value{};
+    // 通用 CharSequence（SpannableString / SpannedString / 自定义实现）：
+    // 虚分派 toString() 取文本内容，再按下标切片（AOSP Canvas.drawText 语义）。
+    Value ts{};
+    if (CallVirtual(state, reinterpret_cast<VObject*>(tobj), "toString", {},
+                    "Ljava/lang/String;", nullptr, 0, &ts) &&
+        ts.ref != nullptr) {
+      VString* text = reinterpret_cast<VString*>(ts.ref);
+      if (start < 0) start = 0;
+      if (end > text->length) end = text->length;
+      if (end < start) end = start;
+      chars = text->chars() + start;
+      len = end - start;
+    } else {
+      return Value{};
+    }
   }
   cx->DrawTextStyled(chars, len, static_cast<int32_t>(std::lround(args[3].f)),
                      static_cast<int32_t>(std::lround(args[4].f)),
+                     PaintTextSize(paint), PaintColor(paint),
+                     PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint),
+                     PaintFontHandle(paint), PaintTextScaleX(paint));
+  return Value{};
+}
+
+// Canvas.drawTextRun(text, start, end, ctxStart, ctxEnd, x, y, isRtl, paint)
+// 现代 Compose（TextLine/TextAndroidCanvas）与 framework TextLine 的主绘制入口。
+// 简化整形：忽略上下文范围，按 [start,end) 子串在 (x,y) 基线处绘制。
+Value CanvasDrawTextRun(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 9 || args[0].ref == nullptr) return Value{};
+  int32_t start = args[1].i;
+  int32_t end = args[2].i;
+  VObject* paint = reinterpret_cast<VObject*>(args[8].ref);
+  const uint16_t* chars = nullptr;
+  int32_t len = 0;
+  ObjHeader* tobj = args[0].ref;
+  if (tobj->klass != nullptr && tobj->klass->descriptor == "Ljava/lang/String;") {
+    VString* text = reinterpret_cast<VString*>(tobj);
+    if (start < 0) start = 0;
+    if (end > text->length) end = text->length;
+    if (end < start) end = start;
+    chars = text->chars() + start;
+    len = end - start;
+  } else if (tobj->klass != nullptr && tobj->klass->descriptor == "[C") {
+    VArray* arr = reinterpret_cast<VArray*>(tobj);
+    if (start < 0) start = 0;
+    if (end > arr->length) end = arr->length;
+    if (end < start) end = start;
+    static thread_local std::vector<uint16_t> tl_buf;
+    tl_buf.clear();
+    for (int32_t i = start; i < end; i++) {
+      tl_buf.push_back(static_cast<uint16_t>(arr->load_raw(i) & 0xffffu));
+    }
+    chars = tl_buf.data();
+    len = end - start;
+  } else {
+    Value ts{};
+    if (CallVirtual(state, reinterpret_cast<VObject*>(tobj), "toString", {},
+                    "Ljava/lang/String;", nullptr, 0, &ts) &&
+        ts.ref != nullptr) {
+      VString* text = reinterpret_cast<VString*>(ts.ref);
+      if (start < 0) start = 0;
+      if (end > text->length) end = text->length;
+      if (end < start) end = start;
+      chars = text->chars() + start;
+      len = end - start;
+    } else {
+      return Value{};
+    }
+  }
+  cx->DrawTextStyled(chars, len, static_cast<int32_t>(std::lround(args[5].f)),
+                     static_cast<int32_t>(std::lround(args[6].f)),
                      PaintTextSize(paint), PaintColor(paint),
                      PaintTextAlignOrdinal(paint), PaintLetterSpacing(paint),
                      PaintFontHandle(paint), PaintTextScaleX(paint));
@@ -2616,6 +3255,7 @@ Value CanvasDrawLine(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
+  BindDiag("drawLine", cx, (const void*)self, args, n);
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
   cx->DrawLineF(args[0].f, args[1].f, args[2].f, args[3].f, PaintStrokeWidth(paint),
@@ -2630,6 +3270,7 @@ Value CanvasDrawLines(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
+  BindDiag("drawLines", cx, (const void*)self, args, n);
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VArray* pts = reinterpret_cast<VArray*>(args[0].ref);
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
@@ -2693,6 +3334,8 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return Value{};
   }
+  BindDiag("drawRectF4", cx, (const void*)self, args, n);
+  if (cx->draw_sink() != nullptr) { g_cd_rect++; g_cd_total++; }
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
   dexvm::runtime::SkiaShaderSpec shader;
@@ -2718,6 +3361,7 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
+  BindDiag("drawRectObj", cx, (const void*)self, args, n);
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
   int32_t ir[4];
@@ -2757,6 +3401,7 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return Value{};
   }
+  BindDiag("drawCircle", cx, (const void*)self, args, n);
   if (n < 4) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   dexvm::runtime::SkiaShaderSpec shader;
@@ -2781,6 +3426,8 @@ Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, siz
     *ok = false;
     return Value{};
   }
+  BindDiag("drawRoundRect6", cx, (const void*)self, args, n);
+  if (cx->draw_sink() != nullptr) { g_cd_rr++; g_cd_total++; }
   if (n < 6) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
   dexvm::runtime::SkiaShaderSpec shader;
@@ -2806,6 +3453,7 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
     *ok = false;
     return Value{};
   }
+  BindDiag("drawRoundRectObj", cx, (const void*)self, args, n);
   if (n < 4) return Value{};
   float rect[4];
   if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect)) return Value{};
@@ -2831,6 +3479,7 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
+  BindDiag("drawPath", cx, (const void*)self, args, n);
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VObject* path = reinterpret_cast<VObject*>(args[0].ref);
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
@@ -2977,11 +3626,14 @@ Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
+  BindDiag("drawBitmap4", cx, (const void*)self, args, n);
   if (n < 3 || args[0].ref == nullptr) return Value{};
   int32_t w = 0;
   int32_t h = 0;
   const int32_t* buf = nullptr;
-  if (!BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) || buf == nullptr) {
+  VObject* bo = reinterpret_cast<VObject*>(args[0].ref);
+  EnsureBitmapPixels(state, bo);
+  if (!BitmapRead(bo, &w, &h, &buf) || buf == nullptr) {
     return Value{};
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
@@ -2997,11 +3649,14 @@ Value CanvasDrawBitmapMatrix(VMState& state, VObject* self, const Value* args, s
     *ok = false;
     return Value{};
   }
+  BindDiag("drawBitmapMatrix", cx, (const void*)self, args, n);
   if (n < 3 || args[0].ref == nullptr) return Value{};
   int32_t w = 0;
   int32_t h = 0;
   const int32_t* buf = nullptr;
-  if (!BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) || buf == nullptr) {
+  VObject* bo = reinterpret_cast<VObject*>(args[0].ref);
+  EnsureBitmapPixels(state, bo);
+  if (!BitmapRead(bo, &w, &h, &buf) || buf == nullptr) {
     return Value{};
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
@@ -3022,11 +3677,14 @@ Value CanvasDrawBitmapRect(VMState& state, VObject* self, const Value* args, siz
     *ok = false;
     return Value{};
   }
+  BindDiag("drawBitmapRect", cx, (const void*)self, args, n);
   if (n < 4 || args[0].ref == nullptr) return Value{};
   int32_t w = 0;
   int32_t h = 0;
   const int32_t* buf = nullptr;
-  if (!BitmapRead(reinterpret_cast<VObject*>(args[0].ref), &w, &h, &buf) || buf == nullptr) {
+  VObject* bo = reinterpret_cast<VObject*>(args[0].ref);
+  EnsureBitmapPixels(state, bo);
+  if (!BitmapRead(bo, &w, &h, &buf) || buf == nullptr) {
     return Value{};
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
@@ -3067,6 +3725,7 @@ Value CanvasDrawRGB(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
+  BindDiag("drawRGB", cx, (const void*)self, args, n);
   if (n < 3) return Value{};
   uint32_t color = 0xFF000000u | (static_cast<uint32_t>(args[0].i & 0xFF) << 16) |
                    (static_cast<uint32_t>(args[1].i & 0xFF) << 8) |
@@ -3229,6 +3888,12 @@ void BindCanvasClass(VClass* k) {
   AddIntrinsic(k, "drawText",
                {"Ljava/lang/CharSequence;", "I", "I", "F", "F", "Landroid/graphics/Paint;"}, "V",
                kAccPublic, CanvasDrawText6);
+  AddIntrinsic(k, "drawTextRun",
+               {"Ljava/lang/CharSequence;", "I", "I", "I", "I", "F", "F", "Z",
+                "Landroid/graphics/Paint;"}, "V", kAccPublic, CanvasDrawTextRun);
+  AddIntrinsic(k, "drawTextRun",
+               {"[C", "I", "I", "I", "I", "F", "F", "Z", "Landroid/graphics/Paint;"}, "V",
+               kAccPublic, CanvasDrawTextRun);
   AddIntrinsic(k, "drawLine",
                {"F", "F", "F", "F", "Landroid/graphics/Paint;"}, "V", kAccPublic, CanvasDrawLine);
   AddIntrinsic(k, "drawLines", {"[F", "Landroid/graphics/Paint;"}, "V", kAccPublic,
@@ -3273,6 +3938,22 @@ void BindCanvasClass(VClass* k) {
   AddIntrinsic(k, "getClipBounds", {"Landroid/graphics/Rect;"}, "Z", kAccPublic,
                CanvasGetClipBounds);
   AddIntrinsic(k, "setBitmap", {"Landroid/graphics/Bitmap;"}, "V", kAccPublic, CanvasSetBitmap);
+  AddIntrinsic(k, "drawRenderNode", {"Landroid/graphics/RenderNode;"}, "V", kAccPublic,
+               CanvasDrawRenderNode);
+}
+
+void BindRenderNodeClass(VClass* k) {
+  if (k == nullptr) return;
+  constexpr uint32_t kInitAccess = 0x0102u;  // ACC_PRIVATE | ACC_NATIVE
+  AddIntrinsic(k, "nativeInit", {}, "V", kInitAccess, RenderNodeNativeInit);
+  AddIntrinsic(k, "nativeSyncState", {}, "V", kInitAccess, RenderNodeSyncState);
+  AddIntrinsic(k, "beginRecording", {}, "Landroid/graphics/RecordingCanvas;", kAccPublic,
+               RenderNodeBeginRecording);
+  AddIntrinsic(k, "beginRecording", {"I", "I"}, "Landroid/graphics/RecordingCanvas;",
+               kAccPublic, RenderNodeBeginRecording);
+  AddIntrinsic(k, "endRecording", {}, "V", kAccPublic, RenderNodeEndRecording);
+  AddIntrinsic(k, "discardDisplayList", {}, "V", kAccPublic, RenderNodeDiscardDisplayList);
+  AddIntrinsic(k, "hasDisplayList", {}, "Z", kAccPublic, RenderNodeHasDisplayList);
 }
 
 }  // namespace
@@ -3337,6 +4018,7 @@ void RegisterRenderCanvasBootstrap(ClassLinker* linker) {
   // 类归 lib：只补 native 绑定。类缺失时静默返回，由首次真实 Canvas 调用暴露
   // UnsatisfiedLinkError（诊断保真），不再在这里合成类。
   BindCanvasClass(linker->FindClass("Landroid/graphics/Canvas;"));
+  BindRenderNodeClass(linker->FindClass("Landroid/graphics/RenderNode;"));
 }
 
 void RegisterRenderPipeline(ClassLinker* linker) {
@@ -3580,8 +4262,9 @@ void RegisterRenderPipeline(ClassLinker* linker) {
     AddIntrinsic(rating_bar, "onMeasure", {"I", "I"}, "V", kAccPublic, SBOnMeasure);
   }
 
-  // android.graphics.Canvas（lib owner，C11）：只补 native 绑定（幂等）
+  // android.graphics.Canvas / RenderNode（lib owner，C11）：只补 native 绑定（幂等）
   BindCanvasClass(linker->FindClass("Landroid/graphics/Canvas;"));
+  BindRenderNodeClass(linker->FindClass("Landroid/graphics/RenderNode;"));
 
 }
 
@@ -3777,11 +4460,15 @@ void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
   }
 }
 
-bool SelectiveGuestDraw(VMState& state, VObject* content, Canvas* canvas,
-                        bool force_all) {
+bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
+                        Canvas* canvas, bool force_all) {
   std::vector<GuestDrawCaptureSite> sites;
   std::set<VObject*> visible_views;
-  CollectGuestDrawSites(content, 0, 0, &sites, &visible_views);
+  for (VObject* root : roots) {
+    if (root != nullptr) {
+      CollectGuestDrawSites(root, 0, 0, &sites, &visible_views);
+    }
+  }
   // 已不在可视树上的视图：丢弃陈旧录制（detach 的 View 不再持有显示列表）。
   for (auto it = state.guest.view_draws.begin(); it != state.guest.view_draws.end();) {
     if (visible_views.count(it->first) == 0) it = state.guest.view_draws.erase(it);
@@ -3804,7 +4491,13 @@ bool SelectiveGuestDraw(VMState& state, VObject* content, Canvas* canvas,
       else ++it;
     }
     for (size_t i = 0; i < sites.size(); i++) {
-      if (force_all || state.guest.draw_capture_dirty.count(sites[i].view) != 0) {
+      // AOSP：新进入可视树的 View 还没有显示列表（RenderNode 首次录制），
+      // 即使没有收到显式 invalidate 也必须录制一次，否则首帧空白。
+      const bool recorded =
+          state.guest.view_draws.count(sites[i].view) != 0 ||
+          state.guest.view_overlay_draws.count(sites[i].view) != 0;
+      if (force_all || !recorded ||
+          state.guest.draw_capture_dirty.count(sites[i].view) != 0) {
         site_dirty[i] = true;
         state.guest.draw_capture_dirty.erase(sites[i].view);
       }
@@ -3859,8 +4552,16 @@ bool SelectiveGuestDraw(VMState& state, VObject* content, Canvas* canvas,
 
 bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int32_t height,
                        bool do_layout) {
-  // setContentView 未调用（无 content view）：不产出绘制面（负例）。
-  if (content_view == nullptr || width <= 0 || height <= 0) return false;
+  // setContentView 未调用（无 content view）时，若存在 Dialog 叠加窗口，
+  // 该窗口根就是本会话唯一窗口根（AOSP 同形：Activity 可无 content）。
+  if (width <= 0 || height <= 0) return false;
+  if (content_view == nullptr) {
+    dexvm::runtime::DialogWindowInfo probe[8] = {};
+    if (dexvm::runtime::CollectDialogWindows(probe, 8) == 0) return false;
+    if (!do_layout) {
+      // 无主窗口内容：仅计算/绘制叠加窗口自身的自绘内容。
+    }
+  }
 
   // measure -> layout -> draw（docs 19.4；根按 EXACTLY 窗口尺寸）。
   // AOSP ViewRootImpl.performTraversals 语义：只有窗口尺寸变化或
@@ -3869,7 +4570,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   const auto trav_t0 = std::chrono::steady_clock::now();
   auto trav_t1 = trav_t0;
   auto trav_t2 = trav_t0;
-  if (do_layout) {
+  if (do_layout && content_view != nullptr) {
     Value margs[2] = {};
     margs[0].i = MakeMeasureSpec(width, kExactly);
     margs[1].i = MakeMeasureSpec(height, kExactly);
@@ -3898,7 +4599,25 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   // 全量重录，保证位置/尺寸变化后的录制一致。
   // 只重录被 invalidate / 尺寸变化 / 新进入可视树的 app-owned 自绘视图；
   // 布局位置变化（scroll/offsetTopAndBottom）不触发重录（AOSP RenderNode 语义）。
-  if (!SelectiveGuestDraw(state, content_view, &canvas, /*force_all=*/false)) {
+  // AOSP：Activity 内容根与每个 Dialog/PopupWindow 都是独立窗口根，各自有
+  // ViewRootImpl.performTraversals/performDraw。Dialog 内容根的 guest 自绘
+  // （例如 ComposeView 的显示列表）必须和主窗口一起录制，否则只有宿主可
+  // 物化的属性层可见，自绘内容整块缺失。
+  std::vector<VObject*> draw_roots;
+  if (content_view != nullptr) draw_roots.push_back(content_view);
+  if (content_view == nullptr || do_layout) {
+    dexvm::runtime::LayoutDialogWindows(state);
+    if (state.HasPendingException()) state.ClearException();
+  }
+  dexvm::runtime::DialogWindowInfo dialog_windows[8] = {};
+  const size_t dialog_count =
+      dexvm::runtime::CollectDialogWindows(dialog_windows, 8);
+  for (size_t i = 0; i < dialog_count; ++i) {
+    if (dialog_windows[i].content != nullptr) {
+      draw_roots.push_back(dialog_windows[i].content);
+    }
+  }
+  if (!SelectiveGuestDraw(state, draw_roots, &canvas, /*force_all=*/false)) {
     return false;
   }
   const auto trav_t3 = std::chrono::steady_clock::now();
@@ -3915,7 +4634,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     }
   }
 #if defined(__ANDROID__)
-  {
+  if (content_view != nullptr) {
     static std::atomic<int> trav_diag_count{0};
     if (trav_diag_count.fetch_add(1) < 40) {
       VObject* ms = FindViewByClass(content_view, "MainSearchEntranceLayout", 0);

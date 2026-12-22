@@ -128,6 +128,12 @@ public class Window {
     }
 
     public WindowManager getWindowManager() {
+        if (mWindowManager == null && mContext != null) {
+            Object service = mContext.getSystemService(Context.WINDOW_SERVICE);
+            if (service instanceof WindowManager) {
+                mWindowManager = (WindowManager) service;
+            }
+        }
         return this.mWindowManager;
     }
 

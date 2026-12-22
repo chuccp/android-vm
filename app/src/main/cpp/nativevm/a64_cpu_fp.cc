@@ -1853,6 +1853,86 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     context_.pc += 4;
     *handled = true; return true;
   }
+  // Advanced SIMD 浮点 by-element（FMUL/FMULX/FMLA/FMLS）：
+  // 向量形式 bits[31:24]=0 Q U 01111，标量形式 bits[31:24]=0 1 U 11111；
+  // size=10(S)/11(D)，索引位 L=bit21、H=bit11，Rm=bits[20:16]。
+  {
+    const uint32_t indexed_family = instruction & 0x9F000000u;
+    const bool vector_indexed = indexed_family == 0x0F000000u;
+    const bool scalar_indexed = indexed_family == 0x1F000000u;
+    const unsigned size = (instruction >> 22) & 0x3u;
+    const unsigned opcode = (instruction >> 12) & 0xFu;
+    const bool is_mul = opcode == 9u;
+    const bool is_mla = opcode == 1u;
+    const bool is_mls = opcode == 5u;
+    if ((vector_indexed || scalar_indexed) &&
+        (size == 2u || size == 3u) && (is_mul || is_mla || is_mls)) {
+      const unsigned scalar_type = size == 3u ? 1u : 0u;
+      const size_t lane_size = size == 3u ? 8u : 4u;
+      const bool unsigned_op = (instruction & 0x20000000u) != 0;
+      const bool q = (instruction & 0x40000000u) != 0;
+      const unsigned l_bit = (instruction >> 21) & 0x1u;
+      const unsigned h_bit = (instruction >> 11) & 0x1u;
+      const int destination = static_cast<int>(instruction & 0x1Fu);
+      const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
+      const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+      const size_t lane_count =
+          scalar_indexed ? 1u : (q ? (16u / lane_size) : (8u / lane_size));
+      const unsigned lane_index =
+          size == 3u ? h_bit : ((h_bit << 1) | l_bit);
+      const size_t source_offset = lane_index * lane_size;
+      if (source_offset + lane_size <= 16u) {
+        const long double lane_value =
+            ReadVectorFp(context_, right, source_offset, scalar_type);
+        std::array<long double, 4> results{};
+        uint32_t raised = 0;
+        for (size_t lane = 0; lane < lane_count; ++lane) {
+          const size_t offset = lane * lane_size;
+          const long double a =
+              ReadVectorFp(context_, left, offset, scalar_type);
+          long double result = 0;
+          if (is_mul) {
+            result = a * lane_value;
+            raised |= ClassifyFpArithmetic(
+                a, lane_value, result, 0,
+                static_cast<FpClassificationPrecision>(scalar_type));
+            if (unsigned_op && ((std::isinf(a) && lane_value == 0) ||
+                                (std::isinf(lane_value) && a == 0))) {
+              result = std::copysign(2.0L, a * lane_value);
+            }
+          } else {
+            const long double c =
+                ReadVectorFp(context_, destination, offset, scalar_type);
+            const long double product = a * lane_value;
+            raised |= ClassifyFpArithmetic(
+                a, lane_value, product, 0,
+                static_cast<FpClassificationPrecision>(scalar_type));
+            result = is_mla ? (c + product) : (c - product);
+            raised |= ClassifyFpArithmetic(
+                is_mla ? c : c, is_mla ? product : -product, result, 2,
+                static_cast<FpClassificationPrecision>(scalar_type));
+          }
+          results[lane] = result;
+        }
+        SetFpFlags(context_, raised);
+        if (FpExceptionTrapped(context_, raised)) {
+          *handled = true;
+          return Fault(A64FaultKind::kFpe, current_pc,
+                       "vector FP indexed arithmetic", error);
+        }
+        for (size_t lane = 0; lane < lane_count; ++lane) {
+          WriteVectorFp(context_, destination, lane * lane_size, scalar_type,
+                        results[lane]);
+        }
+        if (!scalar_indexed && !q) {
+          std::memset(context_.vector[destination] + 8, 0, 8);
+        }
+        context_.pc += 4;
+        *handled = true;
+        return true;
+      }
+    }
+  }
   const uint32_t vector_fp_fma = instruction & 0x3F20FC00u;
   if (vector_fp_fma == 0x0E20CC00u) {
     const bool subtract = (instruction & 0x00800000u) != 0;
@@ -1942,6 +2022,8 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
                              vector_fp_binary == 0x2EE0D400u;
   const bool vector_fp_mul = vector_fp_binary == 0x2E20DC00u ||
                              vector_fp_binary == 0x2E60DC00u;
+  const bool vector_fp_div = vector_fp_binary == 0x2E20FC00u ||
+                             vector_fp_binary == 0x2E60FC00u;
   const bool vector_fp_max = vector_fp_binary == 0x0E20F400u ||
                              vector_fp_binary == 0x0E60F400u;
   const bool vector_fp_min = vector_fp_binary == 0x2EA0F400u ||
@@ -1976,7 +2058,8 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
       vector_fp_mul_half || vector_fp_max_half || vector_fp_min_half ||
       vector_fp_maxnm_half || vector_fp_minnm_half ||
       vector_fp_cmpeq_half || vector_fp_cmpge_half || vector_fp_cmpgt_half;
-  if (vector_fp_add || vector_fp_sub || vector_fp_mul || vector_fp_max ||
+  if (vector_fp_add || vector_fp_sub || vector_fp_mul || vector_fp_div ||
+      vector_fp_max ||
       vector_fp_min || vector_fp_maxnm || vector_fp_minnm || vector_fp_abd ||
       vector_fp_cmpeq || vector_fp_cmpge || vector_fp_cmpgt ||
       vector_fp_half) {
@@ -2015,6 +2098,12 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
         result = a * b;
         raised |= ClassifyFpArithmetic(
             a, b, result, 0,
+            static_cast<FpClassificationPrecision>(scalar_type));
+      } else if (vector_fp_div) {
+        comparison = false;
+        result = a / b;
+        raised |= ClassifyFpArithmetic(
+            a, b, result, 1,
             static_cast<FpClassificationPrecision>(scalar_type));
       } else if (vector_fp_max || vector_fp_max_half) {
         comparison = false;

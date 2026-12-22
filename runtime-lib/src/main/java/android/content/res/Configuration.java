@@ -73,6 +73,8 @@ public class Configuration implements Parcelable, Comparable<Configuration> {
     public float density = 1.0f;
     public int colorMode;
     public int seq;
+    public int fontWeightAdjustment;
+    public int assetsSeq;
 
     public Configuration() {
     }
@@ -103,6 +105,8 @@ public class Configuration implements Parcelable, Comparable<Configuration> {
         this.density = o.density;
         this.colorMode = o.colorMode;
         this.seq = o.seq;
+        this.fontWeightAdjustment = o.fontWeightAdjustment;
+        this.assetsSeq = o.assetsSeq;
     }
 
     public void setToDefaults() {

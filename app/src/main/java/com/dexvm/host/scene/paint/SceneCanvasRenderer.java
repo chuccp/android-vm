@@ -187,6 +187,11 @@ final class SceneCanvasRenderer {
         }
         drawable.setBounds(0, 0, width, height);
         drawable.draw(canvas);
+        android.util.Log.i("DexVmSceneHost", "drawOverlay node=" + node.objectId
+                + " w=" + width + " h=" + height + " origin=" + origin[0] + "," + origin[1]
+                + " scale=" + scaleX + "," + scaleY
+                + ((drawable instanceof SceneDrawCommandDrawable && width >= 1000 && height >= 400 && node.objectId >= 90)
+                        ? " " + ((SceneDrawCommandDrawable) drawable).describe() : ""));
         canvas.restoreToCount(save);
     }
 
@@ -199,7 +204,7 @@ final class SceneCanvasRenderer {
         long cacheKey = resourceCacheKey(resourceId, node.generation);
         Drawable drawable = overlayDrawCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawCommandDrawable.decode(overlay.bytes);
+        drawable = SceneDrawCommandDrawable.decode(overlay.bytes, this::resource);
         if (drawable == null) {
             markError(node, "overlay draw command decode failed");
             return null;
@@ -378,7 +383,7 @@ final class SceneCanvasRenderer {
             long cacheKey = resourceCacheKey(node.drawResourceId, node.generation);
             Drawable drawable = drawStreamCache.get(cacheKey);
             if (drawable == null) {
-                drawable = SceneDrawCommandDrawable.decode(draw.bytes);
+                drawable = SceneDrawCommandDrawable.decode(draw.bytes, this::resource);
                 if (drawable == null) {
                     markError(node, "canvas draw command decode failed");
                 }
@@ -856,7 +861,7 @@ final class SceneCanvasRenderer {
         }
     }
 
-    private static Bitmap decodeBitmap(SceneResource resource) {
+    static Bitmap decodeBitmap(SceneResource resource) {
         if (resource == null || resource.bytes == null) return null;
         if (resource.kind == 3) {
             return BitmapFactory.decodeByteArray(

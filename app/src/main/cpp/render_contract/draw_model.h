@@ -32,6 +32,13 @@ enum class DrawOp : uint8_t {
   // {a,b,c,d,e,f} 的 float 位形，再后面依次是 stop_count 个 colors 与
   // stop_count 个 positions（float 位形）。
   kFillRectGradient = 17,
+  // 嵌套 RenderNode 引用（AOSP HWUI DisplayList 中的 drawRenderNode 节点）：
+  // 回放时按子节点当前 alpha/transform/clip 实时展开，避免把录制时刻的
+  // 子节点属性烘焙进父显示列表。
+  kDrawRenderNode = 18,
+  // 位图引用绘制：像素数据提升到 SceneFrame 资源表（kImagePixels）去重，
+  // 命令本身只携带 resource_id（i[6]），避免每帧/每条重放流重复搬运整张位图。
+  kDrawImageResource = 19,
 };
 
 struct DrawCommand {
@@ -41,6 +48,7 @@ struct DrawCommand {
   uint32_t color = 0;
   std::u16string text;
   std::vector<uint32_t> bits;
+  void* render_node = nullptr;
 };
 
 // Records framework draw calls as pure DTOs. Protocol serialization remains in
@@ -130,6 +138,14 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[2] = right;
     command.f[3] = bottom;
     command.i[0] = alpha;
+    stream_.push_back(command);
+  }
+
+  void OnDrawRenderNode(void* node) override {
+    if (node == nullptr) return;
+    DrawCommand command;
+    command.op = DrawOp::kDrawRenderNode;
+    command.render_node = node;
     stream_.push_back(command);
   }
 

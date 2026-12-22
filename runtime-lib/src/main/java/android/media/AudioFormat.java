@@ -1,11 +1,6 @@
 package android.media;
 
-/**
- * Guest 侧 android.media.AudioFormat（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
+/** Guest 侧 android.media.AudioFormat（真实字段 + Builder 语义）。 */
 public final class AudioFormat implements android.os.Parcelable {
 
     public static final int CHANNEL_CONFIGURATION_DEFAULT = 1;
@@ -107,78 +102,90 @@ public final class AudioFormat implements android.os.Parcelable {
     public static final int ENCODING_PCM_FLOAT = 4;
     public static final int SAMPLE_RATE_UNSPECIFIED = 0;
 
+    private final int encoding;
+    private final int sampleRate;
+    private final int channelMask;
+    private final int channelIndexMask;
+    private final int channelCount;
+
     public AudioFormat() {
+        this(ENCODING_DEFAULT, SAMPLE_RATE_UNSPECIFIED, CHANNEL_OUT_DEFAULT, 0, 0);
     }
 
-    public int getEncoding() {
-        return 0;
+    public AudioFormat(int encoding, int sampleRate, int channelMask, int channelIndexMask) {
+        this(encoding, sampleRate, channelMask, channelIndexMask, 0);
     }
 
-    public int getSampleRate() {
-        return 0;
+    private AudioFormat(int encoding, int sampleRate, int channelMask, int channelIndexMask, int channelCount) {
+        this.encoding = encoding;
+        this.sampleRate = sampleRate;
+        this.channelMask = channelMask;
+        this.channelIndexMask = channelIndexMask;
+        int count = channelCount;
+        if (count == 0) {
+            int mask = channelMask != 0 ? channelMask : channelIndexMask;
+            while (mask != 0) {
+                count += (mask & 1);
+                mask >>>= 1;
+            }
+        }
+        this.channelCount = count > 0 ? count : 1;
     }
 
-    public int getChannelMask() {
-        return 0;
-    }
-
-    public int getChannelIndexMask() {
-        return 0;
-    }
-
-    public int getChannelCount() {
-        return 0;
-    }
+    public int getEncoding() { return encoding; }
+    public int getSampleRate() { return sampleRate; }
+    public int getChannelMask() { return channelMask; }
+    public int getChannelIndexMask() { return channelIndexMask; }
+    public int getChannelCount() { return channelCount; }
 
     public int getFrameSizeInBytes() {
-        return 0;
+        int bytes = (encoding == ENCODING_PCM_8BIT) ? 1 : (encoding == ENCODING_PCM_FLOAT || encoding == ENCODING_PCM_32BIT) ? 4 : 2;
+        return bytes * channelCount;
     }
 
-    public boolean equals(java.lang.Object a0) {
-        return false;
+    public boolean equals(java.lang.Object o) {
+        if (!(o instanceof AudioFormat)) return false;
+        AudioFormat a = (AudioFormat) o;
+        return a.encoding == encoding && a.sampleRate == sampleRate && a.channelMask == channelMask
+                && a.channelIndexMask == channelIndexMask && a.channelCount == channelCount;
     }
 
     public int hashCode() {
-        return 0;
+        return ((encoding * 31 + sampleRate) * 31 + channelMask) * 31 + channelIndexMask;
     }
 
-    public int describeContents() {
-        return 0;
-    }
-
-    public void writeToParcel(android.os.Parcel a0, int a1) {
-    }
-
+    public int describeContents() { return 0; }
+    public void writeToParcel(android.os.Parcel dest, int flags) {}
     public java.lang.String toString() {
-        return null;
+        return "AudioFormat{enc=" + encoding + ",rate=" + sampleRate + ",mask=" + channelMask + ",count=" + channelCount + "}";
     }
 
-    public class Builder {
+    public static class Builder {
+        private int encoding = ENCODING_DEFAULT;
+        private int sampleRate = SAMPLE_RATE_UNSPECIFIED;
+        private int channelMask = CHANNEL_OUT_DEFAULT;
+        private int channelIndexMask = 0;
+        private int channelCount = 0;
 
-        public Builder() {
-        }
+        public Builder() {}
 
-        public Builder(android.media.AudioFormat a0) {
+        public Builder(android.media.AudioFormat base) {
+            if (base != null) {
+                encoding = base.encoding;
+                sampleRate = base.sampleRate;
+                channelMask = base.channelMask;
+                channelIndexMask = base.channelIndexMask;
+                channelCount = base.channelCount;
+            }
         }
 
         public android.media.AudioFormat build() {
-            return null;
+            return new AudioFormat(encoding, sampleRate, channelMask, channelIndexMask, channelCount);
         }
 
-        public android.media.AudioFormat.Builder setEncoding(int a0) {
-            return null;
-        }
-
-        public android.media.AudioFormat.Builder setChannelMask(int a0) {
-            return null;
-        }
-
-        public android.media.AudioFormat.Builder setChannelIndexMask(int a0) {
-            return null;
-        }
-
-        public android.media.AudioFormat.Builder setSampleRate(int a0) {
-            return null;
-        }
+        public android.media.AudioFormat.Builder setEncoding(int value) { encoding = value; return this; }
+        public android.media.AudioFormat.Builder setChannelMask(int mask) { channelMask = mask; return this; }
+        public android.media.AudioFormat.Builder setChannelIndexMask(int mask) { channelIndexMask = mask; return this; }
+        public android.media.AudioFormat.Builder setSampleRate(int rate) { sampleRate = rate; return this; }
     }
 }

@@ -113,7 +113,7 @@ class ClassLinker {
 
   // 解析（带 DexCache；ResolveType 借 dex 归属 loader 做委派查找）
   VClass* ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* state = nullptr);
-  VMethod* ResolveMethod(dex::DexFile* dex, uint32_t method_idx);
+  VMethod* ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMState* state = nullptr);
   VField* ResolveField(dex::DexFile* dex, uint32_t field_idx);
   VString* ResolveString(dex::DexFile* dex, uint32_t string_idx);
 

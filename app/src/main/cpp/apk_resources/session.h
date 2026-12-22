@@ -251,6 +251,21 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
 bool ReadAssetFile(const std::string& apk_path, const std::string& name,
                    std::vector<uint8_t>* bytes, std::string* error);
 
+// assets/<path>/ 直接子项列表（AssetManager.list 语义源；文件/子目录名去重）。
+// 目录不存在时 out 为空并返回 true（AOSP list 返回空数组/无匹配）。
+bool ListAssetDir(const std::string& apk_path, const std::string& path,
+                  std::vector<std::string>* out, std::string* error);
+
+// assets/<name> 的存储位置（AssetManager.openFd 语义源）：返回 APK 文件描述符
+// 与 entry 数据区间 [*start_offset, *start_offset + *length)。仅支持 stored
+// entry（AOSP openFd 对压缩 entry 同样抛 FileNotFoundException）。
+bool OpenAssetFd(const std::string& apk_path, const std::string& name, int* fd,
+                 long long* start_offset, long long* length, std::string* error);
+// 资源 ID -> APK zip entry 的 fd/offset/length（Resources.openRawResourceFd 语义源；
+// 仅支持 stored 未压缩 entry，与 AOSP 对该 API 的约束一致）。
+bool OpenResourceFd(const std::string& apk_path, uint32_t res_id, int* fd,
+                    long long* start_offset, long long* length, std::string* error);
+
 // APK 签名证书（PackageManager.GET_SIGNATURES 语义源）：APK Signature Scheme
 // v2/v3 签名块 -> 首个 signer 证书 DER；失败返回 false（error 诊断）。
 bool ReadApkSigningCertificate(const std::string& apk_path, std::vector<uint8_t>* cert,

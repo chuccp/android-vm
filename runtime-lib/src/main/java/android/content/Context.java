@@ -636,6 +636,9 @@ public abstract class Context {
         if (LOCATION_SERVICE.equals(name)) {
             return android.location.LocationManager.getInstance();
         }
+        if (AUTOFILL_SERVICE.equals(name)) {
+            return android.view.autofill.AutofillManager.getInstance();
+        }
         return null;
     }
 
@@ -654,6 +657,9 @@ public abstract class Context {
         }
         if (serviceClass == android.location.LocationManager.class) {
             return LOCATION_SERVICE;
+        }
+        if (serviceClass == android.view.autofill.AutofillManager.class) {
+            return AUTOFILL_SERVICE;
         }
         return null;
     }

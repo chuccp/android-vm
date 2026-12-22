@@ -176,6 +176,7 @@ private:
   bool EnsureCurrentJavaThreadAttached();
   bool InitializeGuestStdio(std::string *error);
   bool InitializeGuestTimeGlobals(std::string *error);
+  bool InitializeGuestMediaFormatGlobals(std::string *error);
   bool ResolveIfuncs(ElfImage &image, std::string *error);
   bool ResolveTlsdesc(ElfImage &image, std::string *error);
   // Android/bionic 动态链接语义：解析新模块重定位时先查自身（由 ElfImage
@@ -236,6 +237,7 @@ private:
   std::map<uint64_t, size_t> allocations_;
   uint64_t guest_stdio_globals_ = 0;
   uint64_t guest_time_globals_ = 0;
+  uint64_t guest_mediaformat_globals_ = 0;
   struct GuestDirectoryState;
   std::map<uint64_t, std::unique_ptr<GuestDirectoryState>> guest_directories_;
   struct GuestFileState;

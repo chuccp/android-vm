@@ -1,208 +1,147 @@
 package android.media;
 
-/**
- * Guest 侧 android.media.MediaCodecInfo（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
+import android.util.Range;
+
+/** Guest 侧 android.media.MediaCodecInfo（AOSP 公开面，含编解码能力描述）。 */
 public final class MediaCodecInfo {
+    private String name;
+    private String canonicalName;
+    private boolean encoder;
+    private boolean vendor;
+    private boolean softwareOnly;
+    private boolean hardwareAccelerated;
+    private String[] supportedTypes;
+    private CodecCapabilities capabilities;
 
     public MediaCodecInfo() {
     }
 
-    public java.lang.String getName() {
+    public MediaCodecInfo(String name, String[] supportedTypes, CodecCapabilities capabilities) {
+        this(name, false, false, true, false, supportedTypes, capabilities);
+    }
+
+    public MediaCodecInfo(String name, boolean encoder, boolean vendor, boolean softwareOnly,
+            boolean hardwareAccelerated, String[] supportedTypes, CodecCapabilities capabilities) {
+        this.name = name;
+        this.canonicalName = name;
+        this.encoder = encoder;
+        this.vendor = vendor;
+        this.softwareOnly = softwareOnly;
+        this.hardwareAccelerated = hardwareAccelerated;
+        this.supportedTypes = supportedTypes;
+        this.capabilities = capabilities;
+    }
+
+    public java.lang.String getName() { return name; }
+    public java.lang.String getCanonicalName() { return canonicalName != null ? canonicalName : name; }
+    public boolean isAlias() { return false; }
+    public boolean isEncoder() { return encoder; }
+    public boolean isVendor() { return vendor; }
+    public boolean isSoftwareOnly() { return softwareOnly; }
+    public boolean isHardwareAccelerated() { return hardwareAccelerated; }
+    public java.lang.String[] getSupportedTypes() { return supportedTypes; }
+
+    public android.media.MediaCodecInfo.CodecCapabilities getCapabilitiesForType(java.lang.String mime) {
+        if (capabilities != null) return capabilities;
         return null;
     }
 
-    public java.lang.String getCanonicalName() {
-        return null;
-    }
-
-    public boolean isAlias() {
-        return false;
-    }
-
-    public boolean isEncoder() {
-        return false;
-    }
-
-    public boolean isVendor() {
-        return false;
-    }
-
-    public boolean isSoftwareOnly() {
-        return false;
-    }
-
-    public boolean isHardwareAccelerated() {
-        return false;
-    }
-
-    public java.lang.String[] getSupportedTypes() {
-        return null;
-    }
-
-    public android.media.MediaCodecInfo.CodecCapabilities getCapabilitiesForType(java.lang.String a0) {
-        return null;
-    }
-
-    public final class AudioCapabilities {
+    public static final class AudioCapabilities {
+        private final Range<Integer> bitrateRange;
+        private final int[] supportedSampleRates;
+        private final Range<Integer>[] supportedSampleRateRanges;
+        private final int maxInputChannels;
+        private final int minInputChannels = 1;
 
         public AudioCapabilities() {
+            this(new Range<Integer>(0, 512000), new int[]{8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}, 2);
         }
 
-        public android.util.Range getBitrateRange() {
-            return null;
+        @SuppressWarnings("unchecked")
+        public AudioCapabilities(Range<Integer> bitrateRange, int[] sampleRates, int maxChannels) {
+            this.bitrateRange = bitrateRange;
+            this.supportedSampleRates = sampleRates;
+            Range<Integer>[] ranges = (Range<Integer>[]) new Range[1];
+            ranges[0] = new Range<Integer>(8000, 48000);
+            this.supportedSampleRateRanges = ranges;
+            this.maxInputChannels = maxChannels;
         }
 
-        public int[] getSupportedSampleRates() {
-            return null;
-        }
-
-        public android.util.Range[] getSupportedSampleRateRanges() {
-            return null;
-        }
-
-        public int getMaxInputChannelCount() {
-            return 0;
-        }
-
-        public int getMinInputChannelCount() {
-            return 0;
-        }
-
+        public android.util.Range getBitrateRange() { return bitrateRange; }
+        public int[] getSupportedSampleRates() { return supportedSampleRates; }
+        public android.util.Range[] getSupportedSampleRateRanges() { return supportedSampleRateRanges; }
+        public int getMaxInputChannelCount() { return maxInputChannels; }
+        public int getMinInputChannelCount() { return minInputChannels; }
         public android.util.Range[] getInputChannelCountRanges() {
-            return null;
+            Range<Integer>[] r = new Range[1];
+            r[0] = new Range<Integer>(minInputChannels, maxInputChannels);
+            return r;
         }
-
-        public boolean isSampleRateSupported(int a0) {
-            return false;
+        public boolean isSampleRateSupported(int rate) {
+            if (supportedSampleRates != null) {
+                for (int i = 0; i < supportedSampleRates.length; i++) {
+                    if (supportedSampleRates[i] == rate) return true;
+                }
+            }
+            return rate >= 8000 && rate <= 48000;
         }
     }
 
-    public final class CodecCapabilities {
-
-        public static final int COLOR_Format12bitRGB444 = 3;
-        public static final int COLOR_Format16bitARGB1555 = 5;
-        public static final int COLOR_Format16bitARGB4444 = 4;
-        public static final int COLOR_Format16bitBGR565 = 7;
-        public static final int COLOR_Format16bitRGB565 = 6;
-        public static final int COLOR_Format18BitBGR666 = 41;
-        public static final int COLOR_Format18bitARGB1665 = 9;
-        public static final int COLOR_Format18bitRGB666 = 8;
-        public static final int COLOR_Format19bitARGB1666 = 10;
-        public static final int COLOR_Format24BitABGR6666 = 43;
-        public static final int COLOR_Format24BitARGB6666 = 42;
-        public static final int COLOR_Format24bitARGB1887 = 13;
-        public static final int COLOR_Format24bitBGR888 = 12;
-        public static final int COLOR_Format24bitRGB888 = 11;
-        public static final int COLOR_Format25bitARGB1888 = 14;
-        public static final int COLOR_Format32bitABGR2101010 = 2130750114;
-        public static final int COLOR_Format32bitABGR8888 = 2130747392;
-        public static final int COLOR_Format32bitARGB8888 = 16;
-        public static final int COLOR_Format32bitBGRA8888 = 15;
-        public static final int COLOR_Format64bitABGRFloat = 2130710294;
-        public static final int COLOR_Format8bitRGB332 = 2;
-        public static final int COLOR_FormatCbYCrY = 27;
-        public static final int COLOR_FormatCrYCbY = 28;
-        public static final int COLOR_FormatL16 = 36;
-        public static final int COLOR_FormatL2 = 33;
-        public static final int COLOR_FormatL24 = 37;
-        public static final int COLOR_FormatL32 = 38;
-        public static final int COLOR_FormatL4 = 34;
-        public static final int COLOR_FormatL8 = 35;
-        public static final int COLOR_FormatMonochrome = 1;
-        public static final int COLOR_FormatRGBAFlexible = 2134288520;
-        public static final int COLOR_FormatRGBFlexible = 2134292616;
-        public static final int COLOR_FormatRawBayer10bit = 31;
-        public static final int COLOR_FormatRawBayer8bit = 30;
-        public static final int COLOR_FormatRawBayer8bitcompressed = 32;
+    public static final class CodecCapabilities {
         public static final int COLOR_FormatSurface = 2130708361;
-        public static final int COLOR_FormatYCbYCr = 25;
-        public static final int COLOR_FormatYCrYCb = 26;
-        public static final int COLOR_FormatYUV411PackedPlanar = 18;
-        public static final int COLOR_FormatYUV411Planar = 17;
         public static final int COLOR_FormatYUV420Flexible = 2135033992;
-        public static final int COLOR_FormatYUV420PackedPlanar = 20;
-        public static final int COLOR_FormatYUV420PackedSemiPlanar = 39;
-        public static final int COLOR_FormatYUV420Planar = 19;
-        public static final int COLOR_FormatYUV420SemiPlanar = 21;
-        public static final int COLOR_FormatYUV422Flexible = 2135042184;
-        public static final int COLOR_FormatYUV422PackedPlanar = 23;
-        public static final int COLOR_FormatYUV422PackedSemiPlanar = 40;
-        public static final int COLOR_FormatYUV422Planar = 22;
-        public static final int COLOR_FormatYUV422SemiPlanar = 24;
-        public static final int COLOR_FormatYUV444Flexible = 2135181448;
-        public static final int COLOR_FormatYUV444Interleaved = 29;
-        public static final int COLOR_FormatYUVP010 = 54;
-        public static final int COLOR_QCOM_FormatYUV420SemiPlanar = 2141391872;
-        public static final int COLOR_TI_FormatYUV420PackedSemiPlanar = 2130706688;
         public static final java.lang.String FEATURE_AdaptivePlayback = "adaptive-playback";
-        public static final java.lang.String FEATURE_DetachedSurface = "detached-surface";
-        public static final java.lang.String FEATURE_DynamicColorAspects = "dynamic-color-aspects";
-        public static final java.lang.String FEATURE_DynamicTimestamp = "dynamic-timestamp";
-        public static final java.lang.String FEATURE_EncodingStatistics = "encoding-statistics";
-        public static final java.lang.String FEATURE_FrameParsing = "frame-parsing";
-        public static final java.lang.String FEATURE_HdrEditing = "hdr-editing";
-        public static final java.lang.String FEATURE_HlgEditing = "hlg-editing";
-        public static final java.lang.String FEATURE_IntraRefresh = "intra-refresh";
-        public static final java.lang.String FEATURE_LowLatency = "low-latency";
-        public static final java.lang.String FEATURE_MultipleFrames = "multiple-frames";
-        public static final java.lang.String FEATURE_PartialFrame = "partial-frame";
-        public static final java.lang.String FEATURE_QpBounds = "qp-bounds";
-        public static final java.lang.String FEATURE_Roi = "region-of-interest";
         public static final java.lang.String FEATURE_SecurePlayback = "secure-playback";
         public static final java.lang.String FEATURE_TunneledPlayback = "tunneled-playback";
+        public static final java.lang.String FEATURE_LowLatency = "low-latency";
         public int[] colorFormats = null;
         public android.media.MediaCodecInfo.CodecProfileLevel[] profileLevels = null;
+
+        private String mimeType;
+        private int maxSupportedInstances = 16;
+        private AudioCapabilities audioCapabilities;
+        private VideoCapabilities videoCapabilities;
+        private EncoderCapabilities encoderCapabilities;
+        private String[] features = new String[0];
 
         public CodecCapabilities() {
         }
 
-        public boolean isFeatureSupported(java.lang.String a0) {
+        public CodecCapabilities(String mimeType, int[] colorFormats, CodecProfileLevel[] profileLevels,
+                AudioCapabilities audioCaps, VideoCapabilities videoCaps) {
+            this.mimeType = mimeType;
+            this.colorFormats = colorFormats;
+            this.profileLevels = profileLevels;
+            this.audioCapabilities = audioCaps;
+            this.videoCapabilities = videoCaps;
+        }
+
+        public boolean isFeatureSupported(java.lang.String feature) {
+            if (feature == null || features == null) return false;
+            for (int i = 0; i < features.length; i++) {
+                if (feature.equals(features[i])) return true;
+            }
             return false;
         }
 
-        public boolean isFeatureRequired(java.lang.String a0) {
-            return false;
-        }
+        public boolean isFeatureRequired(java.lang.String feature) { return false; }
+        public boolean isFormatSupported(android.media.MediaFormat format) { return format != null; }
+        public android.media.MediaFormat getDefaultFormat() { return null; }
+        public java.lang.String getMimeType() { return mimeType; }
+        public int getMaxSupportedInstances() { return maxSupportedInstances; }
+        public android.media.MediaCodecInfo.AudioCapabilities getAudioCapabilities() { return audioCapabilities; }
+        public android.media.MediaCodecInfo.EncoderCapabilities getEncoderCapabilities() { return encoderCapabilities; }
+        public android.media.MediaCodecInfo.VideoCapabilities getVideoCapabilities() { return videoCapabilities; }
 
-        public boolean isFormatSupported(android.media.MediaFormat a0) {
-            return false;
-        }
-
-        public android.media.MediaFormat getDefaultFormat() {
-            return null;
-        }
-
-        public java.lang.String getMimeType() {
-            return null;
-        }
-
-        public int getMaxSupportedInstances() {
-            return 0;
-        }
-
-        public android.media.MediaCodecInfo.AudioCapabilities getAudioCapabilities() {
-            return null;
-        }
-
-        public android.media.MediaCodecInfo.EncoderCapabilities getEncoderCapabilities() {
-            return null;
-        }
-
-        public android.media.MediaCodecInfo.VideoCapabilities getVideoCapabilities() {
-            return null;
-        }
-
-        public static android.media.MediaCodecInfo.CodecCapabilities createFromProfileLevel(java.lang.String a0, int a1, int a2) {
-            return null;
+        public static android.media.MediaCodecInfo.CodecCapabilities createFromProfileLevel(java.lang.String mime, int profile, int level) {
+            CodecProfileLevel pl = new CodecProfileLevel();
+            pl.profile = profile;
+            pl.level = level;
+            return new CodecCapabilities(mime, null, new CodecProfileLevel[]{pl}, null, null);
         }
     }
 
-    public final class CodecProfileLevel {
-
+    public static final class CodecProfileLevel {
         public static final int AACObjectELD = 39;
         public static final int AACObjectERLC = 17;
         public static final int AACObjectERScalable = 20;
@@ -428,97 +367,72 @@ public final class MediaCodecInfo {
         public CodecProfileLevel() {
         }
 
-        public boolean equals(java.lang.Object a0) {
-            return false;
+        public boolean equals(java.lang.Object o) {
+            if (!(o instanceof CodecProfileLevel)) return false;
+            CodecProfileLevel other = (CodecProfileLevel) o;
+            return other.profile == profile && other.level == level;
         }
 
         public int hashCode() {
-            return 0;
+            return 31 * profile + level;
         }
     }
 
-    public final class EncoderCapabilities {
-
+    public static final class EncoderCapabilities {
         public static final int BITRATE_MODE_CBR = 2;
-        public static final int BITRATE_MODE_CBR_FD = 3;
         public static final int BITRATE_MODE_CQ = 0;
         public static final int BITRATE_MODE_VBR = 1;
-
         public EncoderCapabilities() {
         }
-
-        public android.util.Range getQualityRange() {
-            return null;
-        }
-
-        public android.util.Range getComplexityRange() {
-            return null;
-        }
-
-        public boolean isBitrateModeSupported(int a0) {
-            return false;
-        }
+        public android.util.Range getQualityRange() { return new Range<Integer>(0, 100); }
+        public android.util.Range getComplexityRange() { return new Range<Integer>(0, 10); }
+        public boolean isBitrateModeSupported(int mode) { return mode >= 0 && mode <= 2; }
     }
 
-    public final class VideoCapabilities {
+    public static final class VideoCapabilities {
+        private final Range<Integer> bitrateRange;
+        private final int minWidth, maxWidth, minHeight, maxHeight;
+        private final int widthAlignment, heightAlignment;
+        private final Range<Double> frameRateRange;
 
         public VideoCapabilities() {
+            this(new Range<Integer>(0, 120000000), 16, 4096, 16, 4096, 2, 2, new Range<Double>(0.0, 60.0));
         }
 
-        public android.util.Range getBitrateRange() {
-            return null;
+        public VideoCapabilities(Range<Integer> bitrateRange, int minWidth, int maxWidth,
+                int minHeight, int maxHeight, int widthAlignment, int heightAlignment, Range<Double> frameRateRange) {
+            this.bitrateRange = bitrateRange;
+            this.minWidth = minWidth;
+            this.maxWidth = maxWidth;
+            this.minHeight = minHeight;
+            this.maxHeight = maxHeight;
+            this.widthAlignment = widthAlignment;
+            this.heightAlignment = heightAlignment;
+            this.frameRateRange = frameRateRange;
         }
 
-        public android.util.Range getSupportedWidths() {
-            return null;
+        public android.util.Range getBitrateRange() { return bitrateRange; }
+        public android.util.Range getSupportedWidths() { return new Range<Integer>(minWidth, maxWidth); }
+        public android.util.Range getSupportedHeights() { return new Range<Integer>(minHeight, maxHeight); }
+        public int getWidthAlignment() { return widthAlignment; }
+        public int getHeightAlignment() { return heightAlignment; }
+        public android.util.Range getSupportedFrameRates() { return frameRateRange; }
+        public android.util.Range getSupportedWidthsFor(int height) { return new Range<Integer>(minWidth, maxWidth); }
+        public android.util.Range getSupportedHeightsFor(int width) { return new Range<Integer>(minHeight, maxHeight); }
+        public android.util.Range getSupportedFrameRatesFor(int width, int height) { return frameRateRange; }
+        public android.util.Range getAchievableFrameRatesFor(int width, int height) { return frameRateRange; }
+        public java.util.List getSupportedPerformancePoints() { return null; }
+
+        public boolean areSizeAndRateSupported(int width, int height, double frameRate) {
+            return isSizeSupported(width, height) && frameRate >= 0.0 && frameRate <= 60.0;
         }
 
-        public android.util.Range getSupportedHeights() {
-            return null;
+        public boolean isSizeSupported(int width, int height) {
+            return width >= minWidth && width <= maxWidth && height >= minHeight && height <= maxHeight
+                    && (width % widthAlignment == 0) && (height % heightAlignment == 0);
         }
 
-        public int getWidthAlignment() {
-            return 0;
-        }
-
-        public int getHeightAlignment() {
-            return 0;
-        }
-
-        public android.util.Range getSupportedFrameRates() {
-            return null;
-        }
-
-        public android.util.Range getSupportedWidthsFor(int a0) {
-            return null;
-        }
-
-        public android.util.Range getSupportedHeightsFor(int a0) {
-            return null;
-        }
-
-        public android.util.Range getSupportedFrameRatesFor(int a0, int a1) {
-            return null;
-        }
-
-        public android.util.Range getAchievableFrameRatesFor(int a0, int a1) {
-            return null;
-        }
-
-        public java.util.List getSupportedPerformancePoints() {
-            return null;
-        }
-
-        public boolean areSizeAndRateSupported(int a0, int a1, double a2) {
-            return false;
-        }
-
-        public boolean isSizeSupported(int a0, int a1) {
-            return false;
-        }
-
-        public final class PerformancePoint {
-
+        public static final class PerformancePoint {
             public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_100 = null;
             public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_120 = null;
             public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint FHD_200 = null;
@@ -551,33 +465,13 @@ public final class MediaCodecInfo {
             public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_25 = null;
             public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_30 = null;
             public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_50 = null;
-            public static final android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint UHD_60 = null;
-
-            public PerformancePoint() {
-            }
-
-            public PerformancePoint(int a0, int a1, int a2) {
-            }
-
-            public java.lang.String toString() {
-                return null;
-            }
-
-            public int hashCode() {
-                return 0;
-            }
-
-            public boolean covers(android.media.MediaFormat a0) {
-                return false;
-            }
-
-            public boolean covers(android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint a0) {
-                return false;
-            }
-
-            public boolean equals(java.lang.Object a0) {
-                return false;
-            }
+            public PerformancePoint() {}
+            public PerformancePoint(int w, int h, int fr) {}
+            public java.lang.String toString() { return "PerformancePoint"; }
+            public int hashCode() { return 0; }
+            public boolean covers(android.media.MediaFormat a0) { return false; }
+            public boolean covers(android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint a0) { return true; }
+            public boolean equals(java.lang.Object a0) { return a0 instanceof PerformancePoint; }
         }
     }
 }

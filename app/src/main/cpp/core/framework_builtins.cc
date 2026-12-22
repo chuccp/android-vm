@@ -3199,6 +3199,13 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(resources, "openRawResource",
                        {"I", "Landroid/util/TypedValue;"}, "Ljava/io/InputStream;", pub,
                        ResOpenRawResource);
+    AddIntrinsicMethod(resources, "openRawResourceFd", {"I"},
+                       "Landroid/content/res/AssetFileDescriptor;", pub,
+                       ResOpenRawResourceFd);
+    AddIntrinsicMethod(resources, "openRawResourceFd",
+                       {"I", "Landroid/util/TypedValue;"},
+                       "Landroid/content/res/AssetFileDescriptor;", pub,
+                       ResOpenRawResourceFd);
     AddIntrinsicMethod(resources, "getResourceName", {"I"}, "Ljava/lang/String;", pub,
                        ResResourceName);
     AddIntrinsicMethod(resources, "getResourceEntryName", {"I"}, "Ljava/lang/String;", pub,
@@ -3406,6 +3413,12 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_assets, "openInApk",
                        {"Ljava/lang/String;", "Ljava/lang/String;"}, "[B", stat,
                        VmAssetsOpenInApk);
+    AddIntrinsicMethod(vm_assets, "list", {"Ljava/lang/String;"}, "[Ljava/lang/String;", stat,
+                       VmAssetsList);
+    AddIntrinsicMethod(vm_assets, "listInApk",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "[Ljava/lang/String;", stat,
+                       VmAssetsListInApk);
+    AddIntrinsicMethod(vm_assets, "openFd", {"Ljava/lang/String;"}, "[J", stat, VmAssetsOpenFd);
   }
 
   // java.security.VmDigest：lib sun.security.provider 摘要 SPI 的原生桥
@@ -4195,6 +4208,9 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(vm_resources, "getBoolean",
                          {"Landroid/content/res/Resources;", "I"}, "Z", stat,
                          VmResGetBoolean);
+      AddIntrinsicMethod(vm_resources, "openRawFd",
+                         {"Landroid/content/res/Resources;", "I"}, "[J", stat,
+                         VmResOpenRawFd);
       AddIntrinsicMethod(
           vm_resources, "getAppResources", {"Landroid/content/Context;"},
           "Landroid/content/res/Resources;", stat, CtxGetResources);
@@ -4281,6 +4297,9 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
     AddIntrinsicMethod(vm_resources, "getBoolean",
                        {"Landroid/content/res/Resources;", "I"}, "Z", stat,
                        VmResGetBoolean);
+    AddIntrinsicMethod(vm_resources, "openRawFd",
+                       {"Landroid/content/res/Resources;", "I"}, "[J", stat,
+                       VmResOpenRawFd);
     AddIntrinsicMethod(
         vm_resources, "getAppResources", {"Landroid/content/Context;"},
         "Landroid/content/res/Resources;", stat, CtxGetResources);

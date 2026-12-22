@@ -233,6 +233,21 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
     VObject* um = NewLibObject(state, "Landroid/os/UserManager;", {}, nullptr, 0, &um_ok);
     if (um == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(um);
+  } else if (name == "clipboard") {
+    // AOSP Context.CLIPBOARD_SERVICE = "clipboard"：lib ClipboardManager（空剪贴板）。
+    bool cb_ok = true;
+    VObject* cb = NewLibObject(state, "Landroid/content/ClipboardManager;", {}, nullptr, 0,
+                               &cb_ok);
+    if (cb == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(cb);
+  } else if (name == "autofill") {
+    // AOSP Context.AUTOFILL_SERVICE = "autofill"：lib AutofillManager（无系统
+    // 自动填充服务：isEnabled=false，回调/通知 no-op；Compose 以 null 判定服务缺失）。
+    bool af_ok = true;
+    VObject* af = NewLibObject(state, "Landroid/view/autofill/AutofillManager;", {}, nullptr, 0,
+                               &af_ok);
+    if (af == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(af);
   } else if (name == "locale") {
     // AOSP Context.LOCALE_SERVICE = "locale"（API 33+）：lib LocaleManager。
     bool lm_ok = true;
@@ -282,6 +297,18 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     r.ref = reinterpret_cast<ObjHeader*>(AllocLocationManager(state));
   } else if (klass->descriptor == "Landroid/app/NotificationManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
+  } else if (klass->descriptor == "Landroid/content/ClipboardManager;") {
+    bool cb_ok = true;
+    VObject* cb = NewLibObject(state, "Landroid/content/ClipboardManager;", {}, nullptr, 0,
+                               &cb_ok);
+    if (cb == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(cb);
+  } else if (klass->descriptor == "Landroid/view/autofill/AutofillManager;") {
+    bool af_ok = true;
+    VObject* af = NewLibObject(state, "Landroid/view/autofill/AutofillManager;", {}, nullptr, 0,
+                               &af_ok);
+    if (af == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(af);
   } else if (klass->descriptor == "Landroid/app/AppOpsManager;") {
     bool app_ops_ok = true;
     VObject* manager =

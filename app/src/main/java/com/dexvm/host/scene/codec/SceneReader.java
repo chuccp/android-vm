@@ -346,6 +346,10 @@ final class SceneReader {
             if (!seen.add(key)) {
                 throw new IllegalArgumentException("duplicate scene property key");
             }
+            if (length > (2 << 20)) {
+                android.util.Log.w("DexVmScene", "huge property key=" + key
+                        + " type=" + type + " len=" + length);
+            }
             byte[] payload = new byte[length];
             in.get(payload);
             boolean isRef = type == SceneSemantics.PROPERTY_TYPE_NODE_REF
@@ -416,6 +420,12 @@ final class SceneReader {
             totalBytes += size;
             if (totalBytes > SceneSemantics.MAX_RESOURCE_BYTES) {
                 throw new IllegalArgumentException("scene resources overflow");
+            }
+            if (size > (2 << 20)) {
+                android.util.Log.w("DexVmScene", "huge resource id="
+                        + resource.resourceId + " kind=" + resource.kind
+                        + " dims=" + resource.dimensions[0] + "x" + resource.dimensions[1]
+                        + " size=" + size);
             }
             resource.bytes = new byte[size];
             in.get(resource.bytes);

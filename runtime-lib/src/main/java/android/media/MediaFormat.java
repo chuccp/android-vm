@@ -1,11 +1,10 @@
 package android.media;
 
-/**
- * Guest 侧 android.media.MediaFormat（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+
+/** Guest 侧 android.media.MediaFormat（AOSP 键值容器语义）。 */
 public final class MediaFormat {
 
     public static final int COLOR_RANGE_FULL = 1;
@@ -183,141 +182,147 @@ public final class MediaFormat {
     public static final int VIDEO_ENCODING_STATISTICS_LEVEL_1 = 1;
     public static final int VIDEO_ENCODING_STATISTICS_LEVEL_NONE = 0;
 
+    private final Map<String, Object> map = new HashMap<String, Object>();
+    private final Map<String, Boolean> features = new HashMap<String, Boolean>();
+
     public MediaFormat() {
     }
 
-    public MediaFormat(android.media.MediaFormat a0) {
+    public MediaFormat(android.media.MediaFormat other) {
+        if (other != null) {
+            if (other.map != null) {
+                java.util.Iterator it = other.map.keySet().iterator();
+                while (it.hasNext()) {
+                    Object k = it.next();
+                    map.put((String) k, other.map.get(k));
+                }
+            }
+        }
     }
 
-    public boolean containsKey(java.lang.String a0) {
-        return false;
+    public boolean containsKey(String name) { return map.containsKey(name); }
+    public boolean containsFeature(String name) { return features.containsKey(name); }
+    public int getValueTypeForKey(String name) {
+        Object v = map.get(name);
+        if (v == null) return TYPE_NULL;
+        if (v instanceof Integer) return TYPE_INTEGER;
+        if (v instanceof Long) return TYPE_LONG;
+        if (v instanceof Float) return TYPE_FLOAT;
+        if (v instanceof String) return TYPE_STRING;
+        if (v instanceof java.nio.ByteBuffer) return TYPE_BYTE_BUFFER;
+        return TYPE_NULL;
     }
 
-    public boolean containsFeature(java.lang.String a0) {
-        return false;
+    public Number getNumber(String name) {
+        Object v = map.get(name);
+        return v instanceof Number ? (Number) v : null;
     }
 
-    public int getValueTypeForKey(java.lang.String a0) {
-        return 0;
+    public Number getNumber(String name, Number defaultValue) {
+        Number n = getNumber(name);
+        return n != null ? n : defaultValue;
     }
 
-    public java.lang.Number getNumber(java.lang.String a0) {
-        return null;
+    public int getInteger(String name) {
+        Object v = map.get(name);
+        if (v instanceof Number) return ((Number) v).intValue();
+        throw new java.lang.ClassCastException("not an integer: " + name);
     }
 
-    public java.lang.Number getNumber(java.lang.String a0, java.lang.Number a1) {
-        return null;
+    public int getInteger(String name, int defaultValue) {
+        Object v = map.get(name);
+        return v instanceof Number ? ((Number) v).intValue() : defaultValue;
     }
 
-    public int getInteger(java.lang.String a0) {
-        return 0;
+    public long getLong(String name) {
+        Object v = map.get(name);
+        if (v instanceof Number) return ((Number) v).longValue();
+        throw new java.lang.ClassCastException("not a long: " + name);
     }
 
-    public int getInteger(java.lang.String a0, int a1) {
-        return 0;
+    public long getLong(String name, long defaultValue) {
+        Object v = map.get(name);
+        return v instanceof Number ? ((Number) v).longValue() : defaultValue;
     }
 
-    public long getLong(java.lang.String a0) {
-        return 0L;
+    public float getFloat(String name) {
+        Object v = map.get(name);
+        if (v instanceof Number) return ((Number) v).floatValue();
+        throw new java.lang.ClassCastException("not a float: " + name);
     }
 
-    public long getLong(java.lang.String a0, long a1) {
-        return 0L;
+    public float getFloat(String name, float defaultValue) {
+        Object v = map.get(name);
+        return v instanceof Number ? ((Number) v).floatValue() : defaultValue;
     }
 
-    public float getFloat(java.lang.String a0) {
-        return 0.0f;
+    public String getString(String name) {
+        Object v = map.get(name);
+        return v instanceof String ? (String) v : null;
     }
 
-    public float getFloat(java.lang.String a0, float a1) {
-        return 0.0f;
+    public String getString(String name, String defaultValue) {
+        String s = getString(name);
+        return s != null ? s : defaultValue;
     }
 
-    public java.lang.String getString(java.lang.String a0) {
-        return null;
+    public java.nio.ByteBuffer getByteBuffer(String name) {
+        Object v = map.get(name);
+        return v instanceof java.nio.ByteBuffer ? (java.nio.ByteBuffer) v : null;
     }
 
-    public java.lang.String getString(java.lang.String a0, java.lang.String a1) {
-        return null;
+    public java.nio.ByteBuffer getByteBuffer(String name, java.nio.ByteBuffer defaultValue) {
+        java.nio.ByteBuffer b = getByteBuffer(name);
+        return b != null ? b : defaultValue;
     }
 
-    public java.nio.ByteBuffer getByteBuffer(java.lang.String a0) {
-        return null;
+    public boolean getFeatureEnabled(String name) {
+        Boolean b = features.get(name);
+        return b != null && b.booleanValue();
     }
 
-    public java.nio.ByteBuffer getByteBuffer(java.lang.String a0, java.nio.ByteBuffer a1) {
-        return null;
+    public void setInteger(String name, int value) { map.put(name, Integer.valueOf(value)); }
+    public void setLong(String name, long value) { map.put(name, Long.valueOf(value)); }
+    public void setFloat(String name, float value) { map.put(name, Float.valueOf(value)); }
+    public void setString(String name, String value) { map.put(name, value); }
+    public void setByteBuffer(String name, java.nio.ByteBuffer bytes) { map.put(name, bytes); }
+    public void removeKey(String name) { map.remove(name); }
+    public void removeFeature(String name) { features.remove(name); }
+    public Set getKeys() { return map.keySet(); }
+    public Set getFeatures() { return features.keySet(); }
+    public void setFeatureEnabled(String name, boolean enabled) { features.put(name, Boolean.valueOf(enabled)); }
+
+    public static android.media.MediaFormat createAudioFormat(String mime, int sampleRate, int channelCount) {
+        MediaFormat f = new MediaFormat();
+        f.setString(KEY_MIME, mime);
+        f.setInteger("sample-rate", sampleRate);
+        f.setInteger(KEY_CHANNEL_COUNT, channelCount);
+        return f;
     }
 
-    public boolean getFeatureEnabled(java.lang.String a0) {
-        return false;
+    public static android.media.MediaFormat createSubtitleFormat(String mime, String language) {
+        MediaFormat f = new MediaFormat();
+        f.setString(KEY_MIME, mime);
+        f.setString("language", language);
+        return f;
     }
 
-    public void setInteger(java.lang.String a0, int a1) {
-    }
-
-    public void setLong(java.lang.String a0, long a1) {
-    }
-
-    public void setFloat(java.lang.String a0, float a1) {
-    }
-
-    public void setString(java.lang.String a0, java.lang.String a1) {
-    }
-
-    public void setByteBuffer(java.lang.String a0, java.nio.ByteBuffer a1) {
-    }
-
-    public void removeKey(java.lang.String a0) {
-    }
-
-    public void removeFeature(java.lang.String a0) {
-    }
-
-    public java.util.Set getKeys() {
-        return null;
-    }
-
-    public java.util.Set getFeatures() {
-        return null;
-    }
-
-    public void setFeatureEnabled(java.lang.String a0, boolean a1) {
-    }
-
-    public static android.media.MediaFormat createAudioFormat(java.lang.String a0, int a1, int a2) {
-        return null;
-    }
-
-    public static android.media.MediaFormat createSubtitleFormat(java.lang.String a0, java.lang.String a1) {
-        return null;
-    }
-
-    public static android.media.MediaFormat createVideoFormat(java.lang.String a0, int a1, int a2) {
-        return null;
+    public static android.media.MediaFormat createVideoFormat(String mime, int width, int height) {
+        MediaFormat f = new MediaFormat();
+        f.setString(KEY_MIME, mime);
+        f.setInteger(KEY_WIDTH, width);
+        f.setInteger(KEY_HEIGHT, height);
+        return f;
     }
 
     public java.lang.String toString() {
-        return null;
+        return map.toString();
     }
 
     public final class QpOffsetRect {
-
-        public QpOffsetRect() {
-        }
-
-        public QpOffsetRect(android.graphics.Rect a0, int a1) {
-        }
-
-        public void set(android.graphics.Rect a0, int a1) {
-        }
-
-        public java.lang.String flattenToString() {
-            return null;
-        }
-
-        public static java.lang.String flattenToString(java.util.List a0) {
-            return null;
-        }
+        public QpOffsetRect() {}
+        public QpOffsetRect(android.graphics.Rect rect, int flags) {}
+        public void set(android.graphics.Rect rect, int flags) {}
+        public java.lang.String flattenToString() { return ""; }
     }
 }

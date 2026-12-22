@@ -8,6 +8,7 @@
 #include "core/guest_metrics.h"
 #include "core/exception.h"
 #include "vm/virtual_invoke.h"
+#include <unistd.h>
 #if defined(__ANDROID__)
 #include <android/imagedecoder.h>
 #endif
@@ -2535,6 +2536,173 @@ Value VmAssetsOpenInApk(VMState& state, VObject* self, const Value* args, size_t
   }
   if (!bytes.empty()) std::memcpy(arr->data(), bytes.data(), bytes.size());
   r.ref = arr;
+  return r;
+}
+
+namespace {
+Value MakeStringArrayValue(VMState& state, const std::vector<std::string>& items) {
+  Value r{};
+  VClass* str_cls = state.linker->FindClass("Ljava/lang/String;");
+  VClass* arr_cls = str_cls != nullptr ? state.linker->FindArrayClass(str_cls) : nullptr;
+  VArray* arr = arr_cls != nullptr
+                    ? state.linker->AllocArray(arr_cls, static_cast<int32_t>(items.size()))
+                    : nullptr;
+  if (arr == nullptr) return r;
+  for (size_t i = 0; i < items.size(); i++) {
+    SetArrRef(arr, static_cast<int32_t>(i),
+              reinterpret_cast<ObjHeader*>(ResAllocStr(state, items[i])));
+  }
+  r.ref = arr;
+  return r;
+}
+}  // namespace
+
+// android.content.res.VmAssets.list(String)：base APK 的 assets/<path>/ 子项
+// （AssetManager.list 语义；与 AOSP 一致返回直接子文件名/目录名数组）。
+Value VmAssetsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  std::string apk = ResApkPath(CtxResourcesSnapshot());
+  if (seam == nullptr || seam->list_asset_dir == nullptr || apk.empty()) return r;
+  std::string path = Mutf8Arg(args[0]);
+  std::vector<std::string> names;
+  std::string err;
+  if (!seam->list_asset_dir(apk, path, &names, &err)) return r;
+  return MakeStringArrayValue(state, names);
+}
+
+// android.content.res.VmAssets.listInApk(String apkPath, String path)：split /
+// 外部 APK 的资产目录列表（AssetManager.addAssetPath 后查找源）。
+Value VmAssetsListInApk(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->list_asset_dir == nullptr) return r;
+  std::string apk = Mutf8Arg(args[0]);
+  std::string path = Mutf8Arg(args[1]);
+  if (apk.empty()) return r;
+  std::string host_apk = apk;
+  FILE* probe = std::fopen(host_apk.c_str(), "rb");
+  if (probe != nullptr) {
+    std::fclose(probe);
+  } else {
+    std::string mapped = GuestPathToHost(apk);
+    if (!mapped.empty()) host_apk = mapped;
+  }
+  std::vector<std::string> names;
+  std::string err;
+  if (!seam->list_asset_dir(host_apk, path, &names, &err)) return r;
+  return MakeStringArrayValue(state, names);
+}
+
+// android.content.res.VmAssets.openFd(String)：assets/<name> 的 APK fd 与
+// entry 数据区间 [start, start+length)（AssetManager.openFd 语义源；返回 null
+// 表示查无/压缩 entry，Java 侧转 FileNotFoundException）。
+Value VmAssetsOpenFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  std::string apk = ResApkPath(CtxResourcesSnapshot());
+  if (seam == nullptr || seam->open_asset_fd == nullptr || apk.empty()) return r;
+  std::string name = Mutf8Arg(args[0]);
+  int fd = -1;
+  long long start = 0;
+  long long length = 0;
+  std::string err;
+  if (!seam->open_asset_fd(apk, name, &fd, &start, &length, &err)) return r;
+  VClass* long_cls = state.linker->FindClass("[J");
+  VArray* arr = long_cls != nullptr ? state.linker->AllocArray(long_cls, 3) : nullptr;
+  if (arr == nullptr) {
+    if (fd >= 0) ::close(fd);
+    return r;
+  }
+  arr->store_raw(0, static_cast<uint64_t>(static_cast<int64_t>(fd)));
+  arr->store_raw(1, static_cast<uint64_t>(start));
+  arr->store_raw(2, static_cast<uint64_t>(length));
+  r.ref = arr;
+  return r;
+}
+
+// android.content.res.VmResources.openRawFd(Resources, int)：resId 对应 APK zip
+// entry 的 fd 与数据区间 [start, start+length)（Resources.openRawResourceFd 语义源；
+// 返回 null 表示查无 / 非 stored entry，Java 侧转 NotFoundException）。
+Value VmResOpenRawFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  std::string apk = ResApkPath(reinterpret_cast<VObject*>(args[0].ref));
+  if (seam == nullptr || seam->open_resource_fd == nullptr || apk.empty()) return r;
+  int fd = -1;
+  long long start = 0;
+  long long length = 0;
+  std::string err;
+  if (!seam->open_resource_fd(apk, static_cast<uint32_t>(args[1].i), &fd, &start, &length,
+                              &err)) {
+    return r;
+  }
+  VClass* long_cls = state.linker->FindClass("[J");
+  VArray* arr = long_cls != nullptr ? state.linker->AllocArray(long_cls, 3) : nullptr;
+  if (arr == nullptr) {
+    if (fd >= 0) ::close(fd);
+    return r;
+  }
+  arr->store_raw(0, static_cast<uint64_t>(static_cast<int64_t>(fd)));
+  arr->store_raw(1, static_cast<uint64_t>(start));
+  arr->store_raw(2, static_cast<uint64_t>(length));
+  r.ref = arr;
+  return r;
+}
+
+// android.content.res.Resources.openRawResourceFd(int[, TypedValue])：
+// 通用 AOSP 语义 —— 经 VmResources.openRawFd 得到 (fd, startOffset, length) 后由
+// guest 侧 VmResourceFdHelper 装配 AssetFileDescriptor；查无/非 stored entry 时
+// 抛 Resources.NotFoundException。
+Value ResOpenRawResourceFd(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1) {
+    state.ThrowNew("Landroid/content/res/Resources$NotFoundException;", "Resource ID #0x0");
+    *ok = false;
+    return r;
+  }
+  VClass* klass = state.linker->FindClass("Landroid/content/res/VmResourceFdHelper;");
+  if (klass == nullptr || !CheckClassDefinition(state, klass) ||
+      !state.linker->InitializeClass(klass, &state)) {
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
+                     "Landroid/content/res/VmResourceFdHelper;");
+    }
+    *ok = false;
+    return r;
+  }
+  const std::vector<std::string> params = {"Landroid/content/res/Resources;", "I"};
+  for (auto& m : klass->direct_methods) {
+    if (m.name != "open" || m.param_types != params) continue;
+    Value cargs[2] = {};
+    cargs[0].ref = self;
+    cargs[1] = args[0];
+    Value out{};
+    if (!InvokeMethod(state, &m, cargs, 2, &out) || state.HasPendingException()) {
+      *ok = false;
+      return r;
+    }
+    r.ref = out.ref;
+    return r;
+  }
+  state.ThrowNew("Ljava/lang/NoSuchMethodError;",
+                 "Landroid/content/res/VmResourceFdHelper;.open(Landroid/content/res/Resources;I)"
+                 "Landroid/content/res/AssetFileDescriptor;");
+  *ok = false;
   return r;
 }
 

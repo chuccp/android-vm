@@ -7,4 +7,11 @@ public final class VmAssets {
     public static native byte[] open(String fileName);
 
     public static native byte[] openInApk(String apkPath, String fileName);
+
+    public static native String[] list(String path);
+
+    public static native String[] listInApk(String apkPath, String path);
+
+    /** assets/<name> 的 APK fd + 数据区间：{fd, startOffset, length}；查无/压缩返回 null。 */
+    public static native long[] openFd(String fileName);
 }

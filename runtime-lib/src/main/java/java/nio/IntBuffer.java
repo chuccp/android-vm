@@ -1,0 +1,131 @@
+package java.nio;
+
+/** IntBuffer 视图面（ByteBuffer.asIntBuffer() 落点；共享底层字节存储，独立 position/limit）。 */
+public final class IntBuffer extends Buffer implements Comparable<IntBuffer> {
+
+    private final ByteBuffer src;
+    private final int base;
+    private ByteOrder order = ByteOrder.BIG_ENDIAN;
+
+    IntBuffer(ByteBuffer source) {
+        super(-1, 0, source.remaining() / 4, source.remaining() / 4);
+        this.src = source.duplicate();
+        this.base = source.position();
+        this.src.order(ByteOrder.BIG_ENDIAN);
+    }
+
+    private IntBuffer(ByteBuffer src, int base, int cap) {
+        super(-1, 0, cap, cap);
+        this.src = src;
+        this.base = base;
+    }
+
+    public final ByteOrder order() {
+        return order;
+    }
+
+    public final IntBuffer order(ByteOrder bo) {
+        if (bo == null) throw new NullPointerException("order");
+        order = bo;
+        src.order(bo);
+        return this;
+    }
+
+    private int idx(int i) {
+        return base + i * 4;
+    }
+
+    @Override Object base() { return src; }
+
+    @Override public boolean isReadOnly() { return src.isReadOnly(); }
+    @Override public boolean hasArray() { return false; }
+    @Override public Object array() { throw new UnsupportedOperationException(); }
+    @Override public int arrayOffset() { throw new UnsupportedOperationException(); }
+    @Override public boolean isDirect() { return src.isDirect(); }
+
+    @Override public IntBuffer slice() {
+        return new IntBuffer(src, base + position() * 4, remaining());
+    }
+
+    @Override public IntBuffer duplicate() {
+        IntBuffer b = new IntBuffer(src, base, capacity());
+        b.limit(limit());
+        b.position(position());
+        b.order = order;
+        return b;
+    }
+
+    public IntBuffer asReadOnlyBuffer() {
+        return duplicate();
+    }
+
+    public int get() {
+        return src.order(order).getInt(idx(nextGetIndex()));
+    }
+
+    public int get(int index) {
+        return src.order(order).getInt(idx(checkIndex(index)));
+    }
+
+    public IntBuffer get(int[] dst, int offset, int length) {
+        checkBounds(offset, length, dst.length);
+        if (length > remaining()) throw new BufferUnderflowException();
+        for (int i = 0; i < length; i++) dst[offset + i] = get();
+        return this;
+    }
+
+    public IntBuffer get(int[] dst) {
+        return get(dst, 0, dst.length);
+    }
+
+    public IntBuffer put(int value) {
+        src.order(order).putInt(idx(nextPutIndex()), value);
+        return this;
+    }
+
+    public IntBuffer put(int index, int value) {
+        src.order(order).putInt(idx(checkIndex(index)), value);
+        return this;
+    }
+
+    public IntBuffer put(IntBuffer source) {
+        if (source == this) throw new IllegalArgumentException();
+        int n = source.remaining();
+        if (n > remaining()) throw new BufferOverflowException();
+        for (int i = 0; i < n; i++) put(source.get());
+        return this;
+    }
+
+    public IntBuffer put(int[] srcArr, int offset, int length) {
+        checkBounds(offset, length, srcArr.length);
+        if (length > remaining()) throw new BufferOverflowException();
+        for (int i = 0; i < length; i++) put(srcArr[offset + i]);
+        return this;
+    }
+
+    public final IntBuffer put(int[] srcArr) {
+        return put(srcArr, 0, srcArr.length);
+    }
+
+    public final IntBuffer compact() {
+        int rem = remaining();
+        for (int i = 0; i < rem; i++) put(i, get(position() + i));
+        position(rem);
+        limit(capacity());
+        return this;
+    }
+
+    public int compareTo(IntBuffer that) {
+        int n = Math.min(remaining(), that.remaining());
+        for (int k = 0; k < n; k++) {
+            int i = position() + k, j = that.position() + k;
+            int cmp = Integer.compare(get(i), that.get(j));
+            if (cmp != 0) return cmp;
+        }
+        return remaining() - that.remaining();
+    }
+
+    @Override public String toString() {
+        return getClass().getName() + "[pos=" + position() + " lim=" + limit() + " cap=" + capacity() + "]";
+    }
+}

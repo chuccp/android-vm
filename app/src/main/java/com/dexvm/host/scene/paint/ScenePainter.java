@@ -137,6 +137,15 @@ public final class ScenePainter {
             return byOrder != 0 ? byOrder
                     : Integer.compare(left.renderPath, right.renderPath);
         });
+        for (SceneNode dbg : nodes) {
+            if (dbg.className.contains("ComposeView") || dbg.overlayDrawResourceId() != 0) {
+                android.util.Log.i("DexVmSceneHost", "rebuild node=" + dbg.objectId + " "
+                        + dbg.className + " layer=" + dbg.layerId + " path=" + dbg.renderPath
+                        + " b=" + dbg.bounds[0] + "," + dbg.bounds[1] + "," + dbg.bounds[2]
+                        + "," + dbg.bounds[3] + " ov=" + dbg.overlayDrawResourceId()
+                        + " hasOv=" + renderer.hasOverlayDraw(dbg) + " alpha=" + dbg.alpha);
+            }
+        }
         // app-owned ViewGroup dispatchDraw overlay：AOSP 语义下 overlay 绘制发生在
         // 该节点子树之后；按树序把 overlay 标记插到子树最后一项之后，band 遇到
         // 标记时回放 overlay 并关闭节点开启的合成层。

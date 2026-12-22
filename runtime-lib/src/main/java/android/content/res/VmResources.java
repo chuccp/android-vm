@@ -30,4 +30,6 @@ public final class VmResources {
     public static native int getInteger(Resources resources, int id);
 
     public static native boolean getBoolean(Resources resources, int id);
+
+    public static native long[] openRawFd(Resources resources, int id);
 }

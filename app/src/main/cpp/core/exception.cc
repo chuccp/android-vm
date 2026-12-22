@@ -314,6 +314,30 @@ void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
   }
 #endif
   CaptureThrowBacktrace(*this);
+#if defined(__ANDROID__)
+  if (descriptor.find("NullPointerException") != std::string_view::npos ||
+      descriptor.find("ExceptionInInitializerError") != std::string_view::npos ||
+      descriptor.find("NoClassDefFoundError") != std::string_view::npos) {
+    static int coro_throw_n = 0;
+    bool in_coro = false;
+    for (const Frame* f : frame_stack) {
+      if (f != nullptr && f->method != nullptr && f->method->declaring != nullptr &&
+          f->method->declaring->descriptor.find("kotlinx/coroutines") != std::string::npos) {
+        in_coro = true;
+        break;
+      }
+    }
+    if (in_coro && coro_throw_n < 8) {
+      coro_throw_n++;
+      char tag[256];
+      snprintf(tag, sizeof(tag), "corothrow:%.*s:%.80s",
+               static_cast<int>(descriptor.size()), descriptor.data(),
+               msg.empty() ? "" : std::string(msg).c_str());
+      extern void DumpJavaStackForDiag(const char* tag);
+      DumpJavaStackForDiag(tag);
+    }
+  }
+#endif
 #if DEXVM_THROW_DIAG
   ProbeThrow(*this, descriptor, msg);
 #endif

@@ -62,6 +62,16 @@ public class MediaPlayer {
         mDataSource = uri == null ? null : uri.toString();
     }
 
+    public void setDataSource(java.io.FileDescriptor fd) throws java.io.IOException {
+        setDataSource(fd, 0L, 0x7fffffffffffffffL);
+    }
+
+    public void setDataSource(java.io.FileDescriptor fd, long offset, long length)
+            throws java.io.IOException {
+        if (fd == null) throw new java.io.IOException("null fd");
+        mDataSource = "fd:" + fd + "@" + offset + "+" + length;
+    }
+
     public String getDataSourcePath() {
         return mDataSource;
     }
