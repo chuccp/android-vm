@@ -20,6 +20,7 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <memory>
 #include <vector>
 
 #include "bridge/bridge.h"
@@ -192,7 +193,7 @@ struct PropValue {
   std::string s;
   int32_t rect[4] = {0, 0, 0, 0};
   HostHandle handle;
-  std::vector<uint8_t> bytes;
+  std::shared_ptr<const std::vector<uint8_t>> bytes;
 
   static PropValue Int(int32_t v);
   static PropValue Float(float v);
@@ -201,6 +202,7 @@ struct PropValue {
   static PropValue Rect(int32_t l, int32_t t, int32_t r, int32_t b);
   static PropValue Point(int32_t x, int32_t y);
   static PropValue Bytes(std::vector<uint8_t> v);
+  static PropValue SharedBytes(std::shared_ptr<const std::vector<uint8_t>> v);
   bool operator==(const PropValue& o) const;
 };
 

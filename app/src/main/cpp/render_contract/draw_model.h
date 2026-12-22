@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +49,8 @@ struct DrawCommand {
   uint32_t color = 0;
   std::u16string text;
   std::vector<uint32_t> bits;
+  // kDrawBitmap 的共享像素缓冲（AOSP 位图引用语义）；非空时 bits 为空。
+  std::shared_ptr<const std::vector<uint32_t>> image_bits;
   void* render_node = nullptr;
 };
 
@@ -235,6 +238,24 @@ class DrawCommandRecorder final : public DrawSink {
                     int32_t source_right, int32_t source_bottom,
                     float dest_left, float dest_top, float dest_right,
                     float dest_bottom, const int32_t* pixels) override {
+    std::shared_ptr<const std::vector<uint32_t>> shared;
+    if (pixels != nullptr && source_width > 0 && source_height > 0) {
+      const size_t count = static_cast<size_t>(source_width) *
+                           static_cast<size_t>(source_height);
+      auto copy = std::make_shared<std::vector<uint32_t>>(count);
+      std::memcpy(copy->data(), pixels, count * sizeof(uint32_t));
+      shared = std::move(copy);
+    }
+    OnDrawBitmapShared(source_width, source_height, source_left, source_top,
+                       source_right, source_bottom, dest_left, dest_top,
+                       dest_right, dest_bottom, shared);
+  }
+
+  void OnDrawBitmapShared(
+      int32_t source_width, int32_t source_height, int32_t source_left,
+      int32_t source_top, int32_t source_right, int32_t source_bottom,
+      float dest_left, float dest_top, float dest_right, float dest_bottom,
+      const std::shared_ptr<const std::vector<uint32_t>>& pixels) override {
     DrawCommand command;
     command.op = DrawOp::kDrawBitmap;
     command.i[0] = source_width;
@@ -247,14 +268,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[1] = dest_top;
     command.f[2] = dest_right;
     command.f[3] = dest_bottom;
-    if (pixels != nullptr && source_width > 0 && source_height > 0) {
-      const size_t count = static_cast<size_t>(source_width) *
-                           static_cast<size_t>(source_height);
-      command.bits.resize(count);
-      for (size_t index = 0; index < count; ++index) {
-        command.bits[index] = static_cast<uint32_t>(pixels[index]);
-      }
-    }
+    command.image_bits = pixels;
     stream_.push_back(std::move(command));
   }
 

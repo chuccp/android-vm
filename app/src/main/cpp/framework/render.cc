@@ -19,7 +19,10 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <new>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -594,6 +597,17 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
     }
     if (local_ != nullptr && !muted_) {
       local_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
+    }
+  }
+  void OnDrawBitmapShared(
+      int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr, int32_t sb,
+      float dl, float dt, float dr, float db,
+      const std::shared_ptr<const std::vector<uint32_t>>& pixels) override {
+    if (outer_ != nullptr) {
+      outer_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
+    }
+    if (local_ != nullptr && !muted_) {
+      local_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
     }
   }
   void OnDrawLine(float x0, float y0, float x1, float y1, float stroke, uint32_t argb,
@@ -2156,6 +2170,86 @@ void MatrixWrite6(VObject* mo, const float in[6]) {
   set_f(5, in[5]);
 }
 
+// ---- AOSP 位图引用语义：DisplayList 共享只读像素缓冲 ----
+// 同一个 guest Bitmap（对象 + mBuffer 数组 + 尺寸 + mGeneration）跨帧复用同一
+// 只读像素副本；Canvas(Bitmap) 作为宿主可变位图绘制时标记 volatile，不跨帧浅拷贝。
+namespace {
+struct DrawCacheBitmapKey {
+  const void* bitmap;
+  const void* buffer;
+  int32_t width;
+  int32_t height;
+  int32_t generation;
+  bool operator==(const DrawCacheBitmapKey& o) const {
+    return bitmap == o.bitmap && buffer == o.buffer && width == o.width &&
+           height == o.height && generation == o.generation;
+  }
+};
+struct DrawCacheBitmapKeyHash {
+  size_t operator()(const DrawCacheBitmapKey& k) const {
+    size_t h = std::hash<const void*>{}(k.bitmap);
+    h ^= std::hash<const void*>{}(k.buffer) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.width) * 73856093u ^ static_cast<size_t>(k.height) * 19349663u ^
+         static_cast<size_t>(k.generation) * 83492791u;
+    return h;
+  }
+};
+std::mutex g_draw_bitmap_cache_mu;
+std::unordered_map<DrawCacheBitmapKey, std::weak_ptr<std::vector<uint32_t>>,
+                   DrawCacheBitmapKeyHash> g_draw_bitmap_cache;
+std::unordered_set<const void*> g_draw_bitmap_volatile;
+}  // namespace
+
+void MarkGuestBitmapVolatile(runtime::VObject* bitmap) {
+  if (bitmap == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
+  if (g_draw_bitmap_volatile.size() < 4096) {
+    g_draw_bitmap_volatile.insert(bitmap);
+  }
+}
+
+namespace {
+bool DrawCacheIsBitmapVolatile(VObject* bitmap) {
+  std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
+  return g_draw_bitmap_volatile.count(bitmap) != 0;
+}
+int32_t DrawCacheBitmapGeneration(VObject* bitmap) {
+  VField* gf = FindInstanceField(bitmap->klass, "mGeneration");
+  return gf != nullptr ? GetIField(bitmap, gf->offset) : 0;
+}
+bool DrawCacheBitmapHasEncoded(VObject* bitmap) {
+  VField* ef = FindInstanceField(bitmap->klass, "mEncodedBytes");
+  return ef != nullptr && GetRefField(bitmap, ef->offset) != nullptr;
+}
+std::shared_ptr<const std::vector<uint32_t>> ShareGuestBitmapPixels(
+    VObject* bitmap, const int32_t* buf, int32_t w, int32_t h) {
+  if (bitmap == nullptr || buf == nullptr || w <= 0 || h <= 0) return nullptr;
+  const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
+  if (count == 0 || count > (16u << 20)) return nullptr;
+  if (DrawCacheIsBitmapVolatile(bitmap) || DrawCacheBitmapHasEncoded(bitmap)) {
+    auto copy = std::make_shared<std::vector<uint32_t>>(count);
+    std::memcpy(copy->data(), buf, count * sizeof(uint32_t));
+    return copy;
+  }
+  const DrawCacheBitmapKey key{bitmap, buf, w, h, DrawCacheBitmapGeneration(bitmap)};
+  std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
+  auto it = g_draw_bitmap_cache.find(key);
+  if (it != g_draw_bitmap_cache.end()) {
+    if (auto existing = it->second.lock()) return existing;
+  }
+  if (g_draw_bitmap_cache.size() > 1024) {
+    for (auto cur = g_draw_bitmap_cache.begin(); cur != g_draw_bitmap_cache.end();) {
+      if (cur->second.expired()) cur = g_draw_bitmap_cache.erase(cur);
+      else ++cur;
+    }
+  }
+  auto shared = std::make_shared<std::vector<uint32_t>>(count);
+  std::memcpy(shared->data(), buf, count * sizeof(uint32_t));
+  g_draw_bitmap_cache[key] = shared;
+  return shared;
+}
+}  // namespace
+
 // Bitmap：mWidth/mHeight/mBuffer（int[] ARGB）。
 bool BitmapRead(VObject* bmp, int32_t* w, int32_t* h, const int32_t** buf) {
   if (bmp == nullptr) return false;
@@ -2252,11 +2346,6 @@ bool EnsureBitmapPixels(VMState& state, VObject* bmp) {
     decoded_h = hh;
   }
   if (argb.empty() || decoded_w <= 0 || decoded_h <= 0) return false;
-  static std::atomic<int> ensure_diag{0};
-  int ediag = ensure_diag.fetch_add(1);
-  if (ediag < 30) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmBind", "ensurePixels#%d %dx%d tid=%d", ediag, decoded_w, decoded_h, (int)(size_t)pthread_self());
-  }
   VClass* int_arr = state.linker->FindClass("[I");
   if (int_arr == nullptr) { state.ClearException(); return false; }
   VArray* pixels = state.linker->AllocArray(int_arr, static_cast<int32_t>(argb.size()));
@@ -2319,6 +2408,7 @@ Value CanvasCtorBitmap(VMState& state, VObject* self, const Value* args, size_t 
     if (BitmapRead(bmp, &w, &h, &buf) && buf != nullptr) {
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
       cx->SetBitmapOwner(bmp);
+      MarkGuestBitmapVolatile(bmp);
     }
   }
   VField* f = FindInstanceField(self->klass, "mNativePtr");
@@ -2342,6 +2432,7 @@ Value CanvasSetBitmap(VMState& state, VObject* self, const Value* args, size_t n
     if (BitmapRead(bmp, &w, &h, &buf) && buf != nullptr) {
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
       cx->SetBitmapOwner(bmp);
+      MarkGuestBitmapVolatile(bmp);
     }
   }
   return Value{};
@@ -2542,6 +2633,12 @@ void ReplayRenderNodeCommands(const std::vector<dexvm::render::DrawCommand>& str
         break;
       }
       case DrawOp::kDrawBitmap: {
+        if (cmd.image_bits != nullptr) {
+          sink->OnDrawBitmapShared(cmd.i[0], cmd.i[1], cmd.i[2], cmd.i[3], cmd.i[4],
+                                   cmd.i[5], cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
+                                   cmd.image_bits);
+          break;
+        }
         const int32_t* pixels =
             cmd.bits.empty() ? nullptr
                              : reinterpret_cast<const int32_t*>(cmd.bits.data());
@@ -2870,15 +2967,6 @@ Value CanvasSave(VMState& state, VObject* self, const Value* args, size_t n, boo
   return r;
 }
 
-static std::atomic<int> g_bind_call{0};
-static inline void BindDiag(const char* what, Canvas* cx, const void* self, const Value* args, size_t n) {
-  int seq = g_bind_call.fetch_add(1);
-  if (seq < 5000) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmBind",
-        "#%d %s cx=%p self=%p sink=%p w=%d h=%d", seq, what, (void*)cx, self,
-        (void*)cx->draw_sink(), cx->Width(), cx->Height());
-  }
-}
 static void LayerAlphaDiag(VMState& state, int32_t alpha, const char* fn) {
   (void)state;
   if (alpha != 0) return;
@@ -2920,7 +3008,6 @@ Value CanvasSaveLayerRectF(VMState& state, VObject* self, const Value* args,
     *ok = false;
     return Value{};
   }
-  BindDiag("saveLayerRectF", cx, (const void*)self, args, n);
   float bounds[4] = {0, 0, static_cast<float>(cx->Width()),
                      static_cast<float>(cx->Height())};
   if (args[0].ref != nullptr) {
@@ -2941,7 +3028,6 @@ Value CanvasSaveLayerAlpha(VMState& state, VObject* self, const Value* args,
     *ok = false;
     return Value{};
   }
-  BindDiag("saveLayerAlpha", cx, (const void*)self, args, n);
   float bounds[4] = {0, 0, static_cast<float>(cx->Width()),
                      static_cast<float>(cx->Height())};
   int32_t alpha = 255;
@@ -2994,7 +3080,6 @@ Value CanvasClipRectF4(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return Value{};
   }
-  BindDiag("clipRectF4", cx, (const void*)self, args, n);
   Value r{};
   if (n >= 4) {
     r.i = cx->ClipRectF(args[0].f, args[1].f, args[2].f, args[3].f) ? 1 : 0;
@@ -3084,7 +3169,6 @@ Value CanvasClipPath(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
-  BindDiag("clipPath", cx, (const void*)self, args, n);
   std::vector<float> commands;
   int32_t fill_type = 0;
   if (!ReadPathCommands(state, reinterpret_cast<VObject*>(args[0].ref),
@@ -3108,7 +3192,6 @@ Value CanvasDrawText4(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  BindDiag("drawText4", cx, (const void*)self, args, n);
   if (cx->draw_sink() != nullptr) {
     g_cd_text++; g_cd_total++;
     static std::atomic<int> td{0};
@@ -3136,7 +3219,6 @@ Value CanvasDrawText6(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  BindDiag("drawText6", cx, (const void*)self, args, n);
   if (n < 6 || args[0].ref == nullptr) return Value{};
   // (text, start, end, x, y, paint) —— text 可为 String 或 char[]。
   int32_t start = args[1].i;
@@ -3255,7 +3337,6 @@ Value CanvasDrawLine(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
-  BindDiag("drawLine", cx, (const void*)self, args, n);
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
   cx->DrawLineF(args[0].f, args[1].f, args[2].f, args[3].f, PaintStrokeWidth(paint),
@@ -3270,7 +3351,6 @@ Value CanvasDrawLines(VMState& state, VObject* self, const Value* args, size_t n
     *ok = false;
     return Value{};
   }
-  BindDiag("drawLines", cx, (const void*)self, args, n);
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VArray* pts = reinterpret_cast<VArray*>(args[0].ref);
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
@@ -3334,7 +3414,6 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return Value{};
   }
-  BindDiag("drawRectF4", cx, (const void*)self, args, n);
   if (cx->draw_sink() != nullptr) { g_cd_rect++; g_cd_total++; }
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
@@ -3361,7 +3440,6 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
-  BindDiag("drawRectObj", cx, (const void*)self, args, n);
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
   int32_t ir[4];
@@ -3401,7 +3479,6 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
     *ok = false;
     return Value{};
   }
-  BindDiag("drawCircle", cx, (const void*)self, args, n);
   if (n < 4) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   dexvm::runtime::SkiaShaderSpec shader;
@@ -3426,7 +3503,6 @@ Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, siz
     *ok = false;
     return Value{};
   }
-  BindDiag("drawRoundRect6", cx, (const void*)self, args, n);
   if (cx->draw_sink() != nullptr) { g_cd_rr++; g_cd_total++; }
   if (n < 6) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
@@ -3453,7 +3529,6 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
     *ok = false;
     return Value{};
   }
-  BindDiag("drawRoundRectObj", cx, (const void*)self, args, n);
   if (n < 4) return Value{};
   float rect[4];
   if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect)) return Value{};
@@ -3479,7 +3554,6 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
     *ok = false;
     return Value{};
   }
-  BindDiag("drawPath", cx, (const void*)self, args, n);
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VObject* path = reinterpret_cast<VObject*>(args[0].ref);
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
@@ -3626,7 +3700,6 @@ Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t
     *ok = false;
     return Value{};
   }
-  BindDiag("drawBitmap4", cx, (const void*)self, args, n);
   if (n < 3 || args[0].ref == nullptr) return Value{};
   int32_t w = 0;
   int32_t h = 0;
@@ -3638,7 +3711,7 @@ Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
   cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, args[1].f, args[2].f, args[1].f + w,
-                      args[2].f + h);
+                      args[2].f + h, ShareGuestBitmapPixels(bo, buf, w, h));
   return Value{};
 }
 
@@ -3649,7 +3722,6 @@ Value CanvasDrawBitmapMatrix(VMState& state, VObject* self, const Value* args, s
     *ok = false;
     return Value{};
   }
-  BindDiag("drawBitmapMatrix", cx, (const void*)self, args, n);
   if (n < 3 || args[0].ref == nullptr) return Value{};
   int32_t w = 0;
   int32_t h = 0;
@@ -3660,12 +3732,13 @@ Value CanvasDrawBitmapMatrix(VMState& state, VObject* self, const Value* args, s
     return Value{};
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
+  auto shared_bits = ShareGuestBitmapPixels(bo, buf, w, h);
   float m[6];
   MatrixRead6(reinterpret_cast<VObject*>(args[1].ref), m);
   int32_t save = cx->Save();
   cx->Concat(m);
   cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, 0, 0, static_cast<float>(w),
-                      static_cast<float>(h));
+                      static_cast<float>(h), shared_bits);
   cx->RestoreToCount(save);
   return Value{};
 }
@@ -3677,7 +3750,6 @@ Value CanvasDrawBitmapRect(VMState& state, VObject* self, const Value* args, siz
     *ok = false;
     return Value{};
   }
-  BindDiag("drawBitmapRect", cx, (const void*)self, args, n);
   if (n < 4 || args[0].ref == nullptr) return Value{};
   int32_t w = 0;
   int32_t h = 0;
@@ -3688,6 +3760,7 @@ Value CanvasDrawBitmapRect(VMState& state, VObject* self, const Value* args, siz
     return Value{};
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
+  auto shared_bits = ShareGuestBitmapPixels(bo, buf, w, h);
   int32_t sr[4];
   if (!RectReadI(reinterpret_cast<VObject*>(args[1].ref), sr)) {
     sr[0] = 0;
@@ -3714,7 +3787,8 @@ Value CanvasDrawBitmapRect(VMState& state, VObject* self, const Value* args, siz
     }
     for (int i = 0; i < 4; i++) dr[i] = static_cast<float>(dri[i]);
   }
-  cx->DrawBitmapBlock(buf, w, h, sr[0], sr[1], sr[2], sr[3], dr[0], dr[1], dr[2], dr[3]);
+  cx->DrawBitmapBlock(buf, w, h, sr[0], sr[1], sr[2], sr[3], dr[0], dr[1], dr[2], dr[3],
+                      shared_bits);
   return Value{};
 }
 
@@ -3725,7 +3799,6 @@ Value CanvasDrawRGB(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  BindDiag("drawRGB", cx, (const void*)self, args, n);
   if (n < 3) return Value{};
   uint32_t color = 0xFF000000u | (static_cast<uint32_t>(args[0].i & 0xFF) << 16) |
                    (static_cast<uint32_t>(args[1].i & 0xFF) << 8) |
@@ -3855,6 +3928,8 @@ void BindCanvasClass(VClass* k) {
   AddIntrinsic(k, "save", {}, "I", kAccPublic, CanvasSave);
   AddIntrinsic(k, "saveLayer", {"F", "F", "F", "F", "Landroid/graphics/Paint;"}, "I", kAccPublic,
                CanvasSaveLayerPaint);
+  AddIntrinsic(k, "saveLayer", {"F", "F", "F", "F", "Landroid/graphics/Paint;", "I"}, "I",
+               kAccPublic, CanvasSaveLayerPaint);
   AddIntrinsic(k, "saveLayer", {"Landroid/graphics/RectF;", "Landroid/graphics/Paint;"}, "I",
                kAccPublic, CanvasSaveLayerRectF);
   AddIntrinsic(k, "saveLayer", {"Landroid/graphics/RectF;", "Landroid/graphics/Paint;", "I"}, "I",
@@ -4699,7 +4774,12 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
                              dexvm::session::GuestWindowType::kActivity, 0,
                              static_cast<uint32_t>(state.guest.vm_process_id));
       windows.UpdateBounds(content, 0, 0, width, height);
-      windows.SetFocus(content, true);
+      // AOSP 窗口层级：Activity 内容窗口先于/低于同会话 Dialog 窗口；若 Dialog
+      // 已在 Activity window.attach 之前 show（onCreate 内弹窗），Activity 根
+      // attach 不得把输入焦点从可见 Dialog 抢回底层页面。
+      if (!windows.HasVisibleDialogOrPopup()) {
+        windows.SetFocus(content, true);
+      }
       windows.SetVisibility(content, true);
       dexvm::runtime::DispatchViewAttached(state, content, true);
     }

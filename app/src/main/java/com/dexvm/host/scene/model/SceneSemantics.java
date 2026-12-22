@@ -175,7 +175,7 @@ public final class SceneSemantics {
     public static final int MAX_LAYERS = 32;
     public static final int MAX_NODES = 200_000;
     public static final int MAX_RESOURCES = 200_000;
-    public static final int MAX_RESOURCE_BYTES = 64 * 1024 * 1024;
+    public static final int MAX_RESOURCE_BYTES = 192 * 1024 * 1024;
     public static final int MAX_STRING_BYTES = 1024 * 1024;
     public static final int MAX_PROPERTIES_PER_NODE = 4096;
     public static final int MAX_PROPERTY_BYTES = 1024 * 1024;

@@ -36,9 +36,6 @@ public final class MessageQueue {
 
         message.when = front ? 0 : when;
         message.next = null;
-        if (Thread.currentThread().getName() != null && Thread.currentThread().getName().indexOf("ExoPlayer") >= 0 || (message.target != null && message.what == 1)) {
-            android.util.Log.d("DexVmMq", "enqueue thread=" + Thread.currentThread().getName() + " what=" + message.what + " when=" + when + " q=" + System.identityHashCode(this) + " head=" + (mMessages != null ? mMessages.when : -1));
-        }
         message.markInUse();
         if (front || mMessages == null || when < mMessages.when) {
             message.next = mMessages;
@@ -69,6 +66,9 @@ public final class MessageQueue {
 
     private synchronized int postSyncBarrier(long when) {
         final int token = mNextBarrierToken++;
+        android.util.Log.d("DexVmBarrier", "post thread=" + Thread.currentThread().getName()
+                + " when=" + when + " token=" + token + " q=" + System.identityHashCode(this)
+                + " uptime=" + VmLooper.uptimeMillis());
         final Message msg = Message.obtain();
         msg.markInUse();
         msg.when = when;
@@ -101,6 +101,9 @@ public final class MessageQueue {
             prev = current;
             current = current.next;
         }
+        android.util.Log.d("DexVmBarrier", "remove thread=" + Thread.currentThread().getName()
+                + " token=" + token + " found=" + (current != null)
+                + " q=" + System.identityHashCode(this));
         if (current == null) {
             throw new IllegalStateException("The specified message queue synchronization "
                     + " barrier token has not been posted or has already been removed.");
@@ -177,9 +180,6 @@ public final class MessageQueue {
                 long now = VmLooper.uptimeMillis();
                 Message msg = dequeueDueLocked(now);
                 if (msg != null) {
-                    if (Thread.currentThread().getName() != null && Thread.currentThread().getName().indexOf("ExoPlayer") >= 0) {
-                        android.util.Log.d("DexVmMq", "dequeue thread=" + Thread.currentThread().getName() + " what=" + msg.what + " q=" + System.identityHashCode(this));
-                    }
                     return msg;
                 }
                 Message head = mMessages;
@@ -190,16 +190,14 @@ public final class MessageQueue {
                     head = mMessages;
                 }
                 if (mQuitting) return null;
-                if (Thread.currentThread().getName() != null && Thread.currentThread().getName().indexOf("FrameReleaseChoreographer") >= 0) {
-                    android.util.Log.d("DexVmMqDiag", "loop q=" + System.identityHashCode(this) + " now=" + now + " head=" + (head != null ? head.when : -1) + " target=" + (head != null && head.target != null));
-                }
-
                 try {
                     if (head == null) {
                         wait();
                     } else if (head.target == null) {
                         // 同步屏障阻挡：等待 removeSyncBarrier 或新消息入队唤醒。
-                        wait(1L);
+                        android.util.Log.d("DexVmBarrier", "blocked thread=" + Thread.currentThread().getName()
+                                + " q=" + System.identityHashCode(this) + " barrierToken=" + head.arg1);
+                        wait();
                     } else {
                         long delay = head.when - now;
                         wait(delay > 0L ? delay : 1L);

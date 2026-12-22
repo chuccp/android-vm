@@ -13,12 +13,14 @@
 
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
 
 #include "core/interpreter.h"
 #include "framework/lifecycle_driver.h"
 #include "render_contract/render_output.h"
 
+namespace dexvm::runtime { struct VObject; }
 namespace dexvm::framework {
 
 // ---- MeasureSpec（AOSP 打包：高 2 位 mode，低 30 位 size）----
@@ -39,6 +41,8 @@ int32_t GetSpecMode(int32_t spec);
 // 零记录）；drawText/Rect/Bitmap/save/restore/矩阵进协议流。自绘像素
 // 光栅化已退役——本类不再向 FrameBuffer 产像素（FrameBuffer 类型下线）；
 // Canvas(Bitmap) 外置像素面（VM 堆 int[] 直写，guest Bitmap 绘制语义）保留。
+void MarkGuestBitmapVolatile(runtime::VObject* bitmap);
+
 class Canvas {
  public:
   explicit Canvas(int32_t width, int32_t height) : vp_w_(width), vp_h_(height) {
@@ -118,7 +122,8 @@ class Canvas {
                       float stroke_w, uint32_t argb, int32_t style);
   // 位图块（src int[] ARGB 行优先）→ 目的矩形（最近邻；仅外置像素面）。
   void DrawBitmapBlock(const int32_t* src, int32_t sw, int32_t sh, int32_t sl, int32_t st,
-                       int32_t sr, int32_t sb, float dl, float dt, float dr, float db);
+                       int32_t sr, int32_t sb, float dl, float dt, float dr, float db,
+                       const std::shared_ptr<const std::vector<uint32_t>>& shared_bits = {});
   void FillRectF(float l, float t, float r, float b, uint32_t argb);
 
   int32_t origin_x() const { return origin_x_; }

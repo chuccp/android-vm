@@ -57,6 +57,8 @@ public class Canvas {
     public native int save();
 
     public native int saveLayer(float left, float top, float right, float bottom, Paint paint);
+    public native int saveLayer(float left, float top, float right, float bottom, Paint paint,
+                                int saveFlags);
     public native int saveLayer(RectF bounds, Paint paint);
 
     public native int saveLayer(RectF bounds, Paint paint, int saveFlags);

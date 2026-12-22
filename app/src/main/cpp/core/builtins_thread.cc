@@ -324,46 +324,6 @@ void NotifyAllCtxsLocked() {
 }
 
 
-// TEMP DIAG watchdog: dump guest frames of threads blocked in wait primitives.
-static void DumpBlockedWaitersDiag() {
-  std::vector<VmThreadContext*> ctxs;
-  {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    ctxs = g_all_ctxs;
-  }
-  for (VmThreadContext* c : ctxs) {
-    if (c == nullptr || c->state == nullptr) continue;
-    int ws = c->wait_state.load(std::memory_order_relaxed);
-    if (ws == 0) continue;
-    ExecutionContext* ec = c->exec_ctx;
-    if (ec == nullptr) continue;
-    std::string chain;
-    int shown = 0;
-    for (auto it = ec->frame_stack.rbegin(); it != ec->frame_stack.rend() && shown < 10; ++it, ++shown) {
-      Frame* f = *it;
-      if (f == nullptr || f->method == nullptr) continue;
-      if (!chain.empty()) chain += " <- ";
-      if (f->method->declaring != nullptr) chain += f->method->declaring->descriptor;
-      chain += "."; chain += f->method->name; chain += "@"; chain += std::to_string(f->dex_pc);
-    }
-    __android_log_print(ANDROID_LOG_WARN, "DexVmWatchdog",
-                        "host_tid=%d guest_tid=%lld main=%d wait=%d depth=%d chain=%s",
-                        c->host_tid.load(std::memory_order_relaxed), (long long)c->tid,
-                        (int)c->is_main, ws, ec->interpreter_depth.load(std::memory_order_relaxed), chain.c_str());
-  }
-}
-static void StartBlockedWatchdogOnce() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    std::thread([] {
-      for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(4));
-        DumpBlockedWaitersDiag();
-      }
-    }).detach();
-  });
-}
-
 // 在 g_thread_mu + ctx->mu 保护下等待：谓词成立、超时、取消或 session stop。
 // 返回值：1 = 谓词成立；0 = 超时；-1 = 取消/stop。
 using PredFn = bool (*)(void*);
@@ -389,7 +349,6 @@ int WaitCtxLocked(std::unique_lock<std::mutex>& ulock, VmThreadContext* me,
       ClearGcRegisters(me->exec_ctx);
     }
   };
-  if (me != nullptr && me->wait_state.load(std::memory_order_relaxed) != 0) StartBlockedWatchdogOnce();
   auto timed = deadline_ms >= 0;
   auto tp = timed ? std::chrono::steady_clock::time_point(
                         std::chrono::milliseconds(deadline_ms))

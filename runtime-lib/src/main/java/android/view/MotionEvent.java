@@ -1,5 +1,6 @@
 package android.view;
 
+import android.graphics.Matrix;
 import android.os.Parcel;
 import android.os.Parcelable;
 
@@ -60,6 +61,8 @@ public final class MotionEvent extends InputEvent {
     private final float[] mRawX = new float[MAX_POINTERS];
     private final float[] mRawY = new float[MAX_POINTERS];
     private final int[] mPointerIds = new int[MAX_POINTERS];
+    private final int[] mToolTypes = new int[MAX_POINTERS];
+    private final float[] mPressures = new float[MAX_POINTERS];
     private final float[] mAxes = new float[64];
     private int mPointerCount;
     private int mAction;
@@ -89,6 +92,24 @@ public final class MotionEvent extends InputEvent {
         this.mSource = source;
         this.mFlags = flags;
         this.mPointerCount = Math.min(pointerCount, MAX_POINTERS);
+        for (int i = 0; i < mPointerCount; i++) {
+            this.mToolTypes[i] = TOOL_TYPE_FINGER;
+            this.mPressures[i] = 1.0f;
+            if (pointerProperties != null && i < pointerProperties.length && pointerProperties[i] != null) {
+                this.mPointerIds[i] = pointerProperties[i].id;
+                this.mToolTypes[i] = pointerProperties[i].toolType;
+            } else {
+                this.mPointerIds[i] = i;
+            }
+            if (pointerCoords != null && i < pointerCoords.length && pointerCoords[i] != null) {
+                PointerCoords c = pointerCoords[i];
+                this.mX[i] = c.x;
+                this.mY[i] = c.y;
+                this.mRawX[i] = c.x;
+                this.mRawY[i] = c.y;
+                this.mPressures[i] = c.pressure;
+            }
+        }
     }
 
     /** 简化构造（单指针测试面）。 */
@@ -100,6 +121,8 @@ public final class MotionEvent extends InputEvent {
         this.mRawX[0] = x;
         this.mRawY[0] = y;
         this.mPointerIds[0] = 0;
+        this.mToolTypes[0] = TOOL_TYPE_FINGER;
+        this.mPressures[0] = 1.0f;
     }
 
     /** 指针属性（AOSP MotionEvent.PointerProperties）。 */
@@ -263,6 +286,8 @@ public final class MotionEvent extends InputEvent {
             e.mRawX[i] = other.mRawX[i];
             e.mRawY[i] = other.mRawY[i];
             e.mPointerIds[i] = other.mPointerIds[i];
+            e.mToolTypes[i] = other.mToolTypes[i];
+            e.mPressures[i] = other.mPressures[i];
         }
         System.arraycopy(other.mAxes, 0, e.mAxes, 0, e.mAxes.length);
         return e;
@@ -375,11 +400,12 @@ public final class MotionEvent extends InputEvent {
     }
 
     public final float getPressure() {
-        return 1.0f;
+        return getPressure(0);
     }
 
     public final float getPressure(int pointerIndex) {
-        return 1.0f;
+        if (pointerIndex < 0 || pointerIndex >= mPointerCount) return 1.0f;
+        return this.mPressures[pointerIndex];
     }
 
     public final float getSize() {
@@ -407,7 +433,8 @@ public final class MotionEvent extends InputEvent {
     }
 
     public final int getToolType(int pointerIndex) {
-        return TOOL_TYPE_FINGER;
+        if (pointerIndex < 0 || pointerIndex >= mPointerCount) return TOOL_TYPE_UNKNOWN;
+        return this.mToolTypes[pointerIndex];
     }
 
     public final int getButtonState() {
@@ -475,11 +502,63 @@ public final class MotionEvent extends InputEvent {
         if (outPointerCoords == null) return;
         outPointerCoords.x = this.mX[pointerIndex];
         outPointerCoords.y = this.mY[pointerIndex];
+        outPointerCoords.pressure = this.mPressures[pointerIndex];
+        outPointerCoords.size = 1.0f;
     }
 
     public void getPointerProperties(int pointerIndex, PointerProperties outPointerProperties) {
         if (outPointerProperties != null) {
             outPointerProperties.id = this.mPointerIds[pointerIndex];
+            outPointerProperties.toolType = this.mToolTypes[pointerIndex];
+        }
+    }
+
+    /** AOSP MotionEvent.actionToString：调试/日志用可读动作名。 */
+    public static String actionToString(int action) {
+        int masked = action & ACTION_MASK;
+        String name;
+        switch (masked) {
+            case ACTION_DOWN: name = "ACTION_DOWN"; break;
+            case ACTION_UP: name = "ACTION_UP"; break;
+            case ACTION_MOVE: name = "ACTION_MOVE"; break;
+            case ACTION_CANCEL: name = "ACTION_CANCEL"; break;
+            case ACTION_OUTSIDE: name = "ACTION_OUTSIDE"; break;
+            case ACTION_POINTER_DOWN: name = "ACTION_POINTER_DOWN"; break;
+            case ACTION_POINTER_UP: name = "ACTION_POINTER_UP"; break;
+            case ACTION_HOVER_MOVE: name = "ACTION_HOVER_MOVE"; break;
+            case ACTION_SCROLL: name = "ACTION_SCROLL"; break;
+            case ACTION_HOVER_ENTER: name = "ACTION_HOVER_ENTER"; break;
+            case ACTION_HOVER_EXIT: name = "ACTION_HOVER_EXIT"; break;
+            default: name = "ACTION_" + masked; break;
+        }
+        int index = (action & ACTION_POINTER_INDEX_MASK) >> ACTION_POINTER_INDEX_SHIFT;
+        if (masked == ACTION_POINTER_DOWN || masked == ACTION_POINTER_UP) {
+            return name + "(" + index + ")";
+        }
+        return name;
+    }
+
+    /** AOSP MotionEvent.transform：以 Matrix 变换当前坐标与 raw 坐标。 */
+    public void transform(Matrix matrix) {
+        if (matrix == null) return;
+        float[] pts = new float[MAX_POINTERS * 2];
+        for (int i = 0; i < mPointerCount; i++) {
+            pts[i * 2] = mX[i];
+            pts[i * 2 + 1] = mY[i];
+        }
+        matrix.mapPoints(pts);
+        for (int i = 0; i < mPointerCount; i++) {
+            mX[i] = pts[i * 2];
+            mY[i] = pts[i * 2 + 1];
+        }
+        for (int i = 0; i < mPointerCount; i++) {
+            pts[i * 2] = mRawX[i];
+            pts[i * 2 + 1] = mRawY[i];
+        }
+        matrix.mapPoints(pts);
+        for (int i = 0; i < mPointerCount; i++) {
+            mRawX[i] = pts[i * 2];
+            mRawY[i] = pts[i * 2 + 1];
         }
     }
 

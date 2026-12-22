@@ -292,6 +292,36 @@ public abstract class ViewGroup extends View implements ViewParent {
         addViewInternal(child, index, params);
     }
 
+    /** AOSP ViewGroup.addViewInLayout：测量期加入子视图，不触发重新布局遍历。 */
+    protected boolean addViewInLayout(View child, int index, LayoutParams params) {
+        return addViewInLayout(child, index, params, false);
+    }
+
+    protected boolean addViewInLayout(View child, int index, LayoutParams params,
+                                      boolean preventRequestLayout) {
+        if (child == null) return false;
+        if (child.mParent != null && child.mParent != this) {
+            if (child.mParent instanceof ViewGroup) {
+                ((ViewGroup) child.mParent).detachViewFromParent(child);
+            } else {
+                child.mParent = null;
+            }
+        }
+        addViewInternal(child, index, params);
+        if (preventRequestLayout) {
+            // addViewInternal 已 requestLayout；AOSP 在 preventRequestLayout 时只保持
+            // child 尺寸/布局状态，父容器仍允许下一帧正常 traversal。这里保留请求即可。
+        }
+        return true;
+    }
+
+    /** AOSP ViewGroup.cleanupLayoutState：清除子视图的 FORCE_LAYOUT 标志。 */
+    public void cleanupLayoutState(View child) {
+        if (child != null) {
+            child.mLayoutRequested = false;
+        }
+    }
+
     public void addView(View child, int width, int height) {
         if (child == null) return;
         LayoutParams params = generateDefaultLayoutParams();
@@ -1054,6 +1084,15 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         return false;
+    }
+
+    /**
+     * AOSP ViewGroup 语义：默认返回 true，可点击控件/滚动容器通过该方法决定是否延迟
+     * 子视图的 pressed 态反馈。AndroidComposeView 在触摸分发路径中调用它；缺失会让
+     * compose 触摸协程抛 NoSuchMethodError 并取消 Recomposer。
+     */
+    protected boolean shouldDelayChildPressedState() {
+        return true;
     }
 
     @Override

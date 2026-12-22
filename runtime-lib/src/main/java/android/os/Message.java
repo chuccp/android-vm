@@ -29,13 +29,15 @@ public final class Message {
     }
 
     public static Message obtain() {
-        Message message = sPool;
-        if (message == null) return new Message();
-        sPool = message.next;
-        sPoolSize--;
-        message.next = null;
-        message.flags = 0;
-        return message;
+        synchronized (Message.class) {
+            Message message = sPool;
+            if (message == null) return new Message();
+            sPool = message.next;
+            sPoolSize--;
+            message.next = null;
+            message.flags = 0;
+            return message;
+        }
     }
 
     public static Message obtain(Message source) {
@@ -106,12 +108,14 @@ public final class Message {
         when = 0;
         data = null;
         flags = FLAG_IN_USE;
-        if (sPoolSize < MAX_POOL_SIZE) {
-            next = sPool;
-            sPool = this;
-            sPoolSize++;
-        } else {
-            next = null;
+        synchronized (Message.class) {
+            if (sPoolSize < MAX_POOL_SIZE) {
+                next = sPool;
+                sPool = this;
+                sPoolSize++;
+            } else {
+                next = null;
+            }
         }
     }
 

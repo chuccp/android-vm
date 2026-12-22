@@ -9,6 +9,7 @@
 #include "core/exception.h"
 #include "vm/virtual_invoke.h"
 #include <unistd.h>
+#include <atomic>
 #if defined(__ANDROID__)
 #include <android/imagedecoder.h>
 #endif
@@ -3682,10 +3683,11 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
                     b[11] == 'P';
   if (!png && !jpg && !gif && !webp) return false;
   int32_t width = 0, height = 0;
+  int decoder_rc = -999;
 #if defined(__ANDROID__)
   AImageDecoder* decoder = nullptr;
-  if (AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) == 0 &&
-      decoder != nullptr) {
+  decoder_rc = AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder);
+  if (decoder_rc == 0 && decoder != nullptr) {
     if (const AImageDecoderHeaderInfo* header = AImageDecoder_getHeaderInfo(decoder)) {
       width = AImageDecoderHeaderInfo_getWidth(header);
       height = AImageDecoderHeaderInfo_getHeight(header);
@@ -3699,7 +3701,67 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
     height = (static_cast<int32_t>(b[20]) << 24) | (static_cast<int32_t>(b[21]) << 16) |
              (static_cast<int32_t>(b[22]) << 8) | b[23];
   }
-  if (width <= 0 || height <= 0) return false;
+  // WebP container（VP8X/VP8/VP8L）standalone 头解析：某些平台 AImageDecoder
+  // 对含扩展块（alpha/ICC）的 VP8X 返回失败，但 BitmapDrawable 只需编码字节与
+  // 固有尺寸（像素由宿主投影解码），按容器规范直接读出画布尺寸即可。
+  if (webp && (width <= 0 || height <= 0)) {
+    auto rd16 = [&](size_t off) -> int32_t {
+      if (off + 2 > bytes.size()) return 0;
+      return static_cast<int32_t>(b[off]) | (static_cast<int32_t>(b[off + 1]) << 8);
+    };
+    auto rd24 = [&](size_t off) -> int32_t {
+      if (off + 3 > bytes.size()) return 0;
+      return static_cast<int32_t>(b[off]) | (static_cast<int32_t>(b[off + 1]) << 8) |
+             (static_cast<int32_t>(b[off + 2]) << 16);
+    };
+    size_t off = 12;
+    while (off + 8 <= bytes.size()) {
+      const uint8_t* cc = b + off;
+      uint32_t csz = static_cast<uint32_t>(b[off + 4]) |
+                     (static_cast<uint32_t>(b[off + 5]) << 8) |
+                     (static_cast<uint32_t>(b[off + 6]) << 16) |
+                     (static_cast<uint32_t>(b[off + 7]) << 24);
+      const size_t payload = off + 8;
+      const size_t avail = payload <= bytes.size() ? bytes.size() - payload : 0;
+      if (cc[0] == 'V' && cc[1] == 'P' && cc[2] == '8' && cc[3] == 'X') {
+        if (avail >= 10) {
+          width = 1 + (rd24(payload + 4));
+          height = 1 + (rd24(payload + 7));
+        }
+        break;
+      }
+      if (cc[0] == 'V' && cc[1] == 'P' && cc[2] == '8' && cc[3] == ' ') {
+        if (avail >= 10) {
+          width = rd16(payload + 6) & 0x3FFF;
+          height = rd16(payload + 8) & 0x3FFF;
+        }
+        break;
+      }
+      if (cc[0] == 'V' && cc[1] == 'P' && cc[2] == '8' && cc[3] == 'L') {
+        if (avail >= 5 && b[payload] == 0x2F) {
+          const uint32_t bits = static_cast<uint32_t>(b[payload + 1]) |
+                                (static_cast<uint32_t>(b[payload + 2]) << 8) |
+                                (static_cast<uint32_t>(b[payload + 3]) << 16) |
+                                (static_cast<uint32_t>(b[payload + 4]) << 24);
+          width = static_cast<int32_t>((bits & 0x3FFF) + 1);
+          height = static_cast<int32_t>(((bits >> 14) & 0x3FFF) + 1);
+        }
+        break;
+      }
+      const size_t next = payload + csz + (csz & 1u);
+      if (next <= off || next > bytes.size()) break;
+      off = next;
+    }
+  }
+  if (width <= 0 || height <= 0) {
+    static std::atomic<int> s_drawable_fail_logs{0};
+    if (s_drawable_fail_logs.fetch_add(1) < 20) {
+      __android_log_print(ANDROID_LOG_WARN, "DexVmRes",
+                          "bitmap drawable header fail res=0x%x entry=%s size=%zu rc=%d",
+                          res_id, entry.c_str(), bytes.size(), decoder_rc);
+    }
+    return false;
+  }
   VClass* bmp_cls = state.linker->FindClass("Landroid/graphics/Bitmap;");
   if (bmp_cls == nullptr || !CheckClassDefinition(state, bmp_cls) ||
       !state.linker->InitializeClass(bmp_cls, &state)) {
@@ -3757,6 +3819,12 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
     }
   }
   if (!ctor_ok) {
+    static std::atomic<int> s_drawable_ctor_logs{0};
+    if (s_drawable_ctor_logs.fetch_add(1) < 10) {
+      __android_log_print(ANDROID_LOG_WARN, "DexVmRes",
+                          "bitmap drawable ctor fail res=0x%x entry=%s", res_id,
+                          entry.c_str());
+    }
     state.ClearException();
     return false;
   }
@@ -3797,6 +3865,12 @@ Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n,
         if (CreateBitmapDrawableFromResource(state, self, apk,
                                              static_cast<uint32_t>(args[0].i), &raster)) {
           return raster;
+        }
+        static std::atomic<int> s_raster_miss_logs{0};
+        if (s_raster_miss_logs.fetch_add(1) < 30) {
+          __android_log_print(ANDROID_LOG_WARN, "DexVmRes",
+                              "getDrawable raster miss id=0x%x path=%s",
+                              static_cast<uint32_t>(args[0].i), str.c_str());
         }
       }
       return r;

@@ -229,6 +229,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     drawText(canvas, state, command);
                     break;
                 case OP_DRAW_BITMAP:
+                case OP_DRAW_IMAGE_RESOURCE:
                     drawBitmap(canvas, state, command);
                     break;
                 case OP_DRAW_LINE:

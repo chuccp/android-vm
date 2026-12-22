@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace dexvm::render {
@@ -88,6 +89,19 @@ class DrawSink {
                             int32_t source_right, int32_t source_bottom,
                             float dest_left, float dest_top, float dest_right,
                             float dest_bottom, const int32_t* pixels) = 0;
+  // AOSP DisplayList 语义：Canvas.drawBitmap 只记录位图引用而不复制像素。
+  // 默认退化为像素指针回调，录制型 sink 可覆盖为共享只读像素缓冲。
+  virtual void OnDrawBitmapShared(
+      int32_t source_width, int32_t source_height, int32_t source_left,
+      int32_t source_top, int32_t source_right, int32_t source_bottom,
+      float dest_left, float dest_top, float dest_right, float dest_bottom,
+      const std::shared_ptr<const std::vector<uint32_t>>& pixels) {
+    OnDrawBitmap(source_width, source_height, source_left, source_top,
+                 source_right, source_bottom, dest_left, dest_top, dest_right,
+                 dest_bottom,
+                 pixels ? reinterpret_cast<const int32_t*>(pixels->data())
+                        : nullptr);
+  }
   virtual void OnDrawLine(float x0, float y0, float x1, float y1,
                           float stroke, uint32_t argb, int32_t cap) = 0;
   virtual void OnDrawCircle(float cx, float cy, float radius, bool fill,

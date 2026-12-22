@@ -86,6 +86,10 @@ public class ViewPropertyAnimator {
         return this;
     }
 
+    public TimeInterpolator getInterpolator() {
+        return this.mInterpolator;
+    }
+
     public ViewPropertyAnimator setListener(Animator.AnimatorListener listener) {
         this.mListener = listener;
         return this;
@@ -166,6 +170,102 @@ public class ViewPropertyAnimator {
     public ViewPropertyAnimator scaleY(float value) {
         mHasScaleY = true;
         mScaleY = value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator alphaBy(float value) {
+        float current = mHasAlpha ? mAlpha : (mView != null ? mView.getAlpha() : 1f);
+        mHasAlpha = true;
+        mAlpha = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator translationXBy(float value) {
+        float current = mHasTranslationX ? mTranslationX : (mView != null ? mView.getTranslationX() : 0f);
+        mHasTranslationX = true;
+        mTranslationX = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator translationYBy(float value) {
+        float current = mHasTranslationY ? mTranslationY : (mView != null ? mView.getTranslationY() : 0f);
+        mHasTranslationY = true;
+        mTranslationY = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator translationZBy(float value) {
+        float current = mHasTranslationZ ? mTranslationZ : (mView != null ? mView.getTranslationZ() : 0f);
+        mHasTranslationZ = true;
+        mTranslationZ = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator scaleXBy(float value) {
+        float current = mHasScaleX ? mScaleX : (mView != null ? mView.getScaleX() : 1f);
+        mHasScaleX = true;
+        mScaleX = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator scaleYBy(float value) {
+        float current = mHasScaleY ? mScaleY : (mView != null ? mView.getScaleY() : 1f);
+        mHasScaleY = true;
+        mScaleY = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator rotationBy(float value) {
+        float current = mHasRotation ? mRotation : (mView != null ? mView.getRotation() : 0f);
+        mHasRotation = true;
+        mRotation = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator rotationXBy(float value) {
+        float current = mHasRotationX ? mRotationX : (mView != null ? mView.getRotationX() : 0f);
+        mHasRotationX = true;
+        mRotationX = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator rotationYBy(float value) {
+        float current = mHasRotationY ? mRotationY : (mView != null ? mView.getRotationY() : 0f);
+        mHasRotationY = true;
+        mRotationY = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator xBy(float value) {
+        float current = mHasTranslationX ? mTranslationX : (mView != null ? mView.getTranslationX() : 0f);
+        mHasTranslationX = true;
+        mTranslationX = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator yBy(float value) {
+        float current = mHasTranslationY ? mTranslationY : (mView != null ? mView.getTranslationY() : 0f);
+        mHasTranslationY = true;
+        mTranslationY = current + value;
+        scheduleAutoStart();
+        return this;
+    }
+
+    public ViewPropertyAnimator zBy(float value) {
+        float current = mHasZ ? mZ : (mView != null ? mView.getZ() : 0f);
+        mHasZ = true;
+        mZ = current + value;
         scheduleAutoStart();
         return this;
     }

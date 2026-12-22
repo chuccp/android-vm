@@ -1632,22 +1632,6 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   (void)ext_trace_guard;
 #endif
   GuestThread *current_thread = threads_->Current();
-#if defined(__ANDROID__)
-  {
-    thread_local int dbg_call_seq = 0;
-    if (dbg_call_seq < 18) {
-      ++dbg_call_seq;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmCallSeq",
-                          "tid=%u host=%d n=%d name=%s a0=%llx a1=%llx a2=%llx a3=%llx",
-                          current_thread != nullptr ? current_thread->tid() : 0u,
-                          static_cast<int>(::gettid()), dbg_call_seq, name.c_str(),
-                          static_cast<unsigned long long>(cpu.ReadX(0)),
-                          static_cast<unsigned long long>(cpu.ReadX(1)),
-                          static_cast<unsigned long long>(cpu.ReadX(2)),
-                          static_cast<unsigned long long>(cpu.ReadX(3)));
-    }
-  }
-#endif
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。
   uint8_t route = entry->route.load(std::memory_order_relaxed);

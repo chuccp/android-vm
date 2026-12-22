@@ -141,12 +141,6 @@ public class Handler {
     private boolean enqueueMessage(Message message, long uptimeMillis, boolean front) {
         if (message == null) throw new NullPointerException("message == null");
         message.target = this;
-        try {
-            if (mLooper != Looper.myLooper()) {
-                Thread lt = mLooper.getThread();
-                android.util.Log.d("DexVmMq", "cross enqueue from=" + Thread.currentThread().getName() + " to=" + (lt != null ? lt.getName() : "?") + " what=" + message.what + " when=" + uptimeMillis);
-            }
-        } catch (Throwable ignored) {}
         return front ? mQueue.enqueueMessageFront(message) : mQueue.enqueueMessage(message, uptimeMillis);
     }
 

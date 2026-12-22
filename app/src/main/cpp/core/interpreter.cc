@@ -2271,26 +2271,6 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                              size_t arg_count, Value* result) {
   // 热路径：进入时一次性解析线程局部热结构，本次调用内所有字段直接按偏移读，
   // 不再每次访问都过动态 TLS resolver。
-  if (method != nullptr && method->declaring != nullptr) {
-    static std::atomic<int> dbg_trace{0};
-    if (dbg_trace.load(std::memory_order_relaxed) < 200) {
-      const char* d = method->declaring->descriptor.c_str();
-      if (std::strstr(d, "compose/ui/text/android/TextLine") ||
-          std::strstr(d, "compose/ui/text/AndroidParagraph") ||
-          std::strstr(d, "compose/ui/text/android/TextAndroidCanvas") ||
-          std::strstr(d, "compose/ui/text/android/CanvasCompat") ||
-          std::strstr(d, "compose/ui/text/android/TextLayout") ||
-          std::strstr(d, "compose/ui/text/TextPainter") ||
-          std::strstr(d, "compose/ui/text/paragraph") ||
-          std::strstr(d, "compose/ui/text/AndroidTextPaint")) {
-        int seq = dbg_trace.fetch_add(1);
-        if (seq < 400) {
-          __android_log_print(ANDROID_LOG_INFO, "DexVmCmpTrace", "#%d %s.%s", seq, d,
-                              method->name.c_str());
-        }
-      }
-    }
-  }
   GuestHotTls& hot = g_guest_hot_tls;
   // 任何 OS 线程进入 Java 代码前必须有 guest 线程上下文：原生 pthread 回调
   // JNI 时若缺失，会出现 monitor owner 为 null / GC 安全点与栈根漏登记 /
@@ -2302,35 +2282,6 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                        CurrentGuestThreadHandle(), hot.exec_ctx, &state,
                        (int)syscall(SYS_gettid));
     EnsureGuestThreadForJava(&state);
-  }
-  if (method != nullptr && method->declaring != nullptr) {
-    static std::atomic<int> trace_seq{0};
-    const std::string& td = method->declaring->descriptor;
-    const bool watch =
-        td.find("drawscope/CanvasDrawScope;") != std::string::npos ||
-        td.find("graphics/AndroidCanvas;") != std::string::npos ||
-        td.find("DrawScope$-CC;") != std::string::npos ||
-        td.find("node/LayoutNodeDrawScope;") != std::string::npos ||
-        td.find("graphics/painter/BitmapPainter;") != std::string::npos ||
-        td.find("graphics/painter/Painter;") != std::string::npos ||
-        td.find("foundation/text/modifiers/TextStringSimpleNode;") != std::string::npos ||
-        td.find("ui/text/TextPainter") != std::string::npos ||
-        td.find("graphics.AndroidImageBitmap") != std::string::npos;
-    const bool name_ok =
-        method->name.find("draw") != std::string::npos ||
-        method->name.find("Draw") != std::string::npos ||
-        method->name.find("paint") != std::string::npos ||
-        method->name.find("Paint") != std::string::npos ||
-        method->name.find("asAndroidBitmap") != std::string::npos;
-    if (watch && name_ok) {
-      int ts = trace_seq.fetch_add(1);
-      if (ts < 300) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmTr",
-            "#%d %s.%s argc=%zu code=%d bridge=%d", ts, td.c_str(),
-            method->name.c_str(), arg_count, method->code != nullptr ? 1 : 0,
-            method->bridge_fn != nullptr ? 1 : 0);
-      }
-    }
   }
   context = hot.exec_ctx;
   // 记录本线程当前处于 guest Java 调用栈内（顶层 0->1 才写原子标志）。

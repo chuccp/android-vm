@@ -57,10 +57,6 @@ final class SceneCanvasBand extends View {
                 int nodeId = overlayNodeId(rawId);
                 SceneNode overlayNode = store.node(nodeId);
                 if (overlayNode != null && overlayNode.isCanvasPath()) {
-                    android.util.Log.i("DexVmSceneHost", "overlay draw node=" + nodeId
-                            + " has=" + renderer.hasOverlayDraw(overlayNode)
-                            + " b=" + overlayNode.bounds[0] + "," + overlayNode.bounds[1]
-                            + "," + overlayNode.bounds[2] + "," + overlayNode.bounds[3]);
                     renderer.drawOverlay(canvas, overlayNode);
                 }
                 Integer restoreTo = overlaySaves.remove(nodeId);

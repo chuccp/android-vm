@@ -4,6 +4,7 @@
 // 通用 framework 桥接形态：HostHandle/PropValue 泛型（View 只是 kind=kView
 // 第一类，后续 Context 服务/Window/资源复用同骨架）。
 #include "bridge/ui_bridge_protocol.h"
+#include "bridge/draw_image_registry.h"
 
 #include "bridge/scene_protocol.h"
 #include <algorithm>
@@ -11,7 +12,9 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -891,10 +894,14 @@ void PutProp(std::vector<uint8_t>& b, const Prop& pr) {
       PutU8(b, 0);
       PutU16(b, 0);
       break;
-    case PropType::kBytes:
-      PutU32(b, static_cast<uint32_t>(pr.value.bytes.size()));
-      b.insert(b.end(), pr.value.bytes.begin(), pr.value.bytes.end());
+    case PropType::kBytes: {
+      const size_t bytes_size = pr.value.bytes ? pr.value.bytes->size() : 0;
+      PutU32(b, static_cast<uint32_t>(bytes_size));
+      if (bytes_size > 0) {
+        b.insert(b.end(), pr.value.bytes->begin(), pr.value.bytes->end());
+      }
       break;
+    }
   }
 }
 
@@ -933,7 +940,9 @@ Prop GetProp(Reader& r) {
         r.ok = false;
         break;
       }
-      pr.value.bytes.assign(r.p + r.off, r.p + r.off + len);
+      auto parsed = std::make_shared<std::vector<uint8_t>>();
+      parsed->assign(r.p + r.off, r.p + r.off + len);
+      pr.value.bytes = std::move(parsed);
       r.off += len;
       break;
     }
@@ -973,23 +982,233 @@ ViewNode GetNodeFull(Reader& r) {
   return nd;
 }
 
+void PutU32ArrayRaw(std::vector<uint8_t>& b, const uint32_t* data, size_t count) {
+  if (count == 0 || data == nullptr) return;
+  const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data);
+  b.insert(b.end(), bytes, bytes + count * sizeof(uint32_t));
+}
+
+namespace {
+uint64_t DrawImagePayloadHash(const std::vector<uint8_t>& bytes) {
+  const uint8_t* p = bytes.data();
+  const size_t n = bytes.size();
+  uint64_t h = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(n) * 0xff51afd7ed558ccdull);
+  size_t i = 0;
+  while (i + 8 <= n) {
+    uint64_t w = 0;
+    std::memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 0xff51afd7ed558ccdull;
+    h = (h << 31) | (h >> 33);
+    i += 8;
+  }
+  if (i < n) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p + i, n - i);
+    h ^= tail;
+    h *= 0xc4ceb9fe1a85ec53ull;
+  }
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 29;
+  return h;
+}
+struct DrawImageEntry {
+  std::weak_ptr<const std::vector<uint32_t>> pixels;
+  uint32_t token = 0;
+  DrawImagePayload payload;
+};
+std::mutex g_draw_image_mu;
+std::unordered_map<const void*, DrawImageEntry> g_draw_images_by_pixels;
+std::unordered_map<uint32_t, DrawImageEntry> g_draw_images_by_token;
+uint32_t g_next_draw_image_token = 1;
+
+void PruneDrawImagesLocked() {
+  if (g_draw_images_by_token.size() <= 512) return;
+  for (auto it = g_draw_images_by_token.begin(); it != g_draw_images_by_token.end();) {
+    if (it->second.pixels.expired()) {
+      g_draw_images_by_pixels.erase(it->second.payload.bytes.get());
+      it = g_draw_images_by_token.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+}  // namespace
+}  // namespace
+
+uint32_t RegisterDrawImage(const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+                           int32_t width, int32_t height) {
+  if (!pixels || width <= 0 || height <= 0) return 0;
+  const uint64_t count = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+  if (count != pixels->size() || count > (16ull << 20)) return 0;
+  std::lock_guard<std::mutex> lock(g_draw_image_mu);
+  auto existing = g_draw_images_by_pixels.find(pixels.get());
+  if (existing != g_draw_images_by_pixels.end()) {
+    auto owner = existing->second.pixels.lock();
+    if (owner && owner.get() == pixels.get()) {
+      return existing->second.token;
+    }
+  }
+  auto payload = std::make_shared<std::vector<uint8_t>>(
+      8 + static_cast<size_t>(count) * sizeof(uint32_t));
+  (*payload)[0] = static_cast<uint8_t>(width);
+  (*payload)[1] = static_cast<uint8_t>(width >> 8);
+  (*payload)[2] = static_cast<uint8_t>(width >> 16);
+  (*payload)[3] = static_cast<uint8_t>(width >> 24);
+  (*payload)[4] = static_cast<uint8_t>(height);
+  (*payload)[5] = static_cast<uint8_t>(height >> 8);
+  (*payload)[6] = static_cast<uint8_t>(height >> 16);
+  (*payload)[7] = static_cast<uint8_t>(height >> 24);
+  std::memcpy(payload->data() + 8, pixels->data(),
+              static_cast<size_t>(count) * sizeof(uint32_t));
+  DrawImagePayload info;
+  info.hash = DrawImagePayloadHash(*payload);
+  info.bytes = std::move(payload);
+  const uint32_t token = g_next_draw_image_token++;
+  DrawImageEntry entry{pixels, token, info};
+  g_draw_images_by_pixels[pixels.get()] = entry;
+  g_draw_images_by_token[token] = std::move(entry);
+  PruneDrawImagesLocked();
+  return token;
+}
+
+uint32_t RegisterDrawImageRaw(const uint32_t* pixels, int32_t width, int32_t height) {
+  if (pixels == nullptr || width <= 0 || height <= 0) return 0;
+  const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+  if (count == 0 || count > (16u << 20)) return 0;
+  auto copy = std::make_shared<std::vector<uint32_t>>(count);
+  std::memcpy(copy->data(), pixels, count * sizeof(uint32_t));
+  return RegisterDrawImage(copy, width, height);
+}
+
+DrawImagePayload LookupDrawImagePayload(uint32_t token) {
+  if (token == 0) return {};
+  std::lock_guard<std::mutex> lock(g_draw_image_mu);
+  auto it = g_draw_images_by_token.find(token);
+  if (it == g_draw_images_by_token.end()) return {};
+  return it->second.payload;
+}
+
+void ResetDrawImageRegistryForTests() {
+  std::lock_guard<std::mutex> lock(g_draw_image_mu);
+  g_draw_images_by_pixels.clear();
+  g_draw_images_by_token.clear();
+  g_next_draw_image_token = 1;
+}
+
+namespace {
+
 void PutDrawCmd(std::vector<uint8_t>& b, const DrawCommand& c) {
-  PutU8(b, static_cast<uint8_t>(c.op));
+  uint8_t wire_op = static_cast<uint8_t>(c.op);
+  uint32_t image_token = 0;
+  if (c.op == DrawOp::kDrawBitmap && c.image_bits != nullptr) {
+    image_token = RegisterDrawImage(c.image_bits, c.i[0], c.i[1]);
+    if (image_token != 0) {
+      wire_op = static_cast<uint8_t>(DrawOp::kDrawImageResource);
+    }
+  }
+  PutU8(b, wire_op);
   PutU8(b, 0);
   PutU16(b, 0);
   for (int i = 0; i < 4; i++) PutF32(b, c.f[i]);
-  for (int i = 0; i < 8; i++) PutI32(b, c.i[i]);
+  for (int i = 0; i < 8; i++) {
+    if (i == 6 && image_token != 0) {
+      PutI32(b, static_cast<int32_t>(image_token));
+    } else {
+      PutI32(b, c.i[i]);
+    }
+  }
   PutU32(b, c.color);
   if (c.op == DrawOp::kDrawText) {
     PutStr16(b, c.text);
-  } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath ||
-             c.op == DrawOp::kFillRectGradient) {
+  } else if (wire_op == static_cast<uint8_t>(DrawOp::kDrawImageResource)) {
+    PutU32(b, 0);
+  } else if (c.op == DrawOp::kDrawBitmap) {
+    if (c.image_bits != nullptr) {
+      PutU32(b, static_cast<uint32_t>(c.image_bits->size()));
+      PutU32ArrayRaw(b, c.image_bits->data(), c.image_bits->size());
+    } else {
+      PutU32(b, static_cast<uint32_t>(c.bits.size()));
+      PutU32ArrayRaw(b, c.bits.data(), c.bits.size());
+    }
+  } else if (c.op == DrawOp::kClipPath || c.op == DrawOp::kFillRectGradient) {
     PutU32(b, static_cast<uint32_t>(c.bits.size()));
-    for (uint32_t px : c.bits) PutU32(b, px);
+    PutU32ArrayRaw(b, c.bits.data(), c.bits.size());
   } else {
     PutU32(b, 0);
   }
 }
+
+namespace {
+struct DrawStreamCacheEntry {
+  std::vector<DrawCommand> commands;
+  std::shared_ptr<const std::vector<uint8_t>> encoded;
+};
+bool DrawCmdsSame(const DrawCommand& a, const DrawCommand& b) {
+  if (a.op != b.op || a.color != b.color || a.text != b.text) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (a.f[i] != b.f[i]) return false;
+  }
+  for (int i = 0; i < 8; ++i) {
+    if (a.i[i] != b.i[i]) return false;
+  }
+  if (a.render_node != b.render_node) return false;
+  if (a.image_bits != nullptr || b.image_bits != nullptr) {
+    if (a.image_bits == b.image_bits) return true;
+    if (a.image_bits == nullptr || b.image_bits == nullptr) {
+      const std::vector<uint32_t>& x =
+          a.image_bits != nullptr ? *a.image_bits : a.bits;
+      const std::vector<uint32_t>& y =
+          b.image_bits != nullptr ? *b.image_bits : b.bits;
+      return x == y;
+    }
+    return *a.image_bits == *b.image_bits;
+  }
+  return a.bits == b.bits;
+}
+bool DrawCmdListsSame(const std::vector<DrawCommand>& a,
+                      const std::vector<DrawCommand>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!DrawCmdsSame(a[i], b[i])) return false;
+  }
+  return true;
+}
+std::mutex g_draw_stream_cache_mu;
+std::unordered_map<const void*, DrawStreamCacheEntry> g_draw_stream_cache;
+
+// 把 views 的 display list 编码为宿主协议字节流；命令未变时复用上一帧编码缓冲。
+std::shared_ptr<const std::vector<uint8_t>> EncodeDrawStreamCached(
+    const void* view, const std::vector<DrawCommand>& commands, bool overlay) {
+  (void)overlay;
+  std::lock_guard<std::mutex> lock(g_draw_stream_cache_mu);
+  auto it = g_draw_stream_cache.find(view);
+  if (it != g_draw_stream_cache.end() && it->second.encoded != nullptr) {
+    if (DrawCmdListsSame(it->second.commands, commands)) {
+      return it->second.encoded;
+    }
+  }
+  size_t estimate = 0;
+  for (const DrawCommand& c : commands) {
+    estimate += 60 + c.text.size() * 2;
+    if (c.op == DrawOp::kDrawText) {
+      estimate += 2;
+    } else if (c.image_bits != nullptr) {
+      estimate += c.image_bits->size() * 4;
+    } else {
+      estimate += c.bits.size() * 4;
+    }
+  }
+  auto mutable_encoded = std::make_shared<std::vector<uint8_t>>();
+  mutable_encoded->reserve(estimate);
+  for (const DrawCommand& command : commands) PutDrawCmd(*mutable_encoded, command);
+  std::shared_ptr<const std::vector<uint8_t>> encoded = std::move(mutable_encoded);
+  if (g_draw_stream_cache.size() > 512) g_draw_stream_cache.clear();
+  g_draw_stream_cache[view] = DrawStreamCacheEntry{commands, encoded};
+  return encoded;
+}
+}  // namespace
 
 DrawCommand GetDrawCmd(Reader& r) {
   DrawCommand c;
@@ -1122,6 +1341,13 @@ PropValue PropValue::Point(int32_t x, int32_t y) {
 PropValue PropValue::Bytes(std::vector<uint8_t> v) {
   PropValue p;
   p.type = PropType::kBytes;
+  p.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(v));
+  return p;
+}
+
+PropValue PropValue::SharedBytes(std::shared_ptr<const std::vector<uint8_t>> v) {
+  PropValue p;
+  p.type = PropType::kBytes;
   p.bytes = std::move(v);
   return p;
 }
@@ -1143,7 +1369,9 @@ bool PropValue::operator==(const PropValue& o) const {
     case PropType::kHandle:
       return handle.object_id == o.handle.object_id && handle.kind == o.handle.kind;
     case PropType::kBytes:
-      return bytes == o.bytes;
+      if (bytes == o.bytes) return true;
+      if (!bytes || !o.bytes) return false;
+      return *bytes == *o.bytes;
   }
   return false;
 }
@@ -1761,35 +1989,17 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         sx_begin();
         auto custom_draw = state.guest.view_draws.find(view);
         if (custom_draw != state.guest.view_draws.end()) {
-          std::vector<uint8_t> encoded;
-          for (const DrawCommand& command : custom_draw->second) PutDrawCmd(encoded, command);
-          if (encoded.size() > (1u << 20)) {
-            __android_log_print(ANDROID_LOG_WARN, "DexVmDrawBig",
-                                "custom_draw view=%s obj=%p bytes=%zu cmds=%zu",
-                                view->klass ? view->klass->descriptor.c_str() : "?",
-                                (void*)view, encoded.size(), custom_draw->second.size());
-          }
+          auto encoded = EncodeDrawStreamCached(view, custom_draw->second, false);
           // 空命令流也是有效状态：增量 patch 必须显式下发空值，才能清掉
           // 上一帧仍有焦点时的覆盖层。
-          add(kPropCustomDraw, PropValue::Bytes(std::move(encoded)));
+          add(kPropCustomDraw, PropValue::SharedBytes(encoded));
         }
         auto overlay_draw = state.guest.view_overlay_draws.find(view);
         if (overlay_draw != state.guest.view_overlay_draws.end()) {
-          std::vector<uint8_t> encoded;
-          for (const DrawCommand& command : overlay_draw->second) PutDrawCmd(encoded, command);
-          if (encoded.size() > (1u << 20)) {
-            int opc[24] = {};
-            for (const DrawCommand& command : overlay_draw->second) {
-              int oi = static_cast<int>(command.op);
-              if (oi >= 0 && oi < 24) opc[oi]++;
-            }
-            __android_log_print(ANDROID_LOG_WARN, "DexVmDrawBig",
-                                "overlay_draw view=%s obj=%p bytes=%zu cmds=%zu op save=%d restore=%d fill=%d bmp=%d rnd=%d",
-                                view->klass ? view->klass->descriptor.c_str() : "?",
-                                (void*)view, encoded.size(), overlay_draw->second.size(),
-                                opc[1], opc[2], opc[8], opc[10], opc[18]);
-          }
-          add(kPropOverlayDraw, PropValue::Bytes(std::move(encoded)));
+          auto encoded = EncodeDrawStreamCached(
+              reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(view) + 1),
+              overlay_draw->second, true);
+          add(kPropOverlayDraw, PropValue::SharedBytes(encoded));
         }
         sx_end(sx_draw);
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));

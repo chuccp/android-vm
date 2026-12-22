@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <array>
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace dexvm::render {
@@ -236,7 +237,7 @@ struct SceneResource {
   int32_t dimensions[2] = {0, 0};
   float density = 0.0f;
   uint32_t color_space = 0;
-  std::vector<uint8_t> bytes;
+  std::shared_ptr<const std::vector<uint8_t>> bytes;
 };
 
 struct SceneNode {

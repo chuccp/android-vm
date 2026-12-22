@@ -164,6 +164,17 @@ class WindowManagerRuntime {
     if (found != windows_.end()) found->second->SetFocus(focus);
   }
 
+  bool HasVisibleDialogOrPopup() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& entry : windows_) {
+      const session::GuestWindow& w = entry.second->window();
+      if (w.visibility && w.window_type != session::GuestWindowType::kActivity) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void SetVisibility(runtime::VObject* root, bool visible) {
     if (root == nullptr) return;
     std::lock_guard<std::mutex> lock(mu_);
@@ -198,11 +209,20 @@ class WindowManagerRuntime {
       windows_.erase(found);
       by_id_.erase(removed_id);
       if (removed_was_focus) {
+        // AOSP WindowManager 全局 z-order：窗口按添加顺序递增，关闭焦点窗口后
+        // 焦点回到当前仍可见的最上层窗口（最新添加的 dialog/popup 优先；仅剩
+        // Activity 时回退 Activity），而不是固定回退到最早创建的 Activity。
         ViewRootRuntime* fallback = nullptr;
         for (auto& entry : windows_) {
-          if (fallback == nullptr ||
-              entry.second->window().window_id <
-                  fallback->window().window_id) {
+          const session::GuestWindow& w = entry.second->window();
+          if (!w.visibility) continue;
+          const bool candidate_top = w.window_type != session::GuestWindowType::kActivity;
+          const bool fallback_top =
+              fallback != nullptr &&
+              fallback->window().window_type != session::GuestWindowType::kActivity;
+          if (fallback == nullptr || (candidate_top && !fallback_top) ||
+              (candidate_top == fallback_top &&
+               w.window_id > fallback->window().window_id)) {
             fallback = entry.second.get();
           }
         }

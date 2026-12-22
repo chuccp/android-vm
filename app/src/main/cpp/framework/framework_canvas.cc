@@ -434,15 +434,21 @@ void Canvas::DrawRoundRectF(float l, float t, float r, float b, float rx,
 
 void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
                              int32_t sl, int32_t st, int32_t sr, int32_t sb,
-                             float dl, float dt, float dr, float db) {
-  if (src == nullptr)
+                             float dl, float dt, float dr, float db,
+                             const std::shared_ptr<const std::vector<uint32_t>>& shared_bits) {
+  if (src == nullptr && shared_bits == nullptr)
     return;
   if (sr <= sl || sb <= st || dr <= dl || db <= dt)
     return;
-  // 缝A：drawBitmap 进协议流（源像素拷贝，int[] 紧凑 4 字节/元素）。
+  // 缝A：drawBitmap 进协议流（AOSP DisplayList 语义：优先记录共享位图引用）。
   if (sink_ != nullptr && !record_suppress_) {
-    sink_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, src);
+    if (shared_bits != nullptr) {
+      sink_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, shared_bits);
+    } else {
+      sink_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, src);
+    }
   }
+  if (src == nullptr) return;
   if (ext_pixels_ == nullptr)
     return; // 像素直写只剩 Canvas(Bitmap) 外置面
   // src = VM int[] 数据面（紧凑 4 字节/元素）。

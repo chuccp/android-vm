@@ -4441,6 +4441,20 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   dexvm::framework::WindowManagerFor(s).FocusedRoot()) {
             touch_target = focused;
           }
+          {
+            std::string wdbg = "action=" + std::to_string((int)(touch.action & 0xff)) +
+                               " target=" +
+                               std::to_string(reinterpret_cast<uintptr_t>(touch_target)) +
+                               " content=" +
+                               std::to_string(reinterpret_cast<uintptr_t>(content));
+            for (const auto& w : dexvm::framework::WindowManagerFor(s).Snapshot()) {
+              wdbg += " [id=" + std::to_string(w.window_id) +
+                      " type=" + std::to_string((int)w.window_type) +
+                      " focus=" + (w.focus ? "1" : "0") +
+                      " vis=" + (w.visibility ? "1" : "0") + "]";
+            }
+            __android_log_print(ANDROID_LOG_INFO, "DexVmInDbg", "touchwin %s", wdbg.c_str());
+          }
           std::string status =
               dexvm::bridge::DispatchGuestTouchEvent(&s, touch_target, touch);
             {
@@ -4649,7 +4663,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             ProgressAppend("session loop " + std::to_string(session_loops) + " pump=" +
                            std::to_string(pump_ms) + "ms msgs=" + std::to_string(pumped) +
                            " idle=" + std::to_string(dexvm::runtime::IdleHandlerRuns(s)) +
-                           " presented=" + std::to_string(session_presented));
+                           " presented=" + std::to_string(session_presented) +
+                           " chp=" + std::to_string(ui_dispatcher.has_pending_frame_work()) +
+                           " lreq=" + std::to_string(dexvm::runtime::GuestLayoutRequestPending(s)) +
+                           " dreq=" + std::to_string(dexvm::runtime::GuestDrawRequestPending(s)) +
+                           " fp=" + std::to_string(
+                               std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   fast_poll_until - tick_now).count()));
           }
           // AOSP Choreographer doFrame 口径：requestLayout/invalidate 置脏
           // 或视图树变化 → 本帧 traversal（measure/layout/draw + observer
@@ -4859,6 +4879,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               }
             }
             last_idle_probe = tick_now;
+            const long long diag_total = diag_probe_snap_ms + diag_trav_ms + diag_listener_ms +
+                diag_trav2_ms + diag_final_snap_ms + diag_export_ms + diag_diff_ms;
+            if (diag_total >= 120) {
+              __android_log_print(ANDROID_LOG_INFO, "DexVmFrameTiming",
+                  "tick=%lld total=%lld probeSnap=%lld trav=%lld listener=%lld trav2=%lld "
+                  "snap=%lld diff=%lld export=%lld ops=%zu anim=%d inval=%d",
+                  (long long)session_loops, diag_total, diag_probe_snap_ms, diag_trav_ms,
+                  diag_listener_ms, diag_trav2_ms, diag_final_snap_ms, diag_diff_ms,
+                  diag_export_ms, (size_t)0, (int)animating, (int)invalidated);
+            }
           }
           // 阻塞式 Looper 事件循环（对齐原生 MessageQueue.next/epoll 唤醒）：
           // 有活立刻回环，不人为 sleep；只有真正空闲才阻塞到

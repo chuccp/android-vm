@@ -188,7 +188,9 @@ public class SimpleDateFormat extends DateFormat {
         int millisecond = 0;
         boolean twelveHour = false;
         boolean afternoon = false;
+        int tzOffsetMinutes = Integer.MIN_VALUE;
         int cursor = 0;
+        final int length = source.length();
 
         for (int index = 0; index < pattern.length();) {
             char token = pattern.charAt(index);
@@ -196,77 +198,244 @@ public class SimpleDateFormat extends DateFormat {
                 index++;
                 while (index < pattern.length() &&
                         pattern.charAt(index) != '\'') {
-                    if (cursor >= source.length() ||
-                            source.charAt(cursor++) != pattern.charAt(index++)) {
+                    if (cursor >= length ||
+                            source.charAt(cursor) != pattern.charAt(index)) {
                         throw new ParseException("Unparseable date", cursor);
                     }
+                    cursor++;
+                    index++;
                 }
                 if (index < pattern.length()) index++;
                 continue;
             }
             if (!isPatternLetter(token)) {
-                if (cursor >= source.length() ||
-                        source.charAt(cursor++) != token) {
+                if (token == ' ' || token == '\t') {
+                    // SimpleDateFormat 把未加引号的空白当作可匹配任意空白段。
+                    if (cursor >= length || !isSpace(source.charAt(cursor))) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    while (cursor < length && isSpace(source.charAt(cursor))) cursor++;
+                    index++;
+                    continue;
+                }
+                if (cursor >= length || source.charAt(cursor++) != token) {
                     throw new ParseException("Unparseable date", cursor);
                 }
                 index++;
                 continue;
             }
             int end = index + 1;
-            while (end < pattern.length() &&
-                    pattern.charAt(end) == token) {
+            while (end < pattern.length() && pattern.charAt(end) == token) {
                 end++;
             }
             int count = end - index;
             int value = 0;
+            int digitsRead = 0;
             if (isDigitToken(token)) {
-                int width = token == 'M' && count >= 3 ? 0 :
-                    (count == 1 ? 1 : count);
-                if (width > 0) {
-                    if (cursor + width > source.length()) {
+                if (count == 1) {
+                    // AOSP/Java：单个数值模式字母是可变位宽数字（如 M 可解析 12）。
+                    int startCursor = cursor;
+                    while (cursor < length) {
+                        char c = source.charAt(cursor);
+                        if (c < '0' || c > '9') break;
+                        value = value * 10 + (c - '0');
+                        cursor++;
+                        digitsRead++;
+                    }
+                    if (cursor == startCursor) {
                         throw new ParseException("Unparseable date", cursor);
                     }
-                    for (int digit = 0; digit < width; digit++) {
-                        char character = source.charAt(cursor++);
-                        if (character < '0' || character > '9') {
+                } else {
+                    if (cursor + count > length) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    for (int digit = 0; digit < count; digit++) {
+                        char c = source.charAt(cursor++);
+                        if (c < '0' || c > '9') {
                             throw new ParseException("Unparseable date", cursor);
                         }
-                        value = value * 10 + character - '0';
+                        value = value * 10 + (c - '0');
+                        digitsRead++;
                     }
                 }
             }
             switch (token) {
                 case 'y': year = value < 100 ? 2000 + value : value; break;
-                case 'M': month = value; break;
+                case 'M':
+                    if (count >= 3) {
+                        month = parseMonthName(source, cursor, count >= 4);
+                        // 不改变 cursor：由下面统一消费英文月份名。
+                        int wordStart = cursor;
+                        while (cursor < length && isAsciiLetter(source.charAt(cursor))) cursor++;
+                        if (cursor == wordStart) {
+                            throw new ParseException("Unparseable date", cursor);
+                        }
+                    } else {
+                        month = value;
+                    }
+                    break;
                 case 'd': day = value; break;
                 case 'H': hour = value; break;
+                case 'k': hour = value == 24 ? 0 : value; break;
                 case 'h': hour = value; twelveHour = true; break;
+                case 'K': hour = value; twelveHour = true; break;
                 case 'm': minute = value; break;
                 case 's': second = value; break;
                 case 'S':
-                    millisecond = value;
-                    for (int digits = count; digits < 3; digits++) {
-                        millisecond *= 10;
+                    if (digitsRead >= 3) {
+                        for (int d = 3; d < digitsRead; d++) value /= 10;
+                        millisecond = value;
+                    } else {
+                        millisecond = value;
+                        for (int d = digitsRead; d < 3; d++) millisecond *= 10;
                     }
                     break;
-                case 'a':
-                    if (cursor + 2 <= source.length()) {
+                case 'a': {
+                    if (cursor + 2 <= length) {
                         String marker = source.substring(cursor, cursor + 2);
                         if ("PM".equalsIgnoreCase(marker)) afternoon = true;
-                        else if (!"AM".equalsIgnoreCase(marker)) {
-                            throw new ParseException("Unparseable date", cursor);
-                        }
+                        else if ("AM".equalsIgnoreCase(marker)) afternoon = false;
+                        else if ("\u4e0b\u5348".equals(marker)) afternoon = true;
+                        else if ("\u4e0a\u5348".equals(marker)) afternoon = false;
+                        else throw new ParseException("Unparseable date", cursor);
                         cursor += 2;
+                    } else {
+                        throw new ParseException("Unparseable date", cursor);
                     }
                     break;
+                }
+                case 'E': {
+                    int wordStart = cursor;
+                    while (cursor < length && isAsciiLetter(source.charAt(cursor))) cursor++;
+                    if (cursor == wordStart) {
+                        // 中文 Locale：星期X 三个字符（含中文）。
+                        while (cursor < length && !isSpace(source.charAt(cursor)) &&
+                                source.charAt(cursor) != ',' &&
+                                !isAsciiDigit(source.charAt(cursor))) {
+                            cursor++;
+                        }
+                    }
+                    if (cursor == wordStart) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    break;
+                }
+                case 'Z':
+                case 'X':
+                case 'x': {
+                    if (cursor >= length) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    char zone = source.charAt(cursor);
+                    if (zone == 'Z' || zone == 'z') {
+                        tzOffsetMinutes = 0;
+                        cursor++;
+                    } else if (zone == '+' || zone == '-') {
+                        int sign = zone == '-' ? -1 : 1;
+                        cursor++;
+                        int zoneStart = cursor;
+                        while (cursor < length && isAsciiDigit(source.charAt(cursor))) cursor++;
+                        int zoneDigits = cursor - zoneStart;
+                        String zoneText = source.substring(zoneStart, cursor);
+                        if (cursor < length && source.charAt(cursor) == ':') {
+                            cursor++;
+                            int minuteStart = cursor;
+                            while (cursor < length && isAsciiDigit(source.charAt(cursor))) cursor++;
+                            if (cursor - minuteStart == 2 && zoneDigits == 2) {
+                                zoneText = zoneText + source.substring(minuteStart, cursor);
+                            } else {
+                                throw new ParseException("Unparseable date", cursor);
+                            }
+                        }
+                        if (zoneText.length() == 2) {
+                            tzOffsetMinutes = sign * Integer.parseInt(zoneText) * 60;
+                        } else if (zoneText.length() == 4) {
+                            int h = Integer.parseInt(zoneText.substring(0, 2));
+                            int m = Integer.parseInt(zoneText.substring(2, 4));
+                            tzOffsetMinutes = sign * (h * 60 + m);
+                        } else {
+                            throw new ParseException("Unparseable date", cursor);
+                        }
+                    } else {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    break;
+                }
+                case 'z': {
+                    int startZone = cursor;
+                    if (source.regionMatches(true, cursor, "GMT", 0, 3) ||
+                            source.regionMatches(true, cursor, "UTC", 0, 3)) {
+                        cursor += 3;
+                    }
+                    if (cursor < length && (source.charAt(cursor) == '+' ||
+                            source.charAt(cursor) == '-')) {
+                        int sign = source.charAt(cursor) == '-' ? -1 : 1;
+                        cursor++;
+                        int zoneStart = cursor;
+                        while (cursor < length && isAsciiDigit(source.charAt(cursor))) cursor++;
+                        int zoneDigits = cursor - zoneStart;
+                        if (cursor < length && source.charAt(cursor) == ':') cursor++;
+                        while (cursor < length && isAsciiDigit(source.charAt(cursor))) cursor++;
+                        String zoneText = source.substring(zoneStart, cursor).replace(":", "");
+                        if (zoneDigits == 2) {
+                            int h = Integer.parseInt(zoneText.substring(0, 2));
+                            int m = zoneText.length() >= 4
+                                    ? Integer.parseInt(zoneText.substring(2, 4)) : 0;
+                            tzOffsetMinutes = sign * (h * 60 + m);
+                        } else if (zoneDigits == 4) {
+                            int h = Integer.parseInt(zoneText.substring(0, 2));
+                            int m = Integer.parseInt(zoneText.substring(2, 4));
+                            tzOffsetMinutes = sign * (h * 60 + m);
+                        }
+                    } else {
+                        while (cursor < length && !isSpace(source.charAt(cursor)) &&
+                                source.charAt(cursor) != ',' &&
+                                !isAsciiDigit(source.charAt(cursor))) {
+                            cursor++;
+                        }
+                        if (source.regionMatches(true, startZone, "GMT", 0, 3) ||
+                                source.regionMatches(true, startZone, "UTC", 0, 3)) {
+                            tzOffsetMinutes = 0;
+                        }
+                    }
+                    if (cursor == startZone) {
+                        throw new ParseException("Unparseable date", cursor);
+                    }
+                    break;
+                }
+                case 'D': {
+                    // day of year：按 1 月 1 日起算
+                    if (value >= 1) {
+                        month = 1;
+                        day = 1;
+                        long epoch = toEpochDay(year, 1, 1) + value - 1;
+                        int[] md = dateFromEpochDay(epoch);
+                        year = md[0];
+                        month = md[1];
+                        day = md[2];
+                    }
+                    break;
+                }
                 default:
-                    cursor += count;
+                    // 其他 alphabetic token（u 等）：消费数字或字母，避免 cursor 与源串脱节。
+                    if (isDigitToken(token)) {
+                        // 已在上面解析 value
+                    } else {
+                        int wordStart = cursor;
+                        while (cursor < length && (isAsciiLetter(source.charAt(cursor)) ||
+                                source.charAt(cursor) == '.')) cursor++;
+                        if (cursor == wordStart) {
+                            cursor = Math.min(length, cursor + count);
+                        }
+                    }
                     break;
             }
             index = end;
         }
-        if (cursor != source.length()) {
-            throw new ParseException("Unparseable date", cursor);
+        if (cursor != length) {
+            // 容忍尾部空白（Java SimpleDateFormat 常见宽松行为）。
+            while (cursor < length && isSpace(source.charAt(cursor))) cursor++;
+            if (cursor != length) throw new ParseException("Unparseable date", cursor);
         }
         if (twelveHour) {
             hour %= 12;
@@ -281,8 +450,34 @@ public class SimpleDateFormat extends DateFormat {
         long localMillis = epochDay * 86_400_000L +
             hour * 3_600_000L + minute * 60_000L +
             second * 1000L + millisecond;
-        return localMillis - timeZone.getOffset(
-            localMillis - timeZone.getRawOffset());
+        int offset = tzOffsetMinutes != Integer.MIN_VALUE
+                ? tzOffsetMinutes * 60_000
+                : timeZone.getOffset(localMillis - timeZone.getRawOffset());
+        return localMillis - offset;
+    }
+
+    private static boolean isSpace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static int parseMonthName(String source, int cursor, boolean full) {
+        for (int m = 0; m < LONG_MONTHS.length; m++) {
+            String name = full ? LONG_MONTHS[m] : MONTHS[m];
+            if (source.regionMatches(true, cursor, name, 0, name.length())) return m + 1;
+        }
+        // 宽松：短名匹配长名前缀
+        for (int m = 0; m < LONG_MONTHS.length; m++) {
+            if (source.regionMatches(true, cursor, MONTHS[m], 0, 3)) return m + 1;
+        }
+        return 1;
     }
 
     private static boolean isPatternLetter(char value) {
@@ -293,7 +488,8 @@ public class SimpleDateFormat extends DateFormat {
     private static boolean isDigitToken(char value) {
         return value == 'y' || value == 'M' || value == 'd' ||
             value == 'H' || value == 'h' || value == 'm' ||
-            value == 's' || value == 'S';
+            value == 's' || value == 'S' || value == 'k' ||
+            value == 'K' || value == 'D';
     }
 
     private static void appendNumber(StringBuilder output, int value, int width) {

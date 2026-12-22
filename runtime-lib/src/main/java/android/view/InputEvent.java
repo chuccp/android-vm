@@ -10,4 +10,14 @@ import android.os.Parcelable;
  * 写入 Parcel 时按运行时具体类反射取其 CREATOR。
  */
 public abstract class InputEvent implements Parcelable {
+
+    /** AOSP InputEvent.getSource 兜底（子类 MotionEvent/KeyEvent 覆盖）。 */
+    public int getSource() {
+        return 0;
+    }
+
+    /** AOSP InputEvent.isFromSource：源能力位包含关系。 */
+    public boolean isFromSource(int source) {
+        return (getSource() & source) == source;
+    }
 }

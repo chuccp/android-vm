@@ -94,6 +94,7 @@ public class Paint {
     Locale mTextLocale = Locale.getDefault();
     LocaleList mTextLocales = new LocaleList(Locale.getDefault());
     ColorFilter mColorFilter;
+    MaskFilter mMaskFilter;
     Shader mShader;
     Xfermode mXfermode;
     PathEffect mPathEffect;
@@ -139,6 +140,7 @@ public class Paint {
         this.mTextLocale = paint.mTextLocale;
         this.mTextLocales = paint.mTextLocales;
         this.mColorFilter = paint.mColorFilter;
+        this.mMaskFilter = paint.mMaskFilter;
         this.mShader = paint.mShader;
         this.mXfermode = paint.mXfermode;
         this.mPathEffect = paint.mPathEffect;
@@ -408,6 +410,17 @@ public class Paint {
 
     public ColorFilter getColorFilter() {
         return this.mColorFilter;
+    }
+
+    /** AOSP Paint.setMaskFilter：返回旧 MaskFilter（BlurMaskFilter 等效果引用态）。 */
+    public MaskFilter setMaskFilter(MaskFilter maskfilter) {
+        MaskFilter old = this.mMaskFilter;
+        this.mMaskFilter = maskfilter;
+        return old;
+    }
+
+    public MaskFilter getMaskFilter() {
+        return this.mMaskFilter;
     }
 
     public Shader setShader(Shader shader) {

@@ -187,11 +187,6 @@ final class SceneCanvasRenderer {
         }
         drawable.setBounds(0, 0, width, height);
         drawable.draw(canvas);
-        android.util.Log.i("DexVmSceneHost", "drawOverlay node=" + node.objectId
-                + " w=" + width + " h=" + height + " origin=" + origin[0] + "," + origin[1]
-                + " scale=" + scaleX + "," + scaleY
-                + ((drawable instanceof SceneDrawCommandDrawable && width >= 1000 && height >= 400 && node.objectId >= 90)
-                        ? " " + ((SceneDrawCommandDrawable) drawable).describe() : ""));
         canvas.restoreToCount(save);
     }
 

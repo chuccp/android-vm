@@ -13,7 +13,7 @@ constexpr uint16_t kSceneProtocolVersion = 12;
 constexpr uint32_t kSceneMaxNodes = 200000;
 constexpr uint32_t kSceneMaxLayers = 32;
 constexpr uint32_t kSceneMaxResources = 200000;
-constexpr uint32_t kSceneMaxResourceBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kSceneMaxResourceBytes = 192u * 1024u * 1024u;
 constexpr uint32_t kSceneMaxPropertiesPerNode = 4096;
 constexpr uint32_t kSceneMaxPropertyBytes = 1024u * 1024u;
 
