@@ -33,6 +33,37 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
                                                     A64Cpu &cpu,
                                                     GuestThread *thread) {
 #if defined(__ANDROID__)
+  {
+    static const bool sys_trace_enabled = [] {
+      char value[PROP_VALUE_MAX] = {0};
+      return __system_property_get("debug.dexvm.systrace", value) > 0 &&
+             value[0] == '1';
+    }();
+    if (sys_trace_enabled &&
+        (number == 56 || number == 48 || number == 78 || number == 79 ||
+         number == 61 || number == 222 || number == 215 ||
+         number == 226 || number == 167 || number == 160 ||
+         number == 129 || number == 131 || number == 94 || number == 117 ||
+         number == 134 || number == 135 || number == 172 || number == 178)) {
+      static std::atomic<int> sys_trace_budget{4000};
+      if (sys_trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        std::string extra;
+        if (number == 56 || number == 48 || number == 78 || number == 79) {
+          extra = " path=" + ReadString(arguments[1], 256);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmSysTrace",
+                            "tid=%u host=%d nr=%llu a0=%llx a1=%llx a2=%llx a3=%llx%s",
+                            thread != nullptr ? thread->tid() : 0u,
+                            static_cast<int>(::gettid()),
+                            static_cast<unsigned long long>(number),
+                            static_cast<unsigned long long>(arguments[0]),
+                            static_cast<unsigned long long>(arguments[1]),
+                            static_cast<unsigned long long>(arguments[2]),
+                            static_cast<unsigned long long>(arguments[3]),
+                            extra.c_str());
+      }
+    }
+  }
   if (dexvm::runtime::VerboseDiagnosticsEnabled() &&
       dexvm::jni::NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmSecSys",
@@ -291,8 +322,52 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     }
     return GuestSyscallResult::Error(EINVAL);
   }
-  case kPtrace:
-    return GuestSyscallResult::Error(EPERM);
+  case kPtrace: {
+    const int64_t request = static_cast<int64_t>(arguments[0]);
+    const int64_t target_pid = static_cast<int64_t>(arguments[1]);
+    const uint32_t self_pid =
+        process_virtual_pid_ != 0 ? process_virtual_pid_
+                                  : static_cast<uint32_t>(::getpid());
+#if defined(__ANDROID__)
+    static std::atomic<int> ptrace_logs{0};
+    if (ptrace_logs.fetch_add(1) < 24) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmPtrace",
+                          "tid=%u host=%d self_pid=%u req=%lld pid=%lld addr=%llx data=%llx traced=%d",
+                          thread != nullptr ? thread->tid() : 0u,
+                          static_cast<int>(::getpid()), self_pid,
+                          (long long)request, (long long)target_pid,
+                          (unsigned long long)arguments[2],
+                          (unsigned long long)arguments[3],
+                          ptrace_self_traced_ ? 1 : 0);
+    }
+#endif
+    constexpr int64_t kPtraceTraceme = 0;
+    constexpr int64_t kPtraceDetach = 17;
+    constexpr int64_t kPtraceAttach = 16;
+    constexpr int64_t kPtraceSeize = 0x4206;
+    if (request == kPtraceTraceme) {
+      if (ptrace_self_traced_) return GuestSyscallResult::Error(EPERM);
+      ptrace_self_traced_ = true;
+      return GuestSyscallResult::Ok(0);
+    }
+    if (request == kPtraceDetach) {
+      if (!ptrace_self_traced_) return GuestSyscallResult::Error(ESRCH);
+      ptrace_self_traced_ = false;
+      return GuestSyscallResult::Ok(0);
+    }
+    if (request == kPtraceAttach || request == kPtraceSeize) {
+      if (target_pid == static_cast<int64_t>(self_pid) ||
+          target_pid == static_cast<int64_t>(::getpid()) ||
+          target_pid <= 0) {
+        return GuestSyscallResult::Error(EPERM);
+      }
+      return GuestSyscallResult::Error(ESRCH);
+    }
+    // Other requests operate on a tracee owned by the caller. The VM does not
+    // hand guest children to a tracer, so no such tracee exists.
+    (void)target_pid;
+    return GuestSyscallResult::Error(ESRCH);
+  }
   case kNewfstatat:
     return StatAt(arguments);
   case kStatx:

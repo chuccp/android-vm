@@ -1,6 +1,8 @@
 #include "nativevm/guest_string.h"
 
 #include <algorithm>
+#include <atomic>
+#include <unistd.h>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -217,7 +219,37 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
         !ReadString(address_space, cpu.ReadX(1), &needle, error)) {
       return false;
     }
+#if defined(__ANDROID__)
+    {
+      static std::atomic<int> strstr_needle_logs{0};
+      if (needle.size() <= 96 &&
+          strstr_needle_logs.fetch_add(1, std::memory_order_relaxed) < 120) {
+        std::string printable;
+        for (char c : needle) {
+          printable.push_back((c >= 32 && c < 127) ? c : '.');
+        }
+        __android_log_print(ANDROID_LOG_INFO, "DexVmStrStrLog",
+                            "needle=[%s] haystack_len=%zu tid=%d",
+                            printable.c_str(), haystack.size(),
+                            static_cast<int>(::gettid()));
+      }
+    }
+#endif
     const size_t found = haystack.find(needle);
+#if defined(__ANDROID__)
+    if (needle.find(".odex") != std::string::npos ||
+        needle.find("apk@") != std::string::npos ||
+        needle.find("dalvik-classes") != std::string::npos) {
+      static std::atomic<int> dex_map_scan_logs{0};
+      if (dex_map_scan_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
+        std::string hs = haystack.substr(0, 180);
+        for (char& c : hs) if (c == '\n' || c == '\r') c = '|';
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMapsScan",
+                            "needle=[%s] hit=%d line=[%s]", needle.c_str(),
+                            found != std::string::npos ? 1 : 0, hs.c_str());
+      }
+    }
+#endif
     cpu.SetReturnValue(found == std::string::npos
                            ? 0
                            : cpu.ReadX(0) + static_cast<uint64_t>(found));

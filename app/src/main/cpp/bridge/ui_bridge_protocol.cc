@@ -331,10 +331,12 @@ int32_t ViewI(VObject* v, const char* name) {
 
 std::string GuestApkPath(dexvm::runtime::ClassLinker* linker) {
   if (linker == nullptr) return {};
+  // 正序第一个 .apk = base APK；split APK 追加在 resource_zips 末尾，
+  // 不能作为主资源表（AOSP AssetManager 以 base 为首枚 asset path）。
   auto scan = [](classpath::LoaderState* loader) -> std::string {
     if (loader == nullptr) return {};
-    for (auto it = loader->resource_zips.rbegin(); it != loader->resource_zips.rend(); ++it) {
-      if (it->size() >= 4 && it->compare(it->size() - 4, 4, ".apk") == 0) return *it;
+    for (const std::string& z : loader->resource_zips) {
+      if (z.size() >= 4 && z.compare(z.size() - 4, 4, ".apk") == 0) return z;
     }
     return {};
   };
@@ -1464,9 +1466,9 @@ bool LoadImageResourceBytes(VMState& state, uint32_t res_id, std::vector<uint8_t
   if (state.linker == nullptr || out == nullptr || res_id == 0) return false;
   std::string apk;
   classpath::LoaderState* st = state.linker->loaders().default_app();
-  for (auto it = st->resource_zips.rbegin(); it != st->resource_zips.rend(); ++it) {
-    if (it->size() >= 4 && it->compare(it->size() - 4, 4, ".apk") == 0) {
-      apk = *it;
+  for (const std::string& z : st->resource_zips) {
+    if (z.size() >= 4 && z.compare(z.size() - 4, 4, ".apk") == 0) {
+      apk = z;
       break;
     }
   }

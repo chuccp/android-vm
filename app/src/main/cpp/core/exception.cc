@@ -411,7 +411,15 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
       found = true;
     }
   }
-  if (!found) return false;
+  if (!found) {
+#if defined(__ANDROID__)
+    if (method->declaring != nullptr && method->name == "<clinit>" &&
+        method->declaring->descriptor.find("DtcLoader") != std::string::npos) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmCatchDbg", "pc=%u tries=%u NOT_FOUND", dex_pc, code->tries_size);
+    }
+#endif
+    return false;
+  }
 
   // encoded_catch_handler 解析（dex_file_exception_helpers.cc Init/Next）：
   //   sleb128 size（负 = 存在 catch-all，size 取反为 typed 数）
@@ -439,6 +447,17 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
       continue;
     }
     if (exception_klass != nullptr && catch_klass->IsAssignableFrom(exception_klass)) {
+#if defined(__ANDROID__)
+      if (method->declaring != nullptr && method->name == "<clinit>" &&
+          method->declaring->descriptor.find("DtcLoader") != std::string::npos) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmCatchDbg",
+                            "pc=%u try=[%u,%u) MATCH addr=%u exc=%s catch=%s",
+                            dex_pc, try_item.start_addr,
+                            try_item.start_addr + try_item.insn_count, addr,
+                            exception_klass->descriptor.c_str(),
+                            catch_klass->descriptor.c_str());
+      }
+#endif
       state.pending_exception = exception;
       *handler_pc = addr;
       return true;
@@ -452,6 +471,17 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
     *handler_pc = addr;
     return true;
   }
+#if defined(__ANDROID__)
+  if (method->declaring != nullptr && method->name == "<clinit>" &&
+      method->declaring->descriptor.find("DtcLoader") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmCatchDbg",
+                        "pc=%u try=[%u,%u) hoff=%u size=%d typed=%u no_match exc=%s",
+                        dex_pc, try_item.start_addr,
+                        try_item.start_addr + try_item.insn_count,
+                        try_item.handler_off, size, typed_count,
+                        exception_klass != nullptr ? exception_klass->descriptor.c_str() : "null");
+  }
+#endif
   state.pending_exception = exception;
   return false;
 }

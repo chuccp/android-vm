@@ -565,6 +565,21 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
   const bool sec_cmd = cur_method.find("doCommandNative") != std::string::npos;
   const bool sg_onload = cur_method.find("libsgmainso") != std::string::npos;
   const bool sec_verbose = dexvm::runtime::VerboseDiagnosticsEnabled();
+  struct OnLoadCallTrace {
+    bool active;
+    size_t offset;
+    nativevm::A64Cpu& cpu;
+    JNIEnv* env;
+    ~OnLoadCallTrace() {
+      if (!active) return;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmJniOnLoadCall",
+                          "off=0x%zx ret=0x%llx exc=%d", offset,
+                          static_cast<unsigned long long>(cpu.ReadX(0)),
+                          static_cast<int>(env->functions->ExceptionCheck(env)));
+    }
+  } trace{sec_verbose && cur_method.rfind("JNI_OnLoad:", 0) == 0,
+          offset, cpu, Env()};
+  (void)trace;
   if (sec_verbose && (sec_cmd || sg_onload)) {
     char extra[384];
     extra[0] = '\0';
@@ -1230,7 +1245,13 @@ bool GuestNativeJniRuntime::DispatchJavaVm(size_t offset,
         if (error != nullptr) *error = "nativevm: GetEnv output fault";
         return false;
       }
-      if (!runtime_->CurrentGuestThreadAttached()) {
+      const bool attached = runtime_->CurrentGuestThreadAttached();
+      __android_log_print(ANDROID_LOG_INFO, "DexVmJniGetEnv",
+                          "attached=%d env=0x%llx ver=0x%x", attached ? 1 : 0,
+                          static_cast<unsigned long long>(
+                              runtime_->CurrentGuestJniEnv()),
+                          static_cast<unsigned>(cpu.ReadX(2)));
+      if (!attached) {
         cpu.SetReturnValue(JNI_EDETACHED);
         return true;
       }

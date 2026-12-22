@@ -31,11 +31,11 @@ public class WifiInfo implements android.net.TransportInfo {
     }
 
     public java.lang.String getSSID() {
-        return null;
+        return android.content.VmContext.networkSsid();
     }
 
     public java.lang.String getBSSID() {
-        return null;
+        return android.content.VmContext.networkBssid();
     }
 
     public android.net.MacAddress getApMldMacAddress() {
@@ -87,7 +87,7 @@ public class WifiInfo implements android.net.TransportInfo {
     }
 
     public java.lang.String getMacAddress() {
-        return null;
+        return android.content.VmContext.networkMacAddress();
     }
 
     public boolean isRestricted() {
@@ -127,7 +127,8 @@ public class WifiInfo implements android.net.TransportInfo {
     }
 
     public java.lang.String toString() {
-        return null;
+        return "WifiInfo{SSID=" + getSSID() + ", BSSID=" + getBSSID()
+                + ", MAC=" + getMacAddress() + "}";
     }
 
     public int describeContents() {

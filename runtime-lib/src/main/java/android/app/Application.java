@@ -77,6 +77,11 @@ public class Application extends ContextWrapper {
         super(null);
     }
 
+    /** AOSP Application.attach(Context)：绑定 base context（ActivityThread/壳反射调用）。 */
+    final void attach(Context context) {
+        attachBaseContext(context);
+    }
+
     public void onCreate() {
     }
 

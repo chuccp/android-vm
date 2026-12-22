@@ -1956,6 +1956,15 @@ void ApplyApiStubs(ClassLinker* linker, bool dex_classes_only) {
 
 void ApplyFrameworkApiStubs(ClassLinker* linker) {
   ApplyApiStubs(linker, /*dex_classes_only=*/true);
+  // boot dex（runtime.dex）装载后补：android.database.Cursor extends java.io.Closeable。
+  if (VClass* cursor = linker->FindClass("Landroid/database/Cursor;")) {
+    if (VClass* closeable = linker->FindClass("Ljava/io/Closeable;")) {
+      if (std::find(cursor->interfaces.begin(), cursor->interfaces.end(), closeable) ==
+          cursor->interfaces.end()) {
+        cursor->interfaces.push_back(closeable);
+      }
+    }
+  }
   if (VClass* application_info = linker->FindClass("Landroid/content/pm/ApplicationInfo;")) {
     if (FindInstanceField(application_info, "nonLocalizedLabel") == nullptr) {
       VField field;
@@ -3004,6 +3013,10 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   VClass* cursor = MakeClass(linker, &all, "Landroid/database/Cursor;", object, 0,
                              kAccPublic | kAccInterface | kAccAbstract);
   if (cursor != nullptr) {
+    // AOSP android.database.Cursor extends java.io.Closeable（try-with-resources 语义）。
+    if (VClass* closeable = linker->FindClass("Ljava/io/Closeable;")) {
+      cursor->interfaces.push_back(closeable);
+    }
     AddMethodSkeleton(cursor, "close", {}, "V", pub);
     AddMethodSkeleton(cursor, "getCount", {}, "I", pub);
     AddMethodSkeleton(cursor, "getPosition", {}, "I", pub);
@@ -4928,7 +4941,9 @@ void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
       obj_arr_cls != nullptr ? state.linker->AllocArray(obj_arr_cls, 0) : nullptr;
   for (const VField& f : dpl_cls->instance_fields) {
     ObjHeader* ref = nullptr;
-    if (f.name == "dexElements") {
+    if (f.name == "definingContext") {
+      ref = reinterpret_cast<ObjHeader*>(loader);
+    } else if (f.name == "dexElements") {
       ref = reinterpret_cast<ObjHeader*>(elements);
     } else if (f.name == "nativeLibraryDirectories") {
       ref = reinterpret_cast<ObjHeader*>(native_dirs);
@@ -4948,6 +4963,15 @@ void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
       if (f.name == "pathList") {
         ObjHeader* ref = reinterpret_cast<ObjHeader*>(dpl);
         std::memcpy(loader->field_data() + f.offset, &ref, sizeof(ref));
+      }
+    }
+  }
+  // DexPathList.Element.dexFile ↔ LoaderState 现有 dex 的绑定（动态注入/合并
+  // dexElements 后可按元素恢复类查找顺序）。
+  if (dex_obj != nullptr) {
+    if (classpath::LoaderState* st = state.linker->loaders().Lookup(loader)) {
+      if (!st->dex_files.empty()) {
+        state.linker->loaders().BindDexFileObject(dex_obj, st->dex_files.front());
       }
     }
   }

@@ -1253,6 +1253,11 @@ bool ClassLinker::InitializeClass(VClass* klass, VMState* state) {
     std::lock_guard<std::mutex> lock(clinit_mutex_);
     if (klass->status == ClassStatus::kInitialized) return true;
   }
+  // 原生线程（JNI 回调 / guest native 线程）首次触发类初始化时还没有挂接
+  // 线程上下文：必须先建立稳定 guest 上下文，否则本次 <clinit> 认领的 owner
+  // 是临时 token，<clinit> 内进入解释器时懒挂接出新 ctx，递归 EnsureClassInitialized
+  // 会把自己当成别的线程等待而自锁（MessageDigest.<clinit> sput 自死锁实证）。
+  if (state != nullptr) EnsureGuestThreadForJava(state);
   void* me = CurrentGuestThreadHandle();
   if (me == nullptr) {
     thread_local char local_token;

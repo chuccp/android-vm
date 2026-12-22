@@ -274,34 +274,19 @@ public class MainActivity extends Activity {
         for (GuestAppTask task : guestTasks.values()) {
             if (isTaskAlive(task)) tasks.add(task);
         }
-        if (tasks.isEmpty()) {
-            showDesktop();
-            return;
-        }
+        // 没有运行中的 VM 应用时也弹出切换窗口，由列表给出空状态提示。
         // 当前前台任务排第一。
         GuestAppTask current = activeTask;
         if (current != null && tasks.remove(current)) tasks.add(0, current);
-        String[] labels = new String[tasks.size()];
-        for (int i = 0; i < tasks.size(); i++) {
-            GuestAppTask t = tasks.get(i);
-            boolean isCurrent = t == activeTask && running
-                    && runningView != null && runningView.getVisibility() == View.VISIBLE;
-            String suffix = isCurrent ? "（当前）"
-                    : ("starting".equals(t.state) ? "（启动中）" : "（后台运行中）");
-            labels[i] = t.entry.label + suffix;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("最近任务")
-                .setItems(labels, (dialog, which) -> {
-                    GuestAppTask chosen = tasks.get(which);
-                    if (chosen.hasLiveProcess()) {
-                        resumeBackgroundTask(chosen);
-                    } else if (isTaskAlive(chosen)) {
-                        showDesktop();
-                    }
-                })
-                .setNegativeButton("关闭", null)
-                .show();
+        boolean activeVisible = running && runningView != null
+                && runningView.getVisibility() == View.VISIBLE;
+        RecentsSwitcher.show(this, tasks, activeTask, activeVisible, chosen -> {
+            if (chosen.hasLiveProcess()) {
+                resumeBackgroundTask(chosen);
+            } else if (isTaskAlive(chosen)) {
+                showDesktop();
+            }
+        });
     }
 
     /** 常驻会话退出：置停止标志，会话线程返回后回桌面。 */
@@ -473,6 +458,13 @@ public class MainActivity extends Activity {
 
     private void startImport() {
         catalogController.startImport(REQ_IMPORT);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (hostShell != null) hostShell.handleSettingsPermissionResult(requestCode);
     }
 
     @Override

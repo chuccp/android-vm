@@ -3,6 +3,7 @@
 #include "native_binding/native_manager.h"
 
 #include <dlfcn.h>
+#include <sys/mman.h>
 
 #include <deque>
 
@@ -1169,6 +1170,37 @@ bool NativeManager::LoadGuestNativeLibrary(
       native_runtime_.reset();
       return finish(false);
     }
+    if (!pending_named_maps_.empty()) {
+      std::vector<std::pair<std::string, std::vector<uint8_t>>> pending;
+      pending.swap(pending_named_maps_);
+      for (const auto& item : pending) {
+        constexpr size_t kPage = 4096;
+        const size_t rounded = (item.second.size() + kPage - 1) & ~(kPage - 1);
+        std::string map_error;
+        void* map_base = native_runtime_->address_space().Reserve(
+            rounded, PROT_READ | PROT_WRITE, item.first, &map_error,
+            nativevm::GuestMemoryKind::kGeneric, 0, kPage);
+        if (map_base == nullptr) {
+#if defined(__ANDROID__)
+          __android_log_print(ANDROID_LOG_ERROR, "DexVmMemDexMap",
+                              "deferred reserve %s size=%zu failed: %s",
+                              item.first.c_str(), item.second.size(),
+                              map_error.c_str());
+#endif
+          continue;
+        }
+        std::memcpy(map_base, item.second.data(), item.second.size());
+        std::string protect_error;
+        native_runtime_->address_space().Protect(
+            reinterpret_cast<uintptr_t>(map_base), rounded, PROT_READ,
+            &protect_error);
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+                            "deferred map %s size=%zu base=%p",
+                            item.first.c_str(), item.second.size(), map_base);
+#endif
+      }
+    }
   }
 
   std::ifstream input(library_path, std::ios::binary | std::ios::ate);
@@ -1265,6 +1297,9 @@ bool NativeManager::LoadGuestNativeLibrary(
   std::string saved_diag_desc = g_cur_guest_native_desc;
   if (library_path.find("libsgmainso") != std::string::npos) {
     DexVmWatchSetBase(loaded.module_base);
+  }
+  if (dexvm::runtime::VerboseDiagnosticsEnabled() ||
+      library_path.find("libsgmainso") != std::string::npos) {
     const size_t slash_pos = guest_virtual_path.find_last_of('/');
     g_cur_guest_native_desc =
         "JNI_OnLoad:" +
@@ -1803,6 +1838,38 @@ SharedLibrary* NativeManager::FindLocked(const std::string& path) {
     if (lib->path == path) return lib.get();
   }
   return nullptr;
+}
+
+uint64_t NativeManager::MapGuestNamedMemory(const std::string& name,
+                                             const void* data, size_t size) {
+  if (size == 0) return 0;
+  if (native_runtime_ == nullptr) {
+    // NativeRuntime 在首个 guest .so 装载时才建立；先暂存，初始化完成后
+    // 立即投影到 guest 地址空间，保证应用进程启动早期 maps 就可见。
+    std::vector<uint8_t> copy(static_cast<const uint8_t*>(data),
+                              static_cast<const uint8_t*>(data) + size);
+    pending_named_maps_.emplace_back(name, std::move(copy));
+    return 0;
+  }
+  constexpr size_t kPage = 4096;
+  const size_t rounded = (size + kPage - 1) & ~(kPage - 1);
+  std::string error;
+  void* base = native_runtime_->address_space().Reserve(
+      rounded, PROT_READ | PROT_WRITE, name, &error,
+      nativevm::GuestMemoryKind::kGeneric, 0, kPage);
+  if (base == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmMemDexMap",
+                        "reserve %s size=%zu failed: %s", name.c_str(), size,
+                        error.c_str());
+#endif
+    return 0;
+  }
+  if (data != nullptr) std::memcpy(base, data, size);
+  std::string protect_error;
+  native_runtime_->address_space().Protect(
+      reinterpret_cast<uintptr_t>(base), rounded, PROT_READ, &protect_error);
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
 }
 
 SharedLibrary* NativeManager::Find(const std::string& path) {

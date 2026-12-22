@@ -1,6 +1,9 @@
 // External ABI dispatch: DispatchSystemAndLogging.
 #include "nativevm/external_call.h"
 
+#include <condition_variable>
+#include <mutex>
+
 namespace dexvm::nativevm {
 
 int EmitGuestLog(int priority, const std::string &tag,
@@ -22,6 +25,80 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
     *handled = true;
     return value;
   };
+  if (name == "__cxa_pure_virtual") {
+    EmitGuestLog(6, "libc++abi", "Pure virtual function called!");
+    return finish(raise_guest_abort());
+  }
+  if (name == "__cxa_guard_acquire" || name == "__cxa_guard_release" ||
+      name == "__cxa_guard_abort") {
+    // Itanium C++ ABI static-local guard：首字节 0=未初始化、1=已完成。
+    // acquire 对未初始化守卫返回 1 并标记初始化中，其他线程等待
+    // release/abort 后再决定是否初始化。
+    static std::mutex guard_mutex;
+    static std::condition_variable guard_condition;
+    static std::set<uint64_t> guard_in_progress;
+    const uint64_t guard = cpu.ReadX(0);
+    if (name == "__cxa_guard_acquire") {
+      std::unique_lock<std::mutex> lock(guard_mutex);
+      guard_condition.wait(lock, [&] {
+        return guard_in_progress.find(guard) == guard_in_progress.end();
+      });
+      uint8_t initialized = 0;
+      if (!address_space_.ReadU8(guard, &initialized)) {
+        if (error != nullptr) *error = "nativevm: __cxa_guard memory fault";
+        return finish(false);
+      }
+      if (initialized != 0) return finish(set_result(0));
+      guard_in_progress.insert(guard);
+      return finish(set_result(1));
+    }
+    if (name == "__cxa_guard_release") {
+      if (!address_space_.WriteU8(guard, 1)) {
+        if (error != nullptr) *error = "nativevm: __cxa_guard memory fault";
+        return finish(false);
+      }
+      std::lock_guard<std::mutex> lock(guard_mutex);
+      guard_in_progress.erase(guard);
+      guard_condition.notify_all();
+      return finish(set_result(0));
+    }
+    {
+      std::lock_guard<std::mutex> lock(guard_mutex);
+      guard_in_progress.erase(guard);
+      guard_condition.notify_all();
+    }
+    return finish(set_result(0));
+  }
+  if (name == "_Znwm" || name == "_Znam" || name == "_ZnwmRKSt9nothrow_t" ||
+      name == "_ZnamRKSt9nothrow_t") {
+    const bool nothrow = name == "_ZnwmRKSt9nothrow_t" ||
+                         name == "_ZnamRKSt9nothrow_t";
+    const uint64_t address = owner.guest_heap_->Allocate(
+        static_cast<size_t>(cpu.ReadX(0)), 16, nothrow ? nullptr : error);
+    return finish(set_result(address));
+  }
+  if (name == "_ZnwmSt11align_val_t" || name == "_ZnamSt11align_val_t" ||
+      name == "_ZnwmSt11align_val_tRKSt9nothrow_t" ||
+      name == "_ZnamSt11align_val_tRKSt9nothrow_t") {
+    const bool nothrow = name == "_ZnwmSt11align_val_tRKSt9nothrow_t" ||
+                         name == "_ZnamSt11align_val_tRKSt9nothrow_t";
+    size_t alignment = static_cast<size_t>(cpu.ReadX(1));
+    if (alignment < 16) alignment = 16;
+    const uint64_t address = owner.guest_heap_->Allocate(
+        static_cast<size_t>(cpu.ReadX(0)), alignment,
+        nothrow ? nullptr : error);
+    return finish(set_result(address));
+  }
+  if (name == "_ZdlPv" || name == "_ZdaPv" || name == "_ZdlPvm" ||
+      name == "_ZdaPvm" || name == "_ZdlPvSt11align_val_t" ||
+      name == "_ZdaPvSt11align_val_t" || name == "_ZdlPvmSt11align_val_t" ||
+      name == "_ZdaPvmSt11align_val_t") {
+    owner.guest_heap_->Free(cpu.ReadX(0));
+    return finish(set_result(0));
+  }
+  if (name == "__gxx_personality_v0") {
+    return finish(set_result(0));
+  }
   if (name == "__cxa_atexit") {
     const uint64_t routine = cpu.ReadX(0);
     if (routine == 0)
@@ -410,6 +487,16 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
   if (name == "android_set_abort_message") {
     EmitGuestLog(7, "GuestAbort", read_string(cpu.ReadX(0)));
     return finish(set_result(0));
+  }
+  if (name == "vsyslog") {
+    const std::string format = read_string(cpu.ReadX(1));
+    const int severity = static_cast<int>(cpu.ReadX(0)) & 0x7;
+    const int android_priority = severity <= 3   ? 6
+                                 : severity == 4 ? 5
+                                 : severity < 7  ? 4
+                                                 : 3;
+    return finish(set_result(static_cast<uint64_t>(
+        EmitGuestLog(android_priority, "GuestSyslog", format))));
   }
   if (name == "syslog") {
     std::string message;

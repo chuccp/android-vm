@@ -3792,18 +3792,31 @@ bool SelectiveGuestDraw(VMState& state, VObject* content, Canvas* canvas,
     if (visible_views.count(it->first) == 0) it = state.guest.view_overlay_draws.erase(it);
     else ++it;
   }
-  for (auto it = state.guest.draw_capture_dirty.begin();
-       it != state.guest.draw_capture_dirty.end();) {
-    if (visible_views.count(*it) == 0) it = state.guest.draw_capture_dirty.erase(it);
-    else ++it;
+  // 脏表可能被其它 guest 线程的 invalidate()/invalidateDisplayList() 并发写入：
+  // 锁内清理陈旧项并取走本帧要重录的脏标记（录制期间的新 invalidate 会重新
+  // 置脏，下一帧再录，语义同 AOSP 显示列表失效）。
+  std::vector<bool> site_dirty(sites.size(), false);
+  {
+    std::lock_guard<std::mutex> lock(state.guest.draw_capture_mu);
+    for (auto it = state.guest.draw_capture_dirty.begin();
+         it != state.guest.draw_capture_dirty.end();) {
+      if (visible_views.count(*it) == 0) it = state.guest.draw_capture_dirty.erase(it);
+      else ++it;
+    }
+    for (size_t i = 0; i < sites.size(); i++) {
+      if (force_all || state.guest.draw_capture_dirty.count(sites[i].view) != 0) {
+        site_dirty[i] = true;
+        state.guest.draw_capture_dirty.erase(sites[i].view);
+      }
+    }
   }
   VObject* cx = WrapCanvas(state, canvas);
   if (cx == nullptr) return false;
   int captured_count = 0;
   const auto cap_t0 = std::chrono::steady_clock::now();
-  for (const GuestDrawCaptureSite& site : sites) {
-    const bool dirty = force_all || state.guest.draw_capture_dirty.count(site.view) != 0;
-    if (!dirty) continue;
+  for (size_t site_idx = 0; site_idx < sites.size(); ++site_idx) {
+    if (!site_dirty[site_idx]) continue;
+    const GuestDrawCaptureSite& site = sites[site_idx];
     const auto site_t0 = std::chrono::steady_clock::now();
     const int32_t save = canvas->Save();
     if (site.origin_x != 0 || site.origin_y != 0) {
@@ -3829,7 +3842,6 @@ bool SelectiveGuestDraw(VMState& state, VObject* content, Canvas* canvas,
       state.ClearException();
       return false;
     }
-    state.guest.draw_capture_dirty.erase(site.view);
     captured_count++;
   }
   const long long cap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

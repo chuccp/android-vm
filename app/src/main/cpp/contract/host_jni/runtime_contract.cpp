@@ -4017,6 +4017,27 @@ void NativeReleaseAppProcess(JNIEnv* env, jclass, jint id) {
   }
 }
 
+// 切换面板运行统计：[0]=ok, [1]=堆已用字节, [2]=堆上限字节,
+// [3]=CPU 占用（0.1% 单位，例如 15 表示 1.5%）。CPU 由该 AppProcess 的
+// guest OS 线程 CPU 时间（/proc/self/task/<tid>/stat utime+stime）差值采样。
+jlongArray NativeGetAppProcessStats(JNIEnv* env, jclass, jint id) {
+  uint64_t heap_used = 0;
+  uint64_t heap_capacity = 0;
+  int32_t cpu_deci_percent = 0;
+  const bool ok = dexvm::session::AppProcessManager::Instance().QueryMetrics(
+      id, &heap_used, &heap_capacity, &cpu_deci_percent);
+  jlong values[4] = {
+      ok ? 1 : 0,
+      static_cast<jlong>(heap_used),
+      static_cast<jlong>(heap_capacity),
+      static_cast<jlong>(cpu_deci_percent),
+  };
+  jlongArray array = env->functions->NewLongArray(env, 4);
+  if (array == nullptr) return nullptr;
+  env->functions->SetLongArrayRegion(env, array, 0, 4, values);
+  return array;
+}
+
 void NativeRequestAppProcessSnapshot(JNIEnv*, jclass, jint id) {
   auto process = dexvm::session::AppProcessManager::Instance().Find(id);
   if (process == nullptr) return;
@@ -4366,6 +4387,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(NativeReleaseAppProcess)},
     {"nativeRequestAppProcessSnapshot", "(I)V",
      reinterpret_cast<void*>(NativeRequestAppProcessSnapshot)},
+    {"nativeGetAppProcessStats", "(I)[J",
+     reinterpret_cast<void*>(NativeGetAppProcessStats)},
     {"nativeSetAppProcessWindowSize", "(III)V",
      reinterpret_cast<void*>(NativeSetAppProcessWindowSize)},
     {"nativePollAppProcessFrames", "(I)[B",

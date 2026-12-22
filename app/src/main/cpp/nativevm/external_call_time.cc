@@ -277,6 +277,24 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
       return finish(set_syscall_error(EFAULT));
     return finish(set_result(static_cast<uint64_t>(result)));
   }
+  if (name == "strptime") {
+    const uint64_t input_address = cpu.ReadX(0);
+    const std::string input = read_string(input_address);
+    const std::string format = read_string(cpu.ReadX(1));
+    const uint64_t tm_address = cpu.ReadX(2);
+    struct tm guest_tm {};
+    if (!ReadGuestTm(address_space_, tm_address, &guest_tm))
+      return finish(set_result(0));
+    char* converted =
+        ::strptime(input.c_str(), format.c_str(), &guest_tm);
+    if (converted == nullptr)
+      return finish(set_result(0));
+    if (!WriteGuestTm(address_space_, tm_address, guest_tm))
+      return finish(set_result(0));
+    const uint64_t consumed =
+        static_cast<uint64_t>(converted - input.c_str());
+    return finish(set_result(input_address + consumed));
+  }
   if (name == "strftime") {
     const uint64_t output = cpu.ReadX(0);
     const size_t capacity = static_cast<size_t>(cpu.ReadX(1));

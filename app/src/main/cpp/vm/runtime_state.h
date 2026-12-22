@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <array>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -123,6 +124,9 @@ struct GuestVmState {
   std::map<VObject*, std::vector<render::DrawCommand>> view_overlay_draws;
   // 显示列表缓存（AOSP RenderNode/display-list 语义）：被 invalidate 过的
   // app-owned 自绘视图才需要在下一帧重新录制 onDraw/dispatchDraw 命令流。
+  // invalidate()/invalidateDisplayList() 可在任意 guest 线程调用（AOSP 的
+  // View 失效标记由 UI 线程消费），此表跨线程读写，必须加锁。
+  std::mutex draw_capture_mu;
   std::set<VObject*> draw_capture_dirty;
   std::vector<VObject*> loopers;
   std::map<VObject*, VObject*> thread_looper;

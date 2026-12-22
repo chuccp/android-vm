@@ -720,7 +720,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       return finish(set_negative_result(ENOSYS));
     return finish(set_negative_result(ENOSYS));
   }
-  if (name == "execv") {
+  if (name == "execv" || name == "execve") {
     if (!forked_child_process_)
       return finish(set_negative_result(ENOSYS));
     const std::string executable = read_string(cpu.ReadX(0));

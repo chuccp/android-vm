@@ -115,6 +115,17 @@ class LoaderRegistry {
     auto it = object_to_state_.find(obj);
     return it == object_to_state_.end() ? nullptr : it->second;
   }
+  // dalvik.system.DexFile 对象 ↔ 真实 dex::DexFile*（DexPathList.Element 语义）：
+  // 动态注入/合并 dexElements 后，loader 按元素里的 DexFile 对象恢复类查找顺序。
+  void BindDexFileObject(runtime::VObject* obj, dex::DexFile* dex) {
+    if (obj == nullptr || dex == nullptr) return;
+    dex_file_objects_[obj] = dex;
+  }
+  dex::DexFile* LookupDexFileObject(const runtime::VObject* obj) const {
+    if (obj == nullptr) return nullptr;
+    auto it = dex_file_objects_.find(obj);
+    return it == dex_file_objects_.end() ? nullptr : it->second;
+  }
   // 未绑定对象补一个空状态（custom ClassLoader：dex 空、parent=parent_state）
   LoaderState* LookupOrCreate(runtime::VObject* obj, LoaderState* parent_state) {
     if (obj == nullptr) return &boot_;
@@ -365,6 +376,7 @@ class LoaderRegistry {
   LoaderState default_app_;
   std::vector<std::unique_ptr<LoaderState>> states_;
   std::unordered_map<const runtime::VObject*, LoaderState*> object_to_state_;
+  std::unordered_map<const runtime::VObject*, dex::DexFile*> dex_file_objects_;
   std::unordered_map<uint64_t, std::unique_ptr<DexEntry>> entries_;  // cookie -> entry
   std::unordered_map<std::string, uint64_t> location_to_cookie_;
   std::unordered_map<dex::DexFile*, LoaderState*> dex_to_state_;

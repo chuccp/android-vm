@@ -473,6 +473,9 @@ private:
   std::string path_guest_cwd_ = "/tmp";
   uint32_t process_virtual_pid_ = 0;
   uint32_t process_virtual_parent_pid_ = 0;
+  // PTRACE_TRACEME state: an untraced guest process may hand itself to its
+  // parent once; a second TRACEME reports EPERM like Linux.
+  bool ptrace_self_traced_ = false;
   uint32_t process_virtual_uid_ = 0;
   uint32_t process_virtual_group_id_ = 0;
   uint32_t process_virtual_session_id_ = 0;

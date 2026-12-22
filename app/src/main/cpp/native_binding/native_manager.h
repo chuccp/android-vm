@@ -79,6 +79,11 @@ class NativeManager {
   // JNI_OnUnload + dlclose（docs 16.8）
   bool UnloadNativeLibrary(JNIEnvExt* env, const std::string& path, std::string* error_msg);
 
+  // ART 语义：内存加载的 dex 在进程地址空间有一份命名映射（如
+  // "apk@classes.dex"），/proc/self/maps 可见且可读。返回 guest 地址，失败 0。
+  uint64_t MapGuestNamedMemory(const std::string& name, const void* data,
+                               size_t size);
+
   SharedLibrary* Find(const std::string& path);
   const std::vector<std::unique_ptr<SharedLibrary>>& libraries() const { return libraries_; }
   bool GuestNativeActive() const { return guest_runtime_ != nullptr; }
@@ -149,6 +154,7 @@ class NativeManager {
   // guest_runtime_。成员按声明逆序析构，故把 guest_runtime_ 声明在前。
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
   std::unique_ptr<nativevm::NativeRuntime> native_runtime_;
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> pending_named_maps_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
   std::string guest_process_apk_path_;

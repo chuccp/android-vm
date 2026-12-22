@@ -426,6 +426,10 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
   const uint32_t parent_pid =
       process_virtual_parent_pid_ != 0 ? process_virtual_parent_pid_
                                        : host_parent_pid;
+  if (path == "/proc/cpuinfo") {
+    *bytes = GuestCpuInfoDocument();
+    return true;
+  }
   if (path == "/proc/meminfo") {
     *bytes = "MemTotal:       2531992 kB\n"
              "MemFree:         215132 kB\n"
@@ -584,14 +588,63 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
     return true;
   }
   if (suffix == "status") {
-    *bytes = "Name:\t" + path_package_name_ + "\nTgid:\t" +
-             std::to_string(pid) + "\nPid:\t" + std::to_string(pid) +
-             "\nPPid:\t" + std::to_string(parent_pid) + "\nTracerPid:\t0" +
-             "\nUid:\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
-             "\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
-             "\nGid:\t" + std::to_string(gid) + "\t" + std::to_string(gid) +
+    const size_t thread_count = std::max<size_t>(
+        1, threads_.SnapshotThreads().size());
+    *bytes = "Name:\t" + path_package_name_ + "\n" +
+             "Umask:\t0077\n" +
+             "State:\tR (running)\n" +
+             "Tgid:\t" + std::to_string(pid) + "\n" +
+             "Ngid:\t0\n" +
+             "Pid:\t" + std::to_string(pid) + "\n" +
+             "PPid:\t" + std::to_string(parent_pid) + "\n" +
+             "TracerPid:\t0\n" +
+             "Uid:\t" + std::to_string(uid) + "\t" + std::to_string(uid) +
+             "\t" + std::to_string(uid) + "\t" + std::to_string(uid) + "\n" +
+             "Gid:\t" + std::to_string(gid) + "\t" + std::to_string(gid) +
              "\t" + std::to_string(gid) + "\t" + std::to_string(gid) + "\n" +
-             GuestNamespaceIdentity(pid, pid, group_id, session_id);
+             "FDSize:\t64\n" +
+             "Groups:\t" + std::to_string(gid) + "\n" +
+             GuestNamespaceIdentity(pid, pid, group_id, session_id) +
+             "VmPeak:\t 4194304 kB\n"
+             "VmSize:\t 2097152 kB\n"
+             "VmLck:\t       0 kB\n"
+             "VmPin:\t       0 kB\n"
+             "VmHWM:\t  131072 kB\n"
+             "VmRSS:\t  131072 kB\n"
+             "RssAnon:\t   65536 kB\n"
+             "RssFile:\t   65536 kB\n"
+             "RssShmem:\t       0 kB\n"
+             "VmData:\t  262144 kB\n"
+             "VmStk:\t     132 kB\n"
+             "VmExe:\t       4 kB\n"
+             "VmLib:\t   65536 kB\n"
+             "VmPTE:\t     512 kB\n"
+             "VmSwap:\t       0 kB\n"
+             "CoreDumping:\t0\n"
+             "THP_enabled:\t0\n"
+             "Threads:\t" + std::to_string(thread_count) + "\n" +
+             "SigQ:\t0/12000\n"
+             "SigPnd:\t0000000000000000\n"
+             "ShdPnd:\t0000000000000000\n"
+             "SigBlk:\t0000000000000000\n"
+             "SigIgn:\t0000000000000000\n"
+             "SigCgt:\t0000000000000000\n"
+             "CapInh:\t0000000000000000\n"
+             "CapPrm:\t0000000000000000\n"
+             "CapEff:\t0000000000000000\n"
+             "CapBnd:\t0000000000000000\n"
+             "CapAmb:\t0000000000000000\n"
+             "NoNewPrivs:\t0\n"
+             "Seccomp:\t2\n"
+             "Seccomp_filters:\t1\n"
+             "Speculation_Store_Bypass:\tthread vulnerable\n"
+             "SpeculationIndirectBranch:\talways enabled\n"
+             "Cpus_allowed:\t00000000,000000ff\n"
+             "Cpus_allowed_list:\t0-7\n"
+             "Mems_allowed:\t00000000,00000001\n"
+             "Mems_allowed_list:\t0\n"
+             "voluntary_ctxt_switches:\t0\n"
+             "nonvoluntary_ctxt_switches:\t0\n";
     return true;
   }
   if (suffix == "attr/current") {

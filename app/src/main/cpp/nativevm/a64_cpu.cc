@@ -768,6 +768,21 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       }
       __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "%s",
                           trace.c_str());
+      {
+        uint32_t code_words[16] = {};
+        const uint64_t code_begin =
+            result.last_pc >= 0x20 ? result.last_pc - 0x20 : 0;
+        if (address_space_.Read(code_begin, code_words, sizeof(code_words))) {
+          char code_text[256];
+          int used = std::snprintf(code_text, sizeof(code_text), "code:");
+          for (int ci = 0; ci < 16 && used + 12 < (int)sizeof(code_text); ++ci) {
+            used += std::snprintf(code_text + used, sizeof(code_text) - used,
+                                  " %08x", code_words[ci]);
+          }
+          __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "%s",
+                              code_text);
+        }
+      }
     }
 #endif
     *handled = fault_kind_ != A64FaultKind::kNone && fault_handler_ &&

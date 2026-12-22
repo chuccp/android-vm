@@ -440,6 +440,42 @@ ExamDeviceContext* CurrentExam() {
   return it == g_exam_by_state.end() ? nullptr : it->second;
 }
 
+uint64_t DeviceNamedMemoryMapper(dexvm::runtime::VMState& state,
+                                 const char* name, const void* data,
+                                 size_t size) {
+  (void)state;
+  ExamDeviceContext* ctx = CurrentExam();
+  if (ctx == nullptr || ctx->env == nullptr || ctx->env->vm == nullptr ||
+      name == nullptr) {
+    return 0;
+  }
+  return ctx->env->vm->natives.MapGuestNamedMemory(name, data, size);
+}
+
+// AOSP ART 语义：APK 中的每个 classes*.dex 在 guest 地址空间以其入口名
+// 建立可读映射（apk@classes.dex / apk@classes2.dex …），使进程 /proc/self/maps
+// 与 ART 实际映射一致；加载器按名称/oat 定位已装载 dex 时可见。
+void MapAppDexRegions(dexvm::runtime::VMState& state,
+                      const std::string& apk_path) {
+  if (dexvm::runtime::GetNamedMemoryMapper() == nullptr) return;
+  std::string open_err;
+  auto session = dexvm::apk::Session::Open(apk_path, &open_err);
+  if (session == nullptr) {
+    ProgressAppend("dex mem map: open fail " + open_err);
+    return;
+  }
+  for (const auto& blob : session->dex_blobs()) {
+    std::string map_name = "apk@" + blob.name;
+    uint64_t guest = DeviceNamedMemoryMapper(state, map_name.c_str(),
+                                             blob.bytes.data(), blob.bytes.size());
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "dex mem map: %s size=%zu guest=0x%llx",
+                  map_name.c_str(), blob.bytes.size(),
+                  static_cast<unsigned long long>(guest));
+    ProgressAppend(buf);
+  }
+}
+
 void ActivateExamContext(ExamDeviceContext* ctx) {
   g_exam = ctx;
   if (ctx == nullptr || ctx->state == nullptr) return;
@@ -3987,9 +4023,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   ctx.env = &jni_env;
   ctx.app_loader = run->app_loader;
   dexvm::runtime::LibraryLoader previous_loader = dexvm::runtime::GetLibraryLoader();
+  dexvm::runtime::NamedMemoryMapper previous_mapper =
+      dexvm::runtime::GetNamedMemoryMapper();
   dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
+  dexvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
   ExamDeviceContext* prev_exam = g_exam;
   ActivateExamContext(&ctx);
+  if (run->state != nullptr) MapAppDexRegions(*run->state, run->target_apk);
   // Interactive sessions are long-lived. Keep a multi-day safety budget
   // instead of the one-shot exam budget, otherwise an untouched VM exits
   // mid-flight after 30 minutes and all subsequent input is rejected.
@@ -4901,6 +4941,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     return true;
   });
   dexvm::runtime::SetLibraryLoader(previous_loader);
+  dexvm::runtime::SetNamedMemoryMapper(previous_mapper);
   // 会话/生命周期收尾：清理 guest 线程上下文表（g_ctx_by_task 等跨 VM 残留
   // 会让下一次 RunGuestMain 的新 task 句柄命中旧堆 Thread peer —— dirty
   // intrinsic outside-heap。考卷入口同口径）。
@@ -5723,6 +5764,8 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     ctx.app_loader = app_loader;
     ActivateExamContext(&ctx);
     dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
+    dexvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
+    MapAppDexRegions(state, target_apk);
 
     ProgressClear();
     ProgressAppend("target: " + target_apk);

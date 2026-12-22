@@ -359,12 +359,26 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
       return finish(set_result(static_cast<uint64_t>(EAGAIN)));
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
-                        "pthread_create ok tid=%u routine=0x%llx arg=0x%llx module=%s",
-                        thread->tid(),
-                        static_cast<unsigned long long>(start_routine),
-                        static_cast<unsigned long long>(start_arg),
-                        owner.FindModulePathAt(start_routine).c_str());
+    {
+      std::string words;
+      char item[24];
+      for (int i = 0; i < 8; ++i) {
+        uint32_t word = 0;
+        if (!address_space_.ReadU32(start_routine + static_cast<uint64_t>(i) * 4,
+                                    &word)) {
+          word = 0;
+        }
+        std::snprintf(item, sizeof(item), " %08x", word);
+        words += item;
+      }
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+                          "pthread_create ok tid=%u routine=0x%llx arg=0x%llx module=%s code:%s",
+                          thread->tid(),
+                          static_cast<unsigned long long>(start_routine),
+                          static_cast<unsigned long long>(start_arg),
+                          owner.FindModulePathAt(start_routine).c_str(),
+                          words.c_str());
+    }
 #endif
     if (attributes.detach_state != 0 &&
         threads_->Detach(thread->tid(), &create_error) != 0) {

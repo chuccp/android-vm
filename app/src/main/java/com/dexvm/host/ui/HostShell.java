@@ -1,12 +1,13 @@
 package com.dexvm.host.ui;
 
 import android.app.Activity;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.os.Build;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -89,6 +90,7 @@ final class HostShell {
     private boolean controlDockExpanded;
     private boolean controlDockOnRight;
     private boolean controlDockDragging;
+    private boolean controlDockPosInitialized;
     private int controlDockPosY;
     private float controlDockDownRawX;
     private float controlDockDownRawY;
@@ -108,9 +110,7 @@ final class HostShell {
         this.activity = activity;
         floatingLogTouchSlop = ViewConfiguration.get(activity).getScaledTouchSlop();
         root = new FrameLayout(activity);
-        root.setBackground(new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[] {0xFFFBFCFE, 0xFFEDF2FA, HostTheme.BG_BOTTOM}));
+        root.setBackground(new DesktopBackdrop(HostTheme.BG_TOP, HostTheme.BG_BOTTOM));
 
         Desktop desktop = buildDesktop(apps, delegate);
         desktopView = desktop.view;
@@ -148,6 +148,20 @@ final class HostShell {
             }
 
             @Override
+            public void onNetworkSettingsChanged() {
+                final android.content.Context appContext = activity.getApplicationContext();
+                new Thread(() -> HostServiceSnapshot.push(appContext),
+                        "dexvm-network-push").start();
+            }
+
+            @Override
+            public void onLocationSettingsChanged() {
+                final android.content.Context appContext = activity.getApplicationContext();
+                new Thread(() -> HostServiceSnapshot.push(appContext),
+                        "dexvm-location-push").start();
+            }
+
+            @Override
             public void onClosed() {
                 desktopView.setVisibility(View.VISIBLE);
                 guestControlDock.setVisibility(View.VISIBLE);
@@ -157,13 +171,13 @@ final class HostShell {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
         FrameLayout.LayoutParams logParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 220));
+                FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 232));
         logParams.gravity = Gravity.BOTTOM;
-        logParams.setMargins(HostTheme.dp(activity, 12), 0,
-                HostTheme.dp(activity, 12), HostTheme.dp(activity, 16));
+        logParams.setMargins(HostTheme.dp(activity, 16), 0,
+                HostTheme.dp(activity, 16), HostTheme.dp(activity, 18));
         root.addView(guestFloatingLog, logParams);
         FrameLayout.LayoutParams dockParams = new FrameLayout.LayoutParams(
-                HostTheme.dp(activity, 16), HostTheme.dp(activity, 64));
+                HostTheme.dp(activity, 24), HostTheme.dp(activity, 52));
         dockParams.gravity = Gravity.TOP | Gravity.START;
         root.addView(guestControlDock, dockParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -198,7 +212,7 @@ final class HostShell {
     void resetFloatingLog() {
         guestFloatingLogText.setText("");
         guestFloatingLogTitle.setText("VM 运行日志");
-        guestFloatingLogTitle.setTextColor(0xFFB7D8D0);
+        guestFloatingLogTitle.setTextColor(0xFFDCE7F7);
         setFloatingLogExpanded(false);
     }
 
@@ -221,6 +235,10 @@ final class HostShell {
         return settingsView.handleBack();
     }
 
+    boolean handleSettingsPermissionResult(int requestCode) {
+        return settingsView.onRequestPermissionsResult(requestCode);
+    }
+
     boolean isFloatingLogExpanded() {
         return guestFloatingLogExpanded;
     }
@@ -233,20 +251,25 @@ final class HostShell {
         guestFloatingLogExpanded = expanded;
         if (expanded) {
             FrameLayout.LayoutParams frameParams = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 220));
+                    FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 232));
             frameParams.gravity = Gravity.BOTTOM;
-            frameParams.setMargins(HostTheme.dp(activity, 12), 0,
-                    HostTheme.dp(activity, 12), HostTheme.dp(activity, 16));
+            frameParams.setMargins(HostTheme.dp(activity, 16), 0,
+                    HostTheme.dp(activity, 16), HostTheme.dp(activity, 18));
             guestFloatingLog.setLayoutParams(frameParams);
             guestFloatingLog.setVisibility(View.VISIBLE);
             guestFloatingLogTitle.setText("VM 运行日志");
+            guestFloatingLogTitle.setTextColor(0xFFE7EFFA);
             guestFloatingLogTitle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             guestFloatingLogToggle.setVisibility(View.VISIBLE);
             guestFloatingLogToggle.setText("收起");
+            guestFloatingLogToggle.setTextColor(0xFFD6E3F5);
+            guestFloatingLogToggle.setBackground(HostTheme.card(activity, 0x1FFFFFFF, 10));
+            guestFloatingLogToggle.setPadding(HostTheme.dp(activity, 10), HostTheme.dp(activity, 4),
+                    HostTheme.dp(activity, 10), HostTheme.dp(activity, 4));
             guestFloatingLogScroll.setVisibility(View.VISIBLE);
-            guestFloatingLog.setBackground(HostTheme.card(activity, 0xF2071C24, 14));
-            guestFloatingLog.setPadding(HostTheme.dp(activity, 12), HostTheme.dp(activity, 8),
-                    HostTheme.dp(activity, 12), HostTheme.dp(activity, 8));
+            guestFloatingLog.setBackground(HostTheme.card(activity, 0xF5111A2B, 20));
+            guestFloatingLog.setPadding(HostTheme.dp(activity, 14), HostTheme.dp(activity, 10),
+                    HostTheme.dp(activity, 14), HostTheme.dp(activity, 10));
             View floatingHeader = guestFloatingLogTitle.getParent() instanceof View v ? v : null;
             if (floatingHeader != null) floatingHeader.setClickable(true);
             guestFloatingLogScroll.post(() ->
@@ -262,8 +285,8 @@ final class HostShell {
 
     private FrameLayout buildControlDock(Delegate delegate) {
         FrameLayout dock = new FrameLayout(activity);
-        dock.setBackground(HostTheme.card(activity, 0xE6071C24, 10));
         dock.setClickable(true);
+        dock.setClipToPadding(false);
         // 贴边停靠：排除系统边缘返回手势区，避免点击/拖动控制条被系统吞掉。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             dock.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
@@ -274,14 +297,16 @@ final class HostShell {
             });
         }
 
-        dockHandle = text("⋮", 15, 0xFFB7D8D0);
+        dockHandle = text("⋮", 16, 0xFF5B729A);
         dockHandle.setTypeface(Typeface.DEFAULT_BOLD);
         dockHandle.setGravity(Gravity.CENTER);
+        dockHandle.setContentDescription("控制条，拖动移动位置，点击展开");
         dockHandle.setOnTouchListener((view, event) -> {
             if (controlDockExpanded) return false;
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     controlDockDragging = false;
+                    controlDockPosInitialized = true;
                     controlDockDownRawX = event.getRawX();
                     controlDockDownRawY = event.getRawY();
                     controlDockDownTop = controlDockPosY;
@@ -325,24 +350,14 @@ final class HostShell {
         dockPanel = new LinearLayout(activity);
         dockPanel.setOrientation(LinearLayout.VERTICAL);
         dockPanel.setGravity(Gravity.CENTER_HORIZONTAL);
-        dockPanel.setPadding(HostTheme.dp(activity, 2), HostTheme.dp(activity, 2),
-                HostTheme.dp(activity, 2), HostTheme.dp(activity, 2));
-        dockPanel.addView(makeDockButton("返回", delegate::onGuestBackPressed),
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        dockPanel.addView(makeDockButton("桌面", delegate::onHomePressed),
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        dockPanel.addView(makeDockButton("切换", delegate::onRecentsPressed),
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        dockPanel.addView(makeDockButton("日志", () ->
-                        setFloatingLogExpanded(!guestFloatingLogExpanded)),
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        dockPanel.addView(makeDockButton("收起", () -> setControlDockExpanded(false)),
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockPanel.setPadding(HostTheme.dp(activity, 3), HostTheme.dp(activity, 4),
+                HostTheme.dp(activity, 3), HostTheme.dp(activity, 4));
+        addDockButton(dockPanel, "‹", "返回", delegate::onGuestBackPressed);
+        addDockButton(dockPanel, "⌂", "桌面", delegate::onHomePressed);
+        addDockButton(dockPanel, "▢", "切换", delegate::onRecentsPressed);
+        addDockButton(dockPanel, "≡", "日志", () ->
+                setFloatingLogExpanded(!guestFloatingLogExpanded));
+        addDockButton(dockPanel, "×", "收起", () -> setControlDockExpanded(false));
         dockPanel.setVisibility(View.GONE);
         dock.addView(dockPanel, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
@@ -354,20 +369,32 @@ final class HostShell {
         int availW = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
         int availH = root.getHeight() - root.getPaddingTop() - root.getPaddingBottom();
         if (availW <= 0 || availH <= 0) return;
-        int handleH = HostTheme.dp(activity, 64);
-        int width = HostTheme.dp(activity, controlDockExpanded ? 48 : 16);
+        int handleW = HostTheme.dp(activity, 24);
+        int handleH = HostTheme.dp(activity, 52);
+        int expandedW = HostTheme.dp(activity, 56);
+        if (!controlDockPosInitialized) {
+            controlDockPosY = Math.max(0, (availH - handleH) / 2);
+            controlDockPosInitialized = true;
+        }
+        int width = controlDockExpanded ? expandedW : handleW;
         int estimatedH = controlDockExpanded
-                ? HostTheme.dp(activity, 196) : handleH;
-        if (controlDockPosY <= 0) controlDockPosY = Math.max(0, (availH - handleH) / 2);
+                ? HostTheme.dp(activity, 276) : handleH;
         controlDockPosY = Math.max(0, Math.min(controlDockPosY,
                 Math.max(0, availH - (controlDockExpanded ? estimatedH : handleH))));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 width, controlDockExpanded
                         ? FrameLayout.LayoutParams.WRAP_CONTENT : handleH);
         lp.gravity = Gravity.TOP | Gravity.START;
-        int x = controlDockOnRight ? Math.max(0, availW - width) : 0;
+        int edgeInset = HostTheme.dp(activity, 4);
+        int x = controlDockOnRight
+                ? Math.max(edgeInset, availW - width - edgeInset) : edgeInset;
         lp.setMargins(x, controlDockPosY, 0, 0);
         guestControlDock.setLayoutParams(lp);
+        guestControlDock.setBackground(HostTheme.card(activity,
+                controlDockExpanded ? 0xFBFFFFFF : 0xF4FFFFFF,
+                controlDockExpanded ? 22 : 14, 0xFFDCE6F3, 1f));
+        guestControlDock.setElevation(HostTheme.dp(activity,
+                controlDockExpanded ? 8 : 5));
         if (dockHandle != null) dockHandle.setVisibility(controlDockExpanded ? View.GONE : View.VISIBLE);
         if (dockPanel != null) dockPanel.setVisibility(controlDockExpanded ? View.VISIBLE : View.GONE);
     }
@@ -377,13 +404,33 @@ final class HostShell {
         applyControlDockLayout();
     }
 
-    private TextView makeDockButton(String label, Runnable action) {
-        TextView button = text(label, 11, 0xFFE4F4F0);
-        button.setTypeface(Typeface.DEFAULT_BOLD);
-        button.setGravity(Gravity.CENTER);
-        button.setPadding(0, HostTheme.dp(activity, 8), 0, HostTheme.dp(activity, 8));
+    private void addDockButton(LinearLayout panel, String glyphText, String label,
+                               Runnable action) {
+        LinearLayout button = new LinearLayout(activity);
+        button.setOrientation(LinearLayout.VERTICAL);
+        button.setGravity(Gravity.CENTER_HORIZONTAL);
+        button.setPadding(0, HostTheme.dp(activity, 6), 0, HostTheme.dp(activity, 6));
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x1F315CAB), null,
+                HostTheme.card(activity, 0xFFFFFFFF, 12)));
+        button.setContentDescription(label);
         button.setOnClickListener(view -> action.run());
-        return button;
+
+        TextView glyph = text(glyphText, "‹".equals(glyphText) ? 22f : 17f, 0xFF33507F);
+        glyph.setTypeface(Typeface.DEFAULT_BOLD);
+        glyph.setGravity(Gravity.CENTER);
+        button.addView(glyph, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        TextView caption = text(label, 10, 0xFF5B6B82);
+        caption.setGravity(Gravity.CENTER);
+        caption.setPadding(0, HostTheme.dp(activity, 1), 0, 0);
+        button.addView(caption, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = HostTheme.dp(activity, 1);
+        lp.bottomMargin = HostTheme.dp(activity, 1);
+        panel.addView(button, lp);
     }
 
     private Desktop buildDesktop(List<ApkEntry> apps, Delegate delegate) {
@@ -509,7 +556,7 @@ final class HostShell {
     private FloatingLog buildFloatingLog() {
         LinearLayout floating = new LinearLayout(activity);
         floating.setOrientation(LinearLayout.VERTICAL);
-        floating.setBackground(HostTheme.card(activity, 0xF2071C24, 24));
+        floating.setBackground(HostTheme.card(activity, 0xF5111A2B, 20));
         floating.setGravity(Gravity.CENTER);
         floating.setPadding(HostTheme.dp(activity, 4), 0, HostTheme.dp(activity, 4), 0);
         floating.setVisibility(View.VISIBLE);
@@ -518,12 +565,12 @@ final class HostShell {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(0, HostTheme.dp(activity, 6), 0, HostTheme.dp(activity, 6));
-        TextView title = text("VM 运行日志", 12, 0xFFB7D8D0);
+        TextView title = text("VM 运行日志", 12, 0xFFDCE7F7);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         header.addView(title, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView toggle = text("收起", 12, 0xFFB7D8D0);
+        TextView toggle = text("收起", 11, 0xFFD6E3F5);
         toggle.setPadding(HostTheme.dp(activity, 12), HostTheme.dp(activity, 4),
                 HostTheme.dp(activity, 4), HostTheme.dp(activity, 4));
         toggle.setVisibility(View.GONE);
@@ -539,12 +586,12 @@ final class HostShell {
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
         scroll.setVisibility(View.GONE);
-        TextView content = text("", 10, HostTheme.DIAG_TEXT);
+        TextView content = text("", 10, 0xFFCAD8EA);
         content.setTypeface(Typeface.MONOSPACE);
         content.setTextIsSelectable(true);
         content.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);
         content.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
-        content.setLineSpacing(0f, 1.2f);
+        content.setLineSpacing(0f, 1.35f);
         scroll.addView(content);
         floating.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));

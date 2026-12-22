@@ -289,6 +289,26 @@ inline std::string GuestMapsDocument(const GuestAddressSpace &space,
   return output.str();
 }
 
+inline std::string GuestCpuInfoDocument() {
+  // AOSP arm64 进程看到的 /proc/cpuinfo：按 AArch64 指令集特性投影。
+  std::string output;
+  long online = ::sysconf(_SC_NPROCESSORS_ONLN);
+  const int cpu_count = static_cast<int>(online > 0 && online <= 64 ? online : 8);
+  for (int cpu = 0; cpu < cpu_count; ++cpu) {
+    output += "processor\t: " + std::to_string(cpu) + "\n";
+    output += "BogoMIPS\t: 38.40\n";
+    output +=
+        "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics "
+        "fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\n";
+    output += "CPU implementer\t: 0x41\n";
+    output += "CPU architecture: 8\n";
+    output += "CPU variant\t: 0x1\n";
+    output += "CPU part\t: 0xd05\n";
+    output += "CPU revision\t: 0\n\n";
+  }
+  return output;
+}
+
 inline std::string GuestMountInfoDocument(const std::string &package_name) {
   const std::string data = "/data/user/0/" + package_name;
   const std::string external =

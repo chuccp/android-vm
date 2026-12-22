@@ -1,8 +1,17 @@
 #include "runtime_session/app_process_manager.h"
 
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
+#include "core/interpreter.h"
 #include "core/scope_state.h"
+#include "memory/heap.h"
 
 // 多会话：当前进程解析优先级：
 //  1) 线程绑定的 AppProcess（RunAppProcess 启动线程/旧单测）；
@@ -12,6 +21,50 @@ namespace dexvm::session {
 namespace {
 
 thread_local std::shared_ptr<AppProcess> t_bound_process;
+thread_local int32_t t_cpu_app_process_id = 0;
+
+int32_t NativeTid() {
+  return static_cast<int32_t>(::syscall(SYS_gettid));
+}
+
+int64_t MonotonicMs() {
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+int64_t ClockTicksPerSecond() {
+  static const int64_t ticks = [] {
+    long value = sysconf(_SC_CLK_TCK);
+    return value > 0 ? static_cast<int64_t>(value) : 100;
+  }();
+  return ticks;
+}
+
+// /proc/self/task/<tid>/stat 的 utime+stime（毫秒）；线程已退出返回 0。
+int64_t ReadTaskCpuMs(int32_t tid) {
+  if (tid <= 0) return 0;
+  char path[64];
+  std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+  FILE* file = std::fopen(path, "r");
+  if (file == nullptr) return 0;
+  char buffer[512];
+  const char* line = std::fgets(buffer, sizeof(buffer), file);
+  std::fclose(file);
+  if (line == nullptr) return 0;
+  const char* rparen = std::strrchr(buffer, ')');
+  if (rparen == nullptr) return 0;
+  unsigned long long utime = 0;
+  unsigned long long stime = 0;
+  // comm 之后从 field 3(state) 开始：跳过 state 与 10 个字段（ppid..cmajflt）。
+  if (std::sscanf(rparen + 2,
+                  "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+                  &utime, &stime) != 2) {
+    return 0;
+  }
+  const int64_t total_ticks = static_cast<int64_t>(utime + stime);
+  return total_ticks * 1000 / ClockTicksPerSecond();
+}
 
 }  // namespace
 
@@ -111,6 +164,93 @@ std::shared_ptr<AppProcess> AppProcessManager::FindByVmState(void* state) const 
     if (entry.second->vm_state == state) return entry.second;
   }
   return nullptr;
+}
+
+bool AppProcessManager::QueryMetrics(int32_t id, uint64_t* heap_used,
+                                     uint64_t* heap_capacity,
+                                     int32_t* cpu_deci_percent) const {
+  if (heap_used != nullptr) *heap_used = 0;
+  if (heap_capacity != nullptr) *heap_capacity = 0;
+  if (cpu_deci_percent != nullptr) *cpu_deci_percent = 0;
+  if (id <= 0) return false;
+  std::shared_ptr<AppProcess> process;
+  void* vm_state = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = processes_.find(id);
+    if (found == processes_.end()) return false;
+    process = found->second;
+    vm_state = process->vm_state;
+  }
+  int32_t deci = 0;
+  {
+    std::lock_guard<std::mutex> lock(process->cpu_mu);
+    const int64_t now = MonotonicMs();
+    int64_t live_ms = 0;
+    for (int32_t tid : process->cpu_tids) live_ms += ReadTaskCpuMs(tid);
+    const int64_t total_ms = live_ms + process->cpu_exited_ms;
+    if (process->cpu_wall_start_ms == 0) process->cpu_wall_start_ms = now;
+    if (process->cpu_last_wall_ms == 0) {
+      process->cpu_last_wall_ms = process->cpu_wall_start_ms;
+      process->cpu_last_total_ms = 0;
+    }
+    const int64_t wall_delta = now - process->cpu_last_wall_ms;
+    int64_t cpu_delta = total_ms - process->cpu_last_total_ms;
+    if (wall_delta >= 200) {
+      if (cpu_delta < 0) cpu_delta = 0;
+      double percent = static_cast<double>(cpu_delta) * 100.0 / wall_delta;
+      if (percent < 0) percent = 0;
+      if (percent > 999.9) percent = 999.9;
+      process->cpu_cached_deci_percent =
+          static_cast<int32_t>(percent * 10.0 + 0.5);
+      process->cpu_last_wall_ms = now;
+      process->cpu_last_total_ms = total_ms;
+    }
+    deci = process->cpu_cached_deci_percent;
+  }
+  uint64_t used = 0;
+  uint64_t capacity = 0;
+  if (vm_state != nullptr) {
+    auto* state = static_cast<dexvm::runtime::VMState*>(vm_state);
+    dexvm::mem::Heap* heap = state->heap;
+    if (heap != nullptr) {
+      used = static_cast<uint64_t>(heap->bytes_allocated());
+      capacity = static_cast<uint64_t>(heap->capacity());
+    }
+  }
+  if (heap_used != nullptr) *heap_used = used;
+  if (heap_capacity != nullptr) *heap_capacity = capacity;
+  if (cpu_deci_percent != nullptr) *cpu_deci_percent = deci;
+  return true;
+}
+
+void NoteGuestThreadStarted(void* vm_state) {
+  if (vm_state == nullptr) return;
+  auto process = AppProcessManager::Instance().FindByVmState(vm_state);
+  if (process == nullptr) return;
+  const int32_t tid = NativeTid();
+  std::lock_guard<std::mutex> lock(process->cpu_mu);
+  if (process->cpu_wall_start_ms == 0) process->cpu_wall_start_ms = MonotonicMs();
+  process->cpu_tids.insert(tid);
+  t_cpu_app_process_id = process->id;
+}
+
+void NoteGuestThreadExited(void* vm_state) {
+  const int32_t process_id = t_cpu_app_process_id;
+  t_cpu_app_process_id = 0;
+  auto process = process_id > 0
+                     ? AppProcessManager::Instance().Find(process_id)
+                     : nullptr;
+  if (process == nullptr && vm_state != nullptr) {
+    process = AppProcessManager::Instance().FindByVmState(vm_state);
+  }
+  if (process == nullptr) return;
+  const int32_t tid = NativeTid();
+  const int64_t cpu_ms = ReadTaskCpuMs(tid);
+  std::lock_guard<std::mutex> lock(process->cpu_mu);
+  if (process->cpu_tids.erase(tid) > 0) {
+    process->cpu_exited_ms += cpu_ms;
+  }
 }
 
 void BindCurrentAppProcess(std::shared_ptr<AppProcess> process) {

@@ -143,6 +143,12 @@ public final class NativeBridge {
 
     public static native void nativeReleaseAppProcess(int processId);
 
+    /**
+     * 运行统计：[0]=ok, [1]=VM 堆已用字节, [2]=VM 堆上限字节,
+     * [3]=CPU 占用（0.1% 单位，15 表示 1.5%）。进程不存在返回 [0]。
+     */
+    public static native long[] nativeGetAppProcessStats(int processId);
+
     public static native void nativeRequestAppProcessSnapshot(int processId);
 
     public static native void nativeSetAppProcessWindowSize(

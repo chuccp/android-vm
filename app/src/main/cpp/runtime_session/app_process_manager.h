@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,15 @@ struct AppProcess {
   std::vector<uint8_t> last_view_tree;
   std::atomic<int32_t> window_width{720};
   std::atomic<int32_t> window_height{1280};
+  // 宿主侧运行统计（切换面板展示）：本进程的 guest OS 线程 CPU 时间累计，
+  // 以 /proc/self/task/<tid>/stat 的 utime+stime 计；堆占用直接读 VMState::heap。
+  std::mutex cpu_mu;
+  std::set<int32_t> cpu_tids;
+  int64_t cpu_exited_ms = 0;
+  int64_t cpu_wall_start_ms = 0;
+  int64_t cpu_last_wall_ms = 0;
+  int64_t cpu_last_total_ms = 0;
+  int32_t cpu_cached_deci_percent = 0;
 };
 
 class AppProcessManager {
@@ -53,6 +63,10 @@ class AppProcessManager {
   // VMState（宿主 UI 线程无 TLS 时的兜底解析）。
   void SetVmState(int32_t id, void* state);
   std::shared_ptr<AppProcess> FindByVmState(void* state) const;
+  // 查询指定进程当前堆占用/上限（字节）和 CPU 占用（千分比%，10 = 1.0%）。
+  // 进程不存在或尚未建立 VMState 时返回 false。
+  bool QueryMetrics(int32_t id, uint64_t* heap_used, uint64_t* heap_capacity,
+                    int32_t* cpu_deci_percent) const;
 
  private:
   AppProcessManager() = default;
@@ -68,5 +82,7 @@ class AppProcessManager {
 
 void BindCurrentAppProcess(std::shared_ptr<AppProcess> process);
 std::shared_ptr<AppProcess> CurrentAppProcess();
+void NoteGuestThreadStarted(void* vm_state);
+void NoteGuestThreadExited(void* vm_state);
 
 }  // namespace dexvm::session

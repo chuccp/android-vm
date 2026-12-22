@@ -11,6 +11,7 @@
 // @dimen 经 ResourceSeam.lookup_value 解析（reference 链已由 session 收口）。
 // 不解释：style/theme（?attr/...）、drawable 资源、约束/相对布局规则。
 #include <chrono>
+#include <algorithm>
 #include <cmath>
 #include "core/diag_log.h"
 #include "core/exception.h"
@@ -270,20 +271,31 @@ bool EndsWith(const std::string& s, const char* suffix) {
   return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
-// app APK 路径：Activity 类 loader 的 resource_zips 优先，其次 default_app。
-std::string ResolveApkPath(ClassLinker* linker, VObject* activity) {
-  auto scan = [](classpath::LoaderState* st) -> std::string {
-    for (auto it = st->resource_zips.rbegin(); it != st->resource_zips.rend(); ++it) {
-      if (EndsWith(*it, ".apk")) return *it;
+// 资源 APK 查找链：AOSP AssetManager 持 base + split 多个 asset path，
+// 查资源按 addAssetPath 顺序（base 在前）依次命中。VM 的 LoaderState 把
+// base APK 与后续 addDexPath 装入的 split APK 依次记在 resource_zips，
+// 因此“主 APK”必须是正序第一个 .apk，而不是最后追加的 split APK。
+std::vector<std::string> ResolveApkPaths(ClassLinker* linker, VObject* activity) {
+  auto scan = [](classpath::LoaderState* st, std::vector<std::string>* out) {
+    if (st == nullptr) return;
+    for (const std::string& z : st->resource_zips) {
+      if (!EndsWith(z, ".apk")) continue;
+      if (std::find(out->begin(), out->end(), z) == out->end()) out->push_back(z);
     }
-    return {};
   };
+  std::vector<std::string> out;
   if (activity != nullptr && activity->klass != nullptr && activity->klass->class_loader != nullptr) {
     if (classpath::LoaderState* st = linker->loaders().Lookup(activity->klass->class_loader)) {
-      if (std::string p = scan(st); !p.empty()) return p;
+      scan(st, &out);
     }
   }
-  return scan(linker->loaders().default_app());
+  if (out.empty()) scan(linker->loaders().default_app(), &out);
+  return out;
+}
+
+std::string ResolveApkPath(ClassLinker* linker, VObject* activity) {
+  std::vector<std::string> paths = ResolveApkPaths(linker, activity);
+  return paths.empty() ? std::string() : paths.front();
 }
 
 // 类型化值解析：reference/dynamic 经资源表链解析；返回终值 (type, data, string)。
@@ -304,7 +316,16 @@ bool ResolveAttrValue(InflateContext& ctx, const apk::XmlResAttr& attr, Resolved
     uint32_t d = 0;
     std::string s;
     std::string err;
-    if (!seam->lookup_value(ctx.apk_path, attr.value_data, &t, &d, &s, &err)) return false;
+    std::vector<std::string> chain = ResolveApkPaths(ctx.state.linker, ctx.activity);
+    if (chain.empty() && !ctx.apk_path.empty()) chain.push_back(ctx.apk_path);
+    bool found = false;
+    for (const std::string& apk : chain) {
+      if (seam->lookup_value(apk, attr.value_data, &t, &d, &s, &err)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
     out->type = t;
     out->data = d;
     out->string = s;
@@ -312,6 +333,23 @@ bool ResolveAttrValue(InflateContext& ctx, const apk::XmlResAttr& attr, Resolved
   }
   if (attr.value_type == kValueAttribute) return false;  // ?attr：无主题面
   return true;
+}
+
+// style 资源按 AssetManager 的 APK 链顺序查找（base 优先，再 split）。
+const apk::StyleLookup* LookupStyleInChain(InflateContext& ctx, uint32_t style_id,
+                                           std::string* err) {
+  const ResourceSeam* seam = Seam();
+  if (seam == nullptr || seam->lookup_style_cached == nullptr) return nullptr;
+  std::vector<std::string> chain = ResolveApkPaths(ctx.state.linker, ctx.activity);
+  if (chain.empty() && !ctx.apk_path.empty()) chain.push_back(ctx.apk_path);
+  for (const std::string& apk : chain) {
+    std::string ignored;
+    if (const apk::StyleLookup* style = seam->lookup_style_cached(apk, style_id, &ignored)) {
+      return style;
+    }
+  }
+  if (err != nullptr) *err = "style not found";
+  return nullptr;
 }
 
 bool ResolveStringValue(InflateContext& ctx, const apk::XmlResAttr& attr, std::string* out) {
@@ -1734,15 +1772,11 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
       }
       std::vector<apk::XmlResAttr> style_attrs;
       if (style_id != 0) {
-        const ResourceSeam* seam = GetResourceSeam();
         std::vector<const apk::StyleLookup*> levels;
         uint32_t current_style = style_id;
         for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
           std::string ignored;
-          const apk::StyleLookup* style =
-              seam != nullptr && seam->lookup_style_cached != nullptr
-                  ? seam->lookup_style_cached(ctx.apk_path, current_style, &ignored)
-                  : nullptr;
+          const apk::StyleLookup* style = LookupStyleInChain(ctx, current_style, &ignored);
           if (style == nullptr) break;
           levels.push_back(style);
           current_style = style->parent;
@@ -1771,8 +1805,6 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                name == "lineSpacingMultiplier";
       };
       auto append_text_appearance = [&](const std::vector<apk::XmlResAttr>& source) {
-        const ResourceSeam* seam = GetResourceSeam();
-        if (seam == nullptr || seam->lookup_style_cached == nullptr) return;
         for (const auto& attr : source) {
           if (AttrName(attr) != "textAppearance") continue;
           if (attr.value_type != kValueReference &&
@@ -1782,8 +1814,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           std::vector<const apk::StyleLookup*> levels;
           for (int depth = 0; depth < 32 && appearance_id != 0; ++depth) {
             std::string ignored;
-            const apk::StyleLookup* style =
-                seam->lookup_style_cached(ctx.apk_path, appearance_id, &ignored);
+            const apk::StyleLookup* style = LookupStyleInChain(ctx, appearance_id, &ignored);
             if (style == nullptr) break;
             levels.push_back(style);
             appearance_id = style->parent;
@@ -2488,7 +2519,16 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
   std::string entry_path;
   std::vector<uint8_t> bytes;
   std::string err;
-  if (!seam->open_resource_file(ctx.apk_path, layout_res_id, &entry_path, &bytes, &err)) {
+  bool opened = false;
+  std::vector<std::string> chain = ResolveApkPaths(ctx.state.linker, ctx.activity);
+  if (chain.empty() && !ctx.apk_path.empty()) chain.push_back(ctx.apk_path);
+  for (const std::string& apk : chain) {
+    if (seam->open_resource_file(apk, layout_res_id, &entry_path, &bytes, &err)) {
+      opened = true;
+      break;
+    }
+  }
+  if (!opened) {
     ctx.error = "inflate: open layout 0x" + [&] {
       char buf[16];
       std::snprintf(buf, sizeof(buf), "%08x", layout_res_id);

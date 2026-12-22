@@ -77,6 +77,19 @@ void SetMessagePump(MessagePump pump);
 // 跨 TU 读取一律走带锁访问器（多 Carrier 下钩子为进程级共享）。
 MessagePump GetMessagePump();
 
+// 命名 guest 内存映射钩子（ART 内存 dex 语义）：InMemoryDexClassLoader /
+// DexFile.openInMemoryDexFile 把 dex 字节落到进程地址空间的命名映射中。
+using NamedMemoryMapper = uint64_t (*)(VMState& state, const char* name,
+                                       const void* data, size_t size);
+void SetNamedMemoryMapper(NamedMemoryMapper mapper);
+NamedMemoryMapper GetNamedMemoryMapper();
+
+// AOSP BaseDexClassLoader/DexPathList 语义：DexPathList.dexElements 被动态注入/
+// 合并（JNI SetObjectField 等）后，把新 Element[] 里的 DexFile 对象序列同步回
+// 目标 ClassLoader 的 LoaderState，使 loadClass 按新 dexElements 查找类。
+void SyncDexPathListElements(VMState& state, VObject* path_list);
+
+
 // guest 全程预算（RunGuestMain 的调度器 deadline；默认 60s 救死锁）。
 // 设备考业务链可深跑数分钟：按需放大（runtime_contract 设 30min），预算中止
 // 归 GuestRunFailureReason 诊断，不报 "unknown signal"。

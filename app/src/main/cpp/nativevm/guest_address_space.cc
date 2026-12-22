@@ -287,7 +287,17 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
     return false;
   }
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  if (!ContainsLocked(begin, size)) {
+  // Linux mprotect 语义：范围可以跨越多个相邻映射（VMA）分别改保护，
+  // 只要整段都已映射；仅当范围内存在未映射空洞或越界时才失败。
+  const uintptr_t span_end = begin + size;
+  uintptr_t covered = begin;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= covered) continue;
+    if (range.begin > covered) break;
+    if (range.end > covered) covered = range.end;
+    if (covered >= span_end) break;
+  }
+  if (covered < span_end) {
     if (error != nullptr) *error = "nativevm: mprotect outside guest memory";
     return false;
   }
@@ -319,6 +329,27 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
       right.begin = end;
       updated.push_back(std::move(right));
     }
+  }
+  if (!updated.empty()) {
+    // 与 Linux VMA 语义一致：一次 mprotect 后，相邻且属性相同的区间
+    // 合并回单个 range，避免同一保护区域残留人为分裂边界。
+    std::vector<GuestRange> merged;
+    merged.reserve(updated.size());
+    for (GuestRange& range : updated) {
+      if (!merged.empty()) {
+        GuestRange& last = merged.back();
+        if (last.end == range.begin &&
+            last.protection == range.protection && last.kind == range.kind &&
+            last.page_size == range.page_size &&
+            last.generation == range.generation &&
+            last.code_epoch == range.code_epoch && last.name == range.name) {
+          last.end = range.end;
+          continue;
+        }
+      }
+      merged.push_back(std::move(range));
+    }
+    updated.swap(merged);
   }
   range_generation_.fetch_add(1, std::memory_order_acq_rel);
   ranges_ = std::move(updated);

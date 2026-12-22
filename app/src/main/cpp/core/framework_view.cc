@@ -1652,7 +1652,10 @@ Value ViewInvalidate(VMState &state, VObject *self, const Value *args, size_t n,
   RequestGuestDraw(state);
   // AOSP View.invalidateInternal：把该 View 的显示列表标脏，下一帧只重录它
   // （而不是整棵视图树的 draw）。
-  if (self != nullptr) state.guest.draw_capture_dirty.insert(self);
+  if (self != nullptr) {
+    std::lock_guard<std::mutex> lock(state.guest.draw_capture_mu);
+    state.guest.draw_capture_dirty.insert(self);
+  }
   return Value{};
 }
 

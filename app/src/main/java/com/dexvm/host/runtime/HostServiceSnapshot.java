@@ -43,6 +43,8 @@ public final class HostServiceSnapshot {
             appendUiMode(context, values);
             appendWindowInsets(values);
             appendLocale(context, values);
+            appendNetwork(context, values);
+            appendLocation(context, values);
             appendDisplay(context, values);
             appendGms(values);
             try {
@@ -223,6 +225,40 @@ public final class HostServiceSnapshot {
         values.append("locale.language=").append(locale.getLanguage()).append('\n');
         values.append("locale.country=").append(locale.getCountry()).append('\n');
         values.append("locale.tag=").append(locale.toLanguageTag()).append('\n');
+    }
+
+    private static void appendNetwork(Context context, StringBuilder values) {
+        NetworkInfoSnapshot net;
+        try {
+            net = NetworkInfoSnapshot.read(context);
+        } catch (Throwable ignored) {
+            return;
+        }
+        values.append("network.connected=").append(net.connected ? 1 : 0).append('\n');
+        values.append("network.transport=").append(sanitize(net.transportLabel)).append('\n');
+        values.append("network.ssid=").append(sanitize(net.ssid)).append('\n');
+        values.append("network.bssid=").append(sanitize(net.bssid)).append('\n');
+        values.append("network.mac=").append(sanitize(net.mac)).append('\n');
+        values.append("network.ipv4=").append(sanitize(net.ipv4)).append('\n');
+        values.append("network.gateway=").append(sanitize(net.gateway)).append('\n');
+        values.append("network.dns=").append(sanitize(net.dns)).append('\n');
+    }
+
+    private static void appendLocation(Context context, StringBuilder values) {
+        LocationInfoSnapshot loc;
+        try {
+            loc = LocationInfoSnapshot.read(context);
+        } catch (Throwable ignored) {
+            return;
+        }
+        values.append("location.enabled=").append(loc.locationEnabled ? 1 : 0).append('\n');
+        values.append("location.has=").append(loc.hasLocation ? 1 : 0).append('\n');
+        values.append("location.provider=").append(sanitize(loc.provider)).append('\n');
+        values.append("location.latitude=").append(loc.latitude).append('\n');
+        values.append("location.longitude=").append(loc.longitude).append('\n');
+        values.append("location.altitude=").append(loc.altitude).append('\n');
+        values.append("location.accuracy=").append(loc.accuracy).append('\n');
+        values.append("location.time=").append(loc.time).append('\n');
     }
 
     private static String sanitize(String value) {

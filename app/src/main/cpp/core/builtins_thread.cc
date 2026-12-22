@@ -52,6 +52,13 @@
 // 备用信号栈安装入口（a64_cpu_jit.cc）。声明必须在文件作用域。
 extern "C" void DexVmEnsureThreadSignalStack();
 
+// 宿主切换面板的运行统计（app_process_manager.cc）：guest OS 线程出生/退出
+// 时登记到所属 AppProcess，按线程 CPU 时间累计。
+namespace dexvm::session {
+void NoteGuestThreadStarted(void* vm_state);
+void NoteGuestThreadExited(void* vm_state);
+}  // namespace dexvm::session
+
 #include "core/exception.h"
 #include "core/execution_context.h"
 #include "core/gc.h"
@@ -760,6 +767,7 @@ void* JavaThreadEntry(void* raw) {
   ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_release);
   delete p;
   VMState& state = *ctx->state;
+  dexvm::session::NoteGuestThreadStarted(&state);
   EnterThreadEnv(ctx);
   VMethod probe;
   probe.name = "run";
@@ -784,6 +792,7 @@ void* JavaThreadEntry(void* raw) {
   FinishThreadCommon(ctx, true);
   LeaveThreadEnv(ctx);
   ctx->host_exited.store(true, std::memory_order_release);
+  dexvm::session::NoteGuestThreadExited(&state);
   g_main_wait_cv.notify_all();
   return nullptr;
 }
@@ -808,6 +817,7 @@ void* MainThreadEntry(void* raw) {
   PrepareCrashSignalDelivery();
   MainPayload* payload = static_cast<MainPayload*>(raw);
   VMState& state = *payload->state;
+  dexvm::session::NoteGuestThreadStarted(&state);
   VmThreadContext* ctx = new VmThreadContext();
   ctx->state = &state;
   ctx->tid = 1;
@@ -879,6 +889,7 @@ void* MainThreadEntry(void* raw) {
   FinishThreadCommon(ctx, false);
   LeaveThreadEnv(ctx);
   ctx->host_exited.store(true, std::memory_order_release);
+  dexvm::session::NoteGuestThreadExited(&state);
 
   {
     std::lock_guard<std::mutex> lock(payload->mu);

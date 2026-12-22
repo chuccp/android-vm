@@ -212,7 +212,13 @@ Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bo
 // BaseDexClassLoader/PathClassLoader/DexClassLoader 构造器 intrinsic 共核：
 // dexPath（':' 分隔，.dex/.apk/.jar）+ optDir + libPath + parent → LoaderState
 namespace {
+void PopulateDexPathList(VMState& state, VObject* loader, classpath::LoaderState* st);
+
 Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+                      "BdlInitCore dexPath=%s", Mutf8Arg(args[0]).c_str());
+#endif
   ClassLinker* linker = state.linker;
   classpath::LoaderRegistry& reg = linker->loaders();
   std::string dex_path = n >= 1 && !IsNullArg(args[0]) ? Mutf8Arg(args[0]) : "";
@@ -245,6 +251,7 @@ Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bo
     for (dex::DexFile* dex : reg.GetDexFiles(cookie)) reg.AttachDex(st, dex);
   }
   reg.BindObject(self, st);
+  PopulateDexPathList(state, self, st);
   return Value{};
 }
 
@@ -322,6 +329,122 @@ std::atomic<uint64_t> g_mem_loc = 0;
 std::atomic<uint64_t> g_dexfile_loc = 0;
 }  // namespace
 
+namespace {
+void MapInMemoryDexRegion(VMState& state, const std::vector<uint8_t>& bytes) {
+  NamedMemoryMapper mapper = GetNamedMemoryMapper();
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+                      "enter size=%zu mapper=%p", bytes.size(),
+                      reinterpret_cast<void*>(mapper));
+#endif
+  if (mapper == nullptr) return;
+  uint64_t guest = mapper(state, "apk@classes.dex", bytes.data(), bytes.size());
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+                      "map apk@classes.dex size=%zu guest=0x%llx",
+                      bytes.size(), (unsigned long long)guest);
+#endif
+  (void)guest;
+}
+}  // namespace
+
+namespace {
+// AOSP BaseDexClassLoader 构造语义：this.pathList = new DexPathList(this, ...)，
+// DexPathList.dexElements 填充与 LoaderState::dex_files 对应的 Element(DexFile)。
+// 动态插件/壳（以及 ART 外部 JNI）会通过 pathList.dexElements 检查或合并 dex。
+void PopulateDexPathList(VMState& state, VObject* loader, classpath::LoaderState* st) {
+  if (loader == nullptr || st == nullptr || state.linker == nullptr) return;
+  ClassLinker* linker = state.linker;
+  VClass* pl_cls = linker->FindClass("Ldalvik/system/DexPathList;");
+  VClass* elem_cls = linker->FindClass("Ldalvik/system/DexPathList$Element;");
+  VClass* dex_cls = linker->FindClass("Ldalvik/system/DexFile;");
+  VField* pl_field = FindInstanceField(loader->klass, "pathList");
+  if (pl_cls == nullptr || elem_cls == nullptr || dex_cls == nullptr || pl_field == nullptr) {
+    return;
+  }
+  VClass* elem_arr_cls = linker->FindArrayClass(elem_cls);
+  if (elem_arr_cls == nullptr) return;
+  const size_t n = st->dex_files.size();
+  VArray* arr = linker->AllocArray(elem_arr_cls, static_cast<int32_t>(n));
+  if (arr == nullptr) return;
+  VField* path_f = FindInstanceField(elem_cls, "path");
+  VField* dex_f = FindInstanceField(elem_cls, "dexFile");
+  VField* zip_f = FindInstanceField(elem_cls, "zip");
+  VField* prim_f = FindInstanceField(elem_cls, "isPrimitive");
+  for (size_t i = 0; i < n; i++) {
+    VObject* elem = linker->AllocObject(elem_cls);
+    if (elem == nullptr) continue;
+    VObject* dex_obj = linker->AllocObject(dex_cls);
+    if (dex_obj != nullptr) {
+      if (VField* fn = FindInstanceField(dex_cls, "mFileName")) {
+        VString* name = linker->AllocString(u"<memory>");
+        if (name != nullptr) {
+          SetRefField(dex_obj, fn->offset, reinterpret_cast<ObjHeader*>(name));
+        }
+      }
+      if (dex_f != nullptr) SetRefField(elem, dex_f->offset, reinterpret_cast<ObjHeader*>(dex_obj));
+      if (i < st->dex_files.size()) {
+        linker->loaders().BindDexFileObject(dex_obj, st->dex_files[i]);
+      }
+    }
+    if (path_f != nullptr) SetRefField(elem, path_f->offset, nullptr);
+    if (zip_f != nullptr) SetRefField(elem, zip_f->offset, nullptr);
+    if (prim_f != nullptr) SetIField(elem, prim_f->offset, 0);
+    SetArrRef(arr, static_cast<int32_t>(i), reinterpret_cast<ObjHeader*>(elem));
+  }
+  VObject* pl = linker->AllocObject(pl_cls);
+  if (pl == nullptr) return;
+  if (VField* def_ctx = FindInstanceField(pl_cls, "definingContext")) {
+    SetRefField(pl, def_ctx->offset, reinterpret_cast<ObjHeader*>(loader));
+  }
+  if (VField* de = FindInstanceField(pl_cls, "dexElements")) {
+    SetRefField(pl, de->offset, reinterpret_cast<ObjHeader*>(arr));
+  }
+  if (VField* nlpe = FindInstanceField(pl_cls, "nativeLibraryPathElements")) {
+    VClass* obj_cls = linker->FindClass("Ljava/lang/Object;");
+    if (obj_cls != nullptr) {
+      VClass* obj_arr_cls = linker->FindArrayClass(obj_cls);
+      if (obj_arr_cls != nullptr) {
+        VArray* empty = linker->AllocArray(obj_arr_cls, 0);
+        if (empty != nullptr) {
+          SetRefField(pl, nlpe->offset, reinterpret_cast<ObjHeader*>(empty));
+        }
+      }
+    }
+  }
+  SetRefField(loader, pl_field->offset, reinterpret_cast<ObjHeader*>(pl));
+  __android_log_print(ANDROID_LOG_INFO, "DexVmSyncDpl", "populate loader=%p cls=%s dexs=%zu", (void*)loader,
+                      loader->klass ? loader->klass->descriptor.c_str() : "?", n);
+}
+}  // namespace
+
+void SyncDexPathListElements(VMState& state, VObject* path_list) {
+  if (state.linker == nullptr || path_list == nullptr || path_list->klass == nullptr) return;
+  classpath::LoaderRegistry& reg = state.linker->loaders();
+  VObject* loader = nullptr;
+  if (VField* cf = FindInstanceField(path_list->klass, "definingContext")) {
+    loader = reinterpret_cast<VObject*>(GetRefField(path_list, cf->offset));
+  }
+  classpath::LoaderState* st = loader != nullptr ? reg.Lookup(loader) : nullptr;
+  __android_log_print(ANDROID_LOG_INFO, "DexVmSyncDpl", "pathList=%p loader=%p st=%p", (void*)path_list, (void*)loader, (void*)st);
+  if (st == nullptr) return;
+  VField* ef = FindInstanceField(path_list->klass, "dexElements");
+  if (ef == nullptr) return;
+  VArray* elems = reinterpret_cast<VArray*>(GetRefField(path_list, ef->offset));
+  if (elems == nullptr) return;
+  std::vector<dex::DexFile*> dex_files;
+  for (int32_t i = 0; i < elems->length; i++) {
+    VObject* elem = reinterpret_cast<VObject*>(GetArrRef(elems, i));
+    if (elem == nullptr || elem->klass == nullptr) continue;
+    VField* df = FindInstanceField(elem->klass, "dexFile");
+    if (df == nullptr) continue;
+    VObject* dex_obj = reinterpret_cast<VObject*>(GetRefField(elem, df->offset));
+    if (dex::DexFile* d = reg.LookupDexFileObject(dex_obj)) dex_files.push_back(d);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmSyncDpl", "elements=%d resolved=%zu prev=%zu", elems->length, dex_files.size(), st->dex_files.size());
+  if (!dex_files.empty()) st->dex_files = std::move(dex_files);
+}
+
 // InMemoryDexClassLoader 构造（ByteBuffer/byte[]/byte[][] → dex 字节）
 Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   ClassLinker* linker = state.linker;
@@ -332,6 +455,18 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
     state.ThrowNew("Ljava/lang/IllegalArgumentException;", err);
     *ok = false;
     return Value{};
+  }
+  for (const auto& blob : bytes) {
+    static int dump_i = 0;
+    if (dump_i < 30) {
+      char path[128];
+      snprintf(path, sizeof(path), "/data/data/com.dexvm.host/files/dump_%02d.dex", dump_i++);
+      if (FILE* fp = fopen(path, "wb")) {
+        fwrite(blob.data(), 1, blob.size(), fp);
+        fclose(fp);
+      }
+    }
+    MapInMemoryDexRegion(state, blob);
   }
   VObject* parent_obj = (n >= 2 && !IsNullArg(args[1])) ? static_cast<VObject*>(args[1].ref) : nullptr;
   classpath::LoaderState* parent =
@@ -346,6 +481,7 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
   }
   for (dex::DexFile* dex : reg.GetDexFiles(cookie)) reg.AttachDex(st, dex);
   reg.BindObject(self, st);
+  PopulateDexPathList(state, self, st);
   return Value{};
 }
 
@@ -388,6 +524,7 @@ Value DexOpenNativeBytes(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return Value{};
   }
+  for (const auto& blob : bytes) MapInMemoryDexRegion(state, blob);
   return OpenDexCommon(state, std::move(bytes), "<dexfile:" + std::to_string(++g_dexfile_loc) + ">", ok);
 }
 

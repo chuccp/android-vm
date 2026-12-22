@@ -1,3 +1,4 @@
+#include <atomic>
 #include <android/log.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -156,6 +157,17 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
     entry.host_fd = -1;
     entry.virtual_data = std::move(projected);
     entry.guest_path = guest_path;
+#if defined(__ANDROID__)
+    if (guest_path == "/proc/self/status") {
+      static std::atomic<int> status_open_logs{0};
+      if (status_open_logs.fetch_add(1) < 6) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmStatLog",
+                            "openat status fd=%llu len=%zu tid=%d",
+                            (unsigned long long)guest_fd,
+                            entry.virtual_data.size(), (int)::gettid());
+      }
+    }
+#endif
     files_[guest_fd] = std::move(entry);
     return GuestSyscallResult::Ok(guest_fd);
   }
@@ -398,6 +410,18 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
                               copied)) {
       return GuestSyscallResult::Error(EFAULT);
     }
+#if defined(__ANDROID__)
+    if (virtual_data.rfind("Name:\tcom.sinyee", 0) == 0) {
+      static std::atomic<int> status_read_logs{0};
+      if (status_read_logs.fetch_add(1) < 12) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmStatLog",
+                            "read status fd=%llu off=%zu count=%llu copied=%zu tid=%d first=%.32s",
+                            (unsigned long long)fd, virtual_offset,
+                            (unsigned long long)count, copied, (int)::gettid(),
+                            virtual_data.c_str());
+      }
+    }
+#endif
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(fd);
     if (found == files_.end())
@@ -1318,6 +1342,54 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
   if (arguments[1] == 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
+#if defined(__ANDROID__)
+  if (!anonymous) {
+    static std::atomic<int> mmap_diag{0};
+    if (mmap_diag.fetch_add(1) < 24) {
+      std::string p;
+      int hfd = -1;
+      bool has_virtual = false;
+      {
+        std::lock_guard<std::mutex> lock(fd_mutex_);
+        auto f = files_.find(arguments[4]);
+        if (f != files_.end()) {
+          p = f->second.guest_path;
+          hfd = f->second.host_fd;
+          has_virtual = !f->second.virtual_data.empty();
+        }
+      }
+      __android_log_print(ANDROID_LOG_ERROR, "DexVmMapDiag",
+                          "fd=%llu host_fd=%d path=%s virtual=%d len=%llu prot=%d flags=0x%x off=%llu",
+                          (unsigned long long)arguments[4], hfd, p.c_str(),
+                          has_virtual ? 1 : 0,
+                          (unsigned long long)arguments[1],
+                          static_cast<int>(arguments[2]), flags,
+                          (unsigned long long)arguments[5]);
+    }
+  }
+#endif
+  auto guest_mapping_name = [&](uint64_t guest_fd,
+                                const char *fallback) -> std::string {
+    std::shared_ptr<AshmemState> ashmem;
+    {
+      std::lock_guard<std::mutex> lock(fd_mutex_);
+      auto found = files_.find(guest_fd);
+      if (found != files_.end()) ashmem = found->second.ashmem;
+    }
+    if (ashmem != nullptr) {
+      std::lock_guard<std::mutex> lock(ashmem->mutex);
+      if (!ashmem->name.empty()) {
+        if (ashmem->name[0] == '/') return ashmem->name;
+        return "/dev/ashmem/" + ashmem->name;
+      }
+      return "/dev/ashmem";
+    }
+    return fallback;
+  };
+  const std::string mmap_label =
+      anonymous ? std::string() : guest_mapping_name(arguments[4], "guest-mmap");
+  const std::string mmap_file_label =
+      anonymous ? std::string() : guest_mapping_name(arguments[4], "guest-mmap-file");
   if (fixed && (arguments[0] == 0 ||
                 (arguments[0] & (guest_page_size_ - 1)) != 0)) {
     return GuestSyscallResult::Error(EINVAL);
@@ -1371,8 +1443,9 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
         return GuestSyscallResult::Error(errno);
       }
       if (!address_space_.Adopt(memory, size, requested_protection,
-                                "guest-mmap-fixed", nullptr,
-                                GuestMemoryKind::kGeneric, 0,
+                                mmap_label.empty() ? "guest-mmap-fixed"
+                                                   : mmap_label.c_str(),
+                                nullptr, GuestMemoryKind::kGeneric, 0,
                                 guest_page_size_)) {
         ::munmap(memory, size);
         return GuestSyscallResult::Error(ENOMEM);
@@ -1409,7 +1482,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       }
     }
     if (!address_space_.Adopt(memory, size, requested_protection,
-                              "guest-mmap-fixed", nullptr,
+                              mmap_label.empty() ? "guest-mmap-fixed" : mmap_label.c_str(), nullptr,
                               GuestMemoryKind::kGeneric, 0,
                               guest_page_size_)) {
       ::munmap(memory, size);
@@ -1434,7 +1507,8 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       ::munmap(memory, size);
       return GuestSyscallResult::Error(ENOTSUP);
     }
-    if (!address_space_.Adopt(memory, size, requested_protection, "guest-mmap",
+    if (!address_space_.Adopt(memory, size, requested_protection,
+                              mmap_label.empty() ? "guest-mmap" : mmap_label.c_str(),
                               nullptr, GuestMemoryKind::kGeneric, 0,
                               guest_page_size_)) {
       ::munmap(memory, size);
@@ -1449,9 +1523,13 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
     if (host_page_size > 0 && host_fd >= 0 &&
         (arguments[5] % static_cast<uint64_t>(host_page_size)) == 0) {
       struct stat file_stat {};
+      // Linux permits a file mapping whose page-rounded length runs past
+      // EOF (touching pages beyond EOF faults with SIGBUS). Requiring
+      // offset + size <= st_size breaks legitimate whole-file mappings
+      // whose end is not page aligned and forces eager copies.
       if (::fstat(host_fd, &file_stat) == 0 &&
           file_stat.st_size >= 0 &&
-          arguments[5] + size <= static_cast<uint64_t>(file_stat.st_size)) {
+          arguments[5] <= static_cast<uint64_t>(file_stat.st_size)) {
         void *memory = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, host_fd,
                               static_cast<off_t>(arguments[5]));
         if (memory != MAP_FAILED) {
@@ -1459,7 +1537,10 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
               0) {
             ::munmap(memory, size);
           } else if (!address_space_.Adopt(memory, size, requested_protection,
-                                           "guest-mmap-file", nullptr,
+                                           mmap_file_label.empty()
+                                               ? "guest-mmap-file"
+                                               : mmap_file_label.c_str(),
+                                           nullptr,
                                            GuestMemoryKind::kGeneric, 0,
                                            guest_page_size_)) {
             ::munmap(memory, size);
@@ -1474,14 +1555,27 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
   std::string error;
   void *memory = address_space_.Reserve(
       size, anonymous ? requested_protection : (PROT_READ | PROT_WRITE),
-      "guest-mmap", &error, GuestMemoryKind::kGeneric, 0, guest_page_size_);
+      mmap_label.empty() ? "guest-mmap" : mmap_label.c_str(), &error,
+      GuestMemoryKind::kGeneric, 0, guest_page_size_);
   if (memory == nullptr)
     return GuestSyscallResult::Error(ENOMEM);
   if (!anonymous) {
     const int host_fd = HostFd(arguments[4]);
     if (host_fd < 0) {
       address_space_.Unmap(reinterpret_cast<uint64_t>(memory), size, nullptr);
-      return GuestSyscallResult::Error(EBADF);
+      // procfs/sysfs files exposed through projected virtual fds are not
+      // mappable on Linux; the kernel returns ENODEV rather than EBADF.
+      bool non_mappable_virtual = false;
+      {
+        std::lock_guard<std::mutex> lock(fd_mutex_);
+        auto found = files_.find(arguments[4]);
+        if (found != files_.end() && found->second.host_fd < 0 &&
+            (found->second.guest_path.rfind("/proc/", 0) == 0 ||
+             found->second.guest_path.rfind("/sys/", 0) == 0)) {
+          non_mappable_virtual = true;
+        }
+      }
+      return GuestSyscallResult::Error(non_mappable_virtual ? ENODEV : EBADF);
     }
     size_t consumed = 0;
     while (consumed < size) {

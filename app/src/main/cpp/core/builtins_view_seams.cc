@@ -4,6 +4,7 @@
 
 #include "core/builtins.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -84,6 +85,68 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
     return value;
   }
+  if (name == "networkSsid" || name == "networkBssid" ||
+      name == "networkMacAddress") {
+    const char* key = name == "networkSsid"
+                          ? "network.ssid"
+                          : (name == "networkBssid" ? "network.bssid" : "network.mac");
+    std::string raw;
+    dexvm::hostbridge::GetHostValue(key, &raw);
+    if (raw.empty()) {
+      if (name == "networkSsid") {
+        raw = "DexVmWifi";
+      } else {
+        raw = "02:00:00:00:00:00";
+      }
+    }
+    if (name == "networkSsid" &&
+        (raw.size() < 2 || raw.front() != '"' || raw.back() != '"')) {
+      raw = "\"" + raw + "\"";
+    }
+    std::u16string wide(raw.begin(), raw.end());
+    Value value{};
+    value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
+    return value;
+  }
+  if (name == "locationEnabled" || name == "locationHasFix") {
+    std::string raw;
+    dexvm::hostbridge::GetHostValue(
+        name == "locationEnabled" ? "location.enabled" : "location.has", &raw);
+    Value value{};
+    value.i = (!raw.empty() && raw[0] != '0') ? 1 : 0;
+    return value;
+  }
+  if (name == "locationProvider") {
+    std::string raw;
+    dexvm::hostbridge::GetHostValue("location.provider", &raw);
+    if (raw.empty()) raw = "gps";
+    std::u16string wide(raw.begin(), raw.end());
+    Value value{};
+    value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
+    return value;
+  }
+  if (name == "locationLatitude" || name == "locationLongitude" ||
+      name == "locationAltitude" || name == "locationAccuracy" ||
+      name == "locationTime") {
+    const char* key = "location.latitude";
+    if (name == "locationLongitude") key = "location.longitude";
+    else if (name == "locationAltitude") key = "location.altitude";
+    else if (name == "locationAccuracy") key = "location.accuracy";
+    else if (name == "locationTime") key = "location.time";
+    std::string raw;
+    dexvm::hostbridge::GetHostValue(key, &raw);
+    Value value{};
+    if (name == "locationTime") {
+      long long parsed = raw.empty() ? 0 : std::strtoll(raw.c_str(), nullptr, 10);
+      value.l = static_cast<int64_t>(parsed);
+    } else {
+      double fallback = name == "locationAccuracy" ? 10.0 : 0.0;
+      double parsed = raw.empty() ? fallback : std::strtod(raw.c_str(), nullptr);
+      if (name == "locationAccuracy") value.f = static_cast<float>(parsed);
+      else value.d = parsed;
+    }
+    return value;
+  }
   // ②b 窗口 / 遍历能力（自 View.java 迁入）：首参是 View。
   if (!method->param_types.empty() &&
       method->param_types[0] == "Landroid/view/View;") {
@@ -110,6 +173,7 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     }
     if (name == "invalidateDisplayList") {
       // AOSP View.invalidateDisplayList：只把该 View 的显示列表（自绘命令流）标脏。
+      std::lock_guard<std::mutex> lock(state.guest.draw_capture_mu);
       state.guest.draw_capture_dirty.insert(target_view);
       return Value{};
     }

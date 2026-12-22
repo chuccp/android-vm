@@ -21,6 +21,8 @@
 
 #include "nativevm/library_paths.h"
 
+#include <sys/mman.h>
+
 namespace dexvm::nativevm {
 
 bool IsPlatformLibraryDependency(const std::string &name) {
@@ -32,6 +34,8 @@ bool IsPlatformLibraryDependency(const std::string &name) {
       "libaaudio.so",
       "libamidi.so",
       "libandroid.so",
+      "libart.so",
+      "libart-compiler.so",
       "libbinder_ndk.so",
       "libc.so",
       "libcamera2ndk.so",
@@ -148,6 +152,21 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     dl_handles_[path] = handle;
     dl_handle_refs_[handle] = 1;
     dl_platform_handles_.insert(handle);
+    // AOSP 中平台库同样映射在进程地址空间内并出现在 /proc/self/maps。
+    // VM 的系统库由宿主桥接提供，这里登记同路径的只读投影区间，保持 maps
+    // 语义一致（加载器会扫描 maps 定位平台库路径）。
+    const bool bionic =
+        path == "libc.so" || path == "libm.so" || path == "libdl.so";
+    const bool art =
+        path == "libart.so" || path == "libart-compiler.so";
+    const std::string projected =
+        (bionic ? "/apex/com.android.runtime/lib64/bionic/"
+                : art ? "/apex/com.android.art/lib64/"
+                      : "/system/lib64/") +
+        path;
+    std::string reserve_error;
+    address_space_.Reserve(0x1000, PROT_READ, projected, &reserve_error,
+                           GuestMemoryKind::kGeneric, 1);
 #if defined(__ANDROID__)
 #endif
     return handle;
@@ -258,9 +277,21 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
       uint64_t external = 0;
       if (FindExternalSymbol(name, &external)) {
 #if defined(__ANDROID__)
+        if (name.find("OatVersion") != std::string::npos)
+          __android_log_print(ANDROID_LOG_INFO, "DexVmDlsym",
+                              "hit %s=0x%llx", name.c_str(),
+                              static_cast<unsigned long long>(external));
 #endif
         return external;
       }
+#if defined(__ANDROID__)
+      if (name.find("art") != std::string::npos ||
+          name.find("Art") != std::string::npos ||
+          name.find("Dex") != std::string::npos ||
+          name.find("Oat") != std::string::npos)
+        __android_log_print(ANDROID_LOG_INFO, "DexVmDlsym", "miss %s",
+                            name.c_str());
+#endif
       dl_error_ = AllocateGuestString(
           "nativevm: Guest symbol not found: " + name, nullptr);
       return 0;
@@ -583,7 +614,9 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   }
   const uint32_t generation = next_module_generation_;
 #if defined(__ANDROID__)
-  if (external_symbols_.find("_ctype_") == external_symbols_.end()) {
+  // _ctype_ 是 libc 导出数据指针（不是函数 thunk）：必须以数据地址发布，
+  // 否则 GOT 会拿到 platform thunk token，guest 解引用直接 SIGSEGV。
+  {
     constexpr size_t kCTypeTableSize = 384;
     const uint64_t table = AllocateGuest(kCTypeTableSize + 8, 8, &error);
     if (table == 0 ||
@@ -669,6 +702,24 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
       }
     }
   }
+  // libart 公共 C++ ABI 数据符号：OatHeader::kOatVersion 与系统 oat 版本一致
+  // （Android 15 / API 35 为 "244"）。libjiagu 等原生壳通过 dlsym(libart.so)
+  // 读取该符号来判断 ART oat 格式版本。
+  if (external_symbols_.find("_ZN3art9OatHeader11kOatVersionE") ==
+      external_symbols_.end()) {
+    const uint64_t version_address = AllocateGuest(8, 8, &error);
+    if (version_address == 0) {
+      result.error = "nativevm: cannot allocate kOatVersion: " + error;
+      return result;
+    }
+    const char version[] = "244";
+    if (!address_space_.Write(version_address, version, 4)) {
+      ReleaseGuestAllocation(version_address);
+      result.error = "nativevm: cannot initialize kOatVersion";
+      return result;
+    }
+    external_symbols_["_ZN3art9OatHeader11kOatVersionE"] = version_address;
+  }
   if (external_symbols_.find("__stack_chk_guard") == external_symbols_.end()) {
     const uint64_t guard_address = AllocateGuest(8, 8, &error);
     if (guard_address == 0) {
@@ -720,22 +771,28 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   }
   result.module_base = image->base();
   result.module_generation = image->generation();
+  // Android 动态链接器在调用构造函数前就会把模块加入全局模块链表，
+  // 因此构造函数与 JNI_OnLoad 内的 dladdr / dl_iterate_phdr 必须能看到自身。
+  const uint64_t loaded_base = image->base();
+  dl_global_modules_.insert(loaded_base);
+  modules_.push_back(std::move(image));
+  ElfImage *loaded = modules_.back().get();
 #if defined(__ANDROID__)
   __android_log_print(ANDROID_LOG_INFO, "DexVmInit",
                       "%s run_initializers=%d exported=%d allow=%d inits=%zu",
                       guest_path.c_str(), run_initializers ? 1 : 0,
                       exported_initializers_only ? 1 : 0,
                       allow_unresolved_symbols ? 1 : 0,
-                      image->initializers().size());
+                      loaded->initializers().size());
 #endif
   if (run_initializers) {
     std::vector<uint64_t> exported_addresses;
     if (exported_initializers_only) {
-      for (const auto &symbol : image->symbols()) {
+      for (const auto &symbol : loaded->symbols()) {
         exported_addresses.push_back(symbol.second.address);
       }
     }
-    for (uint64_t initializer : image->initializers()) {
+    for (uint64_t initializer : loaded->initializers()) {
       if (exported_initializers_only &&
           std::find(exported_addresses.begin(), exported_addresses.end(),
                     initializer) == exported_addresses.end()) {
@@ -746,17 +803,19 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
                           "%s initializer=0x%llx count=%zu",
                           guest_path.c_str(),
                           static_cast<unsigned long long>(initializer),
-                          image->initializers().size());
+                          loaded->initializers().size());
 #endif
       NativeCallResult init = CallInternal(initializer, {});
       result.initializer_steps += init.steps;
       if (!init.ok) {
         result.error = "nativevm: initializer failed: " + init.error;
+        dl_global_modules_.erase(loaded_base);
+        modules_.pop_back();
         return result;
       }
     }
   }
-  for (const auto &symbol : image->symbols()) {
+  for (const auto &symbol : loaded->symbols()) {
     // 全局导出保持加载顺序先到先得；后加载模块不能反向覆盖已解析符号。
     exports_.emplace(symbol.first, symbol.second);
   }
@@ -764,8 +823,6 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   if (cxa_throw != exports_.end() && cxa_throw->second.address != 0) {
     SetDiagThrowPc(cxa_throw->second.address);
   }
-  dl_global_modules_.insert(image->base());
-  modules_.push_back(std::move(image));
   next_module_generation_ =
       generation == std::numeric_limits<uint32_t>::max() ? 0 : generation + 1;
   result.ok = true;

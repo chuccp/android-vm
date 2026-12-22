@@ -123,6 +123,21 @@ public final class VmContext {
     public static native String localeLanguage();
     public static native String localeCountry();
 
+    /** VM 网络信息（宿主设置/HostServiceSnapshot 经 hostbridge network.* 下发）。 */
+    public static native String networkSsid();
+    public static native String networkBssid();
+    public static native String networkMacAddress();
+
+    /** VM 位置信息（宿主设置页保存后经 hostbridge location.* 下发）。 */
+    public static native boolean locationEnabled();
+    public static native boolean locationHasFix();
+    public static native String locationProvider();
+    public static native double locationLatitude();
+    public static native double locationLongitude();
+    public static native double locationAltitude();
+    public static native double locationAccuracy();
+    public static native long locationTime();
+
     // ===== ③ 窗口 / 遍历能力（自 View.java 迁入；self 是 View，不是 Context）=====
 
     public static native void requestLayout(View view);

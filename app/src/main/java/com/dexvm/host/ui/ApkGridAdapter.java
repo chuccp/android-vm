@@ -2,9 +2,12 @@ package com.dexvm.host.ui;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
@@ -22,6 +25,8 @@ final class ApkGridAdapter extends BaseAdapter {
     interface RunningState {
         boolean isBackgroundRunning(ApkEntry app);
     }
+
+    private static final int ICON_BOX_DP = 62;
 
     private final Context context;
     private final List<ApkEntry> apps;
@@ -53,11 +58,13 @@ final class ApkGridAdapter extends BaseAdapter {
         LinearLayout tile = new LinearLayout(context);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER_HORIZONTAL);
+        tile.setPadding(HostTheme.dp(context, 2), HostTheme.dp(context, 1),
+                HostTheme.dp(context, 2), HostTheme.dp(context, 1));
+        addPressFeedback(tile);
 
         FrameLayout iconBox = new FrameLayout(context);
-        iconBox.setBackground(HostTheme.card(context, HostTheme.CARD_SOFT, 18));
         tile.addView(iconBox, new LinearLayout.LayoutParams(
-                HostTheme.dp(context, 64), HostTheme.dp(context, 64)));
+                HostTheme.dp(context, ICON_BOX_DP), HostTheme.dp(context, ICON_BOX_DP)));
 
         if (position < apps.size()) {
             bindApp(tile, iconBox, apps.get(position));
@@ -70,48 +77,37 @@ final class ApkGridAdapter extends BaseAdapter {
     }
 
     private void bindApp(LinearLayout tile, FrameLayout iconBox, ApkEntry app) {
-        if (app.icon != null) {
+        Drawable drawable = app.icon;
+        if (drawable != null) {
+            iconBox.setBackground(HostTheme.card(context, HostTheme.CARD_SOFT,
+                    ICON_BOX_DP / 3f, 0xFFE7EEF8, 1f));
             ImageView icon = new ImageView(context);
-            icon.setImageDrawable(app.icon);
-            int padding = HostTheme.dp(context, 12);
+            icon.setImageDrawable(drawable);
+            int padding = HostTheme.dp(context, 11);
             icon.setPadding(padding, padding, padding, padding);
             iconBox.addView(icon, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT));
         } else {
-            TextView glyph = new TextView(context);
-            String label = app.label == null || app.label.isEmpty() ? "?" : app.label;
-            glyph.setText(label.substring(0, 1).toUpperCase(Locale.getDefault()));
-            glyph.setTextColor(HostTheme.ACCENT);
-            glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-            glyph.setTypeface(Typeface.DEFAULT_BOLD);
-            glyph.setGravity(Gravity.CENTER);
-            iconBox.addView(glyph, new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT));
+            iconBox.setBackground(HostTheme.card(context, 0xFFE9F1FF,
+                    ICON_BOX_DP / 3f, 0xFFD9E6FB, 1f));
+            appendGlyph(iconBox, firstChar(app), 22f, HostTheme.ACCENT);
         }
         if (runningState != null && runningState.isBackgroundRunning(app)) {
             addBackgroundBadge(iconBox);
         }
-        TextView name = new TextView(context);
-        name.setText(app.label);
-        name.setTextColor(HostTheme.TEXT);
-        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        name.setGravity(Gravity.CENTER);
-        name.setMaxLines(2);
-        name.setPadding(0, HostTheme.dp(context, 5), 0, 0);
-        tile.addView(name);
+        tile.addView(buildLabel(app.label, HostTheme.TEXT));
     }
 
-    /** 应用在后台继续运行时，在图标右上角显示圆形标识。 */
+    /** 应用在后台继续运行时，在图标右上角显示小圆点。 */
     private void addBackgroundBadge(FrameLayout iconBox) {
-        int size = HostTheme.dp(context, 14);
-        int inset = HostTheme.dp(context, 3);
+        int size = HostTheme.dp(context, 12);
+        int inset = HostTheme.dp(context, 4);
         View badge = new View(context);
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(0xFF22C55E);
-        circle.setStroke(HostTheme.dp(context, 2), 0xFFFFFFFF);
+        circle.setColor(0xFF34C759);
+        circle.setStroke(Math.max(1, HostTheme.dp(context, 1.5f)), 0xFFFFFFFF);
         badge.setBackground(circle);
         badge.setElevation(HostTheme.dp(context, 2));
         badge.setContentDescription("后台运行中");
@@ -121,41 +117,65 @@ final class ApkGridAdapter extends BaseAdapter {
         iconBox.addView(badge, params);
     }
 
-    private void bindImportTile(LinearLayout tile, FrameLayout iconBox) {
-        TextView plus = new TextView(context);
-        plus.setText("+");
-        plus.setTextColor(HostTheme.TEXT_SECONDARY);
-        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
-        plus.setGravity(Gravity.CENTER);
-        iconBox.addView(plus, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
-
-        TextView label = new TextView(context);
-        label.setText("导入 APK");
-        label.setTextColor(HostTheme.TEXT_SECONDARY);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        label.setGravity(Gravity.CENTER);
-        label.setPadding(0, HostTheme.dp(context, 5), 0, 0);
-        tile.addView(label);
+    private void bindSettingsTile(LinearLayout tile, FrameLayout iconBox) {
+        iconBox.setBackground(HostTheme.card(context, 0xFFE9F1FF,
+                ICON_BOX_DP / 3f, 0xFFD9E6FB, 1f));
+        appendGlyph(iconBox, "⚙", 27f, HostTheme.ACCENT);
+        tile.addView(buildLabel("设置", HostTheme.TEXT));
     }
 
-    private void bindSettingsTile(LinearLayout tile, FrameLayout iconBox) {
+    private void bindImportTile(LinearLayout tile, FrameLayout iconBox) {
+        iconBox.setBackground(HostTheme.dashedCard(context, 0x80FFFFFF,
+                ICON_BOX_DP / 3f, 0xFFAFC0D8, 1.2f, 5f, 4f));
+        appendGlyph(iconBox, "+", 28f, 0xFF6B7D96);
+        tile.addView(buildLabel("导入 APK", HostTheme.TEXT_SECONDARY));
+    }
+
+    private void appendGlyph(FrameLayout iconBox, String glyphText, float sizeSp, int color) {
         TextView glyph = new TextView(context);
-        glyph.setText("⚙");
-        glyph.setTextColor(HostTheme.ACCENT);
-        glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        glyph.setText(glyphText);
+        glyph.setTextColor(color);
+        glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        glyph.setTypeface(Typeface.DEFAULT_BOLD);
         glyph.setGravity(Gravity.CENTER);
         iconBox.addView(glyph, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+    }
 
+    private TextView buildLabel(String value, int color) {
         TextView label = new TextView(context);
-        label.setText("设置");
-        label.setTextColor(HostTheme.TEXT);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        label.setText(value);
+        label.setTextColor(color);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         label.setGravity(Gravity.CENTER);
-        label.setPadding(0, HostTheme.dp(context, 5), 0, 0);
-        tile.addView(label);
+        label.setMaxLines(1);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        label.setPadding(HostTheme.dp(context, 2), HostTheme.dp(context, 6),
+                HostTheme.dp(context, 2), 0);
+        return label;
+    }
+
+    private static String firstChar(ApkEntry app) {
+        String label = app.label == null || app.label.isEmpty() ? app.apk.getName() : app.label;
+        if (label == null || label.isEmpty()) return "?";
+        return label.substring(0, 1).toUpperCase(Locale.getDefault());
+    }
+
+    private static void addPressFeedback(View tile) {
+        tile.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    view.setAlpha(0.58f);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    view.setAlpha(1f);
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
     }
 }

@@ -462,6 +462,12 @@ bool GuestSignalDispatcher::QueueSignal(int signal_number, GuestThread* thread,
 }
 
 void GuestSignalDispatcher::TerminateThreadGroup(int signal_number) {
+#if defined(__ANDROID__)
+  GuestThread* current = threads_.Current();
+  __android_log_print(ANDROID_LOG_INFO, "DexVmSigLog",
+                      "TerminateThreadGroup sig=%d from_tid=%u", signal_number,
+                      current != nullptr ? current->tid() : 0u);
+#endif
   ContinueThreadGroup();
   const uint64_t status = static_cast<uint64_t>(128 + signal_number);
   for (GuestThread* thread : threads_.SnapshotThreads()) {
@@ -691,6 +697,11 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
     }
     if (name == "raise") {
       const int signal_number = static_cast<int>(cpu.ReadX(0));
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSigLog",
+                          "raise sig=%d tid=%u", signal_number,
+                          current != nullptr ? current->tid() : 0u);
+#endif
       if (signal_number <= 0 || signal_number >= 64) {
         SetErrno(current, EINVAL);
         return UINT64_MAX;
@@ -701,6 +712,12 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
     }
     if (name == "kill") {
       const int signal_number = static_cast<int>(cpu.ReadX(1));
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSigLog",
+                          "kill pid=%lld sig=%d tid=%u",
+                          (long long)cpu.ReadX(0), signal_number,
+                          current != nullptr ? current->tid() : 0u);
+#endif
       if (signal_number == 0) return 0;
       if (signal_number < 0 || signal_number >= 64) {
         SetErrno(current, EINVAL);

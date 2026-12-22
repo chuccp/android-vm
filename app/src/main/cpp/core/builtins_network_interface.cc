@@ -4,6 +4,7 @@
 #include "core/builtins_api/system.h"
 #include "core/builtins_io_internal.h"
 #include "core/interpreter.h"
+#include "hostbridge/host_values.h"
 
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -12,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -313,12 +315,36 @@ Value NetIfGetMTU(VMState &state, VObject *self, const Value *args, size_t n,
 
 Value NetIfGetMacAddr(VMState &state, VObject *self, const Value *args,
                       size_t n, bool *ok) {
-  (void)state;
   (void)self;
-  (void)args;
-  (void)n;
   *ok = true;
-  return Value{}; // null：无硬件地址面（Java getHardwareAddress 容忍）
+  if (n >= 2 && args[1].ref != nullptr) {
+    std::string name = Mutf8Arg(args[1]);
+    if (name == "lo") return Value{};  // 回环接口无硬件地址
+  }
+  std::string mac;
+  dexvm::hostbridge::GetHostValue("network.mac", &mac);
+  if (mac.empty()) mac = "02:00:00:00:00:00";
+  unsigned int bytes[6] = {};
+  if (std::sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x",
+                  &bytes[0], &bytes[1], &bytes[2], &bytes[3],
+                  &bytes[4], &bytes[5]) != 6) {
+    std::sscanf("02:00:00:00:00:00", "%x:%x:%x:%x:%x:%x",
+                &bytes[0], &bytes[1], &bytes[2], &bytes[3],
+                &bytes[4], &bytes[5]);
+  }
+  VClass *arr_cls = state.linker != nullptr ? state.linker->FindClass("[B") : nullptr;
+  VArray *arr = arr_cls != nullptr ? state.linker->AllocArray(arr_cls, 6) : nullptr;
+  if (arr == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "getHardwareAddress");
+    *ok = false;
+    return Value{};
+  }
+  for (int i = 0; i < 6; i++) {
+    arr->data()[i] = static_cast<char>(bytes[i] & 0xFFu);
+  }
+  Value r{};
+  r.ref = arr;
+  return r;
 }
 
 // =====================================================================

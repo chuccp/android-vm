@@ -930,6 +930,9 @@ VObject* AllocInstance(JNIEnvExt* e, VClass* klass) {
 uint8_t* InstanceSlot(JNIEnvExt* e, jobject obj, VField* f) {
   ObjHeader* o = DecodeObj(e, obj);
   if (o == nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniNullField",
+                        "obj=null field=%s.%s", f->declaring ? f->declaring->descriptor.c_str() : "?",
+                        f->name.c_str());
     dexvm::runtime::ThrowNullPointerException(*e->vmstate, "JNI field access on null");
     return nullptr;
   }
@@ -1074,6 +1077,14 @@ jclass JniFindClass(JNIEnv* env, const char* name) {
   // GetClassLoader 优先级（override -> 当前帧声明类 loader -> system -> boot）
   std::string desc = NormalizeJniClassDescriptor(name);
   VClass* k = e->vmstate->linker->FindClass(GetEffectiveClassLoader(e), desc);
+#if defined(__ANDROID__)
+  static std::atomic<int> fc_logs{0};
+  if (fc_logs.fetch_add(1) < 160) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmFindClassCall", "%s -> %s",
+                        name != nullptr ? name : "(null)",
+                        k != nullptr ? "ok" : "FAIL");
+  }
+#endif
   RecordJniOp("FindClass " + desc + (k != nullptr ? " OK" : " FAIL"));
 #if DEXVM_CALL_DIAGNOSTICS
   { std::string d = desc; d += k != nullptr ? " ok" : " FAIL"; DEXVM_JNI_DIAG("FindClass", d); }
@@ -1521,10 +1532,21 @@ jmethodID JniGetStaticMethodID(JNIEnv* env, jclass clazz, const char* name, cons
   }
 #endif
   if (m == nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                        "GetStaticMethodID FAIL %s.%s %s caller=%s",
+                        k->descriptor.c_str(), name ? name : "?", sig ? sig : "?",
+                        NativeCurrentGuestMethod().c_str());
     e->vmstate->ThrowNew("Ljava/lang/NoSuchMethodError;",
                          std::string("No static method ") + (name != nullptr ? name : "") +
                              (sig != nullptr ? sig : "") + " in class " + k->descriptor);
     return nullptr;
+  }
+  if (k != nullptr && (k->descriptor.find("DexFile") != std::string::npos ||
+                       k->descriptor.find("ClassLoader") != std::string::npos)) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                        "GetStaticMethodID OK %s.%s %s caller=%s",
+                        k->descriptor.c_str(), name ? name : "?", sig ? sig : "?",
+                        NativeCurrentGuestMethod().c_str());
   }
   return EncodeMethodId(m);
 }
@@ -1778,10 +1800,19 @@ jfieldID JniGetFieldID(JNIEnv* env, jclass clazz, const char* name, const char* 
   }
 #endif
   if (f == nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                        "GetFieldID FAIL %s.%s %s caller=%s", k->descriptor.c_str(),
+                        name ? name : "?", sig ? sig : "?", NativeCurrentGuestMethod().c_str());
     e->vmstate->ThrowNew("Ljava/lang/NoSuchFieldError;",
                          std::string(name != nullptr ? name : "") + " " +
                              std::string(sig != nullptr ? sig : ""));
     return nullptr;
+  }
+  if (name != nullptr && (std::string(name) == "pathList" || std::string(name) == "dexElements" ||
+                          std::string(name) == "dexFile" || std::string(name) == "mCookie" ||
+                          std::string(name) == "mInternalCookie")) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField", "GetFieldID OK %s.%s %s -> off=%d",
+                        k->descriptor.c_str(), name, sig ? sig : "?", f->offset);
   }
   return EncodeFieldId(f);
 }
@@ -1801,6 +1832,14 @@ jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
   }
   ObjHeader* value =
       reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(LoadSlot(slot)));
+  if (f != nullptr && (f->name == "pathList" || f->name == "dexElements" ||
+                       f->name == "dexFile" || f->name == "mCookie" ||
+                       f->name == "mInternalCookie")) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                        "GetObjectField %s.%s -> %p cls=%s", f->declaring ? f->declaring->descriptor.c_str() : "?",
+                        f->name.c_str(), (void*)value,
+                        value && value->klass ? value->klass->descriptor.c_str() : "null");
+  }
   RecordJniOp("GetObjectField " + (f ? f->name : std::string("?")) + " -> " + (value && value->klass ? value->klass->descriptor : "null"));
 #if DEXVM_CALL_DIAGNOSTICS
   DEXVM_JNI_DIAG("GetObjectField",
@@ -1835,6 +1874,14 @@ void JniSetObjectField(JNIEnv* env, jobject obj, jfieldID fid, jobject value) {
     return;
   }
   ObjHeader* decoded = DecodeObj(e, value);
+  if (f != nullptr && (f->name == "pathList" || f->name == "dexElements" ||
+                       f->name == "dexFile" || f->name == "mCookie" ||
+                       f->name == "mInternalCookie")) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                        "SetObjectField %s.%s <- %p cls=%s", f->declaring ? f->declaring->descriptor.c_str() : "?",
+                        f->name.c_str(), (void*)decoded,
+                        decoded && decoded->klass ? decoded->klass->descriptor.c_str() : "null");
+  }
 #if DEXVM_CALL_DIAGNOSTICS
   DEXVM_JNI_DIAG("SetObjectField",
                  DiagObjDesc(e, obj) + " " +
@@ -1842,6 +1889,10 @@ void JniSetObjectField(JNIEnv* env, jobject obj, jfieldID fid, jobject value) {
                      DiagObjDesc(decoded));
 #endif
   StoreSlot(slot, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(decoded)));
+  if (f != nullptr && f->declaring != nullptr &&
+      f->declaring->descriptor == "Ldalvik/system/DexPathList;" && f->name == "dexElements") {
+    SyncDexPathListElements(*e->vmstate, static_cast<VObject*>(DecodeObj(e, obj)));
+  }
 }
 
 // 窄类型字段（Boolean/Byte/Char/Short：8 字节槽低半位型，与 Narrow 一致）
@@ -2058,6 +2109,12 @@ jint JniGetStaticIntField(JNIEnv* env, jclass, jfieldID fid) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   Value* slot = (f != nullptr) ? StaticSlot(e, f) : nullptr;
+  __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                      "GetStaticIntField %s.%s slot=%p val=%d caller=%s",
+                      f && f->declaring ? f->declaring->descriptor.c_str() : "?",
+                      f ? f->name.c_str() : "?", (void*)slot,
+                      slot == nullptr ? -999 : static_cast<jint>(slot->l),
+                      NativeCurrentGuestMethod().c_str());
   return slot == nullptr ? 0 : static_cast<jint>(slot->l);
 }
 void JniSetStaticIntField(JNIEnv* env, jclass, jfieldID fid, jint v) {
@@ -2137,6 +2194,10 @@ jfieldID JniGetStaticFieldID(JNIEnv* env, jclass clazz, const char* name, const 
   }
 #endif
   if (f == nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmJniField",
+                        "GetStaticFieldID FAIL %s.%s %s caller=%s",
+                        k->descriptor.c_str(), name ? name : "?", sig ? sig : "?",
+                        NativeCurrentGuestMethod().c_str());
     e->vmstate->ThrowNew("Ljava/lang/NoSuchFieldError;",
                          std::string(name != nullptr ? name : "") + " " +
                              std::string(sig != nullptr ? sig : ""));

@@ -282,6 +282,10 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
              "Pss_File:          0 kB\n";
     return true;
   }
+  if (effective_path == "/proc/cpuinfo") {
+    *bytes = syscall_internal::GuestCpuInfoDocument();
+    return true;
+  }
   if (effective_path == "/proc/meminfo") {
     *bytes = "MemTotal:       2531992 kB\n"
              "MemFree:         215132 kB\n"

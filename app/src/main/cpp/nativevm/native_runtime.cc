@@ -119,6 +119,27 @@ NativeRuntime::NativeRuntime()
   const char *symbols[] = {
       "__cxa_finalize",
       "__cxa_atexit",
+      "__cxa_pure_virtual",
+      "__cxa_guard_acquire",
+      "__cxa_guard_release",
+      "__cxa_guard_abort",
+      "_Znwm",
+      "_Znam",
+      "_ZnwmRKSt9nothrow_t",
+      "_ZnamRKSt9nothrow_t",
+      "_ZnwmSt11align_val_t",
+      "_ZnamSt11align_val_t",
+      "_ZnwmSt11align_val_tRKSt9nothrow_t",
+      "_ZnamSt11align_val_tRKSt9nothrow_t",
+      "_ZdlPv",
+      "_ZdaPv",
+      "_ZdlPvm",
+      "_ZdaPvm",
+      "_ZdlPvSt11align_val_t",
+      "_ZdaPvSt11align_val_t",
+      "_ZdlPvmSt11align_val_t",
+      "_ZdaPvmSt11align_val_t",
+      "__gxx_personality_v0",
       "__register_atfork",
       "pthread_atfork",
       "pthread_getcpuclockid",
@@ -158,6 +179,7 @@ NativeRuntime::NativeRuntime()
       "android_set_abort_message",
       "openlog",
       "syslog",
+      "vsyslog",
       "closelog",
       "abort",
       "malloc",
@@ -313,12 +335,12 @@ NativeRuntime::NativeRuntime()
       "tzset",
       "localtime",
       "strftime",
+      "strptime",
       "strtok",
       "strdup",
       "strerror",
       "strcasestr",
       "setjmp",
-      "_ctype_",
       "inotify_init",
       "inotify_add_watch",
       "inotify_rm_watch",
@@ -624,6 +646,7 @@ NativeRuntime::NativeRuntime()
       "signalfd",
       "signalfd4",
       "execv",
+      "execve",
       "exp",
       "fork",
       "fputs",
@@ -1240,6 +1263,24 @@ NativeCallResult NativeRuntime::CallJniOnLoadForModule(
   // shared main guest thread under a global loader lock. CallInternal uses the
   // current guest thread's CPU (falling back to CallAddress only when no guest
   // thread is attached), so independent libraries can load concurrently.
+  uint32_t words[5] = {};
+  for (int i = 0; i < 5; ++i) {
+    address_space_.ReadU32(symbol.address + i * 4, &words[i]);
+  }
+uint64_t self_ptr = 0;
+  address_space_.ReadU64(symbol.address + 0x1e49c, &self_ptr);
+  uint32_t ptr_words[5] = {};
+  for (int i = 0; i < 5; ++i) {
+    address_space_.ReadU32(self_ptr + i * 4, &ptr_words[i]);
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmJniOnLoad",
+                      "addr=0x%llx words=%08x %08x %08x %08x %08x selfptr=0x%llx pwords=%08x %08x %08x %08x %08x",
+                      static_cast<unsigned long long>(symbol.address), words[0],
+                      words[1], words[2], words[3], words[4],
+                      static_cast<unsigned long long>(self_ptr), ptr_words[0],
+                      ptr_words[1], ptr_words[2], ptr_words[3], ptr_words[4]);
+#endif
   return CallInternal(symbol.address, {guest_java_vm_, 0});
 }
 
@@ -1457,7 +1498,48 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   }
   const std::string& name = entry->name;
   NativeExternalTraceRecord(name);
+#if defined(__ANDROID__)
+  static const bool ext_trace_enabled = [] {
+    char value[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.dexvm.exttrace", value) > 0 &&
+           value[0] == '1';
+  }();
+  struct ExternalTraceGuard {
+    bool active;
+    const std::string& name;
+    A64Cpu& cpu;
+    uint64_t a0, a1, a2;
+    ~ExternalTraceGuard() {
+      if (!active) return;
+      __android_log_print(
+          ANDROID_LOG_INFO, "DexVmExtTrace",
+          "%s(0x%llx,0x%llx,0x%llx) -> 0x%llx", name.c_str(),
+          static_cast<unsigned long long>(a0),
+          static_cast<unsigned long long>(a1),
+          static_cast<unsigned long long>(a2),
+          static_cast<unsigned long long>(cpu.ReadX(0)));
+    }
+  } ext_trace_guard{ext_trace_enabled, name, cpu, cpu.ReadX(0), cpu.ReadX(1),
+                     cpu.ReadX(2)};
+  (void)ext_trace_guard;
+#endif
   GuestThread *current_thread = threads_->Current();
+#if defined(__ANDROID__)
+  {
+    thread_local int dbg_call_seq = 0;
+    if (dbg_call_seq < 18) {
+      ++dbg_call_seq;
+      __android_log_print(ANDROID_LOG_INFO, "DexVmCallSeq",
+                          "tid=%u host=%d n=%d name=%s a0=%llx a1=%llx a2=%llx a3=%llx",
+                          current_thread != nullptr ? current_thread->tid() : 0u,
+                          static_cast<int>(::gettid()), dbg_call_seq, name.c_str(),
+                          static_cast<unsigned long long>(cpu.ReadX(0)),
+                          static_cast<unsigned long long>(cpu.ReadX(1)),
+                          static_cast<unsigned long long>(cpu.ReadX(2)),
+                          static_cast<unsigned long long>(cpu.ReadX(3)));
+    }
+  }
+#endif
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。
   uint8_t route = entry->route.load(std::memory_order_relaxed);
@@ -1524,6 +1606,13 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                             address_space_.ReadableBytesFrom(source, count),
                             static_cast<unsigned long long>(cpu.ReadX(31 & 31)),
                             static_cast<unsigned long long>(cpu.ReadX(30)));
+        __android_log_print(ANDROID_LOG_INFO, "DexVmMemcpyFault",
+                            "x0=0x%llx x1=0x%llx x2=0x%llx x8=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx x23=0x%llx x24=0x%llx",
+                            (unsigned long long)cpu.ReadX(0), (unsigned long long)cpu.ReadX(1),
+                            (unsigned long long)cpu.ReadX(2), (unsigned long long)cpu.ReadX(8),
+                            (unsigned long long)cpu.ReadX(19), (unsigned long long)cpu.ReadX(20),
+                            (unsigned long long)cpu.ReadX(21), (unsigned long long)cpu.ReadX(22),
+                            (unsigned long long)cpu.ReadX(23), (unsigned long long)cpu.ReadX(24));
       }
 #endif
       if (error != nullptr) *error = "nativevm: memcpy memory fault";

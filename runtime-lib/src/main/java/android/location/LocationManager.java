@@ -1,30 +1,26 @@
 package android.location;
 
 import android.app.PendingIntent;
+import android.content.VmContext;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
 /**
- * Guest 侧 android.location.LocationManager（AOSP 公开面）。
+ * Guest 侧 android.location.LocationManager。
  *
- * <p>能力边界（如实暴露，不伪造）：VM 没有定位后端——不存在任何 provider。
- * 因此：
- * <ul>
- *   <li>{@link #getAllProviders()} / {@code getProviders(...)} 恒返回空列表；</li>
- *   <li>{@link #hasProvider(String)} / {@link #isProviderEnabled(String)} /
- *       {@link #isLocationEnabled()} 恒为 false；</li>
- *   <li>{@link #getLastKnownLocation(String)} / {@link #getProvider(String)} /
- *       {@link #getBestProvider(Criteria, boolean)} 恒为 null；</li>
- *   <li>注册/反注册类方法为 no-op（无 provider 可注册），监听器不会被回调。</li>
- * </ul>
- * 需要定位数据的调用方按 AOSP 语义自行处理「无 provider / 无结果」。
+ * <p>定位数据由宿主设置页经 hostbridge 的 location.* 快照下发：
+ * 定位服务开关、provider、经纬度、海拔、精度与时间。未下发或关闭时按
+ * AOSP 语义返回无 provider / null。
  */
 public class LocationManager {
 
@@ -42,11 +38,8 @@ public class LocationManager {
     public static final int AVAILABLE = 2;
 
     private static final LocationManager INSTANCE = new LocationManager();
+    private final Map<LocationListener, Runnable> mUpdates = new HashMap<>();
 
-    /**
-     * AOSP 无公开构造器（实例经 Context.getSystemService 取得）。此处保留一个
-     * 公开无参构造器以满足部分依赖直接 new 的调用面；语义与系统实例一致。
-     */
     public LocationManager() {
     }
 
@@ -54,56 +47,126 @@ public class LocationManager {
         return INSTANCE;
     }
 
+    private static String configuredProvider() {
+        String provider = VmContext.locationProvider();
+        if (provider == null || provider.isEmpty()) return GPS_PROVIDER;
+        return provider;
+    }
+
+    private static Location currentLocation(String requestedProvider) {
+        if (!VmContext.locationEnabled() || !VmContext.locationHasFix()) return null;
+        String provider = configuredProvider();
+        if (requestedProvider != null && !requestedProvider.equals(provider)
+                && !PASSIVE_PROVIDER.equals(requestedProvider)) {
+            return null;
+        }
+        Location location = new Location(provider);
+        location.setLatitude(VmContext.locationLatitude());
+        location.setLongitude(VmContext.locationLongitude());
+        location.setAltitude(VmContext.locationAltitude());
+        location.setAccuracy((float) VmContext.locationAccuracy());
+        long time = VmContext.locationTime();
+        location.setTime(time > 0 ? time : System.currentTimeMillis());
+        location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+        return location;
+    }
+
+    private void scheduleUpdates(final String provider, final long minTimeMs,
+                                 final LocationListener listener, Looper looper) {
+        if (listener == null) return;
+        final Looper target = looper != null ? looper : Looper.getMainLooper();
+        final Handler handler = new Handler(target);
+        final Runnable[] task = new Runnable[1];
+        task[0] = new Runnable() {
+            @Override
+            public void run() {
+                Location location = currentLocation(provider);
+                if (location != null) listener.onLocationChanged(location);
+                if (minTimeMs > 0 && mUpdates.get(listener) == task[0]) {
+                    handler.postDelayed(task[0], Math.max(minTimeMs, 1000L));
+                }
+            }
+        };
+        mUpdates.put(listener, task[0]);
+        handler.post(task[0]);
+    }
+
+    private void deliverOnce(final String provider, final LocationListener listener, Looper looper) {
+        if (listener == null) return;
+        final Looper target = looper != null ? looper : Looper.getMainLooper();
+        final Handler handler = new Handler(target);
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                Location location = currentLocation(provider);
+                if (location != null) listener.onLocationChanged(location);
+            }
+        });
+    }
+
     // ---- provider 查询面 ----
 
     public List<String> getAllProviders() {
-        return new ArrayList<String>();
+        List<String> providers = new ArrayList<>();
+        providers.add(configuredProvider());
+        return providers;
     }
 
     public List<String> getProviders(boolean enabledOnly) {
-        return new ArrayList<String>();
+        List<String> providers = new ArrayList<>();
+        if (!enabledOnly || VmContext.locationEnabled()) {
+            providers.add(configuredProvider());
+        }
+        return providers;
     }
 
     public List<String> getProviders(Criteria criteria, boolean enabledOnly) {
-        return new ArrayList<String>();
+        return getProviders(enabledOnly);
     }
 
     public String getBestProvider(Criteria criteria, boolean enabledOnly) {
-        return null;
+        if (!VmContext.locationEnabled()) return null;
+        if (!enabledOnly) return configuredProvider();
+        return configuredProvider();
     }
 
     public LocationProvider getProvider(String name) {
-        return null;
+        if (name == null || !name.equals(configuredProvider())) return null;
+        return new LocationProvider(name);
     }
 
     public boolean hasProvider(String provider) {
-        return false;
+        return provider != null && provider.equals(configuredProvider());
     }
 
     public boolean isProviderEnabled(String provider) {
-        return false;
+        return VmContext.locationEnabled() && provider != null
+                && provider.equals(configuredProvider());
     }
 
     public boolean isLocationEnabled() {
-        return false;
+        return VmContext.locationEnabled();
     }
 
     public Location getLastKnownLocation(String provider) {
-        return null;
+        return currentLocation(provider);
     }
 
-    // ---- 位置更新注册面（无 provider，恒 no-op）----
+    // ---- 位置更新注册面 ----
 
     public void requestLocationUpdates(String provider, long minTimeMs, float minDistanceM,
                                        LocationListener listener) {
+        scheduleUpdates(provider, minTimeMs, listener, null);
     }
 
     public void requestLocationUpdates(String provider, long minTimeMs, float minDistanceM,
                                        LocationListener listener, Looper looper) {
+        scheduleUpdates(provider, minTimeMs, listener, looper);
     }
 
     public void requestLocationUpdates(long minTimeMs, float minDistanceM, Criteria criteria,
                                        LocationListener listener, Looper looper) {
+        scheduleUpdates(configuredProvider(), minTimeMs, listener, looper);
     }
 
     public void requestLocationUpdates(String provider, long minTimeMs, float minDistanceM,
@@ -116,12 +179,15 @@ public class LocationManager {
 
     public void requestLocationUpdates(String provider, LocationRequest request,
                                        Executor executor, LocationListener listener) {
+        scheduleUpdates(provider, 1000L, listener, null);
     }
 
     public void requestSingleUpdate(String provider, LocationListener listener, Looper looper) {
+        deliverOnce(provider, listener, looper);
     }
 
     public void requestSingleUpdate(Criteria criteria, LocationListener listener, Looper looper) {
+        deliverOnce(configuredProvider(), listener, looper);
     }
 
     public void requestSingleUpdate(String provider, PendingIntent pendingIntent) {
@@ -131,16 +197,25 @@ public class LocationManager {
     }
 
     public void removeUpdates(LocationListener listener) {
+        if (listener == null) return;
+        mUpdates.remove(listener);
     }
 
     public void removeUpdates(PendingIntent pendingIntent) {
     }
 
     public void getCurrentLocation(String provider, CancellationSignal cancellationSignal,
-                                   Executor executor, Consumer<Location> consumer) {
+                                   final Executor executor, final Consumer<Location> consumer) {
+        if (executor == null || consumer == null) return;
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                consumer.accept(currentLocation(provider));
+            }
+        });
     }
 
-    // ---- GPS / NMEA / GNSS 监听面（无后端，恒不注册成功）----
+    // ---- GPS / NMEA / GNSS 监听面 ----
 
     public boolean addGpsStatusListener(GpsStatus.Listener listener) {
         return false;
@@ -200,6 +275,11 @@ public class LocationManager {
         return false;
     }
 
+    public boolean registerGnssNavigationMessageCallback(
+            GnssNavigationMessage.Callback callback, Handler handler) {
+        return false;
+    }
+
     public void unregisterGnssNavigationMessageCallback(
             GnssNavigationMessage.Callback callback) {
     }
@@ -212,7 +292,7 @@ public class LocationManager {
         return 0;
     }
 
-    // ---- 邻近告警 / 测试 provider / 扩展命令（无后端）----
+    // ---- 邻近告警 / 测试 provider / 扩展命令 ----
 
     public void addProximityAlert(double latitude, double longitude, float radius,
                                   long expiration, PendingIntent intent) {

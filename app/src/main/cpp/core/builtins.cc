@@ -192,8 +192,15 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
     }
     return true;
   }
-  if (desc == "Ljava/nio/ByteBuffer;" ||
-      desc == "Ljava/nio/DirectByteBuffer;") {
+  bool is_byte_buffer = false;
+  for (VClass* k = obj->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Ljava/nio/ByteBuffer;" ||
+        k->descriptor == "Ljava/nio/DirectByteBuffer;") {
+      is_byte_buffer = true;
+      break;
+    }
+  }
+  if (is_byte_buffer) {
     // 堆 ByteBuffer：lib（OpenJDK 布局）byte[] hb + int offset/position/limit。
     // DirectByteBuffer：Buffer.address 绝对地址 + position/limit 窗口。
     VObject* buf = static_cast<VObject*>(obj);
@@ -348,6 +355,8 @@ LibraryLoader g_library_loader = nullptr;
 // ---- MessagePump（builtins.h；M4.3 Thread.sleep 泵点，docs 14.10 投影）----
 MessagePump g_message_pump = nullptr;
 
+NamedMemoryMapper g_named_memory_mapper = nullptr;
+
 // 钩子写入锁（写入只在会话初始化期发生；跨 TU 读取点见各消费文件）。
 std::mutex g_builtins_hooks_mu;
 
@@ -376,6 +385,14 @@ void SetMessagePump(MessagePump pump) {
 MessagePump GetMessagePump() {
   std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
   return g_message_pump;
+}
+void SetNamedMemoryMapper(NamedMemoryMapper mapper) {
+  std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
+  g_named_memory_mapper = mapper;
+}
+NamedMemoryMapper GetNamedMemoryMapper() {
+  std::lock_guard<std::mutex> lock(g_builtins_hooks_mu);
+  return g_named_memory_mapper;
 }
 
 // ---- 分配失败终点 OOM 类语义（docs 12 章 22.10 AllocateInternalWithGc）----
@@ -1963,9 +1980,17 @@ void RegisterBuiltins(ClassLinker* linker) {
     // nativeLibraryDirectories 为 List<File>，反射入口 makeDexElements /
     // makePathElements 供动态 split / 插件向 PathClassLoader 注入 dex）。
     VClass* dex_path_list_cls =
-        MakeClass(linker, &all, "Ldalvik/system/DexPathList;", object, 32, kAccPublic);
+        MakeClass(linker, &all, "Ldalvik/system/DexPathList;", object, 40, kAccPublic);
     if (dex_path_list_cls != nullptr) {
       VField f;
+      f.declaring = dex_path_list_cls;
+      f.name = "definingContext";
+      f.type_descriptor = "Ljava/lang/ClassLoader;";
+      f.access_flags = kAccFinal;
+      f.offset = 32;
+      f.is_static = false;
+      dex_path_list_cls->instance_fields.push_back(f);
+      f = VField{};
       f.declaring = dex_path_list_cls;
       f.name = "dexElements";
       f.type_descriptor = "[Ldalvik/system/DexPathList$Element;";
@@ -2052,14 +2077,43 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(imcl, "<init>",
                          {"Ljava/nio/ByteBuffer;", "Ljava/lang/ClassLoader;"}, "V", ctor,
                          IMCLInit);
+      AddIntrinsicMethod(imcl, "<init>",
+                         {"[Ljava/nio/ByteBuffer;", "Ljava/lang/ClassLoader;"}, "V", ctor,
+                         IMCLInit);
       AddIntrinsicMethod(imcl, "<init>", {"[B", "Ljava/lang/ClassLoader;"}, "V", ctor, IMCLInit);
       AddIntrinsicMethod(imcl, "<init>", {"[[B", "Ljava/lang/ClassLoader;"}, "V", ctor, IMCLInit);
     }
 
     // dalvik/system/DexFile：cookie 语义（openDexFileNative/defineClassNative/
     // loadClass/getClassNameList/closeDexFile + openDexFile/loadDex 便捷入口）
-    VClass* dex_file = MakeClass(linker, &all, "Ldalvik/system/DexFile;", object, 8, kAccPublic);
+    VClass* dex_file = MakeClass(linker, &all, "Ldalvik/system/DexFile;", object, 24, kAccPublic);
     if (dex_file != nullptr) {
+      {
+        VField f;
+        f.declaring = dex_file;
+        f.name = "mCookie";
+        f.type_descriptor = "Ljava/lang/Object;";
+        f.access_flags = kAccPrivate;
+        f.offset = 0;
+        f.is_static = false;
+        dex_file->instance_fields.push_back(f);
+        f = VField{};
+        f.declaring = dex_file;
+        f.name = "mFileName";
+        f.type_descriptor = "Ljava/lang/String;";
+        f.access_flags = kAccPrivate | kAccFinal;
+        f.offset = 8;
+        f.is_static = false;
+        dex_file->instance_fields.push_back(f);
+        f = VField{};
+        f.declaring = dex_file;
+        f.name = "mInternalCookie";
+        f.type_descriptor = "Ljava/lang/Object;";
+        f.access_flags = kAccPrivate;
+        f.offset = 16;
+        f.is_static = false;
+        dex_file->instance_fields.push_back(f);
+      }
       AddMethodSkeleton(dex_file, "<init>", {}, "V", ctor);
       AddIntrinsicMethod(dex_file, "openDexFileNative",
                          {"Ljava/lang/String;", "Ljava/lang/String;", "I"}, "J", stat,

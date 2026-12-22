@@ -10,6 +10,7 @@
 #include <regex.h>
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -22,6 +23,10 @@
 #include <sys/socket.h>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#include <android/log.h>
+#define DEXVM_ZLOG(...) __android_log_print(ANDROID_LOG_INFO, "DexVmZlib", __VA_ARGS__)
+#else
+#define DEXVM_ZLOG(...) ((void)0)
 #endif
 
 namespace dexvm::nativevm {
@@ -1749,16 +1754,15 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       }
       if (result != Z_OK) return finish(set_result(static_cast<int64_t>(result)));
       zlib_states[{&owner, stream_address}] = std::move(state);
-      address_space_.WriteU64(stream_address + 0, 0);
-      address_space_.WriteU32(stream_address + 8, 0);
+      // zlib 语义：init 不清 next_in/avail_in/next_out/avail_out（调用方可能先赋值），
+      // 只重置 total_in/total_out/msg/state/data_type/adler/reserved。
       address_space_.WriteU64(stream_address + 16, 0);
-      address_space_.WriteU64(stream_address + 24, 0);
-      address_space_.WriteU32(stream_address + 32, 0);
       address_space_.WriteU64(stream_address + 40, 0);
       address_space_.WriteU64(stream_address + 48, 0);
       address_space_.WriteU64(stream_address + 56, 1);
       address_space_.WriteU32(stream_address + 88, 2);
       address_space_.WriteU64(stream_address + 96, 0);
+      address_space_.WriteU64(stream_address + 104, 0);
       return finish(set_result(0));
     }
     if (name == "deflateSetDictionary") {
@@ -1794,11 +1798,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                              ? ::inflateReset(&entry->second->stream)
                              : ::deflateReset(&entry->second->stream);
       if (result == Z_OK) {
-        address_space_.WriteU64(stream_address + 0, 0);
-        address_space_.WriteU32(stream_address + 8, 0);
         address_space_.WriteU64(stream_address + 16, 0);
-        address_space_.WriteU64(stream_address + 24, 0);
-        address_space_.WriteU32(stream_address + 32, 0);
         address_space_.WriteU64(stream_address + 40, 0);
       }
       return finish(set_result(static_cast<int64_t>(result)));
@@ -1843,16 +1843,25 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       uint64_t next_out = 0;
       uint32_t avail_in = 0;
       uint32_t avail_out = 0;
-      if (!address_space_.ReadU64(stream_address + 0, &next_in) ||
-          !address_space_.ReadU32(stream_address + 8, &avail_in) ||
-          !address_space_.ReadU64(stream_address + 24, &next_out) ||
-          !address_space_.ReadU32(stream_address + 32, &avail_out)) {
+      const bool r0 = address_space_.ReadU64(stream_address + 0, &next_in);
+      const bool r1 = address_space_.ReadU32(stream_address + 8, &avail_in);
+      const bool r2 = address_space_.ReadU64(stream_address + 24, &next_out);
+      const bool r3 = address_space_.ReadU32(stream_address + 32, &avail_out);
+      DEXVM_ZLOG("inflate enter stream=0x%llx next_in=0x%llx avail_in=%u next_out=0x%llx avail_out=%u ok=%d%d%d%d flush=%d hstate=%p za=%p zf=%p",
+                 (unsigned long long)stream_address,
+                 (unsigned long long)next_in, avail_in,
+                 (unsigned long long)next_out, avail_out,
+                 r0, r1, r2, r3, flush,
+                 state.stream.state, (void*)state.stream.zalloc,
+                 (void*)state.stream.zfree);
+      if (!r0 || !r1 || !r2 || !r3) {
         return finish(set_result(Z_STREAM_ERROR));
       }
       std::vector<uint8_t> input(avail_in == 0 ? 1 : avail_in);
       std::vector<uint8_t> output(avail_out == 0 ? 1 : avail_out);
       if (avail_in != 0 &&
           !address_space_.Read(next_in, input.data(), avail_in)) {
+        DEXVM_ZLOG("inflate input read failed 0x%llx/%u", (unsigned long long)next_in, avail_in);
         return finish(set_result(Z_STREAM_ERROR));
       }
       state.stream.next_in = input.data();
@@ -1863,6 +1872,16 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                                            : ::deflate(&state.stream, flush);
       const uint32_t consumed = avail_in - state.stream.avail_in;
       const uint32_t produced = avail_out - state.stream.avail_out;
+      DEXVM_ZLOG("inflate result=%d host incoming=%u consumed=%u produced=%u msg=%s",
+                 result, avail_in, consumed, produced,
+                 state.stream.msg != nullptr ? state.stream.msg : "-");
+      if (result == 1 && produced > 0x100000) {
+        FILE* dump = std::fopen("/data/data/com.dexvm.host/files/jg_inflate.bin", "wb");
+        if (dump != nullptr) {
+          std::fwrite(output.data(), 1, produced, dump);
+          std::fclose(dump);
+        }
+      }
       if (produced != 0 &&
           !address_space_.Write(next_out, output.data(), produced)) {
         return finish(set_result(Z_STREAM_ERROR));
