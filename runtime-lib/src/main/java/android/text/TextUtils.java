@@ -71,12 +71,51 @@ public class TextUtils {
         return sb.toString();
     }
 
+    public static int indexOf(CharSequence s, char ch) {
+        return indexOf(s, ch, 0, s == null ? 0 : s.length());
+    }
+
+    public static int indexOf(CharSequence s, char ch, int start) {
+        return indexOf(s, ch, start, s == null ? 0 : s.length());
+    }
+
     public static int indexOf(CharSequence s, char ch, int start, int end) {
         if (s == null) return -1;
         if (start < 0) start = 0;
         if (end > s.length()) end = s.length();
         for (int i = start; i < end; i++) {
             if (s.charAt(i) == ch) return i;
+        }
+        return -1;
+    }
+
+    public static int indexOf(CharSequence s, CharSequence needle) {
+        return indexOf(s, needle, 0, s == null ? 0 : s.length());
+    }
+
+    public static int indexOf(CharSequence s, CharSequence needle, int start) {
+        return indexOf(s, needle, start, s == null ? 0 : s.length());
+    }
+
+    public static int indexOf(CharSequence s, CharSequence needle, int start, int end) {
+        if (s == null || needle == null) return -1;
+        int nlen = needle.length();
+        if (nlen == 0) return start;
+        if (start < 0) start = 0;
+        if (end > s.length()) end = s.length();
+        int max = end - nlen;
+        if (max < start) return -1;
+        char first = needle.charAt(0);
+        for (int i = start; i <= max; i++) {
+            if (s.charAt(i) != first) continue;
+            boolean match = true;
+            for (int j = 1; j < nlen; j++) {
+                if (s.charAt(i + j) != needle.charAt(j)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return i;
         }
         return -1;
     }

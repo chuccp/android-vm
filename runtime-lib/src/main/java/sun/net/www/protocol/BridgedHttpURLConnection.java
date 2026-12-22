@@ -42,6 +42,11 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     private Socket socket;
     private InputStream socketIn;
     private OutputStream socketOut;
+    private OutputStream requestOut;
+    private boolean chunkedRequest;
+    private boolean deferredRequest;
+    private String pendingHead;
+    private boolean requestFinished;
     private boolean responseParsed;
     private int responseCode = -1;
     private String responseMessage = "";
@@ -124,15 +129,36 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         int port = target.getPort() != -1 ? target.getPort() : target.getDefaultPort();
         int connectTimeout = getConnectTimeout();
         int readTimeout = getReadTimeout();
+        int connTimeout = connectTimeout > 0 ? connectTimeout : 15000;
+        int readTimeoutMs = readTimeout > 0 ? readTimeout : 30000;
         Socket s;
         if ("https".equals(target.getProtocol())) {
-            SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
-            s = factory.createSocket(host, port);
+            // AOSP HttpsURLConnection 语义：使用 connection 上设置的
+            // SSLSocketFactory（如 SSLCertificateSocketFactory / TlsSniSocketFactory），
+            // 先在带 connectTimeout 的明文 Socket 上连接，再由工厂包成 SSLSocket。
+            // VM 自带桥接工厂直接走宿主 TLS 栈，避免多余明文连接。
+            SSLSocketFactory factory = getSSLSocketFactory();
+            if (factory == null) {
+                factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            }
+            if (factory instanceof javax.net.ssl.BridgedSSLSocketFactory) {
+                s = factory.createSocket(host, port);
+            } else {
+                Socket raw = new Socket();
+                try {
+                    raw.connect(new InetSocketAddress(host, port), connTimeout);
+                    raw.setSoTimeout(readTimeoutMs);
+                    s = factory.createSocket(raw, host, port, true);
+                } catch (IOException e) {
+                    closeQuietly(raw);
+                    throw e;
+                }
+            }
         } else {
             s = new Socket();
-            s.connect(new InetSocketAddress(host, port), connectTimeout > 0 ? connectTimeout : 15000);
+            s.connect(new InetSocketAddress(host, port), connTimeout);
         }
-        s.setSoTimeout(readTimeout > 0 ? readTimeout : 30000);
+        s.setSoTimeout(readTimeoutMs);
         if (s instanceof SSLSocket) {
             try {
                 ((SSLSocket) s).startHandshake();
@@ -144,45 +170,147 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         socket = s;
         socketIn = s.getInputStream();
         socketOut = s.getOutputStream();
+        requestOut = null;
+        chunkedRequest = false;
+        deferredRequest = false;
+        pendingHead = null;
+        requestFinished = false;
 
         String method = getRequestMethod();
+        if (target.getProtocol().equals("http")) {
+            android.util.Log.i("DexVmHttp", "http " + method + " " + target
+                    + " doOutput=" + doOutput);
+        }
+        boolean hasContentLength = firstHeaderValue("content-length") != null;
+        boolean hasTransferEncoding = firstHeaderValue("transfer-encoding") != null;
+        pendingHead = buildRequestHead(method, target, host);
+        if (doOutput && !hasContentLength && !hasTransferEncoding) {
+            // AOSP/OkHttp HttpURLConnection 语义：未显式指定 Content-Length/chunked
+            // 时先缓冲请求体，getResponseCode() 前统一补 Content-Length 再发送。
+            deferredRequest = true;
+            requestOut = new java.io.ByteArrayOutputStream();
+            return;
+        }
+        if (hasTransferEncoding) {
+            String te = firstHeaderValue("transfer-encoding");
+            chunkedRequest = te != null && te.toLowerCase(Locale.ROOT).contains("chunked");
+        }
+        StringBuilder head = new StringBuilder(pendingHead);
+        if (chunkedRequest) head.append("Transfer-Encoding: chunked\r\n");
+        head.append("\r\n");
+        socketOut.write(head.toString().getBytes("ISO-8859-1"));
+        socketOut.flush();
+        if (doOutput) {
+            requestOut = chunkedRequest ? new ChunkedOutputStream(socketOut) : socketOut;
+        } else {
+            requestOut = socketOut;
+        }
+        // 响应不在 connect 阶段读取：POST 需要调用方先通过 getOutputStream()
+        // 写请求体，再调用 getResponseCode()/getInputStream() 触发响应解析。
+        // 旧实现 connect 即 parseResponseHead()，POST 时服务端在等 body、客户端
+        // 在等响应头，直至 readTimeout（anet amdc 策略请求 20s 超时的根因）。
+    }
+
+    private String buildRequestHead(String method, URL target, String host) {
         String file = target.getFile();
         if (file == null || file.isEmpty()) file = "/";
         StringBuilder head = new StringBuilder();
         head.append(method).append(' ').append(file).append(" HTTP/1.1\r\n");
-        head.append("Host: ").append(host);
-        if (target.getPort() != -1) head.append(':').append(target.getPort());
-        head.append("\r\n");
+        String explicitHost = firstHeaderValue("host");
+        head.append("Host: ").append(explicitHost != null ? explicitHost
+                : (target.getPort() != -1 ? host + ":" + target.getPort() : host)).append("\r\n");
         head.append("Connection: close\r\n");
-        head.append("Accept-Encoding: identity\r\n");
-        head.append("User-Agent: dexvm/1.0\r\n");
+        if (firstHeaderValue("accept-encoding") == null) {
+            head.append("Accept-Encoding: identity\r\n");
+        }
+        if (firstHeaderValue("user-agent") == null) {
+            head.append("User-Agent: dexvm/1.0\r\n");
+        }
+        if (doOutput && firstHeaderValue("content-type") == null
+                && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
+            // Android HttpURLConnection：doOutput 且未显式设置时默认表单类型
+            head.append("Content-Type: application/x-www-form-urlencoded\r\n");
+        }
         for (Map.Entry<String, List<String>> entry : requestHeaders.entrySet()) {
-            if ("host".equalsIgnoreCase(entry.getKey())
-                    || "connection".equalsIgnoreCase(entry.getKey())) {
-                continue;  // 由实现掌控的连接头
+            String lower = entry.getKey().toLowerCase(Locale.ROOT);
+            if ("host".equals(lower) || "connection".equals(lower)) {
+                continue;
             }
             for (String value : entry.getValue()) {
                 head.append(entry.getKey()).append(": ").append(value).append("\r\n");
             }
         }
-        head.append("\r\n");
-        socketOut.write(head.toString().getBytes("ISO-8859-1"));
-        socketOut.flush();
+        return head.toString();
+    }
 
-        parseResponseHead();
-
-        if (followRedirects && isRedirect(responseCode) && redirects < 5) {
-            String location = header("Location");
-            if (location != null && !location.isEmpty()) {
-                URL next = new URL(target, location);
-                disconnectSocket();
-                responseCode = -1;
-                responseMessage = "";
-                responseHeaders.clear();
-                bodyStream = null;
-                responseParsed = false;
-                doConnect(next, redirects + 1);
+    private String firstHeaderValue(String lowerName) {
+        for (Map.Entry<String, List<String>> entry : requestHeaders.entrySet()) {
+            if (entry.getKey().toLowerCase(Locale.ROOT).equals(lowerName)) {
+                List<String> values = entry.getValue();
+                return values.isEmpty() ? null : values.get(0);
             }
+        }
+        return null;
+    }
+
+    private void finishRequest() throws IOException {
+        if (requestFinished) return;
+        requestFinished = true;
+        OutputStream out = requestOut;
+        if (deferredRequest && out instanceof java.io.ByteArrayOutputStream) {
+            byte[] body = ((java.io.ByteArrayOutputStream) out).toByteArray();
+            StringBuilder head = new StringBuilder(pendingHead);
+            head.append("Content-Length: ").append(body.length).append("\r\n\r\n");
+            socketOut.write(head.toString().getBytes("ISO-8859-1"));
+            if (body.length > 0) socketOut.write(body);
+            socketOut.flush();
+            if (url.getProtocol().equals("http")) {
+                android.util.Log.i("DexVmHttp", "req " + url + " len=" + body.length
+                        + " body=[" + new String(body, "UTF-8") + "]");
+            }
+            return;
+        }
+        if (out instanceof ChunkedOutputStream) {
+            ChunkedOutputStream cos = (ChunkedOutputStream) out;
+            cos.finish();
+            if (url.getProtocol().equals("http")) {
+                android.util.Log.i("DexVmHttp", "req " + url + " hdrs=" + requestHeaders
+                        + " body=[" + cos.dbg.toString("UTF-8") + "]");
+            }
+        } else if (out != null) {
+            out.flush();
+        }
+    }
+
+    private void parseResponseOnce() throws IOException {
+        connect();
+        if (responseParsed) return;
+        finishRequest();
+        parseResponseHead();
+        int redirects = 0;
+        while (followRedirects && isRedirect(responseCode) && redirects < 5) {
+            String location = header("location");
+            if (location == null || location.isEmpty()) break;
+            URL next = new URL(url, location);
+            closeQuietly(socket);
+            socket = null;
+            socketIn = null;
+            socketOut = null;
+            requestOut = null;
+            deferredRequest = false;
+            pendingHead = null;
+            requestFinished = false;
+            responseCode = -1;
+            responseMessage = "";
+            responseHeaders.clear();
+            headerKeyOrder.clear();
+            headerValueOrder.clear();
+            bodyStream = null;
+            responseParsed = false;
+            doConnect(next, redirects + 1);
+            finishRequest();
+            parseResponseHead();
+            redirects++;
         }
     }
 
@@ -228,6 +356,45 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         }
         responseParsed = true;
         bodyStream = createBodyStream();
+        // AOSP/OkHttp 透明 gzip 语义：Content-Encoding: gzip 时在 getInputStream
+        // 之前解压，并移除 Content-Encoding/Content-Length（OkHttp BridgeInterceptor
+        // 同款），避免调用方读到压缩头后再次包裹 GZIPInputStream。
+        String ceHeader = header("Content-Encoding");
+        if (ceHeader != null && ceHeader.toLowerCase(Locale.ROOT).contains("gzip")) {
+            try {
+                java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(bodyStream);
+                java.io.ByteArrayOutputStream plain = new java.io.ByteArrayOutputStream(16 * 1024);
+                byte[] gbuf = new byte[8192];
+                int gn;
+                while ((gn = gz.read(gbuf, 0, gbuf.length)) >= 0) {
+                    if (gn > 0) plain.write(gbuf, 0, gn);
+                }
+                bodyStream = new java.io.ByteArrayInputStream(plain.toByteArray());
+                responseHeaders.remove("content-encoding");
+                responseHeaders.remove("content-length");
+            } catch (IOException ignored) {
+                // 非合法 gzip 体保持原始字节。
+            }
+        }
+        if (url.getProtocol().equals("http")) {
+            String preview = "";
+            if (bodyStream instanceof java.io.ByteArrayInputStream) {
+                java.io.ByteArrayInputStream bin = (java.io.ByteArrayInputStream) bodyStream;
+                byte[] all = new byte[bin.available()];
+                int got = bin.read(all, 0, all.length);
+                bin.reset();
+                try {
+                    preview = new String(all, 0, Math.min(Math.max(got, 0), 900), "UTF-8");
+                } catch (Throwable ignored) {
+                }
+            }
+            android.util.Log.i("DexVmHttp", "rsp " + url + " code=" + responseCode
+                    + " len=" + header("content-length") + " te=" + header("transfer-encoding")
+                    + " ce=" + header("content-encoding") + " am=" + header("x-am-code")
+                    + " signLen=" + (header("x-am-sign") == null ? -1 : header("x-am-sign").length())
+                    + " hdrs=" + responseHeaders
+                    + " body=[" + preview + "]");
+        }
     }
 
     private final List<String> headerKeyOrder = new ArrayList<>();
@@ -297,8 +464,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     }
 
     private void ensureResponse() throws IOException {
-        connect();
-        if (!responseParsed) throw new IOException("no response");
+        parseResponseOnce();
     }
 
     @Override
@@ -347,13 +513,21 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         }
     }
 
+    /**
+     * AOSP/OkHttp 透明 gzip 语义：Content-Encoding: gzip 时 getInputStream()
+     * 返回解压后的字节流（调用方按明文 JSON/文本解析，不感知传输压缩）。
+     */
+    private InputStream decodedBodyStream() {
+        return bodyStream;
+    }
+
     @Override
     public InputStream getInputStream() throws IOException {
         ensureResponse();
         if (responseCode >= 400) {
             throw new IOException("Server returned HTTP " + responseCode);
         }
-        return bodyStream;
+        return decodedBodyStream();
     }
 
     @Override
@@ -363,13 +537,17 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         } catch (IOException e) {
             return null;
         }
-        return responseCode >= 400 ? bodyStream : null;
+        return responseCode >= 400 ? decodedBodyStream() : null;
     }
 
     @Override
     public OutputStream getOutputStream() throws IOException {
+        if (!doOutput) {
+            throw new java.net.ProtocolException(
+                    "cannot write to a URLConnection if doOutput=false - call setDoOutput(true)");
+        }
         if (!connected) connect();
-        return socketOut;
+        return requestOut != null ? requestOut : socketOut;
     }
 
     @Override
@@ -382,6 +560,8 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         socket = null;
         socketIn = null;
         socketOut = null;
+        requestOut = null;
+        requestFinished = false;
     }
 
     private static void closeQuietly(Socket s) {
@@ -514,6 +694,57 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                 }
             }
             return n;
+        }
+    }
+
+    private static final class ChunkedOutputStream extends OutputStream {
+        private final OutputStream out;
+        private boolean finished;
+        final java.io.ByteArrayOutputStream dbg = new java.io.ByteArrayOutputStream();
+
+        ChunkedOutputStream(OutputStream out) {
+            this.out = out;
+        }
+
+        private void writeChunk(byte[] b, int off, int len) throws IOException {
+            if (len <= 0) return;
+            out.write(Integer.toHexString(len).getBytes("ISO-8859-1"));
+            out.write('\r');
+            out.write('\n');
+            out.write(b, off, len);
+            out.write('\r');
+            out.write('\n');
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[] { (byte) b }, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (finished) throw new IOException("stream closed");
+            dbg.write(b, off, len);
+            writeChunk(b, off, len);
+        }
+
+        void finish() throws IOException {
+            if (finished) return;
+            finished = true;
+            out.write("0\r\n\r\n".getBytes("ISO-8859-1"));
+            out.flush();
+        }
+
+        @Override
+        public void flush() throws IOException {
+            out.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            // HttpURLConnection 语义：关闭请求体流只表示请求体写完，不关闭底层
+            // 连接（后续还要读响应）；底层 socket 由 disconnect() 关闭。
+            finish();
         }
     }
 }

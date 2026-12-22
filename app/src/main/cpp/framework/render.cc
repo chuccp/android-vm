@@ -1463,7 +1463,34 @@ Value SVOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
       max_h = std::max(max_h, ViewI(child, "mMeasuredHeight") + lp.mt + lp.mb);
     }
   }
-  SetMeasured(state, self, ResolveSize(max_w + pad_w, wspec), ResolveSize(max_h + pad_h, hspec));
+  const int32_t measured_w = ResolveSize(max_w + pad_w, wspec);
+  const int32_t measured_h = ResolveSize(max_h + pad_h, hspec);
+  SetMeasured(state, self, measured_w, measured_h);
+  // AOSP ScrollView.onMeasure 的 fillViewport 第二遍：内容矮于视口时，把唯一
+  // 子项高度按「视口高度 - padding - 子项 margin」EXACTLY 重测。子项里的
+  // layout_weight / 底部对齐区域据此拿到整屏剩余空间（淘宝登录页底部
+  // 「数字身份登录」区域高度为 0 即缺这一步）。
+  if (ViewI(self, "mFillViewport") != 0 &&
+      GetSpecMode(hspec) != kUnspecified && children != nullptr) {
+    for (int32_t i = 0; i < children->length; i++) {
+      ObjHeader* ref = GetArrRef(children, i);
+      if (ref == nullptr) continue;
+      VObject* child = reinterpret_cast<VObject*>(ref);
+      if (ViewI(child, "mVisibility") == 8) continue;
+      ChildLp lp = ReadChildLp(child);
+      const int32_t desired_h = measured_h - pad_h - lp.mt - lp.mb;
+      if (desired_h > 0 && ViewI(child, "mMeasuredHeight") < desired_h) {
+        Value remeasure[2] = {};
+        remeasure[0].i = ChildMeasureSpecFull(wspec, pad_w, lp.ml, lp.mr, 0, lp.width);
+        remeasure[1].i = MakeMeasureSpec(desired_h, kExactly);
+        if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", remeasure, 2, nullptr)) {
+          *ok = false;
+          return Value{};
+        }
+      }
+      break;  // AOSP ScrollView 只处理 getChildAt(0)
+    }
+  }
   return Value{};
 }
 

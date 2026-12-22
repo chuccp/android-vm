@@ -117,10 +117,10 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
   std::string process_suffix;
   bool current_process_path = false;
   if (path.rfind("/proc/self/", 0) == 0) {
-    process_suffix = path.substr(std::string("/proc/self/").size());
+    process_suffix = path.substr(std::string("/proc/self").size());
     current_process_path = true;
   } else if (path.rfind("/proc/thread-self/", 0) == 0) {
-    process_suffix = path.substr(std::string("/proc/thread-self/").size());
+    process_suffix = path.substr(std::string("/proc/thread-self").size());
     current_process_path = true;
   } else if (path.rfind("/proc/", 0) == 0) {
     const size_t pid_end = path.find('/', 6);
@@ -163,6 +163,10 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
     }
     if (process_suffix == "/attr/current") {
       return ReadHostFile("/proc/self/attr/current", bytes);
+    }
+    if (process_suffix == "/wchan") {
+      *bytes = "0\n";
+      return true;
     }
     if (process_suffix.rfind("/task/", 0) == 0) {
       const size_t tid_start = std::string("/task/").size();

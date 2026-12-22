@@ -614,6 +614,10 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
     *bytes = "0\n";
     return true;
   }
+  if (suffix == "wchan") {
+    *bytes = "0\n";
+    return true;
+  }
   if (suffix.rfind("task/", 0) == 0 && suffix.size() >= 5 &&
       suffix.compare(suffix.size() - 5, 5, "/comm") == 0) {
     const size_t tid_start = 5;

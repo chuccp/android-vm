@@ -1,5 +1,9 @@
 package java.util;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.Serializable;
 
 public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
@@ -21,11 +25,11 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         }
     }
 
-    private Node<K, V>[] table;
-    private Node<K, V> head;
-    private Node<K, V> tail;
-    private int size;
-    private int threshold;
+    private transient Node<K, V>[] table;
+    private transient Node<K, V> head;
+    private transient Node<K, V> tail;
+    private transient int size;
+    private transient int threshold;
     private float loadFactor;
 
     public HashMap() {
@@ -489,6 +493,44 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
             V value = getValue();
             return (key == null ? 0 : key.hashCode()) ^
                 (value == null ? 0 : value.hashCode());
+        }
+    }
+
+    /** AOSP HashMap 串行化：defaultWriteObject + 桶容量 + size + 逐项键值。 */
+    private void writeObject(ObjectOutputStream s) throws IOException {
+        s.defaultWriteObject();
+        s.writeInt(table == null ? 0 : table.length);
+        s.writeInt(size);
+        for (Node<K, V> node = head; node != null; node = node.after) {
+            s.writeObject(node.key);
+            s.writeObject(node.value);
+        }
+    }
+
+    private void readObject(ObjectInputStream s)
+            throws IOException, ClassNotFoundException {
+        s.defaultReadObject();
+        int buckets = s.readInt();
+        int mappings = s.readInt();
+        if (mappings < 0) {
+            throw new InvalidObjectException("Invalid size: " + mappings);
+        }
+        if (loadFactor <= 0 || Float.isNaN(loadFactor)) {
+            loadFactor = DEFAULT_LOAD_FACTOR;
+        }
+        int needed = (int) (mappings / loadFactor) + 1;
+        int cap = Math.max(buckets > 0 ? buckets : DEFAULT_CAPACITY, needed);
+        if (cap > (1 << 30)) cap = 1 << 30;
+        cap = tableSizeFor(cap);
+        table = newNodeArray(cap);
+        threshold = (int) (cap * loadFactor);
+        if (threshold < 1) threshold = 1;
+        for (int i = 0; i < mappings; i++) {
+            @SuppressWarnings("unchecked")
+            K key = (K) s.readObject();
+            @SuppressWarnings("unchecked")
+            V value = (V) s.readObject();
+            put(key, value);
         }
     }
 

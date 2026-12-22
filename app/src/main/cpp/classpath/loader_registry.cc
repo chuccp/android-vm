@@ -5,6 +5,8 @@
 // 经 DEXVM_SESSION_IO 编译宏由 core/builtins.cc 引用（见 ReadDexPathBytes）。
 #include "classpath/loader_registry.h"
 
+#include <android/log.h>
+
 #include "apk_resources/session.h"
 #include "core/framework_api/misc.h"
 
@@ -20,8 +22,16 @@ bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>
   std::string err;
   auto s = apk::Session::Open(host_path, &err);
   if (s == nullptr) {
+    if (path.find("sgmain") != std::string::npos || path.find("SGLib") != std::string::npos) {
+      __android_log_print(ANDROID_LOG_INFO, "DexVmLoader", "open FAIL path=%s host=%s err=%s",
+                          path.c_str(), host_path.c_str(), err.c_str());
+    }
     if (error != nullptr) *error = err;
     return false;
+  }
+  if (path.find("sgmain") != std::string::npos || path.find("SGLib") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "DexVmLoader", "open OK path=%s host=%s dex=%zu",
+                        path.c_str(), host_path.c_str(), s->dex_blobs().size());
   }
   for (const apk::DexBlob& blob : s->dex_blobs()) out->push_back(blob.bytes);
   return !out->empty();

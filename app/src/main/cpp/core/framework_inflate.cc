@@ -1894,16 +1894,45 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           }
         } else if (name == "textColor") {
           int32_t color = 0;
+          dexvm::runtime::VirtualCallPolicy policy;
+          policy.throw_on_null = false;
+          policy.missing_method =
+              dexvm::runtime::VirtualCallFailure::kReturnFalse;
           if (ResolveColorValue(ctx, attr, &color)) {
             Value args[1];
             args[0].i = color;
-            dexvm::runtime::VirtualCallPolicy policy;
-            policy.throw_on_null = false;
-            policy.missing_method =
-                dexvm::runtime::VirtualCallFailure::kReturnFalse;
             dexvm::runtime::InvokeVirtualByName(
                 ctx.state, view, "setTextColor", {"I"}, "V", args, 1, nullptr,
                 policy);
+          } else if (attr.value_type == kValueReference ||
+                     attr.value_type == kValueDynamicReference) {
+            // AOSP TextView 构造器：textColor 引用走 Resources.getColorStateList，
+            // 再 setTextColor(ColorStateList) 按状态取色。selector 无法按单色值
+            // 解析（ResolveColorValue 落空）时此前直接忽略 → 文字回落到默认黑，
+            // 例如禁用态白字的按钮。
+            Value res_out{};
+            if (dexvm::runtime::InvokeVirtualByName(
+                    ctx.state, view, "getResources", {},
+                    "Landroid/content/res/Resources;", nullptr, 0, &res_out,
+                    policy) && res_out.ref != nullptr) {
+              Value csl_args[1] = {};
+              csl_args[0].i = static_cast<int32_t>(attr.value_data);
+              Value csl_out{};
+              if (dexvm::runtime::InvokeVirtualByName(
+                      ctx.state,
+                      reinterpret_cast<VObject*>(res_out.ref),
+                      "getColorStateList", {"I"},
+                      "Landroid/content/res/ColorStateList;", csl_args, 1,
+                      &csl_out, policy) && csl_out.ref != nullptr) {
+                Value set_arg{};
+                set_arg.ref = csl_out.ref;
+                dexvm::runtime::InvokeVirtualByName(
+                    ctx.state, view, "setTextColor",
+                    {"Landroid/content/res/ColorStateList;"}, "V", &set_arg, 1,
+                    nullptr, policy);
+              }
+            }
+            ctx.state.ClearException();
           }
         } else if (name == "hint") {
           std::string s;
@@ -2165,6 +2194,11 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else if (name == "orientation") {
           int32_t orent = ResolveIntValue(ctx, attr, 1);
           SetIntFieldByName(view, "mOrientation", orent);
+        } else if (name == "fillViewport") {
+          // AOSP ScrollView 构造器解析 android:fillViewport：内容不足视口时
+          // 把子项高度拉伸到视口高度（weight / 底部对齐区域据此分配整屏空间）。
+          SetIntFieldByName(view, "mFillViewport",
+                            ResolveIntValue(ctx, attr, 0) != 0 ? 1 : 0);
         } else if (name == "weightSum") {
           float weight_sum = 0.0f;
           if (ResolveFloatValue(ctx, attr, &weight_sum)) {

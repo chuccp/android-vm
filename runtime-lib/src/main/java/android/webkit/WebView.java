@@ -70,7 +70,20 @@ public class WebView extends FrameLayout {
     }
 
     private String mUrl;
+    private String mCurrentUrl;
+    private String mData;
+    private String mBaseUrl;
+    private String mTitle;
+    private int mProgress = 100;
     private boolean mDestroyed;
+    private int mScriptSeq;
+    private String mScript;
+
+    private void queueJavascript(String script) {
+        if (script == null) return;
+        mScript = script;
+        mScriptSeq++;
+    }
 
     private void checkNotDestroyed() {
         if (mDestroyed) {
@@ -80,36 +93,57 @@ public class WebView extends FrameLayout {
 
     public void loadUrl(String url) {
         checkNotDestroyed();
+        if (url != null) {
+            String trimmed = url.trim();
+            if (trimmed.startsWith("javascript:")) {
+                // AOSP WebView: javascript: URL 在当前页面执行脚本，不改变 getUrl/历史。
+                queueJavascript(trimmed.substring("javascript:".length()));
+                return;
+            }
+        }
         mUrl = url;
+        mCurrentUrl = url;
+        mData = null;
+        mBaseUrl = null;
     }
 
     public void loadData(String data, String mimeType, String encoding) {
         checkNotDestroyed();
+        mData = data;
+        mBaseUrl = null;
         mUrl = data;
+        mCurrentUrl = data == null ? "about:blank" : "data:text/html;charset=" + encoding;
     }
 
     public void loadDataWithBaseURL(String baseUrl, String data, String mimeType,
                                     String encoding, String historyUrl) {
         checkNotDestroyed();
+        mData = data;
+        mBaseUrl = baseUrl;
         mUrl = data;
+        mCurrentUrl = baseUrl == null || baseUrl.isEmpty() ? "about:blank" : baseUrl;
     }
 
     public String getUrl() {
-        return mUrl;
+        return mCurrentUrl != null ? mCurrentUrl : mUrl;
     }
 
     public String getOriginalUrl() {
-        return mUrl;
+        return getUrl();
     }
 
     public void postUrl(String url, byte[] postData) {
         checkNotDestroyed();
         mUrl = url;
+        mCurrentUrl = url;
+        mData = null;
+        mBaseUrl = null;
     }
 
-    /** AOSP WebView.evaluateJavascript：无内核 JS 引擎时回传 JSON "null"，保证回调契约不断。 */
+    /** AOSP WebView.evaluateJavascript：脚本下发宿主 WebView 内核执行并保持回调契约。 */
     public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
         checkNotDestroyed();
+        queueJavascript(script);
         if (resultCallback != null) resultCallback.onReceiveValue("null");
     }
 
@@ -122,11 +156,83 @@ public class WebView extends FrameLayout {
     }
 
     public String getTitle() {
-        return null;
+        return mTitle;
     }
 
     public int getProgress() {
-        return 100;
+        return mProgress;
+    }
+
+    /**
+     * 宿主 WebView 内核生命周期回调回灌（同 Android WebView 主线程语义）。
+     * type: 1=onPageStarted 2=onPageFinished 3=onReceivedTitle
+     *       4=onProgressChanged 5=onReceivedError。
+     */
+    public void dispatchHostWebViewEvent(int type, String url, String extra,
+                                         String extra2, int progress) {
+        switch (type) {
+            case 1:
+                if (url != null && !url.isEmpty()) mCurrentUrl = url;
+                mProgress = 0;
+                if (mWebViewClient != null) {
+                    mWebViewClient.onPageStarted(this, url == null ? "" : url, null);
+                }
+                break;
+            case 2:
+                if (url != null && !url.isEmpty()) mCurrentUrl = url;
+                mProgress = 100;
+                if (mWebViewClient != null) {
+                    mWebViewClient.onPageFinished(this, url == null ? "" : url);
+                }
+                break;
+            case 3:
+                mTitle = extra == null ? "" : extra;
+                if (mWebChromeClient != null) {
+                    mWebChromeClient.onReceivedTitle(this, mTitle);
+                }
+                break;
+            case 4:
+                mProgress = progress;
+                if (mWebChromeClient != null) {
+                    mWebChromeClient.onProgressChanged(this, progress);
+                }
+                break;
+            case 5:
+                if (mWebViewClient != null) {
+                    mWebViewClient.onReceivedError(this, progress,
+                            extra == null ? "" : extra, url == null ? "" : url);
+                }
+                break;
+            case 6: {
+                JsPromptResult result = new JsPromptResult(progress);
+                boolean handled = mWebChromeClient != null
+                        && mWebChromeClient.onJsPrompt(this,
+                                url == null ? "" : url, extra == null ? "" : extra,
+                                extra2 == null ? "" : extra2, result);
+                if (!handled) result.cancel();
+                break;
+            }
+            case 7: {
+                JsResult result = new JsResult(progress);
+                boolean handled = mWebChromeClient != null
+                        && mWebChromeClient.onJsAlert(this,
+                                url == null ? "" : url, extra == null ? "" : extra,
+                                result);
+                if (!handled) result.cancel();
+                break;
+            }
+            case 8: {
+                JsResult result = new JsResult(progress);
+                boolean handled = mWebChromeClient != null
+                        && mWebChromeClient.onJsConfirm(this,
+                                url == null ? "" : url, extra == null ? "" : extra,
+                                result);
+                if (!handled) result.cancel();
+                break;
+            }
+            default:
+                break;
+        }
     }
 
     public android.graphics.Bitmap getFavicon() {

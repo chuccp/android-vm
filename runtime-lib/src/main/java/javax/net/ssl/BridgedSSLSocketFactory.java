@@ -63,6 +63,24 @@ public class BridgedSSLSocketFactory extends SSLSocketFactory {
         return socket;
     }
 
+    /**
+     * 创建一个延迟建立 TLS 的 SSLSocket（AOSP SSLCertificateSocketFactory
+     * createSocket(InetAddress, port) 语义）：调用方随后可用 setHostname
+     * 指定真实主机名，首次 startHandshake/IO 时才由宿主 TLS 桥连接。
+     */
+    public static Socket createDeferredSocket(InetAddress address, int port, int timeoutMs) {
+        BridgedSSLSocket socket = new BridgedSSLSocket();
+        socket.prepareDeferredConnect(address, port, timeoutMs);
+        return socket;
+    }
+
+    /** 为延迟连接的桥接 SSLSocket 设置 SNI/主机名校验主机名。 */
+    public static void setDeferredHostname(Socket socket, String hostname) {
+        if (socket instanceof BridgedSSLSocket) {
+            ((BridgedSSLSocket) socket).setDeferredHostname(hostname);
+        }
+    }
+
     @Override
     public String[] getDefaultCipherSuites() {
         return BridgedSSLSocket.defaultCipherSuites();

@@ -945,7 +945,7 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
 //   getCacheDir()              = <root>/cache
 //   getCodeCacheDir()          = <root>/code_cache
 //   getNoBackupFilesDir()      = <root>/no_backup
-//   getDir(name, mode)         = <root>/<name>
+//   getDir(name, mode)         = <root>/app_<name>
 //   getDatabasePath(name)      = <root>/databases/<name>（绝对名直用）
 //   getSharedPreferencesPath() = <root>/shared_prefs/<name>.xml
 // 目录创建语义（AOSP ensurePrivateDirExists）：取用即建（含缺失父目录）；
@@ -1556,7 +1556,7 @@ Value CtxGetNoBackupFilesDir(VMState& state, VObject* self, const Value* args, s
   return CtxDirFace(state, "no_backup", true, ok);
 }
 
-// AOSP getDir(name, mode)：<root>/<name> 取用即建（mode 忽略 = MODE_PRIVATE）
+// AOSP getDir(name, mode)：<root>/app_<name> 取用即建（mode 忽略 = MODE_PRIVATE）
 Value CtxGetDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   std::string name = n >= 1 ? Mutf8Arg(args[0]) : std::string();
@@ -1564,7 +1564,7 @@ Value CtxGetDir(VMState& state, VObject* self, const Value* args, size_t n, bool
     *ok = false;
     return Value{};
   }
-  return CtxDirFace(state, name, true, ok);
+  return CtxDirFace(state, "app_" + name, true, ok);
 }
 
 // AOSP getDatabasePath(name)：相对名落 <root>/databases/（databases 目录取用即建）；

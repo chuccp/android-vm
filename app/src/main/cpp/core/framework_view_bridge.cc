@@ -492,6 +492,41 @@ std::string InjectGuestObjectText(VMState *vm_state, uint32_t object_id,
          " text-len=" + std::to_string(text.size());
 }
 
+std::string InjectGuestWebViewEvent(VMState *vm_state, uint32_t object_id,
+                                    int32_t type, const std::string &url,
+                                    const std::string &extra,
+                                    const std::string &extra2, int32_t progress) {
+  if (vm_state == nullptr) {
+    return "channel-ok objectId=" + std::to_string(object_id) +
+           " guest-session=absent";
+  }
+  VObject *target = FindLiveViewByObjectId(*vm_state, object_id);
+  if (target == nullptr)
+    return "no-view objectId=" + std::to_string(object_id);
+  VString *url_s = vm_state->linker->AllocString(Utf8ToUtf16Local(url));
+  VString *extra_s = vm_state->linker->AllocString(Utf8ToUtf16Local(extra));
+  VString *extra2_s = vm_state->linker->AllocString(Utf8ToUtf16Local(extra2));
+  if (url_s == nullptr || extra_s == nullptr || extra2_s == nullptr)
+    return "alloc-error objectId=" + std::to_string(object_id);
+  Value args[5]{};
+  args[0].i = type;
+  args[1].ref = reinterpret_cast<ObjHeader *>(url_s);
+  args[2].ref = reinterpret_cast<ObjHeader *>(extra_s);
+  args[3].ref = reinterpret_cast<ObjHeader *>(extra2_s);
+  args[4].i = progress;
+  const bool ok = CallVirtual(
+      *vm_state, target, "dispatchHostWebViewEvent",
+      {"I", "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;", "I"},
+      "V", args, 5, nullptr);
+  if (!ok) {
+    if (vm_state->HasPendingException()) vm_state->ClearException();
+    return "dispatch-error objectId=" + std::to_string(object_id) +
+           " type=" + std::to_string(type);
+  }
+  return "dispatched objectId=" + std::to_string(object_id) +
+         " type=" + std::to_string(type);
+}
+
 std::string InjectGuestObjectSeek(VMState *vm_state, uint32_t object_id,
                                   int32_t progress, int32_t phase) {
   if (vm_state == nullptr) {

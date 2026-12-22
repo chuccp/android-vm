@@ -362,7 +362,10 @@ final class SceneReader {
             }
             if (key == SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET
                     || key == SceneSemantics.PROPERTY_KEY_OVERLAY_TOKEN
-                    || key == SceneSemantics.PROPERTY_KEY_HINT_COLOR) {
+                    || key == SceneSemantics.PROPERTY_KEY_HINT_COLOR
+                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SETTINGS
+                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_TEXT_ZOOM
+                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ) {
                 if (type != SceneSemantics.PROPERTY_TYPE_U32) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }
@@ -375,7 +378,9 @@ final class SceneReader {
                 node.typedProperties.put(key,
                         new SceneTypedProperty(key, type, payload));
             } else if (key == SceneSemantics.PROPERTY_KEY_HINT_TEXT
-                    || key == SceneSemantics.PROPERTY_KEY_CUSTOM_FONT) {
+                    || key == SceneSemantics.PROPERTY_KEY_CUSTOM_FONT
+                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_USER_AGENT
+                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT) {
                 if (type != SceneSemantics.PROPERTY_TYPE_STRING_UTF8) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }

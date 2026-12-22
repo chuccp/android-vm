@@ -45,5 +45,30 @@ public final class Sun extends Provider {
                 "sun.security.provider.RSAKeyFactorySpi", null, null));
         putService(new Service(this, "Cipher", "RSA",
                 "sun.security.provider.RSACipherSpi", null, null));
+        // PBKDF2 密钥派生（淘宝安全 SDK 会话密钥派生）
+        putService(new Service(this, "SecretKeyFactory", "PBKDF2WithHmacSHA1",
+                "sun.security.provider.PBKDF2KeyFactorySpi", null, null));
+        putService(new Service(this, "SecretKeyFactory", "PBKDF2WithHmacSHA256",
+                "sun.security.provider.PBKDF2KeyFactorySpi$HmacSHA256", null, null));
+        // 3DES（DESede/ECB/NoPadding 等）
+        putService(new Service(this, "Cipher", "DESede",
+                "sun.security.provider.DESedeCipherSpi", Arrays.asList("TripleDES"), null));
+        // X.509 证书工厂（CertificateFactory.getInstance("X.509"/"X509")）
+        putService(new Service(this, "CertificateFactory", "X.509",
+                "sun.security.provider.X509CertificateFactorySpi",
+                Arrays.asList("X509"), null));
+        // RSA PKCS#1 v1.5 签名（JarVerifier/APK 签名校验通用语义）
+        putService(new Service(this, "Signature", "SHA256withRSA",
+                "sun.security.provider.RSASignatureSpi$SHA256withRSA",
+                Arrays.asList("SHA256withRSAEncryption", "OID.1.2.840.113549.1.1.11",
+                        "1.2.840.113549.1.1.11"), null));
+        putService(new Service(this, "Signature", "SHA1withRSA",
+                "sun.security.provider.RSASignatureSpi$SHA1withRSA",
+                Arrays.asList("SHAwithRSA", "SHA1withRSAEncryption",
+                        "OID.1.2.840.113549.1.1.5", "1.2.840.113549.1.1.5"), null));
+        putService(new Service(this, "Signature", "MD5withRSA",
+                "sun.security.provider.RSASignatureSpi$MD5withRSA",
+                Arrays.asList("MD5withRSAEncryption", "OID.1.2.840.113549.1.1.4",
+                        "1.2.840.113549.1.1.4"), null));
     }
 }

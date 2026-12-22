@@ -1607,7 +1607,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // 仅 WebView 才把 mUrl 当作内容下发；ImageView 家族（如 DraweeView）也可能
         // 有同名 mUrl 字段保存图片 URL，不能误判成文本节点。
         if (IsWebViewInstance(view)) {
-          if (VString* web = AsGuestString(ViewRef(view, "mUrl"))) {
+          VString* web = AsGuestString(ViewRef(view, "mData"));
+          if (web == nullptr) web = AsGuestString(ViewRef(view, "mUrl"));
+          if (web != nullptr) {
             add(kPropText, PropValue::String(Utf16ToUtf8(web->chars(), web->length)));
           }
         }
@@ -1695,6 +1697,36 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Int(dexvm::runtime::GetViewBackgroundTint(state, view)));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
         add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
+        add(kPropIsWebView, PropValue::Bool(IsWebViewInstance(view)));
+        if (IsWebViewInstance(view)) {
+          VObject* web_settings =
+              reinterpret_cast<VObject*>(ViewRef(view, "mSettings"));
+          if (web_settings != nullptr) {
+            int32_t flags = 0;
+            if (ViewI(web_settings, "mJavaScriptEnabled") != 0) flags |= 1;
+            if (ViewI(web_settings, "mDomStorageEnabled") != 0) flags |= 2;
+            if (ViewI(web_settings, "mUseWideViewPort") != 0) flags |= 4;
+            if (ViewI(web_settings, "mLoadWithOverviewMode") != 0) flags |= 8;
+            if (ViewI(web_settings, "mSupportZoom") != 0) flags |= 16;
+            if (ViewI(web_settings, "mLoadsImagesAutomatically") != 0) flags |= 32;
+            if (ViewI(web_settings, "mMediaPlaybackRequiresUserGesture") != 0) flags |= 64;
+            add(kPropWebViewSettings, PropValue::Int(flags));
+            int32_t zoom = ViewI(web_settings, "mTextZoom");
+            add(kPropWebViewTextZoom, PropValue::Int(zoom > 0 ? zoom : 100));
+            ObjHeader* ua = ViewRef(web_settings, "mUserAgent");
+            if (ua != nullptr) {
+              add(kPropWebViewUserAgent, PropValue::String(TextToString(state, ua)));
+            }
+          } else {
+            add(kPropWebViewSettings, PropValue::Int(32));
+            add(kPropWebViewTextZoom, PropValue::Int(100));
+          }
+          add(kPropWebViewScriptSeq, PropValue::Int(ViewI(view, "mScriptSeq")));
+          ObjHeader* script_ref = ViewRef(view, "mScript");
+          if (script_ref != nullptr) {
+            add(kPropWebViewScript, PropValue::String(TextToString(state, script_ref)));
+          }
+        }
         ObjHeader* bg_drawable = nullptr;
         if (cinfo.off_background >= 0 && !cinfo.background_overridden) {
           bg_drawable = GetRefField(view, static_cast<uint32_t>(cinfo.off_background));

@@ -15,4 +15,15 @@ public class WebViewClient {
 
     public void onLoadResource(WebView view, String url) {
     }
+
+    @Deprecated
+    public void onReceivedError(WebView view, int errorCode, String description,
+                                String failingUrl) {
+    }
+
+    public void onPageCommitVisible(WebView view, String url) {
+    }
+
+    public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+    }
 }

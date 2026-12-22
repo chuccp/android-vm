@@ -1,5 +1,6 @@
 #pragma once
 
+#include <android/log.h>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -158,6 +159,21 @@ inline ObjHeader* GetArrRef(const VArray* array, int32_t index) {
 }
 
 inline void SetArrRef(VArray* array, int32_t index, ObjHeader* value) {
+  // 类型安全护栏：引用数组元素是 8 字节引用槽；基元数组必须走 packed
+  // store_raw（宽度 elem_size）。若误对基元数组走引用槽写入会越界踩到
+  // 相邻对象头（ClassValue/反射注解数组曾因此破坏堆），这里兜底转为
+  // 元素宽度写入并报错暴露调用点。
+  if (__builtin_expect(array != nullptr && array->klass != nullptr &&
+                           array->klass->component_type != nullptr &&
+                           array->klass->component_type->is_primitive, 0)) {
+    __android_log_print(ANDROID_LOG_ERROR, "DexVmBadSetArrRef",
+                        "primitive array=%p cls=%s idx=%d len=%d elem=%u value=%p",
+                        array, array->klass->descriptor.c_str(), index,
+                        array->length, static_cast<unsigned>(array->elem_size),
+                        value);
+    array->store_raw(index, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(value)));
+    return;
+  }
   std::memcpy(array->data() + static_cast<size_t>(index) * sizeof(value), &value,
               sizeof(value));
 }

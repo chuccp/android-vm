@@ -100,6 +100,13 @@ uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
 dexvm::runtime::VObject* FindGuestViewByObjectId(dexvm::runtime::VMState& state,
                                                  uint32_t object_id);
 
+// 宿主 WebView 内核生命周期回调 -> guest WebView.dispatchHostWebViewEvent
+// （通知 guest WebViewClient/WebChromeClient）。type 见 session_state.h。
+std::string InjectGuestWebViewEvent(dexvm::runtime::VMState* vm_state, uint32_t object_id,
+                                    int32_t type, const std::string& url,
+                                    const std::string& extra, const std::string& extra2,
+                                    int32_t progress);
+
 // SeekBar 拖动回灌（phase：0 progress / 1 startTracking / 2 stopTracking）：
 // objectId -> guest SeekBar.onHostProgressChanged/onHostStartTrackingTouch/
 // onHostStopTrackingTouch（lib SeekBar 的 AOSP 监听器语义）。状态串：

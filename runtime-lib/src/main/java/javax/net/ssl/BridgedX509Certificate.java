@@ -98,6 +98,8 @@ final class BridgedX509Certificate extends X509Certificate {
     private final byte[] encoded;
     private final int keyUsageBits;
     private final int basicConstraints;
+    private byte[] tbsEncoded;
+    private byte[] signatureValue;
 
     BridgedX509Certificate(String subjectDn, String issuerDn,
                            List<List<?>> subjectAltNames, String keyAlgorithm,
@@ -128,6 +130,21 @@ final class BridgedX509Certificate extends X509Certificate {
         this.encoded = encoded;
         this.keyUsageBits = keyUsageBits;
         this.basicConstraints = basicConstraints;
+    }
+
+    /** DER 解析证书（CertificateFactory 路径）：保留 TBS 与签名字节。 */
+    BridgedX509Certificate(String subjectDn, String issuerDn,
+                           List<List<?>> subjectAltNames, String keyAlgorithm,
+                           byte[] keyEncoded, BigInteger serialNumber,
+                           long notBeforeMs, long notAfterMs, String sigAlgName,
+                           String sigAlgOid, byte[] encoded, int keyUsageBits,
+                           int basicConstraints, byte[] tbsEncoded,
+                           byte[] signatureValue) {
+        this(subjectDn, issuerDn, subjectAltNames, keyAlgorithm, keyEncoded,
+                serialNumber, notBeforeMs, notAfterMs, sigAlgName, sigAlgOid,
+                encoded, keyUsageBits, basicConstraints);
+        this.tbsEncoded = tbsEncoded;
+        this.signatureValue = signatureValue;
     }
 
     @Override
@@ -200,12 +217,15 @@ final class BridgedX509Certificate extends X509Certificate {
 
     @Override
     public byte[] getTBSCertificate() throws CertificateEncodingException {
-        throw new CertificateEncodingException("bridged certificate metadata only");
+        if (tbsEncoded == null || tbsEncoded.length == 0) {
+            throw new CertificateEncodingException("bridged certificate metadata only");
+        }
+        return tbsEncoded.clone();
     }
 
     @Override
     public byte[] getSignature() {
-        return new byte[0];
+        return signatureValue == null ? new byte[0] : signatureValue.clone();
     }
 
     @Override

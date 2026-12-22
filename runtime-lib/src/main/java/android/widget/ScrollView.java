@@ -30,6 +30,23 @@ public class ScrollView extends FrameLayout {
 
     private LegacyDragScroller mDrag;
 
+    /**
+     * AOSP ScrollView.mFillViewport：内容不足一屏时把唯一子项拉伸到视口高度，
+     * 让子项里的 layout_weight / 底部对齐区域参与整屏分配。
+     */
+    private boolean mFillViewport;
+
+    public void setFillViewport(boolean fillViewport) {
+        if (mFillViewport != fillViewport) {
+            mFillViewport = fillViewport;
+            requestLayout();
+        }
+    }
+
+    public boolean isFillViewport() {
+        return mFillViewport;
+    }
+
     private LegacyDragScroller drag() {
         if (mDrag == null) mDrag = new LegacyDragScroller(this, false);
         return mDrag;

@@ -2149,15 +2149,18 @@ Value ProcessKillProcess(VMState& state, VObject* self, const Value* args, size_
                              ? state.guest.vm_process_id
                              : static_cast<int32_t>(::getpid());
   if (pid != my_pid) return r;  // 单进程 VM：无权限/不存在的外部 pid 忽略
+  const bool pending_launch = dexvm::runtime::HasPendingActivityLaunch();
   if (auto process = dexvm::session::CurrentAppProcess()) {
     std::lock_guard<std::mutex> lk(process->session.mu);
     process->session.self_exited = true;
     process->session.stop_requested = true;
+    if (pending_launch) process->session.relaunch_requested = true;
   } else {
     dexvm::session::SessionState& session = dexvm::session::CurrentSessionState();
     std::lock_guard<std::mutex> lk(session.mu);
     session.self_exited = true;
     session.stop_requested = true;
+    if (pending_launch) session.relaunch_requested = true;
   }
   dexvm::runtime::RequestGuestSessionStopForState(&state);
   return r;

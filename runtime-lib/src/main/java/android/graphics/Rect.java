@@ -97,6 +97,22 @@ public final class Rect {
         return r != null && contains(r.left, r.top, r.right, r.bottom);
     }
 
+    /** AOSP 语义：两矩形有正面积交集时返回 true（边界接触不算相交）。 */
+    public boolean intersects(int left, int top, int right, int bottom) {
+        return this.left < right && left < this.right
+                && this.top < bottom && top < this.bottom;
+    }
+
+    public boolean intersects(Rect r) {
+        return r != null && intersects(r.left, r.top, r.right, r.bottom);
+    }
+
+    /** AOSP 静态重载：Rect.intersects(a, b)。 */
+    public static boolean intersects(Rect a, Rect b) {
+        return a.left < b.right && b.left < a.right
+                && a.top < b.bottom && b.top < a.bottom;
+    }
+
     public void inset(int dx, int dy) {
         this.left += dx;
         this.top += dy;

@@ -1,16 +1,17 @@
 package android.webkit;
 
-/**
- * Guest 侧 android.webkit.JsPromptResult（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
+/** Guest 侧 android.webkit.JsPromptResult（AOSP 公开面）。 */
 public class JsPromptResult extends android.webkit.JsResult {
 
     public JsPromptResult() {
+        super();
     }
 
-    public void confirm(java.lang.String a0) {
+    JsPromptResult(int hostToken) {
+        super(hostToken);
+    }
+
+    public void confirm(java.lang.String result) {
+        dispatchHostResult(1, result);
     }
 }

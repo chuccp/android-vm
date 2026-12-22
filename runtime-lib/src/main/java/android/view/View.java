@@ -2715,8 +2715,23 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void forceHasOverlappingRendering(boolean hasOverlappingRendering) {
         mOverlappingRendering = hasOverlappingRendering;
     }
-    public boolean canScrollHorizontally(int direction) { return false; }
-    public boolean canScrollVertically(int direction) { return false; }
+    public boolean canScrollHorizontally(int direction) {
+        // AOSP View.canScrollHorizontally：基于 computeHorizontalScroll* 语义。
+        final int offset = computeHorizontalScrollOffset();
+        final int range = computeHorizontalScrollRange() - computeHorizontalScrollExtent();
+        if (range == 0) return false;
+        if (direction < 0) return offset > 0;
+        return offset < range - 1;
+    }
+
+    public boolean canScrollVertically(int direction) {
+        // AOSP View.canScrollVertically：基于 computeVerticalScroll* 语义。
+        final int offset = computeVerticalScrollOffset();
+        final int range = computeVerticalScrollRange() - computeVerticalScrollExtent();
+        if (range == 0) return false;
+        if (direction < 0) return offset > 0;
+        return offset < range - 1;
+    }
     public int getAutofillType() { return 0; }
     public AutofillValue getAutofillValue() { return null; }
     public void autofill(AutofillValue value) { }

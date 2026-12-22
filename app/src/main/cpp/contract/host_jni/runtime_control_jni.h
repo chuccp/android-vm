@@ -22,6 +22,9 @@ void NativeDispatchKeyEvent(JNIEnv* env, jclass, jint action, jint key_code,
 void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_time,
                                  jlong event_time, jfloatArray axes, jint meta_state,
                                  jint source, jint flags);
+void NativeDispatchWebViewEvent(JNIEnv* env, jclass, jint object_id, jint type,
+                                jstring url, jstring extra, jstring extra2,
+                                jint progress);
 void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
                            jint selection_start, jint selection_end, jint event_kind);
 void NativeDispatchImeAction(JNIEnv* env, jclass, jint object_id, jint action_id);

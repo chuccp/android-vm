@@ -176,6 +176,12 @@ enum PropKey : uint16_t {
                                 //         6 x i32 [start, top, end, bottom, padding, tint]
   kPropCustomFont = 105,        // kString — 自定义字体文件绝对路径（Typeface.mFontFile）
   kPropOverlayDraw = 106,       // kBytes  — guest ViewGroup dispatchDraw 覆盖自绘命令流
+  kPropIsWebView = 107,         // kBool   — guest 类继承自 android.webkit.WebView
+  kPropWebViewSettings = 108,   // kInt    — WebSettings 语义位图（JS/DOM/wide/overview/zoom/images/gesture）
+  kPropWebViewTextZoom = 109,   // kInt    — WebSettings.getTextZoom()
+  kPropWebViewUserAgent = 110,  // kString — WebSettings.getUserAgentString()
+  kPropWebViewScriptSeq = 111,  // kInt    — 待执行 JS 序号（loadUrl("javascript:")/evaluateJavascript）
+  kPropWebViewScript = 112,     // kString — 最近一次待执行 JS 脚本
 };
 
 struct PropValue {

@@ -77,6 +77,11 @@ final class BridgedSSLSocket extends SSLSocket {
     // 保留打开状态供上层健康检查，autoClose 时随本 socket 一并关闭）。
     private Socket wrappedSocket;
     private boolean closeWrappedSocket;
+    // AOSP SSLCertificateSocketFactory.createSocket(InetAddress, port) 返回的
+    // 延迟连接语义：先记录目标，setHostname 可更新 SNI/校验主机名，首次
+    // startHandshake/IO 时再连接宿主 TLS 栈。
+    private boolean deferredConnect;
+    private int deferredTimeoutMs = 15000;
 
     BridgedSSLSocket() {
         super();
@@ -89,10 +94,26 @@ final class BridgedSSLSocket extends SSLSocket {
     void connectTls(String host, int port, int connectTimeoutMs) throws IOException {
         if (closed) throw new SocketException("Socket is closed");
         if (connected) throw new SocketException("already connected");
+        deferredConnect = false;
         String target = host == null ? "localhost" : host;
         String metadata = VmTls.open(target, port, connectTimeoutMs);
         parseMetadata(metadata, target, port);
         this.connected = true;
+    }
+
+    void prepareDeferredConnect(InetAddress address, int port, int timeoutMs) {
+        this.deferredConnect = true;
+        this.deferredTimeoutMs = timeoutMs > 0 ? timeoutMs : 15000;
+        this.peerAddress = address;
+        this.host = address != null ? address.getHostAddress() : null;
+        this.port = port;
+    }
+
+    void setDeferredHostname(String hostname) {
+        if (connected || closed) return;
+        if (hostname != null && !hostname.isEmpty()) {
+            this.host = hostname;
+        }
     }
 
     /**
@@ -255,6 +276,7 @@ final class BridgedSSLSocket extends SSLSocket {
             throw new SocketException("unsupported address type: " + endpoint);
         }
         InetSocketAddress address = (InetSocketAddress) endpoint;
+        deferredConnect = false;
         connectTls(address.getHostString(), address.getPort(), timeout);
     }
 
@@ -263,9 +285,21 @@ final class BridgedSSLSocket extends SSLSocket {
         if (!connected) throw new SocketException("Socket is not connected");
     }
 
+    private void ensureConnectedForIo() throws IOException {
+        if (closed) throw new SocketException("Socket is closed");
+        if (connected) return;
+        if (!deferredConnect) throw new SocketException("Socket is not connected");
+        synchronized (this) {
+            if (closed) throw new SocketException("Socket is closed");
+            if (connected) return;
+            deferredConnect = false;
+            connectTls(host, port, deferredTimeoutMs);
+        }
+    }
+
     @Override
     public InputStream getInputStream() throws IOException {
-        ensureOpen();
+        ensureConnectedForIo();
         if (inputShutdown) throw new SocketException("Socket input is shutdown");
         if (inputStream == null) inputStream = new BridgedInputStream();
         return inputStream;
@@ -273,7 +307,7 @@ final class BridgedSSLSocket extends SSLSocket {
 
     @Override
     public OutputStream getOutputStream() throws IOException {
-        ensureOpen();
+        ensureConnectedForIo();
         if (outputShutdown) throw new SocketException("Socket output is shutdown");
         if (outputStream == null) outputStream = new BridgedOutputStream();
         return outputStream;
@@ -679,7 +713,7 @@ final class BridgedSSLSocket extends SSLSocket {
 
     @Override
     public void startHandshake() throws IOException {
-        ensureOpen();  // 宿主 OPEN 已完成握手（证书/主机名校验在宿主栈）
+        ensureConnectedForIo();  // 宿主 OPEN 已完成握手（证书/主机名校验在宿主栈）
     }
 
     @Override

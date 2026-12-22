@@ -107,59 +107,32 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                 return;
             }
             submittedTasks++;
-            boolean offered = workQueue.offer(command);
-            // cached 池语义（core=0, SynchronousQueue）：offer 失败说明当前没有
-            // 空闲 worker 在 take/poll 等待握手，必须扩容新 worker（JDK
-            // ThreadPoolExecutor 的 !offer → addWorker 路径）。否则
-            // FileDownloader 的多连接下载（DOWNLOAD_EXECUTOR.invokeAll 提交 3 个
-            // 分段任务）会在重试超时后抛 RejectedExecutionException，invokeAll
-            // 立即返回，DownloadLaunchRunnable 误判完成并命中断言
-            // "sofar[x] not equal total[y]" 放弃整包。
-            if (!offered) {
-                if (workerCount < maximumPoolSize) {
-                    addWorker();
-                }
-            } else if ((workerCount == 0 || workerCount < corePoolSize)
-                    && workerCount < maximumPoolSize) {
-                // JDK 语义：只要当前 worker 数低于 corePoolSize，提交任务就要
-                // 补足核心 worker；不能等 activeCount 追平，否则突发提交时只
-                // 创建一个 worker，后续任务排在线程池队列里长期饥饿，依赖多个
-                // worker 并行的任务图（如淘宝启动 TaskScheduler）会永久卡死。
-                addWorker();
-            }
-            if (!offered) {
-                if (workerCount >= maximumPoolSize) {
-                    reject(command);
-                    return;
-                }
-                if (workerCount == 0) {
-                    addWorker();
-                }
-                // 无容量队列（SynchronousQueue 型 cached pool）语义：offer 需要
-                // 与 worker 的 take/poll 直接握手，而 worker 启动是异步的——首次
-                // offer 常常尚无消费者。旧实现此时直接 reject，导致 OkHttp
-                // 连接池 cleanup 任务在 put() 内抛 RejectedExecutionException，
-                // 刚建好的连接被判死（表现为 TLS 连上但请求从不写出）。
-                // 有界重试：wait(1) 释放执行器锁，让 worker 进入阻塞 take/poll。
-                boolean handedOff = false;
-                for (int i = 0; i < 200 && !handedOff; i++) {
-                    handedOff = workQueue.offer(command);
-                    if (handedOff) {
-                        break;
-                    }
-                    try {
-                        wait(1);
-                    } catch (InterruptedException interruption) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
-                if (!handedOff) {
-                    reject(command);
+            // JDK ThreadPoolExecutor.execute 语义：
+            // 1) 当前 worker 数低于 corePoolSize → 直接新建核心 worker 并把
+            //    command 作为它的 firstTask（不经过队列）。
+            if (workerCount < corePoolSize) {
+                if (addWorker(command, true)) {
+                    notifyAll();
                     return;
                 }
             }
-            notifyAll();
+            // 2) 否则入队；队列 offer 返回 false 代表“调用方应扩容 worker”：
+            //    可能是 SynchronousQueue 无等待消费者，也可能是应用自定义队列
+            //    （如淘宝 CentralSchedulerQueue 用 false 表达 ACT_TO_EXECUTE）。
+            //    此时必须 addWorker(command, false) 让新 worker 直接执行 firstTask，
+            //    不能忙等重试或降级 caller-runs，否则任务会同步跑在 UI 线程。
+            if (!shutdown && workQueue.offer(command)) {
+                if (workerCount == 0 || workerCount < corePoolSize) {
+                    addWorker(null, false);
+                }
+                notifyAll();
+                return;
+            }
+            if (addWorker(command, false)) {
+                notifyAll();
+                return;
+            }
+            reject(command);
         }
     }
 
@@ -339,14 +312,14 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         if (workerCount >= corePoolSize) {
             return false;
         }
-        addWorker();
+        addWorker(null, true);
         return true;
     }
 
     public synchronized int prestartAllCoreThreads() {
         int started = 0;
         while (workerCount < corePoolSize) {
-            addWorker();
+            if (!addWorker(null, true)) break;
             started++;
         }
         return started;
@@ -387,20 +360,35 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         return threadFactory == null ? new Thread(task) : threadFactory.newThread(task);
     }
 
-    private void addWorker() {
-        Worker worker = new Worker();
+    private boolean addWorker(Runnable firstTask, boolean core) {
+        if (workerCount >= (core ? corePoolSize : maximumPoolSize)) {
+            return false;
+        }
+        Worker worker = new Worker(firstTask);
         worker.next = firstWorker;
         firstWorker = worker;
         workerCount++;
         largestPoolSize = Math.max(largestPoolSize, workerCount);
-        Thread thread = createWorkerThread(worker);
+        Thread thread;
+        try {
+            thread = createWorkerThread(worker);
+        } catch (Throwable failure) {
+            removeWorker(worker);
+            return false;
+        }
         if (thread == null) {
             removeWorker(worker);
-            throw new RejectedExecutionException("thread factory returned null");
+            return false;
         }
         thread.setName("guest-pool-" + (++threadSequence));
         worker.thread = thread;
-        thread.start();
+        try {
+            thread.start();
+        } catch (Throwable failure) {
+            removeWorker(worker);
+            return false;
+        }
+        return true;
     }
 
     private void interruptWorkers() {
@@ -442,56 +430,69 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
     private final class Worker implements Runnable {
         Thread thread;
         Worker next;
+        private Runnable firstTask;
+
+        Worker(Runnable firstTask) {
+            this.firstTask = firstTask;
+        }
 
         @Override
         public void run() {
             try {
+                Runnable task = firstTask;
+                firstTask = null;
                 while (true) {
-                    Runnable task = null;
-                    boolean blockingTake = false;
-                    synchronized (ThreadPoolExecutor.this) {
-                        ensureInitialized();
-                        if (shutdown) {
-                            task = workQueue.poll();
-                        } else {
-                            blockingTake =
-                                    workerCount <= corePoolSize
-                                            && !allowCoreTimeout;
-                        }
-                    }
-                    if (task == null && !shutdown) {
-                        try {
-                            task = blockingTake
-                                    ? workQueue.take()
-                                    : workQueue.poll(
-                                            keepAliveMillis,
-                                            TimeUnit.MILLISECONDS);
-                        } catch (InterruptedException interruption) {
-                            synchronized (ThreadPoolExecutor.this) {
-                                if (!shutdown) {
-                                    throw interruption;
-                                }
-                            }
-                            continue;
-                        }
-                    }
                     if (task == null) {
+                        boolean blockingTake = false;
+                        boolean isShutdown = false;
                         synchronized (ThreadPoolExecutor.this) {
-                            if (shutdown) {
-                                return;
-                            }
-                            // JDK allowCoreThreadTimeOut 语义：开启后核心线程
-                            // 空闲超时同样退出；未开启时仅非核心线程退出。
-                            if (allowCoreTimeout || workerCount > corePoolSize) {
-                                return;
+                            ensureInitialized();
+                            isShutdown = shutdown;
+                            if (isShutdown) {
+                                task = workQueue.poll();
+                            } else {
+                                blockingTake = workerCount <= corePoolSize
+                                        && !allowCoreTimeout;
                             }
                         }
-                        continue;
+                        if (task == null) {
+                            if (isShutdown) {
+                                return;
+                            }
+                            try {
+                                task = blockingTake
+                                        ? workQueue.take()
+                                        : workQueue.poll(
+                                                keepAliveMillis,
+                                                TimeUnit.MILLISECONDS);
+                            } catch (InterruptedException interruption) {
+                                synchronized (ThreadPoolExecutor.this) {
+                                    if (!shutdown) {
+                                        Thread.currentThread().interrupt();
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+                            if (task == null) {
+                                synchronized (ThreadPoolExecutor.this) {
+                                    if (shutdown && workQueue.isEmpty()) {
+                                        return;
+                                    }
+                                    // JDK allowCoreThreadTimeOut 语义：开启后核心线程
+                                    // 空闲超时同样退出；未开启时仅非核心线程退出。
+                                    if (allowCoreTimeout || workerCount > corePoolSize) {
+                                        return;
+                                    }
+                                    if (workerCount == 0) {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     }
                     synchronized (ThreadPoolExecutor.this) {
-                        if (shutdown && task == null) {
-                            return;
-                        }
                         activeCount++;
                     }
                     Throwable failure = null;
@@ -505,14 +506,9 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                         activeCount--;
                         completedTasks++;
                     }
-                    // JDK 语义：afterExecute 在释放执行器锁之后回调。旧实现把它
-                    // 放在 synchronized(this) 内，应用 afterExecute 回调再进入
-                    // 执行器/其他锁时与正在 execute() 的线程形成 ABBA 死锁。
+                    // JDK 语义：afterExecute 在释放执行器锁之后回调。
                     afterExecute(task, failure);
-                }
-            } catch (InterruptedException interruption) {
-                if (!shutdown) {
-                    Thread.currentThread().interrupt();
+                    task = null;
                 }
             } finally {
                 synchronized (ThreadPoolExecutor.this) {
@@ -521,10 +517,7 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                         terminated();
                     } else if (!shutdown && !workQueue.isEmpty()
                             && workerCount < Math.max(1, corePoolSize)) {
-                        // 空闲 worker 超时退出与 execute() 并发时，任务可能已入队
-                        // 但补 worker 判断早于退出完成；退出时兜底补足，避免队列
-                        // 残留任务无人消费。
-                        addWorker();
+                        addWorker(null, false);
                     }
                 }
             }

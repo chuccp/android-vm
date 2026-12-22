@@ -244,6 +244,9 @@ bool IsEditableView(const ViewNode& node) {
 }
 
 bool IsPluginView(const ViewNode& node) {
+  if (FindProp(node, kPropIsWebView) != nullptr) {
+    return IntProp(node, kPropIsWebView, 0) != 0;
+  }
   return ClassNameEndsWith(node, "WebView");
 }
 
@@ -991,6 +994,28 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       AddU32Property(&node, render::ScenePropertyKey::kHintColor,
                      static_cast<uint32_t>(hint_color));
     }
+    if (int32_t wv_settings = IntProp(view, kPropWebViewSettings, -1);
+        wv_settings >= 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kWebViewSettings,
+                     static_cast<uint32_t>(wv_settings));
+    }
+    if (int32_t wv_zoom = IntProp(view, kPropWebViewTextZoom, 0); wv_zoom > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kWebViewTextZoom,
+                     static_cast<uint32_t>(wv_zoom));
+    }
+    if (const PropValue* wv_ua = FindProp(view, kPropWebViewUserAgent);
+        wv_ua != nullptr && !wv_ua->s.empty()) {
+      AddStringProperty(&node, render::ScenePropertyKey::kWebViewUserAgent, wv_ua->s);
+    }
+    if (int32_t wv_script_seq = IntProp(view, kPropWebViewScriptSeq, 0);
+        wv_script_seq > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kWebViewScriptSeq,
+                     static_cast<uint32_t>(wv_script_seq));
+    }
+    if (const PropValue* wv_script = FindProp(view, kPropWebViewScript);
+        wv_script != nullptr && !wv_script->s.empty()) {
+      AddStringProperty(&node, render::ScenePropertyKey::kWebViewScript, wv_script->s);
+    }
     if (text != nullptr) {
       node.text = text->s;
       node.text_size = FloatProp(view, kPropTextSize, 0.0f);
@@ -1353,7 +1378,12 @@ bool IsKnownPropertyKey(uint16_t key) {
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintText)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kHintColor)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kCustomFont)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayDrawResource);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kOverlayDrawResource)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewSettings)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewTextZoom)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewUserAgent)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScriptSeq)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScript);
 }
 
 bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
@@ -1361,11 +1391,16 @@ bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
   using Type = render::ScenePropertyType;
   if (key == static_cast<uint16_t>(Key::kPlatformWidget) ||
       key == static_cast<uint16_t>(Key::kOverlayToken) ||
-      key == static_cast<uint16_t>(Key::kHintColor)) {
+      key == static_cast<uint16_t>(Key::kHintColor) ||
+      key == static_cast<uint16_t>(Key::kWebViewSettings) ||
+      key == static_cast<uint16_t>(Key::kWebViewTextZoom) ||
+      key == static_cast<uint16_t>(Key::kWebViewScriptSeq)) {
     return type == Type::kU32;
   }
   if (key == static_cast<uint16_t>(Key::kHintText) ||
-      key == static_cast<uint16_t>(Key::kCustomFont)) {
+      key == static_cast<uint16_t>(Key::kCustomFont) ||
+      key == static_cast<uint16_t>(Key::kWebViewUserAgent) ||
+      key == static_cast<uint16_t>(Key::kWebViewScript)) {
     return type == Type::kStringUtf8;
   }
   if (key == static_cast<uint16_t>(Key::kOverlayDrawResource)) {

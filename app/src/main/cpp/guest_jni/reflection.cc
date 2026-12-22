@@ -41,7 +41,7 @@ inline uint64_t LoadSlot(const void* p) {
 inline void StoreSlot(void* p, uint64_t v) { std::memcpy(p, &v, sizeof(v)); }
 
 VClass* MakeMirror(ClassLinker* linker, VClass* class_class, VClass* object, const char* descriptor) {
-  void* mem = linker->heap()->Alloc(sizeof(VClass));
+  void* mem = linker->heap()->Alloc(sizeof(VClass), true);
   if (mem == nullptr) return nullptr;
   VClass* k = new (mem) VClass();
   k->status = ClassStatus::kInitialized;

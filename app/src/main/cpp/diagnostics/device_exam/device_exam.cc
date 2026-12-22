@@ -2811,7 +2811,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   std::vector<std::pair<VClass*, VClass*>> replaced_classes;
   auto make = [&](const char* desc, VClass* super, uint32_t extra) -> VClass* {
     VClass* existing = linker->FindClass(desc);
-    void* mem = linker->heap()->Alloc(sizeof(VClass));
+    void* mem = linker->heap()->Alloc(sizeof(VClass), true);
     if (mem == nullptr) return nullptr;
     VClass* k = new (mem) VClass();
     k->descriptor = desc;
@@ -4063,6 +4063,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.touch_events.clear();
           g_session_state.key_events.clear();
           g_session_state.generic_motion_events.clear();
+          g_session_state.webview_events.clear();
           g_session_state.frames.clear();
           // 全量 envelope 入队（宿主从 full 基线开始物化）；优先用刚导出的
           // 当前树快照，导出失败则退回首帧全量。
@@ -4178,6 +4179,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           std::deque<dexvm::session::TouchEvent> touch_events;
           std::deque<dexvm::session::GuestKeyEvent> key_events;
           std::deque<dexvm::session::GenericMotionEvent> generic_motion_events;
+          std::deque<dexvm::session::WebViewEvent> webview_events;
           bool stop = false;
           bool reset_ui = false;
           {
@@ -4199,6 +4201,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             touch_events.swap(g_session_state.touch_events);
             key_events.swap(g_session_state.key_events);
             generic_motion_events.swap(g_session_state.generic_motion_events);
+            webview_events.swap(g_session_state.webview_events);
             seek_object = g_session_state.pending_seek_object;
             seek_progress = g_session_state.pending_seek_progress;
             seek_phase = g_session_state.pending_seek_phase;
@@ -4346,6 +4349,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             ProgressAppend("session ime-action objectId=" +
                            std::to_string(ime_action_object) + ": " + status);
           }
+          for (const dexvm::session::WebViewEvent& event : webview_events) {
+            std::string status = dexvm::bridge::InjectGuestWebViewEvent(
+                &s, event.object_id, event.type, event.url, event.extra, event.extra2,
+                event.progress);
+            ProgressAppend("session webview objectId=" + std::to_string(event.object_id) +
+                           " type=" + std::to_string(event.type) + ": " + status);
+          }
           const auto diag_touch_t0 = std::chrono::steady_clock::now();
           for (const dexvm::session::TouchEvent& touch : touch_events) {
             const auto diag_ev_t0 = std::chrono::steady_clock::now();
@@ -4452,6 +4462,24 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 dexvm::bridge::InjectGuestObjectPopup(&s, popup_token, popup_kind, popup_index);
             ProgressAppend("session popup token=" + std::to_string(popup_token) + ": " + status);
           }
+          {
+            const bool has_pending_launch =
+                dexvm::runtime::HasPendingActivityLaunch();
+            bool stop_now = false;
+            bool pending_launch_now = false;
+            {
+              std::lock_guard<std::mutex> lk(g_session_state.mu);
+              stop_now = g_session_state.stop_requested;
+              if (stop_now && g_session_state.self_exited && has_pending_launch) {
+                g_session_state.relaunch_requested = true;
+                pending_launch_now = true;
+              }
+            }
+            stop = stop_now;
+            if (pending_launch_now) {
+              ProgressAppend("session self-exit relaunch requested");
+            }
+          }
           if (stop) {
             ui_dispatcher.ExitUiTask();
             break;
@@ -4495,8 +4523,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               !pump_err.empty()) {
             ProgressAppend("session pump error: " + pump_err);
           }
-          if (dexvm::runtime::HasPendingActivityLaunch() ||
-              dexvm::runtime::HasPendingActivityFinish()) {
+          bool stopping_after_pump = false;
+          {
+            std::lock_guard<std::mutex> lk(g_session_state.mu);
+            stopping_after_pump = g_session_state.stop_requested;
+          }
+          if (!stopping_after_pump &&
+              (dexvm::runtime::HasPendingActivityLaunch() ||
+               dexvm::runtime::HasPendingActivityFinish())) {
             ProgressAppend("session activity resume: starting");
             dexvm::bridge::ResetUiBridgeProtocol();
             dexvm::runtime::SetGuestMethodProfile(true);
@@ -4554,7 +4588,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               || rating_object != 0 || scroll_object != 0
               || drawer_object != 0 || menu_object != 0
               || fields_object != 0 || popup_token != 0 || !touch_events.empty()
-              || !key_events.empty() || !generic_motion_events.empty();
+              || !key_events.empty() || !generic_motion_events.empty()
+              || !webview_events.empty();
           if (had_input) {
             // AOSP：输入事件处理完就在下一次 vsync 做 traversal（本 tick 内完成），
             // 不再人为把输入帧挡在 1.5s 窗口之外 —— 那样拖拽期间画面不刷新，
@@ -4849,9 +4884,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
 // guest 全路径指向的 nativeLibraryDir 即本 VM 的 files/nativeLibDir）。
 std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLoadRecord* rec,
                           std::string* error) {
-  if (name.find('/') != std::string::npos && FileExists(name)) {
-    rec->extract = "resolved as given path";
-    return name;
+  if (name.find('/') != std::string::npos) {
+    if (FileExists(name)) {
+      rec->extract = "resolved as given path";
+      return name;
+    }
+    // 绝对 guest 路径（如 RSo 解压到 /data/user/0/<pkg>/files/... 后
+    // System.load(guestPath)）：经 VFS 投影到宿主应用数据目录。
+    const std::string host_path = dexvm::runtime::GuestPathToHost(name);
+    if (host_path != name && FileExists(host_path)) {
+      rec->extract = "resolved guest path " + name + " -> " + host_path;
+      return host_path;
+    }
   }
   const std::string base = BaseName(name);
   std::string path = ctx->native_lib_dir + "/" + base;

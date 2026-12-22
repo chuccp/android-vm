@@ -344,10 +344,22 @@ public class LinearLayout extends ViewGroup {
                 mr = mlp.rightMargin;
                 mb = mlp.bottomMargin;
             }
+            // AOSP LinearLayout.layoutVertical/Horizontal：子项自身
+            // layout_gravity（LayoutParams.gravity）优先，未指定时才回退父容器
+            // gravity 的交叉轴分量。此前只看 mGravity，XML 里靠
+            // layout_gravity="center_horizontal" 居中的 logo 等子项被摆到
+            // 起始边（与直装不一致）。
+            int childGravity = mGravity;
+            if (raw instanceof LinearLayout.LayoutParams) {
+                int lg = ((LinearLayout.LayoutParams) raw).gravity;
+                if (lg != LayoutParams.UNSPECIFIED_GRAVITY) childGravity = lg;
+            }
+            final int childHGrav = childGravity < 0 ? 0 : (childGravity & 0x07);
+            final int childVGrav = childGravity < 0 ? 0 : ((childGravity >> 4) & 0x07);
             if (vertical) {
                 final int crossSlack = Math.max(0, contentW - (childWidth + ml + mr));
                 final int childLeft = cursorX + ml
-                        + Math.round(crossSlack * gravityFactor(crossGrav));
+                        + Math.round(crossSlack * gravityFactor(childHGrav));
                 final int childTop = cursorY + mt;
                 child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
                 cursorY = childTop + childHeight + mb;
@@ -355,7 +367,7 @@ public class LinearLayout extends ViewGroup {
                 final int crossSlack = Math.max(0, contentH - (childHeight + mt + mb));
                 final int childLeft = cursorX + ml;
                 final int childTop = cursorY + mt
-                        + Math.round(crossSlack * gravityFactor(crossGrav));
+                        + Math.round(crossSlack * gravityFactor(childVGrav));
                 child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
                 cursorX = childLeft + childWidth + mr;
             }

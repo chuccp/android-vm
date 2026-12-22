@@ -2964,7 +2964,7 @@ dexvm::runtime::VClass* HostBridgeResolveClass(
     interfaces.push_back(interface_class);
   }
 
-  void* memory = linker->heap()->Alloc(sizeof(VClass));
+  void* memory = linker->heap()->Alloc(sizeof(VClass), true);
   if (memory == nullptr) return nullptr;
   VClass* klass = new (memory) VClass();
   klass->descriptor = descriptor;
@@ -3934,6 +3934,7 @@ jstring NativeRunAppProcess(JNIEnv* env, jclass, jint id, jstring runtime_dex_pa
     process->session.running = true;
     process->session.active = false;
     process->session.self_exited = false;
+    process->session.relaunch_requested = false;
   }
   dexvm::session::BindCurrentAppProcess(process);
   std::string result = RunApkLifecycleImpl(boot_path, app_path);
@@ -3971,6 +3972,13 @@ jboolean NativeAppProcessSelfExited(JNIEnv*, jclass, jint id) {
   if (process == nullptr) return JNI_FALSE;
   std::lock_guard<std::mutex> lk(process->session.mu);
   return process->session.self_exited ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean NativeAppProcessRelaunchRequested(JNIEnv*, jclass, jint id) {
+  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  if (process == nullptr) return JNI_FALSE;
+  std::lock_guard<std::mutex> lk(process->session.mu);
+  return process->session.relaunch_requested ? JNI_TRUE : JNI_FALSE;
 }
 
 void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
@@ -4349,6 +4357,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(NativeAppProcessIsRunning)},
     {"nativeAppProcessSelfExited", "(I)Z",
      reinterpret_cast<void*>(NativeAppProcessSelfExited)},
+    {"nativeAppProcessRelaunchRequested", "(I)Z",
+     reinterpret_cast<void*>(NativeAppProcessRelaunchRequested)},
     {"nativeStopAppProcess", "(I)V", reinterpret_cast<void*>(NativeStopAppProcess)},
     {"nativeSuspendAppProcess", "(I)V", reinterpret_cast<void*>(NativeSuspendAppProcess)},
     {"nativeResumeAppProcess", "(I)V", reinterpret_cast<void*>(NativeResumeAppProcess)},
@@ -4434,6 +4444,9 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(dexvm::contract::NativeDispatchKeyEvent)},
     {"nativeDispatchGenericMotion", "(IJJ[FIII)V",
      reinterpret_cast<void*>(dexvm::contract::NativeDispatchGenericMotion)},
+    {"nativeDispatchWebViewEvent",
+     "(IILjava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+     reinterpret_cast<void*>(dexvm::contract::NativeDispatchWebViewEvent)},
     {"nativeDispatchImeText", "(ILjava/lang/String;III)V",
      reinterpret_cast<void*>(dexvm::contract::NativeDispatchImeText)},
     {"nativeDispatchImeAction", "(II)V",
@@ -4655,6 +4668,39 @@ Value HostIdentityPackageName(
       state.linker->AllocString(std::u16string(name.begin(), name.end())));
   *ok = result.ref != nullptr;
   return result;
+}
+
+Value WebViewDispatchJsResult(
+    VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n < 3 || args == nullptr) return {};
+  const int32_t token = args[0].i;
+  const int32_t action = args[1].i;
+  std::string value;
+  if (args[2].ref != nullptr) {
+    value = static_cast<dexvm::runtime::VString*>(args[2].ref)->ToModifiedUtf8();
+  }
+  std::string escaped;
+  escaped.reserve(value.size());
+  for (char ch : value) {
+    if (ch == '%') escaped += "%25";
+    else if (ch == '\n') escaped += "%0A";
+    else if (ch == '\r') escaped += "%0D";
+    else escaped.push_back(ch);
+  }
+  std::string encoded = "i:" + std::to_string(token) + "\ni:" +
+                        std::to_string(action) + "\ns:" + escaped;
+  std::string result, error;
+  if (!HostInvokeStaticObject(
+          "com.dexvm.host.scene.WebViewDialogBridge", "resolveJsResult",
+          "(IILjava/lang/String;)V", encoded, &result, &error)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "DexVmWebView",
+                        "dispatchJsResult failed token=%d action=%d: %s",
+                        token, action, error.c_str());
+#endif
+  }
+  return {};
 }
 
 Value HostServicesWindowManager(

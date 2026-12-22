@@ -3083,7 +3083,45 @@ bool ReifyAnnoValue(VMState &state, dex::DexFile *dex, const DexAnnoVal &v,
         state.linker->AllocArray(arr_cls, static_cast<int32_t>(v.arr.size()));
     if (arr == nullptr)
       return false;
+    // JLS 注解数组语义：基元数组按 packed 元素宽度直接写入（不得走
+    // ArrSetRef 的 8 字节引用槽——那会把元素写越界踩到相邻对象头）；
+    // 引用数组才走 [L 引用槽。
+    const bool prim_elem =
+        elem_desc.size() == 1 &&
+        std::string("ZBCSIJFD").find(elem_desc[0]) != std::string::npos;
     for (size_t i = 0; i < v.arr.size(); i++) {
+      if (prim_elem) {
+        const DexAnnoVal &ev = v.arr[i];
+        uint64_t raw = 0;
+        switch (elem_desc[0]) {
+          case 'Z': {
+            bool b = (ev.k == DexAnnoVal::K::kInt) ? (ev.i != 0) : false;
+            raw = b ? 1u : 0u;
+            break;
+          }
+          case 'B':
+          case 'S':
+          case 'C':
+          case 'I':
+            raw = static_cast<uint32_t>(ev.i);
+            break;
+          case 'J':
+            raw = static_cast<uint64_t>(ev.i);
+            break;
+          case 'F': {
+            uint32_t bits = static_cast<uint32_t>(static_cast<uint64_t>(ev.i));
+            raw = bits;
+            break;
+          }
+          case 'D':
+            raw = static_cast<uint64_t>(ev.i);
+            break;
+          default:
+            break;
+        }
+        arr->store_raw(static_cast<int32_t>(i), raw);
+        continue;
+      }
       ObjHeader *e = nullptr;
       if (!ReifyAnnoValue(state, dex, v.arr[i], elem_desc, &e, depth + 1))
         return false;

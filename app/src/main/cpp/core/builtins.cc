@@ -1050,6 +1050,9 @@ void BindWellKnownNatives(VClass* klass) {
       // android.util.Log 的宿主输出缝（guest 的 Log 在 lib）。
       {"Landroid/util/VmHostLog;", "println", {"I", "Ljava/lang/String;", "Ljava/lang/String;"},
        "I", VmHostLogPrintln},
+      // android.webkit.VmWebViewBridge：JS 对话框结果回传宿主 WebView。
+      {"Landroid/webkit/VmWebViewBridge;", "dispatchJsResult",
+       {"I", "I", "Ljava/lang/String;"}, "V", WebViewDispatchJsResult},
       // Guest Java thread classes: only scheduler/storage seams cross into C++.
       {"Ljava/lang/VmThread;", "initialize", {"Ljava/lang/Thread;", "Z"}, "J",
        VmThreadInitialize},

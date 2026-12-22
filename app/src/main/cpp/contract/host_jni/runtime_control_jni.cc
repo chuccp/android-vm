@@ -201,6 +201,42 @@ void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_ti
   }
 }
 
+void NativeDispatchWebViewEvent(JNIEnv* env, jclass, jint object_id, jint type,
+                                jstring url, jstring extra, jstring extra2,
+                                jint progress) {
+  if (object_id == 0) return;
+  auto read_string = [&](jstring value) -> std::string {
+    if (value == nullptr) return {};
+    const char* utf = env->functions->GetStringUTFChars(env, value, nullptr);
+    if (utf == nullptr) return {};
+    std::string out(utf);
+    env->functions->ReleaseStringUTFChars(env, value, utf);
+    return out;
+  };
+  dexvm::session::WebViewEvent event;
+  event.object_id = static_cast<uint32_t>(object_id);
+  event.type = type;
+  event.url = read_string(url);
+  event.extra = read_string(extra);
+  event.extra2 = read_string(extra2);
+  event.progress = progress;
+  dexvm::session::SessionState& session =
+      dexvm::session::CurrentSessionState();
+  void* waiter = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(session.mu);
+    if (!session.active) return;
+    if (session.webview_events.size() >= 128) {
+      session.webview_events.pop_front();
+    }
+    session.webview_events.push_back(std::move(event));
+    waiter = session.waiting_task;
+  }
+  if (waiter != nullptr) {
+    dexvm::runtime::VmThreadWakeHandle(waiter);
+  }
+}
+
 void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
                            jint selection_start, jint selection_end,
                            jint event_kind) {

@@ -346,8 +346,10 @@ public final class InputRouter {
     }
 
     public boolean onTouchEvent(MotionEvent event) {
+        final long dbgTouchEnter = android.os.SystemClock.uptimeMillis();
         android.util.Log.i("DexVmInputDbg", "onTouch frame=" + (store.frame() != null) + " ev=" + (event == null ? "null" : event.getActionMasked() + "@" + event.getX() + "," + event.getY())
-                + " modal=" + modalGesture + " activeOwner=" + activeOwner + " suppressed=" + rawTouchSuppressed);
+                + " modal=" + modalGesture + " activeOwner=" + activeOwner + " suppressed=" + rawTouchSuppressed
+                + (event == null ? "" : " dt=" + (event.getEventTime() - event.getDownTime()) + " upt=" + event.getEventTime()));
         if (store.frame() == null || event == null) return false;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
@@ -683,6 +685,12 @@ public final class InputRouter {
             drawerScrimTap = false;
         }
         host.performClick();
+        long dbgTouchMs = android.os.SystemClock.uptimeMillis() - dbgTouchEnter;
+        if (dbgTouchMs >= 30) {
+            android.util.Log.i("DexVmInputDbg", "onTouch slow " + dbgTouchMs + "ms ev="
+                    + event.getActionMasked() + " raw=" + rawGuestGesture
+                    + " consumed=" + scrollGestureConsumed);
+        }
         return true;
     }
 

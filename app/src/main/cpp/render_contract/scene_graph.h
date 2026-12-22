@@ -156,6 +156,11 @@ enum class ScenePropertyKey : uint16_t {
   kHintColor = 4,       // kU32 — TextView/EditText hint 颜色 ARGB
   kCustomFont = 5,      // kStringUtf8 — TextView 自定义字体文件绝对路径
   kOverlayDrawResource = 6,  // kResourceRef — app-owned dispatchDraw overlay 命令流
+  kWebViewSettings = 7,      // kU32 — WebSettings 语义位图
+  kWebViewTextZoom = 8,      // kU32 — WebSettings.getTextZoom()
+  kWebViewUserAgent = 9,     // kStringUtf8 — WebSettings.getUserAgentString()
+  kWebViewScriptSeq = 10,    // kU32 — 待执行 JS 序号
+  kWebViewScript = 11,       // kStringUtf8 — 最近一次待执行 JS 脚本
 };
 
 struct SceneProperty {

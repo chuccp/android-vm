@@ -44,6 +44,16 @@ struct GenericMotionEvent {
   int32_t flags = 0;
 };
 
+// 宿主 WebView 内核生命周期回调 -> guest WebView（WebViewClient/WebChromeClient）。
+struct WebViewEvent {
+  uint32_t object_id = 0;
+  int32_t type = 0;  // 1 pageStarted / 2 pageFinished / 3 title / 4 progress / 5 error
+  std::string url;
+  std::string extra;
+  std::string extra2;
+  int32_t progress = 0;  // 进度/错误码/JS 对话框 token
+};
+
 // Input and presentation state owned by one VM application process. The fields
 // retain the original single-slot overwrite semantics within that process.
 struct SessionState {
@@ -52,6 +62,10 @@ struct SessionState {
   bool active = false;
   bool stop_requested = false;
   bool self_exited = false;  // guest Process.killProcess(self) 语义
+  // 进程自毁时若已有挂起的 Activity 启动（startActivity + killProcess 重启，
+  // 例如崩溃恢复/热重启）：进程结束后由宿主重新冷启该应用（AOSP 由 AMS 在新
+  // 进程中拉起挂起 Activity 的等价语义）。
+  bool relaunch_requested = false;
   bool reset_ui_requested = false;
   uint32_t pending_object_click = 0;
   uint32_t pending_focus_object = 0;
@@ -93,6 +107,7 @@ struct SessionState {
   std::deque<TouchEvent> touch_events;
   std::deque<GuestKeyEvent> key_events;
   std::deque<GenericMotionEvent> generic_motion_events;
+  std::deque<WebViewEvent> webview_events;
   std::deque<std::vector<uint8_t>> frames;
   // Guest task currently parked in the 50ms session wait. Native input wakes it
   // immediately instead of waiting for the next timer tick.

@@ -1,11 +1,11 @@
 package android.net;
 
 /**
- * Minimal AOSP android.net.NetworkCapabilities projection for the VM's
- * single logical network handle.
+ * Guest side android.net.NetworkCapabilities following AOSP capability/transport
+ * bitmask semantics. VM creates capabilities through ConnectivityManager which
+ * populates the single logical host-backed network.
  */
 public class NetworkCapabilities {
-
     public static final int TRANSPORT_CELLULAR = 0;
     public static final int TRANSPORT_WIFI = 1;
     public static final int TRANSPORT_BLUETOOTH = 2;
@@ -39,22 +39,111 @@ public class NetworkCapabilities {
     public static final int NET_CAPABILITY_OEM_PAID = 22;
     public static final int NET_CAPABILITY_OEM_PRIVATE = 23;
 
+    private long transports;
+    private long capabilities;
+    private int upBandwidthKbps = 100000;
+    private int downBandwidthKbps = 100000;
+
     public NetworkCapabilities() {
     }
 
+    public NetworkCapabilities(NetworkCapabilities other) {
+        if (other != null) {
+            transports = other.transports;
+            capabilities = other.capabilities;
+            upBandwidthKbps = other.upBandwidthKbps;
+            downBandwidthKbps = other.downBandwidthKbps;
+        }
+    }
+
     public boolean hasCapability(int capability) {
-        return false;
+        if (capability < 0 || capability >= 64) return false;
+        return (capabilities & (1L << capability)) != 0;
     }
 
     public boolean hasTransport(int transportType) {
-        return transportType == TRANSPORT_WIFI;
+        if (transportType < 0 || transportType >= 64) return false;
+        return (transports & (1L << transportType)) != 0;
+    }
+
+    public void addCapability(int capability) {
+        if (capability >= 0 && capability < 64) capabilities |= (1L << capability);
+    }
+
+    public void removeCapability(int capability) {
+        if (capability >= 0 && capability < 64) capabilities &= ~(1L << capability);
+    }
+
+    public void addTransportType(int transportType) {
+        if (transportType >= 0 && transportType < 64) transports |= (1L << transportType);
+    }
+
+    public void removeTransportType(int transportType) {
+        if (transportType >= 0 && transportType < 64) transports &= ~(1L << transportType);
+    }
+
+    public int[] getCapabilities() {
+        int count = 0;
+        for (int i = 0; i < 64; i++) if ((capabilities & (1L << i)) != 0) count++;
+        int[] out = new int[count];
+        int k = 0;
+        for (int i = 0; i < 64; i++) if ((capabilities & (1L << i)) != 0) out[k++] = i;
+        return out;
+    }
+
+    public int[] getTransportTypes() {
+        int count = 0;
+        for (int i = 0; i < 64; i++) if ((transports & (1L << i)) != 0) count++;
+        int[] out = new int[count];
+        int k = 0;
+        for (int i = 0; i < 64; i++) if ((transports & (1L << i)) != 0) out[k++] = i;
+        return out;
     }
 
     public int getLinkUpstreamBandwidthKbps() {
-        return 100000;
+        return upBandwidthKbps;
     }
 
     public int getLinkDownstreamBandwidthKbps() {
-        return 100000;
+        return downBandwidthKbps;
+    }
+
+    public void setLinkUpstreamBandwidthKbps(int bw) {
+        upBandwidthKbps = bw;
+    }
+
+    public void setLinkDownstreamBandwidthKbps(int bw) {
+        downBandwidthKbps = bw;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (!(o instanceof NetworkCapabilities)) return false;
+        NetworkCapabilities other = (NetworkCapabilities) o;
+        return transports == other.transports && capabilities == other.capabilities
+                && upBandwidthKbps == other.upBandwidthKbps
+                && downBandwidthKbps == other.downBandwidthKbps;
+    }
+
+    @Override
+    public int hashCode() {
+        int h = (int) (transports ^ (transports >>> 32));
+        h = 31 * h + (int) (capabilities ^ (capabilities >>> 32));
+        h = 31 * h + upBandwidthKbps;
+        return 31 * h + downBandwidthKbps;
+    }
+
+    @Override
+    public String toString() {
+        StringBuilder sb = new StringBuilder("[ Transports: ");
+        boolean first = true;
+        for (int i = 0; i < 64; i++) {
+            if ((transports & (1L << i)) != 0) {
+                if (!first) sb.append('|');
+                sb.append("TRANSPORT_").append(i);
+                first = false;
+            }
+        }
+        return sb.append(" Capabilities: ").append(capabilities).append(']').toString();
     }
 }

@@ -22,6 +22,11 @@ public class WebSettings {
     private String mUserAgent;
     private int mTextZoom = 100;
     private int mCacheMode = 0;
+    private boolean mUseWideViewPort;
+    private boolean mLoadWithOverviewMode;
+    private boolean mSupportZoom = true;
+    private boolean mBuiltInZoomControls;
+    private boolean mMediaPlaybackRequiresUserGesture = true;
 
     public String getUserAgentString() {
         if (mUserAgent == null) mUserAgent = getDefaultUserAgent(null);
@@ -59,7 +64,13 @@ public class WebSettings {
     public void setDefaultTextEncodingName(String encoding) {}
     public void setPluginState(PluginState state) {}
     public void setRenderPriority(RenderPriority priority) {}
-    public void setMediaPlaybackRequiresUserGesture(boolean require) {}
+    public void setMediaPlaybackRequiresUserGesture(boolean require) {
+        mMediaPlaybackRequiresUserGesture = require;
+    }
+
+    public boolean getMediaPlaybackRequiresUserGesture() {
+        return mMediaPlaybackRequiresUserGesture;
+    }
     public void setMixedContentMode(int mode) {}
     public void setSafeBrowsingEnabled(boolean enabled) {}
     public void setSaveFormData(boolean save) {}
@@ -91,15 +102,35 @@ public class WebSettings {
     }
 
     public void setUseWideViewPort(boolean use) {
+        mUseWideViewPort = use;
+    }
+
+    public boolean getUseWideViewPort() {
+        return mUseWideViewPort;
     }
 
     public void setLoadWithOverviewMode(boolean overview) {
+        mLoadWithOverviewMode = overview;
+    }
+
+    public boolean getLoadWithOverviewMode() {
+        return mLoadWithOverviewMode;
     }
 
     public void setSupportZoom(boolean support) {
+        mSupportZoom = support;
+    }
+
+    public boolean supportZoom() {
+        return mSupportZoom;
     }
 
     public void setBuiltInZoomControls(boolean enabled) {
+        mBuiltInZoomControls = enabled;
+    }
+
+    public boolean getBuiltInZoomControls() {
+        return mBuiltInZoomControls;
     }
 
     public void setTextZoom(int textZoom) {

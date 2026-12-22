@@ -21,8 +21,20 @@ public abstract class Service extends Context {
         super();
     }
 
-    public final Context getApplication() {
-        return this;
+    private Application mApplication;
+
+    /**
+     * AOSP 签名：()Landroid/app/Application;（协变返回）。
+     * attach 前 fallback 到当前进程 Application 单例。
+     */
+    public final Application getApplication() {
+        if (mApplication == null) {
+            Context app = getApplicationContext();
+            if (app instanceof Application) {
+                mApplication = (Application) app;
+            }
+        }
+        return mApplication;
     }
 
     public void onCreate() {

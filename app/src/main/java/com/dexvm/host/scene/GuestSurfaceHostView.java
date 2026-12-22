@@ -1,6 +1,7 @@
 package com.dexvm.host.scene;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.net.Uri;
@@ -8,7 +9,13 @@ import android.view.Surface;
 import android.view.TextureView;
 import android.view.MotionEvent;
 import android.view.View;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.VideoView;
 
@@ -31,6 +38,15 @@ public final class GuestSurfaceHostView extends FrameLayout {
     private View content;
     private int touchDownCount;
     private int touchUpCount;
+    private int appliedWebSettings = -1;
+    private int appliedWebTextZoom = -1;
+    private String appliedWebUserAgent = "";
+    private int appliedWebScriptSeq = 0;
+    private String pendingWebScript = "";
+    private int lastWebProgress = -1;
+    private boolean webPageFinished;
+    private boolean webPayloadLoaded;
+    private String loadedWebPayload = "";
 
     public GuestSurfaceHostView(Context context, String apkPath) {
         super(context);
@@ -73,8 +89,13 @@ public final class GuestSurfaceHostView extends FrameLayout {
     public void bind(SceneNode node) {
         objectId = node.objectId;
         String payload = node.text == null ? "" : node.text;
-        if (boundRole == node.semanticRole && payload.equals(boundPayload)
+        boolean reuseWebView = node.semanticRole == SceneSemantics.SCENE_ROLE_WEB_CONTENT
+                && boundRole == node.semanticRole && content != null
+                && guestSurfaceId == node.guestSurfaceId;
+        if (boundRole == node.semanticRole
+                && (reuseWebView || payload.equals(boundPayload))
                 && guestSurfaceId == node.guestSurfaceId && content != null) {
+            boundPayload = payload;
             applyNode(node);
             return;
         }
@@ -86,17 +107,16 @@ public final class GuestSurfaceHostView extends FrameLayout {
         if (node.semanticRole == SceneSemantics.SCENE_ROLE_WEB_CONTENT) {
             WebView web = new WebView(getContext());
             web.setBackgroundColor(Color.WHITE);
-            // 无 viewport 的 loadData 载荷会被 WebView 当成"窄布局的桌面页"处理：
-            // 启用 wide viewport + 文本自动放大（font boosting），16px CSS 被放大
-            // 十余倍，整块只剩"Offline W"几个巨字且溢出边界。固定布局宽度、
-            // 关闭总览缩放与字号缩放，让 CSS px 与设备 px 一一对应。
-            android.webkit.WebSettings settings = web.getSettings();
-            settings.setUseWideViewPort(false);
-            settings.setLoadWithOverviewMode(false);
-            settings.setTextZoom(100);
-            settings.setJavaScriptEnabled(false);
-            web.setInitialScale(100);
-            web.loadDataWithBaseURL(null, payload, "text/html", "UTF-8", null);
+            installWebViewObservers(web);
+            appliedWebSettings = -1;
+            appliedWebTextZoom = -1;
+            appliedWebUserAgent = "";
+            appliedWebScriptSeq = 0;
+            pendingWebScript = "";
+            lastWebProgress = -1;
+            webPageFinished = false;
+            webPayloadLoaded = false;
+            loadedWebPayload = "";
             content = web;
         } else if (isVideoPayload(payload)) {
             VideoView video = new VideoView(getContext());
@@ -191,6 +211,180 @@ public final class GuestSurfaceHostView extends FrameLayout {
             if (!local.equals(getClipBounds())) setClipBounds(local);
         } else if (getClipBounds() != null) {
             setClipBounds(null);
+        }
+        if (content instanceof WebView) {
+            applyWebViewNode(node);
+        }
+    }
+
+    private void dispatchWebEvent(int type, String url, String extra, int progress) {
+        dispatchWebEvent(type, url, extra, "", progress);
+    }
+
+    private void dispatchWebEvent(int type, String url, String extra, String extra2,
+                                  int progress) {
+        if (objectId == 0) return;
+        NativeBridge.nativeDispatchWebViewEvent(objectId, type, url, extra, extra2, progress);
+    }
+
+    private void installWebViewObservers(WebView web) {
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                webPageFinished = false;
+                lastWebProgress = 0;
+                dispatchWebEvent(1, url, "", 0);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                webPageFinished = true;
+                lastWebProgress = 100;
+                dispatchWebEvent(2, url, "", 100);
+                if (!pendingWebScript.isEmpty()) {
+                    String script = pendingWebScript;
+                    pendingWebScript = "";
+                    view.evaluateJavascript(script, null);
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        WebResourceError error) {
+                String url = request != null && request.getUrl() != null
+                        ? request.getUrl().toString() : view.getUrl();
+                String desc = error != null && error.getDescription() != null
+                        ? error.getDescription().toString() : "";
+                int code = error != null ? error.getErrorCode() : 0;
+                dispatchWebEvent(5, url, desc, code);
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (newProgress < 100 && newProgress / 10 == lastWebProgress / 10) return;
+                lastWebProgress = newProgress;
+                dispatchWebEvent(4, view.getUrl(), "", newProgress);
+            }
+
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                dispatchWebEvent(3, view.getUrl(), title == null ? "" : title, 0);
+            }
+
+            @Override
+            public boolean onJsAlert(WebView view, String url, String message,
+                                     final JsResult result) {
+                int token = WebViewDialogBridge.register(new WebViewDialogBridge.Result() {
+                    @Override
+                    public void confirm(String value) {
+                        result.confirm();
+                    }
+
+                    @Override
+                    public void cancel() {
+                        result.cancel();
+                    }
+                });
+                dispatchWebEvent(7, url, message == null ? "" : message, "", token);
+                return true;
+            }
+
+            @Override
+            public boolean onJsConfirm(WebView view, String url, String message,
+                                       final JsResult result) {
+                int token = WebViewDialogBridge.register(new WebViewDialogBridge.Result() {
+                    @Override
+                    public void confirm(String value) {
+                        result.confirm();
+                    }
+
+                    @Override
+                    public void cancel() {
+                        result.cancel();
+                    }
+                });
+                dispatchWebEvent(8, url, message == null ? "" : message, "", token);
+                return true;
+            }
+
+            @Override
+            public boolean onJsPrompt(WebView view, String url, String message,
+                                      String defaultValue, final JsPromptResult result) {
+                int token = WebViewDialogBridge.register(new WebViewDialogBridge.Result() {
+                    @Override
+                    public void confirm(String value) {
+                        result.confirm(value == null ? "" : value);
+                    }
+
+                    @Override
+                    public void cancel() {
+                        result.cancel();
+                    }
+                });
+                dispatchWebEvent(6, url, message == null ? "" : message,
+                        defaultValue == null ? "" : defaultValue, token);
+                return true;
+            }
+        });
+    }
+
+    private void applyWebViewNode(SceneNode node) {
+        if (!(content instanceof WebView)) return;
+        WebView web = (WebView) content;
+        android.webkit.WebSettings settings = web.getSettings();
+        int flags = node.webViewSettings();
+        if (flags != appliedWebSettings) {
+            settings.setJavaScriptEnabled((flags & 1) != 0);
+            settings.setDomStorageEnabled((flags & 2) != 0);
+            settings.setUseWideViewPort((flags & 4) != 0);
+            settings.setLoadWithOverviewMode((flags & 8) != 0);
+            settings.setSupportZoom((flags & 16) != 0);
+            settings.setBuiltInZoomControls((flags & 16) != 0);
+            settings.setLoadsImagesAutomatically((flags & 32) != 0);
+            settings.setMediaPlaybackRequiresUserGesture((flags & 64) != 0);
+            appliedWebSettings = flags;
+        }
+        int textZoom = node.webViewTextZoom();
+        if (textZoom > 0 && textZoom != appliedWebTextZoom) {
+            settings.setTextZoom(textZoom);
+            appliedWebTextZoom = textZoom;
+        }
+        String userAgent = node.webViewUserAgent();
+        if (!userAgent.isEmpty() && !userAgent.equals(appliedWebUserAgent)) {
+            settings.setUserAgentString(userAgent);
+            appliedWebUserAgent = userAgent;
+        }
+        String payload = node.text == null ? "" : node.text;
+        if (!webPayloadLoaded || !payload.equals(loadedWebPayload)) {
+            webPayloadLoaded = true;
+            loadedWebPayload = payload;
+            webPageFinished = false;
+            pendingWebScript = "";
+            lastWebProgress = -1;
+            String trimmed = payload.trim();
+            boolean isRemoteUrl = (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
+                    && !trimmed.contains("\n") && !trimmed.contains("<");
+            if (isRemoteUrl) {
+                // AOSP WebView.loadUrl(url) 与 loadData(html) 是两条语义：
+                // 对 http(s) 地址按 URL 导航，而不是把地址字符串当 HTML 源码渲染。
+                web.loadUrl(trimmed);
+            } else {
+                web.setInitialScale(100);
+                web.loadDataWithBaseURL(null, payload, "text/html", "UTF-8", null);
+            }
+        }
+        int scriptSeq = node.webViewScriptSeq();
+        if (scriptSeq != appliedWebScriptSeq) {
+            String script = node.webViewScript();
+            appliedWebScriptSeq = scriptSeq;
+            if (!script.isEmpty()) {
+                if (webPageFinished) {
+                    web.evaluateJavascript(script, null);
+                } else {
+                    pendingWebScript = script;
+                }
+            }
         }
     }
 

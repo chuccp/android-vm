@@ -742,17 +742,27 @@ public class MainActivity extends Activity {
         GuestAppTask next = wasActive ? pendingTask : null;
         if (wasActive) pendingTask = null;
         boolean guestSelfExited = false;
+        boolean guestRelaunchRequested = false;
         if (processId > 0) {
             try {
                 guestSelfExited = NativeBridge.nativeAppProcessSelfExited(processId);
             } catch (Throwable ignored) {
             }
+            try {
+                guestRelaunchRequested =
+                        NativeBridge.nativeAppProcessRelaunchRequested(processId);
+            } catch (Throwable ignored) {
+            }
         }
-        if (guestSelfExited && wasActive) {
+        // AOSP 语义：进程先 startActivity 再 killProcess(self)（崩溃恢复/Welcome
+        // 热重启）时，系统会在新进程中拉起挂起的 Activity。宿主此时自动重新冷启
+        // 该应用，而不是停在旧进程最后一帧（旧帧已冻结，点击无响应）。
+        boolean autoRelaunch = guestSelfExited && guestRelaunchRequested && wasActive;
+        if (guestSelfExited && wasActive && !autoRelaunch) {
             // 应用内 Process.killProcess(self) / System.exit：进程终止即离开前台回到桌面。
             sessionExitRequested = true;
         }
-        if (!destroyed && wasActive) finishRun(task.entry.label, result);
+        if (!destroyed && wasActive && !autoRelaunch) finishRun(task.entry.label, result);
         if (processId > 0) {
             try {
                 NativeBridge.nativeReleaseAppProcess(processId);
@@ -761,6 +771,17 @@ public class MainActivity extends Activity {
         }
         task.processId = 0;
         guestTasks.remove(task.apkPath(), task);
+        if (!destroyed && wasActive && autoRelaunch) {
+            activeTask = null;
+            GuestAppTask relaunched = new GuestAppTask(task.entry);
+            guestTasks.put(relaunched.apkPath(), relaunched);
+            activateGuestTask(relaunched);
+            if (hostShell != null) {
+                hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
+            }
+            refreshApps();
+            return;
+        }
         if (!destroyed && hostShell != null) {
             hostShell.notifyAppsChanged(apps.size(), liveTaskCount());
         }

@@ -219,7 +219,21 @@ VObject* NewNetwork(VMState& state, int32_t net_id) {
 
 VObject* NewNetworkCapabilities(VMState& state) {
   bool ok = true;
-  return NewLibObject(state, "Landroid/net/NetworkCapabilities;", {}, nullptr, 0, &ok);
+  VObject* caps = NewLibObject(state, "Landroid/net/NetworkCapabilities;", {}, nullptr, 0, &ok);
+  if (caps != nullptr) {
+    // 宿主单逻辑网络：WIFI transport + 已验证/互联网/非受限/受信任/非VPN/非漫游/前台/非拥塞/非挂起/非计费
+    auto call1 = [&](const char* method, int value) {
+      Value a{};
+      a.i = value;
+      Value out{};
+      InvokeVirtualNamed(state, caps, method, {"I"}, "V", &a, 1, &out);
+      state.ClearException();
+    };
+    call1("addTransportType", 1);
+    static const int kCaps[] = {11, 12, 13, 14, 15, 16, 18, 19, 20, 21};
+    for (int c : kCaps) call1("addCapability", c);
+  }
+  return caps;
 }
 
 VObject* NewLinkProperties(VMState& state) {

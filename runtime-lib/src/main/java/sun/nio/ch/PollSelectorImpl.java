@@ -89,20 +89,19 @@ public final class PollSelectorImpl extends AbstractSelector {
             }
             ops[i] = k.interestOps();
         }
+        // native select 原地把 ops[] 改写为就绪位（0=未就绪），返回值仅为计数；
+        // 必须按改写后的就绪位建 selected 集，不能把所有已注册 key 当就绪。
         VmChannelIO.select(fds, ops, wakeupFd(), nativeTimeoutMs);
-        int ready = 0;
+        int added = 0;
         for (int i = 0; i < count; i++) {
             SelectionKey k = snapshot.get(i);
-            if (ops[i] != 0 && k.isValid()) {
-                ((PollSelectionKey) k).setReadyOps(ops[i]);
-                if (selected.add(k)) {
-                    ready++;
-                }
-            } else {
-                ((PollSelectionKey) k).setReadyOps(0);
+            int readyOps = k.isValid() ? (ops[i] & k.interestOps()) : 0;
+            ((PollSelectionKey) k).setReadyOps(readyOps);
+            if (readyOps != 0 && selected.add(k)) {
+                added++;
             }
         }
-        return selected.size();
+        return added;
     }
 
     @Override

@@ -182,6 +182,37 @@ public final class SceneNode {
         return property == null ? 0 : property.uint32Value();
     }
 
+    /** guest WebSettings 语义位图（JS/DOM/wide/overview/zoom/images/gesture）。 */
+    public int webViewSettings() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_WEBVIEW_SETTINGS);
+        return property == null ? 32 : property.uint32Value();
+    }
+
+    public int webViewTextZoom() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_WEBVIEW_TEXT_ZOOM);
+        return property == null ? 100 : property.uint32Value();
+    }
+
+    public String webViewUserAgent() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_WEBVIEW_USER_AGENT);
+        return property == null ? "" : property.stringValue();
+    }
+
+    public int webViewScriptSeq() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ);
+        return property == null ? 0 : property.uint32Value();
+    }
+
+    public String webViewScript() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT);
+        return property == null ? "" : property.stringValue();
+    }
+
     public boolean isVisible() {
         return (flags & SceneSemantics.FLAG_VISIBLE) != 0;
     }

@@ -1243,7 +1243,7 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
     if (arr != nullptr) {
       for (size_t i = 0; i < vm_attr_strings.size(); i++) {
         ObjHeader* sv = reinterpret_cast<ObjHeader*>(state.linker->AllocString(
-            std::u16string(vm_attr_strings[i].begin(), vm_attr_strings[i].end())));
+            ResToU16(vm_attr_strings[i])));
         std::memcpy(arr->data() + i * 8, &sv, sizeof(sv));
       }
       if (VField* f = FindInstanceField(ta_cls, "mStrings")) {
@@ -1532,7 +1532,7 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
     if (arr != nullptr) {
       for (size_t i = 0; i < strings.size(); i++) {
         ObjHeader* s = reinterpret_cast<ObjHeader*>(state.linker->AllocString(
-            std::u16string(strings[i].begin(), strings[i].end())));
+            ResToU16(strings[i])));
         std::memcpy(arr->data() + i * 8, &s, sizeof(s));
       }
       if (VField* f = FindInstanceField(ta_cls, "mStrings")) {

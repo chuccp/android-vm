@@ -84,6 +84,10 @@ public final class ActionAdapter implements HostWidgetAdapter {
     }
 
     private String imageKey(SceneNode node) {
+        if (node.guestImageResource != 0) {
+            return "guest:" + node.processId + ":" + node.windowId + ":"
+                    + node.guestImageResource + ":" + node.generation;
+        }
         if (node.imageResourceId != 0) {
             com.dexvm.host.scene.model.SceneResource resource =
                     environment.resource(node.imageResourceId);
@@ -94,10 +98,6 @@ public final class ActionAdapter implements HostWidgetAdapter {
             return "resource:" + node.processId + ":" + node.windowId + ":"
                     + resource.processId + ":" + node.imageResourceId + ":"
                     + resource.generation + ":" + hash;
-        }
-        if (node.guestImageResource != 0) {
-            return "guest:" + node.processId + ":" + node.windowId + ":"
-                    + node.guestImageResource + ":" + node.generation;
         }
         return "none:" + node.processId + ":" + node.windowId + ":"
                 + node.generation;

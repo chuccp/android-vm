@@ -135,6 +135,16 @@ public final class SceneSemantics {
     public static final int PROPERTY_KEY_CUSTOM_FONT = 5;
     /** kResourceRef — app-owned ViewGroup dispatchDraw overlay 绘制流资源 id。 */
     public static final int PROPERTY_KEY_OVERLAY_DRAW = 6;
+    /** kU32 — guest WebSettings 语义位图。 */
+    public static final int PROPERTY_KEY_WEBVIEW_SETTINGS = 7;
+    /** kU32 — guest WebSettings.getTextZoom()。 */
+    public static final int PROPERTY_KEY_WEBVIEW_TEXT_ZOOM = 8;
+    /** kStringUtf8 — guest WebSettings.getUserAgentString()。 */
+    public static final int PROPERTY_KEY_WEBVIEW_USER_AGENT = 9;
+    /** kU32 — 待执行 JS 序号。 */
+    public static final int PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ = 10;
+    /** kStringUtf8 — 最近一次待执行 JS 脚本。 */
+    public static final int PROPERTY_KEY_WEBVIEW_SCRIPT = 11;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

@@ -1542,6 +1542,10 @@ namespace {
 // 返回 1=就绪 0=超时(deadline 到) -1=错误（errno 保留）。
 int CooperativePoll(int fd, short events, long long deadline_ms) {
   for (;;) {
+    if (dexvm::runtime::GuestExecutionCancelled()) {
+      errno = ECANCELED;
+      return -1;
+    }
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = events;

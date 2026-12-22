@@ -132,6 +132,8 @@ public final class NativeBridge {
 
     public static native boolean nativeAppProcessSelfExited(int processId);
 
+    public static native boolean nativeAppProcessRelaunchRequested(int processId);
+
     public static native void nativeStopAppProcess(int processId);
 
     /** 多会话后台驻留：协作挂起/恢复指定 AppProcess 的 guest 会话（保留 VM/UI 状态）。 */
@@ -199,6 +201,9 @@ public final class NativeBridge {
      * Raw touch transport. Guest owns hit-testing and dispatch; the host sends
      * the same action/pointer/time fields it received from MotionEvent.
      */
+    public static native void nativeDispatchWebViewEvent(int objectId, int type,
+            String url, String extra, String extra2, int progress);
+
     public static native void nativeDispatchTouch(int action, int pointerCount,
                                                   long downTime, long eventTime,
                                                   float[] xs, float[] ys, int[] pointerIds,
