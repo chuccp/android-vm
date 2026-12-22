@@ -1,6 +1,8 @@
 package com.dexvm.host.scene.adapter;
 
 import android.content.Context;
+import android.graphics.drawable.Drawable;
+import android.widget.CompoundButton;
 import android.widget.CheckBox;
 import android.widget.CheckedTextView;
 import android.widget.RadioButton;
@@ -62,8 +64,34 @@ public final class ToggleAdapter implements HostWidgetAdapter {
             HostViewSupport.syncText((TextView) binding.view, node);
         }
         HostViewSupport.applyBackground(binding.view, node, environment);
+        applyButtonDrawable(binding, node);
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
+    }
+
+    /** CompoundButton android:button 自定义 drawable（selector/webp 等）。 */
+    private void applyButtonDrawable(ViewBinding binding, SceneNode node) {
+        if (!(binding.view instanceof CompoundButton)) return;
+        int rid = node.guestButtonResource;
+        Integer prev = binding.adapterState instanceof Integer
+                ? (Integer) binding.adapterState : null;
+        if (prev != null && prev.intValue() == rid) return;
+        CompoundButton cb = (CompoundButton) binding.view;
+        if (rid == 0) {
+            binding.adapterState = 0;
+            return;
+        }
+        if (environment == null) return;
+        Drawable cached = environment.guestDrawable(cb.getContext(), rid);
+        if (cached == null) return;
+        Drawable chosen = cached;
+        Drawable.ConstantState state = cached.getConstantState();
+        if (state != null) {
+            Drawable d = state.newDrawable(cb.getResources());
+            if (d != null) chosen = d.mutate();
+        }
+        cb.setButtonDrawable(chosen);
+        binding.adapterState = rid;
     }
 
     @Override

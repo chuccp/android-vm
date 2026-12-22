@@ -273,6 +273,7 @@ struct SceneNode {
   uint32_t background_resource_id = 0;
   int32_t guest_image_resource = 0;
   int32_t guest_background_resource = 0;
+  int32_t guest_button_resource = 0;
   // TextView compound drawables: [start, top, end, bottom] guest drawable
   // resource ids + drawablePadding + drawableTint ARGB.
   int32_t compound_drawable_side[4] = {0, 0, 0, 0};

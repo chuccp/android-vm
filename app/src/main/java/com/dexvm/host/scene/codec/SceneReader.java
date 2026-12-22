@@ -235,6 +235,7 @@ final class SceneReader {
         node.backgroundResourceId = in.getInt();
         node.guestImageResource = in.getInt();
         node.guestBackgroundResource = in.getInt();
+        node.guestButtonResource = in.getInt();
         for (int i = 0; i < node.compoundDrawableSide.length; i++) {
             node.compoundDrawableSide[i] = in.getInt();
         }

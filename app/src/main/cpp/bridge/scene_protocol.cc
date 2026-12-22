@@ -500,6 +500,7 @@ bool NodeEqual(const render::SceneNode& a, const render::SceneNode& b) {
          a.background_resource_id == b.background_resource_id &&
          a.guest_image_resource == b.guest_image_resource &&
          a.guest_background_resource == b.guest_background_resource &&
+         a.guest_button_resource == b.guest_button_resource &&
          std::equal(std::begin(a.compound_drawable_side),
                     std::end(a.compound_drawable_side),
                     std::begin(b.compound_drawable_side)) &&
@@ -888,6 +889,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     node.guest_background_resource = IntProp(view, kPropBackgroundResource, 0);
     node.guest_image_resource = IntProp(view, kPropImageResource, 0);
+    node.guest_button_resource = IntProp(view, kPropButtonDrawableResource, 0);
     if (const PropValue* cdp = FindProp(view, kPropCompoundDrawables)) {
       if (cdp->bytes.size() >= sizeof(int32_t) * 6) {
         int32_t packed[6];
@@ -1566,6 +1568,7 @@ void WriteNode(std::vector<uint8_t>* out, const render::SceneNode& node) {
   PutU32(out, node.background_resource_id);
   PutI32(out, node.guest_image_resource);
   PutI32(out, node.guest_background_resource);
+  PutI32(out, node.guest_button_resource);
   for (int i = 0; i < 4; ++i) PutI32(out, node.compound_drawable_side[i]);
   PutI32(out, node.compound_drawable_padding);
   PutU32(out, node.compound_drawable_tint);
@@ -1694,6 +1697,7 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
       !in.U32(&node->background_resource_id) ||
       !in.I32(&node->guest_image_resource) ||
       !in.I32(&node->guest_background_resource) ||
+      !in.I32(&node->guest_button_resource) ||
       !in.I32(&node->compound_drawable_side[0]) ||
       !in.I32(&node->compound_drawable_side[1]) ||
       !in.I32(&node->compound_drawable_side[2]) ||

@@ -1,6 +1,7 @@
 package android.widget;
 
 import android.content.Context;
+import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 
 /**
@@ -84,5 +85,29 @@ public abstract class CompoundButton extends Button {
 
     public void setOnCheckedChangeListener(OnCheckedChangeListener listener) {
         mOnCheckedChangeListener = listener;
+    }
+
+    /** AOSP 同形：android:button 指定的勾选控件 drawable。 */
+    private Drawable mButtonDrawable;
+    private int mButtonResource;
+
+    public void setButtonDrawable(Drawable drawable) {
+        if (mButtonDrawable != drawable) {
+            mButtonDrawable = drawable;
+            if (drawable == null) mButtonResource = 0;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public void setButtonDrawable(int resId) {
+        mButtonResource = resId;
+        Drawable drawable = resId == 0 ? null : getContext().getDrawable(resId);
+        setButtonDrawable(drawable);
+        mButtonResource = resId;
+    }
+
+    public Drawable getButtonDrawable() {
+        return mButtonDrawable;
     }
 }

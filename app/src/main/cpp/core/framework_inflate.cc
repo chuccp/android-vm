@@ -87,6 +87,7 @@ const char* AttrNameById(uint32_t id) {
     case 0x0101053c: return "layout_marginVertical";
     case 0x0101014f: return "text";
     case 0x01010150: return "hint";
+    case 0x01010107: return "button";
     case 0x01010095: return "textSize";
     case 0x01010098: return "textColor";
     case 0x0101009a: return "textColorHint";
@@ -2085,6 +2086,23 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             else if (name == "drawableRight") cd_right = rid;
             else if (name == "drawableTop") cd_top = rid;
             else if (name == "drawableBottom") cd_bottom = rid;
+          }
+        } else if (name == "button") {
+          // CompoundButton（CheckBox/RadioButton/ToggleButton）android:button
+          // 自定义勾选控件 drawable；AOSP 构造器按 attr 调 setButtonDrawable。
+          if (attr.value_type == kValueReference ||
+              attr.value_type == kValueDynamicReference) {
+            int32_t rid = static_cast<int32_t>(attr.value_data);
+            Value arg{};
+            arg.i = rid;
+            dexvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                dexvm::runtime::VirtualCallFailure::kReturnFalse;
+            dexvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setButtonDrawable", {"I"}, "V", &arg, 1,
+                nullptr, policy);
+            ctx.state.ClearException();
           }
         } else if (name == "drawablePadding") {
           float px = 0;

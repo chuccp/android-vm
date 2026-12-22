@@ -39,6 +39,8 @@ public final class SceneNode {
     public int textSpanResourceId;
     public int guestImageResource;
     public int guestBackgroundResource;
+    /** CompoundButton android:button drawable res id. */
+    public int guestButtonResource;
     /** TextView compound drawables: [start, top, end, bottom] guest drawable res ids. */
     public final int[] compoundDrawableSide = new int[4];
     public int compoundDrawablePadding;

@@ -2064,6 +2064,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           add(kPropChecked, PropValue::Bool(ViewI(view, "mChecked") != 0));
           add(kPropCheckable, PropValue::Bool(true));
         }
+        // CompoundButton 的 android:button 自定义 drawable（CheckBox/RadioButton 等）。
+        if (FindField(view->klass, "mButtonResource") != nullptr) {
+          add(kPropButtonDrawableResource, PropValue::Int(ViewI(view, "mButtonResource")));
+        }
         add(kPropViewInputType, PropValue::Int(ViewI(view, "mInputType")));
         add(kPropMaxLines, PropValue::Int(ViewI(view, "mMaxLines")));
         if (ObjHeader* ellipsize = ViewRef(view, "mEllipsize")) {
