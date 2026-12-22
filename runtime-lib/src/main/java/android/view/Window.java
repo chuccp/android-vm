@@ -173,6 +173,7 @@ public class Window {
 
     public void setStatusBarColor(int color) {
         mStatusBarColor = color;
+        VmHostWindowInsets.statusBarColor(color);
     }
 
     public int getStatusBarColor() {
@@ -339,6 +340,7 @@ public class Window {
     private void dispatchWindowAttributesChanged() {
         // AOSP：窗口已 attach 时 setAttributes/setLayout 等会走
         // WindowManager.updateViewLayout；这里通知 VM 窗口登记按新 LayoutParams 重排。
+        VmHostWindowInsets.windowFlags(getAttributes().flags);
         android.app.VmHostDialog.updateWindow(this, getLayoutWidthForVm(),
                 getLayoutHeightForVm(), getLayoutGravityForVm());
         if (mCallback != null) mCallback.onWindowAttributesChanged(getAttributes());

@@ -60,6 +60,7 @@
 #include "core/builtins_api/classloader.h"
 #include "vm/virtual_invoke.h"
 #include "core/framework_builtins.h"
+#include "core/lib_object_factory.h"
 #include "core/framework_api/misc.h"
 
 namespace dexvm::runtime {
@@ -1045,6 +1046,179 @@ Value SLParseConfig(VMState& state, VObject* self, const Value* args, size_t n, 
     return Value{};
   }
   *ok = true;
+  return r;
+}
+
+namespace {
+// java.io.File.path（runtime-lib File 的 guest 路径槽）
+std::string GuestFilePath(VObject* file) {
+  if (file == nullptr || file->klass == nullptr) return "";
+  VField* f = FindInstanceField(file->klass, "path");
+  if (f == nullptr) return "";
+  auto* s = reinterpret_cast<VString*>(GetRefField(file, f->offset));
+  return s != nullptr ? s->ToModifiedUtf8() : "";
+}
+
+VObject* NewGuestDexFile(VMState& state) {
+  VClass* cls = state.linker->FindClass("Ldalvik/system/DexFile;");
+  if (cls == nullptr || !state.linker->InitializeClass(cls, &state)) return nullptr;
+  return state.linker->AllocObject(cls);
+}
+
+// AOSP DexPathList.makeDexElements(List<File>, File, List<IOException>, ClassLoader)：
+// 为每个文件建 Element(File path, DexFile dexFile, File zip) 并把其中 dex 挂到
+// 目标 loader 状态（VM 的类查找走 LoaderState；等价 ART 中 Element 进入 dexElements
+// 后 defineClass 从 DexFile 解析）。没有 dex 的普通目录项保留为仅资源 Element。
+Value MakeDexElementsCommon(VMState& state, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  VObject* list_obj = (n >= 1 && !IsNullArg(args[0])) ? reinterpret_cast<VObject*>(args[0].ref) : nullptr;
+  VObject* loader_obj = (n >= 4 && !IsNullArg(args[3])) ? reinterpret_cast<VObject*>(args[3].ref) : nullptr;
+  classpath::LoaderRegistry& reg = state.linker->loaders();
+  classpath::LoaderState* st = loader_obj != nullptr ? reg.Lookup(loader_obj) : nullptr;
+  if (st == nullptr) st = reg.default_app();
+  VClass* elem_cls = state.linker->FindClass("Ldalvik/system/DexPathList$Element;");
+  if (elem_cls == nullptr) { *ok = false; return Value{}; }
+  VClass* elem_arr_cls = state.linker->FindArrayClass(elem_cls);
+  if (elem_arr_cls == nullptr) { *ok = false; return Value{}; }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmDpl",
+                      "makeDexElements n=%zu loader=%p st=%p elem=%s arr=%s",
+                      n, loader_obj, st, elem_cls->descriptor.c_str(),
+                      elem_arr_cls->descriptor.c_str());
+  if (loader_obj != nullptr) {
+    VField* plf = FindInstanceField(loader_obj->klass, "pathList");
+    VObject* pl = plf ? reinterpret_cast<VObject*>(GetRefField(loader_obj, plf->offset)) : nullptr;
+    if (pl != nullptr) {
+      VField* def = FindInstanceField(pl->klass, "dexElements");
+      VArray* de = def ? reinterpret_cast<VArray*>(GetRefField(pl, def->offset)) : nullptr;
+      if (de != nullptr) {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmDpl", "before dexElements arrklass=%s len=%d",
+                            de->klass ? de->klass->descriptor.c_str() : "?", de->length);
+        for (int32_t j = 0; j < de->length; j++) {
+          VObject* e = reinterpret_cast<VObject*>(GetArrRef(de, j));
+          __android_log_print(ANDROID_LOG_INFO, "DexVmDpl", "  [%d] obj=%p klass=%s", j, e,
+                              e && e->klass ? e->klass->descriptor.c_str() : "null");
+        }
+      } else {
+        __android_log_print(ANDROID_LOG_INFO, "DexVmDpl", "before dexElements null");
+      }
+    }
+  }
+  std::vector<VObject*> elems;
+  if (list_obj != nullptr) {
+    Value sz{};
+    if (!InvokeVirtualNamed(state, list_obj, "size", {}, "I", nullptr, 0, &sz)) {
+      *ok = false;
+      return Value{};
+    }
+    int count = sz.i;
+    for (int i = 0; i < count; i++) {
+      Value idx{};
+      idx.i = i;
+      Value item{};
+      if (!InvokeVirtualNamed(state, list_obj, "get", {"I"}, "Ljava/lang/Object;", &idx, 1,
+                              &item)) {
+        *ok = false;
+        return Value{};
+      }
+      VObject* file = reinterpret_cast<VObject*>(item.ref);
+      if (file == nullptr) continue;
+      VObject* elem = state.linker->AllocObject(elem_cls);
+      if (elem == nullptr) { *ok = false; return Value{}; }
+      std::string guest_path = GuestFilePath(file);
+      if (!guest_path.empty()) {
+        std::vector<std::vector<uint8_t>> bytes;
+        std::string err;
+        if (ReadDexPathBytes(guest_path, &bytes, &err) && !bytes.empty()) {
+          uint64_t cookie = reg.OpenDexSet(guest_path, std::move(bytes), &err);
+          if (cookie != 0) {
+            for (dex::DexFile* dex : reg.GetDexFiles(cookie)) reg.AttachDex(st, dex);
+          }
+          if (guest_path.size() > 4 &&
+              (guest_path.compare(guest_path.size() - 4, 4, ".apk") == 0 ||
+               guest_path.compare(guest_path.size() - 4, 4, ".jar") == 0)) {
+            bool seen = false;
+            for (const std::string& z : st->resource_zips) {
+              if (z == guest_path) { seen = true; break; }
+            }
+            if (!seen) st->resource_zips.push_back(guest_path);
+          }
+        }
+      }
+      VObject* dex_file = NewGuestDexFile(state);
+      VField* path_f = FindInstanceField(elem_cls, "path");
+      if (path_f != nullptr) {
+        SetRefField(elem, path_f->offset, reinterpret_cast<ObjHeader*>(file));
+      }
+      VField* dex_f = FindInstanceField(elem_cls, "dexFile");
+      if (dex_f != nullptr) {
+        SetRefField(elem, dex_f->offset, reinterpret_cast<ObjHeader*>(dex_file));
+      }
+      VField* zip_f = FindInstanceField(elem_cls, "zip");
+      if (zip_f != nullptr) {
+        SetRefField(elem, zip_f->offset, reinterpret_cast<ObjHeader*>(file));
+      }
+      VField* prim_f = FindInstanceField(elem_cls, "isPrimitive");
+      if (prim_f != nullptr) SetIField(elem, prim_f->offset, 0);
+      elems.push_back(elem);
+    }
+  }
+  VArray* arr = state.linker->AllocArray(elem_arr_cls, static_cast<int32_t>(elems.size()));
+  if (arr == nullptr) { *ok = false; return Value{}; }
+  for (size_t i = 0; i < elems.size(); i++) {
+    SetArrRef(arr, i, reinterpret_cast<ObjHeader*>(elems[i]));
+  }
+  Value r{};
+  r.ref = arr;
+  return r;
+}
+}  // namespace
+
+Value DexPathListMakeDexElements(VMState& state, VObject* self, const Value* args, size_t n,
+                                 bool* ok) {
+  (void)self;
+  return MakeDexElementsCommon(state, args, n, ok);
+}
+
+// AOSP DexPathList.makePathElements：native library 路径元素投影。
+// VM 的 native 库解析走 LoaderState::native_library_path，这里返回等长空数组
+// 供反射注入流程完成 append；目录列表本身由 nativeLibraryDirectories 保存。
+Value DexPathListMakePathElements(VMState& state, VObject* self, const Value* args, size_t n,
+                                  bool* ok) {
+  (void)self; (void)args; (void)n;
+  *ok = true;
+  VClass* obj_cls = state.linker->FindClass("Ljava/lang/Object;");
+  VClass* arr_cls = obj_cls != nullptr ? state.linker->FindArrayClass(obj_cls) : nullptr;
+  if (arr_cls == nullptr) { *ok = false; return Value{}; }
+  VArray* arr = state.linker->AllocArray(arr_cls, 0);
+  if (arr == nullptr) { *ok = false; return Value{}; }
+  Value r{};
+  r.ref = arr;
+  return r;
+}
+
+// AOSP DexPathList.optimizedPathFor(File in, File optimizedDirectory)：反射兜底
+// 用的 dexopt 输出路径（旧版 SDK 路径判定 File.exists()）。
+Value DexPathListOptimizedPathFor(VMState& state, VObject* self, const Value* args, size_t n,
+                                  bool* ok) {
+  (void)self;
+  *ok = true;
+  std::string in_path = (n >= 1 && !IsNullArg(args[0]))
+                             ? GuestFilePath(reinterpret_cast<VObject*>(args[0].ref))
+                             : "";
+  std::string out_path = (n >= 2 && !IsNullArg(args[1]))
+                             ? GuestFilePath(reinterpret_cast<VObject*>(args[1].ref))
+                             : "";
+  std::string result = "";
+  if (!out_path.empty()) {
+    size_t slash = in_path.find_last_of('/');
+    std::string name = slash == std::string::npos ? in_path : in_path.substr(slash + 1);
+    result = out_path + "/" + name + ".dex";
+  }
+  std::u16string u(result.begin(), result.end());
+  VString* s = state.linker->AllocString(u);
+  if (s == nullptr) { *ok = false; return Value{}; }
+  Value r{};
+  r.ref = s;
   return r;
 }
 

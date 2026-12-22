@@ -19,6 +19,12 @@ Value WindowInsetsHostShow(VMState& state, VObject* self, const Value* args, siz
 Value WindowInsetsHostHide(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value WindowInsetsHostAppearance(VMState& state, VObject* self, const Value* args, size_t n,
                                  bool* ok);
+Value WindowInsetsHostSystemUiVisibility(VMState& state, VObject* self, const Value* args,
+                                         size_t n, bool* ok);
+Value WindowInsetsHostWindowFlags(VMState& state, VObject* self, const Value* args, size_t n,
+                                  bool* ok);
+Value WindowInsetsHostStatusBarColor(VMState& state, VObject* self, const Value* args, size_t n,
+                                     bool* ok);
 Value WindowInsetsHostShowIme(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
 Value WindowInsetsHostHideIme(VMState& state, VObject* self, const Value* args, size_t n,

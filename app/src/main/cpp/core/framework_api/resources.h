@@ -36,6 +36,7 @@ Value CtxGetResources(VMState& state, VObject* self, const Value* args, size_t n
 Value ResGetAssets(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetSystem(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmAssetsOpenInApk(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void NotifyGuestLocaleFromConfiguration(VMState& state, VObject* cfg);

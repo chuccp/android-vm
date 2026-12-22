@@ -625,13 +625,13 @@ _Unwind_Reason_Code UnwindLogCb(_Unwind_Context* ctx, void* arg) {
 // do_virtual=false：CallNonvirtual 语义（methodID 本体直调，跳过覆盖实现）。
 // native_fn 已登记：走 native trampoline（SetEntryPointFromJni 等价桩）。
 
-static constexpr size_t kSecCallRingCap = 64;
+static constexpr size_t kSecCallRingCap = 512;
 static thread_local std::string g_jni_call_ring[kSecCallRingCap];
 static thread_local size_t g_jni_call_ring_i = 0;
 static bool SecTraceRingActive() {
   return NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos;
 }
-static constexpr size_t kSecOpRingCap = 64;
+static constexpr size_t kSecOpRingCap = 1024;
 static thread_local std::string g_jni_op_ring[kSecOpRingCap];
 static thread_local size_t g_jni_op_ring_i = 0;
 static bool SecTraceRingActiveForOps() {

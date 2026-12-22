@@ -99,6 +99,11 @@ val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
             // the patched module path and shadowing AGP's own debug classes with
             // stale copies (e.g. ActivityThread).
             "-implicit:none",
+            // android-api-stubs.jar is on the patch path alongside the source
+            // tree. Prefer the source copy of android/* when javac resolves
+            // symbols, otherwise public stub classes (missing runtime-lib
+            // overloads) win over our sources.
+            "-Xprefer:source",
         ),
     )
 }

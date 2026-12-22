@@ -35,6 +35,10 @@ final class GuestPresentationController {
     private String resultText = "";
     private String lastFloatingLog = null;
     private int lastFloatingLogState = -1;
+    // 运行期系统状态栏状态：默认显示、深色图标、白底；随 guest 设置更新。
+    private boolean guestStatusBarVisible = true;
+    private boolean guestLightStatusBar = true;
+    private int guestStatusBarColor = 0xFFFFFFFF;
 
     GuestPresentationController(Activity activity, HostShell shell, GuestSurfaceHost surfaceHost,
                                 BooleanSupplier running, BooleanSupplier sessionMode) {
@@ -47,6 +51,13 @@ final class GuestPresentationController {
 
     void resetSession() {
         startingWindowApplied = false;
+    }
+
+    /** 新会话冷启动时恢复默认状态栏样式，等待 guest 主题/代码覆盖。 */
+    void resetGuestSystemBars() {
+        guestStatusBarVisible = true;
+        guestLightStatusBar = true;
+        guestStatusBarColor = 0xFFFFFFFF;
     }
 
     void clearRunText() {
@@ -103,9 +114,9 @@ final class GuestPresentationController {
         shell.guestCardView.setPadding(0, 0, 0, 0);
         shell.guestCardLayoutParams.setMargins(0, 0, 0, 0);
         shell.guestCardView.setLayoutParams(shell.guestCardLayoutParams);
-        activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         activity.getWindow().setDecorFitsSystemWindows(false);
-        hideSystemBars();
+        applyRunningSystemBars();
     }
 
     void exitFullscreen() {
@@ -120,11 +131,71 @@ final class GuestPresentationController {
         activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         activity.getWindow().setDecorFitsSystemWindows(true);
         WindowInsetsController controller = activity.getWindow().getInsetsController();
-        if (controller != null) controller.show(WindowInsets.Type.systemBars());
+        if (controller != null) {
+            controller.show(WindowInsets.Type.systemBars());
+            controller.setSystemBarsAppearance(
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+        }
+        try {
+            activity.getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        } catch (Throwable ignored) {
+        }
+        shell.restoreDesktopBackdrop();
+        shell.root.requestApplyInsets();
     }
 
-    void hideSystemBarsIfRunning() {
-        if (running.getAsBoolean() && sessionMode.getAsBoolean()) hideSystemBars();
+    void reapplySystemBarsIfRunning() {
+        if (running.getAsBoolean() && sessionMode.getAsBoolean()) applyRunningSystemBars();
+    }
+
+    /** 处理 guest 系统栏/状态栏请求（kind 与 HostUiRequestKind 对齐）。 */
+    boolean applySystemUiRequest(int kind, int first, int second) {
+        switch (kind) {
+            case 1: // show(types)
+                if ((first & WindowInsets.Type.statusBars()) != 0) {
+                    guestStatusBarVisible = true;
+                    applyRunningSystemBars();
+                }
+                return true;
+            case 2: // hide(types)
+                if ((first & WindowInsets.Type.statusBars()) != 0) {
+                    guestStatusBarVisible = false;
+                    applyRunningSystemBars();
+                }
+                return true;
+            case 3: { // setSystemBarsAppearance(appearance, mask)
+                int mask = second & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+                if (mask != 0) {
+                    guestLightStatusBar =
+                            (first & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0;
+                    applyRunningSystemBars();
+                }
+                return true;
+            }
+            case 6: // setStatusBarColor(color)
+                guestStatusBarColor = first;
+                applyRunningSystemBars();
+                return true;
+            case 7: { // View.setSystemUiVisibility(flags)
+                boolean fullscreen = (first & 0x00000004) != 0; // SYSTEM_UI_FLAG_FULLSCREEN
+                boolean light = (first & 0x00002000) != 0;      // SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                guestStatusBarVisible = !fullscreen;
+                guestLightStatusBar = light;
+                applyRunningSystemBars();
+                return true;
+            }
+            case 8: { // WindowManager.LayoutParams.flags
+                boolean fullscreen = (first & 0x00000400) != 0;    // FLAG_FULLSCREEN
+                boolean notFullscreen = (first & 0x00000800) != 0; // FLAG_FORCE_NOT_FULLSCREEN
+                if (fullscreen) guestStatusBarVisible = false;
+                if (notFullscreen) guestStatusBarVisible = true;
+                applyRunningSystemBars();
+                return true;
+            }
+            default:
+                return false;
+        }
     }
 
     void showStandaloneLog() {
@@ -187,12 +258,44 @@ final class GuestPresentationController {
         startingWindowApplied = true;
     }
 
-    private void hideSystemBars() {
+    private void applyRunningSystemBars() {
+        if (!sessionMode.getAsBoolean() && !running.getAsBoolean()) return;
         WindowInsetsController controller = activity.getWindow().getInsetsController();
-        if (controller == null) return;
-        controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-        controller.setSystemBarsBehavior(
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (controller != null) {
+            controller.hide(WindowInsets.Type.navigationBars());
+            if (guestStatusBarVisible) {
+                controller.show(WindowInsets.Type.statusBars());
+            } else {
+                controller.hide(WindowInsets.Type.statusBars());
+            }
+            controller.setSystemBarsAppearance(
+                    guestLightStatusBar ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS : 0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+            controller.setSystemBarsBehavior(
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+        int backdrop = resolveBackdropColor();
+        try {
+            activity.getWindow().setStatusBarColor(backdrop);
+        } catch (Throwable ignored) {
+        }
+        shell.setGuestStatusBackdrop(backdrop);
+        shell.root.requestApplyInsets();
+    }
+
+    /** 透明/半透明状态栏颜色按图标明暗合成不透明底色（host 画面在状态栏下方）。 */
+    private int resolveBackdropColor() {
+        int alpha = (guestStatusBarColor >>> 24) & 0xFF;
+        if (alpha == 255) return guestStatusBarColor;
+        int base = guestLightStatusBar ? 0xFFFFFFFF : 0xFF000000;
+        float a = alpha / 255f;
+        int r = Math.round(((guestStatusBarColor >> 16) & 0xFF) * a
+                + ((base >> 16) & 0xFF) * (1 - a));
+        int g = Math.round(((guestStatusBarColor >> 8) & 0xFF) * a
+                + ((base >> 8) & 0xFF) * (1 - a));
+        int b = Math.round((guestStatusBarColor & 0xFF) * a
+                + (base & 0xFF) * (1 - a));
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 
     private void updateProgressLog() {

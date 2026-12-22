@@ -530,6 +530,12 @@ void BindWellKnownNatives(VClass* klass) {
       {"Landroid/view/VmHostWindowInsets;", "hide", {"I"}, "V", WindowInsetsHostHide},
       {"Landroid/view/VmHostWindowInsets;", "appearance", {"I", "I"}, "V",
        WindowInsetsHostAppearance},
+      {"Landroid/view/VmHostWindowInsets;", "systemUiVisibility", {"I"}, "V",
+       WindowInsetsHostSystemUiVisibility},
+      {"Landroid/view/VmHostWindowInsets;", "windowFlags", {"I"}, "V",
+       WindowInsetsHostWindowFlags},
+      {"Landroid/view/VmHostWindowInsets;", "statusBarColor", {"I"}, "V",
+       WindowInsetsHostStatusBarColor},
       {"Landroid/view/VmHostWindowInsets;", "showIme", {}, "Z", WindowInsetsHostShowIme},
       {"Landroid/view/VmHostWindowInsets;", "hideIme", {}, "Z", WindowInsetsHostHideIme},
       {"Landroid/view/VmHostWindowInsets;", "appliedCount", {"I"}, "I",
@@ -1216,13 +1222,7 @@ void BindWellKnownNatives(VClass* klass) {
         fn = WindowSetCallback;
       } else if (m.name == "setDecorFitsSystemWindows" && m.return_type == "V") {
         fn = WindowSetDecorFitsSystemWindows;
-      } else if (m.name == "setStatusBarColor" && m.return_type == "V") {
-        fn = WindowSetStatusBarColor;
       } else if (m.name == "setNavigationBarColor" && m.return_type == "V") {
-        fn = WindowSetStatusBarColor;
-      } else if (m.name == "addFlags" && m.return_type == "V") {
-        fn = WindowSetStatusBarColor;  // 同形空转（无宿主窗口面）
-      } else if (m.name == "clearFlags" && m.return_type == "V") {
         fn = WindowSetStatusBarColor;
       } else if (m.name == "setSoftInputMode" && m.return_type == "V") {
         fn = WindowSetStatusBarColor;
@@ -1959,36 +1959,70 @@ void RegisterBuiltins(ClassLinker* linker) {
                          kAccPublic, BDCLFindLibrary);
     }
 
-    // dalvik/system/DexPathList：PathClassLoader 反射可见的 dex 路径元数据
+    // dalvik/system/DexPathList（AOSP API 26+ 形态：Element.path 为 File，
+    // nativeLibraryDirectories 为 List<File>，反射入口 makeDexElements /
+    // makePathElements 供动态 split / 插件向 PathClassLoader 注入 dex）。
     VClass* dex_path_list_cls =
-        MakeClass(linker, &all, "Ldalvik/system/DexPathList;", object, 16, kAccPublic);
+        MakeClass(linker, &all, "Ldalvik/system/DexPathList;", object, 32, kAccPublic);
     if (dex_path_list_cls != nullptr) {
       VField f;
       f.declaring = dex_path_list_cls;
       f.name = "dexElements";
-      f.type_descriptor = "[Ljava/lang/Object;";
+      f.type_descriptor = "[Ldalvik/system/DexPathList$Element;";
       f.access_flags = kAccPublic;
       f.offset = 0;
       f.is_static = false;
       dex_path_list_cls->instance_fields.push_back(f);
       f.name = "nativeLibraryDirectories";
+      f.type_descriptor = "Ljava/util/List;";
       f.offset = 8;
       dex_path_list_cls->instance_fields.push_back(f);
+      f.name = "nativeLibraryPathElements";
+      f.type_descriptor = "[Ljava/lang/Object;";
+      f.offset = 16;
+      dex_path_list_cls->instance_fields.push_back(f);
+      f.name = "systemNativeLibraryDirectories";
+      f.type_descriptor = "Ljava/util/List;";
+      f.offset = 24;
+      dex_path_list_cls->instance_fields.push_back(f);
+      AddIntrinsicMethod(dex_path_list_cls, "makeDexElements",
+                         {"Ljava/util/List;", "Ljava/io/File;", "Ljava/util/List;",
+                          "Ljava/lang/ClassLoader;"},
+                         "[Ldalvik/system/DexPathList$Element;",
+                         kAccPrivate | kAccStatic, DexPathListMakeDexElements);
+      AddIntrinsicMethod(dex_path_list_cls, "makePathElements", {"Ljava/util/List;"},
+                         "[Ljava/lang/Object;", kAccPrivate | kAccStatic,
+                         DexPathListMakePathElements);
+      AddIntrinsicMethod(dex_path_list_cls, "makePathElements",
+                         {"Ljava/util/List;", "Ljava/io/File;", "Ljava/util/List;"},
+                         "[Ljava/lang/Object;", kAccPrivate | kAccStatic,
+                         DexPathListMakePathElements);
+      AddIntrinsicMethod(dex_path_list_cls, "optimizedPathFor",
+                         {"Ljava/io/File;", "Ljava/io/File;"}, "Ljava/lang/String;",
+                         kAccPrivate | kAccStatic, DexPathListOptimizedPathFor);
     }
     VClass* dex_path_list_element_cls =
-        MakeClass(linker, &all, "Ldalvik/system/DexPathList$Element;", object, 16, kAccPublic);
+        MakeClass(linker, &all, "Ldalvik/system/DexPathList$Element;", object, 32, kAccPublic);
     if (dex_path_list_element_cls != nullptr) {
       VField f;
       f.declaring = dex_path_list_element_cls;
       f.name = "path";
-      f.type_descriptor = "Ljava/lang/String;";
+      f.type_descriptor = "Ljava/io/File;";
       f.access_flags = kAccPublic;
       f.offset = 0;
       f.is_static = false;
       dex_path_list_element_cls->instance_fields.push_back(f);
       f.name = "dexFile";
-      f.type_descriptor = "Ljava/lang/Object;";
+      f.type_descriptor = "Ldalvik/system/DexFile;";
       f.offset = 8;
+      dex_path_list_element_cls->instance_fields.push_back(f);
+      f.name = "zip";
+      f.type_descriptor = "Ljava/io/File;";
+      f.offset = 16;
+      dex_path_list_element_cls->instance_fields.push_back(f);
+      f.name = "isPrimitive";
+      f.type_descriptor = "Z";
+      f.offset = 24;
       dex_path_list_element_cls->instance_fields.push_back(f);
     }
 

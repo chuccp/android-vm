@@ -55,6 +55,12 @@
 
 extern "C" void DexVmGuestNativeBlockBegin();
 extern "C" void DexVmGuestNativeBlockEnd();
+namespace dexvm::nativevm { std::string NativeExternalTraceDump(); }
+extern "C" void DexVmBlockTraceBegin();
+extern "C" void DexVmBlockTraceEnd();
+extern "C" void DexVmBlockTraceDump();
+extern "C" void DexVmWatchSetBase(uint64_t base);
+
 namespace dexvm::jni {
 namespace {
 }  // namespace
@@ -1258,6 +1264,7 @@ bool NativeManager::LoadGuestNativeLibrary(
   const auto onload_started = std::chrono::steady_clock::now();
   std::string saved_diag_desc = g_cur_guest_native_desc;
   if (library_path.find("libsgmainso") != std::string::npos) {
+    DexVmWatchSetBase(loaded.module_base);
     const size_t slash_pos = guest_virtual_path.find_last_of('/');
     g_cur_guest_native_desc =
         "JNI_OnLoad:" +
@@ -1510,6 +1517,7 @@ bool NativeManager::InvokeGuestNative(
       __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "enter cmd=%d argc=%zu a1=%p",
                           arg_count > 0 ? args[0].i : -999, arg_count,
                           arg_count > 1 ? (void*)args[1].ref : nullptr);
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "native_pc=%p", (void*)method->guest_native_pc);
       if (arg_count > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr) {
         runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[1].ref);
         for (int32_t i = 0; i < arr->length && i < 8; ++i) {
@@ -1520,16 +1528,43 @@ bool NativeManager::InvokeGuestNative(
       }
     }
   }
+
   if (native_verbose && method->name == "nativeSetOsmssFunctionBridge" && arg_count > 0) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni",
                         "nativeSetOsmssFunctionBridge raw_l=%lld hex=0x%llx pc=%p jni_fn=%p arg_count=%zu",
                         (long long)args[0].l, (unsigned long long)args[0].l,
                         (void*)method->guest_native_pc, method->jni_native_fn, arg_count);
   }
+  const bool sec_block_trace =
+      native_verbose && method->name == "doCommandNative" && arg_count > 0 &&
+      (args[0].i == 70101);
+  if (sec_block_trace) DexVmBlockTraceBegin();
   DexVmGuestNativeBlockBegin();
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
   DexVmGuestNativeBlockEnd();
+  if (sec_block_trace && !guest.ok) DexVmBlockTraceDump();
+  if (native_verbose && method->name == "doCommandNative" && guest.ok &&
+      arg_count > 0 && (args[0].i == 10101 || args[0].i == 10102 || args[0].i == 10103 || args[0].i == 10104 || args[0].i == 10107)) {
+    std::string ring = dexvm::jni::DumpJniCallRing();
+    size_t pos = 0;
+    while (pos < ring.size()) {
+      size_t nl = ring.find('\n', pos);
+      if (nl == std::string::npos) nl = ring.size();
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSecJniOk",
+                          "cmd=%d %s", args[0].i, ring.substr(pos, nl - pos).c_str());
+      pos = nl + 1;
+    }
+    ring = dexvm::jni::DumpJniOpRing();
+    pos = 0;
+    while (pos < ring.size()) {
+      size_t nl = ring.find('\n', pos);
+      if (nl == std::string::npos) nl = ring.size();
+      __android_log_print(ANDROID_LOG_INFO, "DexVmSecOpOk",
+                          "cmd=%d %s", args[0].i, ring.substr(pos, nl - pos).c_str());
+      pos = nl + 1;
+    }
+  }
   if (native_verbose && (method->name == "doCommandNative" || method->name == "cL" ||
       method->name == "nativeSetOsmssFunctionBridge")) {
     __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative leave %s ok=%d err=%s",
@@ -1614,6 +1649,13 @@ bool NativeManager::InvokeGuestNative(
           __android_log_print(ANDROID_LOG_INFO, "DexVmSec",
                               "doCommandNative cmd=%d errorCode=%d argc=%zu", cmd, err_code,
                               arg_count);
+          if (native_verbose && cmd == 70101) {
+            __android_log_print(ANDROID_LOG_INFO, "DexVmSecExt", "%s",
+                                dexvm::nativevm::NativeExternalTraceDump().c_str());
+          }
+          if (native_verbose && cmd == 70101) {
+            DexVmBlockTraceDump();
+          }
           {
             std::string ring = dexvm::jni::DumpJniCallRing();
             size_t pos = 0;

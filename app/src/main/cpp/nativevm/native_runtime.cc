@@ -821,6 +821,12 @@ NativeRuntime::NativeRuntime()
   const char *platform_graphics_symbols[] = {
       "AAssetManager_fromJava",
       "AAssetManager_open",
+      "AAssetManager_openDir",
+      "AAssetDir_close",
+      "AAssetDir_getNextFileName",
+      "AAsset_seek64",
+      "AAsset_getRemainingLength",
+      "AAsset_getRemainingLength64",
       "AAsset_close",
       "AAsset_getBuffer",
       "AAsset_getLength",

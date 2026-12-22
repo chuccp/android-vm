@@ -35,7 +35,7 @@ final class ApkGridAdapter extends BaseAdapter {
 
     @Override
     public int getCount() {
-        return apps.size() + 1;
+        return apps.size() + 2;
     }
 
     @Override
@@ -61,6 +61,8 @@ final class ApkGridAdapter extends BaseAdapter {
 
         if (position < apps.size()) {
             bindApp(tile, iconBox, apps.get(position));
+        } else if (position == apps.size()) {
+            bindSettingsTile(tile, iconBox);
         } else {
             bindImportTile(tile, iconBox);
         }
@@ -132,6 +134,25 @@ final class ApkGridAdapter extends BaseAdapter {
         TextView label = new TextView(context);
         label.setText("导入 APK");
         label.setTextColor(HostTheme.TEXT_SECONDARY);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        label.setGravity(Gravity.CENTER);
+        label.setPadding(0, HostTheme.dp(context, 5), 0, 0);
+        tile.addView(label);
+    }
+
+    private void bindSettingsTile(LinearLayout tile, FrameLayout iconBox) {
+        TextView glyph = new TextView(context);
+        glyph.setText("⚙");
+        glyph.setTextColor(HostTheme.ACCENT);
+        glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        glyph.setGravity(Gravity.CENTER);
+        iconBox.addView(glyph, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        TextView label = new TextView(context);
+        label.setText("设置");
+        label.setTextColor(HostTheme.TEXT);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         label.setGravity(Gravity.CENTER);
         label.setPadding(0, HostTheme.dp(context, 5), 0, 0);

@@ -892,9 +892,11 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     return finish(set_result(start));
   }
-  if (name == "crc32" || name == "adler32" || name == "get_crc_table" ||
-      name == "inflate" || name == "inflateReset" || name == "inflateEnd" ||
-      name == "inflateInit2_" || name == "deflateReset" || name == "deflateSetHeader") {
+  // Stateful zlib streams (inflate*/deflate*) are owned by
+  // DispatchPlatformRuntime, which keeps a host z_stream per guest stream.
+  // Passing a guest z_stream pointer straight to host zlib here loses stream
+  // state and breaks real inflate calls, so only the stateless helpers stay.
+  if (name == "crc32" || name == "adler32" || name == "get_crc_table") {
 #if defined(__ANDROID__)
     if (name == "crc32") {
       return finish(
@@ -920,32 +922,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       }
       return finish(set_result(crc_table_guest_));
     }
-    if (name == "inflateInit2_") {
-      return finish(set_result(static_cast<uint64_t>(
-          ::inflateInit2_(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
-                          static_cast<int>(cpu.ReadX(1)), ZLIB_VERSION,
-                          static_cast<int>(sizeof(z_stream))))));
-    }
-    if (name == "inflateEnd") {
-      return finish(set_result(static_cast<uint64_t>(
-          ::inflateEnd(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
-    }
-    if (name == "inflateReset") {
-      return finish(set_result(static_cast<uint64_t>(
-          ::inflateReset(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
-    }
-    if (name == "deflateReset") {
-      return finish(set_result(static_cast<uint64_t>(
-          ::deflateReset(reinterpret_cast<z_streamp>(cpu.ReadX(0))))));
-    }
-    if (name == "deflateSetHeader") {
-      return finish(set_result(static_cast<uint64_t>(
-          ::deflateSetHeader(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
-                             reinterpret_cast<gz_headerp>(cpu.ReadX(1))))));
-    }
-    return finish(set_result(static_cast<uint64_t>(
-        ::inflate(reinterpret_cast<z_streamp>(cpu.ReadX(0)),
-                  static_cast<int>(cpu.ReadX(1))))));
+    return finish(set_result(0));
 #else
     return finish(set_syscall_error(ENOSYS));
 #endif

@@ -58,6 +58,7 @@
 #include "core/class_linker.h"
 #include "core/execution_context.h"
 #include "core/framework_builtins.h"
+#include "core/ui_host_bridge.h"
 #include "core/framework_api/misc.h"
 #include "core/framework_dialog.h"
 #include "core/gc.h"
@@ -1365,7 +1366,11 @@ Value I_GetPackageArchiveInfo(
   Value r{};
   const std::string archive_path =
       (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
+  __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "getPackageArchiveInfo call path=%s",
+                      archive_path.c_str());
   VObject* info = BuildArchivePackageInfo(state, archive_path);
+  __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "getPackageArchiveInfo ret=%p",
+                      static_cast<void*>(info));
   r.ref = reinterpret_cast<ObjHeader*>(info);
   return r;
 }
@@ -3899,6 +3904,35 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     const bool resolved = info.valid;
     const size_t bitmap_bytes = info.bitmap.size();
     dexvm::session::StoreStartingWindow(std::move(info));
+    // 初始状态栏风格：主题的 statusBarColor / windowLightStatusBar / windowFullscreen
+    // 经宿主 UI 通道下发，VM 应用运行期再由 Window/View/WindowInsetsController
+    // 的实时调用（8/7/6 等请求）覆盖。
+    {
+      uint32_t bar_color = 0;
+      if (dexvm::runtime::ResolveThemeColorAttr(run->target_apk, sw_theme,
+                                                0x01010451 /* statusBarColor */,
+                                                &bar_color)) {
+        dexvm::runtime::PushHostUiRequest(
+            {dexvm::runtime::HostUiRequestKind::kStatusBarColor,
+             static_cast<int32_t>(bar_color), 0});
+      }
+      bool light_bars = false;
+      if (dexvm::runtime::ResolveThemeBoolAttr(run->target_apk, sw_theme,
+                                               0x010104e0 /* windowLightStatusBar */,
+                                               &light_bars)) {
+        dexvm::runtime::PushHostUiRequest(
+            {dexvm::runtime::HostUiRequestKind::kInsetsAppearance,
+             light_bars ? 8 : 0, 8});
+      }
+      bool window_fullscreen = false;
+      if (dexvm::runtime::ResolveThemeBoolAttr(run->target_apk, sw_theme,
+                                               0x0101020d /* windowFullscreen */,
+                                               &window_fullscreen) &&
+          window_fullscreen) {
+        dexvm::runtime::PushHostUiRequest(
+            {dexvm::runtime::HostUiRequestKind::kSystemUiVisibility, 0x4, 0});
+      }
+    }
     ProgressAppend(std::string("starting window: ") + (resolved ? "resolved" : "none") +
                    " theme=0x" + [&] {
                      char b[16];

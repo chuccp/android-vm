@@ -51,6 +51,8 @@ public interface GuestSessionGateway {
 
     boolean hideIme();
 
+    boolean applySystemUiRequest(int kind, int first, int second);
+
     void mcpLaunchApk(String filename);
 
     void mcpStopSession();

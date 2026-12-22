@@ -1,6 +1,7 @@
 // Resources, themes, XML/assets and drawable registration.
 
 #include "core/framework_app_common.h"
+#include "core/lib_object_factory.h"
 #include "core/diag_log.h"
 #include "core/framework_dialog.h"
 #include "hostbridge/host_values.h"
@@ -622,6 +623,42 @@ Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t 
   if (app_info != nullptr) {
     if (VField* app_field = FindInstanceField(cls, "applicationInfo")) {
       SetRefField(info, app_field->offset, app_info);
+    }
+  }
+  // PackageInfo.signatures（GET_SIGNATURES 语义）：真实 APK 签名块首个证书。
+  if (state.linker != nullptr) {
+    const std::string apk_path = GetContextApkPath();
+    std::vector<uint8_t> cert;
+    std::string cert_error;
+    if (!apk_path.empty() &&
+        dexvm::apk::ReadApkSigningCertificate(apk_path, &cert, &cert_error) &&
+        !cert.empty()) {
+      VClass* byte_arr_cls = state.linker->FindClass("[B");
+      VArray* cert_bytes =
+          byte_arr_cls != nullptr
+              ? state.linker->AllocArray(byte_arr_cls, static_cast<int32_t>(cert.size()))
+              : nullptr;
+      if (cert_bytes != nullptr) {
+        std::memcpy(cert_bytes->data(), cert.data(), cert.size());
+        Value sig_args[1] = {};
+        sig_args[0].ref = cert_bytes;
+        bool sig_ok = true;
+        VObject* sig = NewLibObject(state, "Landroid/content/pm/Signature;", {"[B"},
+                                    sig_args, 1, &sig_ok);
+        if (sig != nullptr) {
+          VClass* sig_cls = state.linker->FindClass("Landroid/content/pm/Signature;");
+          VClass* sig_arr_cls =
+              sig_cls != nullptr ? state.linker->FindArrayClass(sig_cls) : nullptr;
+          VArray* sig_arr =
+              sig_arr_cls != nullptr ? state.linker->AllocArray(sig_arr_cls, 1) : nullptr;
+          if (sig_arr != nullptr) {
+            SetArrRef(sig_arr, 0, reinterpret_cast<ObjHeader*>(sig));
+            if (VField* sig_field = FindInstanceField(cls, "signatures")) {
+              SetRefField(info, sig_field->offset, reinterpret_cast<ObjHeader*>(sig_arr));
+            }
+          }
+        }
+      }
     }
   }
   r.ref = reinterpret_cast<ObjHeader*>(info);
@@ -1679,6 +1716,20 @@ bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
   return true;
 }
 
+bool ResolveThemeBoolAttr(const std::string& apk, int32_t theme_res_id,
+                          uint32_t attr_id, bool* out_value) {
+  if (out_value == nullptr || theme_res_id == 0) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  uint8_t type = 0;
+  uint32_t data = 0;
+  uint32_t rsrc = 0;
+  std::string value;
+  if (!ResolveThemeItem(apk, &chain, attr_id, &type, &data, &rsrc, &value)) return false;
+  if (type != 0x12 && type != 0x10 && type != 0x11) return false;  // boolean / int
+  *out_value = data != 0;
+  return true;
+}
+
 // 包装 Context 主题面（AOSP ContextThemeWrapper）：mThemeResId 字段优先于
 // app 主题（wrapContext 的 defStyle 语义）；字段不存在回落 app 主题。
 int32_t ContextOwnThemeResId(VObject* self) {
@@ -2441,6 +2492,44 @@ Value VmAssetsOpen(VMState& state, VObject* self, const Value* args, size_t n, b
   VArray* arr = state.linker->AllocArray(byte_arr, static_cast<int32_t>(bytes.size()));
   if (arr == nullptr) {
     state.ThrowNew("Ljava/lang/OutOfMemoryError;", "VmAssets.open");
+    *ok = false;
+    return r;
+  }
+  if (!bytes.empty()) std::memcpy(arr->data(), bytes.data(), bytes.size());
+  r.ref = arr;
+  return r;
+}
+
+// android.content.res.VmAssets.openInApk(String apkPath, String name)：
+// split APK / 外部 APK 的 assets/<name> 原始字节（AssetManager.addAssetPath 后
+// 的资产查找源；与 base APK 的 VmAssets.open 同口径）。
+Value VmAssetsOpenInApk(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_asset_file == nullptr) return r;
+  std::string apk = Mutf8Arg(args[0]);
+  std::string name = Mutf8Arg(args[1]);
+  if (apk.empty() || name.empty()) return r;
+  // 宿主 APK 路径（GetContextApkPath）直通；guest 虚拟路径映射到宿主目录。
+  std::string host_apk = apk;
+  FILE* probe = std::fopen(host_apk.c_str(), "rb");
+  if (probe != nullptr) {
+    std::fclose(probe);
+  } else {
+    std::string mapped = GuestPathToHost(apk);
+    if (!mapped.empty()) host_apk = mapped;
+  }
+  std::vector<uint8_t> bytes;
+  std::string err;
+  if (!seam->open_asset_file(host_apk, name, &bytes, &err)) return r;
+  VClass* byte_arr = state.linker->FindClass("[B");
+  if (byte_arr == nullptr) return r;
+  VArray* arr = state.linker->AllocArray(byte_arr, static_cast<int32_t>(bytes.size()));
+  if (arr == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "VmAssets.openInApk");
     *ok = false;
     return r;
   }

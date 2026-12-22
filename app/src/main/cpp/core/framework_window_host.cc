@@ -28,6 +28,26 @@ Value WindowInsetsHostAppearance(VMState&, VObject*, const Value* args, size_t n
   return Value{};
 }
 
+Value WindowInsetsHostSystemUiVisibility(VMState&, VObject*, const Value* args, size_t n,
+                                         bool* ok) {
+  *ok = true;
+  if (n > 0) Push(HostUiRequestKind::kSystemUiVisibility, args[0].i);
+  return Value{};
+}
+
+Value WindowInsetsHostWindowFlags(VMState&, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (n > 0) Push(HostUiRequestKind::kWindowFlags, args[0].i);
+  return Value{};
+}
+
+Value WindowInsetsHostStatusBarColor(VMState&, VObject*, const Value* args, size_t n,
+                                     bool* ok) {
+  *ok = true;
+  if (n > 0) Push(HostUiRequestKind::kStatusBarColor, args[0].i);
+  return Value{};
+}
+
 Value WindowInsetsHostShowIme(VMState&, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Push(HostUiRequestKind::kImeShow);

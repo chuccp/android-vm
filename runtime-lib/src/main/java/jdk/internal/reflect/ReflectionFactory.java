@@ -70,11 +70,15 @@ public class ReflectionFactory {
 
     public java.lang.reflect.Constructor<?> newConstructorForSerialization(
             Class<?> cl) {
-        try {
-            return cl.getDeclaredConstructor();
-        } catch (NoSuchMethodException e) {
-            throw new IllegalStateException(e);
+        // Android/OpenJDK 语义：返回 VM 合成“序列化构造器”（分配实例，仅调用
+        // 首个非 Serializable 超类的无参构造器），不要求 cl 自身有无参构造器。
+        java.lang.reflect.Constructor<?> c =
+                java.lang.VmSerialization.newSerializationConstructor(cl);
+        if (c == null) {
+            throw new IllegalStateException(
+                    new NoSuchMethodException(cl.getName() + ".<init>"));
         }
+        return c;
     }
 
 }

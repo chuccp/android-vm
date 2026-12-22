@@ -251,6 +251,11 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
 bool ReadAssetFile(const std::string& apk_path, const std::string& name,
                    std::vector<uint8_t>* bytes, std::string* error);
 
+// APK 签名证书（PackageManager.GET_SIGNATURES 语义源）：APK Signature Scheme
+// v2/v3 签名块 -> 首个 signer 证书 DER；失败返回 false（error 诊断）。
+bool ReadApkSigningCertificate(const std::string& apk_path, std::vector<uint8_t>* cert,
+                               std::string* error);
+
 // (type, entry, package) -> resId（Resources.getIdentifier 语义源）；0 = 未命中。
 // package_name 空 = 首个包（AOSP defPackage 空语义近似，多包并存后置）。
 int32_t LookupResourceId(const std::string& apk_path, const std::string& package_name,

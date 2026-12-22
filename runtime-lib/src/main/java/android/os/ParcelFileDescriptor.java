@@ -123,8 +123,15 @@ public class ParcelFileDescriptor implements java.io.Closeable {
 
     public static int parseMode(String mode) {
         if (mode == null) return MODE_READ_ONLY;
-        int flag = mode.indexOf('w') >= 0 ? MODE_WRITE_ONLY : MODE_READ_ONLY;
-        mode = mode.replace('t', ' ').replace('a', ' ');
+        int flag = 0;
+        if (mode.indexOf('r') >= 0) flag |= MODE_READ_ONLY;
+        if (mode.indexOf('w') >= 0) flag |= MODE_WRITE_ONLY | MODE_CREATE | MODE_TRUNCATE;
+        if (mode.indexOf('a') >= 0) flag |= MODE_WRITE_ONLY | MODE_CREATE | MODE_APPEND;
+        if (mode.indexOf('+') >= 0) {
+            flag &= ~(MODE_READ_ONLY | MODE_WRITE_ONLY);
+            flag |= MODE_READ_WRITE;
+        }
+        if (flag == 0) flag = MODE_READ_ONLY;
         return flag;
     }
 

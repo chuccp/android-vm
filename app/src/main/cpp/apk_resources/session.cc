@@ -1449,6 +1449,112 @@ bool ReadAssetFile(const std::string& apk_path, const std::string& name,
   return true;
 }
 
+bool ReadApkSigningCertificate(const std::string& apk_path, std::vector<uint8_t>* cert,
+                               std::string* error) {
+  if (cert == nullptr) return false;
+  cert->clear();
+  auto fail = [&](const std::string& msg) {
+    if (error != nullptr) *error = msg;
+    return false;
+  };
+  FILE* f = std::fopen(apk_path.c_str(), "rb");
+  if (f == nullptr) return fail("cannot open apk: " + apk_path);
+  std::fseek(f, 0, SEEK_END);
+  long fsize = std::ftell(f);
+  if (fsize < 64) {
+    std::fclose(f);
+    return fail("apk too small");
+  }
+  size_t tail = fsize >= 65557 ? 65557 : static_cast<size_t>(fsize);
+  std::fseek(f, fsize - static_cast<long>(tail), SEEK_SET);
+  std::vector<uint8_t> buf(tail);
+  if (std::fread(buf.data(), 1, tail, f) != tail) {
+    std::fclose(f);
+    return fail("tail read failed");
+  }
+  size_t eocd = std::string::npos;
+  for (size_t i = tail - 22 + 1; i-- > 0;) {
+    if (Rd32(buf.data() + i) == kZipSigEocd) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd == std::string::npos) {
+    std::fclose(f);
+    return fail("EOCD not found");
+  }
+  uint32_t cd_off = Rd32(buf.data() + eocd + 16);
+  if (cd_off < 24) {
+    std::fclose(f);
+    return fail("no signing block");
+  }
+  uint8_t trailer[24];
+  std::fseek(f, static_cast<long>(cd_off) - 24, SEEK_SET);
+  if (std::fread(trailer, 1, 24, f) != 24) {
+    std::fclose(f);
+    return fail("signing trailer read failed");
+  }
+  if (std::memcmp(trailer + 8, "APK Sig Block 42", 16) != 0) {
+    std::fclose(f);
+    return fail("no APK signing block");
+  }
+  uint64_t size_value = 0;
+  std::memcpy(&size_value, trailer, 8);
+  if (size_value < 24 || size_value > 64u * 1024u * 1024u) {
+    std::fclose(f);
+    return fail("bad signing block size");
+  }
+  uint64_t start = cd_off - (size_value + 8);
+  std::vector<uint8_t> blk(static_cast<size_t>(size_value) + 8);
+  std::fseek(f, static_cast<long>(start), SEEK_SET);
+  if (std::fread(blk.data(), 1, blk.size(), f) != blk.size()) {
+    std::fclose(f);
+    return fail("signing block read failed");
+  }
+  std::fclose(f);
+  size_t off = 8;
+  size_t end = blk.size() - 24;
+  while (off + 12 <= end) {
+    uint64_t pair_len = 0;
+    std::memcpy(&pair_len, blk.data() + off, 8);
+    if (pair_len < 4 || off + 8 + pair_len > end) break;
+    uint32_t id = Rd32(blk.data() + off + 8);
+    if (id == 0x7109871a || id == 0xf05368c0 || id == 0x1b93ad61) {
+      const uint8_t* v = blk.data() + off + 12;
+      size_t vlen = static_cast<size_t>(pair_len) - 4;
+      auto u32 = [&](size_t o) -> uint32_t {
+        uint32_t x = 0;
+        if (o + 4 <= vlen) std::memcpy(&x, v + o, 4);
+        return x;
+      };
+      if (vlen < 12) return fail("bad signer block");
+      size_t sd_len = u32(8);
+      const uint8_t* sd = v + 12;
+      if (12 + sd_len > vlen) return fail("bad signer signed_data");
+      uint32_t dig_len = 0;
+      std::memcpy(&dig_len, sd, 4);
+      size_t certs_off = 4 + dig_len;
+      if (certs_off + 4 > sd_len) return fail("bad certificates offset");
+      uint32_t certs_len = 0;
+      std::memcpy(&certs_len, sd + certs_off, 4);
+      size_t c_off = certs_off + 4;
+      size_t certs_end = c_off + certs_len;
+      if (certs_end > sd_len) return fail("bad certificates region");
+      if (c_off + 4 <= certs_end) {
+        uint32_t clen = 0;
+        std::memcpy(&clen, sd + c_off, 4);
+        if (c_off + 4 + clen <= certs_end && clen > 0) {
+          cert->assign(sd + c_off + 4, sd + c_off + 4 + clen);
+          return true;
+        }
+      }
+      return fail("no certificate in signer");
+    }
+    off += 8 + static_cast<size_t>(pair_len);
+  }
+  return fail("no v2/v3 signer found");
+}
+
 int32_t LookupResourceId(const std::string& apk_path, const std::string& package_name,
                          const std::string& type, const std::string& entry_name) {
   std::string err;

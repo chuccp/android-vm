@@ -77,6 +77,8 @@ Value ClsIsRecord(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value ClsIsSynthetic(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsNewInstance(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtorNewInstance(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmNewSerializationConstructor(VMState& state, VObject* self, const Value* args, size_t n,
+                                    bool* ok);
 Value FieldGet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FieldGetDeclaringClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FieldGetModifiers(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

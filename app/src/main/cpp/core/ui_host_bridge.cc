@@ -13,8 +13,8 @@ hostbridge::BoundedMailbox<HostUiRequest, 128>& Mailbox() {
   return mailbox;
 }
 
-std::array<std::atomic<int32_t>, 8>& AppliedCounts() {
-  static std::array<std::atomic<int32_t>, 8> counts{};
+std::array<std::atomic<int32_t>, 16>& AppliedCounts() {
+  static std::array<std::atomic<int32_t>, 16> counts{};
   return counts;
 }
 

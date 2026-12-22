@@ -2476,6 +2476,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setSystemUiVisibility(int visibility) {
         if (mSystemUiVisibility != visibility) {
             mSystemUiVisibility = visibility;
+            VmHostWindowInsets.systemUiVisibility(visibility);
             if (mOnSystemUiVisibilityChangeListener != null) {
                 mOnSystemUiVisibilityChangeListener.onSystemUiVisibilityChange(visibility);
             }

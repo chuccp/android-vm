@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 
 import com.dexvm.host.NativeBridge;
+import com.dexvm.host.settings.VmSettings;
 
 /** Publishes optional host service values consumed by guest framework adapters. */
 public final class HostServiceSnapshot {
@@ -22,13 +23,11 @@ public final class HostServiceSnapshot {
         int imeBottom = 0;
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
-            // 宿主进入 VM 全屏时状态栏被隐藏，getSystemWindowInsetTop 会变 0；
-            // guest 仍需要稳定的系统栏布局 inset（直装同口径 = 状态栏真实高度），
-            // 取 ignoringVisibility 的 statusBars inset 作为布局基准。
-            int statusTop = insets.getInsetsIgnoringVisibility(
-                    android.view.WindowInsets.Type.statusBars()).top;
-            if (statusTop > top) top = statusTop;
         }
+        // 宿主根布局已按状态栏 inset 给 guest 画面让位（状态栏显示时 guest
+        // 窗口从状态栏下方开始，隐藏时占满全屏），因此 guest 内容区顶部 inset
+        // 恒为 0，与直装窗口（decorFitsSystemWindows 默认）口径一致，避免重复留白。
+        top = 0;
         windowInsets = new int[] {left, top, right, bottom, imeBottom};
     }
 
@@ -43,7 +42,7 @@ public final class HostServiceSnapshot {
             appendBluetooth(context, values);
             appendUiMode(context, values);
             appendWindowInsets(values);
-            appendLocale(values);
+            appendLocale(context, values);
             appendDisplay(context, values);
             appendGms(values);
             try {
@@ -214,8 +213,13 @@ public final class HostServiceSnapshot {
         values.append("window.imeBottom=").append(current[4]).append('\n');
     }
 
-    private static void appendLocale(StringBuilder values) {
-        java.util.Locale locale = java.util.Locale.getDefault();
+    private static void appendLocale(Context context, StringBuilder values) {
+        java.util.Locale locale;
+        try {
+            locale = VmSettings.currentLocale(context);
+        } catch (Throwable ignored) {
+            locale = java.util.Locale.getDefault();
+        }
         values.append("locale.language=").append(locale.getLanguage()).append('\n');
         values.append("locale.country=").append(locale.getCountry()).append('\n');
         values.append("locale.tag=").append(locale.toLanguageTag()).append('\n');

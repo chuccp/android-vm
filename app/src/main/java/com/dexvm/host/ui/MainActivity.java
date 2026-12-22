@@ -98,7 +98,7 @@ public class MainActivity extends Activity {
     GuestSurfaceHost surfaceHost;
     private HostShell hostShell;
     private GuestViewportController viewportController;
-    private GuestPresentationController presentation;
+    GuestPresentationController presentation;
     private GuestSessionPump sessionPump;
     private ActivitySessionGateway sessionGateway;
     private volatile boolean destroyed = false;
@@ -230,6 +230,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (hostShell != null && hostShell.handleSettingsBack()) return;
         // 顶层 Dialog/PopupWindow（如底部登录 sheet）优先消费 BACK。
         if (runningView instanceof com.dexvm.host.scene.GuestSceneView
                 && ((com.dexvm.host.scene.GuestSceneView) runningView)
@@ -403,6 +404,7 @@ public class MainActivity extends Activity {
     }
 
     private void showDesktop() {
+        if (hostShell != null) hostShell.closeSettings();
         if (!running) releaseSessionUi();
         presentation.exitFullscreen();
         runningView.setVisibility(View.GONE);
@@ -433,7 +435,7 @@ public class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) presentation.hideSystemBarsIfRunning();
+        if (hasFocus) presentation.reapplySystemBarsIfRunning();
     }
 
     @Override
@@ -614,6 +616,7 @@ public class MainActivity extends Activity {
         sessionMode = true;
         sessionExitRequested = false;
         viewportController.applyOrientation(apkPath);
+        presentation.resetGuestSystemBars();
         presentation.enterFullscreen();
         running = true;
         presentation.showRunning(label,

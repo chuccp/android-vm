@@ -20,6 +20,7 @@
 #include "core/framework_dialog.h"
 #include "core/guest_metrics.h"
 #include "core/host_view_seams.h"
+#include "hostbridge/host_values.h"
 
 namespace dexvm::runtime {
 namespace {
@@ -71,6 +72,16 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
   if (name == "heightPixels") {
     Value value{};
     value.i = GuestWindowHeight();
+    return value;
+  }
+  if (name == "localeLanguage" || name == "localeCountry") {
+    std::string raw;
+    const char* key = name == "localeLanguage" ? "locale.language" : "locale.country";
+    dexvm::hostbridge::GetHostValue(key, &raw);
+    if (raw.empty()) return Value{};
+    std::u16string wide(raw.begin(), raw.end());
+    Value value{};
+    value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
     return value;
   }
   // ②b 窗口 / 遍历能力（自 View.java 迁入）：首参是 View。

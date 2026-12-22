@@ -28,7 +28,24 @@ public final class AssetManager {
         0x69, (byte) 0xdf, 0x22, 0x65, 0x08, 0x00, 0x00, 0x00
     };
 
-    AssetManager() {
+    private final java.util.ArrayList<String> mAssetPaths = new java.util.ArrayList<>();
+    private int mNextCookie = 1;
+
+    public AssetManager() {
+    }
+
+    /**
+     * AOSP AssetManager.addAssetPath(String)：把 APK/资源包加入本 AssetManager。
+     * 返回非 0 cookie 表示成功；split APK 资源需要可被后续 open() 读到。
+     */
+    public int addAssetPath(String path) {
+        if (path == null || path.length() == 0) return 0;
+        mAssetPaths.add(path);
+        return mNextCookie++;
+    }
+
+    public int addAssetPathInternal(String path) {
+        return addAssetPath(path);
     }
 
     public String[] list(String path) throws IOException {
@@ -47,6 +64,12 @@ public final class AssetManager {
         // 真实资产：APK zip 的 assets/<name>（VM 资产缝；Tabbar_*.json /
         // appconfig / 证书等）。查无 = IOException（AOSP FileNotFoundException 同族）。
         byte[] data = VmAssets.open(fileName);
+        if (data == null) {
+            for (int i = 0; i < mAssetPaths.size(); i++) {
+                data = VmAssets.openInApk(mAssetPaths.get(i), fileName);
+                if (data != null) break;
+            }
+        }
         if (data != null) {
             return new AssetInputStream(new ByteArrayInputStream(data));
         }

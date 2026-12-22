@@ -28,6 +28,9 @@ Value DexLoadDex(VMState& state, VObject* self, const Value* args, size_t n, boo
 Value DexOpenDexFile(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexOpenNative(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexOpenNativeBytes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DexPathListMakeDexElements(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DexPathListMakePathElements(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DexPathListOptimizedPathFor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 bool InvokeVirtualNamed(VMState& state, VObject* obj, const char* name, std::vector<std::string> params, const char* ret, const Value* args, size_t n, Value* out);
 Value MakeURL(VMState& state, const classpath::ResourceHit& hit, bool* ok);

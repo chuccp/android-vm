@@ -934,19 +934,7 @@ public final class HostObjectBridge {
             } else if (kind == 5) {
                 applied = gateway.hideIme();
             } else {
-                Window window = gateway.getWindow();
-                WindowInsetsController controller =
-                        window == null ? null : window.getInsetsController();
-                if (controller != null) {
-                    if (kind == 1) {
-                        controller.show(first);
-                    } else if (kind == 2) {
-                        controller.hide(first);
-                    } else if (kind == 3) {
-                        controller.setSystemBarsAppearance(first, second);
-                    }
-                    applied = kind >= 1 && kind <= 3;
-                }
+                applied = gateway.applySystemUiRequest(kind, first, second);
             }
         } catch (Throwable error) {
             Log.w(TAG, "window request failed kind=" + kind, error);

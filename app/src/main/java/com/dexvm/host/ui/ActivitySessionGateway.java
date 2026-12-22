@@ -131,6 +131,12 @@ final class ActivitySessionGateway implements GuestSessionGateway {
     }
 
     @Override
+    public boolean applySystemUiRequest(int kind, int first, int second) {
+        return activity.presentation != null
+                && activity.presentation.applySystemUiRequest(kind, first, second);
+    }
+
+    @Override
     public void mcpLaunchApk(String filename) {
         File apk = activity.catalogController.appsFile(filename);
         if (!apk.isFile()) throw new IllegalArgumentException("APK not found: " + filename);

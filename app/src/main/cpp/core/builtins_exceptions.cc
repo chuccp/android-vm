@@ -80,6 +80,20 @@ void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
   const char* desc = self != nullptr && self->klass != nullptr
                          ? self->klass->descriptor.c_str()
                          : "?";
+  int sec_code = -9999;
+  if (self != nullptr && self->klass != nullptr &&
+      self->klass->descriptor == "Lcom/alibaba/wireless/security/open/SecException;") {
+    for (const auto& f : self->klass->instance_fields) {
+      if (f.name == "a") {
+        std::memcpy(&sec_code, self->field_data() + f.offset, sizeof(sec_code));
+        break;
+      }
+    }
+    __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s err=%d", desc,
+                        message.c_str(), sec_code);
+    DumpJavaStackForDiag("secexception");
+    return;
+  }
   __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s", desc, message.c_str());
   if (message == "Index 0 0" || message.find("inflate not implemented") != std::string::npos) {
     DumpJavaStackForDiag(message == "Index 0 0" ? "ioobe" : "inflate");

@@ -352,14 +352,30 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     return finish(set_result(value == 0 ? 1 : value));
   }
   if (name == "sysconf") {
+    constexpr uint64_t kScArgumentMax = 0;
+    constexpr uint64_t kScClockTicks = 6;
+    constexpr uint64_t kScOpenMax = 11;
+    constexpr uint64_t kScAtexitMax = 37;
+    constexpr uint64_t kScIovMax = 38;
+    constexpr uint64_t kScPageSize = 39;
+    constexpr uint64_t kScPageSizeAlias = 40;
+    constexpr uint64_t kScGroupRWSizeMax = 71;
+    constexpr uint64_t kScPasswdRWSizeMax = 72;
     constexpr uint64_t kScProcessorsConf = 96;
     constexpr uint64_t kScProcessorsOnline = 97;
-    constexpr uint64_t kScPageSize = 39;
     constexpr uint64_t kScPhysicalPages = 98;
     constexpr uint64_t kScAvailablePages = 99;
     const uint64_t key = cpu.ReadX(0);
-    if (key == kScPageSize)
+    if (key == kScPageSize || key == kScPageSizeAlias)
       return finish(set_result(syscalls_->guest_page_size()));
+    if (key == kScArgumentMax)
+      return finish(set_result(131072));
+    if (key == kScClockTicks) return finish(set_result(100));
+    if (key == kScOpenMax || key == kScIovMax)
+      return finish(set_result(1024));
+    if (key == kScAtexitMax) return finish(set_result(32));
+    if (key == kScGroupRWSizeMax || key == kScPasswdRWSizeMax)
+      return finish(set_result(1024));
     if (key == kScProcessorsConf || key == kScProcessorsOnline) {
       return finish(
           set_result(std::max(1u, std::thread::hardware_concurrency())));

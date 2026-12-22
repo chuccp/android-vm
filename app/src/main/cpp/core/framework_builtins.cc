@@ -47,6 +47,7 @@
 #include "core/exception.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
+#include "core/lib_object_factory.h"
 #include "core/skia_path_worker.h"
 #include "nativevm/a64_cpu.h"
 #include "core/framework_api/app.h"
@@ -3389,6 +3390,9 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
       MakeClass(linker, &all, "Landroid/content/res/VmAssets;", object, 0, pub);
   if (vm_assets != nullptr) {
     AddIntrinsicMethod(vm_assets, "open", {"Ljava/lang/String;"}, "[B", stat, VmAssetsOpen);
+    AddIntrinsicMethod(vm_assets, "openInApk",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "[B", stat,
+                       VmAssetsOpenInApk);
   }
 
   // java.security.VmDigest：lib sun.security.provider 摘要 SPI 的原生桥
@@ -3401,6 +3405,20 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(vm_digest, "digest", {"J"}, "[B", stat, VmDigestDigest);
     AddIntrinsicMethod(vm_digest, "reset", {"J"}, "V", stat, VmDigestReset);
     AddIntrinsicMethod(vm_digest, "close", {"J"}, "V", stat, VmDigestClose);
+  }
+
+  // java.lang.VmSerialization：Java 对象反序列化“序列化构造器”的 VM 接缝
+  // （ObjectStreamClass.getSerializableConstructor → ReflectionFactory
+  // .newConstructorForSerialization 语义：分配实例 + 仅调首个非 Serializable
+  // 超类无参构造器）。
+  Value VmNewSerializationConstructor(VMState& state, VObject* self,
+                                      const Value* args, size_t n, bool* ok);
+  VClass* vm_ser =
+      MakeClass(linker, &all, "Ljava/lang/VmSerialization;", object, 0, pub);
+  if (vm_ser != nullptr) {
+    AddIntrinsicMethod(vm_ser, "newSerializationConstructor",
+                       {"Ljava/lang/Class;"}, "Ljava/lang/reflect/Constructor;",
+                       stat, VmNewSerializationConstructor);
   }
 
   // java.util.VmLinkedList：lib LinkedList 节点遍历原生桥（启动期 app 模块
@@ -3557,8 +3575,10 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddMethodSkeleton(cr_cls, "openFileDescriptor",
                       {"Landroid/net/Uri;", "Ljava/lang/String;", "Landroid/os/CancellationSignal;"},
                       "Landroid/os/ParcelFileDescriptor;", pub);
-    AddMethodSkeleton(cr_cls, "openAssetFileDescriptor", {"Landroid/net/Uri;", "Ljava/lang/String;"},
-                      "Landroid/content/res/AssetFileDescriptor;", pub);
+    AddIntrinsicMethod(cr_cls, "openAssetFileDescriptor",
+                       {"Landroid/net/Uri;", "Ljava/lang/String;"},
+                       "Landroid/content/res/AssetFileDescriptor;", pub,
+                       CROpenAssetFileDescriptor);
     AddMethodSkeleton(cr_cls, "openTypedAssetFileDescriptor",
                       {"Landroid/net/Uri;", "Ljava/lang/String;", "Landroid/os/Bundle;"},
                       "Landroid/content/res/AssetFileDescriptor;", pub);
@@ -3803,6 +3823,11 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx, "deleteDatabase", {"Ljava/lang/String;"}, "Z", pub,
                        CtxDeleteDatabase);
     AddIntrinsicMethod(ctx, "getSharedPreferencesPath", {"Ljava/lang/String;"},
+                       "Ljava/io/File;", pub, CtxGetSharedPreferencesPath);
+    // AOSP 隐藏公共 API（@UnsupportedAppUsage）：Context.getSharedPrefsFile(String)
+    // 与 getSharedPreferencesPath 同实现（ContextImpl 中前者直接转发后者），
+    // app 通过反射 getMethod("getSharedPrefsFile", String.class) 访问。
+    AddIntrinsicMethod(ctx, "getSharedPrefsFile", {"Ljava/lang/String;"},
                        "Ljava/io/File;", pub, CtxGetSharedPreferencesPath);
     AddIntrinsicMethod(ctx, "moveDatabaseFrom",
                        {"Landroid/content/Context;", "Ljava/lang/String;"}, "Z", pub,
@@ -4823,19 +4848,47 @@ void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
   if (dpl == nullptr) return;
   VClass* obj_cls = state.linker->FindClass("Ljava/lang/Object;");
   VClass* obj_arr_cls = obj_cls != nullptr ? state.linker->FindArrayClass(obj_cls) : nullptr;
-  VArray* elements = obj_arr_cls != nullptr
-                         ? state.linker->AllocArray(obj_arr_cls, 1) : nullptr;
-  VObject* element = nullptr;
   VClass* elem_cls = state.linker->FindClass("Ldalvik/system/DexPathList$Element;");
+  VClass* elem_arr_cls = elem_cls != nullptr ? state.linker->FindArrayClass(elem_cls) : nullptr;
+  VArray* elements =
+      elem_arr_cls != nullptr ? state.linker->AllocArray(elem_arr_cls, 1) : nullptr;
+  VObject* element = nullptr;
   if (elem_cls != nullptr) {
     element = state.linker->AllocObject(elem_cls);
   }
+  // AOSP API 26+ Element：path/zip 是 java.io.File，dexFile 是 dalvik.system.DexFile。
+  VObject* apk_file = nullptr;
+  {
+    std::u16string u(apk_path.begin(), apk_path.end());
+    VString* s = state.linker->AllocString(u);
+    if (s != nullptr) {
+      Value arg{};
+      arg.ref = s;
+      bool file_ok = true;
+      apk_file = NewLibObject(state, "Ljava/io/File;", {"Ljava/lang/String;"}, &arg, 1,
+                              &file_ok);
+    }
+  }
+  VObject* dex_obj = nullptr;
+  if (VClass* dex_cls = state.linker->FindClass("Ldalvik/system/DexFile;")) {
+    if (state.linker->InitializeClass(dex_cls, &state)) {
+      dex_obj = state.linker->AllocObject(dex_cls);
+    }
+  }
   if (elem_cls != nullptr && element != nullptr) {
     for (const VField& f : elem_cls->instance_fields) {
-      if (f.name == "path" || f.name == "dexFile") {
-        std::u16string u(apk_path.begin(), apk_path.end());
-        ObjHeader* s = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u));
-        std::memcpy(element->field_data() + f.offset, &s, sizeof(s));
+      ObjHeader* ref = nullptr;
+      if (f.name == "path" || f.name == "zip") {
+        ref = reinterpret_cast<ObjHeader*>(apk_file);
+      } else if (f.name == "dexFile") {
+        ref = reinterpret_cast<ObjHeader*>(dex_obj);
+      } else if (f.name == "isPrimitive") {
+        int32_t zero = 0;
+        std::memcpy(element->field_data() + f.offset, &zero, sizeof(zero));
+        continue;
+      }
+      if (ref != nullptr) {
+        std::memcpy(element->field_data() + f.offset, &ref, sizeof(ref));
       }
     }
   }
@@ -4843,17 +4896,49 @@ void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
     ObjHeader* ref = reinterpret_cast<ObjHeader*>(element);
     std::memcpy(elements->data(), &ref, sizeof(ref));
   }
-  for (const VField& f : dpl_cls->instance_fields) {
-    if (f.name == "dexElements" && elements != nullptr) {
-      ObjHeader* ref = reinterpret_cast<ObjHeader*>(elements);
-      std::memcpy(dpl->field_data() + f.offset, &ref, sizeof(ref));
-    } else if (f.name == "nativeLibraryDirectories") {
-      VArray* dirs = obj_arr_cls != nullptr
-                         ? state.linker->AllocArray(obj_arr_cls, 0) : nullptr;
-      if (dirs != nullptr) {
-        ObjHeader* ref = reinterpret_cast<ObjHeader*>(dirs);
-        std::memcpy(dpl->field_data() + f.offset, &ref, sizeof(ref));
+  // AOSP DexPathList.nativeLibraryDirectories 是 List<File>（非数组）。
+  VObject* native_dirs = nullptr;
+  {
+    bool ok = true;
+    native_dirs = NewLibObject(state, "Ljava/util/ArrayList;", {}, nullptr, 0, &ok);
+    if (native_dirs != nullptr && !native_lib_dir.empty() && apk_file != nullptr) {
+      std::u16string u(native_lib_dir.begin(), native_lib_dir.end());
+      if (VString* ns = state.linker->AllocString(u)) {
+        Value arg{};
+        arg.ref = ns;
+        bool dir_ok = true;
+        VObject* dir_file =
+            NewLibObject(state, "Ljava/io/File;", {"Ljava/lang/String;"}, &arg, 1, &dir_ok);
+        if (dir_file != nullptr) {
+          Value add_arg{};
+          add_arg.ref = dir_file;
+          Value add_ret{};
+          InvokeVirtualByName(state, native_dirs, "add", {"Ljava/lang/Object;"}, "Z",
+                              &add_arg, 1, &add_ret);
+        }
       }
+    }
+  }
+  VObject* sys_native_dirs = nullptr;
+  {
+    bool ok = true;
+    sys_native_dirs = NewLibObject(state, "Ljava/util/ArrayList;", {}, nullptr, 0, &ok);
+  }
+  VArray* native_elements =
+      obj_arr_cls != nullptr ? state.linker->AllocArray(obj_arr_cls, 0) : nullptr;
+  for (const VField& f : dpl_cls->instance_fields) {
+    ObjHeader* ref = nullptr;
+    if (f.name == "dexElements") {
+      ref = reinterpret_cast<ObjHeader*>(elements);
+    } else if (f.name == "nativeLibraryDirectories") {
+      ref = reinterpret_cast<ObjHeader*>(native_dirs);
+    } else if (f.name == "nativeLibraryPathElements") {
+      ref = reinterpret_cast<ObjHeader*>(native_elements);
+    } else if (f.name == "systemNativeLibraryDirectories") {
+      ref = reinterpret_cast<ObjHeader*>(sys_native_dirs);
+    }
+    if (ref != nullptr) {
+      std::memcpy(dpl->field_data() + f.offset, &ref, sizeof(ref));
     }
   }
   // BaseDexClassLoader.pathList @8 (inherits ClassLoader.parent @0).

@@ -350,11 +350,17 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
 
   if (offset == offsetof(JNINativeInterface, GetPrimitiveArrayCritical)) {
     const jarray array = reinterpret_cast<jarray>(cpu.ReadX(1));
+    jboolean is_copy = JNI_FALSE;
+    const uint64_t is_copy_address = cpu.ReadX(2);
     void* host = Env()->functions->GetPrimitiveArrayCritical(
-        Env(), array, reinterpret_cast<jboolean*>(cpu.ReadX(2)));
+        Env(), array, is_copy_address != 0 ? &is_copy : nullptr);
     if (host == nullptr) {
       cpu.SetReturnValue(0);
       return true;
+    }
+    if (is_copy_address != 0) {
+      runtime_->address_space().WriteU8(
+          is_copy_address, static_cast<uint8_t>(is_copy != JNI_FALSE ? 1 : 0));
     }
     char kind = 0;
     auto* object = reinterpret_cast<runtime::VArray*>(
@@ -399,7 +405,12 @@ bool GuestNativeJniRuntime::DispatchArrayAccess(size_t offset,
       return true;
     }
     const jint mode = static_cast<jint>(cpu.ReadX(3));
-    if (mode != JNI_ABORT && borrowed->second.bytes != 0) {
+    // ART 的 GetPrimitiveArrayCritical 直接返回数组数据指针（isCopy=false），
+    // 临界区内对返回地址的写入立即落在真实数组上；Release 的 mode（包括
+    // JNI_ABORT）都不丢弃这些写入。宿主桥接里返回的是 guest 内存副本，
+    // 因此必须无条件同步回宿主数组，否则 native 以 JNI_ABORT 释放时
+    // （libzstd 的 compressStream/flushEndStream 即如此）输出会全部丢失。
+    if (borrowed->second.bytes != 0) {
       runtime_->address_space().Read(
           cpu.ReadX(2), reinterpret_cast<void*>(borrowed->second.host),
           borrowed->second.bytes);

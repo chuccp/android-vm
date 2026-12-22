@@ -265,8 +265,10 @@ VObject *MakeFieldMirror(VMState &state, VField *f) {
 }
 
 VMethod *MirrorMethod(VObject *o) {
+  // bit0 = “序列化构造器”标记（见 MakeSerializationCtorMirror）；指针本身
+  // 至少 8 字节对齐，低位恒 0，掩掉后还原真实 VMethod/空指针。
   return reinterpret_cast<VMethod *>(
-      static_cast<uintptr_t>(MirrorGet(o, kMirrorArt)));
+      static_cast<uintptr_t>(MirrorGet(o, kMirrorArt) & ~uint64_t{1}));
 }
 } // namespace
 VObject *MakeMethodMirror(VMState &state, VMethod *m) {
@@ -1793,9 +1795,94 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
   out.ref = boxed;
   return out;
 }
+// 序列化构造器镜像的 art 槽 bit0 标记（指针按 8 字节对齐，低位恒 0）。
+// 对齐 OpenJDK/Android：ObjectStreamClass.getSerializableConstructor 通过
+// ReflectionFactory.newConstructorForSerialization 得到一个合成 Constructor，
+// newInstance 时分配实例（不跑本类 <init>），只调用“第一个非 Serializable
+// 超类”的无参构造器（JLS/Java Object Serialization 规范 3.1 语义）。
+constexpr uintptr_t kSerializationCtorFlag = 1;
+
+Value VmNewSerializationConstructor(VMState &state, VObject *self,
+                                    const Value *args, size_t n, bool *ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr || state.linker == nullptr)
+    return r;
+  VClass *cl = reinterpret_cast<VClass *>(args[0].ref);
+  if (cl->is_array || cl->is_primitive || cl->IsInterface())
+    return r;
+  VClass *serializable = state.linker->FindClass("Ljava/io/Serializable;");
+  VClass *init = cl;
+  if (serializable != nullptr) {
+    while (init != nullptr && serializable->IsAssignableFrom(init))
+      init = init->super_class;
+  }
+  if (init == nullptr) return r;
+  VMethod *ctor = nullptr;
+  for (auto &m : init->direct_methods) {
+    if (m.name == "<init>" && m.param_types.empty()) {
+      ctor = &m;
+      break;
+    }
+  }
+  if (ctor == nullptr && init->descriptor != "Ljava/lang/Object;")
+    return r;  // 没有可用的无参构造器：调用方按 Java 语义抛异常
+  uintptr_t art = reinterpret_cast<uintptr_t>(ctor) | kSerializationCtorFlag;
+  VObject *mirror = MakeMemberMirror(state, "Ljava/lang/reflect/Constructor;",
+                                     reinterpret_cast<void *>(art), cl);
+  if (mirror == nullptr) {
+    ThrowOOM(state, "newSerializationConstructor mirror");
+    *ok = false;
+    return Value{};
+  }
+  r.ref = reinterpret_cast<ObjHeader *>(mirror);
+  return r;
+}
+
 Value CtorNewInstance(VMState &state, VObject *self, const Value *args,
                       size_t n, bool *ok) {
+  const bool serialization_ctor =
+      (MirrorGet(self, kMirrorArt) & kSerializationCtorFlag) != 0;
   VMethod *m = MirrorMethod(self);
+  if (serialization_ctor) {
+    // 合成序列化构造器：decl 字段 = 目标类（分配 cl，仅链式调用首个非
+    // Serializable 超类无参构造器）。
+    VClass *cl = reinterpret_cast<VClass *>(
+        static_cast<uintptr_t>(MirrorGet(self, kMirrorDecl)));
+    if (cl == nullptr) {
+      state.ThrowNew("Ljava/lang/InstantiationException;",
+                     "null serialization constructor class");
+      *ok = false;
+      return Value{};
+    }
+    if (!CheckClassDefinition(state, cl) ||
+        !state.linker->InitializeClass(cl, &state)) {
+      *ok = false;
+      return Value{};
+    }
+    VObject *obj = state.linker->AllocObject(cl);
+    if (obj == nullptr) {
+      ThrowOOM(state, "serialization Constructor.newInstance");
+      *ok = false;
+      return Value{};
+    }
+    if (m != nullptr) {
+      Value s{};
+      s.ref = obj;
+      Value r{};
+      if (!InvokeMethod(state, m, &s, 1, &r)) {
+        ObjHeader *cause = state.pending_exception;
+        state.ClearException();
+        WrapInvocationTarget(state, cause);
+        *ok = false;
+        return Value{};
+      }
+    }
+    Value out{};
+    out.ref = obj;
+    return out;
+  }
   if (m == nullptr || m->declaring == nullptr) {
     state.ThrowNew("Ljava/lang/reflect/InvocationTargetException;",
                    "null constructor mirror");

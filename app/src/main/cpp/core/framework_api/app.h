@@ -75,6 +75,8 @@ Value CRCallUri(VMState& state, VObject* self, const Value* args, size_t n, bool
 Value CRDelete(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRDeleteExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRGetType(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CROpenAssetFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok);
 Value CRInsert(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRInsertExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

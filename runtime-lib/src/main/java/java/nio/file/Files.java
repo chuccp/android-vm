@@ -9,18 +9,26 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
 import java.io.Reader;
 import java.io.UncheckedIOException;
 import java.io.Writer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.FileAttributeView;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.NoSuchElementException;
 import java.util.Spliterator;
 import java.util.Spliterators;
@@ -163,6 +171,98 @@ public final class Files {
         File f = file(path);
         if (!f.exists()) return false;
         return f.delete();
+    }
+
+    public static SeekableByteChannel newByteChannel(Path path, OpenOption... options)
+            throws IOException {
+        Set<OpenOption> set = new HashSet<OpenOption>();
+        if (options != null) {
+            for (OpenOption o : options) if (o != null) set.add(o);
+        }
+        return newByteChannel(path, set);
+    }
+
+    public static SeekableByteChannel newByteChannel(Path path,
+            Set<? extends OpenOption> options, FileAttribute<?>... attrs)
+            throws IOException {
+        if (options == null) options = new HashSet<OpenOption>();
+        boolean read = false, write = false, append = false, create = false,
+                createNew = false, truncate = false;
+        for (OpenOption o : options) {
+            if (o == StandardOpenOption.READ) read = true;
+            else if (o == StandardOpenOption.WRITE) write = true;
+            else if (o == StandardOpenOption.APPEND) { append = true; write = true; }
+            else if (o == StandardOpenOption.CREATE) create = true;
+            else if (o == StandardOpenOption.CREATE_NEW) { create = true; createNew = true; }
+            else if (o == StandardOpenOption.TRUNCATE_EXISTING) truncate = true;
+        }
+        if (!read && !write && !append) read = true;
+        File f = file(path);
+        boolean exists = f.exists();
+        if (createNew && exists) throw new FileAlreadyExistsException(path.toString());
+        if (!exists) {
+            if (!create) throw new NoSuchFileException(path.toString());
+            File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            if (!f.createNewFile() && !f.exists()) throw new IOException("create failed: " + path);
+        } else if (truncate && (write || append)) {
+            if (!f.delete() && f.exists()) throw new IOException("truncate failed: " + path);
+            if (!f.createNewFile() && !f.exists()) throw new IOException("recreate failed: " + path);
+        }
+        String mode = (read && !write) ? "r" : "rw";
+        RandomAccessFile raf = new RandomAccessFile(f, mode);
+        if (append) raf.seek(raf.length());
+        return new FileChannel(raf);
+    }
+
+    public static <A extends BasicFileAttributes> A readAttributes(
+            Path path, Class<A> type, LinkOption... options) throws IOException {
+        if (type == null) throw new NullPointerException("type");
+        File f = file(path);
+        if (!f.exists()) throw new NoSuchFileException(path.toString());
+        if (type != BasicFileAttributes.class) {
+            throw new UnsupportedOperationException("readAttributes:" + type.getName());
+        }
+        final long modified = f.lastModified();
+        final boolean regular = f.isFile();
+        final boolean directory = f.isDirectory();
+        final long length = f.length();
+        final String key = path.toString();
+        BasicFileAttributes attrs = new BasicFileAttributes() {
+            @Override public FileTime lastModifiedTime() { return FileTime.fromMillis(modified); }
+            @Override public FileTime lastAccessTime() { return FileTime.fromMillis(modified); }
+            @Override public FileTime creationTime() { return FileTime.fromMillis(modified); }
+            @Override public boolean isRegularFile() { return regular; }
+            @Override public boolean isDirectory() { return directory; }
+            @Override public boolean isSymbolicLink() { return false; }
+            @Override public boolean isOther() { return !regular && !directory; }
+            @Override public long size() { return length; }
+            @Override public Object fileKey() { return key; }
+        };
+        return type.cast(attrs);
+    }
+
+    public static long copy(InputStream in, Path target, CopyOption... options)
+            throws IOException {
+        if (in == null) throw new NullPointerException("in");
+        File t = file(target);
+        boolean replace = false;
+        if (options != null) {
+            for (CopyOption o : options) if (o == StandardCopyOption.REPLACE_EXISTING) replace = true;
+        }
+        if (t.exists() && !replace) throw new FileAlreadyExistsException(target.toString());
+        OutputStream out = new FileOutputStream(t, false);
+        long total = 0;
+        try {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (n > 0) { out.write(buf, 0, n); total += n; }
+            }
+        } finally {
+            out.close();
+        }
+        return total;
     }
 
     public static Path copy(Path source, Path target, CopyOption... options) throws IOException {

@@ -1,5 +1,6 @@
 // External ABI dispatch: DispatchPlatformRuntime.
 #include "nativevm/external_call.h"
+#include "apk_resources/session.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -17,6 +18,7 @@
 #include <vector>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <sys/socket.h>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -107,6 +109,31 @@ int TranslateHostGaiError(int error) {
   if (error == EAI_OVERFLOW) return kGuestEaiOverflow;
 #endif
   return kGuestEaiFail;
+}
+
+constexpr uint64_t kAssetManagerToken = 0x41410001ull;
+
+struct AssetEntry {
+  std::vector<uint8_t> bytes;
+  size_t offset = 0;
+  uint64_t guest_buffer = 0;
+  size_t guest_buffer_size = 0;
+};
+
+std::mutex& AssetTableMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::unordered_map<uint64_t, AssetEntry>& AssetTable() {
+  static std::unordered_map<uint64_t, AssetEntry> table;
+  return table;
+}
+
+uint64_t NextAssetHandle() {
+  static uint64_t next = 0x41420000ull;
+  std::lock_guard<std::mutex> lock(AssetTableMutex());
+  return next++;
 }
 
 } // namespace
@@ -277,7 +304,133 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   if (name == "freeifaddrs") {
     return finish(set_result(0));
   }
-  // 图形/资产/Windowing 平台符号：当前 nativevm 未桥接 GPU 上下文，统一
+  // NDK Asset API（AAssetManager/AAsset/AAssetDir）桥接：guest 原生库通过
+  // AAssetManager_fromJava 拿到宿主 Android AssetManager 句柄后按名读取
+  // APK assets（libzcachecore 等对 assets 模板/配置做原生缓存）。资产字节
+  // 从当前 guest 应用的宿主 APK 读取（与 Java AssetManager.open 同源）。
+  if (name == "AAssetManager_fromJava") {
+    return finish(set_result(kAssetManagerToken));
+  }
+  if (name == "AAssetManager_open") {
+    auto finish_asset_open = [&]() {
+      const uint64_t filename_addr = cpu.ReadX(1);
+      std::string asset_name = read_string(filename_addr);
+      while (!asset_name.empty() && asset_name.front() == '/') {
+        asset_name.erase(asset_name.begin());
+      }
+      const std::string apk_path = owner.process_host_apk_path_;
+      std::vector<uint8_t> bytes;
+      std::string asset_error;
+      if (apk_path.empty() || asset_name.empty() ||
+          !dexvm::apk::ReadAssetFile(apk_path, asset_name, &bytes, &asset_error)) {
+        return finish(set_result(0));
+      }
+      const uint64_t handle = NextAssetHandle();
+      {
+        std::lock_guard<std::mutex> lock(AssetTableMutex());
+        AssetEntry entry;
+        entry.bytes = std::move(bytes);
+        entry.guest_buffer = 0;
+        entry.guest_buffer_size = 0;
+        AssetTable()[handle] = std::move(entry);
+      }
+      return finish(set_result(handle));
+    };
+    return finish_asset_open();
+  }
+  if (name == "AAssetManager_openDir") {
+    const std::string dir_name = read_string(cpu.ReadX(1));
+    if (owner.process_host_apk_path_.empty()) return finish(set_result(0));
+    const uint64_t handle = NextAssetHandle();
+    return finish(set_result(handle));
+  }
+  if (name == "AAssetDir_close") {
+    return finish(set_result(0));
+  }
+  if (name == "AAsset_close") {
+    const uint64_t handle = cpu.ReadX(0);
+    uint64_t guest_buffer = 0;
+    {
+      std::lock_guard<std::mutex> lock(AssetTableMutex());
+      auto it = AssetTable().find(handle);
+      if (it != AssetTable().end()) {
+        guest_buffer = it->second.guest_buffer;
+        AssetTable().erase(it);
+      }
+    }
+    if (guest_buffer != 0) ReleaseGuestAllocation(guest_buffer);
+    return finish(set_result(0));
+  }
+  if (name == "AAsset_getLength" || name == "AAsset_getLength64") {
+    const uint64_t handle = cpu.ReadX(0);
+    std::lock_guard<std::mutex> lock(AssetTableMutex());
+    auto it = AssetTable().find(handle);
+    return finish(set_result(it == AssetTable().end() ? 0 : it->second.bytes.size()));
+  }
+  if (name == "AAsset_getRemainingLength" ||
+      name == "AAsset_getRemainingLength64") {
+    const uint64_t handle = cpu.ReadX(0);
+    std::lock_guard<std::mutex> lock(AssetTableMutex());
+    auto it = AssetTable().find(handle);
+    if (it == AssetTable().end()) return finish(set_result(0));
+    const size_t size = it->second.bytes.size();
+    return finish(set_result(it->second.offset >= size ? 0 : size - it->second.offset));
+  }
+  if (name == "AAsset_getBuffer") {
+    const uint64_t handle = cpu.ReadX(0);
+    std::lock_guard<std::mutex> lock(AssetTableMutex());
+    auto it = AssetTable().find(handle);
+    if (it == AssetTable().end()) return finish(set_result(0));
+    AssetEntry& entry = it->second;
+    if (entry.guest_buffer == 0) {
+      if (entry.bytes.empty()) return finish(set_result(0));
+      std::string alloc_error;
+      uint64_t guest_buffer = AllocateGuest(entry.bytes.size(), 8, &alloc_error);
+      if (guest_buffer == 0 ||
+          !address_space_.Write(guest_buffer, entry.bytes.data(), entry.bytes.size())) {
+        if (guest_buffer != 0) ReleaseGuestAllocation(guest_buffer);
+        return finish(set_result(0));
+      }
+      entry.guest_buffer = guest_buffer;
+      entry.guest_buffer_size = entry.bytes.size();
+    }
+    return finish(set_result(entry.guest_buffer));
+  }
+  if (name == "AAsset_read") {
+    const uint64_t handle = cpu.ReadX(0);
+    const uint64_t buffer = cpu.ReadX(1);
+    const uint64_t count = cpu.ReadX(2);
+    std::lock_guard<std::mutex> lock(AssetTableMutex());
+    auto it = AssetTable().find(handle);
+    if (it == AssetTable().end()) return finish(set_result(static_cast<uint64_t>(-1)));
+    AssetEntry& entry = it->second;
+    const size_t remaining =
+        entry.offset >= entry.bytes.size() ? 0 : entry.bytes.size() - entry.offset;
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(count, remaining));
+    if (to_read != 0 &&
+        !address_space_.Write(buffer, entry.bytes.data() + entry.offset, to_read)) {
+      return finish(set_result(static_cast<uint64_t>(-1)));
+    }
+    entry.offset += to_read;
+    return finish(set_result(to_read));
+  }
+  if (name == "AAsset_seek" || name == "AAsset_seek64") {
+    const uint64_t handle = cpu.ReadX(0);
+    const int64_t offset = static_cast<int64_t>(cpu.ReadX(1));
+    const int whence = static_cast<int>(cpu.ReadX(2));
+    std::lock_guard<std::mutex> lock(AssetTableMutex());
+    auto it = AssetTable().find(handle);
+    if (it == AssetTable().end()) return finish(set_result(static_cast<uint64_t>(-1)));
+    AssetEntry& entry = it->second;
+    int64_t base = 0;
+    if (whence == 1) base = static_cast<int64_t>(entry.offset);
+    else if (whence == 2) base = static_cast<int64_t>(entry.bytes.size());
+    int64_t next = base + offset;
+    if (next < 0) next = 0;
+    entry.offset = static_cast<size_t>(next);
+    return finish(set_result(static_cast<uint64_t>(next)));
+  }
+  // 图形/Windowing 平台符号：当前 nativevm 未桥接 GPU 上下文，统一
   // 以失败/空结果返回，让上层（例如 PAG 的 EGL 初始化）走无 GPU 降级路径。
   if (name == "eglGetConfigAttrib") {
     if (cpu.ReadX(3) != 0) address_space_.WriteU32(cpu.ReadX(3), 0);
@@ -1548,6 +1701,8 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     struct GuestZlibState {
       ::z_stream stream {};
       uint64_t message_address = 0;
+      ::gz_header header {};
+      uint64_t header_address = 0;
     };
     static std::mutex zlib_mutex;
     static std::map<std::pair<NativeRuntime *, uint64_t>,
@@ -1630,6 +1785,40 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           reinterpret_cast<const Bytef*>(dictionary), length);
       return finish(set_result(static_cast<int64_t>(result)));
     }
+    if (name == "inflateReset" || name == "deflateReset") {
+      const uint64_t stream_address = cpu.ReadX(0);
+      std::lock_guard<std::mutex> lock(zlib_mutex);
+      auto entry = zlib_states.find({&owner, stream_address});
+      if (entry == zlib_states.end()) return finish(set_result(Z_DATA_ERROR));
+      const int result = name == "inflateReset"
+                             ? ::inflateReset(&entry->second->stream)
+                             : ::deflateReset(&entry->second->stream);
+      if (result == Z_OK) {
+        address_space_.WriteU64(stream_address + 0, 0);
+        address_space_.WriteU32(stream_address + 8, 0);
+        address_space_.WriteU64(stream_address + 16, 0);
+        address_space_.WriteU64(stream_address + 24, 0);
+        address_space_.WriteU32(stream_address + 32, 0);
+        address_space_.WriteU64(stream_address + 40, 0);
+      }
+      return finish(set_result(static_cast<int64_t>(result)));
+    }
+    if (name == "deflateSetHeader") {
+      const uint64_t stream_address = cpu.ReadX(0);
+      const uint64_t header_address = cpu.ReadX(1);
+      std::lock_guard<std::mutex> lock(zlib_mutex);
+      auto entry = zlib_states.find({&owner, stream_address});
+      if (entry == zlib_states.end()) return finish(set_result(Z_DATA_ERROR));
+      GuestZlibState &state = *entry->second;
+      if (header_address == 0 ||
+          !address_space_.Read(header_address, &state.header,
+                               sizeof(state.header))) {
+        return finish(set_result(Z_STREAM_ERROR));
+      }
+      state.header_address = header_address;
+      const int result = ::deflateSetHeader(&state.stream, &state.header);
+      return finish(set_result(static_cast<int64_t>(result)));
+    }
     if (name == "inflateEnd" || name == "deflateEnd") {
       const uint64_t stream_address = cpu.ReadX(0);
       std::lock_guard<std::mutex> lock(zlib_mutex);
@@ -1686,6 +1875,10 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       address_space_.WriteU64(stream_address + 40, state.stream.total_out);
       address_space_.WriteU32(stream_address + 88, state.stream.data_type);
       address_space_.WriteU64(stream_address + 96, state.stream.adler);
+      if (name == "deflate" && state.header_address != 0) {
+        address_space_.Write(state.header_address, &state.header,
+                             sizeof(state.header));
+      }
       if (state.stream.msg != nullptr) {
         if (state.message_address == 0) {
           state.message_address = AllocateGuestString(state.stream.msg, error);

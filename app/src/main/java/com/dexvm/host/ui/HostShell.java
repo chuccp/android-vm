@@ -5,6 +5,7 @@ import android.graphics.Color;
 import android.os.Build;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -61,7 +62,6 @@ final class HostShell {
     final FrameLayout root;
     final View desktopView;
     final View runningView;
-    final TextView appCountView;
     final GridView appGrid;
     final TextView runTitleView;
     final TextView runStatusView;
@@ -79,10 +79,12 @@ final class HostShell {
     final GuestSurfaceHost surfaceHost;
     /** 边框可缩进控制条：Android 三键（返回/桌面/切换）+ 日志按钮。 */
     final FrameLayout guestControlDock;
+    final SettingsView settingsView;
     private TextView dockHandle;
     private LinearLayout dockPanel;
 
     private final Activity activity;
+    private Drawable desktopBackground;
     private boolean guestFloatingLogExpanded;
     private boolean controlDockExpanded;
     private boolean controlDockOnRight;
@@ -112,7 +114,6 @@ final class HostShell {
 
         Desktop desktop = buildDesktop(apps, delegate);
         desktopView = desktop.view;
-        appCountView = desktop.appCount;
         appGrid = desktop.grid;
 
         Running running = buildRunning(activeApkPath, landscape, delegate);
@@ -138,6 +139,23 @@ final class HostShell {
         runningView.setVisibility(View.GONE);
         root.addView(desktopView);
         root.addView(runningView);
+        settingsView = new SettingsView(activity, apps, new SettingsView.Listener() {
+            @Override
+            public void onLocaleChanged() {
+                final android.content.Context appContext = activity.getApplicationContext();
+                new Thread(() -> HostServiceSnapshot.push(appContext),
+                        "dexvm-locale-push").start();
+            }
+
+            @Override
+            public void onClosed() {
+                desktopView.setVisibility(View.VISIBLE);
+                guestControlDock.setVisibility(View.VISIBLE);
+            }
+        });
+        root.addView(settingsView.root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
         FrameLayout.LayoutParams logParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, HostTheme.dp(activity, 220));
         logParams.gravity = Gravity.BOTTOM;
@@ -164,6 +182,19 @@ final class HostShell {
         applyControlDockLayout();
     }
 
+    /** 运行 VM 应用时把根背景铺成状态栏颜色（Android 15 状态栏透明，系统图标叠在该区域上）。 */
+    void setGuestStatusBackdrop(int color) {
+        if (desktopBackground == null) desktopBackground = root.getBackground();
+        root.setBackgroundColor(color);
+    }
+
+    void restoreDesktopBackdrop() {
+        if (desktopBackground != null) {
+            root.setBackground(desktopBackground);
+            desktopBackground = null;
+        }
+    }
+
     void resetFloatingLog() {
         guestFloatingLogText.setText("");
         guestFloatingLogTitle.setText("VM 运行日志");
@@ -173,9 +204,21 @@ final class HostShell {
 
     void notifyAppsChanged(int count, int runningCount) {
         ((ApkGridAdapter) appGrid.getAdapter()).notifyDataSetChanged();
-        appCountView.setText(runningCount > 0
-                ? count + " 个应用 · " + runningCount + " 个运行中"
-                : count + " 个应用");
+    }
+
+    void openSettings() {
+        desktopView.setVisibility(View.VISIBLE);
+        setFloatingLogExpanded(false);
+        guestControlDock.setVisibility(View.GONE);
+        settingsView.open();
+    }
+
+    void closeSettings() {
+        settingsView.close();
+    }
+
+    boolean handleSettingsBack() {
+        return settingsView.handleBack();
     }
 
     boolean isFloatingLogExpanded() {
@@ -347,24 +390,6 @@ final class HostShell {
         LinearLayout column = new LinearLayout(activity);
         column.setOrientation(LinearLayout.VERTICAL);
 
-        LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(HostTheme.dp(activity, 22), HostTheme.dp(activity, 16),
-                HostTheme.dp(activity, 22), HostTheme.dp(activity, 10));
-        TextView title = text("DexVM", 24, HostTheme.TEXT);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(title);
-        TextView subtitle = text("  自研 DEX 虚拟机", 12, HostTheme.TEXT_SECONDARY);
-        subtitle.setPadding(0, HostTheme.dp(activity, 8), 0, 0);
-        header.addView(subtitle);
-        header.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
-        TextView count = text("", 11, HostTheme.TEXT_SECONDARY);
-        header.addView(count);
-        column.addView(header, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-
         GridView grid = new GridView(activity);
         grid.setNumColumns(4);
         grid.setHorizontalSpacing(HostTheme.dp(activity, 6));
@@ -377,6 +402,8 @@ final class HostShell {
         grid.setOnItemClickListener((parent, view, position, id) -> {
             if (position < apps.size()) {
                 delegate.openApp(apps.get(position));
+            } else if (position == apps.size()) {
+                openSettings();
             } else {
                 delegate.importApk();
             }
@@ -390,7 +417,7 @@ final class HostShell {
         });
         column.addView(grid, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-        return new Desktop(column, count, grid);
+        return new Desktop(column, grid);
     }
 
     private Running buildRunning(String activeApkPath,
@@ -541,7 +568,7 @@ final class HostShell {
         return view;
     }
 
-    private record Desktop(View view, TextView appCount, GridView grid) {}
+    private record Desktop(View view, GridView grid) {}
 
     private record FloatingLog(LinearLayout view, TextView title, TextView toggle,
                                TextView text, ScrollView scroll) {}

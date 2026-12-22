@@ -188,7 +188,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             // AOSP/OkHttp HttpURLConnection 语义：未显式指定 Content-Length/chunked
             // 时先缓冲请求体，getResponseCode() 前统一补 Content-Length 再发送。
             deferredRequest = true;
-            requestOut = new java.io.ByteArrayOutputStream();
+            requestOut = new DebugBAOS();
             return;
         }
         if (hasTransferEncoding) {
@@ -201,7 +201,8 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         socketOut.write(head.toString().getBytes("ISO-8859-1"));
         socketOut.flush();
         if (doOutput) {
-            requestOut = chunkedRequest ? new ChunkedOutputStream(socketOut) : socketOut;
+            requestOut = chunkedRequest ? new ChunkedOutputStream(socketOut)
+                    : new RequestOutputStream(socketOut);
         } else {
             requestOut = socketOut;
         }
@@ -547,6 +548,12 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                     "cannot write to a URLConnection if doOutput=false - call setDoOutput(true)");
         }
         if (!connected) connect();
+        if (deferredRequest && requestOut != null) {
+            StackTraceElement[] st = new Exception().getStackTrace();
+            for (int i = 0; i < Math.min(18, st.length); i++) {
+                android.util.Log.i("DexVmHttpStack", "out#" + i + " " + st[i]);
+            }
+        }
         return requestOut != null ? requestOut : socketOut;
     }
 
@@ -694,6 +701,62 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                 }
             }
             return n;
+        }
+    }
+
+    private static final class DebugBAOS extends java.io.ByteArrayOutputStream {
+        DebugBAOS() { super(256); }
+
+        @Override
+        public synchronized void write(byte[] b, int off, int len) {
+            int nz = 0;
+            for (int i = 0; i < len; i++) if (b[off + i] != 0) nz++;
+            android.util.Log.i("DexVmHttp", "baos.write len=" + len + " nz=" + nz
+                    + " first=" + (len > 0 ? (b[off] & 0xff) : -1));
+            super.write(b, off, len);
+        }
+
+        @Override
+        public synchronized void write(int b) {
+            super.write(b);
+        }
+    }
+
+    /**
+     * HttpURLConnection 请求体输出流：AOSP/OkHttp 语义下调用方 close() 仅表示
+     * 请求体写完（后续还要读响应头/响应体），绝不能连带关闭底层 socket；
+     * 底层连接由 disconnect() 关闭。
+     */
+    private static final class RequestOutputStream extends OutputStream {
+        private final OutputStream out;
+        private boolean closed;
+
+        RequestOutputStream(OutputStream out) {
+            this.out = out;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (closed) throw new IOException("stream closed");
+            out.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (closed) throw new IOException("stream closed");
+            out.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            out.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            out.flush();
         }
     }
 

@@ -281,6 +281,10 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
 bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
                            uint32_t attr_id, uint32_t* out_color);
 
+// 解析主题里的布尔/整数属性（如 android:windowLightStatusBar / windowFullscreen）。
+bool ResolveThemeBoolAttr(const std::string& apk, int32_t theme_res_id,
+                          uint32_t attr_id, bool* out_value);
+
 // PackageManager.resolveContentProvider 数据源（manifest ProviderEntry ->
 // ProviderInfo 实例，authority 键注册表；AOSP PMS 查询面 VM 等价）。实例经
 // GC 钉住（PMS 自身即根的等价语义）。重复键覆写。

@@ -35,11 +35,55 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #define TLS_LOG(...) DEXVM_VERBOSE_LOGI("DexVmTlsBridge", __VA_ARGS__)
+static bool TlsPayloadDumpEnabled() {
+  static const bool enabled = [] {
+    char v[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.dexvm.tlsdump", v) > 0 && v[0] == '1';
+  }();
+  return enabled;
+}
+static void TlsDumpPayload(const char* tag, const std::string& data, size_t cap = 4096) {
+  if (data.empty() || !TlsPayloadDumpEnabled()) return;
+  const size_t n = std::min(data.size(), cap);
+  std::string out;
+  out.reserve(n + 200);
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = static_cast<unsigned char>(data[i]);
+    if (c == '\r') continue;
+    if (c == '\n') {
+      out.push_back('|');
+    } else if (c >= 0x20 && c < 0x7f) {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('.');
+    }
+  }
+  char hex[3 * 65 + 1] = {0};
+  static const char kHex[] = "0123456789abcdef";
+  const size_t hn = std::min<size_t>(data.size(), 64);
+  size_t nonzero = 0;
+  for (size_t i = 0; i < data.size(); ++i) nonzero += data[i] != 0;
+  for (size_t i = 0; i < hn; ++i) {
+    hex[i * 3] = kHex[(static_cast<unsigned char>(data[i]) >> 4) & 0xf];
+    hex[i * 3 + 1] = kHex[static_cast<unsigned char>(data[i]) & 0xf];
+    hex[i * 3 + 2] = (i + 1 == hn) ? '\0' : ' ';
+  }
+  __android_log_print(ANDROID_LOG_INFO, "DexVmTlsDump", "%s len=%zu nonzero=%zu hex=%s", tag,
+                      data.size(), nonzero, hex);
+  const size_t kChunk = 700;
+  for (size_t off = 0; off < out.size(); off += kChunk) {
+    std::string chunk = out.substr(off, kChunk);
+    __android_log_print(ANDROID_LOG_INFO, "DexVmTlsDump", "%s text[%zu]=%s", tag, off,
+                        chunk.c_str());
+  }
+}
 #else
 #define TLS_LOG(...) \
   do {               \
   } while (0)
+static void TlsDumpPayload(const char*, const std::string&, size_t = 3072) {}
 #endif
 
 extern "C" void DexVmGuestNativeBlockBegin();
@@ -423,12 +467,14 @@ Value TlsNativeWrite(VMState& state, VObject* self, const Value* args, size_t n,
   }
   if (len == 0) return Value{};
   std::string bytes = ReadGuestBytes(data, off, len);
+  if (len > 1000 && TlsPayloadDumpEnabled()) DumpJavaStackForDiag("tlsw");
   TLS_LOG("guest write begin handle=%lld bytes=%d", static_cast<long long>(handle), len);
   const int64_t id = TlsQueueWrite(handle, bytes);
   TlsReply reply;
   const bool wok = AwaitOk(state, id, 120000, &reply, ok);
   TLS_LOG("guest write handle=%lld bytes=%d %s", static_cast<long long>(handle), len,
           wok ? "OK" : "FAIL");
+  if (wok) TlsDumpPayload("REQ", bytes);
   return Value{};
 }
 
@@ -468,6 +514,7 @@ Value TlsNativeRead(VMState& state, VObject* self, const Value* args, size_t n, 
     return Value{};
   }
   TLS_LOG("guest read handle=%lld bytes=%zu", static_cast<long long>(handle), reply.data.size());
+  TlsDumpPayload("RSP", reply.data);
   return MakeByteArrayValue(state, reply.data, ok);
 }
 

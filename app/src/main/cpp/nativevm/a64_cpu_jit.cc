@@ -33,6 +33,9 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <atomic>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #if defined(__aarch64__) && defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -2435,6 +2438,107 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
 #endif
 }
 
+namespace {
+thread_local bool g_block_trace_on = false;
+thread_local uint64_t g_block_trace[4096];
+thread_local size_t g_block_trace_count = 0;
+}
+extern "C" void DexVmBlockTraceBegin() {
+  g_block_trace_on = true;
+  g_block_trace_count = 0;
+}
+extern "C" void DexVmBlockTraceEnd() {
+  g_block_trace_on = false;
+  g_block_trace_count = 0;
+}
+extern "C" void DexVmBlockTraceDump() {
+  g_block_trace_on = false;
+#if defined(__ANDROID__)
+  char line[512];
+  size_t count = g_block_trace_count;
+  size_t start = count > 512 ? count - 512 : 0;
+  size_t i = start;
+  while (i < count) {
+    size_t at = 0;
+    for (size_t k = 0; k < 12 && i < count; ++k, ++i) {
+      int n = std::snprintf(line + at, sizeof(line) - at, "%s%llx",
+                            k == 0 ? "" : " ",
+                            static_cast<unsigned long long>(g_block_trace[i]));
+      if (n > 0) at += static_cast<size_t>(n);
+      if (at + 40 >= sizeof(line)) break;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "DexVmBlk", "%s", line);
+  }
+#endif
+  g_block_trace_count = 0;
+}
+inline void DexVmBlockTraceRecord(uint64_t pc) {
+  if (!g_block_trace_on) return;
+  g_block_trace[g_block_trace_count % 2048] = pc;
+  ++g_block_trace_count;
+  if (g_block_trace_count > 4096) {
+    // keep the most recent window bounded while preserving order
+    g_block_trace_count = 4096;
+  }
+}
+
+namespace {
+std::atomic<uint64_t> g_watch_base{0};
+std::atomic<uint32_t> g_watch_seq{0};
+bool WatchOffset(uint64_t off, uint64_t* out) {
+  switch (off) {
+    case 0x55858: case 0x55ec0: case 0x55aa0: case 0x552d8:
+    case 0x55c6c: case 0x55ca4: case 0x56190: case 0x56194:
+    // wv35: trace init-sequence around the unified-security registration
+    // function 0xcebb0 and its callers to see why (7,1,1,tbl=1) is absent.
+    case 0xa2e70: case 0xcebb0: case 0xcec18: case 0xcec80:
+    case 0xcec98: case 0xceca0: case 0xcecac: case 0xa2ed4:
+    case 0x1124b8: case 0xe2ae4: case 0xda784: case 0xdab88:
+      *out = off;
+      return true;
+    default:
+      return false;
+  }
+}
+}
+extern "C" void DexVmWatchSetBase(uint64_t base) {
+  g_watch_base.store(base, std::memory_order_relaxed);
+  g_watch_seq.store(0, std::memory_order_relaxed);
+}
+extern "C" void DexVmWatchBlockDump(uint64_t pc, const A64ThreadContext& ctx) {
+  uint64_t base = g_watch_base.load(std::memory_order_relaxed);
+  if (base == 0 || pc < base) return;
+  uint64_t off = 0;
+  if (!WatchOffset(pc - base, &off)) return;
+  // Filter: log all 0x55858 registrations; for dispatch/lookup only key (7,1,1).
+  if (off == 0x55aa0) {
+    if (!(ctx.x[0] == 7 && ctx.x[1] == 1 && ctx.x[2] == 1)) return;
+  } else if (off == 0x552d8) {
+    if (!(ctx.x[1] == 7 && ctx.x[2] == 1 && ctx.x[3] == 1)) return;
+  } else if (off == 0x55858) {
+    // all
+  } else if (off == 0x55c6c || off == 0x55ca4) {
+    // keep
+  } else if (off == 0xcec98) {
+    // only when reached from the 0xcebb0 init function
+    uint64_t caller = ctx.x[30] >= base ? ctx.x[30] - base : 0;
+    if (caller < 0xceb00 || caller > 0xcf400) return;
+  }
+  uint32_t seq = g_watch_seq.fetch_add(1, std::memory_order_relaxed);
+  if (seq > 30000) return;
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "DexVmWatch",
+                      "tid=%d off=%llx x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx x19=%llx x23=%llx x30=%llx",
+                      (int)syscall(SYS_gettid),
+                      (unsigned long long)off,
+                      (unsigned long long)ctx.x[0], (unsigned long long)ctx.x[1],
+                      (unsigned long long)ctx.x[2], (unsigned long long)ctx.x[3],
+                      (unsigned long long)ctx.x[4], (unsigned long long)ctx.x[5],
+                      (unsigned long long)ctx.x[8], (unsigned long long)ctx.x[19],
+                      (unsigned long long)ctx.x[23], (unsigned long long)ctx.x[30]);
+#endif
+}
+
 A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
                                                     std::string* error) {
   if (executed == nullptr) return BlockRunResult::kNotApplicable;
@@ -2554,6 +2658,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     size_t total_ops = 0;
     constexpr size_t kMaxChainedBlocks = 128;
     for (size_t chained = 0;; ++chained) {
+      DexVmBlockTraceRecord(current_block->meta.block_pc);
+      DexVmWatchBlockDump(current_block->meta.block_pc, context_);
       make_entry(current_block)(&context_);
       total_ops += current_block->native_instruction_count;
       ++pending_jit_execs_;

@@ -11,6 +11,9 @@ enum class HostUiRequestKind : int32_t {
   kInsetsAppearance = 3,
   kImeShow = 4,
   kImeHide = 5,
+  kStatusBarColor = 6,
+  kSystemUiVisibility = 7,
+  kWindowFlags = 8,
 };
 
 struct HostUiRequest {

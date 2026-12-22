@@ -119,6 +119,10 @@ public final class VmContext {
     public static native int widthPixels();
     public static native int heightPixels();
 
+    /** 虚拟环境当前语言（宿主设置经 hostbridge locale.* 下发；空串表示未提供）。 */
+    public static native String localeLanguage();
+    public static native String localeCountry();
+
     // ===== ③ 窗口 / 遍历能力（自 View.java 迁入；self 是 View，不是 Context）=====
 
     public static native void requestLayout(View view);

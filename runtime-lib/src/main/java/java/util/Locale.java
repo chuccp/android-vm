@@ -1,6 +1,7 @@
 package java.util;
 
-public final class Locale {
+public final class Locale implements java.io.Serializable {
+    private static final long serialVersionUID = -7300928230974199192L;
     public static final Locale FRENCH = new Locale("fr", "FR", "");
     public static final Locale GERMAN = new Locale("de", "DE", "");
     public static final Locale ITALIAN = new Locale("it", "IT", "");
@@ -25,6 +26,8 @@ public final class Locale {
     public static final Locale ENGLISH = new Locale("en", "", "");
 
     private static Locale defaultLocale = US;
+    private static boolean defaultOverridden;
+    private static volatile Locale cachedHostLocale;
 
     private final String language;
     private final String country;
@@ -65,12 +68,34 @@ public final class Locale {
     }
 
     public static Locale getDefault() {
-        return defaultLocale;
+        if (defaultOverridden) return defaultLocale;
+        Locale host = hostLocale();
+        return host != null ? host : defaultLocale;
+    }
+
+    private static Locale hostLocale() {
+        try {
+            String language = android.content.VmContext.localeLanguage();
+            if (language == null || language.isEmpty()) return null;
+            String country = android.content.VmContext.localeCountry();
+            if (country == null) country = "";
+            Locale cached = cachedHostLocale;
+            if (cached != null && cached.language.equals(language)
+                    && cached.country.equals(country)) {
+                return cached;
+            }
+            cached = new Locale(language, country);
+            cachedHostLocale = cached;
+            return cached;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public static void setDefault(Locale locale) {
         if (locale == null) throw new NullPointerException("locale");
         defaultLocale = locale;
+        defaultOverridden = true;
     }
 
     public static Locale forLanguageTag(String tag) {

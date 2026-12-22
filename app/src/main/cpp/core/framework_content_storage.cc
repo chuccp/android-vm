@@ -1803,6 +1803,76 @@ Value VmPrefsWrite(VMState& state, VObject*, const Value* args, size_t n, bool* 
   return Value{};
 }
 
+namespace {
+std::u16string ResU8ToU16Ascii(const std::string& s) {
+  std::u16string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) out.push_back(static_cast<char16_t>(c));
+  return out;
+}
+
+bool InvokeStaticGuestMethod(VMState& state, const char* desc, const char* name,
+                             std::vector<std::string> params, const Value* args, size_t n,
+                             Value* out) {
+  VClass* klass = state.linker->FindClass(desc);
+  if (klass == nullptr || !CheckClassDefinition(state, klass) ||
+      !state.linker->InitializeClass(klass, &state)) {
+    if (!state.HasPendingException()) state.ThrowNew("Ljava/lang/NoClassDefFoundError;", desc);
+    return false;
+  }
+  for (auto& m : klass->direct_methods) {
+    if (m.name != name || m.param_types != params) continue;
+    if (!InvokeMethod(state, &m, args, n, out) || state.HasPendingException()) return false;
+    return true;
+  }
+  state.ThrowNew("Ljava/lang/NoSuchMethodError;", std::string(desc) + "." + name);
+  return false;
+}
+}  // namespace
+
+// AOSP ContentResolver.openAssetFileDescriptor(Uri, String)：
+// file:// URI 由 VM 文件缝打开 ParcelFileDescriptor 并包装 AssetFileDescriptor；
+// content:// provider 面按需扩展（当前未知 scheme 按 AOSP 抛 FileNotFoundException）。
+Value CROpenAssetFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "uri");
+    *ok = false;
+    return r;
+  }
+  VObject* uri = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  std::u16string uri16 = UriSelfString(uri);
+  UriParts parts;
+  ParseUriString(uri16, &parts);
+  std::string scheme = parts.has_scheme ? U16ToMutf8(parts.scheme) : std::string();
+  if (scheme != "file") {
+    state.ThrowNew("Ljava/io/FileNotFoundException;",
+                   "Unsupported URI: " + U16ToMutf8(uri16));
+    *ok = false;
+    return r;
+  }
+  std::string path = parts.has_path ? U16ToMutf8(parts.path_raw) : std::string();
+  std::string mode = "r";
+  if (n >= 2 && args[1].ref != nullptr) {
+    std::string requested = Mutf8Arg(args[1]);
+    if (!requested.empty()) mode = requested;
+  }
+  Value cargs[2] = {};
+  cargs[0].ref = state.linker->AllocString(ResU8ToU16Ascii(path));
+  cargs[1].ref = state.linker->AllocString(ResU8ToU16Ascii(mode));
+  Value out{};
+  if (!InvokeStaticGuestMethod(state, "Landroid/content/res/VmAssetFileHelper;", "openFile",
+                               {"Ljava/lang/String;", "Ljava/lang/String;"}, cargs, 2, &out)) {
+    *ok = false;
+    return r;
+  }
+  r.ref = out.ref;
+  return r;
+}
+
 void ResetFrameworkContentSessionCaches() {
   std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
   g_context_pm = nullptr;

@@ -240,11 +240,23 @@ struct NativeRuntime::ExternalCallContext {
                             static_cast<unsigned long long>(arguments[3]));
       }
       if (dexvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kOpenAt) {
+        std::string diag_path = read_string(arguments[1]);
         __android_log_print(
             ANDROID_LOG_ERROR, "DexVmNative",
-            "openat failed errno=%d dirfd=%lld flags=0x%llx", result.error,
+            "openat failed errno=%d dirfd=%lld flags=0x%llx path=%s", result.error,
             static_cast<long long>(arguments[0]),
-            static_cast<unsigned long long>(arguments[2]));
+            static_cast<unsigned long long>(arguments[2]), diag_path.c_str());
+      }
+      if (dexvm::runtime::VerboseDiagnosticsEnabled() &&
+          (number == syscall_numbers::kNewfstatat || number == syscall_numbers::kFaccessAt ||
+           number == syscall_numbers::kUnlinkAt || number == syscall_numbers::kMkdirAt ||
+           number == syscall_numbers::kReadlinkAt) &&
+          1) {
+        std::string diag_path = read_string(arguments[1]);
+        __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+                            "fs syscall=%llu failed errno=%d dirfd=%lld path=%s",
+                            static_cast<unsigned long long>(number), result.error,
+                            static_cast<long long>(arguments[0]), diag_path.c_str());
       }
 #endif
       return libc_abi ? set_syscall_error(result.error)
