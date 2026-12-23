@@ -101,13 +101,15 @@ Value ClsAsSubclass(VMState &state, VObject *self, const Value *args, size_t n,
   (void)ok;
   VClass *k = reinterpret_cast<VClass *>(self);
   VClass *other = (n > 0) ? reinterpret_cast<VClass *>(args[0].ref) : nullptr;
-  if (other != nullptr && k != nullptr && k->IsAssignableFrom(other)) {
+  // AOSP Class.asSubclass: this = 子类 Class，参数 = 目标父类；判断
+  // 目标父类是否可从 this 赋值（other.isAssignableFrom(this)）。
+  if (other != nullptr && k != nullptr && other->IsAssignableFrom(k)) {
     Value r{};
-    r.ref = reinterpret_cast<ObjHeader *>(other);
+    r.ref = reinterpret_cast<ObjHeader *>(k);
     return r;
   }
-  ThrowClassCastException(state, other != nullptr ? other->descriptor : "null",
-                          k != nullptr ? k->descriptor : "java.lang.Object");
+  ThrowClassCastException(state, k != nullptr ? k->descriptor : "null",
+                          other != nullptr ? other->descriptor : "java.lang.Object");
   *ok = false;
   return Value{};
 }

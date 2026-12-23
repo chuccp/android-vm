@@ -6,6 +6,7 @@
 #include "classpath/loader_registry.h"
 
 #include <android/log.h>
+#include <sys/stat.h>
 
 #include "apk_resources/session.h"
 #include "core/framework_api/misc.h"
@@ -44,7 +45,14 @@ void GetLoaderResources(LoaderState* st, const std::string& name, std::vector<Re
   for (const std::string& zip : st->resource_zips) {
     std::vector<ResourceHit> hits;
     std::string err;
-    const std::string host_zip = dexvm::runtime::GuestPathToHost(zip);
+    // resource_zips may already hold a host-resolved APK path (installed app
+    // archive outside the current guest sandbox root); only translate paths
+    // that are not directly readable on the host.
+    std::string host_zip = zip;
+    struct stat zst {};
+    if (::stat(host_zip.c_str(), &zst) != 0) {
+      host_zip = dexvm::runtime::GuestPathToHost(zip);
+    }
     if (!apk::ReadZipResources(host_zip, name, &hits, &err)) continue;  // zip 损坏：跳过不致命
     for (auto& h : hits) out->push_back(std::move(h));
   }

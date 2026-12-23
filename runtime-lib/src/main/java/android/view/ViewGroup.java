@@ -1223,14 +1223,6 @@ public abstract class ViewGroup extends View implements ViewParent {
             intercepted = true;
         }
 
-        // DexVmDiagTemp: touch path trace (remove after tab diagnostics).
-        if (actionMasked == MotionEvent.ACTION_DOWN || actionMasked == MotionEvent.ACTION_UP) {
-            android.util.Log.d("DexVmTch", "VG " + actionMasked + " " + getClass().getName()
-                    + " @" + ((int) ev.getX()) + "," + ((int) ev.getY())
-                    + " pos=" + mLeft + "," + mTop + " " + getWidth() + "x" + getHeight()
-                    + " kids=" + mChildrenCount + " inter=" + intercepted
-                    + " target=" + (mFirstTouchTarget == null ? "null" : mFirstTouchTarget.child.getClass().getName()));
-        }
         // Check for cancelation.
         final boolean canceled = resetCancelNextUpFlag(this)
                 || actionMasked == MotionEvent.ACTION_CANCEL;

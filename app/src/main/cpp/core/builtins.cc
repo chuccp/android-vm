@@ -2487,6 +2487,10 @@ void RegisterBuiltins(ClassLinker* linker) {
                          "Ljava/lang/Class;", stat, ClsForName);
       AddIntrinsicMethod(class_class, "getClassLoader", {}, "Ljava/lang/ClassLoader;", pub,
                          ClsGetClassLoader);
+      AddIntrinsicMethod(class_class, "getResource", {"Ljava/lang/String;"}, "Ljava/net/URL;",
+                         pub, ClassGetResource);
+      AddIntrinsicMethod(class_class, "getResourceAsStream", {"Ljava/lang/String;"},
+                         "Ljava/io/InputStream;", pub, ClassGetResourceAsStream);
       AddIntrinsicMethod(class_class, "getPackage", {}, "Ljava/lang/Package;", pub,
                          ClsGetPackage);
       AddIntrinsicMethod(class_class, "getPackageName", {}, "Ljava/lang/String;", pub,

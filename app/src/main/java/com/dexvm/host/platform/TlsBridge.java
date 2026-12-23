@@ -667,7 +667,7 @@ public final class TlsBridge {
 
         void write(byte[] data) throws IOException {
             if (data != null && data.length > 0) {
-                int n = Math.min(data.length, 160);
+                int n = Math.min(data.length, 512);
                 String head = new String(data, 0, n, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
                 Log.d(TAG, "REQ h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
@@ -687,7 +687,7 @@ public final class TlsBridge {
             if (n < 0) return null;
             if (n == 0) return new byte[0];
             if (n >= 5 && buffer[0] == 'H' && buffer[1] == 'T' && buffer[2] == 'T' && buffer[3] == 'P') {
-                int lim = Math.min(n, 120);
+                int lim = Math.min(n, 512);
                 String head = new String(buffer, 0, lim, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
                 Log.d(TAG, "RSP h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());

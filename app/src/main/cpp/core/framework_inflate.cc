@@ -1196,6 +1196,11 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
   // AOSP：子 View 的 LayoutParams 由父容器 generateLayoutParams(AttributeSet) 产
   // 生（各 ViewGroup 自有 LP 类型——DrawerLayout/RelativeLayout 等强转依赖）。
   VObject* lp = nullptr;
+  // 真实 guest 容器用自己的 generateLayoutParams(AttributeSet) 生成 LP（例如
+  // babybus AutoConstraintLayout$AutoLayoutParams 会按 auto_* 设计尺寸/边距缩放
+  // 并写入 width/height/margins）。AOSP 语义下 inflater 不应再用原始属性值
+  // 覆盖它，否则 auto_* 缩放全部丢失。
+  bool lp_from_guest = false;
   // 宿主借用的容器（类上有 __hostHandle 槽）不能用宿主 generateLayoutParams：
   // 属性集为 null 时宿主侧必抛（见 MakeNumericLayoutParams 注记）。
   if (parent != nullptr && !IsHostBorrowedClass(parent->klass)) {
@@ -1213,6 +1218,7 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
       std::string ex_desc;
       if (InvokeMethod(ctx.state, impl, av, 2, &rv)) {
         lp = reinterpret_cast<VObject*>(rv.ref);
+        if (lp != nullptr && attr_set != nullptr) lp_from_guest = true;
       } else {
 #if defined(__ANDROID__)
         if (ctx.state.pending_exception != nullptr &&
@@ -1259,10 +1265,12 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
     lp = ctx.state.linker->AllocObject(lp_cls);
   }
   if (lp == nullptr) return;
-  SetIntFieldByName(lp, "width", ov.width);
-  SetIntFieldByName(lp, "height", ov.height);
-  SetFloatFieldByName(lp, "weight", ov.weight);
-  if (ov.has_layout_gravity) SetIntFieldByName(lp, "gravity", ov.layout_gravity);
+  if (!lp_from_guest) {
+    SetIntFieldByName(lp, "width", ov.width);
+    SetIntFieldByName(lp, "height", ov.height);
+    SetFloatFieldByName(lp, "weight", ov.weight);
+    if (ov.has_layout_gravity) SetIntFieldByName(lp, "gravity", ov.layout_gravity);
+  }
   // CoordinatorLayout.LayoutParams.keyline 缺省 -1（AOSP 构造器解析缺省值）；
   // guest LP 构造走 AttributeSet=null，字段停在 0 会触发 layoutChildWithKeyline
   // 而不是默认按 gravity 摆放（AppBar 被摆到垂直居中 y=352 的根因）。
@@ -1282,10 +1290,12 @@ void SetChildLayoutParams(InflateContext& ctx, VObject* parent, VObject* view,
       SetRefField(lp, rf->offset, reinterpret_cast<ObjHeader*>(s));
     }
   }
-  SetIntFieldByName(lp, "leftMargin", ov.margin_left);
-  SetIntFieldByName(lp, "topMargin", ov.margin_top);
-  SetIntFieldByName(lp, "rightMargin", ov.margin_right);
-  SetIntFieldByName(lp, "bottomMargin", ov.margin_bottom);
+  if (!lp_from_guest) {
+    SetIntFieldByName(lp, "leftMargin", ov.margin_left);
+    SetIntFieldByName(lp, "topMargin", ov.margin_top);
+    SetIntFieldByName(lp, "rightMargin", ov.margin_right);
+    SetIntFieldByName(lp, "bottomMargin", ov.margin_bottom);
+  }
   if (!ov.relative_rules.empty() && parent != nullptr && parent->klass != nullptr &&
       IsRelativeLayoutClass(parent->klass)) {
     for (const auto& rule : ov.relative_rules) {

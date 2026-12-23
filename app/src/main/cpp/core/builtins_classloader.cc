@@ -913,6 +913,79 @@ Value CLGetResources(VMState& state, VObject* self, const Value* args, size_t n,
   return en;
 }
 
+// Read bytes backing a resource URL without relying on java.net.URL.handler
+// (MakeURL builds URL from fields only; AOSP URL.openConnection would dispatch
+// through a protocol handler that the lib runtime does not instantiate).
+bool ReadResourceURLBytes(VMState& state, VObject* url, std::vector<uint8_t>* out) {
+  (void)state;
+  if (url == nullptr) return false;
+  const std::string spec = URLSpecFromFields(url);
+  const std::string kJar = "jar:file:";
+  if (spec.rfind(kJar, 0) == 0) {
+    std::string rest = spec.substr(kJar.size());
+    const size_t bang = rest.rfind("!/");
+    if (bang == std::string::npos) return false;
+    const std::string zip = rest.substr(0, bang);
+    const std::string entry = rest.substr(bang + 2);
+    std::string host_zip = zip;
+    struct stat zst {};
+    if (::stat(host_zip.c_str(), &zst) != 0) {
+      host_zip = dexvm::runtime::GuestPathToHost(zip);
+    }
+    std::vector<classpath::ResourceHit> hits;
+    std::string err;
+    if (!apk::ReadZipResources(host_zip, entry, &hits, &err) || hits.empty()) return false;
+    *out = std::move(hits.front().bytes);
+    return true;
+  }
+  const std::string kFile = "file:";
+  if (spec.rfind(kFile, 0) == 0) {
+    std::string path = spec.substr(kFile.size());
+    if (path.rfind("//", 0) == 0) path = path.substr(2);
+    if (path.empty()) return false;
+    std::string host_path = path;
+    struct stat fst {};
+    if (::stat(host_path.c_str(), &fst) != 0) {
+      host_path = dexvm::runtime::GuestPathToHost(path);
+    }
+    std::ifstream f(host_path, std::ios::binary);
+    if (!f) return false;
+    out->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
+  }
+  return false;
+}
+
+Value MakeResourceInputStream(VMState& state, const std::vector<uint8_t>& bytes, bool* ok) {
+  Value r{};
+  VClass* byte_arr = state.linker->FindClass("[B");
+  if (byte_arr == nullptr) {
+    state.ThrowNew("Ljava/lang/InternalError;", "byte[] unavailable for resource stream");
+    *ok = false;
+    return r;
+  }
+  VArray* arr = state.linker->AllocArray(byte_arr, static_cast<int32_t>(bytes.size()));
+  if (arr == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "resource stream");
+    *ok = false;
+    return r;
+  }
+  if (!bytes.empty()) std::memcpy(arr->data(), bytes.data(), bytes.size());
+  bool lib_ok = true;
+  Value cargs[1] = {};
+  cargs[0].ref = reinterpret_cast<ObjHeader*>(arr);
+  VObject* stream = NewLibObject(state, "Ljava/io/ByteArrayInputStream;", {"[B"}, cargs, 1,
+                                 &lib_ok);
+  if (!lib_ok) {
+    state.ClearException();
+    state.ThrowNew("Ljava/io/IOException;", "resource stream open failed");
+    *ok = false;
+    return r;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(stream);
+  return r;
+}
+
 // getResourceAsStream / getSystemResource(s) 系（Android ClassLoader 语义：
 // getResource 取 URL 后 openStream；System 形经 getSystemClassLoader 委派）。
 Value CLGetResourceAsStream(VMState& state, VObject* self, const Value* args, size_t n,
@@ -927,6 +1000,79 @@ Value CLGetResourceAsStream(VMState& state, VObject* self, const Value* args, si
   if (url.ref == nullptr) {
     *ok = true;
     return Value{};  // null
+  }
+  std::vector<uint8_t> bytes;
+  if (ReadResourceURLBytes(state, static_cast<VObject*>(url.ref), &bytes)) {
+    *ok = true;
+    return MakeResourceInputStream(state, bytes, ok);
+  }
+  Value stream{};
+  if (!InvokeVirtualNamed(state, static_cast<VObject*>(url.ref), "openStream", {},
+                          "Ljava/io/InputStream;", nullptr, 0, &stream)) {
+    *ok = false;
+    return Value{};
+  }
+  *ok = true;
+  return stream;
+}
+
+// ---- java.lang.Class.getResource / getResourceAsStream ----
+// AOSP 语义：以 '/' 开头按绝对资源名交给该类的 ClassLoader；否则相对类所在包
+// （二进制名最后一个 '/' 之前）解析。无该资源返回 null；getResourceAsStream
+// 在拿到 URL 后 openStream()（资源不存在时不抛异常，直接 null）。
+static std::string ClassRelativeResourceName(VClass* k, const std::string& raw) {
+  if (raw.empty()) return raw;
+  if (raw[0] == '/') return raw.substr(1);
+  std::string desc = k != nullptr ? k->descriptor : "";
+  if (desc.size() >= 2 && desc[0] == 'L' && desc.back() == ';') {
+    std::string internal = desc.substr(1, desc.size() - 2);
+    size_t slash = internal.rfind('/');
+    if (slash != std::string::npos && slash > 0) {
+      return internal.substr(0, slash + 1) + raw;
+    }
+  }
+  return raw;
+}
+
+Value ClassGetResource(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)n;
+  VClass* k = reinterpret_cast<VClass*>(self);
+  std::string name = ClassRelativeResourceName(k, Mutf8Arg(args[0]));
+  if (k != nullptr && k->class_loader != nullptr) {
+    std::u16string u16;
+    AppendUtf16(&u16, name.c_str());
+    Value nameArg = MakeStr(state, u16, ok);
+    if (!*ok) return Value{};
+    Value out{};
+    if (!InvokeVirtualNamed(state, static_cast<VObject*>(k->class_loader), "getResource",
+                            {"Ljava/lang/String;"}, "Ljava/net/URL;", &nameArg, 1, &out)) {
+      *ok = false;
+      return Value{};
+    }
+    *ok = true;
+    return out;
+  }
+  std::vector<classpath::ResourceHit> hits;
+  CLCollectResources(state, nullptr, name, &hits);
+  if (hits.empty()) {
+    *ok = true;
+    return Value{};  // null
+  }
+  return MakeURL(state, hits[0], ok);
+}
+
+Value ClassGetResourceAsStream(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  Value url = ClassGetResource(state, self, args, n, ok);
+  if (!*ok) return Value{};
+  if (url.ref == nullptr) {
+    *ok = true;
+    return Value{};  // 资源不存在 -> null
+  }
+  std::vector<uint8_t> bytes;
+  if (ReadResourceURLBytes(state, static_cast<VObject*>(url.ref), &bytes)) {
+    *ok = true;
+    return MakeResourceInputStream(state, bytes, ok);
   }
   Value stream{};
   if (!InvokeVirtualNamed(state, static_cast<VObject*>(url.ref), "openStream", {},

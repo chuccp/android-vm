@@ -12,6 +12,8 @@ Value CLGetResource(VMState& state, VObject* self, const Value* args, size_t n, 
 Value CLGetResources(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetSystemClassLoader(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetResourceAsStream(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ClassGetResource(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ClassGetResourceAsStream(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetSystemResource(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetSystemResources(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetSystemResourceAsStream(VMState& state, VObject* self, const Value* args, size_t n,
