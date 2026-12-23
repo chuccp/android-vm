@@ -1,9 +1,12 @@
 param(
     [string]$Serial = "emulator-5554",
-    [int]$Port = 18765
+    [int]$Port = 0
 )
 
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 
 $adbCandidates = @($env:ANDROID_ADB)
 if ($env:ANDROID_HOME) {
@@ -27,4 +30,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "adb forward failed"
 }
 
-Write-Output "DexVM MCP: http://127.0.0.1:$Port/mcp"
+Write-Output "NestVM MCP: http://127.0.0.1:$Port/mcp"

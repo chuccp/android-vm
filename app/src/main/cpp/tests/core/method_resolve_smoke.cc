@@ -32,19 +32,19 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VMethod;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VMethod;
 
 // 在 dex 的 method_id 表里找 Ljava/lang/Math;.<name>(<params>)<ret>。
 // 返回 method_idx，未命中返回 -1。这是调用方 dex 的 method_id 引用（即解释器
 // ResolveMethod(dex, cs.idx) 里的 cs.idx）。
-int FindMethodId(const dexvm::dex::DexFile& d, const char* cls, const char* name,
+int FindMethodId(const nestvm::dex::DexFile& d, const char* cls, const char* name,
                  const std::vector<std::string>& params, const char* ret) {
   for (uint32_t i = 0; i < d.NumMethodIds(); i++) {
-    const dexvm::dex::MethodId& mid = d.GetMethodId(i);
+    const nestvm::dex::MethodId& mid = d.GetMethodId(i);
     if (d.GetTypeDescriptor(mid.class_idx) != cls) continue;
     if (d.GetString(mid.name_idx) != name) continue;
     // 展开 proto 参数
@@ -65,10 +65,10 @@ int main(int argc, char** argv) {
   const std::string runtime_dex =
       argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
@@ -76,8 +76,8 @@ int main(int argc, char** argv) {
 
   // ---- boot classpath = runtime.dex ----
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned;
-  std::unique_ptr<dexvm::dex::DexFile> boot_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned;
+  std::unique_ptr<nestvm::dex::DexFile> boot_dex;
   {
     // 直接 Open 单 .dex（method_resolve 用例不需要 zip 会话）
     FILE* f = std::fopen(runtime_dex.c_str(), "rb");
@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
     size_t rd = std::fread(bytes.data(), 1, bytes.size(), f);
     std::fclose(f);
     CHECK(rd == bytes.size(), "read runtime.dex bytes");
-    boot_dex = dexvm::dex::DexFile::Open(bytes.data(), bytes.size(), &err);
+    boot_dex = nestvm::dex::DexFile::Open(bytes.data(), bytes.size(), &err);
     CHECK(boot_dex != nullptr, "parse runtime.dex");
     if (boot_dex == nullptr) {
       std::printf("  error: %s\n", err.c_str());
@@ -169,18 +169,18 @@ int main(int argc, char** argv) {
       std::printf("[diag] %s: no pending exception\n", when);
       return;
     }
-    dexvm::runtime::ObjHeader* ex = state.pending_exception;
+    nestvm::runtime::ObjHeader* ex = state.pending_exception;
     std::string idesc =
         ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor : "<null>";
     std::string imsg;
     if (ex != nullptr && ex->klass != nullptr) {
-      dexvm::runtime::VObject* eo = reinterpret_cast<dexvm::runtime::VObject*>(ex);
+      nestvm::runtime::VObject* eo = reinterpret_cast<nestvm::runtime::VObject*>(ex);
       for (VClass* k = eo->klass; k != nullptr && imsg.empty(); k = k->super_class) {
         for (const auto& f : k->instance_fields) {
           if (f.name == "detailMessage") {
-            dexvm::runtime::ObjHeader* s = nullptr;
+            nestvm::runtime::ObjHeader* s = nullptr;
             std::memcpy(&s, eo->field_data() + f.offset, sizeof(s));
-            if (s != nullptr) imsg = static_cast<dexvm::runtime::VString*>(s)->ToModifiedUtf8();
+            if (s != nullptr) imsg = static_cast<nestvm::runtime::VString*>(s)->ToModifiedUtf8();
             break;
           }
         }
@@ -206,11 +206,11 @@ int main(int argc, char** argv) {
       }
       CHECK(inited, "Math <clinit> / init");
       // 即使 init 失败也试调用（诊断：解析与 init 解耦）
-      dexvm::runtime::Value args[2] = {};
+      nestvm::runtime::Value args[2] = {};
       args[0].i = 3;
       args[1].i = 5;
-      dexvm::runtime::Value r{};
-      bool ok = dexvm::runtime::InvokeMethod(state, m, args, 2, &r);
+      nestvm::runtime::Value r{};
+      bool ok = nestvm::runtime::InvokeMethod(state, m, args, 2, &r);
       if (!ok || state.HasPendingException()) dump_ex("Math.max invoke");
       CHECK(ok, "invoke Math.max(3,5)");
       CHECK(ok && r.i == 5, "Math.max(3,5) == 5");
@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
       std::fread(bytes.data(), 1, bytes.size(), f);
       std::fclose(f);
       std::string derr;
-      auto cdex = dexvm::dex::DexFile::Open(bytes.data(), bytes.size(), &derr);
+      auto cdex = nestvm::dex::DexFile::Open(bytes.data(), bytes.size(), &derr);
       static std::vector<uint8_t> keep2;
       keep2 = std::move(bytes);
       CHECK(cdex != nullptr, "parse mathcaller.dex");
@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
         // 作为 app dex 挂载 + 绑定 app loader（模拟考卷 app 上下文）
         linker.AddAppDexFile(cdex.get());
         VClass* cl = linker.FindClass("Ljava/lang/ClassLoader;");
-        dexvm::runtime::VObject* app_loader = linker.AllocObject(cl);
+        nestvm::runtime::VObject* app_loader = linker.AllocObject(cl);
         linker.loaders().BindObject(app_loader, linker.loaders().default_app());
         VClass* mc = linker.FindClass(&state, app_loader, "LMathCaller;");
         CHECK(mc != nullptr, "FindClass MathCaller");
@@ -271,11 +271,11 @@ int main(int argc, char** argv) {
         }
         CHECK(call_max != nullptr, "find MathCaller.callMax");
         if (call_max != nullptr) {
-          dexvm::runtime::Value args[2] = {};
+          nestvm::runtime::Value args[2] = {};
           args[0].i = 3;
           args[1].i = 5;
-          dexvm::runtime::Value r{};
-          bool ok = dexvm::runtime::InvokeMethod(state, call_max, args, 2, &r);
+          nestvm::runtime::Value r{};
+          bool ok = nestvm::runtime::InvokeMethod(state, call_max, args, 2, &r);
           std::printf("[diag] interpreter invoke-static Math.max via callMax: ok=%d r.i=%d\n",
                       (int)ok, r.i);
           if (!ok || state.HasPendingException()) dump_ex("callMax (interpreter invoke-static)");

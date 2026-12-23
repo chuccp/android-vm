@@ -10,10 +10,12 @@
 
 #include "core/class_linker.h"
 #include "core/execution_context.h"
-#include "vm/runtime_state.h"
+#include "core/runtime_state.h"
 #include "core/vm_types.h"
 
-namespace dexvm::runtime {
+namespace nestvm::apk { struct ManifestInfo; }
+
+namespace nestvm::runtime {
 // GC STW 请求标志（builtins_thread.cc 定义；解释器回边内联快路径读取）。
 extern std::atomic<bool> g_stw_requested;
 
@@ -221,6 +223,8 @@ struct VMState {
   // 语义的诊断面）。ClearException 不清（供失败诊断读取）；Throw 时整体覆盖。
   BacktraceSlot last_throw_backtrace;
   GuestVmState guest;
+  // Current session APK manifest (implicit intent filter resolution).
+  const apk::ManifestInfo* manifest = nullptr;
 
   void ThrowNew(std::string_view descriptor, std::string_view msg);
   void Throw(ObjHeader* exception);
@@ -269,7 +273,7 @@ bool CheckClassDefinition(VMState& state, VClass* klass);
 bool ExecuteFrame(VMState& state, Frame& frame);
 
 // 调试面：guest 方法入口 trace（类 descriptor 子串匹配，逗号分隔；空串=关闭）。
-// 仅设备诊断用；开启后每条命中方法一行 logcat（tag=DexVmTrace），默认关闭。
+// 仅设备诊断用；开启后每条命中方法一行 logcat（tag=NestVmTrace），默认关闭。
 void SetGuestMethodTrace(std::string patterns);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

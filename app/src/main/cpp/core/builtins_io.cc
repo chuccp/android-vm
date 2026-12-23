@@ -51,8 +51,7 @@
 #include "core/lib_object_factory.h"
 
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
-#include "core/framework_api/misc.h"
+#include "core/process_context.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "classpath/loader_registry.h"
@@ -71,7 +70,7 @@
 #include "core/builtins_io_internal.h"
 #include "core/builtins_api/exceptions.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- java.io 文件 IO native 面（Q2 lib 类 VM 语义缝：POSIX 直通）----
@@ -354,7 +353,7 @@ VObject* FISDescriptor(VMState& state, VObject* self, bool* ok) {
 bool ReadGuestVirtualFile(VMState &state, const std::string &path,
                           std::string *content) {
   if (content == nullptr) return false;
-  return GuestProcContent(path, content, state.guest.vm_parent_process_id);
+  return GuestProcContent(path, content, state.guest.services.vm_parent_process_id);
 }
 
 int32_t FDHostFd(VObject* fdobj) {
@@ -384,7 +383,7 @@ Value FISOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   if (!*ok) return Value{};
   std::string path = Mutf8Arg(args[0]);
   std::string guest_proc;
-  const int32_t parent_pid = state.guest.vm_parent_process_id;
+  const int32_t parent_pid = state.guest.services.vm_parent_process_id;
   int hostfd = -1;
   std::string proc_suffix;
   int32_t proc_task_tid = 0;
@@ -421,7 +420,7 @@ Value FISOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   } else if (GuestProcContent(path, &guest_proc, parent_pid)) {
     hostfd = PipeContent(guest_proc);
   } else {
-    hostfd = ::open(GuestPathToHost(path).c_str(), O_RDONLY);
+    hostfd = ::open(VmPathToHost(path).c_str(), O_RDONLY);
   }
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/FileNotFoundException;", path + " (" + std::strerror(errno) + ")");
@@ -615,7 +614,7 @@ Value FOSOpen0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   std::string path = Mutf8Arg(args[0]);
   bool append = args[1].i != 0;
   int flags = O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC);
-  int hostfd = ::open(GuestPathToHost(path).c_str(), flags, 0666);
+  int hostfd = ::open(VmPathToHost(path).c_str(), flags, 0666);
   if (hostfd < 0) {
     state.ThrowNew("Ljava/io/FileNotFoundException;",
                    path + " (" + std::strerror(errno) + ")");
@@ -682,7 +681,7 @@ Value FOSWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, 
 // nativeToURI（java.net.URI 构造面）/nativeDeleteOnExit（VM 无退出泵）后置。
 namespace {
 std::string FileArg(const Value& v) {
-  return GuestPathToHost(Mutf8Arg(v));
+  return VmPathToHost(Mutf8Arg(v));
 }
 
 Value NewBoundFileDescriptor(VMState& state, int hostfd, bool* ok) {
@@ -1542,7 +1541,7 @@ namespace {
 // 返回 1=就绪 0=超时(deadline 到) -1=错误（errno 保留）。
 int CooperativePoll(int fd, short events, long long deadline_ms) {
   for (;;) {
-    if (dexvm::runtime::GuestExecutionCancelled()) {
+    if (nestvm::runtime::GuestExecutionCancelled()) {
       errno = ECANCELED;
       return -1;
     }
@@ -2291,4 +2290,4 @@ Value NetIsReusePortAvailable0(VMState& state, VObject* self, const Value* args,
 }
 
 // java.lang.StringUTF16.isBigEndian（lib native 面：byte[] UTF16 打包字节序探测；
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

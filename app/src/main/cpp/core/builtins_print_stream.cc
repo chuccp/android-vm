@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 Value PSInitNoOp(VMState &state, VObject *self, const Value *args, size_t n,
@@ -294,4 +294,4 @@ Value PSFlush(VMState &state, VObject *self, const Value *args, size_t n,
   return Value{};
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

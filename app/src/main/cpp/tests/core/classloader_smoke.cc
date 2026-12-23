@@ -359,17 +359,17 @@ std::vector<uint16_t> CodeConstReturn(int32_t value) {
 
 // ---- 测试装配 ----
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VArray;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VArray;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 VMethod* FindMethod(VClass* klass, const char* name, size_t param_count) {
   for (auto& m : klass->direct_methods) {
@@ -641,17 +641,17 @@ int main(int argc, char** argv) {
       (std::istreambuf_iterator<char>(runtime_input)),
       std::istreambuf_iterator<char>());
   std::string runtime_error;
-  auto runtime_dex = dexvm::dex::DexFile::Open(
+  auto runtime_dex = nestvm::dex::DexFile::Open(
       runtime_bytes.data(), runtime_bytes.size(), &runtime_error);
   if (runtime_dex == nullptr) {
     std::printf("FAIL: runtime DexFile::Open: %s\n", runtime_error.c_str());
     return 1;
   }
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   linker.AddBootDexFile(runtime_dex.get());
   VMState state;
   state.heap = &heap;
@@ -788,7 +788,7 @@ int main(int argc, char** argv) {
     Value closed = CallStatic(state, linker, "Ldalvik/system/DexFile;", "closeDexFile", {"J"},
                               {c1});
     CHECK(closed.i == 0, "closeDexFile false while registered");
-    for (dexvm::dex::DexFile* dex : linker.loaders().GetDexFiles(cookie)) {
+    for (nestvm::dex::DexFile* dex : linker.loaders().GetDexFiles(cookie)) {
       linker.loaders().DetachDex(dex);
     }
     closed = CallStatic(state, linker, "Ldalvik/system/DexFile;", "closeDexFile", {"J"}, {c1});
@@ -835,13 +835,13 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> m3 = BuildWhoDex("Ltest/MemDirect;", "who", 24);
     bool direct_ok = false;
-    VObject* direct = dexvm::runtime::NewDirectByteBufferObject(
+    VObject* direct = nestvm::runtime::NewDirectByteBufferObject(
         state, static_cast<int64_t>(reinterpret_cast<uintptr_t>(m3.data())),
         static_cast<int32_t>(m3.size()), &direct_ok);
     CHECK(direct_ok && direct != nullptr, "create direct ByteBuffer");
     std::vector<std::vector<uint8_t>> direct_bytes;
     std::string direct_error;
-    const bool extracted = dexvm::runtime::ExtractDexBytes(
+    const bool extracted = nestvm::runtime::ExtractDexBytes(
         RefVal(direct), &direct_bytes, &direct_error);
     const std::string direct_message =
         extracted ? "extract DEX bytes from direct ByteBuffer" : direct_error;
@@ -879,7 +879,7 @@ int main(int argc, char** argv) {
     Value cookie_v = CallStatic(state, linker, "Ldalvik/system/DexFile;", "openDexFile",
                                 {"Ljava/lang/String;"}, {StrVal(linker, f)});
     CHECK(cookie_v.l != 0, "openDexFile convenience entry");
-    const dexvm::classpath::LoaderRegistry::DexEntry* entry =
+    const nestvm::classpath::LoaderRegistry::DexEntry* entry =
         linker.loaders().GetEntry(static_cast<uint64_t>(cookie_v.l));
     CHECK(entry != nullptr && entry->generation == 2, "dex generation == 2 after re-open");
   }

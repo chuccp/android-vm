@@ -9,9 +9,10 @@
 #include <string>
 #include <vector>
 
+#include "model/app_window.h"
 #include "runtime_session/session_state.h"
 
-namespace dexvm::session {
+namespace nestvm::session {
 
 // One VM-owned application process. Independent processes never share a guest
 // heap, frame queue, input queue, linker, or lifecycle driver.
@@ -33,10 +34,15 @@ struct AppProcess {
   uint32_t starting_window_color = 0xFFFFFFFFu;
   int32_t starting_window_gravity = 0x11;
   std::vector<uint8_t> starting_window_bitmap;
+  uint32_t starting_window_icon_kind = 0;
+  int32_t starting_window_icon_size_px = 0;
+  std::vector<uint8_t> starting_window_icon_bitmap;
+  std::vector<uint8_t> starting_window_icon_background;
+  std::vector<uint8_t> starting_window_icon_foreground;
   std::mutex snapshot_mu;
   std::vector<uint8_t> last_view_tree;
-  std::atomic<int32_t> window_width{720};
-  std::atomic<int32_t> window_height{1280};
+  std::atomic<int32_t> window_width{kDefaultAppWindowWidth};
+  std::atomic<int32_t> window_height{kDefaultAppWindowHeight};
   // 宿主侧运行统计（切换面板展示）：本进程的 guest OS 线程 CPU 时间累计，
   // 以 /proc/self/task/<tid>/stat 的 utime+stime 计；堆占用直接读 VMState::heap。
   std::mutex cpu_mu;
@@ -85,4 +91,4 @@ std::shared_ptr<AppProcess> CurrentAppProcess();
 void NoteGuestThreadStarted(void* vm_state);
 void NoteGuestThreadExited(void* vm_state);
 
-}  // namespace dexvm::session
+}  // namespace nestvm::session

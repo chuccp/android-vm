@@ -8,7 +8,7 @@
 #include <android/log.h>
 #endif
 
-namespace dexvm::diagnostics {
+namespace nestvm::diagnostics {
 namespace {
 
 constexpr size_t kMaxProgressBytes = 192 * 1024;
@@ -20,7 +20,7 @@ std::string g_progress_log;
 }  // namespace
 
 void AppendProgress(const std::string& line) {
-  if (auto process = dexvm::session::CurrentAppProcess()) {
+  if (auto process = nestvm::session::CurrentAppProcess()) {
     {
       std::lock_guard<std::mutex> lock(process->progress_mu);
       if (process->progress.size() > kMaxProgressBytes) {
@@ -31,7 +31,7 @@ void AppendProgress(const std::string& line) {
       process->progress += '\n';
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmProgress", "%s", line.c_str());
+    __android_log_print(ANDROID_LOG_INFO, "NestVmProgress", "%s", line.c_str());
 #endif
     return;
   }
@@ -44,12 +44,12 @@ void AppendProgress(const std::string& line) {
     g_progress_log += '\n';
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmProgress", "%s", line.c_str());
+  __android_log_print(ANDROID_LOG_INFO, "NestVmProgress", "%s", line.c_str());
 #endif
 }
 
 void ClearProgress() {
-  if (auto process = dexvm::session::AppProcessManager::Instance().Active()) {
+  if (auto process = nestvm::session::AppProcessManager::Instance().Active()) {
     std::lock_guard<std::mutex> lock(process->progress_mu);
     process->progress.clear();
     return;
@@ -59,7 +59,7 @@ void ClearProgress() {
 }
 
 std::string SnapshotProgress() {
-  if (auto process = dexvm::session::AppProcessManager::Instance().Active()) {
+  if (auto process = nestvm::session::AppProcessManager::Instance().Active()) {
     std::lock_guard<std::mutex> lock(process->progress_mu);
     return process->progress;
   }
@@ -67,4 +67,4 @@ std::string SnapshotProgress() {
   return g_progress_log;
 }
 
-}  // namespace dexvm::diagnostics
+}  // namespace nestvm::diagnostics

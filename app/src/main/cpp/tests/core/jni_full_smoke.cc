@@ -23,10 +23,10 @@
 #include "core/interpreter.h"
 #include "apk_resources/session.h"
 #include "dex/dex_file.h"
-#include "guest_jni/jni_env.h"
-#include "native_binding/guest_native_jni_runtime.h"
+#include "vm_jni/jni_env.h"
+#include "native_binding/native_jni_runtime.h"
 #include "native_binding/native_manager.h"
-#include "guest_jni/reflection.h"
+#include "vm_jni/reflection.h"
 #include "memory/heap.h"
 
 namespace {
@@ -118,8 +118,8 @@ jint CallIntV(JNIEnv* e, jobject obj, jmethodID mid, ...) {
 }  // namespace
 
 // .so 的 JNI_OnLoad 经此探针观察 ClassLoader override（主程序 -export_dynamic 导出）
-extern "C" void* dexvm_test_loader_probe(void* env) {
-  return static_cast<dexvm::jni::JNIEnvExt*>(env)->class_loader;
+extern "C" void* nestvm_test_loader_probe(void* env) {
+  return static_cast<nestvm::jni::JNIEnvExt*>(env)->class_loader;
 }
 
 int main(int argc, char** argv) {
@@ -136,16 +136,16 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::string error;
-  auto runtime_session = dexvm::apk::Session::Open(runtime_path, &error);
+  auto runtime_session = nestvm::apk::Session::Open(runtime_path, &error);
   if (runtime_session == nullptr || runtime_session->dex_blobs().empty()) {
     std::printf("FAIL: open runtime boot %s: %s\n", runtime_path,
                 error.c_str());
     return 1;
   }
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> runtime_dexes;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> runtime_dexes;
   for (const auto& blob : runtime_session->dex_blobs()) {
     std::string dex_error;
-    auto runtime_dex = dexvm::dex::DexFile::Open(
+    auto runtime_dex = nestvm::dex::DexFile::Open(
         blob.bytes.data(), blob.bytes.size(), &dex_error);
     if (runtime_dex == nullptr) {
       std::printf("FAIL: parse runtime %s: %s\n", blob.name.c_str(),
@@ -155,38 +155,38 @@ int main(int argc, char** argv) {
     runtime_dexes.push_back(std::move(runtime_dex));
   }
   error.clear();
-  auto dex = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
+  auto dex = nestvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
   if (dex == nullptr) {
     std::printf("FAIL: DexFile::Open: %s\n", error.c_str());
     return 1;
   }
 
-  dexvm::mem::Heap heap;
-  dexvm::runtime::InternTable intern;
-  dexvm::runtime::ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::mem::Heap heap;
+  nestvm::runtime::InternTable intern;
+  nestvm::runtime::ClassLinker linker(&heap, &intern);
+  nestvm::runtime::RegisterBuiltins(&linker);
   for (const auto& runtime_dex : runtime_dexes) {
     linker.AddBootDexFile(runtime_dex.get());
   }
   linker.AddAppDexFile(dex.get());
 
-  dexvm::runtime::VMState state;
+  nestvm::runtime::VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
-  dexvm::jni::JavaVMExt vm;
-  dexvm::jni::InitJavaVMExt(&vm);
-  dexvm::jni::JNIEnvExt env;
-  dexvm::jni::InitJNIEnvExt(&env, &vm, &state);
+  nestvm::jni::JavaVMExt vm;
+  nestvm::jni::InitJavaVMExt(&vm);
+  nestvm::jni::JNIEnvExt env;
+  nestvm::jni::InitJNIEnvExt(&env, &vm, &state);
   JNIEnv* e = &env;
 
-  using dexvm::runtime::ClassStatus;
-  using dexvm::runtime::ObjHeader;
-  using dexvm::runtime::Value;
-  using dexvm::runtime::VClass;
-  using dexvm::runtime::VMethod;
-  using dexvm::runtime::VObject;
+  using nestvm::runtime::ClassStatus;
+  using nestvm::runtime::ObjHeader;
+  using nestvm::runtime::Value;
+  using nestvm::runtime::VClass;
+  using nestvm::runtime::VMethod;
+  using nestvm::runtime::VObject;
 
   // 骨架类工具（测试内构造 native 方法宿主类）
   auto MakeSkel = [&](const char* desc, VClass* super) -> VClass* {
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
   // =================================================================
   CHECK(sizeof(ObjHeader) == 8, "object header matches ART 8-byte klass slot");
   std::printf("---- 反射 ID ----\n");
-  dexvm::jni::EnsureReflectionClasses(&linker);
+  nestvm::jni::EnsureReflectionClasses(&linker);
   jclass methodCls = e->functions->FindClass(e, "java.lang.reflect.Method");
   jclass ctorCls = e->functions->FindClass(e, "java.lang.reflect.Constructor");
   jclass fieldCls = e->functions->FindClass(e, "java.lang.reflect.Field");
@@ -348,13 +348,13 @@ int main(int argc, char** argv) {
     m1[1] = {"setV", "!(I)V", (void*) n_retVoid};
     CHECK(e->functions->RegisterNatives(e, inHostCls, m1, 2) == JNI_OK, "RegisterNatives instance");
   }
-  CHECK(dexvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I"))
+  CHECK(nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I"))
                 ->jni_native_fn == (void*) n_add,
         "native_fn 登记（SetEntryPointFromJni 等价）");
-  CHECK((dexvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I"))
-             ->access_flags & dexvm::jni::kAccFastNative) != 0,
+  CHECK((nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I"))
+             ->access_flags & nestvm::jni::kAccFastNative) != 0,
         "'!' 前缀 -> FastNative 标记");
-  CHECK(dexvm::jni::DecodeMethodId(e->functions->GetMethodID(e, inHostCls, "setV", "(I)V"))
+  CHECK(nestvm::jni::DecodeMethodId(e->functions->GetMethodID(e, inHostCls, "setV", "(I)V"))
                 ->jni_native_fn == (void*) n_retVoid,
         "'!' 前缀 (I)V -> FastNative");
 
@@ -409,8 +409,8 @@ int main(int argc, char** argv) {
     args[0].i = 100;
     args[1].i = 1;
     Value r{};
-    bool ok = dexvm::jni::InvokeNativeTrampoline(&state,
-                 dexvm::jni::DecodeMethodId(
+    bool ok = nestvm::jni::InvokeNativeTrampoline(&state,
+                 nestvm::jni::DecodeMethodId(
                      e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I")),
                  args, 2, &r);
     CHECK(ok && r.l == 101, "InvokeNativeTrampoline direct (VMState dispatch entry)");
@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
     JNINativeMethod m = {"pnAdd", "(II)I", (void*) n_add};
     CHECK(e->functions->RegisterNatives(e, childCls, &m, 1) == JNI_OK,
           "RegisterNatives via subclass hits parent declaration");
-    CHECK(dexvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, pCls, "pnAdd", "(II)I"))
+    CHECK(nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, pCls, "pnAdd", "(II)I"))
                   ->jni_native_fn == (void*) n_add,
           "parent method entry set");
     jmethodID pm = e->functions->GetStaticMethodID(e, pCls, "pnAdd", "(II)I");
@@ -472,16 +472,16 @@ int main(int argc, char** argv) {
     AddNative(k, "crit", {}, "J", true, false);
     AddNative(k, "norm", {}, "J", true, false);
     jclass kCls = e->functions->FindClass(e, "fixture.CritHost");
-    VMethod* crit = dexvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, kCls, "crit", "()J"));
-    VMethod* norm = dexvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, kCls, "norm", "()J"));
-    crit->access_flags |= dexvm::jni::kAccCriticalNative;
+    VMethod* crit = nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, kCls, "crit", "()J"));
+    VMethod* norm = nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, kCls, "norm", "()J"));
+    crit->access_flags |= nestvm::jni::kAccCriticalNative;
     k->status = ClassStatus::kResolved;  // 未 visibly initialized
     JNINativeMethod m[2] = {{"crit", "()J", (void*) n_tag41}, {"norm", "()J", (void*) n_tag42}};
     CHECK(e->functions->RegisterNatives(e, kCls, m, 2) == JNI_OK, "RegisterNatives critical pair");
     CHECK(crit->jni_native_fn == nullptr, "@CriticalNative 延迟设置（类未初始化）");
     CHECK(norm->jni_native_fn == (void*) n_tag42, "普通 native 立即设置");
     k->status = ClassStatus::kInitialized;  // 模拟初始化完成
-    dexvm::jni::FlushDeferredNativeRegistrations(&vm.natives);
+    nestvm::jni::FlushDeferredNativeRegistrations(&vm.natives);
     CHECK(crit->jni_native_fn == (void*) n_tag41, "FlushDeferredNativeRegistrations 应用延迟项");
   }
 
@@ -824,9 +824,9 @@ int main(int argc, char** argv) {
     void* th = dlopen(so_path, RTLD_NOW);
     CHECK(th != nullptr, "test-side dlopen holds mapping");
     VObject* loader1 = static_cast<VObject*>(
-        dexvm::jni::DecodeJObject(&env, e->functions->AllocObject(e, objectCls)));
+        nestvm::jni::DecodeJObject(&env, e->functions->AllocObject(e, objectCls)));
     VObject* loader2 = static_cast<VObject*>(
-        dexvm::jni::DecodeJObject(&env, e->functions->AllocObject(e, objectCls)));
+        nestvm::jni::DecodeJObject(&env, e->functions->AllocObject(e, objectCls)));
     std::string err;
     bool ok = vm.natives.LoadNativeLibrary(&env, so_path, loader1, nullptr, &err);
     CHECK(ok, "LoadNativeLibrary fixture .so");
@@ -910,9 +910,9 @@ int main(int argc, char** argv) {
 
   std::printf("---- Guest JNI ABI table ----\n");
   {
-    using namespace dexvm::nativevm;
+    using namespace nestvm::nativevm;
     NativeRuntime guest;
-    dexvm::jni::GuestNativeJniRuntime guest_jni(&guest, &env);
+    nestvm::jni::GuestNativeJniRuntime guest_jni(&guest, &env);
     std::string guest_error;
     CHECK(guest_jni.Initialize(&guest_error),
           guest_error.empty() ? "Guest JNI runtime initialized" : guest_error.c_str());

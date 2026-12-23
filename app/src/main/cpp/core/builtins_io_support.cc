@@ -10,7 +10,7 @@
 
 #include "core/interpreter.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 bool ArrGetBytes(VArray *a, int32_t off, int32_t len, uint8_t *dst) {
   if (len > 0) {
@@ -189,4 +189,4 @@ VObject *SockaddrToInetAddress(VMState &state, const sockaddr_storage &ss,
                               static_cast<int32_t>(sin6.sin6_scope_id), ok);
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

@@ -9,12 +9,12 @@
 #include <sys/syscall.h>
 #endif
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 namespace {
 
-std::string NormalizeGuestPath(const std::string &path) {
+std::string NormalizeVmPath(const std::string &path) {
   std::vector<std::string> components;
   size_t start = 0;
   while (start <= path.size()) {
@@ -79,13 +79,13 @@ template <typename ResolvedT>
 void LogResolve(const ResolvedT &result,
                 bool follow_final, bool write_access) {
   if (result.error != 0) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmVfs",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmVfs",
                         "FAIL guest=%s host=%s errno=%d follow=%d write=%d",
                         result.guest_path.c_str(), result.host_path.c_str(),
                         result.error, follow_final ? 1 : 0, write_access ? 1 : 0);
   } else if (result.guest_path.find("SGLib") != std::string::npos ||
              result.guest_path.find("sgmain") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmVfs", "OK guest=%s host=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmVfs", "OK guest=%s host=%s",
                         result.guest_path.c_str(), result.host_path.c_str());
   }
 }
@@ -157,7 +157,7 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
       result.guest_path = base + result.guest_path;
     }
   }
-  result.guest_path = NormalizeGuestPath(result.guest_path);
+  result.guest_path = NormalizeVmPath(result.guest_path);
 
   std::string host_path;
   std::string confinement_root;
@@ -734,11 +734,11 @@ GuestSyscallResult GuestSyscallDispatcher::MemfdCreate(uint64_t name_address,
   }
   std::string name =
       name_address != 0 ? ReadString(name_address, 249) : std::string();
-  if (name.empty()) name = "dexvm-memfd";
+  if (name.empty()) name = "nestvm-memfd";
   for (char &ch : name) {
     if (ch == '/' || ch == '\n' || ch == '\0') ch = '_';
   }
-  char path[] = "/tmp/dexvm-memfd-XXXXXX";
+  char path[] = "/tmp/nestvm-memfd-XXXXXX";
   const int host_fd = ::mkstemp(path);
   if (host_fd < 0)
     return GuestSyscallResult::Error(errno);
@@ -764,7 +764,7 @@ GuestSyscallResult GuestSyscallDispatcher::MemfdCreate(uint64_t name_address,
 
 GuestSyscallResult
 GuestSyscallDispatcher::OpenAshmem(int flags) {
-  char path[] = "/tmp/dexvm-ashmem-XXXXXX";
+  char path[] = "/tmp/nestvm-ashmem-XXXXXX";
   const int host_fd = ::mkstemp(path);
   if (host_fd < 0) return GuestSyscallResult::Error(errno);
   ::unlink(path);
@@ -897,8 +897,8 @@ GuestSyscallDispatcher::ReadlinkAt(const Arguments &arguments) {
     std::vector<char> value(static_cast<size_t>(result) + 1, '\0');
     address_space_.Read(arguments[2], value.data(),
                         static_cast<size_t>(result));
-    constexpr const char *kHostAlias = "/data/data/com.dexvm.host";
-    constexpr const char *kHostCanonical = "/data/user/0/com.dexvm.host";
+    constexpr const char *kHostAlias = "/data/data/com.nestvm.host";
+    constexpr const char *kHostCanonical = "/data/user/0/com.nestvm.host";
     const std::string resolved(value.data());
     if (resolved.rfind(kHostAlias, 0) == 0) {
       const std::string rewritten = std::string(kHostCanonical) +
@@ -1261,7 +1261,7 @@ GuestSyscallResult GuestSyscallDispatcher::Ioctl(uint64_t guest_fd,
 }
 
 GuestSyscallResult GuestSyscallDispatcher::InotifyInit(int flags) {
-#if DEXVM_HAS_INOTIFY
+#if NESTVM_HAS_INOTIFY
   const int host_fd = ::inotify_init1(flags);
   return host_fd < 0 ? GuestSyscallResult::Error(errno)
                      : GuestSyscallResult::Ok(AddGuestFd(host_fd, true));
@@ -1274,7 +1274,7 @@ GuestSyscallResult GuestSyscallDispatcher::InotifyInit(int flags) {
 GuestSyscallResult
 GuestSyscallDispatcher::InotifyAddWatch(uint64_t guest_fd,
                                         uint64_t path_address, uint32_t mask) {
-#if DEXVM_HAS_INOTIFY
+#if NESTVM_HAS_INOTIFY
   const int host_fd = HostFd(guest_fd);
   if (host_fd < 0)
     return GuestSyscallResult::Error(EBADF);
@@ -1298,7 +1298,7 @@ GuestSyscallDispatcher::InotifyAddWatch(uint64_t guest_fd,
 
 GuestSyscallResult GuestSyscallDispatcher::InotifyRmWatch(uint64_t guest_fd,
                                                           int watch) {
-#if DEXVM_HAS_INOTIFY
+#if NESTVM_HAS_INOTIFY
   const int host_fd = HostFd(guest_fd);
   if (host_fd < 0)
     return GuestSyscallResult::Error(EBADF);
@@ -1311,4 +1311,4 @@ GuestSyscallResult GuestSyscallDispatcher::InotifyRmWatch(uint64_t guest_fd,
   return GuestSyscallResult::Error(ENOSYS);
 #endif
 }
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

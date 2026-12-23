@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <string>
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 
 // 解码 [data, data+max_len) 中的 MUTF-8 串（遇 NUL 终止符或 max_len 结束，
 // 终止符不计入结果）。输出为 UTF-8 字节序列（可含内嵌 0x00）。
@@ -16,4 +16,4 @@ namespace dexvm::dex {
 bool DecodeMutf8(const uint8_t* data, size_t max_len, std::string* out,
                  bool lossy = false);
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

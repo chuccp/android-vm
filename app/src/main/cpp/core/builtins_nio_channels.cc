@@ -28,7 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // NIO 通道/选择器 native 面（sun.nio.ch.VmChannelIO；netty NIO 传输面）
@@ -39,7 +39,7 @@ namespace {
 bool NioTraceEnabled() {
   static int enabled = -1;
   if (enabled < 0)
-    enabled = std::getenv("DEXVM_TRACE_NIO") != nullptr ? 1 : 0;
+    enabled = std::getenv("NESTVM_TRACE_NIO") != nullptr ? 1 : 0;
   return enabled == 1;
 }
 
@@ -764,4 +764,4 @@ Value ChannelSelect(VMState &state, VObject *self, const Value *args, size_t n,
   return r;
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

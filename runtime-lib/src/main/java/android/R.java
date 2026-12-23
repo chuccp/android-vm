@@ -19,6 +19,17 @@ public final class R {
 
         public static final int layout_width = 16842996;
         public static final int layout_height = 16842997;
+        public static final int layout_margin = 16842998;
+        public static final int layout_marginLeft = 16842999;
+        public static final int layout_marginTop = 16843000;
+        public static final int layout_marginRight = 16843001;
+        public static final int layout_marginBottom = 16843002;
+        public static final int layout_gravity = 16842931;
+        public static final int layout_weight = 16843137;
+        public static final int layout_marginStart = 16843701;
+        public static final int layout_marginEnd = 16843702;
+        public static final int layout_marginHorizontal = 16844091;
+        public static final int layout_marginVertical = 16844092;
         public static final int state_enabled = 16842910;
         public static final int state_focused = 16842908;
         public static final int state_selected = 16842913;

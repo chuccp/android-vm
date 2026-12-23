@@ -149,7 +149,7 @@ final class RuntimeA64Probe {
 
     private static void setBlockCacheEnabled(boolean enabled) {
         try {
-            Class.forName("com.dexvm.runtime.VmBlockCache")
+            Class.forName("com.nestvm.runtime.VmBlockCache")
                     .getMethod("setEnabled", boolean.class)
                     .invoke(null, enabled);
         } catch (ReflectiveOperationException error) {
@@ -159,7 +159,7 @@ final class RuntimeA64Probe {
 
     private static int blockCacheEnabled() {
         try {
-            return (Boolean) Class.forName("com.dexvm.runtime.VmBlockCache")
+            return (Boolean) Class.forName("com.nestvm.runtime.VmBlockCache")
                     .getMethod("isEnabled")
                     .invoke(null) ? 1 : 0;
         } catch (ReflectiveOperationException error) {
@@ -169,7 +169,7 @@ final class RuntimeA64Probe {
 
     private static long blockCacheExecutions() {
         try {
-            return (Long) Class.forName("com.dexvm.runtime.VmBlockCache")
+            return (Long) Class.forName("com.nestvm.runtime.VmBlockCache")
                     .getMethod("executions")
                     .invoke(null);
         } catch (ReflectiveOperationException error) {
@@ -179,7 +179,7 @@ final class RuntimeA64Probe {
 
     private static void setJitEnabled(boolean enabled) {
         try {
-            Class.forName("com.dexvm.runtime.VmJit")
+            Class.forName("com.nestvm.runtime.VmJit")
                     .getMethod("setEnabled", boolean.class)
                     .invoke(null, enabled);
         } catch (ReflectiveOperationException error) {
@@ -189,7 +189,7 @@ final class RuntimeA64Probe {
 
     private static int jitEnabled() {
         try {
-            return (Boolean) Class.forName("com.dexvm.runtime.VmJit")
+            return (Boolean) Class.forName("com.nestvm.runtime.VmJit")
                     .getMethod("isEnabled")
                     .invoke(null) ? 1 : 0;
         } catch (ReflectiveOperationException error) {
@@ -199,7 +199,7 @@ final class RuntimeA64Probe {
 
     private static long jitExecutions() {
         try {
-            return (Long) Class.forName("com.dexvm.runtime.VmJit")
+            return (Long) Class.forName("com.nestvm.runtime.VmJit")
                     .getMethod("executions")
                     .invoke(null);
         } catch (ReflectiveOperationException error) {
@@ -209,7 +209,7 @@ final class RuntimeA64Probe {
 
     private static long jitInstructions() {
         try {
-            return (Long) Class.forName("com.dexvm.runtime.VmJit")
+            return (Long) Class.forName("com.nestvm.runtime.VmJit")
                     .getMethod("instructions")
                     .invoke(null);
         } catch (ReflectiveOperationException error) {
@@ -235,7 +235,7 @@ final class RuntimeA64Probe {
 
     private static int jitLastUnsupportedInstruction() {
         try {
-            return (Integer) Class.forName("com.dexvm.runtime.VmJit")
+            return (Integer) Class.forName("com.nestvm.runtime.VmJit")
                     .getMethod("lastUnsupportedInstruction")
                     .invoke(null);
         } catch (ReflectiveOperationException error) {
@@ -245,7 +245,7 @@ final class RuntimeA64Probe {
 
     private static long invokeJitLong(String method) {
         try {
-            return (Long) Class.forName("com.dexvm.runtime.VmJit")
+            return (Long) Class.forName("com.nestvm.runtime.VmJit")
                     .getMethod(method)
                     .invoke(null);
         } catch (ReflectiveOperationException error) {

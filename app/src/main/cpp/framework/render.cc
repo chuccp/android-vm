@@ -11,7 +11,7 @@
 #include "framework/render.h"
 
 #include <chrono>
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "framework/view_root_runtime.h"
 
 #include <algorithm>
@@ -32,75 +32,75 @@
 #include <android/log.h>
 #endif
 
-#include "bridge/ui_bridge_input.h"
+#include "framework/input/ui_bridge_input.h"
 #include "core/class_linker.h"
-#include "core/framework_api/misc.h"
-#include "core/framework_builtins.h"
-#include "core/framework_dialog.h"
-#include "core/guest_metrics.h"
+#include "framework/intrinsics/framework_api/misc.h"
+#include "framework/intrinsics/framework_builtins.h"
+#include "framework/intrinsics/framework_dialog.h"
+#include "hostbridge/display_metrics.h"
 #include "core/execution_context.h"
 #include "core/intrinsic.h"
-#include "core/view_diag.h"
+#include "model/view_diag.h"
 #include "core/skia_path_worker.h"
-#include "model/object_access.h"
+#include "core/object_access.h"
 #include "render_contract/draw_model.h"
-#include "vm/virtual_invoke.h"
+#include "core/virtual_invoke.h"
 
-// 桥接缝（core/framework_view.cc 实现体）：setOnClickListener NoOp -> 监听器
-// 登记（viewId -> guest listener 注入面，bridge/ui_bridge_input.h 契约）。
-namespace dexvm::runtime {
+// 桥接缝（framework/intrinsics/framework_view.cc 实现体）：setOnClickListener NoOp -> 监听器
+// 登记（viewId -> guest listener 注入面，framework/input/ui_bridge_input.h 契约）。
+namespace nestvm::runtime {
 void ClearGuestLayoutRequested(VMState& state, VObject* v);
-// Drawable 资源侧表（core/framework_resources_theme.cc）：每 VM 引导清表。
+// Drawable 资源侧表（framework/intrinsics/framework_resources_theme.cc）：每 VM 引导清表。
 void ResetGuestDrawableResources();
 Value ViewSetOnClickListener
 (VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 ObjHeader* GetViewOverlayObject(VMState& state, VObject* view);
-// Activity.addContentView 覆盖层登记（core/framework_inflate.cc 实现体）
+// Activity.addContentView 覆盖层登记（framework/intrinsics/framework_inflate.cc 实现体）
 std::vector<VObject*> AddedContentViews(VMState& state, VObject* activity);
-// 窗口焦点语义（core/framework_view.cc 实现体）
+// 窗口焦点语义（framework/intrinsics/framework_view.cc 实现体）
 void SetGuestWindowFocused(VMState& state, bool focused);
 bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused);
 // 视图 attach / 窗口可见性语义（AOSP dispatchAttachedToWindow）
 void SetGuestViewAttached(VMState& state, bool attached);
 bool DispatchViewAttached(VMState& state, VObject* view, bool attached);
-// ViewTreeObserver 派发（core/framework_view.cc 实现体）：AOSP performTraversals
+// ViewTreeObserver 派发（framework/intrinsics/framework_view.cc 实现体）：AOSP performTraversals
 // 布局后 dispatchOnGlobalLayout——app 常以此作为内容容器创建闸门。
 void DispatchViewTreeGlobalLayout(VMState& state, VObject* root);
 bool DispatchViewTreePreDraw(VMState& state, VObject* root);
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::IntrinsicFn;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::ToIntrinsicSlot;
-using dexvm::runtime::Value;
-using dexvm::runtime::VArray;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
-using dexvm::runtime::object_access::FindInstanceField;
-using dexvm::runtime::object_access::GetArrRef;
-using dexvm::runtime::object_access::GetFField;
-using dexvm::runtime::object_access::GetIField;
-using dexvm::runtime::object_access::GetLField;
-using dexvm::runtime::object_access::GetRefField;
-using dexvm::runtime::object_access::SetArrRef;
-using dexvm::runtime::object_access::SetIField;
-using dexvm::runtime::object_access::SetLField;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::IntrinsicFn;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::ToIntrinsicSlot;
+using nestvm::runtime::Value;
+using nestvm::runtime::VArray;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
+using nestvm::runtime::object_access::FindInstanceField;
+using nestvm::runtime::object_access::GetArrRef;
+using nestvm::runtime::object_access::GetFField;
+using nestvm::runtime::object_access::GetIField;
+using nestvm::runtime::object_access::GetLField;
+using nestvm::runtime::object_access::GetRefField;
+using nestvm::runtime::object_access::SetArrRef;
+using nestvm::runtime::object_access::SetIField;
+using nestvm::runtime::object_access::SetLField;
 
 constexpr uint32_t kAccPublic = 0x1;
 constexpr uint32_t kAccPrivate = 0x2;
 
 // View.setMinimumWidth/Height 侧表。不能扩 View 实例区：ViewGroup 的
 // mChildren 从 176 开始，扩字段会覆盖真实布局槽并导致 addView 崩溃。
-// 虚分发一次（对照 core/framework_builtins.cc CallVirtual）。
+// 虚分发一次（对照 framework/intrinsics/framework_builtins.cc CallVirtual）。
 bool CallVirtual(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                  const char* ret, const Value* args, size_t n, Value* out) {
   return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n, out);
@@ -125,8 +125,8 @@ ObjHeader* ViewRef(VObject* v, const char* name) {
 
 void SetMeasured(VMState& state, VObject* v, int32_t w, int32_t h) {
   int32_t req_w = w, req_h = h;
-  auto min_it = state.guest.view_min_sizes.find(v);
-  if (min_it != state.guest.view_min_sizes.end()) {
+  auto min_it = state.guest.view.view_min_sizes.find(v);
+  if (min_it != state.guest.view.view_min_sizes.end()) {
     w = std::max(w, min_it->second.first);
     h = std::max(h, min_it->second.second);
   }
@@ -267,7 +267,7 @@ Value ViewSetMinimumWidth(VMState& state, VObject* self, const Value* args, size
                           bool* ok) {
   *ok = true;
   if (n >= 1) {
-    state.guest.view_min_sizes[self].first = std::max(args[0].i, 0);
+    state.guest.view.view_min_sizes[self].first = std::max(args[0].i, 0);
   }
   return Value{};
 }
@@ -276,7 +276,7 @@ Value ViewSetMinimumHeight(VMState& state, VObject* self, const Value* args, siz
                            bool* ok) {
   *ok = true;
   if (n >= 1) {
-    state.guest.view_min_sizes[self].second = std::max(args[0].i, 0);
+    state.guest.view.view_min_sizes[self].second = std::max(args[0].i, 0);
   }
   return Value{};
 }
@@ -287,8 +287,8 @@ Value ViewGetMinimumWidth(VMState& state, VObject* self, const Value* args, size
   (void)n;
   *ok = true;
   Value r{};
-  auto it = state.guest.view_min_sizes.find(self);
-  if (it != state.guest.view_min_sizes.end()) r.i = std::max(it->second.first, 0);
+  auto it = state.guest.view.view_min_sizes.find(self);
+  if (it != state.guest.view.view_min_sizes.end()) r.i = std::max(it->second.first, 0);
   return r;
 }
 
@@ -298,8 +298,8 @@ Value ViewGetMinimumHeight(VMState& state, VObject* self, const Value* args, siz
   (void)n;
   *ok = true;
   Value r{};
-  auto it = state.guest.view_min_sizes.find(self);
-  if (it != state.guest.view_min_sizes.end()) r.i = std::max(it->second.second, 0);
+  auto it = state.guest.view.view_min_sizes.find(self);
+  if (it != state.guest.view.view_min_sizes.end()) r.i = std::max(it->second.second, 0);
   return r;
 }
 
@@ -367,7 +367,7 @@ Value SetBackgroundColor(VMState& state, VObject* self, const Value* args, size_
 Value ViewSetFocusable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewFocusable(state, self, args[0].i != 0);
+  if (n >= 1) nestvm::runtime::SetViewFocusable(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -377,7 +377,7 @@ Value ViewGetFocusable(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::IsViewFocusable(state, self) ? 1 : 0;
+  r.i = nestvm::runtime::IsViewFocusable(state, self) ? 1 : 0;
   return r;
 }
 
@@ -385,7 +385,7 @@ Value ViewSetFocusListener(VMState& state, VObject* self, const Value* args, siz
                            bool* ok) {
   *ok = true;
   if (n < 1) return Value{};
-  dexvm::runtime::SetViewFocusListener(state, self, args[0].ref);
+  nestvm::runtime::SetViewFocusListener(state, self, args[0].ref);
   if (args[0].ref != nullptr && state.heap != nullptr) state.heap->Pin(args[0].ref);
   return Value{};
 }
@@ -397,7 +397,7 @@ Value ViewGetFocusListener(VMState& state, VObject* self, const Value* args, siz
   (void)n;
   *ok = true;
   Value r{};
-  r.ref = dexvm::runtime::GetViewFocusListener(state, self);
+  r.ref = nestvm::runtime::GetViewFocusListener(state, self);
   return r;
 }
 
@@ -407,7 +407,7 @@ Value ViewIsFocused(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::IsViewFocused(state, self) ? 1 : 0;
+  r.i = nestvm::runtime::IsViewFocused(state, self) ? 1 : 0;
   return r;
 }
 
@@ -416,7 +416,7 @@ Value ViewRequestFocus(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::RequestViewFocus(state, self) ? 1 : 0;
+  r.i = nestvm::runtime::RequestViewFocus(state, self) ? 1 : 0;
   return r;
 }
 
@@ -425,7 +425,7 @@ Value ViewClearFocus(VMState& state, VObject* self, const Value* args, size_t n,
   (void)args;
   (void)n;
   *ok = true;
-  dexvm::runtime::ClearViewFocus(state);
+  nestvm::runtime::ClearViewFocus(state);
   return Value{};
 }
 
@@ -433,7 +433,7 @@ Value ViewSetScaleX(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   if (n >= 1) {
-    dexvm::runtime::SetViewScale(state, self, args[0].f, dexvm::runtime::GetViewScaleY(state, self));
+    nestvm::runtime::SetViewScale(state, self, args[0].f, nestvm::runtime::GetViewScaleY(state, self));
   }
   return Value{};
 }
@@ -442,7 +442,7 @@ Value ViewSetScaleY(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   if (n >= 1) {
-    dexvm::runtime::SetViewScale(state, self, dexvm::runtime::GetViewScaleX(state, self), args[0].f);
+    nestvm::runtime::SetViewScale(state, self, nestvm::runtime::GetViewScaleX(state, self), args[0].f);
   }
   return Value{};
 }
@@ -453,7 +453,7 @@ Value ViewGetScaleX(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.f = dexvm::runtime::GetViewScaleX(state, self);
+  r.f = nestvm::runtime::GetViewScaleX(state, self);
   return r;
 }
 
@@ -463,7 +463,7 @@ Value ViewGetScaleY(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)n;
   *ok = true;
   Value r{};
-  r.f = dexvm::runtime::GetViewScaleY(state, self);
+  r.f = nestvm::runtime::GetViewScaleY(state, self);
   return r;
 }
 
@@ -471,7 +471,7 @@ Value ViewGroupSetClipChildren(VMState& state, VObject* self, const Value* args,
                                bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) dexvm::runtime::SetViewClipChildren(state, self, args[0].i != 0);
+  if (n >= 1) nestvm::runtime::SetViewClipChildren(state, self, args[0].i != 0);
   return Value{};
 }
 
@@ -482,7 +482,7 @@ Value ViewGroupGetClipChildren(VMState& state, VObject* self, const Value* args,
   (void)n;
   *ok = true;
   Value r{};
-  r.i = dexvm::runtime::GetViewClipChildren(state, self) ? 1 : 0;
+  r.i = nestvm::runtime::GetViewClipChildren(state, self) ? 1 : 0;
   return r;
 }
 
@@ -500,9 +500,9 @@ Canvas* UnwrapCanvas(VMState& state, ObjHeader* ref) {
 
 namespace {
 
-class ViewDrawTeeSink final : public dexvm::render::DrawSink {
+class ViewDrawTeeSink final : public nestvm::render::DrawSink {
  public:
-  ViewDrawTeeSink(dexvm::render::DrawSink* outer, dexvm::render::DrawSink* local)
+  ViewDrawTeeSink(nestvm::render::DrawSink* outer, nestvm::render::DrawSink* local)
       : outer_(outer), local_(local) {}
 
   // 捕获子树遮挡：父 ViewGroup 的 dispatchDraw 捕获在进行子 View.draw 期间
@@ -627,8 +627,8 @@ class ViewDrawTeeSink final : public dexvm::render::DrawSink {
   }
 
  private:
-  dexvm::render::DrawSink* outer_;
-  dexvm::render::DrawSink* local_;
+  nestvm::render::DrawSink* outer_;
+  nestvm::render::DrawSink* local_;
   bool muted_ = false;
 };
 
@@ -752,9 +752,9 @@ bool GuestViewOwnsCanvasDrawUncached(VObject* view) {
 // 约定：draw 被调时 Canvas 原点对齐该 View 左上角。
 Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
-#if DEXVM_VIEW_DIAG
-  if (dexvm::runtime::ViewDiagBump("viewdraw") <= 10) {
-    DEXVM_VIEW_LOG("viewDraw tid=%d self=%s", static_cast<int>(gettid()),
+#if NESTVM_VIEW_DIAG
+  if (nestvm::runtime::ViewDiagBump("viewdraw") <= 10) {
+    NESTVM_VIEW_LOG("viewDraw tid=%d self=%s", static_cast<int>(gettid()),
                    (self != nullptr && self->klass != nullptr) ? self->klass->descriptor.c_str()
                                                               : "?");
   }
@@ -775,8 +775,8 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   uint32_t bg = static_cast<uint32_t>(ViewI(self, "mBackgroundColor"));
   if (bg != 0 && w > 0 && h > 0) cx->FillRect(0, 0, w, h, bg);
   const bool capture_draw = GuestViewOwnsCanvasDraw(self);
-  dexvm::render::DrawCommandRecorder custom_draw;
-  dexvm::render::DrawSink* previous_sink = cx->draw_sink();
+  nestvm::render::DrawCommandRecorder custom_draw;
+  nestvm::render::DrawSink* previous_sink = cx->draw_sink();
   ViewDrawTeeSink tee(previous_sink, &custom_draw);
   if (capture_draw) cx->SetDrawSink(&tee);
   bool draw_ok =
@@ -793,9 +793,9 @@ Value ViewDraw(VMState& state, VObject* self, const Value* args, size_t n, bool*
   if (capture_draw) {
     cx->SetDrawSink(previous_sink);
     if (draw_ok) {
-      state.guest.view_draws[self] = custom_draw.stream();
+      state.guest.render.view_draws[self] = custom_draw.stream();
     } else {
-      state.guest.view_draws.erase(self);
+      state.guest.render.view_draws.erase(self);
     }
   }
   cx->PopViewport();
@@ -835,8 +835,8 @@ struct ViewDrawCapture {
   VMState& state;
   VObject* view;
   Canvas* canvas;
-  dexvm::render::DrawSink* previous;
-  dexvm::render::DrawCommandRecorder recorder;
+  nestvm::render::DrawSink* previous;
+  nestvm::render::DrawCommandRecorder recorder;
   ViewDrawTeeSink tee;
 
   ViewDrawCapture(VMState& s, VObject* v, Canvas* c)
@@ -845,7 +845,7 @@ struct ViewDrawCapture {
 };
 
 // 每线程绘制采集状态：原先三个各自 thread_local 的向量在每次 Begin/End/
-// Push/Pop 调用里被反复访问，libdexvm 以 dlopen DSO 形态加载时每次
+// Push/Pop 调用里被反复访问，libnestvm 以 dlopen DSO 形态加载时每次
 // thread_local 访问都要过一次动态 TLS resolver；合并为单一 TLS 结构体，
 // 每个函数入口取一次引用后所有访问走普通字段寻址。
 struct ViewDrawTlsState;
@@ -854,8 +854,8 @@ struct ViewOverlayDrawCapture {
   VMState& state;
   VObject* view;
   Canvas* canvas;
-  dexvm::render::DrawSink* previous;
-  dexvm::render::DrawCommandRecorder recorder;
+  nestvm::render::DrawSink* previous;
+  nestvm::render::DrawCommandRecorder recorder;
   ViewDrawTeeSink tee;
 
   ViewOverlayDrawCapture(VMState& s, VObject* v, Canvas* c)
@@ -917,9 +917,9 @@ Value ViewEndViewDraw(VMState& state, VObject* self, const Value* args, size_t n
   tls.draw_captures.pop_back();
   frame->canvas->SetDrawSink(frame->previous);
   if (args[2].i != 0) {
-    state.guest.view_draws[self] = frame->recorder.stream();
+    state.guest.render.view_draws[self] = frame->recorder.stream();
   } else {
-    state.guest.view_draws.erase(self);
+    state.guest.render.view_draws.erase(self);
   }
   delete frame;
   return Value{};
@@ -954,9 +954,9 @@ Value ViewEndViewOverlayDraw(VMState& state, VObject* self, const Value* args,
   tls.overlay_captures.pop_back();
   frame->canvas->SetDrawSink(frame->previous);
   if (args[2].i != 0) {
-    state.guest.view_overlay_draws[self] = frame->recorder.stream();
+    state.guest.render.view_overlay_draws[self] = frame->recorder.stream();
   } else {
-    state.guest.view_overlay_draws.erase(self);
+    state.guest.render.view_overlay_draws.erase(self);
   }
   delete frame;
   return Value{};
@@ -1012,7 +1012,7 @@ Value PBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
   int32_t h = ResolveSize(
-      static_cast<int32_t>(std::lround(16.0f * dexvm::runtime::GuestDensity())), args[1].i);
+      static_cast<int32_t>(std::lround(16.0f * nestvm::runtime::GuestDensity())), args[1].i);
   SetMeasured(state, self, w, h);
   return Value{};
 }
@@ -1028,7 +1028,7 @@ Value SBOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   int32_t w = GetSpecMode(args[0].i) == kUnspecified ? 0 : GetSpecSize(args[0].i);
   int32_t h = ResolveSize(
-      static_cast<int32_t>(std::lround(48.0f * dexvm::runtime::GuestDensity())), args[1].i);
+      static_cast<int32_t>(std::lround(48.0f * nestvm::runtime::GuestDensity())), args[1].i);
   SetMeasured(state, self, w, h);
   return Value{};
 }
@@ -1156,8 +1156,8 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   int32_t pad_b = ViewI(self, "mPaddingBottom");
   int32_t content_w = GetSpecSize(wspec) - pad_l - pad_r;
   int32_t content_h = GetSpecSize(hspec) - pad_t - pad_b;
-  auto min_it = state.guest.view_min_sizes.find(self);
-  if (min_it != state.guest.view_min_sizes.end()) {
+  auto min_it = state.guest.view.view_min_sizes.find(self);
+  if (min_it != state.guest.view.view_min_sizes.end()) {
     // weight 分配发生在 onMeasure 内；父布局先以 UNSPECIFIED 探查时，
     // 必须把 setMinimumWidth/Height 作为可用主轴空间，否则 spacer 和
     // 底部按钮会在后续 resolveSize 抬高容器前被锁死在 0 高。
@@ -1208,6 +1208,7 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     if (total_weight > 0.0f) {
       int32_t remaining = (horizontal ? content_w - sum_child_w : content_h - sum_child_h);
       if (remaining < 0) remaining = 0;
+
       for (int32_t i = 0; i < children->length; i++) {
         ObjHeader* ref = GetArrRef(children, i);
         if (ref == nullptr) continue;
@@ -1227,6 +1228,7 @@ Value LLOnMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
                                                             : lp.mt + lp.mb),
                                         0)
                              : std::max(base + share, 0);
+
         Value cargs[2] = {};
         cargs[0].i =
             horizontal
@@ -1711,12 +1713,12 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
             }
           }
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "child layout failed %s: %s",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "child layout failed %s: %s",
                             child->klass != nullptr ? child->klass->descriptor.c_str() : "?",
                             ex_text.c_str());
         const auto& bt = state.last_throw_backtrace.get();
         for (size_t bi = 0; bi < bt.size() && bi < 12; ++bi) {
-          __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "  layout ex at %s", bt[bi].c_str());
+          __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "  layout ex at %s", bt[bi].c_str());
         }
       }
 #endif
@@ -1905,7 +1907,7 @@ bool ReadIntArrayField(VObject* object, const char* name,
 bool BitmapRead(VObject* bmp, int32_t* w, int32_t* h, const int32_t** buf);
 bool MatrixRead6(VObject* mo, float out[6]);
 
-bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
+bool ReadPaintShader(VObject* paint, nestvm::runtime::SkiaShaderSpec* shader) {
   if (paint == nullptr || shader == nullptr) return false;
   auto enum_ordinal = [](VObject* value) {
     if (value == nullptr || value->klass == nullptr) return -1;
@@ -1967,7 +1969,7 @@ bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
     }
   };
   if (descriptor == "Landroid/graphics/LinearGradient;") {
-    shader->type = dexvm::runtime::SkiaShaderSpec::Type::kLinear;
+    shader->type = nestvm::runtime::SkiaShaderSpec::Type::kLinear;
     shader->params[0] = read_float("x0");
     shader->params[1] = read_float("y0");
     shader->params[2] = read_float("x1");
@@ -1978,7 +1980,7 @@ bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
     }
     read_shader_local_matrix();
   } else if (descriptor == "Landroid/graphics/RadialGradient;") {
-    shader->type = dexvm::runtime::SkiaShaderSpec::Type::kRadial;
+    shader->type = nestvm::runtime::SkiaShaderSpec::Type::kRadial;
     shader->params[0] = read_float("centerX");
     shader->params[1] = read_float("centerY");
     shader->params[2] = read_float("radius");
@@ -1988,7 +1990,7 @@ bool ReadPaintShader(VObject* paint, dexvm::runtime::SkiaShaderSpec* shader) {
     }
     read_shader_local_matrix();
   } else if (descriptor == "Landroid/graphics/BitmapShader;") {
-    shader->type = dexvm::runtime::SkiaShaderSpec::Type::kBitmap;
+    shader->type = nestvm::runtime::SkiaShaderSpec::Type::kBitmap;
     VField* bitmap_field = FindInstanceField(value->klass, "mBitmap");
     VObject* bitmap =
         bitmap_field == nullptr
@@ -2065,7 +2067,7 @@ std::vector<float> CirclePathCommands(float cx, float cy, float radius) {
 
 bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
                            int32_t fill_type, VObject* paint,
-                           const dexvm::runtime::SkiaShaderSpec& shader) {
+                           const nestvm::runtime::SkiaShaderSpec& shader) {
   if (canvas == nullptr || commands.empty()) return false;
   float min_x = std::numeric_limits<float>::max();
   float min_y = std::numeric_limits<float>::max();
@@ -2103,7 +2105,7 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
     return false;
   }
   std::vector<int32_t> pixels;
-  if (!dexvm::runtime::RequestSkiaPathRaster(
+  if (!nestvm::runtime::RequestSkiaPathRaster(
           commands, fill_type, left, top, width, height, PaintColor(paint),
           stroke, style, PaintStrokeCapOrdinal(paint),
           PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
@@ -2337,7 +2339,7 @@ bool EnsureBitmapPixels(VMState& state, VObject* bmp) {
     int hw = 0;
     int hh = 0;
     std::vector<int32_t> host;
-    if (!dexvm::runtime::RequestHostImageDecode(std::vector<uint8_t>(data, data + size), 1, false,
+    if (!nestvm::runtime::RequestHostImageDecode(std::vector<uint8_t>(data, data + size), 1, false,
                                 &hw, &hh, &host) || host.empty() || hw <= 0 || hh <= 0) {
       return false;
     }
@@ -2440,7 +2442,7 @@ Value CanvasSetBitmap(VMState& state, VObject* self, const Value* args, size_t n
 
 // ---- RenderNode / RecordingCanvas（AOSP 显示列表语义）----
 struct GuestRenderNode {
-  dexvm::render::DrawCommandRecorder recorder;
+  nestvm::render::DrawCommandRecorder recorder;
   Canvas* recording_canvas = nullptr;
   int32_t rec_w = -1;
   int32_t rec_h = -1;
@@ -2530,11 +2532,11 @@ void SyncRenderNodeFields(VObject* node, GuestRenderNode* rn) {
 
 // 将录制的显示列表命令回放到上层画布 sink（绘制命令流协议）。
 void DrawGuestRenderNodeToSink(GuestRenderNode* rn,
-                               dexvm::render::DrawSink* sink,
+                               nestvm::render::DrawSink* sink,
                                int32_t fallback_w, int32_t fallback_h);
-void ReplayRenderNodeCommands(const std::vector<dexvm::render::DrawCommand>& stream,
-                              dexvm::render::DrawSink* sink) {
-  using dexvm::render::DrawOp;
+void ReplayRenderNodeCommands(const std::vector<nestvm::render::DrawCommand>& stream,
+                              nestvm::render::DrawSink* sink) {
+  using nestvm::render::DrawOp;
   for (const auto& cmd : stream) {
     switch (cmd.op) {
       case DrawOp::kFrameBegin:
@@ -2780,7 +2782,7 @@ Value RenderNodeDiscardDisplayList(VMState& state, VObject* self, const Value* a
   return Value{};
 }
 
-void DrawGuestRenderNodeToSink(GuestRenderNode* rn, dexvm::render::DrawSink* sink,
+void DrawGuestRenderNodeToSink(GuestRenderNode* rn, nestvm::render::DrawSink* sink,
                                int32_t fallback_w, int32_t fallback_h) {
   if (rn == nullptr || sink == nullptr || !rn->has_display_list) return;
   int32_t w = rn->right - rn->left;
@@ -2841,7 +2843,7 @@ Value CanvasDrawRenderNode(VMState& state, VObject* self, const Value* args, siz
   VObject* node = reinterpret_cast<VObject*>(args[0].ref);
   GuestRenderNode* rn = UnwrapRenderNode(node);
   if (rn == nullptr || !rn->has_display_list) return Value{};
-  dexvm::render::DrawSink* sink = cx->draw_sink();
+  nestvm::render::DrawSink* sink = cx->draw_sink();
   if (sink == nullptr) return Value{};
   // AOSP：RenderNode 录制期间 drawRenderNode 只写入子节点引用；回放时再按
   // 子节点当前属性展开，故父层不重录也能反映子层 alpha/transform 变化。
@@ -2972,14 +2974,14 @@ static void LayerAlphaDiag(VMState& state, int32_t alpha, const char* fn) {
   if (alpha != 0) return;
   static std::atomic<int> n{0};
   if (n.fetch_add(1) >= 6) return;
-  __android_log_print(ANDROID_LOG_INFO, "DexVmLayerDiag", "%s alpha=0", fn);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmLayerDiag", "%s alpha=0", fn);
   runtime::ExecutionContext* ctx = runtime::CurrentExecutionContext();
   if (ctx == nullptr) return;
   int depth = static_cast<int>(ctx->frame_stack.size());
   for (int i = depth - 1, k = 0; i >= 0 && k < 10; --i, ++k) {
     const runtime::Frame* f = ctx->frame_stack[static_cast<size_t>(i)];
     if (f == nullptr || f->method == nullptr || f->method->declaring == nullptr) continue;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmLayerDiag", "  at %s.%s@%u",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmLayerDiag", "  at %s.%s@%u",
                         f->method->declaring->descriptor.c_str(),
                         f->method->name.c_str(), f->dex_pc);
   }
@@ -3196,7 +3198,7 @@ Value CanvasDrawText4(VMState& state, VObject* self, const Value* args, size_t n
     g_cd_text++; g_cd_total++;
     static std::atomic<int> td{0};
     if (td.fetch_add(1) < 40) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "drawText cx=%p sink=%p w=%d h=%d",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "drawText cx=%p sink=%p w=%d h=%d",
                           (void*)cx, (void*)cx->draw_sink(), cx->Width(), cx->Height());
     }
   }
@@ -3373,7 +3375,7 @@ Value CanvasDrawLines(VMState& state, VObject* self, const Value* args, size_t n
 // Shader/PorterDuffXfermode 复现；无法表达的组合返回 false 走原光栅路径。
 bool TryRecordGradientRect(Canvas* cx, float l, float t, float r, float b,
                            VObject* paint,
-                           const dexvm::runtime::SkiaShaderSpec& shader) {
+                           const nestvm::runtime::SkiaShaderSpec& shader) {
   if (cx == nullptr || cx->draw_sink() == nullptr ||
       cx->has_external_pixels()) {
     return false;
@@ -3382,9 +3384,9 @@ bool TryRecordGradientRect(Canvas* cx, float l, float t, float r, float b,
     return false;
   }
   int32_t gradient_type = 0;
-  if (shader.type == dexvm::runtime::SkiaShaderSpec::Type::kLinear) {
+  if (shader.type == nestvm::runtime::SkiaShaderSpec::Type::kLinear) {
     gradient_type = 1;
-  } else if (shader.type == dexvm::runtime::SkiaShaderSpec::Type::kRadial) {
+  } else if (shader.type == nestvm::runtime::SkiaShaderSpec::Type::kRadial) {
     gradient_type = 2;
   } else {
     return false;
@@ -3417,7 +3419,7 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
   if (cx->draw_sink() != nullptr) { g_cd_rect++; g_cd_total++; }
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
-  dexvm::runtime::SkiaShaderSpec shader;
+  nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) ||
       PaintStyleOrdinal(paint) != 0 || PaintStrokeWidth(paint) > 0.0f) {
     if (TryRecordGradientRect(cx, args[0].f, args[1].f, args[2].f, args[3].f,
@@ -3444,7 +3446,7 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
   int32_t ir[4];
   float fr[4];
-  dexvm::runtime::SkiaShaderSpec shader;
+  nestvm::runtime::SkiaShaderSpec shader;
   const bool complexPaint = ReadPaintShader(paint, &shader) ||
                             PaintStyleOrdinal(paint) != 0 ||
                             PaintStrokeWidth(paint) > 0.0f;
@@ -3481,7 +3483,7 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
   }
   if (n < 4) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
-  dexvm::runtime::SkiaShaderSpec shader;
+  nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader)) {
     RasterizePathCommands(
         cx, CirclePathCommands(args[0].f, args[1].f, args[2].f), 0, paint,
@@ -3506,7 +3508,7 @@ Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, siz
   if (cx->draw_sink() != nullptr) { g_cd_rr++; g_cd_total++; }
   if (n < 6) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
-  dexvm::runtime::SkiaShaderSpec shader;
+  nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader)) {
     RasterizePathCommands(
         cx, RoundedRectPathCommands(args[0].f, args[1].f, args[2].f,
@@ -3533,7 +3535,7 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   float rect[4];
   if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect)) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
-  dexvm::runtime::SkiaShaderSpec shader;
+  nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader)) {
     RasterizePathCommands(
         cx, RoundedRectPathCommands(rect[0], rect[1], rect[2], rect[3],
@@ -3633,9 +3635,9 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   if (!command_data.empty() && raster_width > 0 && raster_height > 0 &&
       static_cast<int64_t>(raster_width) * raster_height <= 16 * 1024 * 1024) {
     std::vector<int32_t> pixels;
-    dexvm::runtime::SkiaShaderSpec shader;
+    nestvm::runtime::SkiaShaderSpec shader;
     ReadPaintShader(paint, &shader);
-    if (dexvm::runtime::RequestSkiaPathRaster(
+    if (nestvm::runtime::RequestSkiaPathRaster(
             command_data, fill_type, raster_left, raster_top,
             raster_width, raster_height, static_cast<int32_t>(color), stroke,
             style, cap, PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
@@ -3646,18 +3648,18 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
                           static_cast<float>(raster_top),
                           static_cast<float>(raster_left + raster_width),
                           static_cast<float>(raster_top + raster_height));
-#if DEXVM_VIEW_DIAG
-      if (dexvm::runtime::ViewDiagBump("drawpath:skia-bitmap") <= 20) {
-        DEXVM_VIEW_LOG("drawPath SKIA-BITMAP w=%d h=%d style=%d stroke=%.2f", raster_width,
+#if NESTVM_VIEW_DIAG
+      if (nestvm::runtime::ViewDiagBump("drawpath:skia-bitmap") <= 20) {
+        NESTVM_VIEW_LOG("drawPath SKIA-BITMAP w=%d h=%d style=%d stroke=%.2f", raster_width,
                        raster_height, style, stroke);
       }
 #endif
       return Value{};
     }
   }
-#if DEXVM_VIEW_DIAG
-  if (dexvm::runtime::ViewDiagBump("drawpath:scanline") <= 20) {
-    DEXVM_VIEW_LOG("drawPath SCANLINE-FALLBACK contours=%zu style=%d stroke=%.2f",
+#if NESTVM_VIEW_DIAG
+  if (nestvm::runtime::ViewDiagBump("drawpath:scanline") <= 20) {
+    NESTVM_VIEW_LOG("drawPath SCANLINE-FALLBACK contours=%zu style=%d stroke=%.2f",
                    contours.size(), style, stroke);
   }
 #endif
@@ -4055,7 +4057,7 @@ int32_t TextScale(float text_size) {
 int32_t TextMeasureWidth(const uint16_t* chars, int32_t len, float text_size) {
   if (chars == nullptr || len <= 0) return 0;
   float host_width = -1.0f;
-  if (dexvm::runtime::HostMeasureTextUtf16(chars, len, text_size, &host_width)
+  if (nestvm::runtime::HostMeasureTextUtf16(chars, len, text_size, &host_width)
       && host_width >= 0.0f) {
     return static_cast<int32_t>(std::lround(host_width));
   }
@@ -4098,7 +4100,7 @@ void RegisterRenderCanvasBootstrap(ClassLinker* linker) {
 
 void RegisterRenderPipeline(ClassLinker* linker) {
   if (linker == nullptr) return;
-  dexvm::runtime::ResetGuestDrawableResources();
+  nestvm::runtime::ResetGuestDrawableResources();
   VClass* view = linker->FindClass("Landroid/view/View;");
   VClass* view_group = linker->FindClass("Landroid/view/ViewGroup;");
   VClass* linear_layout = linker->FindClass("Landroid/widget/LinearLayout;");
@@ -4181,17 +4183,17 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
                  if (n < 1) return Value{};
-                 state.guest.touch_pressed[self] = args[0].i != 0;
-                 dexvm::runtime::RefreshViewDrawableState(state, self);
-                 state.guest.layout_requested = true;
+                 state.guest.input.touch_pressed[self] = args[0].i != 0;
+                 nestvm::runtime::RefreshViewDrawableState(state, self);
+                 state.guest.view.layout_requested = true;
                  return Value{};
                });
   AddIntrinsic(view, "isPressed", {}, "Z", kAccPublic,
                [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value result{};
-                 auto found = state.guest.touch_pressed.find(self);
-                 result.i = found != state.guest.touch_pressed.end() && found->second
+                 auto found = state.guest.input.touch_pressed.find(self);
+                 result.i = found != state.guest.input.touch_pressed.end() && found->second
                                 ? 1 : 0;
                  return result;
                });
@@ -4199,7 +4201,7 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value result{};
-                 result.i = dexvm::bridge::HasGuestClickListener(state, self) ? 1 : 0;
+                 result.i = nestvm::bridge::HasGuestClickListener(state, self) ? 1 : 0;
                  return result;
                });
   AddIntrinsic(view, "isLongClickable", {}, "Z", kAccPublic,
@@ -4207,7 +4209,7 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                  *ok = true;
                  Value result{};
                  result.i =
-                     dexvm::bridge::HasGuestLongClickListener(state, self) ? 1 : 0;
+                     nestvm::bridge::HasGuestLongClickListener(state, self) ? 1 : 0;
                  return result;
                });
   AddIntrinsic(view, "setOnFocusChangeListener",
@@ -4222,53 +4224,53 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "setNextFocusUpId", {"I"}, "V", kAccPublic,
                [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 0, args[0].i);
+                 if (n >= 1) nestvm::runtime::SetViewNextFocusId(state, self, 0, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "setNextFocusDownId", {"I"}, "V", kAccPublic,
                [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 1, args[0].i);
+                 if (n >= 1) nestvm::runtime::SetViewNextFocusId(state, self, 1, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "setNextFocusLeftId", {"I"}, "V", kAccPublic,
                [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 2, args[0].i);
+                 if (n >= 1) nestvm::runtime::SetViewNextFocusId(state, self, 2, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "setNextFocusRightId", {"I"}, "V", kAccPublic,
                [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
                  *ok = true;
-                 if (n >= 1) dexvm::runtime::SetViewNextFocusId(state, self, 3, args[0].i);
+                 if (n >= 1) nestvm::runtime::SetViewNextFocusId(state, self, 3, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "getNextFocusUpId", {}, "I", kAccPublic,
                [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 0);
+                 r.i = nestvm::runtime::GetViewNextFocusId(state, self, 0);
                  return r;
                });
   AddIntrinsic(view, "getNextFocusDownId", {}, "I", kAccPublic,
                [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 1);
+                 r.i = nestvm::runtime::GetViewNextFocusId(state, self, 1);
                  return r;
                });
   AddIntrinsic(view, "getNextFocusLeftId", {}, "I", kAccPublic,
                [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 2);
+                 r.i = nestvm::runtime::GetViewNextFocusId(state, self, 2);
                  return r;
                });
   AddIntrinsic(view, "getNextFocusRightId", {}, "I", kAccPublic,
                [](VMState& state, VObject* self, const Value*, size_t, bool* ok) {
                  *ok = true;
                  Value r{};
-                 r.i = dexvm::runtime::GetViewNextFocusId(state, self, 3);
+                 r.i = nestvm::runtime::GetViewNextFocusId(state, self, 3);
                  return r;
                });
   AddIntrinsic(view, "clearFocus", {}, "V", kAccPublic, ViewClearFocus);
@@ -4359,7 +4361,7 @@ VObject* WrapCanvas(VMState& state, Canvas* native) {
 // Activity.addContentView 覆盖层（AOSP decor content parent 左上叠放）：
 // traversal 后按窗口原点 measure/layout（内容树照常在其下）。
 bool LayoutAddedContentViews(VMState& state, VObject* activity, int32_t width, int32_t height) {
-  for (VObject* view : dexvm::runtime::AddedContentViews(state, activity)) {
+  for (VObject* view : nestvm::runtime::AddedContentViews(state, activity)) {
     if (view == nullptr) continue;
     ChildLp lp = ReadChildLp(view);
     Value margs[2] = {};
@@ -4394,7 +4396,7 @@ void DumpViewSubtree(VObject* v, int depth, int* budget) {
   int32_t mh = ViewI(v, "mMeasuredHeight");
   ChildLp lp = ReadChildLp(v);
   VString* text = ViewText(v);
-  DEXVM_VERBOSE_LOGI("DexVmMeasure",
+  NESTVM_VERBOSE_LOGI("NestVmMeasure",
                       "T%*s%s vis=%d b=%d,%d %dx%d m=%dx%d lp=%dx%d ts=%.1f len=%d", depth * 2, "",
                       v->klass != nullptr ? v->klass->descriptor.c_str() : "?",
                       ViewI(v, "mVisibility"), ViewI(v, "mLeft"), ViewI(v, "mTop"), w, h, mw, mh,
@@ -4408,7 +4410,7 @@ void DumpViewSubtree(VObject* v, int depth, int* budget) {
 }
 
 void DumpGuestViewTreeForDiag(VObject* v, const char* tag, int32_t budget) {
-  __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "diag tree %s budget=%d", tag, budget);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "diag tree %s budget=%d", tag, budget);
   int b = budget;
   DumpViewSubtree(v, 0, &b);
 }
@@ -4442,7 +4444,7 @@ void DumpTinyViews(VObject* v, int depth, int* budget, int* small) {
   if (vis == 0 && (tiny_bounds || tiny_measured) && *small < 48) {
     VString* text = ViewText(v);
     ChildLp lp = ReadChildLp(v);
-    DEXVM_VERBOSE_LOGI("DexVmMeasure",
+    NESTVM_VERBOSE_LOGI("NestVmMeasure",
                         "%*s%s b=%d,%d %dx%d m=%dx%d lp=%dx%d ts=%.1f len=%d", depth * 2, "",
                         v->klass != nullptr ? v->klass->descriptor.c_str() : "?", ViewI(v, "mLeft"),
                         ViewI(v, "mTop"), w, h, mw, mh, lp.width, lp.height,
@@ -4464,7 +4466,7 @@ namespace {
 void LogTraversalFailure(VMState& state, const char* stage) {
 #if defined(__ANDROID__)
   if (!state.HasPendingException() || state.pending_exception == nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "traversal %s failed (no exception)",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "traversal %s failed (no exception)",
                         stage);
     return;
   }
@@ -4481,11 +4483,11 @@ void LogTraversalFailure(VMState& state, const char* stage) {
       }
     }
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "traversal %s failed: %s: %s", stage,
+  __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "traversal %s failed: %s: %s", stage,
                       desc.c_str(), msg.c_str());
   const auto& bt = state.last_throw_backtrace.get();
   for (size_t i = 0; i < bt.size() && i < 16; i++) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "  at %s", bt[i].c_str());
+    __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "  at %s", bt[i].c_str());
   }
 #else
   (void)state;
@@ -4545,13 +4547,13 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
     }
   }
   // 已不在可视树上的视图：丢弃陈旧录制（detach 的 View 不再持有显示列表）。
-  for (auto it = state.guest.view_draws.begin(); it != state.guest.view_draws.end();) {
-    if (visible_views.count(it->first) == 0) it = state.guest.view_draws.erase(it);
+  for (auto it = state.guest.render.view_draws.begin(); it != state.guest.render.view_draws.end();) {
+    if (visible_views.count(it->first) == 0) it = state.guest.render.view_draws.erase(it);
     else ++it;
   }
-  for (auto it = state.guest.view_overlay_draws.begin();
-       it != state.guest.view_overlay_draws.end();) {
-    if (visible_views.count(it->first) == 0) it = state.guest.view_overlay_draws.erase(it);
+  for (auto it = state.guest.render.view_overlay_draws.begin();
+       it != state.guest.render.view_overlay_draws.end();) {
+    if (visible_views.count(it->first) == 0) it = state.guest.render.view_overlay_draws.erase(it);
     else ++it;
   }
   // 脏表可能被其它 guest 线程的 invalidate()/invalidateDisplayList() 并发写入：
@@ -4559,22 +4561,22 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
   // 置脏，下一帧再录，语义同 AOSP 显示列表失效）。
   std::vector<bool> site_dirty(sites.size(), false);
   {
-    std::lock_guard<std::mutex> lock(state.guest.draw_capture_mu);
-    for (auto it = state.guest.draw_capture_dirty.begin();
-         it != state.guest.draw_capture_dirty.end();) {
-      if (visible_views.count(*it) == 0) it = state.guest.draw_capture_dirty.erase(it);
+    std::lock_guard<std::mutex> lock(state.guest.render.draw_capture_mu);
+    for (auto it = state.guest.render.draw_capture_dirty.begin();
+         it != state.guest.render.draw_capture_dirty.end();) {
+      if (visible_views.count(*it) == 0) it = state.guest.render.draw_capture_dirty.erase(it);
       else ++it;
     }
     for (size_t i = 0; i < sites.size(); i++) {
       // AOSP：新进入可视树的 View 还没有显示列表（RenderNode 首次录制），
       // 即使没有收到显式 invalidate 也必须录制一次，否则首帧空白。
       const bool recorded =
-          state.guest.view_draws.count(sites[i].view) != 0 ||
-          state.guest.view_overlay_draws.count(sites[i].view) != 0;
+          state.guest.render.view_draws.count(sites[i].view) != 0 ||
+          state.guest.render.view_overlay_draws.count(sites[i].view) != 0;
       if (force_all || !recorded ||
-          state.guest.draw_capture_dirty.count(sites[i].view) != 0) {
+          state.guest.render.draw_capture_dirty.count(sites[i].view) != 0) {
         site_dirty[i] = true;
-        state.guest.draw_capture_dirty.erase(sites[i].view);
+        state.guest.render.draw_capture_dirty.erase(sites[i].view);
       }
     }
   }
@@ -4599,7 +4601,7 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
                                   std::chrono::steady_clock::now() - site_t0)
                                   .count();
     if (site_ms >= 6) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmDrawSite", "%s %lldms w=%d h=%d origin=(%d,%d)",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDrawSite", "%s %lldms w=%d h=%d origin=(%d,%d)",
                           site.view->klass != nullptr ? site.view->klass->descriptor.c_str() : "?",
                           site_ms, ViewI(site.view, "mRight") - ViewI(site.view, "mLeft"),
                           ViewI(site.view, "mBottom") - ViewI(site.view, "mTop"),
@@ -4616,7 +4618,7 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
                                std::chrono::steady_clock::now() - cap_t0)
                                .count();
   if (cap_ms >= 15) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmDraw",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDraw",
                         "sites=%zu captured=%d capture=%lldms force=%d",
                         sites.size(), captured_count, cap_ms, (int)force_all);
   }
@@ -4631,8 +4633,8 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   // 该窗口根就是本会话唯一窗口根（AOSP 同形：Activity 可无 content）。
   if (width <= 0 || height <= 0) return false;
   if (content_view == nullptr) {
-    dexvm::runtime::DialogWindowInfo probe[8] = {};
-    if (dexvm::runtime::CollectDialogWindows(probe, 8) == 0) return false;
+    nestvm::runtime::DialogWindowInfo probe[8] = {};
+    if (nestvm::runtime::CollectDialogWindows(probe, 8) == 0) return false;
     if (!do_layout) {
       // 无主窗口内容：仅计算/绘制叠加窗口自身的自绘内容。
     }
@@ -4681,12 +4683,12 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   std::vector<VObject*> draw_roots;
   if (content_view != nullptr) draw_roots.push_back(content_view);
   if (content_view == nullptr || do_layout) {
-    dexvm::runtime::LayoutDialogWindows(state);
+    nestvm::runtime::LayoutDialogWindows(state);
     if (state.HasPendingException()) state.ClearException();
   }
-  dexvm::runtime::DialogWindowInfo dialog_windows[8] = {};
+  nestvm::runtime::DialogWindowInfo dialog_windows[8] = {};
   const size_t dialog_count =
-      dexvm::runtime::CollectDialogWindows(dialog_windows, 8);
+      nestvm::runtime::CollectDialogWindows(dialog_windows, 8);
   for (size_t i = 0; i < dialog_count; ++i) {
     if (dialog_windows[i].content != nullptr) {
       draw_roots.push_back(dialog_windows[i].content);
@@ -4703,7 +4705,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     long long mt = ms(trav_t0, trav_t1), lt = ms(trav_t1, trav_t2),
               dt = ms(do_layout ? trav_t2 : trav_d0, trav_t3);
     if (mt + lt + dt >= 30) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmTrav",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmTrav",
                           "layout=%d measure=%lld layout=%lld draw=%lld ms",
                           (int)do_layout, mt, lt, dt);
     }
@@ -4714,13 +4716,13 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     if (trav_diag_count.fetch_add(1) < 40) {
       VObject* ms = FindViewByClass(content_view, "MainSearchEntranceLayout", 0);
       if (ms != nullptr) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmDiag",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDiag",
                             "trav layout=%d ms vis=%d b=%d,%d,%d,%d m=%dx%d lp=%d,%d req=%d",
                             (int)do_layout, ViewI(ms, "mVisibility"),
                             ViewI(ms, "mLeft"), ViewI(ms, "mTop"), ViewI(ms, "mRight"), ViewI(ms, "mBottom"),
                             ViewI(ms, "mMeasuredWidth"), ViewI(ms, "mMeasuredHeight"),
                             ReadChildLp(ms).width, ReadChildLp(ms).height,
-                            (int)state.guest.layout_requested_views.count(ms));
+                            (int)state.guest.view.layout_requested_views.count(ms));
       }
     }
   }
@@ -4729,7 +4731,7 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
 }
 
 bool RunFirstFramePipeline(VMState& state, VObject* activity,
-                           dexvm::render::RenderOutput* output,
+                           nestvm::render::RenderOutput* output,
                            int32_t width, int32_t height, const PhaseRunner& run_phase,
                            std::string* error) {
   if (activity == nullptr || output == nullptr || run_phase == nullptr) {
@@ -4737,11 +4739,11 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     return false;
   }
   // 19.6 首帧完成条件首项：launcher Activity RESUMED（驱动器在 onPostResume 后调入）。
-  output->MarkCondition(dexvm::render::kActivityResumed);
+  output->MarkCondition(nestvm::render::kActivityResumed);
 
   // setContentView 落点；若 Activity 未调用 setContentView 而由
   // FragmentManager 把 Fragment 视图挂入 android.R.id.content，则解析为该容器。
-  VObject* content = dexvm::runtime::ResolveActivityContentView(state, activity);
+  VObject* content = nestvm::runtime::ResolveActivityContentView(state, activity);
   bool ok = true;
   std::string fail_reason;
   auto step = [&](const char* name, const std::function<bool(std::string*)>& body) {
@@ -4762,17 +4764,45 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
   // 19.6：addView -> WindowManagerGlobal addView（Guest Window attached）
   step("window.attach", [&](std::string* reason) {
     (void)reason;
-    output->MarkCondition(dexvm::render::kWindowAttached);
+    // Activity 切换：AOSP 新 Activity 窗口入栈时旧 Activity 窗口与其弹窗退到
+    // 后台（不可见/失焦），当前 Activity 的弹窗保持/恢复可见并获得焦点。
+    nestvm::framework::WindowManagerFor(state).HideAllActivityWindows();
+    nestvm::runtime::SyncOwnerActivityWindowStates(state);
+    output->MarkCondition(nestvm::render::kWindowAttached);
     // AOSP ViewRootImpl：窗口 attach 后整树收到 onAttachedToWindow +
     // onWindowVisibilityChanged(VISIBLE)。自定义导航/Pager 常在此启动控制器
     // （自定义导航视图常见形态）；异常不失败首帧。
-    dexvm::runtime::SetGuestViewAttached(state, true);
+    nestvm::runtime::SetGuestViewAttached(state, true);
     if (content != nullptr) {
-      dexvm::framework::WindowManagerRuntime& windows =
-          dexvm::framework::WindowManagerFor(state);
+      // AOSP DecorView 背景：主题 android:windowBackground 铺在内容树之后。
+      // 若根容器自身未显式设置背景，则按 AOSP 口径把主题 drawable/颜色投影到
+      // 窗口根节点，宿主用 guest APK 真实资源表装载（保留 layer-list 的 density/
+      // gravity/bottom inset 语义），避免空 content 页面只剩纯白。
+      if (activity != nullptr &&
+          GetViewBackgroundResource(state, content) == 0 &&
+          GetViewBackgroundDrawable(state, content) == nullptr &&
+          ViewI(content, "mBackgroundColor") == 0) {
+        const std::string apk_path = nestvm::runtime::GetContextApkPath();
+        int32_t theme = nestvm::runtime::ContextOwnThemeResId(activity);
+        if (theme == 0) theme = nestvm::runtime::GetAppThemeResId();
+        uint32_t bg_color = 0;
+        int32_t bg_res = 0;
+        if (!apk_path.empty() &&
+            nestvm::runtime::ResolveWindowBackgroundTheme(apk_path, theme, &bg_color, &bg_res)) {
+          if (bg_res != 0) {
+            SetViewBackgroundResource(state, content, bg_res);
+          } else if (bg_color != 0) {
+            if (VField* bg_field = FindInstanceField(content->klass, "mBackgroundColor")) {
+              SetIField(content, bg_field->offset, static_cast<int32_t>(bg_color));
+            }
+          }
+        }
+      }
+      nestvm::framework::WindowManagerRuntime& windows =
+          nestvm::framework::WindowManagerFor(state);
       windows.RegisterWindow(content,
-                             dexvm::session::GuestWindowType::kActivity, 0,
-                             static_cast<uint32_t>(state.guest.vm_process_id));
+                             nestvm::session::AppWindowType::kActivity, 0,
+                             static_cast<uint32_t>(state.guest.services.vm_process_id));
       windows.UpdateBounds(content, 0, 0, width, height);
       // AOSP 窗口层级：Activity 内容窗口先于/低于同会话 Dialog 窗口；若 Dialog
       // 已在 Activity window.attach 之前 show（onCreate 内弹窗），Activity 根
@@ -4781,23 +4811,23 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
         windows.SetFocus(content, true);
       }
       windows.SetVisibility(content, true);
-      dexvm::runtime::DispatchViewAttached(state, content, true);
+      nestvm::runtime::DispatchViewAttached(state, content, true);
     }
     return true;
   });
   // 19.6/19.4：performTraversals measure->layout->draw -> 缝A draw 命令流
   step("firstFrame.traversal", [&](std::string* reason) {
     if (content == nullptr) {
-      dexvm::runtime::DialogWindowInfo dialogs[8] = {};
-      if (dexvm::runtime::CollectDialogWindows(dialogs, 8) == 0) {
+      nestvm::runtime::DialogWindowInfo dialogs[8] = {};
+      if (nestvm::runtime::CollectDialogWindows(dialogs, 8) == 0) {
         *reason = "no content view (setContentView not called)";
         return false;
       }
       // AOSP：Activity 主题窗口可无 content，前景窗口是 Dialog 叠加层
       // （如隐私弹框）。此时对登记窗口执行 measure/layout 并由快照导出。
-      dexvm::runtime::LayoutDialogWindows(state);
+      nestvm::runtime::LayoutDialogWindows(state);
       if (state.HasPendingException()) state.ClearException();
-      output->MarkCondition(dexvm::render::kTraversalComplete);
+      output->MarkCondition(nestvm::render::kTraversalComplete);
       return true;
     }
     // 框架呈现优先（桥接语义）：某个 View 的 measure/layout/draw 因本 VM 尚缺
@@ -4808,7 +4838,7 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     if (!traversed) {
       state.ClearException();
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmRender",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmRender",
                           "traversal degraded: present without full measure/layout");
 #endif
     } else {
@@ -4818,9 +4848,9 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       }
       // AOSP performTraversals：layout 后 dispatchOnGlobalLayout + dispatchOnPreDraw
       // （监听器可能同步产生新 View，需在 draw/present 前再走一轮 measure/layout）。
-      dexvm::runtime::DispatchViewTreeGlobalLayout(state, content);
+      nestvm::runtime::DispatchViewTreeGlobalLayout(state, content);
       if (state.HasPendingException()) state.ClearException();
-      dexvm::runtime::DispatchViewTreePreDraw(state, content);
+      nestvm::runtime::DispatchViewTreePreDraw(state, content);
       if (state.HasPendingException()) state.ClearException();
       if (!PerformTraversals(state, content, width, height)) {
         state.ClearException();
@@ -4833,28 +4863,28 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       int budget = 4000;
       int small = 0;
       DumpTinyViews(content, 0, &budget, &small);
-      DEXVM_VERBOSE_LOGI("DexVmMeasure", "tiny list done count=%d", small);
+      NESTVM_VERBOSE_LOGI("NestVmMeasure", "tiny list done count=%d", small);
       VObject* appbar = FindViewByClass(content, "AppBarLayout", 0);
       int subtree_budget = 120;
-      DEXVM_VERBOSE_LOGI("DexVmMeasure", "appbar subtree root=%s",
+      NESTVM_VERBOSE_LOGI("NestVmMeasure", "appbar subtree root=%s",
                           appbar != nullptr ? "found" : "fallback-content");
       DumpViewSubtree(appbar != nullptr ? appbar : content, 0, &subtree_budget);
     }
 #endif
-    output->MarkCondition(dexvm::render::kTraversalComplete);
+    output->MarkCondition(nestvm::render::kTraversalComplete);
     return true;
   });
   // 19.6：HWUI/RenderThread submit（render submitted）
   step("firstFrame.submit", [&](std::string* reason) {
     (void)reason;
-    output->MarkCondition(dexvm::render::kRenderSubmitted);
+    output->MarkCondition(nestvm::render::kRenderSubmitted);
     return true;
   });
   // 19.6：桥轨 present（缝A/缝B）：draw 命令流 + View 树快照 -> PresentViewTree
   // （宿主物化器消费面；自绘位图轨已退役，桥轨是唯一 present 形制）。
   step("firstFrame.present", [&](std::string* reason) {
-    dexvm::render::ViewTreeExporterFn exporter =
-        dexvm::render::GetViewTreeExporter();
+    nestvm::render::ViewTreeExporterFn exporter =
+        nestvm::render::GetViewTreeExporter();
     if (exporter == nullptr) {
       *reason = "view tree exporter not registered (link ui_bridge_protocol)";
       return false;
@@ -4874,7 +4904,7 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     // AOSP ViewRootImpl.handleWindowFocusChanged：首帧后窗口获得焦点，
     // Activity/View 树收到 onWindowFocusChanged(true)，hasWindowFocus() 变真。
     // app 常以此为数据加载闸门；回调异常不失败首帧。
-    dexvm::runtime::SetGuestWindowFocused(state, true);
+    nestvm::runtime::SetGuestWindowFocused(state, true);
     Value focus_args[1] = {};
     focus_args[0].i = 1;
     Value focus_out{};
@@ -4883,13 +4913,13 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       state.ClearException();
     }
     if (content != nullptr &&
-        !dexvm::runtime::DispatchWindowFocusChanged(state, content, true)) {
+        !nestvm::runtime::DispatchWindowFocusChanged(state, content, true)) {
       state.ClearException();
     }
     // 焦点回调里常注册 OnGlobalLayoutListener/创建内容：焦点派发后再走一轮
     // global layout + traversal，新视图在后续 session tick 的 diff present 出画。
     if (content != nullptr) {
-      dexvm::runtime::DispatchViewTreeGlobalLayout(state, content);
+      nestvm::runtime::DispatchViewTreeGlobalLayout(state, content);
       if (!PerformTraversals(state, content, width, height)) {
         state.ClearException();
       }
@@ -4904,4 +4934,4 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
   return true;
 }
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

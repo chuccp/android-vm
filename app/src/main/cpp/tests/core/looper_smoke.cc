@@ -17,7 +17,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/lib_object_factory.h"
@@ -25,7 +25,7 @@
 #include "apk_resources/session.h"
 #include "dex/dex_file.h"
 #include "memory/heap.h"
-#include "model/object_access.h"
+#include "core/object_access.h"
 
 namespace {
 
@@ -41,20 +41,20 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::ClassStatus;
-using dexvm::runtime::IntrinsicFn;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::ToIntrinsicSlot;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::ClassStatus;
+using nestvm::runtime::IntrinsicFn;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::ToIntrinsicSlot;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
 
 // 事件日志（测试内建面记录 dispatch 轨迹）
 std::vector<std::string> g_events;
@@ -91,8 +91,8 @@ void SetI(VObject* o, uint32_t off, int32_t v) {
 void InitMessageOffsets(ClassLinker& linker) {
   VClass* message = linker.FindClass("Landroid/os/Message;");
   auto offset = [&](const char* name) {
-    dexvm::runtime::VField* field =
-        dexvm::runtime::object_access::FindInstanceField(message, name);
+    nestvm::runtime::VField* field =
+        nestvm::runtime::object_access::FindInstanceField(message, name);
     return field != nullptr ? field->offset : 0;
   };
   kMsgWhat = offset("what");
@@ -323,7 +323,7 @@ bool EventsEq(const std::vector<std::string>& want) {
 
 void Pump(const char* what) {
   std::string err;
-  if (!dexvm::runtime::PumpAllLooperQueues(*g_state, &err)) {
+  if (!nestvm::runtime::PumpAllLooperQueues(*g_state, &err)) {
     std::printf("  (pump failed during %s: %s)\n", what, err.c_str());
     g_events.push_back("pump-fail");
   }
@@ -336,15 +336,15 @@ int main(int argc, char** argv) {
   const std::string runtime_dex =
       argc > 1 ? argv[1] : "runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk";
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
 
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
   std::string error;
-  auto boot = dexvm::apk::Session::Open(runtime_dex, &error);
+  auto boot = nestvm::apk::Session::Open(runtime_dex, &error);
   CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
   if (boot == nullptr) {
     std::printf("  error: %s\n", error.c_str());
@@ -352,7 +352,7 @@ int main(int argc, char** argv) {
   }
   for (const auto& blob : boot->dex_blobs()) {
     std::string dex_error;
-    auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &dex_error);
+    auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &dex_error);
     CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
     if (dex_file == nullptr) return 1;
     linker.AddBootDexFile(dex_file.get());
@@ -366,9 +366,9 @@ int main(int argc, char** argv) {
   state.linker = &linker;
   g_linker = &linker;
   g_state = &state;
-  state.guest.vm_process_id = 12345;
-  state.guest.vm_parent_process_id = 10000;
-  state.guest.vm_uid = 20001;
+  state.guest.services.vm_process_id = 12345;
+  state.guest.services.vm_parent_process_id = 10000;
+  state.guest.services.vm_uid = 20001;
   RegisterTestFaces(linker);
 
   std::printf("\n-- 0. test faces registered --\n");
@@ -662,7 +662,7 @@ int main(int argc, char** argv) {
     VClass* mq_cls = linker.FindClass("Landroid/os/MessageQueue;");
     bool queue_ok = true;
     VObject* q = mq_cls != nullptr
-                     ? dexvm::runtime::NewLibObject(*g_state, "Landroid/os/MessageQueue;", {},
+                     ? nestvm::runtime::NewLibObject(*g_state, "Landroid/os/MessageQueue;", {},
                                                     nullptr, 0, &queue_ok)
                      : nullptr;
     CHECK(q != nullptr, "new MessageQueue()");

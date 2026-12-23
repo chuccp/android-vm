@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- java.net.NetworkInterface native 面（ifaddrs 枚举；AOSP 形态）----
@@ -322,7 +322,7 @@ Value NetIfGetMacAddr(VMState &state, VObject *self, const Value *args,
     if (name == "lo") return Value{};  // 回环接口无硬件地址
   }
   std::string mac;
-  dexvm::hostbridge::GetHostValue("network.mac", &mac);
+  nestvm::hostbridge::GetHostValue("network.mac", &mac);
   if (mac.empty()) mac = "02:00:00:00:00:00";
   unsigned int bytes[6] = {};
   if (std::sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x",
@@ -349,4 +349,4 @@ Value NetIfGetMacAddr(VMState &state, VObject *self, const Value *args,
 
 // =====================================================================
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

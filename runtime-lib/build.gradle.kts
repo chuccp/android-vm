@@ -20,11 +20,11 @@ configurations.configureEach {
 }
 
 android {
-    namespace = "com.dexvm.guest.base"
+    namespace = "com.nestvm.guest.base"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.dexvm.guest.base"
+        applicationId = "com.nestvm.guest.base"
         minSdk = 31
         targetSdk = 35
         versionCode = 1
@@ -53,16 +53,15 @@ val guestJavaSunRoot = guestJavaRoot.resolve("sun")
 // JavaCompile task.
 val guestJavaOrgRoot = guestJavaRoot.resolve("org")
 val guestJavaCoreClasses = layout.buildDirectory.dir("guest-java-core-classes")
-val androidJar = File(
-    (System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME")
-        ?: "/Users/cao/Library/Android/sdk") + "/platforms/android-35/android.jar",
-)
+val androidJar = androidComponents.sdkComponents.sdkDirectory.map {
+    it.file("platforms/android-35/android.jar")
+}
 val androidApiStubsJar = layout.buildDirectory.file("android-api-stubs.jar")
 val prepareAndroidApiStubs = tasks.register("prepareAndroidApiStubs") {
     inputs.file(androidJar)
     outputs.file(androidApiStubsJar)
     doLast {
-        ZipFile(androidJar).use { input ->
+        ZipFile(androidJar.get().asFile).use { input ->
             ZipOutputStream(androidApiStubsJar.get().asFile.outputStream()).use { output ->
                 for (entry in input.entries()) {
                     if (entry.name.startsWith("android/") && entry.name.endsWith(".class")) {
@@ -115,7 +114,7 @@ val guestJavaCoreJar = tasks.register<Jar>("guestJavaCoreJar") {
     val builtinClassPatterns = rootProject.file(
         "app/src/main/cpp/core/builtin_classes.def",
     ).readLines().mapNotNull { line ->
-        Regex("""DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("L([^;]+);"\)""")
+        Regex("""NESTVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("L([^;]+);"\)""")
             .find(line)?.groupValues?.get(1)
     }.flatMap { descriptor ->
         // The VM builtin is authoritative. Its nested classes are compiled

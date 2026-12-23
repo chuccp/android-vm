@@ -21,12 +21,8 @@ if [ -f "$RUNTIME_DEX" ] && [ -d "$RUNTIME_CLASSES" ] && [ -f "$GUEST_CORE_JAR" 
 fi
 
 echo "==== build runtime-lib (boot dex) ===="
-if [ -x "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java" ]; then
-  export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
-else
-  export JAVA_HOME="${JAVA_HOME_DIR:-${JAVA_HOME:-}}"
-fi
-export PATH="$JAVA_HOME/bin:$PATH"
+export JAVA_HOME="${JAVA_HOME:-${JAVA_HOME_DIR:-}}"
+if [ -n "$JAVA_HOME" ]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 "$ROOT/gradlew" -p "$ROOT" :runtime-lib:assembleDebug --offline -q
 
 if [ ! -d "$JAVAC_CLASSES" ] || [ ! -f "$GUEST_CORE_JAR" ]; then
@@ -34,7 +30,7 @@ if [ ! -d "$JAVAC_CLASSES" ] || [ ! -f "$GUEST_CORE_JAR" ]; then
   exit 1
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/dexvm_boot_dex.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/nestvm_boot_dex.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/out" "$TMP/fw"
 jar cf "$TMP/framework.jar" -C "$JAVAC_CLASSES" .

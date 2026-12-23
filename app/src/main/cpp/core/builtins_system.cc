@@ -58,14 +58,14 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/builtins_api/classloader.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- java.lang.System ----
 namespace {
 std::unordered_map<std::string, std::u16string>& SysProperties() {
   // VM 虚拟环境（docs 29.2①：虚拟身份类加载前就绪；Android 框架面值对齐设备）。
-  // java.vm.name 报告本 VM 自身（dexvm），不冒充 Dalvik：本 VM 的类库是
+  // java.vm.name 报告本 VM 自身（nestvm），不冒充 Dalvik：本 VM 的类库是
   // OpenJDK 11 形态（java.lang.invoke/stream 等），按 JVM 能力分支的第三方库
   // 若被 Dalvik 标识误导会退化到缺省内部面的 Android 路径（fastjson2 2.0.66
   // JDKUtils 在 ANDROID 下跳过 IMPL_LOOKUP 初始化，PropertyAccessorFactoryUnsafe
@@ -77,11 +77,11 @@ std::unordered_map<std::string, std::u16string>& SysProperties() {
       {"file.encoding", u"UTF-8"},
       {"sun.jnu.encoding", u"UTF-8"},
       {"java.version", u"0"},
-      {"java.vm.name", u"dexvm"},
+      {"java.vm.name", u"nestvm"},
       {"java.vm.version", u"2.1.0"},
-      {"java.vm.vendor", u"dexvm"},
+      {"java.vm.vendor", u"nestvm"},
       {"java.specification.version", u"0.9"},
-      {"java.vendor", u"dexvm"},
+      {"java.vendor", u"nestvm"},
       {"os.name", u"Linux"},
       {"os.version", u"6.6.30-android15-8-gdd9c02ccfe27-ab11987101-4k"},
       {"os.arch", u"aarch64"},
@@ -477,7 +477,7 @@ Value LoadLibraryCommon(VMState& state, const std::string& name, bool* ok) {
 #if defined(__ANDROID__)
   if (!loaded) {
     __android_log_print(
-        ANDROID_LOG_ERROR, "DexVmNative",
+        ANDROID_LOG_ERROR, "NestVmNative",
         "System.loadLibrary failed name=%s loader=%s error=%s",
         name.c_str(), loader != nullptr ? "armed" : "missing", error.c_str());
   }
@@ -541,7 +541,7 @@ Value RuntimeAddShutdownHook(VMState& state, VObject*, const Value* args, size_t
     return Value{};
   }
   ObjHeader* hook = args[0].ref;
-  auto& hooks = state.guest.shutdown_hooks;
+  auto& hooks = state.guest.services.shutdown_hooks;
   if (std::find(hooks.begin(), hooks.end(), hook) != hooks.end()) {
     state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Hook previously registered");
     *ok = false;
@@ -560,7 +560,7 @@ Value RuntimeRemoveShutdownHook(VMState& state, VObject*, const Value* args, siz
     Value result{};
     return result;
   }
-  auto& hooks = state.guest.shutdown_hooks;
+  auto& hooks = state.guest.services.shutdown_hooks;
   auto found = std::find(hooks.begin(), hooks.end(), args[0].ref);
   Value result{};
   if (found == hooks.end()) return result;
@@ -571,7 +571,7 @@ Value RuntimeRemoveShutdownHook(VMState& state, VObject*, const Value* args, siz
 
 void RunRuntimeShutdownHooks(VMState& state) {
   std::vector<ObjHeader*> hooks;
-  hooks.swap(state.guest.shutdown_hooks);
+  hooks.swap(state.guest.services.shutdown_hooks);
   for (ObjHeader* hook : hooks) {
     if (hook != nullptr) {
       CallVirtual(state, reinterpret_cast<VObject*>(hook), "run", {}, "V", nullptr, 0, nullptr);
@@ -1152,4 +1152,4 @@ Value MathIEEERemainder(VMState& state, VObject* self, const Value* args, size_t
   return r;
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

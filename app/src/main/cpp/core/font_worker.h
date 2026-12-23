@@ -1,4 +1,4 @@
-// 宿主字体 worker 通道（guest fiber -> 宿主 dexvm-font 线程）。
+// 宿主字体 worker 通道（guest fiber -> 宿主 nestvm-font 线程）。
 //
 // 约束：guest 解释器运行在自研 fiber 栈上，ART 的 JNI 入口按 Java 线程栈
 // 边界判定栈溢出——从 fiber 直接调宿主 JNI 会以 pending StackOverflowError
@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <string>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 enum HostFontOp : int {
   kFontOpCreateFamily = 1,
@@ -53,4 +53,4 @@ void HostFontCompletePixels(uint64_t id, const uint32_t* pixels, int32_t width,
                             int32_t height);
 bool HostFontWorkerAlive();
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

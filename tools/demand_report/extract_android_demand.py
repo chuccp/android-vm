@@ -570,7 +570,7 @@ def main():
     def_desc = os.path.join(repo, "app/src/main/cpp/core/builtin_classes.def")
     with open(def_desc) as f:
         for line in f:
-            m = re.search(r'DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)', line)
+            m = re.search(r'NESTVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)', line)
             if m:
                 d = m.group(1)
                 if d.startswith("L"):

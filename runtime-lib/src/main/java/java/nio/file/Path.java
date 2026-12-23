@@ -12,7 +12,7 @@ public interface Path
 {
 
     public static Path of(String first, String... more) {
-        return GuestFileSystem.INSTANCE.getPath(first, more);
+        return VmFileSystem.INSTANCE.getPath(first, more);
     }
 
     public static Path of(URI uri) {
@@ -22,7 +22,7 @@ public interface Path
         if (!scheme.equalsIgnoreCase("file"))
             throw new FileSystemNotFoundException(
                     "Provider \"" + scheme + "\" not installed");
-        return new GuestPath(uri.getPath());
+        return new VmPath(uri.getPath());
     }
 
     FileSystem getFileSystem();

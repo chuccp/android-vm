@@ -185,7 +185,7 @@ public final class Choreographer {
                 try {
                     cb.doFrame(frameTimeNanos);
                 } catch (Throwable t) {
-                    android.util.Log.e("DexVmChoreo", "doFrame failed cb=" + cb.getClass().getName(), t);
+                    android.util.Log.e("NestVmChoreo", "doFrame failed cb=" + cb.getClass().getName(), t);
                     throw t;
                 }
             }

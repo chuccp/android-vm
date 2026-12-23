@@ -1,6 +1,6 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Package = "com.coke.target",
     [int]$FrameBudgetUs = 16670
 )
@@ -13,6 +13,9 @@ param(
 #   - steady PATCH frames under the 16.7 ms frame budget
 #   - render-order reuse is actually exercised on property patches
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
@@ -44,7 +47,7 @@ function FindMenuRow([string]$Label) {
 
 function OpenDrawer {
     $toolbar = Mcp "find_ui" @{
-        text = "DexVM Gallery"
+        text = "NestVM Gallery"
         contains = $true
         limit = 1
     }
@@ -84,10 +87,10 @@ function TapLabel([string]$Label) {
 
 $probeTouched = $false
 try {
-    & $adb -s $Serial shell run-as com.dexvm.host touch files/host_scene_probe | Out-Null
+    & $adb -s $Serial shell run-as com.nestvm.host touch files/host_scene_probe | Out-Null
     $probeTouched = $true
-    & $adb -s $Serial shell am force-stop com.dexvm.host | Out-Null
-    & $adb -s $Serial shell am start -n com.dexvm.host/.ui.MainActivity | Out-Null
+    & $adb -s $Serial shell am force-stop com.nestvm.host | Out-Null
+    & $adb -s $Serial shell am start -n com.nestvm.host/com.nestvm.host.ui.MainActivity | Out-Null
     Start-Sleep -Seconds 4
     & $adb -s $Serial forward "tcp:$Port" "tcp:$Port" | Out-Null
     & $adb -s $Serial logcat -c | Out-Null
@@ -191,10 +194,10 @@ try {
         $frames.Count, $steady.Count, $maxSteadyUs, $maxFullUs, $reuseFrames, $baselineAdapters)
 } finally {
     if ($probeTouched) {
-        & $adb -s $Serial shell run-as com.dexvm.host rm -f files/host_scene_probe 2>$null | Out-Null
+        & $adb -s $Serial shell run-as com.nestvm.host rm -f files/host_scene_probe 2>$null | Out-Null
     }
-    & $adb -s $Serial shell am force-stop com.dexvm.host 2>$null | Out-Null
-    & $adb -s $Serial shell am start -n com.dexvm.host/.ui.MainActivity 2>$null | Out-Null
+    & $adb -s $Serial shell am force-stop com.nestvm.host 2>$null | Out-Null
+    & $adb -s $Serial shell am start -n com.nestvm.host/com.nestvm.host.ui.MainActivity 2>$null | Out-Null
     Start-Sleep -Seconds 4
     & $adb -s $Serial forward "tcp:$Port" "tcp:$Port" 2>$null | Out-Null
 }

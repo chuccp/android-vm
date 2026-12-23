@@ -1,6 +1,6 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$TargetPackage = "com.coke.target"
 )
 
@@ -10,6 +10,9 @@ param(
 # stopping the previous app first. The host must clean each Scene, stay alive,
 # and deliver touch input to the plugin view itself.
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
@@ -34,7 +37,7 @@ function Mcp([string]$Name, [hashtable]$Arguments = @{}) {
 }
 
 function HostPid {
-    return ((& $adb -s $Serial shell pidof com.dexvm.host 2>$null) -join "").Trim()
+    return ((& $adb -s $Serial shell pidof com.nestvm.host 2>$null) -join "").Trim()
 }
 
 function Tombstones {
@@ -98,15 +101,15 @@ try { Mcp "stop_app" @{} | Out-Null } catch { }
 Start-Sleep -Milliseconds 400
 
 $targetDump = Launch $TargetPackage
-if ($targetDump.node_count -lt 1 -or -not (HasText $targetDump "DexVM Gallery")) {
+if ($targetDump.node_count -lt 1 -or -not (HasText $targetDump "NestVM Gallery")) {
     throw "Target Scene did not render"
 }
 
-$secondDump = Launch "com.dexvm.second"
+$secondDump = Launch "com.nestvm.second"
 if (-not (HasText $secondDump "SECOND APP READY")) {
     throw "Second app Scene did not render"
 }
-if (HasText $secondDump "DexVM Gallery") {
+if (HasText $secondDump "NestVM Gallery") {
     throw "Previous target Scene survived switching to second app"
 }
 $plugin = @($secondDump.nodes | Where-Object {
@@ -151,18 +154,18 @@ if (-not (HasText $afterClick "SECOND CLICKED")) {
 }
 
 $backTarget = Launch $TargetPackage
-if (-not (HasText $backTarget "DexVM Gallery")) {
+if (-not (HasText $backTarget "NestVM Gallery")) {
     throw "Target Scene did not restore after switching back"
 }
 if ((HasText $backTarget "SECOND APP READY") -or
         (HasText $backTarget "SECOND CLICKED")) {
     throw "Second app Scene survived switching back to target"
 }
-$backSecond = Launch "com.dexvm.second"
+$backSecond = Launch "com.nestvm.second"
 if (-not (HasText $backSecond "SECOND APP READY")) {
     throw "Second app Scene did not restore after the second switch"
 }
-if (HasText $backSecond "DexVM Gallery") {
+if (HasText $backSecond "NestVM Gallery") {
     throw "Target Scene survived switching to second app again"
 }
 try { Mcp "stop_app" @{} | Out-Null } catch { }

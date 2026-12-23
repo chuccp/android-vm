@@ -10,7 +10,7 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 
-import org.dexvm.runtime.BridgedTlsSupport;
+import org.nestvm.runtime.BridgedTlsSupport;
 
 /**
  * Guest 侧 AOSP android.net.SSLCertificateSocketFactory 语义实现。

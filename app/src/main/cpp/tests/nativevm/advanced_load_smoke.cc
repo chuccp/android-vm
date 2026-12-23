@@ -42,12 +42,12 @@ int main(int argc, char** argv) {
       !ReadFile(argv[5], &cycle_b)) {
     return 2;
   }
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   NativeRuntime runtime;
-  char process_root_template[] = "/tmp/dexvm-advanced-root-XXXXXX";
+  char process_root_template[] = "/tmp/nestvm-advanced-root-XXXXXX";
   char* process_root = ::mkdtemp(process_root_template);
   if (process_root == nullptr) return 1;
-  runtime.SetProcessIdentity("com.dexvm.host", process_root, 10001, 10000,
+  runtime.SetProcessIdentity("com.nestvm.host", process_root, 10001, 10000,
                              20001);
   std::string error;
   bool pass = Check(A64BlockCacheEnabled(),

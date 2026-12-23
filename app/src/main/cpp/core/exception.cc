@@ -19,21 +19,21 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "core/interpreter.h"
 #include "core/execution_context.h"
 #include "dex/dex_file.h"
 #include "dex/leb128.h"
 
 // 异常诊断探针开关（默认 1 = 编译进二进制，但运行时默认静默）：
-// 探针入口统一由运行时开关把门（debug.dexvm.verbose=1 或 EnableThrowProbeAll），
+// 探针入口统一由运行时开关把门（debug.nestvm.verbose=1 或 EnableThrowProbeAll），
 // 未开启时 ProbeThrow 首行直接返回——生产路径零去重锁/字符串/日志开销。
 // 保留编译开关以便在不需要该诊断面的构建里彻底剔除。
-#ifndef DEXVM_THROW_DIAG
-#define DEXVM_THROW_DIAG 1
+#ifndef NESTVM_THROW_DIAG
+#define NESTVM_THROW_DIAG 1
 #endif
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 std::atomic<bool> g_throw_probe_all{false};
 
@@ -132,13 +132,13 @@ constexpr size_t kThrowProbeCap = 20000;
 
 // 静默异常探针：app 常把 NoSuchMethod/NoClassDef/IOException 等吞进 try/catch
 // 或 onFailure 继续跑，首现即丢失归因。开启后按 descriptor+message 去重打一条
-// （含抛点栈），tag=DexVmThrow。
+// （含抛点栈），tag=NestVmThrow。
 void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
 #if defined(__ANDROID__)
   // 运行时把门：未显式开启诊断时直接返回——生产路径零去重锁/字符串/日志开销。
   // 开启后全量记录（按 descriptor+message 去重 + 600 条上限）：不做类型白名单，
   // 任何被应用吞掉的异常面都能归因。
-  const bool probe_all = g_throw_probe_all.load() || ::dexvm::runtime::VerboseDiagnosticsEnabled();
+  const bool probe_all = g_throw_probe_all.load() || ::nestvm::runtime::VerboseDiagnosticsEnabled();
   if (!probe_all) return;
   // 抛点指令坐标（method + dex_pc + opcode）：区分 guest athrow 与 VM 指令路径。
   // 按当前任务取 innermost 帧（intrinsic 内抛异常时无新 guest 帧，top 即调用方
@@ -176,26 +176,26 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
     if (seen.size() > kThrowProbeCap) {
       if (!cap_logged) {
         cap_logged = true;
-        __android_log_print(ANDROID_LOG_WARN, "DexVmThrow",
+        __android_log_print(ANDROID_LOG_WARN, "NestVmThrow",
                             "probe cap reached (%zu distinct throws); later ones suppressed",
                             kThrowProbeCap);
       }
       return;
     }
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "%s: %.*s", desc.data(),
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThrow", "%s: %.*s", desc.data(),
                       static_cast<int>(msg.size()), msg.data());
   if (top != nullptr && top_m != nullptr && top_m->code != nullptr &&
       top->dex_pc < top_m->code->insns_size) {
     uint8_t op = static_cast<uint8_t>(top->insns[top->dex_pc] & 0xFF);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "  top %s.%s pc=%u op=0x%02x",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmThrow", "  top %s.%s pc=%u op=0x%02x",
                         top_m->declaring != nullptr ? top_m->declaring->descriptor.c_str() : "?",
                         top_m->name.c_str(), top->dex_pc, op);
   }
   const auto& backtrace = state.last_throw_backtrace.get();
   const size_t bt_limit = 6;
   for (size_t i = 0; i < backtrace.size() && i < bt_limit; i++) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmThrow", "  at %s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmThrow", "  at %s",
                         backtrace[i].c_str());
   }
 #else
@@ -290,7 +290,7 @@ void MaterializeThrowBacktrace(ExecutionContext& ctx) {
 
 void VMState::Throw(ObjHeader* exception) {
   CaptureThrowBacktrace(*this);
-#if DEXVM_THROW_DIAG
+#if NESTVM_THROW_DIAG
   if (exception != nullptr && exception->klass != nullptr) {
     ProbeThrow(*this, exception->klass->descriptor, ExceptionMessage(exception));
   }
@@ -308,7 +308,7 @@ void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
       off = static_cast<size_t>(reinterpret_cast<char*>(pc) -
                                 reinterpret_cast<char*>(info.dli_fbase));
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmThrowCaller",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmThrowCaller",
                         "nosuch pc=%p off=0x%zx msg=%.*s", pc, off,
                         static_cast<int>(msg.size()), msg.data());
   }
@@ -338,7 +338,7 @@ void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
     }
   }
 #endif
-#if DEXVM_THROW_DIAG
+#if NESTVM_THROW_DIAG
   ProbeThrow(*this, descriptor, msg);
 #endif
   ObjHeader* ex = nullptr;
@@ -378,7 +378,7 @@ void ThrowClassCastException(VMState& state, std::string_view from_desc, std::st
   static int cce_dbg_count = 0;
   if (to_desc.find("Comparable") != std::string_view::npos && cce_dbg_count < 4) {
     cce_dbg_count++;
-    __android_log_print(ANDROID_LOG_WARN, "DexVmCCE", "cast fail #%d %s", cce_dbg_count,
+    __android_log_print(ANDROID_LOG_WARN, "NestVmCCE", "cast fail #%d %s", cce_dbg_count,
                         msg.c_str());
     extern void DumpJavaStackForDiag(const char* tag);
     DumpJavaStackForDiag("cce");
@@ -439,7 +439,7 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
 #if defined(__ANDROID__)
     if (method->declaring != nullptr && method->name == "<clinit>" &&
         method->declaring->descriptor.find("DtcLoader") != std::string::npos) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmCatchDbg", "pc=%u tries=%u NOT_FOUND", dex_pc, code->tries_size);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmCatchDbg", "pc=%u tries=%u NOT_FOUND", dex_pc, code->tries_size);
     }
 #endif
     return false;
@@ -474,7 +474,7 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
 #if defined(__ANDROID__)
       if (method->declaring != nullptr && method->name == "<clinit>" &&
           method->declaring->descriptor.find("DtcLoader") != std::string::npos) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmCatchDbg",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmCatchDbg",
                             "pc=%u try=[%u,%u) MATCH addr=%u exc=%s catch=%s",
                             dex_pc, try_item.start_addr,
                             try_item.start_addr + try_item.insn_count, addr,
@@ -498,7 +498,7 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
 #if defined(__ANDROID__)
   if (method->declaring != nullptr && method->name == "<clinit>" &&
       method->declaring->descriptor.find("DtcLoader") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCatchDbg",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCatchDbg",
                         "pc=%u try=[%u,%u) hoff=%u size=%d typed=%u no_match exc=%s",
                         dex_pc, try_item.start_addr,
                         try_item.start_addr + try_item.insn_count,
@@ -510,4 +510,4 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
   return false;
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

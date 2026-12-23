@@ -8,7 +8,7 @@
 #include <thread>
 #include <vector>
 
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 namespace {
 
@@ -24,7 +24,7 @@ bool Check(bool condition, const std::string& message) {
 }  // namespace
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   GuestAddressSpace memory;
   std::string error;
   void* state = memory.Reserve(0x1000, PROT_READ | PROT_WRITE, "futex-state",

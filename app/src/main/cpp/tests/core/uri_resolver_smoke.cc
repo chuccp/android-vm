@@ -19,7 +19,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
@@ -39,20 +39,20 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::framework::ConfigFromManifest;
-using dexvm::framework::LifecycleConfig;
-using dexvm::framework::LifecycleDriver;
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::framework::ConfigFromManifest;
+using nestvm::framework::LifecycleConfig;
+using nestvm::framework::LifecycleDriver;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 std::u16string ToU16(const std::string& s) { return std::u16string(s.begin(), s.end()); }
 
@@ -162,7 +162,7 @@ std::string ObjToString(VMState& state, VObject* obj) {
 }
 
 // 数组元素写（8 字节槽；同 framework_builtins 口径）
-void ArrSetRef(dexvm::runtime::VArray* a, int32_t i, ObjHeader* v) {
+void ArrSetRef(nestvm::runtime::VArray* a, int32_t i, ObjHeader* v) {
   std::memcpy(a->data() + static_cast<size_t>(i) * 8, &v, sizeof(v));
 }
 
@@ -225,34 +225,34 @@ int main(int argc, char** argv) {
   const std::string fixture_apk =
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/uri_resolver.apk";
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
   // ---- boot + fixture 装载 ----
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddBootDexFile(dex_file.get());
       owned_dex.push_back(std::move(dex_file));
     }
   }
-  auto app_session = dexvm::apk::Session::Open(fixture_apk, &err);
+  auto app_session = nestvm::apk::Session::Open(fixture_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open fixture APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());
@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
   {
     for (const auto& blob : app_session->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse app dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddAppDexFile(dex_file.get());
@@ -622,7 +622,7 @@ int main(int argc, char** argv) {
     // query 路由（alpha；UriMatcher.match 面经 fixture 记录）
     {
       Value args[5] = {};
-      args[0].ref = ParseUri(state, linker, "content://com.dexvm.uri.alpha/items/7");
+      args[0].ref = ParseUri(state, linker, "content://com.nestvm.uri.alpha/items/7");
       Value r{};
       CHECK(CallVirtual(state, resolver, "query",
                         {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
                 r.ref != nullptr,
             "resolver.query -> provider.query");
       std::string log = ReadStaticString(linker.FindClass("Luritest/UriProbeProvider;"), "log");
-      CHECK(log.find("alpha.query:content://com.dexvm.uri.alpha/items/7:m=2") != std::string::npos,
+      CHECK(log.find("alpha.query:content://com.nestvm.uri.alpha/items/7:m=2") != std::string::npos,
             "query 路由到 alpha + UriMatcher match==2");
       VObject* cursor = reinterpret_cast<VObject*>(r.ref);
       if (cursor != nullptr) {
@@ -665,7 +665,7 @@ int main(int argc, char** argv) {
             "ContentValues.put");
 
       Value args[2] = {};
-      args[0].ref = ParseUri(state, linker, "content://com.dexvm.uri.alpha/items");
+      args[0].ref = ParseUri(state, linker, "content://com.nestvm.uri.alpha/items");
       args[1].ref = values;
       Value r{};
       CHECK(CallVirtual(state, resolver, "insert",
@@ -674,10 +674,10 @@ int main(int argc, char** argv) {
                 r.ref != nullptr,
             "resolver.insert -> provider.insert");
       CHECK(ObjToString(state, reinterpret_cast<VObject*>(r.ref)) ==
-                "content://com.dexvm.uri.alpha/items/42",
+                "content://com.nestvm.uri.alpha/items/42",
             "insert 返回 withAppendedPath 面");
       std::string log = ReadStaticString(linker.FindClass("Luritest/UriProbeProvider;"), "log");
-      CHECK(log.find("alpha.insert:content://com.dexvm.uri.alpha/items:name=v1") !=
+      CHECK(log.find("alpha.insert:content://com.nestvm.uri.alpha/items:name=v1") !=
                 std::string::npos,
             "insert 路由 + ContentValues.getAsString 读回");
 
@@ -706,12 +706,12 @@ int main(int argc, char** argv) {
       Value gr{};
       CHECK(CallVirtual(state, resolver, "getType", {"Landroid/net/Uri;"}, "Ljava/lang/String;",
                         gargs, 1, &gr) &&
-                ResultUtf8(gr) == "vnd.dexvm/alpha",
+                ResultUtf8(gr) == "vnd.nestvm/alpha",
             "resolver.getType -> provider.getType");
 
       // beta/gamma 分号多值 authority 逐键分发
       Value bargs[5] = {};
-      bargs[0].ref = ParseUri(state, linker, "content://com.dexvm.uri.gamma/x");
+      bargs[0].ref = ParseUri(state, linker, "content://com.nestvm.uri.gamma/x");
       Value br{};
       CHECK(CallVirtual(state, resolver, "query",
                         {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",
@@ -720,7 +720,7 @@ int main(int argc, char** argv) {
                 br.ref != nullptr,
             "gamma 键分发到 BetaProvider");
       std::string blog = ReadStaticString(linker.FindClass("Luritest/BetaProvider;"), "log");
-      CHECK(blog.find("beta.query:content://com.dexvm.uri.gamma/x") != std::string::npos,
+      CHECK(blog.find("beta.query:content://com.nestvm.uri.gamma/x") != std::string::npos,
             "分号多值 authority 逐键注册（gamma -> beta）");
       CHECK(blog.find("alpha") == std::string::npos, "beta 日志无 alpha 串（分发不串台）");
     }
@@ -729,7 +729,7 @@ int main(int argc, char** argv) {
     {
       VClass* cv_cls = linker.FindClass("Landroid/content/ContentValues;");
       VClass* cv_arr = linker.FindArrayClass(cv_cls);
-      dexvm::runtime::VArray* arr = linker.AllocArray(cv_arr, 2);
+      nestvm::runtime::VArray* arr = linker.AllocArray(cv_arr, 2);
       for (int i = 0; i < 2; i++) {
         VObject* v = linker.AllocObject(cv_cls);
         CallVirtual(state, v, "<init>", {}, "V", nullptr, 0, nullptr);
@@ -741,7 +741,7 @@ int main(int argc, char** argv) {
         ArrSetRef(arr, i, reinterpret_cast<ObjHeader*>(v));
       }
       Value args[2] = {};
-      args[0].ref = ParseUri(state, linker, "content://com.dexvm.uri.alpha/items");
+      args[0].ref = ParseUri(state, linker, "content://com.nestvm.uri.alpha/items");
       args[1].ref = arr;
       Value r{};
       CHECK(CallVirtual(state, resolver, "bulkInsert",
@@ -754,7 +754,7 @@ int main(int argc, char** argv) {
     // call 路由（provider.call 具体默认 null，AOSP 同值）
     {
       Value args[4] = {};
-      args[0].ref = ParseUri(state, linker, "content://com.dexvm.uri.alpha/items");
+      args[0].ref = ParseUri(state, linker, "content://com.nestvm.uri.alpha/items");
       args[1].ref = linker.AllocString(u"method");
       args[2].ref = linker.AllocString(u"arg");
       Value r{};
@@ -770,7 +770,7 @@ int main(int argc, char** argv) {
     // 探测链在非华为设备上的兼容口径；AOSP 抛面会打断账户/设备信息链）。
     {
       Value args[5] = {};
-      args[0].ref = ParseUri(state, linker, "content://com.dexvm.uri.missing/x");
+      args[0].ref = ParseUri(state, linker, "content://com.nestvm.uri.missing/x");
       Value r{};
       bool ok = CallVirtual(state, resolver, "query",
                             {"Landroid/net/Uri;", "[Ljava/lang/String;", "Ljava/lang/String;",

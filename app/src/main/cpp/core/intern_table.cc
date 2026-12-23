@@ -1,6 +1,6 @@
 #include "core/class_linker.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 VString* InternTable::Intern(VString* str) {
   if (str == nullptr) return nullptr;
@@ -18,4 +18,4 @@ VString* InternTable::Lookup(std::u16string_view chars) const {
   return it == table_.end() ? nullptr : it->second;
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

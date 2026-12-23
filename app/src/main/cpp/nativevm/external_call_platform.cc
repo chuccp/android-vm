@@ -25,12 +25,12 @@
 #include <sys/system_properties.h>
 #include <android/log.h>
 #include <dlfcn.h>
-#define DEXVM_ZLOG(...) __android_log_print(ANDROID_LOG_INFO, "DexVmZlib", __VA_ARGS__)
+#define NESTVM_ZLOG(...) __android_log_print(ANDROID_LOG_INFO, "NestVmZlib", __VA_ARGS__)
 #else
-#define DEXVM_ZLOG(...) ((void)0)
+#define NESTVM_ZLOG(...) ((void)0)
 #endif
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 // Bionic's guest ABI values.  In particular, AF_INET6 is 10 on Android while
@@ -181,31 +181,31 @@ HostMediaApi &HostMedia() {
     void *lib = ::dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
     if (lib == nullptr) return a;
     a.lib = lib;
-#define DEXVM_LOAD_MEDIA(field, symbol) \
+#define NESTVM_LOAD_MEDIA(field, symbol) \
   a.field = reinterpret_cast<decltype(a.field)>(::dlsym(lib, symbol))
-    DEXVM_LOAD_MEDIA(format_new, "AMediaFormat_new");
-    DEXVM_LOAD_MEDIA(format_delete, "AMediaFormat_delete");
-    DEXVM_LOAD_MEDIA(format_setString, "AMediaFormat_setString");
-    DEXVM_LOAD_MEDIA(format_setInt32, "AMediaFormat_setInt32");
-    DEXVM_LOAD_MEDIA(format_setInt64, "AMediaFormat_setInt64");
-    DEXVM_LOAD_MEDIA(format_setFloat, "AMediaFormat_setFloat");
-    DEXVM_LOAD_MEDIA(format_setBuffer, "AMediaFormat_setBuffer");
-    DEXVM_LOAD_MEDIA(codec_createDecoderByType,
+    NESTVM_LOAD_MEDIA(format_new, "AMediaFormat_new");
+    NESTVM_LOAD_MEDIA(format_delete, "AMediaFormat_delete");
+    NESTVM_LOAD_MEDIA(format_setString, "AMediaFormat_setString");
+    NESTVM_LOAD_MEDIA(format_setInt32, "AMediaFormat_setInt32");
+    NESTVM_LOAD_MEDIA(format_setInt64, "AMediaFormat_setInt64");
+    NESTVM_LOAD_MEDIA(format_setFloat, "AMediaFormat_setFloat");
+    NESTVM_LOAD_MEDIA(format_setBuffer, "AMediaFormat_setBuffer");
+    NESTVM_LOAD_MEDIA(codec_createDecoderByType,
                      "AMediaCodec_createDecoderByType");
-    DEXVM_LOAD_MEDIA(codec_configure, "AMediaCodec_configure");
-    DEXVM_LOAD_MEDIA(codec_start, "AMediaCodec_start");
-    DEXVM_LOAD_MEDIA(codec_stop, "AMediaCodec_stop");
-    DEXVM_LOAD_MEDIA(codec_flush, "AMediaCodec_flush");
-    DEXVM_LOAD_MEDIA(codec_delete, "AMediaCodec_delete");
-    DEXVM_LOAD_MEDIA(codec_getInputBuffer, "AMediaCodec_getInputBuffer");
-    DEXVM_LOAD_MEDIA(codec_queueInputBuffer, "AMediaCodec_queueInputBuffer");
-    DEXVM_LOAD_MEDIA(codec_dequeueInputBuffer,
+    NESTVM_LOAD_MEDIA(codec_configure, "AMediaCodec_configure");
+    NESTVM_LOAD_MEDIA(codec_start, "AMediaCodec_start");
+    NESTVM_LOAD_MEDIA(codec_stop, "AMediaCodec_stop");
+    NESTVM_LOAD_MEDIA(codec_flush, "AMediaCodec_flush");
+    NESTVM_LOAD_MEDIA(codec_delete, "AMediaCodec_delete");
+    NESTVM_LOAD_MEDIA(codec_getInputBuffer, "AMediaCodec_getInputBuffer");
+    NESTVM_LOAD_MEDIA(codec_queueInputBuffer, "AMediaCodec_queueInputBuffer");
+    NESTVM_LOAD_MEDIA(codec_dequeueInputBuffer,
                      "AMediaCodec_dequeueInputBuffer");
-    DEXVM_LOAD_MEDIA(codec_dequeueOutputBuffer,
+    NESTVM_LOAD_MEDIA(codec_dequeueOutputBuffer,
                      "AMediaCodec_dequeueOutputBuffer");
-    DEXVM_LOAD_MEDIA(codec_releaseOutputBuffer,
+    NESTVM_LOAD_MEDIA(codec_releaseOutputBuffer,
                      "AMediaCodec_releaseOutputBuffer");
-#undef DEXVM_LOAD_MEDIA
+#undef NESTVM_LOAD_MEDIA
     return a;
   }();
   return api;
@@ -417,7 +417,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       std::vector<uint8_t> bytes;
       std::string asset_error;
       if (apk_path.empty() || asset_name.empty() ||
-          !dexvm::apk::ReadAssetFile(apk_path, asset_name, &bytes, &asset_error)) {
+          !nestvm::apk::ReadAssetFile(apk_path, asset_name, &bytes, &asset_error)) {
         return finish(set_result(0));
       }
       const uint64_t handle = NextAssetHandle();
@@ -2175,7 +2175,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       const bool r1 = address_space_.ReadU32(stream_address + 8, &avail_in);
       const bool r2 = address_space_.ReadU64(stream_address + 24, &next_out);
       const bool r3 = address_space_.ReadU32(stream_address + 32, &avail_out);
-      DEXVM_ZLOG("inflate enter stream=0x%llx next_in=0x%llx avail_in=%u next_out=0x%llx avail_out=%u ok=%d%d%d%d flush=%d hstate=%p za=%p zf=%p",
+      NESTVM_ZLOG("inflate enter stream=0x%llx next_in=0x%llx avail_in=%u next_out=0x%llx avail_out=%u ok=%d%d%d%d flush=%d hstate=%p za=%p zf=%p",
                  (unsigned long long)stream_address,
                  (unsigned long long)next_in, avail_in,
                  (unsigned long long)next_out, avail_out,
@@ -2189,7 +2189,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       std::vector<uint8_t> output(avail_out == 0 ? 1 : avail_out);
       if (avail_in != 0 &&
           !address_space_.Read(next_in, input.data(), avail_in)) {
-        DEXVM_ZLOG("inflate input read failed 0x%llx/%u", (unsigned long long)next_in, avail_in);
+        NESTVM_ZLOG("inflate input read failed 0x%llx/%u", (unsigned long long)next_in, avail_in);
         return finish(set_result(Z_STREAM_ERROR));
       }
       state.stream.next_in = input.data();
@@ -2200,11 +2200,11 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                                            : ::deflate(&state.stream, flush);
       const uint32_t consumed = avail_in - state.stream.avail_in;
       const uint32_t produced = avail_out - state.stream.avail_out;
-      DEXVM_ZLOG("inflate result=%d host incoming=%u consumed=%u produced=%u msg=%s",
+      NESTVM_ZLOG("inflate result=%d host incoming=%u consumed=%u produced=%u msg=%s",
                  result, avail_in, consumed, produced,
                  state.stream.msg != nullptr ? state.stream.msg : "-");
       if (result == 1 && produced > 0x100000) {
-        FILE* dump = std::fopen("/data/data/com.dexvm.host/files/jg_inflate.bin", "wb");
+        FILE* dump = std::fopen("/data/data/com.nestvm.host/files/jg_inflate.bin", "wb");
         if (dump != nullptr) {
           std::fwrite(output.data(), 1, produced, dump);
           std::fclose(dump);
@@ -2436,4 +2436,4 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

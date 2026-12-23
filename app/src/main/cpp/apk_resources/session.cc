@@ -1,8 +1,8 @@
 // APK Session：zip 解析（stored/deflate via zlib）+ binary xml Manifest 最小解析
 #include "apk_resources/session.h"
 #include "hostbridge/host_values.h"
-#include "core/guest_metrics.h"
-#include "core/view_diag.h"
+#include "hostbridge/display_metrics.h"
+#include "model/view_diag.h"
 
 #include <zlib.h>
 
@@ -20,7 +20,7 @@
 #include <memory>
 #include <mutex>
 
-namespace dexvm::apk {
+namespace nestvm::apk {
 
 using model::ResourceHit;
 
@@ -1331,8 +1331,8 @@ int ResChunkScore(const ResTypeChunk& chunk) {
   int score = 16;
   std::string language;
   std::string country;
-  dexvm::hostbridge::GetHostValue("locale.language", &language);
-  dexvm::hostbridge::GetHostValue("locale.country", &country);
+  nestvm::hostbridge::GetHostValue("locale.language", &language);
+  nestvm::hostbridge::GetHostValue("locale.country", &country);
   if (chunk.config.size() > 12) {
     auto unpack = [](uint8_t a, uint8_t b, std::string* out) {
       if (a == 0 && b == 0) return false;
@@ -1359,9 +1359,13 @@ int ResChunkScore(const ResTypeChunk& chunk) {
   if (chunk.config.size() > 16) {
     uint16_t density =
         static_cast<uint16_t>(chunk.config[14] | (chunk.config[15] << 8));
-    if (density != 0) {
+    if (density == 0xFFFE) {
+      // ANYDPI（anydpi-v26 adaptive-icon 等）：不绑定具体密度、按设备 SDK
+      // 命中，优先于默认密度兜底位图。
+      score -= 64;
+    } else if (density != 0 && density != 0xFFFD) {
       // 资源密度桶跟随 guest densityDpi（宿主 display.densityDpi；缺省 320）。
-      const int target_density = dexvm::runtime::GuestDensityDpi();
+      const int target_density = nestvm::runtime::GuestDensityDpi();
       int diff = density > target_density ? density - target_density
                                           : target_density - density;
       score += diff / 40;
@@ -1408,14 +1412,14 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
   }
   std::string path = table->global_strings[hit->str_idx];
   if (entry_path != nullptr) *entry_path = path;
-#if DEXVM_VIEW_DIAG
-  if (dexvm::runtime::ViewDiagBump("res:file") <= 40) {
+#if NESTVM_VIEW_DIAG
+  if (nestvm::runtime::ViewDiagBump("res:file") <= 40) {
     int density = 0;
     if (hit_chunk != nullptr && hit_chunk->config.size() > 15) {
       density = static_cast<int>(hit_chunk->config[14] |
                                  (hit_chunk->config[15] << 8));
     }
-    DEXVM_VIEW_LOG("res resId=0x%x density=%d score=%d default=%d path=%s", res_id,
+    NESTVM_VIEW_LOG("res resId=0x%x density=%d score=%d default=%d path=%s", res_id,
                    density, hit_score,
                    (hit_chunk != nullptr && hit_chunk->default_config) ? 1 : 0, path.c_str());
   }
@@ -1958,4 +1962,4 @@ bool LookupResourceValue(const std::string& apk_path, uint32_t res_id, uint8_t* 
   return false;
 }
 
-}  // namespace dexvm::apk
+}  // namespace nestvm::apk

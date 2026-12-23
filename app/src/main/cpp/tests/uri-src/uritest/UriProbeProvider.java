@@ -8,7 +8,7 @@ import android.net.Uri;
 
 /**
  * Uri/UriMatcher/ContentResolver 路由 fixture provider（authority
- * com.dexvm.uri.alpha）。onCreate 内走 lib UriMatcher 登记（lib 消费链）；
+ * com.nestvm.uri.alpha）。onCreate 内走 lib UriMatcher 登记（lib 消费链）；
  * CRUD 全形记录进静态 log（含 UriMatcher.match 结果与 ContentValues 读回），
  * 断言在 uri_resolver_smoke.cc 侧（单一事实源）。
  */
@@ -19,10 +19,10 @@ public class UriProbeProvider extends ContentProvider {
     @Override
     public boolean onCreate() {
         matcher = new UriMatcher(UriMatcher.NO_MATCH);
-        matcher.addURI("com.dexvm.uri.alpha", "items", 1);
-        matcher.addURI("com.dexvm.uri.alpha", "items/#", 2);
-        matcher.addURI("com.dexvm.uri.alpha", "special", 3);
-        matcher.addURI("com.dexvm.uri.alpha", "*", 4);
+        matcher.addURI("com.nestvm.uri.alpha", "items", 1);
+        matcher.addURI("com.nestvm.uri.alpha", "items/#", 2);
+        matcher.addURI("com.nestvm.uri.alpha", "special", 3);
+        matcher.addURI("com.nestvm.uri.alpha", "*", 4);
         log = log + "alpha.onCreate\n";
         return true;
     }
@@ -59,6 +59,6 @@ public class UriProbeProvider extends ContentProvider {
     @Override
     public String getType(Uri uri) {
         log = log + "alpha.getType:" + uri + "\n";
-        return "vnd.dexvm/alpha";
+        return "vnd.nestvm/alpha";
     }
 }

@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 enum class SkiaPathRequestOp : int {
   kBoolean = 1,
@@ -63,4 +63,4 @@ uint64_t HostSkiaPathNextRequest();
 std::vector<uint8_t> HostSkiaPathRequestBytes(uint64_t id);
 void HostSkiaPathComplete(uint64_t id, const std::vector<uint8_t>& response);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

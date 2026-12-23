@@ -35,9 +35,9 @@ public final class RuntimeNettyHttpServerFixture {
     public static int httpServerFlow() {
         System.setProperty("io.netty.noKeySetOptimization", "true");
         InternalLoggerFactory.setDefaultFactory(JdkLoggerFactory.INSTANCE);
-        final int port = intEnvironment("DEXVM_HTTP_PORT", DEFAULT_PORT);
+        final int port = intEnvironment("NESTVM_HTTP_PORT", DEFAULT_PORT);
         final int seconds =
-                intEnvironment("DEXVM_HTTP_SECONDS", DEFAULT_SECONDS);
+                intEnvironment("NESTVM_HTTP_SECONDS", DEFAULT_SECONDS);
         EventLoopGroup bossGroup = new NioEventLoopGroup(1);
         EventLoopGroup workerGroup = new NioEventLoopGroup(1);
         Channel listener = null;

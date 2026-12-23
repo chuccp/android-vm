@@ -3,7 +3,7 @@
 
 #include <mutex>
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 class VmMutex {
  public:
@@ -104,4 +104,4 @@ class VmLockGuard {
   VmMutex* mutex_;
 };
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

@@ -873,7 +873,7 @@ public abstract class Context {
     }
 
     public void startActivity(Intent intent) {
-        android.util.Log.i("DexVmCtxDbg", "Context.startActivity cls=" + getClass().getName());
+        android.util.Log.i("NestVmCtxDbg", "Context.startActivity cls=" + getClass().getName());
         VmContext.startActivity(this, intent);
     }
 
@@ -989,11 +989,44 @@ public abstract class Context {
         int count = attrs == null ? 0 : attrs.length;
         int[] rsrcs = new int[count];
         int[] data = new int[count * 6];
-        if (set != null) {
+        String[] strings = new String[count];
+        int stringCount = 0;
+        if (set instanceof android.util.VmAttributeSet) {
+            // AOSP obtainStyledAttributes 口径：按请求的 attr id 做 styleable 匹配，
+            // 命中后把类型/值写入 TypedArray（同名属性由 VmAttributeSet 保存的
+            // 资源 id 定位，名称被混淆也不影响）。缺省项保持 rsrcs=0/TYPE_NULL。
+            android.util.VmAttributeSet vm = (android.util.VmAttributeSet) set;
+            for (int i = 0; i < count; i++) {
+                int aid = attrs[i];
+                if (aid == 0) continue;
+                for (int j = 0; j < vm.resIds.length; j++) {
+                    if (vm.resIds[j] != aid) continue;
+                    int type = j < vm.types.length ? vm.types[j]
+                            : android.util.TypedValue.TYPE_NULL;
+                    int value = j < vm.datas.length ? vm.datas[j] : 0;
+                    rsrcs[i] = aid;
+                    int base = i * 6;
+                    data[base] = type;
+                    if (type == android.util.TypedValue.TYPE_STRING) {
+                        strings[stringCount] = j < vm.values.length ? vm.values[j] : null;
+                        data[base + 1] = stringCount;
+                        stringCount++;
+                    } else {
+                        data[base + 1] = value;
+                    }
+                    break;
+                }
+            }
+        } else if (set != null) {
             putStyledInt(data, rsrcs, attrs, 0, set, "layout_width");
             putStyledInt(data, rsrcs, attrs, 1, set, "layout_height");
         }
-        return new android.content.res.TypedArray(null, rsrcs, data, count);
+        if (stringCount == 0) {
+            return new android.content.res.TypedArray(null, rsrcs, data, count);
+        }
+        String[] usedStrings = new String[stringCount];
+        System.arraycopy(strings, 0, usedStrings, 0, stringCount);
+        return new android.content.res.TypedArray(null, rsrcs, data, count, usedStrings);
     }
 
     /** 属性缺省时什么都不写：rsrcs 留 0、data 留 TYPE_NULL（getXxx 回落 defValue）。 */

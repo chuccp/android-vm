@@ -28,10 +28,10 @@
 #include <android/log.h>
 #endif
 
-#include "nativevm/guest_native_types.h"
+#include "nativevm/native_types.h"
 
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace a64_internal;
 namespace { std::atomic<uint64_t> g_diag_throw_pc{0}; }
 void SetDiagThrowPc(uint64_t pc) { g_diag_throw_pc.store(pc, std::memory_order_relaxed); }
@@ -117,7 +117,7 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
   if (current_pc != 0 && current_pc == g_diag_throw_pc.load(std::memory_order_relaxed)) {
     static std::atomic<int> throw_logs{0};
     if (throw_logs.fetch_add(1) < 40) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmThrowHit",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmThrowHit",
                           "tid=%u host=%d lr=0x%llx x0=0x%llx x2=0x%llx",
                           static_cast<int>(::gettid()),
                           static_cast<unsigned long long>(ReadX(30)),
@@ -128,7 +128,7 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
         uint64_t prev = 0, ret = 0;
         if (!ReadGuestMemory(fp, &prev, 8) || !ReadGuestMemory(fp + 8, &ret, 8) ||
             prev == fp) break;
-        __android_log_print(ANDROID_LOG_INFO, "DexVmThrowHit",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmThrowHit",
                             " frame#%d fp=0x%llx ret=0x%llx", i,
                             static_cast<unsigned long long>(fp),
                             static_cast<unsigned long long>(ret));
@@ -137,7 +137,7 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     }
   }
 #endif
-  static const bool trace = std::getenv("DEXVM_A64_TRACE") != nullptr;
+  static const bool trace = std::getenv("NESTVM_A64_TRACE") != nullptr;
   if (trace) {
     std::fprintf(stderr,
                  "A64 pc=0x%llx sp=0x%llx x0=0x%llx x30=0x%llx "
@@ -725,7 +725,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     static std::atomic<int> fault_diag_budget{120};
     const bool diag_enabled = fault_diag_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
     if (fault_kind_ != A64FaultKind::kNone && diag_enabled) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
                           "kind=%d err=%s pc=0x%llx sp=0x%llx stack_top=0x%llx x2=0x%llx x10=0x%llx x14=0x%llx x30=0x%llx",
                           static_cast<int>(fault_kind_), error.c_str(),
                           static_cast<unsigned long long>(result.last_pc),
@@ -740,7 +740,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       address_space_.ReadU64(context_.x[5], &mem_x5);
       address_space_.ReadU64(context_.x[19] - 0x18, &mem_x19m18);
       address_space_.ReadU64(context_.x[19] - 0x110, &mem_x19m110);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
                           "x0=0x%llx x1=0x%llx x4=0x%llx x5=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x29=0x%llx m4=0x%llx m5=0x%llx m19m18=0x%llx m19m110=0x%llx",
                           static_cast<unsigned long long>(context_.x[0]),
                           static_cast<unsigned long long>(context_.x[1]),
@@ -766,7 +766,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
                       recent_instructions[slot]);
         trace += item;
       }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "%s",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
                           trace.c_str());
       {
         uint32_t code_words[16] = {};
@@ -779,7 +779,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
             used += std::snprintf(code_text + used, sizeof(code_text) - used,
                                   " %08x", code_words[ci]);
           }
-          __android_log_print(ANDROID_LOG_INFO, "DexVmFaultDiag", "%s",
+          __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
                               code_text);
         }
       }
@@ -941,4 +941,4 @@ A64CallResult A64Cpu::CallNested(uint64_t guest_pc, const uint64_t* arguments,
   return result;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

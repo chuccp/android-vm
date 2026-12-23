@@ -14,7 +14,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CPP="$ROOT/app/src/main/cpp"
 DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 MANIFEST="$CPP/core/builtin_classes.def"
-OUT="${TMPDIR:-/tmp}/dexvm_runtime_coverage"
+OUT="${TMPDIR:-/tmp}/nestvm_runtime_coverage"
 
 "$ROOT/tools/build_runtime_dex.sh"
 if [ ! -f "$DEX" ]; then
@@ -29,7 +29,7 @@ fi
 # ---- 1. 内建注册集 == 派生集（builtin_classes.def）----
 echo "==== builtin manifest consistency (registered == derived) ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \
@@ -118,7 +118,7 @@ samples = [
     'Ljava/util/ArrayDeque;',
     'Ljava/util/concurrent/CompletableFuture;',
     'Ljava/util/stream/ReferencePipeline;',
-    'Ljava/nio/file/GuestFileSystem;',
+    'Ljava/nio/file/VmFileSystem;',
     'Ljava/net/InetAddress;',
     'Ljava/security/cert/X509Certificate;',
     'Ljavax/crypto/Cipher;',
@@ -135,7 +135,7 @@ for cls in samples:
 # 只有 manifest 显式列出时才排除。
 excluded = []
 for line in open(manifest_path):
-    m = re.match(r'^DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)', line.strip())
+    m = re.match(r'^NESTVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)', line.strip())
     if m:
         desc = m.group(1)
         assert desc.startswith('L') and desc.endswith(';'), desc

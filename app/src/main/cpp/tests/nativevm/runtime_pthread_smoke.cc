@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   NativeRuntime runtime;
   std::string error;
   NativeLoadResult loaded =
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
                                      : loaded.error);
   if (!loaded.ok) return 1;
   runtime.SetProcessIdentity("com.example.nativevm",
-                             "/tmp/dexvm-nativevm-process");
+                             "/tmp/nestvm-nativevm-process");
 
   uint64_t create_token = 0;
   uint64_t join_token = 0;

@@ -16,13 +16,12 @@
 #include "core/builtins_api/runtime_primitives.h"
 #include "runtime_lib/primitives.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 namespace {
 
-using dexvm::runtime_lib::CarrierThreadHandle;
-using dexvm::runtime_lib::VmFence;
-using dexvm::runtime_lib::VmTimerQueue;
-using dexvm::runtime_lib::VmTimerToken;
+using nestvm::runtime_lib::VmFence;
+using nestvm::runtime_lib::VmTimerQueue;
+using nestvm::runtime_lib::VmTimerToken;
 
 template <typename T>
 T* NativeHandle(const Value* args, size_t n, bool* ok) {
@@ -67,17 +66,8 @@ struct TimerQueueHandle {
   VmTimerQueue queue;
 };
 
-struct CarrierHandle {
-  CarrierThreadHandle thread;
-};
-
-int64_t ThreadIdValue(std::thread::id id) {
-  const size_t hashed = std::hash<std::thread::id>{}(id);
-  return static_cast<int64_t>(hashed);
-}
-
-dexvm::runtime_lib::VmTimerTimePoint TimerDeadline(int64_t nanos) {
-  return dexvm::runtime_lib::VmTimerTimePoint(std::chrono::nanoseconds(nanos));
+nestvm::runtime_lib::VmTimerTimePoint TimerDeadline(int64_t nanos) {
+  return nestvm::runtime_lib::VmTimerTimePoint(std::chrono::nanoseconds(nanos));
 }
 
 }  // namespace
@@ -178,7 +168,7 @@ Value VmTimerQueuePollExpired(VMState& state, VObject* self, const Value* args, 
     *ok = false;
     return Value{};
   }
-  dexvm::runtime_lib::VmExpiredTimer expired;
+  nestvm::runtime_lib::VmExpiredTimer expired;
   if (!handle->queue.PopExpired(TimerDeadline(args[1].l), &expired)) {
     return BoolResult(false, ok);
   }
@@ -196,7 +186,7 @@ Value VmTimerQueueNextDeadline(VMState& state, VObject* self, const Value* args,
   (void)self;
   TimerQueueHandle* handle = NativeHandle<TimerQueueHandle>(args, n, ok);
   if (!RequireHandle(state, handle, ok, "VmTimerQueue")) return Value{};
-  dexvm::runtime_lib::VmTimerTimePoint deadline;
+  nestvm::runtime_lib::VmTimerTimePoint deadline;
   if (!handle->queue.PeekNextDeadline(&deadline)) {
     return LongResult(std::numeric_limits<int64_t>::max(), ok);
   }
@@ -233,93 +223,4 @@ Value VmTimerQueueClose(VMState& state, VObject* self, const Value* args, size_t
   return Value{};
 }
 
-Value CarrierHandleCreate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  (void)args;
-  (void)n;
-  CarrierHandle* handle = new (std::nothrow) CarrierHandle();
-  if (handle == nullptr) {
-    ThrowOOM(state, "CarrierThreadHandle.nativeCreate");
-    *ok = false;
-    return Value{};
-  }
-  return LongResult(static_cast<int64_t>(reinterpret_cast<uintptr_t>(handle)), ok);
-}
-
-Value CarrierHandleStart(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  (void)args;
-  (void)n;
-  state.ThrowNew(
-      "Ljava/lang/UnsupportedOperationException;",
-      "CarrierThreadHandle.start requires GMP carrier handoff for Guest Java callbacks");
-  *ok = false;
-  return Value{};
-}
-
-Value CarrierHandleJoin(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  CarrierHandle* handle = NativeHandle<CarrierHandle>(args, n, ok);
-  if (!RequireHandle(state, handle, ok, "CarrierThreadHandle")) return Value{};
-  return BoolResult(handle->thread.Join(), ok);
-}
-
-Value CarrierHandleDetach(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  CarrierHandle* handle = NativeHandle<CarrierHandle>(args, n, ok);
-  if (!RequireHandle(state, handle, ok, "CarrierThreadHandle")) return Value{};
-  return BoolResult(handle->thread.Detach(), ok);
-}
-
-Value CarrierHandleIsJoinable(VMState& state, VObject* self, const Value* args, size_t n,
-                              bool* ok) {
-  (void)self;
-  CarrierHandle* handle = NativeHandle<CarrierHandle>(args, n, ok);
-  if (!RequireHandle(state, handle, ok, "CarrierThreadHandle")) return Value{};
-  return BoolResult(handle->thread.Joinable(), ok);
-}
-
-Value CarrierHandleIsExternal(VMState& state, VObject* self, const Value* args, size_t n,
-                              bool* ok) {
-  (void)self;
-  CarrierHandle* handle = NativeHandle<CarrierHandle>(args, n, ok);
-  if (!RequireHandle(state, handle, ok, "CarrierThreadHandle")) return Value{};
-  return BoolResult(handle->thread.IsExternal(), ok);
-}
-
-Value CarrierHandleThreadId(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  CarrierHandle* handle = NativeHandle<CarrierHandle>(args, n, ok);
-  if (!RequireHandle(state, handle, ok, "CarrierThreadHandle")) return Value{};
-  return LongResult(ThreadIdValue(handle->thread.Id()), ok);
-}
-
-Value CarrierHandleCurrentThreadId(VMState& state, VObject* self, const Value* args, size_t n,
-                                   bool* ok) {
-  (void)state;
-  (void)self;
-  (void)args;
-  (void)n;
-  return LongResult(ThreadIdValue(CarrierThreadHandle::CurrentId()), ok);
-}
-
-Value CarrierHandleHardwareConcurrency(VMState& state, VObject* self, const Value* args, size_t n,
-                                       bool* ok) {
-  (void)state;
-  (void)self;
-  (void)args;
-  (void)n;
-  return IntResult(static_cast<int32_t>(CarrierThreadHandle::HardwareConcurrency()), ok);
-}
-
-Value CarrierHandleClose(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self;
-  CarrierHandle* handle = NativeHandle<CarrierHandle>(args, n, ok);
-  if (!RequireHandle(state, handle, ok, "CarrierThreadHandle")) return Value{};
-  if (handle->thread.Joinable()) handle->thread.Join();
-  delete handle;
-  *ok = true;
-  return Value{};
-}
-
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

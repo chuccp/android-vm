@@ -9,7 +9,7 @@
 
 #include "core/builtins_api/io.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 bool ReadGuestVirtualFile(VMState &state, const std::string &path,
                            std::string *content);
@@ -26,4 +26,4 @@ bool IsV4MappedV6(const sockaddr_in6 &address);
 bool AdaptSockaddrForSocket(int fd, sockaddr_storage *storage,
                             socklen_t *length, std::string *error);
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

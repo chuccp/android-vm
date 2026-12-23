@@ -32,15 +32,15 @@ if ! "$ADB" devices | grep -Eq "^${DEVICE_SERIAL}[[:space:]]+device$"; then
 fi
 
 "$ADB" -s "$DEVICE_SERIAL" install -r "$HOST_APK" >/dev/null
-"$ADB" -s "$DEVICE_SERIAL" shell pm clear com.dexvm.host >/dev/null
-"$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.dexvm.host
+"$ADB" -s "$DEVICE_SERIAL" shell pm clear com.nestvm.host >/dev/null
+"$ADB" -s "$DEVICE_SERIAL" shell am force-stop com.nestvm.host
 sleep 5
 "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
 "$ADB" -s "$DEVICE_SERIAL" forward tcp:18765 tcp:18765 >/dev/null
 
 for _ in $(seq 1 12); do
   "$ADB" -s "$DEVICE_SERIAL" shell am start \
-    -n com.dexvm.host/.ui.MainActivity >/dev/null 2>&1 || true
+    -n com.nestvm.host/com.nestvm.host.ui.MainActivity >/dev/null 2>&1 || true
   for _ in $(seq 1 5); do
     if curl -fsS "$MCP_BASE/health" 2>/dev/null | grep -q '"ok":true'; then
       break 2
@@ -75,9 +75,9 @@ if ! printf '%s' "$INSTALL_RESPONSE" | grep -q '"isError":false'; then
   exit 1
 fi
 
-"$ADB" -s "$DEVICE_SERIAL" shell run-as com.dexvm.host \
+"$ADB" -s "$DEVICE_SERIAL" shell run-as com.nestvm.host \
   mkdir -p files/apps/com.coke.target/files
-"$ADB" -s "$DEVICE_SERIAL" shell run-as com.dexvm.host \
+"$ADB" -s "$DEVICE_SERIAL" shell run-as com.nestvm.host \
   touch files/apps/com.coke.target/files/run_completion_probe
 "$ADB" -s "$DEVICE_SERIAL" logcat -c || true
 
@@ -92,7 +92,7 @@ fi
 
 SUMMARY=""
 for _ in $(seq 1 180); do
-  SUMMARY="$("$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmCompletionProbe:I |
+  SUMMARY="$("$ADB" -s "$DEVICE_SERIAL" logcat -d -s NestVmCompletionProbe:I |
     grep 'SUMMARY ' | tail -1 || true)"
   if [ -n "$SUMMARY" ]; then
     break
@@ -101,7 +101,7 @@ for _ in $(seq 1 180); do
 done
 
 mkdir -p "$REPORT_DIR"
-"$ADB" -s "$DEVICE_SERIAL" logcat -d -s DexVmCompletionProbe:I > "$REPORT"
+"$ADB" -s "$DEVICE_SERIAL" logcat -d -s NestVmCompletionProbe:I > "$REPORT"
 if [ -z "$SUMMARY" ]; then
   echo "runtime_completion_tests: no completion summary" >&2
   tail -100 "$REPORT" >&2

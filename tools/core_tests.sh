@@ -6,9 +6,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_core_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_core_tests"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

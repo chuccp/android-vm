@@ -54,7 +54,7 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/builtins_api/exceptions.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- Throwable 构造器/消息面（detailMessage 布局，docs 02 章 6.2）----
@@ -89,12 +89,12 @@ void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
         break;
       }
     }
-    __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s err=%d", desc,
+    __android_log_print(ANDROID_LOG_WARN, "NestVmThrowable", "%s msg=%s err=%d", desc,
                         message.c_str(), sec_code);
     DumpJavaStackForDiag("secexception");
     return;
   }
-  __android_log_print(ANDROID_LOG_WARN, "DexVmThrowable", "%s msg=%s", desc, message.c_str());
+  __android_log_print(ANDROID_LOG_WARN, "NestVmThrowable", "%s msg=%s", desc, message.c_str());
   if (std::string(desc).find("DiagnosticCoroutineContextException") != std::string::npos) {
     DumpJavaStackForDiag("coroex");
   }
@@ -403,17 +403,17 @@ void ThrowableCaptureStack(VMState& state, VObject* self) {
 #if defined(__ANDROID__)
   {
     char dbgv[8] = {0};
-    if (__system_property_get("debug.dexvm.throwstack", dbgv) > 0 && dbgv[0] == '1') {
+    if (__system_property_get("debug.nestvm.throwstack", dbgv) > 0 && dbgv[0] == '1') {
       int nfr = 0;
       for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend() && nfr < 14; ++it, ++nfr) {
         const Frame* ff = *it;
         if (ff == nullptr || ff->method == nullptr) continue;
         const VMethod* fm = ff->method;
-        __android_log_print(ANDROID_LOG_WARN, "DexVmThrowStack", "[%d] %s.%s pc=%u", nfr,
+        __android_log_print(ANDROID_LOG_WARN, "NestVmThrowStack", "[%d] %s.%s pc=%u", nfr,
                             fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
                             fm->name.c_str(), ff->dex_pc);
       }
-      __android_log_print(ANDROID_LOG_WARN, "DexVmThrowStack", "--- end throwable=%s", self->klass->descriptor.c_str());
+      __android_log_print(ANDROID_LOG_WARN, "NestVmThrowStack", "--- end throwable=%s", self->klass->descriptor.c_str());
     }
   }
 #endif
@@ -468,7 +468,7 @@ Value ThrowableGetStackTrace(VMState& state, VObject* self, const Value* args, s
   int32_t len = stored != nullptr ? stored->length : 0;
   if (stored != nullptr &&
       (!state.heap->IsHeapPointer(stored) || len < 0 || len > (1 << 20))) {
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmThrowable",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmThrowable",
                         "bad stackTrace self=%p klass=%s stored=%p isheap=%d len=%d",
                         (void*)self,
                         self->klass != nullptr ? self->klass->descriptor.c_str() : "?",
@@ -550,14 +550,14 @@ Value ThrowableAddSuppressed(VMState& state, VObject* self, const Value* args, s
       ex != nullptr && ex->klass != nullptr &&
       ex->klass->descriptor.find("DiagnosticCoroutineContextException") !=
           std::string::npos) {
-    __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "coroutine failed: %s",
+    __android_log_print(ANDROID_LOG_WARN, "NestVmCoroEx", "coroutine failed: %s",
                         self->klass->descriptor.c_str());
     VArray* arr = reinterpret_cast<VArray*>(GetRefSlot(self, self->klass, "stackTrace"));
     for (int32_t i = 0; arr != nullptr && i < arr->length; i++) {
       ObjHeader* ste = nullptr;
       std::memcpy(&ste, arr->data() + static_cast<size_t>(i) * 8, sizeof(ste));
       if (ste == nullptr) continue;
-      __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "%s",
+      __android_log_print(ANDROID_LOG_WARN, "NestVmCoroEx", "%s",
                           ThrowableFrameLine(reinterpret_cast<VObject*>(ste)).c_str());
     }
     VObject* msg = reinterpret_cast<VObject*>(
@@ -570,13 +570,13 @@ Value ThrowableAddSuppressed(VMState& state, VObject* self, const Value* args, s
         uint16_t c = static_cast<uint16_t>(vs->chars()[i]);
         text.push_back(c < 128 ? static_cast<char>(c) : '?');
       }
-      __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "cause msg=%s",
+      __android_log_print(ANDROID_LOG_WARN, "NestVmCoroEx", "cause msg=%s",
                           text.c_str());
     }
     VObject* cause = reinterpret_cast<VObject*>(
         GetRefSlot(self, self->klass, "cause"));
     if (cause != nullptr && cause->klass != nullptr) {
-      __android_log_print(ANDROID_LOG_WARN, "DexVmCoroEx", "cause class=%s",
+      __android_log_print(ANDROID_LOG_WARN, "NestVmCoroEx", "cause class=%s",
                           cause->klass->descriptor.c_str());
     }
   }
@@ -698,7 +698,7 @@ bool ThrowablePrintBody(VMState& state, VObject* self, VObject* target,
   // 因果链（防 initCause 环）
   if (self == nullptr || self->klass == nullptr ||
       !state.heap->IsHeapPointer(self)) {
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmThrowable",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmThrowable",
                         "bad throwable self=%p", (void*)self);
     if (self == nullptr) return false;
   }
@@ -764,4 +764,4 @@ Value ThrowablePrintStackTraceWriter(VMState& state, VObject* self, const Value*
   return ThrowablePrintStackTraceStream(state, self, args, n, ok);
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

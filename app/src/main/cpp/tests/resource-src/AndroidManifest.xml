@@ -5,30 +5,30 @@
      PlainProbe（属性缺省 = false 投影断言）。声明序 Paths/Plain，install 序 =
      initOrder 降序 Paths(10)/Plain(0)。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.dexvm.rtest"
+    package="com.nestvm.rtest"
     android:versionCode="31001"
     android:versionName="3.1.0">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="com.dexvm.rtest.TEST_PERMISSION" />
+    <uses-permission android:name="com.nestvm.rtest.TEST_PERMISSION" />
     <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
     <uses-permission
         android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />
     <uses-permission
-        android:name="com.dexvm.other.SIGNATURE_PERMISSION" />
+        android:name="com.nestvm.other.SIGNATURE_PERMISSION" />
     <uses-permission
-        android:name="com.dexvm.samecert.SIGNATURE_PERMISSION" />
+        android:name="com.nestvm.samecert.SIGNATURE_PERMISSION" />
 
     <permission
-        android:name="com.dexvm.rtest.TEST_PERMISSION"
+        android:name="com.nestvm.rtest.TEST_PERMISSION"
         android:protectionLevel="signature" />
 
     <application android:name=".RTestApp">
         <provider
             android:name=".PathsProbeProvider"
-            android:authorities="com.dexvm.rtest.files"
+            android:authorities="com.nestvm.rtest.files"
             android:exported="false"
             android:initOrder="10"
             android:grantUriPermissions="true">
@@ -39,7 +39,7 @@
 
         <provider
             android:name=".PlainProbeProvider"
-            android:authorities="com.dexvm.rtest.plain"
+            android:authorities="com.nestvm.rtest.plain"
             android:initOrder="0" />
     </application>
 </manifest>

@@ -13,11 +13,11 @@
 
 namespace {
 
-using dexvm::nativevm::A64CallResult;
-using dexvm::nativevm::A64Cpu;
-using dexvm::nativevm::A64FaultKind;
-using dexvm::nativevm::A64ThreadContext;
-using dexvm::nativevm::GuestAddressSpace;
+using nestvm::nativevm::A64CallResult;
+using nestvm::nativevm::A64Cpu;
+using nestvm::nativevm::A64FaultKind;
+using nestvm::nativevm::A64ThreadContext;
+using nestvm::nativevm::GuestAddressSpace;
 
 bool Check(bool condition, const std::string& message) {
   if (!condition) {
@@ -3004,8 +3004,8 @@ bool TestLiteralAndDcZva(A64Cpu& cpu, GuestAddressSpace& memory,
 }  // namespace
 
 int main() {
-  using dexvm::nativevm::A64JitInstructionCount;
-  using dexvm::nativevm::SetA64JitEnabled;
+  using nestvm::nativevm::A64JitInstructionCount;
+  using nestvm::nativevm::SetA64JitEnabled;
   GuestAddressSpace memory;
   std::string error;
   void* code =

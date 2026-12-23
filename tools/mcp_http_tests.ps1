@@ -1,11 +1,14 @@
 param(
     [string]$Serial = "emulator-5554",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Apk = "",
     [switch]$ExerciseUi
 )
 
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 
 $forwardScript = Join-Path $PSScriptRoot "mcp_forward.ps1"
 & $forwardScript -Serial $Serial -Port $Port

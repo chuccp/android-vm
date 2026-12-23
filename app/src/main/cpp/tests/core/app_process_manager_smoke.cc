@@ -2,11 +2,24 @@
 #include <thread>
 
 #include "runtime_session/app_process_manager.h"
-#include "runtime_session/guest_window.h"
+#include "model/app_window.h"
+#include "runtime_session/window_runtime.h"
 #include "runtime_session/session_state.h"
 
+#include "core/thread_tls.h"
+#include "memory/heap.h"
+
+// 该 smoke 测试只编译 app_process_manager/session_state/window_runtime 三个源文件；
+// 这里提供进程统计与 TLS 所需的最小符号，避免把解释器/堆实现牵入独立测试。
+namespace nestvm::runtime {
+thread_local GuestHotTls g_guest_hot_tls = {};
+}
+namespace nestvm::mem {
+size_t Heap::bytes_allocated() const { return 0; }
+}
+
 int main() {
-  using namespace dexvm::session;
+  using namespace nestvm::session;
   auto& manager = AppProcessManager::Instance();
   const int32_t a = manager.Create("/data/runtime.dex", "/data/app-a.apk");
   const int32_t b = manager.Create("/data/runtime.dex", "/data/app-b.apk");
@@ -39,16 +52,16 @@ int main() {
   bool contexts_isolated = true;
   std::thread first([&] {
     BindCurrentAppProcess(process_a);
-    SetGuestWindowSize(600, 900);
+    SetAppWindowSize(600, 900);
     contexts_isolated &= &CurrentSessionState() == &process_a->session;
-    contexts_isolated &= CurrentGuestWindowSize().width == 600;
+    contexts_isolated &= CurrentAppWindowSize().width == 600;
     BindCurrentAppProcess(nullptr);
   });
   std::thread second([&] {
     BindCurrentAppProcess(process_b);
-    SetGuestWindowSize(800, 600);
+    SetAppWindowSize(800, 600);
     contexts_isolated &= &CurrentSessionState() == &process_b->session;
-    contexts_isolated &= CurrentGuestWindowSize().height == 600;
+    contexts_isolated &= CurrentAppWindowSize().height == 600;
     BindCurrentAppProcess(nullptr);
   });
   first.join();

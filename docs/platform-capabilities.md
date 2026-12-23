@@ -95,14 +95,14 @@ Guest API 负责：
 ### 4.2 Framework Semantics
 
 ```text
-app/src/main/cpp/core/framework_net.cc
-app/src/main/cpp/core/framework_sensor.cc
-app/src/main/cpp/core/framework_location.*（目标）
-app/src/main/cpp/core/framework_bluetooth.*（目标）
-app/src/main/cpp/core/framework_telephony.*（目标）
-app/src/main/cpp/core/framework_media.cc
-app/src/main/cpp/core/framework_content_storage.cc
-app/src/main/cpp/core/framework_os.cc
+app/src/main/cpp/framework/intrinsics/framework_net.cc
+app/src/main/cpp/framework/intrinsics/framework_sensor.cc
+app/src/main/cpp/framework/intrinsics/framework_location.*（目标）
+app/src/main/cpp/framework/intrinsics/framework_bluetooth.*（目标）
+app/src/main/cpp/framework/intrinsics/framework_telephony.*（目标）
+app/src/main/cpp/framework/intrinsics/framework_media.cc
+app/src/main/cpp/framework/intrinsics/framework_content_storage.cc
+app/src/main/cpp/framework/intrinsics/framework_os.cc
 ```
 
 Framework 层负责：
@@ -116,7 +116,7 @@ Framework 层负责：
 ### 4.3 Host Platform Services
 
 ```text
-app/src/main/java/com/dexvm/host/platform/
+app/src/main/java/com/nestvm/host/platform/
   TlsBridge.java
   SensorBridge.java
   BluetoothBridge.java（目标）

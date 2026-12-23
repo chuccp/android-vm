@@ -10,7 +10,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 namespace {
 
 struct PathRequest {
@@ -298,4 +298,4 @@ void HostSkiaPathComplete(uint64_t id, const std::vector<uint8_t>& response) {
   g_cv.notify_all();
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

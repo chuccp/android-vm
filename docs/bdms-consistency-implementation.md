@@ -4,7 +4,7 @@
 > 最近更新：2026-12-16  
 > 测试 App：`/Users/cao/Documents/GitHub/NestSpace/testapp`  
 > 直装入口：`com.coke.testapp/.HookProbeActivity --ez integrity_probe true`  
-> 相关文档：[Guest 运行时实施文档](guest-runtime-implementation.md)、[平台能力说明](platform-capabilities.md)
+> 相关文档：[Guest 运行时实施文档](runtime-implementation.md)、[平台能力说明](platform-capabilities.md)
 
 ## 0. 目标与验收口径
 
@@ -29,7 +29,7 @@ $ADB -s emulator-5554 shell cat \
 # VM 版本：构建 -> 安装 host APK -> MCP 启动 testapp -> dump_ui -> tap_ui(BDMS) -> 读取报告
 $ADB install -r app/build/outputs/apk/debug/app-debug.apk
 $ADB shell am force-stop com.dexvm.host
-$ADB shell am start -n com.dexvm.host/.ui.MainActivity
+$ADB shell am start -n com.dexvm.host/com.nestvm.host.ui.MainActivity
 $ADB forward tcp:18765 tcp:18765
 # MCP: launch_app {"package":"com.coke.testapp","wait_for_ui":true,"timeout_ms":60000}
 # MCP: dump_ui 找到文本“运行 BDMS 风格完整性检测”的 object_id -> tap_ui
@@ -70,7 +70,7 @@ $ADB shell cat \
    - guest `.so` 加载时把 `NativeRuntime` 模块 `guest_path` 设为 `/data/app/<pkg>/lib/arm64/<name>`，`dl_iterate_phdr`/`dladdr`/maps 输出一致；target ELF build-id 模块恢复。
    - native VFS 映射 `/data/app/<pkg>/base.apk` → 宿主真实 APK 只读，支持 APK fd/readlink；`dl_iterate_phdr` 目标模块路径不含宿主目录。
 5. **PackageManager / APK / ClassLoader / ContentProvider**
-   - `builtins_random_access.cc` 所有 open/stat/truncate/unlink 经 `GuestPathToHost`，修复 RandomAccessFile/ZipFile 读取虚拟 APK 路径失败。
+   - `builtins_random_access.cc` 所有 open/stat/truncate/unlink 经 `VmPathToHost`，修复 RandomAccessFile/ZipFile 读取虚拟 APK 路径失败。
    - PackageManager 新增 `getLaunchIntentForPackage`、`getInstallSourceInfo`（initiating=`com.android.shell`）、`getPackageArchiveInfo`；APK 归档返回与已安装包一致的 PackageInfo/digest/metadata。
    - `Os.stat` / `Os.getxattr` 对 `/data/app/.../*.apk` 投影 `uid/gid=1000`、mode=`0100644`、SELinux=`u:object_r:apk_data_file:s0`。
    - 新增 core builtin `Ljava/lang/BootClassLoader;`；`ClassLoader.getParent()` 为 boot loader 懒建并 Pin 稳定对象，worker `PathClassLoader -> BootClassLoader` 父链成立。
@@ -105,11 +105,11 @@ $ADB shell cat \
 
 ## 3. 主要代码落点
 
-- GC/上下文：`diagnostics/device_exam/device_exam.cc`、`framework/lifecycle_driver.cc`、`core/framework_content_storage.cc`
-- Build/系统属性：`core/framework_builtins.cc`、`core/builtins_system.cc`、`core/framework_os.cc`、`nativevm/syscall_dispatch.cc`、`nativevm/external_call_io.cc`、`nativevm/external_call_system.cc`
+- GC/上下文：`diagnostics/device_exam/device_exam.cc`、`framework/lifecycle_driver.cc`、`framework/intrinsics/framework_content_storage.cc`
+- Build/系统属性：`framework/intrinsics/framework_builtins.cc`、`core/builtins_system.cc`、`framework/intrinsics/framework_os.cc`、`nativevm/syscall_dispatch.cc`、`nativevm/external_call_io.cc`、`nativevm/external_call_system.cc`
 - proc/native VFS：`core/builtins_io.cc`、`nativevm/process_fs.cc`、`nativevm/syscall_vfs.cc`、`nativevm/syscall_io.cc`、`nativevm/external_call_io.cc`
 - native 进程/模块：`nativevm/external_call_process.cc`、`nativevm/external_call_memory_io.cc`、`native_binding/native_manager.cc`、`nativevm/native_runtime.cc`、`nativevm/syscall_runtime.h`
-- APK/PackageManager/ClassLoader：`core/builtins_random_access.cc`、`core/builtins.cc`、`core/builtin_classes.def`、`core/builtins_classloader.cc`、`core/framework_builtins.cc`
+- APK/PackageManager/ClassLoader：`core/builtins_random_access.cc`、`core/builtins.cc`、`core/builtin_classes.def`、`core/builtins_classloader.cc`、`framework/intrinsics/framework_builtins.cc`
 - runtime-lib：`android/provider/Settings.java`、`android/content/pm/{PackageInfo,Signature,SigningInfo,ServiceInfo}.java`、`android/app/{ActivityManager,ActivityThread}.java`、`android/os/SystemProperties.java`、`android/webkit/WebView.java`、`java/lang/{ProcessBuilder,VmProcess}.java`、`java/security/KeyStore.java`、`runtime-lib/build.gradle.kts`
 
 ## 4. 回归验收

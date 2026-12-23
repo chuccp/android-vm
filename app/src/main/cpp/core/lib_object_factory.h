@@ -6,7 +6,7 @@
 
 #include "core/vm_types.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct VMState;
 
@@ -22,4 +22,4 @@ VObject* NewLibObject(VMState& state, const char* descriptor,
 VObject* NewDirectByteBufferObject(VMState& state, int64_t address,
                                    int32_t capacity, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

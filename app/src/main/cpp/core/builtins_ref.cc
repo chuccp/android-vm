@@ -48,7 +48,7 @@
 #include "core/builtins_api/common.h"
 #include "core/builtins_api/ref.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- java.lang.ref 链（ThreadLocalMap.Entry extends WeakReference）----
@@ -109,4 +109,4 @@ Value RefQueuePoll(VMState& state, VObject* self, const Value* args, size_t n, b
   return Value{};  // null
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -57,12 +57,12 @@ final class RuntimePlatformProbe {
                 throw new AssertionError("integer system property");
             }
             String fallback = (String) getWithDefault.invoke(
-                    null, "dexvm.missing.system.property", "fallback");
+                    null, "nestvm.missing.system.property", "fallback");
             if (!"fallback".equals(fallback)) {
                 throw new AssertionError("default system property");
             }
             if (!Boolean.TRUE.equals(getBoolean.invoke(
-                    null, "dexvm.missing.system.property", true))) {
+                    null, "nestvm.missing.system.property", true))) {
                 throw new AssertionError("boolean system property default");
             }
         });

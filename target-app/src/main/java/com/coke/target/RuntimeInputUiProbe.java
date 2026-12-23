@@ -71,7 +71,7 @@ final class RuntimeInputUiProbe {
                     && hostAppliedCount(5) > beforeHide);
         });
         RuntimeCompletionProbe.check("ui.webview_lifecycle", () -> {
-            WebView.setDataDirectorySuffix("dexvm-runtime-probe");
+            WebView.setDataDirectorySuffix("nestvm-runtime-probe");
             WebView webView = new WebView(context);
             webView.loadUrl("https://example.invalid/runtime-probe");
             if (!"https://example.invalid/runtime-probe".equals(webView.getUrl())) {

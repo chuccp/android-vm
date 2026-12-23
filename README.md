@@ -1,6 +1,6 @@
-# DexVM
+# nestVM
 
-DexVM 是一个运行在 Android 应用进程内的 Guest APK 运行时。它不把 Guest APK
+NestVM 是一个运行在 Android 应用进程内的 Guest APK 运行时。它不把 Guest APK
 交给宿主 ART 直接执行，而是自行提供 DEX 解释执行、对象与 GC、JNI、Guest
 Native、Android Framework 语义和 UI 场景桥接。
 
@@ -28,7 +28,7 @@ Guest APK
 - Application、Provider 和 launcher Activity 生命周期。
 - Guest ELF 加载、AArch64 执行器、JNIEnv/JavaVM、pthread、TLS、signal 与常用
   syscall。
-- GuestTask、多 Carrier、work stealing、阻塞 native handoff 和 GC safepoint。
+- 一个 Guest Java 线程对应一个宿主 OS 线程，支持阻塞 native handoff、JNI attach 与 GC safepoint。
 - Guest View 遍历、measure/layout/draw、Scene 全量帧和增量 patch。
 - 点击、长按、文本、IME、滚动、抽屉、选择器、Surface 和平台控件回灌。
 - TCP/UDP/DNS/TLS、NetworkInterface、Connectivity 和 Wi-Fi 状态投影。
@@ -43,22 +43,22 @@ Guest APK
 ## 架构概览
 
 ```text
-com.dexvm.host
+com.nestvm.host
   MainActivity / HostShell
   ApkCatalog
-  GuestSurfaceHost / GuestSceneView
+  SurfaceHost / SceneView
   Host platform bridges
   MCP control plane
           |
           | NativeBridge + JNI
           v
-libdexvm.so
+libnestvm.so
   AppProcessManager / SessionState
     |
     +-- DEX VM
     |     DexFile / ClassLinker / Interpreter
     |     Object Model / Heap / GC
-    |     GuestTask / Carrier Scheduler
+    |     Guest OS thread / Looper
     |
     +-- Guest Native
     |     ELF / Address Space / A64 CPU
@@ -78,21 +78,20 @@ libdexvm.so
 
 | 路径 | 内容 |
 | --- | --- |
-| `app/` | Android 宿主、MCP、UI、平台桥和 `libdexvm.so` 源码 |
+| `app/` | Android 宿主、MCP、UI、平台桥和 `libnestvm.so` 源码 |
 | `runtime-lib/` | Guest Java/Android 基础 API，构建为 `android-base.apk` |
 | `target-app/` | 带 AndroidX、三方库和 Native fixture 的目标测试 APK |
 | `app/src/main/cpp/dex/` | DEX 文件、指令和 MUTF-8 |
 | `app/src/main/cpp/core/` | 对象、类加载、解释器、内建类和 Framework 语义 |
-| `app/src/main/cpp/coroutine/` | GuestTask、fiber、Carrier 与调度器 |
 | `app/src/main/cpp/nativevm/` | Guest ELF、A64 CPU、syscall、线程和 TLS |
-| `app/src/main/cpp/guest_jni/` | Guest JNIEnv、JavaVM、handle 和反射 |
+| `app/src/main/cpp/vm_jni/` | Guest JNIEnv、JavaVM、handle 和反射 |
 | `app/src/main/cpp/bridge/` | ViewSnapshot、输入桥与 Scene 编解码 |
 | `app/src/main/cpp/runtime_session/` | App 进程、窗口、会话和展示状态 |
 | `tools/` | 构建、边界检查、设备测试和诊断脚本 |
 | `docs/framework.md` | 当前实现的详细框架说明 |
 | `docs/ui-architecture.md` | UI 最终架构规范、组件边界和兼容性验收要求 |
 | `docs/platform-capabilities.md` | 网络、蓝牙、传感器、GPS 和系统能力规范 |
-| `docs/guest-runtime-implementation.md` | Guest 运行时实施文档：去协程化、OS 线程与当前已知缺口 |
+| `docs/runtime-implementation.md` | Guest 运行时实施文档：去协程化、OS 线程与当前已知缺口 |
 
 顶层 `multi-app-a/`、`multi-app-b/` 当前没有加入根
 `settings.gradle.kts`，不属于默认 Gradle 构建图。
@@ -136,11 +135,11 @@ Linux/macOS：
 adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 ```
 
-默认应用 ID 为 `com.dexvm.host`，桌面名称是 `DexVM Host`。
+默认应用 ID 为 `com.nestvm.host`，桌面名称是 `NestVM Host`。
 
 ## 运行 Guest APK
 
-1. 启动 `DexVM Host`。
+1. 启动 `NestVM Host`。
 2. 点击桌面中的 `+`，通过系统文件选择器导入 APK。
 3. 导入完成后点击应用图标。
 4. 启动阶段显示 VM 进度日志；首帧就绪后切换到 Guest Scene。
@@ -216,10 +215,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 - `gc_tests.sh`、`gc_auto_tests.sh`：GC 回归。
 - `jni_full_tests.sh`、`jni_deep_tests.sh`：JNI ABI 与功能。
 - `nativevm_tests.sh`：ELF、A64、线程、syscall 和 signal。
-- `coroutine_tests.sh`、`thread_wait_tests.sh`：调度与并发。
+- `thread_wait_tests.sh`：OS 线程与等待原语回归。
 - `lifecycle_tests.sh`、`scene_protocol_tests.sh`：生命周期与 Scene 协议。
-- `render_tests.sh` 保留为兼容入口，转调 Scene host 验收；`ui_bridge_tests.sh` 已明确退役（旧 `runtime-libs`/`runtime.dex` 与真实 View 物化假设已移除）。
-- `scene_runtime_tests.sh`：SCN1 v11 Java 编解码、模型与 SceneStore 自测。
+- `render_tests.sh` 保留为兼容入口，转调 Scene host 验收。
+- `scene_runtime_tests.sh`：SCN1 v12 Java 编解码、模型与 SceneStore 自测。
 - `scene_runtime_tests.ps1`、`scene_accessibility_tests.ps1`、`scene_overscroll_test.ps1`、`scene_plugin_tests.ps1`、`scene_picker_tests.ps1`、`scene_performance_tests.ps1`、`scene_stability_tests.ps1`：Scene 设备端运行态、无障碍、滚动权威、插件定位、选择器输入、性能与会话稳定性验收（需要 PowerShell）。
 - `choreographer_tests.ps1`：Guest Choreographer 帧回调、取消、延迟和 `View.postOnAnimation` 设备验收（需要 PowerShell）。
 - `window_identity_tests.ps1`：Activity/Dialog 窗口身份、processId/windowId/contentKind 和窗口切换清理的设备验收（需要 PowerShell）。
@@ -246,15 +245,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 ## 进一步阅读
 
 - [当前框架说明](docs/framework.md)
-- [Guest Native 运行时](docs/guest-native-runtime.md)
-- [Guest 运行时实施文档（去协程化与已知缺口）](docs/guest-runtime-implementation.md)
+- [Guest Native 运行时](docs/native-runtime.md)
+- [Guest 运行时实施文档（去协程化与已知缺口）](docs/runtime-implementation.md)
 - [UI 架构规范（最终版）](docs/ui-architecture.md)
 - [平台能力框架](docs/platform-capabilities.md)
-- [Native 接口](app/src/main/java/com/dexvm/host/NativeBridge.java)
-- [宿主入口](app/src/main/java/com/dexvm/host/ui/MainActivity.java)
+- [Native 接口](app/src/main/java/com/nestvm/host/NativeBridge.java)
+- [宿主入口](app/src/main/java/com/nestvm/host/ui/MainActivity.java)
 - [VM 初始化与生命周期](app/src/main/cpp/contract/host_jni/runtime_contract.cpp)
 - [多 App 与 SessionState](app/src/main/cpp/runtime_session/app_process_manager.h)
 - [DEX 解释器](app/src/main/cpp/core/interpreter.cc)
-- [协程调度器](app/src/main/cpp/coroutine/scheduler.h)
 - [Scene 协议](app/src/main/cpp/bridge/scene_protocol.h)
-- [MCP 工具目录](app/src/main/java/com/dexvm/host/mcp/McpToolCatalog.java)
+- [MCP 工具目录](app/src/main/java/com/nestvm/host/mcp/McpToolCatalog.java)

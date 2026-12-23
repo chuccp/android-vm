@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 void AssertBuiltinRegistration(const std::vector<VClass*>& all, const std::vector<std::string>& manifest, const char* registrar);
 void BindWellKnownNatives(VClass* klass);
@@ -23,4 +23,4 @@ std::vector<std::string> SplitPathList(const std::string& s);
 void UpgradeBareOomIfExhausted(VMState& state);
 bool VerifyBuiltinClassSet(const std::vector<std::string>& registered, const std::vector<std::string>& manifest, std::string* error);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

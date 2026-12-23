@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 设备运行垫片（由 tools/dexvm_cxx_device.sh 生成的垫片调用）：
+# 设备运行垫片（由 tools/nestvm_cxx_device.sh 生成的垫片调用）：
 # 推送二进制与输入 → adb shell 执行 → 回传退出码与输出文件。
 #
 # 参数：<realbin> <repo> [原脚本传给 harness 的参数...]
@@ -11,23 +11,23 @@ realbin="$1"
 repo="$2"
 shift 2
 
-DEXVM_REPO="$repo"
-DEXVM_DEV_NO_BUILD=1
+NESTVM_REPO="$repo"
+NESTVM_DEV_NO_BUILD=1
 . "$repo/tools/device_env.sh"
 
 binname="$(basename "$realbin")"
 suite="${binname%.devbin}"
-devdir="$DEXVM_DEV_DIR/$suite"
+devdir="$NESTVM_DEV_DIR/$suite"
 
 push_one() {
   local err
-  err="$(dexvm_adb push "$(dexvm_native_path "$1")" "$2" 2>&1)" || {
+  err="$(nestvm_adb push "$(nestvm_native_path "$1")" "$2" 2>&1)" || {
     printf '%s\n' "$err" >&2
     return 1
   }
 }
 
-dexvm_adb shell "mkdir -p $devdir/out" >/dev/null 2>&1
+nestvm_adb shell "mkdir -p $devdir/out" >/dev/null 2>&1
 
 devargs=()
 outs=()
@@ -57,8 +57,8 @@ envfile="$realbin.env"
 if [ -f "$envfile" ]; then
   while IFS= read -r line; do
     case "$line" in
-      DEXVM_DEV_PUSH=*)
-        rt="${line#DEXVM_DEV_PUSH=}"
+      NESTVM_DEV_PUSH=*)
+        rt="${line#NESTVM_DEV_PUSH=}"
         rb="$(basename "$rt")"
         push_one "$rt" "$devdir/$rb" || true
         ldpath="$devdir"
@@ -68,26 +68,26 @@ if [ -f "$envfile" ]; then
 fi
 
 push_one "$realbin" "$devdir/$binname" || { echo "device_run: push binary failed" >&2; exit 1; }
-dexvm_adb shell "chmod 755 $devdir/$binname" >/dev/null 2>&1
+nestvm_adb shell "chmod 755 $devdir/$binname" >/dev/null 2>&1
 
 cmd="cd $devdir"
 if [ -n "$ldpath" ]; then cmd="$cmd && LD_LIBRARY_PATH=$ldpath"; fi
 cmd="$cmd && ./$binname"
 for a in "${devargs[@]}"; do cmd="$cmd $a"; done
-cmd="$cmd; echo __DEXVM_EXIT__=\$?"
+cmd="$cmd; echo __NESTVM_EXIT__=\$?"
 
-out="$(dexvm_adb shell "$cmd" 2>&1 | tr -d '\r')"
+out="$(nestvm_adb shell "$cmd" 2>&1 | tr -d '\r')"
 printf '%s\n' "$out"
 
 code=1
 case "$out" in
-  *__DEXVM_EXIT__=0*) code=0 ;;
+  *__NESTVM_EXIT__=0*) code=0 ;;
 esac
 
 if [ ${#outs[@]} -gt 0 ]; then
   for o in "${outs[@]}"; do
     b="$(basename "$o")"
-    dexvm_adb pull "$devdir/out/$b" "$(dexvm_native_path "$o")" >/dev/null 2>&1 || true
+    nestvm_adb pull "$devdir/out/$b" "$(nestvm_native_path "$o")" >/dev/null 2>&1 || true
   done
 fi
 

@@ -23,6 +23,13 @@ public class TypedArray {
         this.mLength = length;
     }
 
+    /** 资源属性集面：TYPE_STRING 槽的数据是 mStrings 下标。 */
+    public TypedArray(Resources resources, int[] rsrcs, int[] data, int length,
+                      String[] strings) {
+        this(resources, rsrcs, data, length);
+        this.mStrings = strings;
+    }
+
     private int[] mIndexMap;
 
     private int[] indexMap() {
@@ -115,8 +122,8 @@ public class TypedArray {
     }
 
     public int getDimensionPixelSize(int index, int defValue) {
-        int v = getInt(index, defValue);
-        return v == 0 ? defValue : v;
+        if (!hasValue(index)) return defValue;
+        return getInt(index, defValue);
     }
 
     public int getLayoutDimension(int index, int defValue) {

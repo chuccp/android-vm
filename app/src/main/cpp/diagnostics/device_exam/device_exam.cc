@@ -1,6 +1,8 @@
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "core/thread_runtime.h"
 #include "diagnostics/device_exam/device_exam_api.h"
+#include "core/session_hooks.h"
+#include "framework/intrinsics/framework_service_resolver.h"
 
 #include <dlfcn.h>
 #include <setjmp.h>
@@ -37,8 +39,9 @@
 #endif
 
 #include "bridge/bridge.h"
-#include "bridge/ui_bridge_input.h"
+#include "framework/input/ui_bridge_input.h"
 #include "bridge/ui_bridge_protocol.h"
+#include "framework/view_snapshot.h"
 #include "core/boot_network.h"
 #include "core/builtins.h"
 #include "core/session_data.h"
@@ -57,10 +60,10 @@
 #include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
 #include "core/execution_context.h"
-#include "core/framework_builtins.h"
-#include "core/ui_host_bridge.h"
-#include "core/framework_api/misc.h"
-#include "core/framework_dialog.h"
+#include "framework/intrinsics/framework_builtins.h"
+#include "hostbridge/ui_host_bridge.h"
+#include "framework/intrinsics/framework_api/misc.h"
+#include "framework/intrinsics/framework_dialog.h"
 #include "core/gc.h"
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
@@ -70,43 +73,43 @@
 #include "framework/render.h"
 #include "framework/view_root_runtime.h"
 #include "framework/ui_dispatcher.h"
-#include "guest_jni/jni_env.h"
+#include "vm_jni/jni_env.h"
 #include "memory/heap.h"
 #include "classpath/loader_registry.h"
 #include "apk_resources/session.h"
 #include "native_binding/native_manager.h"
 #include "nativevm/elf_image.h"
 #include "runtime_session/presentation_state.h"
-#include "runtime_session/guest_session.h"
+#include "runtime_session/session.h"
 #include "runtime_session/app_process_manager.h"
 #include "runtime_session/session_state.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 void DispatchViewTreeGlobalLayout(VMState& state, VObject* root);
 bool DispatchViewTreePreDraw(VMState& state, VObject* root);
 bool TakeGuestLayoutRequest(VMState& state);
 bool GuestLayoutRequestPending(VMState& state);
 bool TakeGuestDrawRequest(VMState& state);
 bool GuestDrawRequestPending(VMState& state);
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-namespace dexvm::diagnostics {
+namespace nestvm::diagnostics {
 
-namespace dexvm = ::dexvm;
+namespace nestvm = ::nestvm;
 
 // 诊断：每 2s 采样一次各 guest 线程当前解释执行的方法栈，输出
-// DexVmGuestStack。用于定位某 guest 线程长时间 100% CPU / 界面冻结时
+// NestVmGuestStack。用于定位某 guest 线程长时间 100% CPU / 界面冻结时
 // 卡在哪段 guest 代码（无需停线程，读取解释器维护的无锁方法栈快照）。
 namespace {
-void GuestStackSampleOne(dexvm::runtime::ExecutionContext* ctx, void* arg) {
+void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
   if (ctx == nullptr) return;
   if (ctx->interpreter_depth.load(std::memory_order_relaxed) <= 0) return;
   const bool blocked = false;
   uint32_t raw_depth = ctx->sample_depth.load(std::memory_order_acquire);
   if (raw_depth < 20) return;
   uint32_t sd = raw_depth;
-  if (sd > dexvm::runtime::ExecutionContext::kSampleStackMax) {
-    sd = dexvm::runtime::ExecutionContext::kSampleStackMax;
+  if (sd > nestvm::runtime::ExecutionContext::kSampleStackMax) {
+    sd = nestvm::runtime::ExecutionContext::kSampleStackMax;
   }
   if (sd == 0) return;
   int* printed = static_cast<int*>(arg);
@@ -115,7 +118,7 @@ void GuestStackSampleOne(dexvm::runtime::ExecutionContext* ctx, void* arg) {
   std::string line;
   const int kShow = 26;
   for (int i = 0; i < kShow && i < static_cast<int>(sd); ++i) {
-    const dexvm::runtime::VMethod* m =
+    const nestvm::runtime::VMethod* m =
         ctx->sample_methods[sd - 1 - i].load(std::memory_order_relaxed);
     if (m == nullptr) continue;
     if (!line.empty()) line += "<-";
@@ -123,7 +126,7 @@ void GuestStackSampleOne(dexvm::runtime::ExecutionContext* ctx, void* arg) {
     line += ".";
     line += m->name;
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmGuestStack",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmGuestStack",
                       "host_tid=%d ctx=%p depth=%u%s %s",
                       ctx->host_tid.load(std::memory_order_relaxed),
                       static_cast<void*>(ctx), raw_depth, blocked ? " BLOCKED" : "",
@@ -133,7 +136,7 @@ void GuestStackSamplerLoop() {
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
     int printed = 0;
-    dexvm::runtime::ForEachExecutionContext(GuestStackSampleOne, &printed);
+    nestvm::runtime::ForEachExecutionContext(GuestStackSampleOne, &printed);
   }
 }
 void StartGuestStackSampler() {
@@ -141,22 +144,22 @@ void StartGuestStackSampler() {
   std::call_once(once, [] {
 #if defined(__ANDROID__)
     char value[PROP_VALUE_MAX] = {};
-    if (__system_property_get("debug.dexvm.stacksample", value) <= 0 ||
+    if (__system_property_get("debug.nestvm.stacksample", value) <= 0 ||
         std::strcmp(value, "1") != 0) {
       return;  // 诊断采样默认关闭：采样开关关闭时解释器完全跳过栈采样原子写
     }
 #endif
-    dexvm::runtime::g_guest_stack_sampler_on.store(true, std::memory_order_release);
+    nestvm::runtime::g_guest_stack_sampler_on.store(true, std::memory_order_release);
     std::thread(GuestStackSamplerLoop).detach();
   });
 }
 }  // namespace
 
-using LifecycleGuestRun = dexvm::session::GuestSessionRun;
-using StartingWindowInfo = dexvm::session::StartingWindowState;
+using LifecycleGuestRun = nestvm::session::SessionRun;
+using StartingWindowInfo = nestvm::session::StartingWindowState;
 
-auto& g_session_state = dexvm::session::CurrentSessionState();
-#define g_session_state dexvm::session::CurrentSessionState()
+auto& g_session_state = nestvm::session::CurrentSessionState();
+#define g_session_state nestvm::session::CurrentSessionState()
 
 bool DeviceLibraryLoader(const std::string& name, std::string* error);
 
@@ -170,11 +173,11 @@ void ProgressClear() {
 
 uint32_t AllocateGuestChildPid(void*) {
   return static_cast<uint32_t>(
-      dexvm::session::AppProcessManager::Instance().AllocateChildPid());
+      nestvm::session::AppProcessManager::Instance().AllocateChildPid());
 }
 
 bool SessionWakePred(void* state) {
-  return dexvm::session::SessionWakePredicate(state);
+  return nestvm::session::SessionWakePredicate(state);
 }
 
 // =====================================================================
@@ -402,10 +405,10 @@ struct LibLoadRecord {
 };
 
 struct ExamDeviceContext {
-  dexvm::jni::JavaVMExt* vm = nullptr;
-  dexvm::jni::JNIEnvExt* env = nullptr;
-  dexvm::runtime::VMState* state = nullptr;
-  dexvm::runtime::VObject* app_loader = nullptr;
+  nestvm::jni::JavaVMExt* vm = nullptr;
+  nestvm::jni::JNIEnvExt* env = nullptr;
+  nestvm::runtime::VMState* state = nullptr;
+  nestvm::runtime::VObject* app_loader = nullptr;
   ApkSoIndex so_index;
   std::string native_lib_dir;
   std::vector<LibLoadRecord> log;
@@ -413,12 +416,12 @@ struct ExamDeviceContext {
   std::vector<std::string> jni_trace;
   size_t jni_trace_calls = 0;  // 总笔数（环形队列丢尾前的全部调用计数）
   // VM 语义面补全单例（ContextImpl/PackageManager/PackageInfo/ApplicationInfo）
-  dexvm::runtime::VObject* system_context = nullptr;
-  dexvm::runtime::VObject* package_manager = nullptr;
-  dexvm::runtime::VObject* package_info = nullptr;
-  dexvm::runtime::VObject* application_info = nullptr;
-  dexvm::runtime::VObject* package_name_str = nullptr;
-  dexvm::runtime::VObject* external_storage = nullptr;  // java.io.File("/storage/emulated/0")
+  nestvm::runtime::VObject* system_context = nullptr;
+  nestvm::runtime::VObject* package_manager = nullptr;
+  nestvm::runtime::VObject* package_info = nullptr;
+  nestvm::runtime::VObject* application_info = nullptr;
+  nestvm::runtime::VObject* package_name_str = nullptr;
+  nestvm::runtime::VObject* external_storage = nullptr;  // java.io.File("/storage/emulated/0")
   std::string launch_activity;
   std::mutex native_deps_mutex;
   std::set<std::string> native_deps_checked;
@@ -430,18 +433,18 @@ struct ExamDeviceContext {
 // vmstate 反查，兼容一个进程内多个会话并存。
 thread_local ExamDeviceContext* g_exam = nullptr;
 std::mutex g_exam_context_mu;
-std::unordered_map<dexvm::runtime::VMState*, ExamDeviceContext*> g_exam_by_state;
+std::unordered_map<nestvm::runtime::VMState*, ExamDeviceContext*> g_exam_by_state;
 
 ExamDeviceContext* CurrentExam() {
   if (g_exam != nullptr) return g_exam;
-  dexvm::jni::JNIEnvExt* env = dexvm::jni::CurrentThreadJNIEnv();
+  nestvm::jni::JNIEnvExt* env = nestvm::jni::CurrentThreadJNIEnv();
   if (env == nullptr || env->vmstate == nullptr) return nullptr;
   std::lock_guard<std::mutex> lock(g_exam_context_mu);
   auto it = g_exam_by_state.find(env->vmstate);
   return it == g_exam_by_state.end() ? nullptr : it->second;
 }
 
-uint64_t DeviceNamedMemoryMapper(dexvm::runtime::VMState& state,
+uint64_t DeviceNamedMemoryMapper(nestvm::runtime::VMState& state,
                                  const char* name, const void* data,
                                  size_t size) {
   (void)state;
@@ -456,11 +459,11 @@ uint64_t DeviceNamedMemoryMapper(dexvm::runtime::VMState& state,
 // AOSP ART 语义：APK 中的每个 classes*.dex 在 guest 地址空间以其入口名
 // 建立可读映射（apk@classes.dex / apk@classes2.dex …），使进程 /proc/self/maps
 // 与 ART 实际映射一致；加载器按名称/oat 定位已装载 dex 时可见。
-void MapAppDexRegions(dexvm::runtime::VMState& state,
+void MapAppDexRegions(nestvm::runtime::VMState& state,
                       const std::string& apk_path) {
-  if (dexvm::runtime::GetNamedMemoryMapper() == nullptr) return;
+  if (nestvm::runtime::GetNamedMemoryMapper() == nullptr) return;
   std::string open_err;
-  auto session = dexvm::apk::Session::Open(apk_path, &open_err);
+  auto session = nestvm::apk::Session::Open(apk_path, &open_err);
   if (session == nullptr) {
     ProgressAppend("dex mem map: open fail " + open_err);
     return;
@@ -562,8 +565,8 @@ const char* JNICALL T_GetStringUTFChars(JNIEnv* env, jstring s, jboolean* is_cop
   if (r != nullptr) {
     preview = std::string(r, strnlen(r, 120));
   } else if (s != nullptr) {
-    preview = static_cast<dexvm::runtime::VString*>(
-                  reinterpret_cast<dexvm::runtime::ObjHeader*>(s))
+    preview = static_cast<nestvm::runtime::VString*>(
+                  reinterpret_cast<nestvm::runtime::ObjHeader*>(s))
                   ->ToModifiedUtf8();
     if (preview.size() > 120) preview = preview.substr(0, 120);
     preview = "\"" + preview + "\" -> NULL";
@@ -624,7 +627,7 @@ void JNICALL T_CallVoidMethodV(JNIEnv* env, jobject o, jmethodID m, va_list ap) 
 }
 
 // 挂接诊断面（InitJNIEnvExt 之后调用一次；拷表换槽，原表转发）
-void InstallJniTrace(dexvm::jni::JNIEnvExt* env) {
+void InstallJniTrace(nestvm::jni::JNIEnvExt* env) {
   if (env == nullptr || env->functions == nullptr || g_orig_table != nullptr) return;
   g_orig_table = env->functions;
   g_trace_table = *g_orig_table;
@@ -677,15 +680,15 @@ volatile unsigned long long g_crash_fparea[2] = {};
 
 // nativevm 的 JIT 故障转交入口：故障落在 JIT 生成的代码里时必须先交回 nativevm，
 // 它才知道怎么还原成 guest 侧 fault 并正确回滚（active_jit_meta / FPCR）。
-extern "C" int DexVmTryHandleJitFault(int signal_number, siginfo_t* info,
+extern "C" int NestVmTryHandleJitFault(int signal_number, siginfo_t* info,
                                       void* raw_context);
-extern "C" void DexVmJitFaultTrace(const char* text);
-extern "C" int DexVmOwnsSignalHandler(int signal_number);
+extern "C" void NestVmJitFaultTrace(const char* text);
+extern "C" int NestVmOwnsSignalHandler(int signal_number);
 
 extern "C" void ExamCrashHandler(int sig, siginfo_t* si, void* uc) {
-  DexVmJitFaultTrace("ExamCrashHandler\n");
+  NestVmJitFaultTrace("ExamCrashHandler\n");
   // 护栏抢在 nativevm 之前接管会让 guest 的空指针调用升级成宿主进程崩溃。
-  if (DexVmTryHandleJitFault(sig, si, uc) != 0) return;
+  if (NestVmTryHandleJitFault(sig, si, uc) != 0) return;
   if (!g_crash_guard_armed || g_crash_depth <= 0) {
     // 本线程护栏未武装（含「故障来自其它 guest 线程」）：转交安装前的处理器。
     // 这里回 SIG_DFL 会永久顶掉 nativevm 的 JIT 故障处理器，宿主进程直接死。
@@ -815,7 +818,7 @@ std::string HexAddr(unsigned long long v) {
 
 // 崩溃诊断串（siglongjmp 后调用）："SEGV_ACCERR @ 0x…（sig/si_code/pc/sp/fp 位型
 // + 栈顶摘要 + fp 形参溢出槽——被扫区间 base/bytes 归因）"
-extern "C" uint64_t DexVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_insn);
+extern "C" uint64_t NestVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_insn);
 std::string CrashDetailString() {
   int sig = g_crash_sig;
   int code = g_crash_si_code;
@@ -828,7 +831,7 @@ std::string CrashDetailString() {
   s += " sp=" + HexAddr(g_crash_sp);
   s += " fp=" + HexAddr(g_crash_fp);
   s += " fp[-2..-1]=" + HexAddr(g_crash_fparea[0]) + "," + HexAddr(g_crash_fparea[1]);
-  // crash pc 所属模块（dladdr；guest .so / libdexvm.so 归因）
+  // crash pc 所属模块（dladdr；guest .so / libnestvm.so 归因）
   Dl_info info{};
   if (::dladdr(reinterpret_cast<void*>(g_crash_pc), &info) != 0 && info.dli_fname != nullptr) {
     s += " module=" + std::string(info.dli_fname);
@@ -838,7 +841,7 @@ std::string CrashDetailString() {
   }
   {
     uint32_t jit_insn = 0;
-    uint64_t jit_pc = DexVmDiagResolveJitGuestPc(g_crash_pc, &jit_insn);
+    uint64_t jit_pc = NestVmDiagResolveJitGuestPc(g_crash_pc, &jit_insn);
     if (jit_pc != 0) {
       s += " jit_guest_pc=" + HexAddr(jit_pc) + " jit_insn=" + HexAddr(jit_insn);
     }
@@ -885,10 +888,10 @@ class CrashGuard {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
     for (int s : kCrashGuardSigs) {
-      if (DexVmOwnsSignalHandler(s) != 0) {
+      if (NestVmOwnsSignalHandler(s) != 0) {
         // nativevm 的 JIT 故障处理器在位：护栏不能覆盖它。nativevm 自己会把 JIT 故障
         // 还原成 guest fault 并给出错误，护栏「不丢报告」的目的已由它满足。
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSigGuard",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSigGuard",
                             "skip install sig=%d (owned by nativevm JIT handler)",
                             s);
         continue;
@@ -900,7 +903,7 @@ class CrashGuard {
       ::sigaction(s, nullptr, &current);
       installed_[count_] = current;
       installed_signals_[count_] = s;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSigGuard",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSigGuard",
                           "install sig=%d prev=%p prev_flags=0x%x effective=%p", s,
                           reinterpret_cast<void*>(old_[count_].sa_sigaction),
                           old_[count_].sa_flags,
@@ -918,7 +921,7 @@ class CrashGuard {
       struct sigaction current = {};
       if (::sigaction(signal_number, nullptr, &current) != 0) continue;
       if (current.sa_sigaction != installed_[i].sa_sigaction) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSigGuard",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSigGuard",
                             "skip restore sig=%d current=%p installed=%p",
                             signal_number,
                             reinterpret_cast<void*>(current.sa_sigaction),
@@ -1055,60 +1058,60 @@ bool ExtractApkSigningCert(const std::string& apk_path, std::vector<uint8_t>* ce
 //   ApplicationInfo.sourceDir/dataDir。
 // 全部为标准 Android framework API 面（零壳特判）；身份/路径取真实布局：
 // sourceDir=考卷 APK 路径、dataDir/nativeLibDir=宿主 files 布局、包名=manifest 身份
-// （docs 29.2① 虚拟身份）。规范落点为 core/framework_builtins（M3 文件约束下在
+// （docs 29.2① 虚拟身份）。规范落点为 framework/intrinsics/framework_builtins（M3 文件约束下在
 // 设备考卷引导面注册，报告如实记录补全项）。
 // app 模式身份缓存按 VMState 隔离（多 AppProcess 常驻：每会话的 PackageInfo/
 // ApplicationInfo/PackageName 单例属于各自 Heap，切换/回收互不影响）。
 struct AppModeNameCache {
   std::string cached_name;
-  dexvm::runtime::VObject* cached = nullptr;
+  nestvm::runtime::VObject* cached = nullptr;
 };
 struct AppModePackageInfoCache {
   std::string cached_name;
-  dexvm::runtime::VObject* cached = nullptr;
+  nestvm::runtime::VObject* cached = nullptr;
 };
 struct AppModeApplicationInfoCache {
   std::string cached_name;
-  dexvm::runtime::VObject* cached = nullptr;
+  nestvm::runtime::VObject* cached = nullptr;
 };
 
 void ResetAppModeDeviceContext() {
-  if (dexvm::runtime::VMState* s = dexvm::runtime::scope::CurrentVMState()) {
-    dexvm::runtime::SessionDataFor<AppModeNameCache>(s) = AppModeNameCache{};
-    dexvm::runtime::SessionDataFor<AppModePackageInfoCache>(s) = AppModePackageInfoCache{};
-    dexvm::runtime::SessionDataFor<AppModeApplicationInfoCache>(s) =
+  if (nestvm::runtime::VMState* s = nestvm::runtime::scope::CurrentVMState()) {
+    nestvm::runtime::SessionDataFor<AppModeNameCache>(s) = AppModeNameCache{};
+    nestvm::runtime::SessionDataFor<AppModePackageInfoCache>(s) = AppModePackageInfoCache{};
+    nestvm::runtime::SessionDataFor<AppModeApplicationInfoCache>(s) =
         AppModeApplicationInfoCache{};
   }
 }
 
 namespace semface {
 
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::ToIntrinsicSlot;
-using dexvm::runtime::VArray;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::ToIntrinsicSlot;
+using nestvm::runtime::VArray;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
 
 // ActivityInfo 注册表（类名 dot -> 实例；getActivityInfo 查询 + applicationInfo
 // 装配回填——单例就绪在 Complete 后段，故表置于命名空间级）
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
 
 // 每 VMState 的 manifest 组件注册表（ActivityInfo/ServiceInfo 对象属于本会话
 // Heap；多 AppProcess 常驻时不能互相覆盖，否则切回旧会话拿到别会话的指针）。
 struct SemfaceSessionState {
   std::map<std::string, VObject*> activity_registry;
   std::map<std::string, VObject*> service_registry;
-  std::map<std::string, std::vector<dexvm::apk::IntentFilterEntry>> activity_filters;
-  std::map<std::string, std::vector<dexvm::apk::IntentFilterEntry>> service_filters;
+  std::map<std::string, std::vector<nestvm::apk::IntentFilterEntry>> activity_filters;
+  std::map<std::string, std::vector<nestvm::apk::IntentFilterEntry>> service_filters;
   VObject* launcher_activity = nullptr;
 };
 inline SemfaceSessionState& SemfaceState() {
-  return dexvm::runtime::SessionData<SemfaceSessionState>();
+  return nestvm::runtime::SessionData<SemfaceSessionState>();
 }
 inline SemfaceSessionState& SemfaceStateFor(VMState& state) {
-  return dexvm::runtime::SessionDataFor<SemfaceSessionState>(&state);
+  return nestvm::runtime::SessionDataFor<SemfaceSessionState>(&state);
 }
 #define s_activity_registry (SemfaceState().activity_registry)
 #define s_service_registry (SemfaceState().service_registry)
@@ -1126,7 +1129,7 @@ constexpr uint32_t kStatic = 0x8;
 
 // 8 字节槽实例字段（builtin 布局约定，同 framework_builtins AddInstanceField）
 void AddField(VClass* k, const char* name, const char* type, uint32_t byte_off) {
-  dexvm::runtime::VField f;
+  nestvm::runtime::VField f;
   f.declaring = k;
   f.name = name;
   f.type_descriptor = type;
@@ -1138,11 +1141,11 @@ void AddField(VClass* k, const char* name, const char* type, uint32_t byte_off) 
 
 // 方法骨架 + intrinsic 槽位（同 framework_builtins AddIntrinsicMethod 形态）
 void AddIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
-                  const char* ret, uint32_t access, dexvm::runtime::IntrinsicFn fn) {
+                  const char* ret, uint32_t access, nestvm::runtime::IntrinsicFn fn) {
   // 同签名已存在（ApplyApiStubs 先登记的 ReturnNull/NoOp 补桩）时以真实实现
   // 覆盖：查找按方法表顺序命中第一条，追加会留下补桩优先的死实现
   // （PackageManager.getPackagesForUid 返回 null 的根因）。
-  for (std::vector<dexvm::runtime::VMethod>* list :
+  for (std::vector<nestvm::runtime::VMethod>* list :
        {&k->direct_methods, &k->virtual_methods}) {
     for (auto& m : *list) {
       if (m.name == name && m.param_types == params && m.return_type == ret) {
@@ -1154,7 +1157,7 @@ void AddIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
       }
     }
   }
-  dexvm::runtime::VMethod m;
+  nestvm::runtime::VMethod m;
   m.declaring = k;
   m.name = name;
   m.param_types = std::move(params);
@@ -1171,14 +1174,14 @@ void AddIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
   k->direct_methods.push_back(std::move(m));
 }
 
-VObject* AllocStr(dexvm::runtime::ClassLinker* linker, const std::string& s) {
+VObject* AllocStr(nestvm::runtime::ClassLinker* linker, const std::string& s) {
   std::u16string u(s.begin(), s.end());
   return reinterpret_cast<VObject*>(linker->AllocString(u));
 }
 
 // java.io.File 实例（guest runtime.dex 类）：直写 path 字段（AOSP File.path），
 // 供 Environment.get{Data,DownloadCache}Directory 等路径投影面复用。
-VObject* MakeGuestFile(dexvm::runtime::VMState& state, const char* path) {
+VObject* MakeGuestFile(nestvm::runtime::VMState& state, const char* path) {
   VClass* file_cls = state.linker->FindClass("Ljava/io/File;");
   if (file_cls == nullptr) return nullptr;
   VObject* file = state.linker->AllocObject(file_cls);
@@ -1291,7 +1294,7 @@ VObject* AllocGuestList(VMState& state, bool* ok) {
     return nullptr;
   }
   Value ignored{};
-  if (!dexvm::runtime::InvokeVirtualNamed(
+  if (!nestvm::runtime::InvokeVirtualNamed(
           state, list, "<init>", {}, "V", nullptr, 0, &ignored)) {
     *ok = false;
     return nullptr;
@@ -1323,23 +1326,23 @@ void SetStringField(VMState& state, VObject* obj, VClass* klass, const char* nam
 // 内含 manifest+dex 的 ZIP）的 application meta-data。
 VObject* BuildArchivePackageInfo(VMState& state, const std::string& guest_path) {
   if (guest_path.empty() || state.linker == nullptr) return nullptr;
-  const std::string host_path = dexvm::runtime::GuestPathToHost(guest_path);
-  if (host_path.empty() || host_path.rfind("/.dexvm-denied-host-path", 0) == 0) {
+  const std::string host_path = nestvm::runtime::VmPathToHost(guest_path);
+  if (host_path.empty() || host_path.rfind("/.nestvm-denied-host-path", 0) == 0) {
     return nullptr;
   }
   std::string err;
-  std::unique_ptr<dexvm::apk::Session> archive =
-      dexvm::apk::Session::OpenArchive(host_path, &err);
+  std::unique_ptr<nestvm::apk::Session> archive =
+      nestvm::apk::Session::OpenArchive(host_path, &err);
   if (archive == nullptr || !archive->has_manifest()) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                         "getPackageArchiveInfo null path=%s host=%s err=%s",
                         guest_path.c_str(), host_path.c_str(),
                         err.empty() ? "not an APK archive" : err.c_str());
 #endif
     return nullptr;
   }
-  const dexvm::apk::ManifestInfo& mi = archive->manifest();
+  const nestvm::apk::ManifestInfo& mi = archive->manifest();
   VClass* pi_cls = state.linker->FindClass("Landroid/content/pm/PackageInfo;");
   VClass* ai_cls = state.linker->FindClass("Landroid/content/pm/ApplicationInfo;");
   if (pi_cls == nullptr || ai_cls == nullptr) return nullptr;
@@ -1360,7 +1363,7 @@ VObject* BuildArchivePackageInfo(VMState& state, const std::string& guest_path) 
   if (ai_off != 0xffffffffu) {
     SetRef(pi, ai_off, reinterpret_cast<ObjHeader*>(ai));
   }
-  dexvm::framework::ProjectPackageInfo(state, pi, mi);
+  nestvm::framework::ProjectPackageInfo(state, pi, mi);
   const uint32_t target_off = FindFieldOffsetByShape(ai_cls, "targetSdkVersion");
   if (target_off != 0xffffffffu) {
     const uint32_t v = static_cast<uint32_t>(mi.target_sdk);
@@ -1381,14 +1384,14 @@ VObject* BuildArchivePackageInfo(VMState& state, const std::string& guest_path) 
     std::memcpy(ai->field_data() + flags_off, &flags, sizeof(flags));
   }
   if (!mi.application_meta_data.empty()) {
-    VObject* bundle = dexvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
+    VObject* bundle = nestvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
     const uint32_t meta_off = FindFieldOffsetByShape(ai_cls, "metaData");
     if (bundle != nullptr && meta_off != 0xffffffffu) {
       SetRef(ai, meta_off, reinterpret_cast<ObjHeader*>(bundle));
     }
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                       "getPackageArchiveInfo pkg=%s ver=%s code=%d meta=%zu path=%s",
                       mi.package_name.c_str(), mi.version_name.c_str(), mi.version_code,
                       mi.application_meta_data.size(), guest_path.c_str());
@@ -1403,10 +1406,10 @@ Value I_GetPackageArchiveInfo(
   Value r{};
   const std::string archive_path =
       (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
-  __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "getPackageArchiveInfo call path=%s",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmPm", "getPackageArchiveInfo call path=%s",
                       archive_path.c_str());
   VObject* info = BuildArchivePackageInfo(state, archive_path);
-  __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "getPackageArchiveInfo ret=%p",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmPm", "getPackageArchiveInfo ret=%p",
                       static_cast<void*>(info));
   r.ref = reinterpret_cast<ObjHeader*>(info);
   return r;
@@ -1422,7 +1425,7 @@ Value I_GetInstalledPackages(
     Value item{};
     item.ref = current_exam->package_info;
     Value ignored{};
-    if (!dexvm::runtime::InvokeVirtualNamed(
+    if (!nestvm::runtime::InvokeVirtualNamed(
             state, list, "add", {"Ljava/lang/Object;"}, "Z",
             &item, 1, &ignored)) {
       *ok = false;
@@ -1444,7 +1447,7 @@ Value I_GetInstalledApplications(
     Value item{};
     item.ref = current_exam->application_info;
     Value ignored{};
-    if (!dexvm::runtime::InvokeVirtualNamed(
+    if (!nestvm::runtime::InvokeVirtualNamed(
             state, list, "add", {"Ljava/lang/Object;"}, "Z",
             &item, 1, &ignored)) {
       *ok = false;
@@ -1521,7 +1524,7 @@ Value I_QueryIntentActivities(
     Value item{};
     item.ref = reinterpret_cast<ObjHeader*>(resolved);
     Value ignored{};
-    if (!dexvm::runtime::InvokeVirtualNamed(
+    if (!nestvm::runtime::InvokeVirtualNamed(
             state, list, "add", {"Ljava/lang/Object;"}, "Z",
             &item, 1, &ignored)) {
       *ok = false;
@@ -1555,7 +1558,7 @@ Value I_QueryIntentServices(
     Value item{};
     item.ref = reinterpret_cast<ObjHeader*>(resolved);
     Value ignored{};
-    if (!dexvm::runtime::InvokeVirtualNamed(
+    if (!nestvm::runtime::InvokeVirtualNamed(
             state, list, "add", {"Ljava/lang/Object;"}, "Z",
             &item, 1, &ignored)) {
       *ok = false;
@@ -1578,10 +1581,10 @@ Value I_GetCallingUidOrThrow(
     VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value result{};
-  if (state.guest.binder_calling_uid_override != 0) {
-    result.i = state.guest.binder_calling_uid_override;
-  } else if (state.guest.vm_uid != 0) {
-    result.i = state.guest.vm_uid;
+  if (state.guest.services.binder_calling_uid_override != 0) {
+    result.i = state.guest.services.binder_calling_uid_override;
+  } else if (state.guest.services.vm_uid != 0) {
+    result.i = state.guest.services.vm_uid;
   } else {
     result.i = static_cast<int32_t>(::getuid());
   }
@@ -1609,7 +1612,7 @@ VObject* MakeResolveInfo(VMState& state, VObject* activity, VObject* service) {
 std::string IntentStringField(VObject* intent, const char* field_name) {
   if (intent == nullptr) return {};
   for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
-    for (const dexvm::runtime::VField& field : k->instance_fields) {
+    for (const nestvm::runtime::VField& field : k->instance_fields) {
       if (field.name != field_name) continue;
       ObjHeader* value = nullptr;
       std::memcpy(&value, intent->field_data() + field.offset, sizeof(value));
@@ -1628,14 +1631,14 @@ std::string IntentComponentClass(VObject* intent) {
 std::string IntentDataString(VObject* intent) {
   if (intent == nullptr) return {};
   for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
-    for (const dexvm::runtime::VField& field : k->instance_fields) {
+    for (const nestvm::runtime::VField& field : k->instance_fields) {
       if (field.name != "mData") continue;
       ObjHeader* uri_ref = nullptr;
       std::memcpy(&uri_ref, intent->field_data() + field.offset, sizeof(uri_ref));
       if (uri_ref == nullptr) return {};
       VObject* uri = reinterpret_cast<VObject*>(uri_ref);
       for (VClass* uk = uri->klass; uk != nullptr; uk = uk->super_class) {
-        for (const dexvm::runtime::VField& uf : uk->instance_fields) {
+        for (const nestvm::runtime::VField& uf : uk->instance_fields) {
           if (uf.name != "mUriString") continue;
           ObjHeader* s = nullptr;
           std::memcpy(&s, uri->field_data() + uf.offset, sizeof(s));
@@ -1653,13 +1656,13 @@ std::vector<std::string> IntentCategories(VMState& state, VObject* intent) {
   if (intent == nullptr) return out;
   Value cats{};
   Value ignored{};
-  if (!dexvm::runtime::InvokeVirtualNamed(state, intent, "getCategories", {},
+  if (!nestvm::runtime::InvokeVirtualNamed(state, intent, "getCategories", {},
                                           "Ljava/util/Set;", nullptr, 0, &cats)) {
     return out;
   }
   if (cats.ref == nullptr) return out;
   Value arr_val{};
-  if (!dexvm::runtime::InvokeVirtualNamed(
+  if (!nestvm::runtime::InvokeVirtualNamed(
           state, reinterpret_cast<VObject*>(cats.ref), "toArray", {},
           "[Ljava/lang/Object;", nullptr, 0, &arr_val)) {
     return out;
@@ -1685,7 +1688,7 @@ int32_t ResolveFlagsArg(const Value* args, size_t n) {
   if (args[1].ref == nullptr) return 0;
   VObject* obj = reinterpret_cast<VObject*>(args[1].ref);
   for (VClass* k = obj->klass; k != nullptr; k = k->super_class) {
-    for (const dexvm::runtime::VField& f : k->instance_fields) {
+    for (const nestvm::runtime::VField& f : k->instance_fields) {
       if (f.name == "mValue" || f.name == "value") {
         uint64_t raw = 0;
         std::memcpy(&raw, obj->field_data() + f.offset, sizeof(uint64_t));
@@ -1821,7 +1824,7 @@ bool MimeMatches(const std::string& filter_type, const std::string& intent_type)
   return false;
 }
 
-bool IntentFilterMatches(const dexvm::apk::IntentFilterEntry& flt,
+bool IntentFilterMatches(const nestvm::apk::IntentFilterEntry& flt,
                          const std::string& action,
                          const std::vector<std::string>& categories,
                          const std::string& data_str,
@@ -1859,7 +1862,7 @@ bool IntentFilterMatches(const dexvm::apk::IntentFilterEntry& flt,
   std::vector<std::string> mimes;
   struct AuthEntry { std::string host; std::string port; };
   std::vector<AuthEntry> auths;
-  std::vector<const dexvm::apk::IntentFilterData*> path_entries;
+  std::vector<const nestvm::apk::IntentFilterData*> path_entries;
   for (const auto& d : flt.data) {
     if (!d.scheme.empty()) schemes.push_back(d.scheme);
     if (!d.host.empty() || !d.port.empty()) auths.push_back({d.host, d.port});
@@ -1960,7 +1963,7 @@ std::vector<ResolvedActivity> QueryActivitiesForIntent(VMState& state, VObject* 
       // 通过 ActivityInfo.packageName 校验
       bool pkg_ok = true;
       for (VClass* ak = reg->second->klass; ak != nullptr && pkg_ok; ak = ak->super_class) {
-        for (const dexvm::runtime::VField& f : ak->instance_fields) {
+        for (const nestvm::runtime::VField& f : ak->instance_fields) {
           if (f.name != "packageName") continue;
           ObjHeader* ps = nullptr;
           std::memcpy(&ps, reg->second->field_data() + f.offset, sizeof(ps));
@@ -1990,7 +1993,7 @@ std::vector<ResolvedActivity> QueryActivitiesForIntent(VMState& state, VObject* 
     for (const auto& r : out) {
       for (VClass* ak = r.info->klass; ak != nullptr; ak = ak->super_class) {
         bool got = false;
-        for (const dexvm::runtime::VField& f : ak->instance_fields) {
+        for (const nestvm::runtime::VField& f : ak->instance_fields) {
           if (f.name != "name") continue;
           ObjHeader* ps = nullptr;
           std::memcpy(&ps, r.info->field_data() + f.offset, sizeof(ps));
@@ -2003,7 +2006,7 @@ std::vector<ResolvedActivity> QueryActivitiesForIntent(VMState& state, VObject* 
     }
     std::string cats;
     for (const auto& c : categories) cats += c + ",";
-    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                         "queryIntent act=%s data=%s type=%s flags=0x%x cats=[%s] filters=%zu matches=%zu [%s]",
                         action.c_str(), data_str.c_str(), mime_type.c_str(), flags,
                         cats.c_str(), sf.activity_filters.size(), out.size(), names.c_str());
@@ -2025,7 +2028,7 @@ VObject* ResolveActivityInfo(VMState& state, VObject* intent, int32_t flags) {
   const std::string data = IntentDataString(intent);
   const std::string type = IntentStringField(intent, "mType");
   SemfaceSessionState& sf = SemfaceStateFor(state);
-  __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                       "resolveActivity comp=%s pkg=%s act=%s type=%s data=%s reg=%zu filters=%zu matches=%zu -> %s",
                       component.c_str(), pkg.c_str(), action.c_str(), type.c_str(),
                       data.empty() ? "(na)" : data.c_str(), sf.activity_registry.size(),
@@ -2084,7 +2087,7 @@ std::vector<ResolvedActivity> QueryServicesForIntent(VMState& state, VObject* in
         if (ps != nullptr) names += static_cast<VString*>(ps)->ToModifiedUtf8() + ",";
       }
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                         "queryIntentServices act=%s data=%s type=%s flags=0x%x pkg=%s filters=%zu matches=%zu [%s]",
                         action.c_str(), data_str.c_str(), mime_type.c_str(), flags,
                         pkg.c_str(), sf.service_filters.size(), out.size(), names.c_str());
@@ -2158,8 +2161,8 @@ Value I_ResolveService(
 
 VObject* AppModePackageName(VMState& state) {
   if (state.linker == nullptr) return nullptr;
-  AppModeNameCache& cache = dexvm::runtime::SessionDataFor<AppModeNameCache>(&state);
-  const std::string name = state.guest.current_process_name;
+  AppModeNameCache& cache = nestvm::runtime::SessionDataFor<AppModeNameCache>(&state);
+  const std::string name = state.guest.services.current_process_name;
   if (cache.cached != nullptr && cache.cached_name == name) {
     return cache.cached;
   }
@@ -2176,8 +2179,8 @@ VObject* AppModeApplicationInfo(VMState& state);
 VObject* AppModePackageInfo(VMState& state) {
   if (state.linker == nullptr) return nullptr;
   AppModePackageInfoCache& cache =
-      dexvm::runtime::SessionDataFor<AppModePackageInfoCache>(&state);
-  const std::string name = state.guest.current_process_name;
+      nestvm::runtime::SessionDataFor<AppModePackageInfoCache>(&state);
+  const std::string name = state.guest.services.current_process_name;
   const uint64_t epoch = 0;
   if (cache.cached != nullptr && cache.cached_name == name) {
     return cache.cached;
@@ -2189,7 +2192,7 @@ VObject* AppModePackageInfo(VMState& state) {
   }
   if (klass == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+    __android_log_print(ANDROID_LOG_WARN, "NestVmPm",
                         "AppModePackageInfo class lookup failed pkg=%s epoch=%llu",
                         name.c_str(),
                         static_cast<unsigned long long>(epoch));
@@ -2203,7 +2206,7 @@ VObject* AppModePackageInfo(VMState& state) {
   }
   if (info == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+    __android_log_print(ANDROID_LOG_WARN, "NestVmPm",
                         "AppModePackageInfo alloc failed pkg=%s epoch=%llu",
                         name.c_str(),
                         static_cast<unsigned long long>(epoch));
@@ -2213,7 +2216,7 @@ VObject* AppModePackageInfo(VMState& state) {
   if (klass->object_size > sizeof(ObjHeader)) {
     std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
   }
-  for (const dexvm::runtime::VField& f : klass->instance_fields) {
+  for (const nestvm::runtime::VField& f : klass->instance_fields) {
     if (f.name == "packageName") {
       SetRef(info, f.offset,
              reinterpret_cast<ObjHeader*>(AllocStr(state.linker, name)));
@@ -2238,8 +2241,8 @@ VObject* AppModePackageInfo(VMState& state) {
 VObject* AppModeApplicationInfo(VMState& state) {
   if (state.linker == nullptr) return nullptr;
   AppModeApplicationInfoCache& cache =
-      dexvm::runtime::SessionDataFor<AppModeApplicationInfoCache>(&state);
-  const std::string name = state.guest.current_process_name;
+      nestvm::runtime::SessionDataFor<AppModeApplicationInfoCache>(&state);
+  const std::string name = state.guest.services.current_process_name;
   const uint64_t epoch = 0;
   if (cache.cached != nullptr && cache.cached_name == name) {
     return cache.cached;
@@ -2251,7 +2254,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
   }
   if (klass == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+    __android_log_print(ANDROID_LOG_WARN, "NestVmPm",
                         "AppModeApplicationInfo class lookup failed pkg=%s epoch=%llu",
                         name.c_str(),
                         static_cast<unsigned long long>(epoch));
@@ -2265,7 +2268,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
   }
   if (info == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_WARN, "DexVmPm",
+    __android_log_print(ANDROID_LOG_WARN, "NestVmPm",
                         "AppModeApplicationInfo alloc failed pkg=%s epoch=%llu",
                         name.c_str(),
                         static_cast<unsigned long long>(epoch));
@@ -2275,7 +2278,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
   if (klass->object_size > sizeof(ObjHeader)) {
     std::memset(info->field_data(), 0, klass->object_size - sizeof(ObjHeader));
   }
-  for (const dexvm::runtime::VField& f : klass->instance_fields) {
+  for (const nestvm::runtime::VField& f : klass->instance_fields) {
     if (f.name == "packageName") {
       SetRef(info, f.offset,
              reinterpret_cast<ObjHeader*>(AllocStr(state.linker, name)));
@@ -2299,7 +2302,7 @@ VObject* AppModeApplicationInfo(VMState& state) {
 bool ExamPackageInstalled(const std::string& pkg) {
   if (pkg.empty()) return false;
   if (pkg == "android") return true;
-  const std::string self = dexvm::runtime::GetContextPackageName();
+  const std::string self = nestvm::runtime::GetContextPackageName();
   return !self.empty() && self == pkg;
 }
 
@@ -2313,11 +2316,11 @@ static std::string SafePkgArgString(VMState& state, const char* who, const Value
     if (kd == "Ljava/lang/String;") {
       return static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
     }
-    __android_log_print(ANDROID_LOG_WARN, "DexVmPmBadArg", "%s n=%zu k=%s", who, n, kd.c_str());
+    __android_log_print(ANDROID_LOG_WARN, "NestVmPmBadArg", "%s n=%zu k=%s", who, n, kd.c_str());
   } else {
-    __android_log_print(ANDROID_LOG_WARN, "DexVmPmBadArg", "%s n=%zu null", who, n);
+    __android_log_print(ANDROID_LOG_WARN, "NestVmPmBadArg", "%s n=%zu null", who, n);
   }
-  std::string self = dexvm::runtime::GetContextPackageName();
+  std::string self = nestvm::runtime::GetContextPackageName();
   return self.empty() ? std::string("com.ss.android.lark") : self;
 }
 
@@ -2380,10 +2383,10 @@ Value I_GetApplicationInfo(VMState& state, VObject*, const Value* args, size_t n
 Value I_GetCallingPid(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
-  if (state.guest.binder_calling_pid_override != 0) {
-    r.i = state.guest.binder_calling_pid_override;
-  } else if (state.guest.vm_process_id != 0) {
-    r.i = state.guest.vm_process_id;
+  if (state.guest.services.binder_calling_pid_override != 0) {
+    r.i = state.guest.services.binder_calling_pid_override;
+  } else if (state.guest.services.vm_process_id != 0) {
+    r.i = state.guest.services.vm_process_id;
   } else {
     r.i = static_cast<int32_t>(::getpid());
   }
@@ -2393,10 +2396,10 @@ Value I_GetCallingPid(VMState& state, VObject*, const Value*, size_t, bool* ok) 
 Value I_GetCallingUid(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
-  if (state.guest.binder_calling_uid_override != 0) {
-    r.i = state.guest.binder_calling_uid_override;
-  } else if (state.guest.vm_uid != 0) {
-    r.i = state.guest.vm_uid;
+  if (state.guest.services.binder_calling_uid_override != 0) {
+    r.i = state.guest.services.binder_calling_uid_override;
+  } else if (state.guest.services.vm_uid != 0) {
+    r.i = state.guest.services.vm_uid;
   } else {
     r.i = static_cast<int32_t>(::getuid());
   }
@@ -2443,7 +2446,7 @@ Value I_GetLaunchIntentForPackage(VMState& state, VObject*, const Value* args, s
   if (intent == nullptr) return r;
   auto set_field = [&](const char* name, ObjHeader* value) {
     for (VClass* k = intent->klass; k != nullptr; k = k->super_class) {
-      for (const dexvm::runtime::VField& f : k->instance_fields) {
+      for (const nestvm::runtime::VField& f : k->instance_fields) {
         if (f.name == name) {
           std::memcpy(intent->field_data() + f.offset, &value, sizeof(value));
           return;
@@ -2778,8 +2781,8 @@ Value I_GetSystemSharedLibraryNames(VMState& state, VObject*, const Value*, size
 
 // 补全面注册 + 单例就绪。added：报告用补全清单。manifest = 值投影源
 // （versionCode/versionName、ApplicationInfo.metaData 真值 = <meta-data> AXML 投影）。
-void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linker,
-              const dexvm::apk::ManifestInfo& mi, const std::string& source_dir,
+void Complete(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker* linker,
+              const nestvm::apk::ManifestInfo& mi, const std::string& source_dir,
               const std::string& data_dir, const std::string& native_lib_dir,
               std::vector<std::string>* added) {
   const std::string& package_name = mi.package_name;
@@ -2796,28 +2799,28 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
 
   // Context 文件/存储面数据根（AOSP app data dir 语义；设备考语境 = 宿主 app
   // files 目录投影，与 ApplicationInfo.dataDir 同一落点——路径自洽）。
-  dexvm::runtime::SetContextDataDir(data_dir);
-  dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
-  dexvm::runtime::SetContextPackageName(mi.package_name);
-  dexvm::runtime::SetContextApkPath(source_dir);
-  dexvm::runtime::SetContextNativeLibDir(native_lib_dir);
-  dexvm::runtime::SetContextProcessIdentity(state.guest.vm_process_id,
-                                             state.guest.vm_uid);
+  nestvm::runtime::SetContextDataDir(data_dir);
+  nestvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
+  nestvm::runtime::SetContextPackageName(mi.package_name);
+  nestvm::runtime::SetContextApkPath(source_dir);
+  nestvm::runtime::SetContextNativeLibDir(native_lib_dir);
+  nestvm::runtime::SetContextProcessIdentity(state.guest.services.vm_process_id,
+                                             state.guest.services.vm_uid);
   std::vector<uint8_t> context_certificate;
   std::string certificate_error;
   if (ExtractApkSigningCert(source_dir, &context_certificate,
                             &certificate_error)) {
-    dexvm::runtime::SetContextSigningCertificate(std::string(
+    nestvm::runtime::SetContextSigningCertificate(std::string(
         context_certificate.begin(), context_certificate.end()));
   } else {
-    dexvm::runtime::SetContextSigningCertificate({});
+    nestvm::runtime::SetContextSigningCertificate({});
   }
   for (const auto& permission : mi.requested_permission_entries) {
-    dexvm::runtime::SetContextPermissionMaxSdk(permission.name,
+    nestvm::runtime::SetContextPermissionMaxSdk(permission.name,
                                                 permission.max_sdk);
   }
   for (const auto& permission : mi.permissions) {
-    dexvm::runtime::RegisterContextPermissionDefinition(
+    nestvm::runtime::RegisterContextPermissionDefinition(
         mi.package_name, permission.name, permission.protection_level,
         std::string(context_certificate.begin(), context_certificate.end()));
   }
@@ -2837,7 +2840,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         }
       }
     }
-    dexvm::runtime::SetAppThemeResId(theme);
+    nestvm::runtime::SetAppThemeResId(theme);
     {
       char buf[32];
       std::snprintf(buf, sizeof(buf), "app theme resId = 0x%08x", theme);
@@ -2858,7 +2861,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     VClass* k = new (mem) VClass();
     k->descriptor = desc;
     k->super_class = super;
-    k->status = dexvm::runtime::ClassStatus::kInitialized;
+    k->status = nestvm::runtime::ClassStatus::kInitialized;
     k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + extra;
     k->klass = class_mirror;
     if (existing != nullptr && existing != k) {
@@ -2874,12 +2877,12 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         }
       }
       for (const auto& m : existing->direct_methods) {
-        dexvm::runtime::VMethod copy = m;
+        nestvm::runtime::VMethod copy = m;
         copy.declaring = k;
         k->direct_methods.push_back(std::move(copy));
       }
       for (const auto& m : existing->virtual_methods) {
-        dexvm::runtime::VMethod copy = m;
+        nestvm::runtime::VMethod copy = m;
         copy.declaring = k;
         k->virtual_methods.push_back(std::move(copy));
       }
@@ -3136,7 +3139,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   if (env_cls != nullptr) {
     // AOSP Environment 公开常量（目录名/MEDIA_* 挂载态；业务码直读静态字段）
     auto add_env_str = [&](const char* name, const char* value) {
-      dexvm::runtime::VField f;
+      nestvm::runtime::VField f;
       f.declaring = env_cls;
       f.name = name;
       f.type_descriptor = "Ljava/lang/String;";
@@ -3216,7 +3219,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
       pv->klass = class_mirror;  // 镜像面：guest invoke-virtual on mirror
     }
     if (void_cls != nullptr && pv != nullptr) {
-      dexvm::runtime::VField f;
+      nestvm::runtime::VField f;
       f.declaring = void_cls;
       f.name = "TYPE";
       f.type_descriptor = "Ljava/lang/Class;";
@@ -3246,6 +3249,51 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
       AddField(si_cls, "exported", "Z", 40);
       added->push_back("field ServiceInfo.{name,packageName,metaData,permission,processName,"
                        "exported}");
+    // 把被原生补全覆盖的既有 framework 类中、补全类尚未声明的字段补回：
+    // 静态常量沿用原静态槽值；实例字段追加在补全类布局之后（8 字节槽）。
+    // 方法体按字段名动态解析，不依赖旧偏移；原生补全自己的硬编码字段偏移不变。
+    for (auto& rep : replaced_classes) {
+      VClass* nk = rep.first;
+      VClass* ok = rep.second;
+      auto has_instance = [](VClass* k, const std::string& name) {
+        for (VClass* c = k; c != nullptr; c = c->super_class) {
+          for (const auto& f : c->instance_fields) {
+            if (f.name == name) return true;
+          }
+        }
+        return false;
+      };
+      auto has_static = [](VClass* k, const std::string& name) {
+        for (VClass* c = k; c != nullptr; c = c->super_class) {
+          for (const auto& f : c->static_fields) {
+            if (f.name == name) return true;
+          }
+        }
+        return false;
+      };
+      for (const auto& of : ok->static_fields) {
+        if (has_static(nk, of.name)) continue;
+        nestvm::runtime::VField nf = of;
+        nf.declaring = nk;
+        nf.offset = static_cast<uint32_t>(nk->static_storage.size());
+        nk->static_fields.push_back(nf);
+        Value v{};
+        if (of.offset < ok->static_storage.size()) v = ok->static_storage[of.offset];
+        nk->static_storage.push_back(v);
+      }
+      for (const auto& of : ok->instance_fields) {
+        if (has_instance(nk, of.name)) continue;
+        uint32_t rel = nk->object_size > sizeof(ObjHeader)
+                           ? nk->object_size - static_cast<uint32_t>(sizeof(ObjHeader))
+                           : 0;
+        rel = (rel + 7u) & ~7u;
+        nestvm::runtime::VField nf = of;
+        nf.declaring = nk;
+        nf.offset = rel;
+        nk->instance_fields.push_back(nf);
+        nk->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + rel + 8;
+      }
+    }
       auto expand_name = [](const std::string& pkg, const std::string& n) {
         if (n.empty()) return n;
         if (n[0] == '.') return pkg + n;
@@ -3256,12 +3304,14 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         VObject* info = linker->AllocObject(si_cls);
         if (info == nullptr) continue;
         // 字段区清零（AllocObject 不保证清零；条件写槽外必须零值=合法 null ref）
-        std::memset(info->field_data(), 0, 48);
+        std::memset(info->field_data(), 0,
+                    si_cls->object_size > sizeof(ObjHeader)
+                        ? si_cls->object_size - sizeof(ObjHeader) : 0);
         std::string full = expand_name(package_name, se.name);
         SetRef(info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, full)));
         SetRef(info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
         if (!se.meta_data.empty()) {
-          VObject* meta = dexvm::framework::AssembleMetaBundle(state, se.meta_data);
+          VObject* meta = nestvm::framework::AssembleMetaBundle(state, se.meta_data);
           SetRef(info, 16, reinterpret_cast<ObjHeader*>(meta));
         }
         if (!se.permission.empty()) {
@@ -3291,7 +3341,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
           std::memcpy(pinned->data() + static_cast<size_t>(i) * 8, &ref, sizeof(ref));
           i++;
         }
-        dexvm::runtime::VField f;
+        nestvm::runtime::VField f;
         f.declaring = si_cls;
         f.name = "sPinnedRegistry";
         f.type_descriptor = "[Ljava/lang/Object;";
@@ -3354,7 +3404,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // <activity>/<activity-alias> 全字段 + <meta-data>——androidx 兼容初始化/
   // 壳组件查询链；类由 framework_builtins 注册，此处只做值装配）。
   {
-    using CV = dexvm::runtime::VObject;
+    using CV = nestvm::runtime::VObject;
     std::map<std::string, CV*> activity_registry;
     VClass* acls = linker->FindClass("Landroid/content/pm/ActivityInfo;");
     if (acls != nullptr) {
@@ -3375,7 +3425,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
       for (const auto& ae : mi.activities) {
         CV* info = linker->AllocObject(acls);
         if (info == nullptr) continue;
-        std::memset(info->field_data(), 0, acls->object_size - sizeof(dexvm::runtime::ObjHeader));
+        std::memset(info->field_data(), 0, acls->object_size - sizeof(nestvm::runtime::ObjHeader));
         auto set_ref = [&](const char* field, ObjHeader* obj) {
           const int off = act_field_off(acls, field);
           if (off >= 0 && obj != nullptr) SetRef(info, off, obj);
@@ -3391,7 +3441,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         set_ref("name", reinterpret_cast<ObjHeader*>(AllocStr(linker, full)));
         set_ref("packageName", reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
         if (!ae.meta_data.empty()) {
-          VObject* meta = dexvm::framework::AssembleMetaBundle(state, ae.meta_data);
+          VObject* meta = nestvm::framework::AssembleMetaBundle(state, ae.meta_data);
           set_ref("metaData", reinterpret_cast<ObjHeader*>(meta));
         }
         std::string proc =
@@ -3432,7 +3482,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
             std::memcpy(pinned->data() + static_cast<size_t>(i) * 8, &ref, sizeof(ref));
             i++;
           }
-          dexvm::runtime::VField f;
+          nestvm::runtime::VField f;
           f.declaring = acls;
           f.name = "sPinnedRegistry";
           f.type_descriptor = "[Ljava/lang/Object;";
@@ -3455,13 +3505,13 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         launcher != s_activity_registry.end() ? launcher->second : nullptr;
 #if defined(__ANDROID__)
     // 诊断（临时）：manifest activity 注册表快照（MainActivity onCreate 自查询面归因）。
-    __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "activity registry=%zu",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPm", "activity registry=%zu",
                         s_activity_registry.size());
     {
       size_t n = 0;
       for (const auto& kv : s_activity_registry) {
         if (n++ >= 40) break;
-        __android_log_print(ANDROID_LOG_INFO, "DexVmPm", "  act %s", kv.first.c_str());
+        __android_log_print(ANDROID_LOG_INFO, "NestVmPm", "  act %s", kv.first.c_str());
       }
     }
 #endif
@@ -3500,7 +3550,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
                        return r;
                      }
 #if defined(__ANDROID__)
-                     __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+                     __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                                          "getActivityInfo miss cls=%s registry=%zu",
                                          cls_name.c_str(), sf.activity_registry.size());
 #endif
@@ -3545,8 +3595,8 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   }
   // Context 服务桥（AOSP 同 PM 全 Context 可得）：Context.getPackageManager()
   // 基础面全局单例落点（ContextImpl 覆写仍虚分发优先）。ApplicationInfo 同口径。
-  dexvm::runtime::SetContextPackageManager(ctx->package_manager);
-  dexvm::runtime::SetContextApplicationInfo(ctx->application_info);
+  nestvm::runtime::SetContextPackageManager(ctx->package_manager);
+  nestvm::runtime::SetContextApplicationInfo(ctx->application_info);
   if (VClass* webview = linker->FindClass("Landroid/webkit/WebView;")) {
     for (const auto& field : webview->static_fields) {
       if (field.name == "sCurrentPackageInfo" &&
@@ -3580,10 +3630,10 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   {
     // Context.getResources() = app 资源表（docs 20 章 Resources 面；考卷 APK 的
     // resources.arsc 资源表——FileProvider meta-data 消费链取用）
-    dexvm::runtime::VObject* app_res =
-        dexvm::runtime::AllocResources(state, source_dir, package_name);
+    nestvm::runtime::VObject* app_res =
+        nestvm::runtime::AllocResources(state, source_dir, package_name);
     if (app_res != nullptr) {
-      dexvm::runtime::SetContextResources(app_res);
+      nestvm::runtime::SetContextResources(app_res);
       added->push_back("value Context.getResources() = Resources(" + source_dir + ")");
     }
   }
@@ -3596,14 +3646,14 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   const std::string virtual_de_dir = "/data/user_de/0/" + package_name;
   const std::string virtual_apk = "/data/app/" + package_name + "/base.apk";
   const std::string virtual_lib_dir = "/data/app/" + package_name + "/lib/arm64";
-  const int32_t virtual_uid = state.guest.vm_uid != 0
-                                  ? state.guest.vm_uid
-                                  : static_cast<int32_t>(dexvm::runtime::GetContextProcessUid());
+  const int32_t virtual_uid = state.guest.services.vm_uid != 0
+                                  ? state.guest.services.vm_uid
+                                  : static_cast<int32_t>(nestvm::runtime::GetContextProcessUid());
   SetRef(ctx->application_info, 0, reinterpret_cast<ObjHeader*>(AllocStr(linker, package_name)));
   SetRef(ctx->application_info, 8, reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_apk)));
   SetRef(ctx->application_info, 16, reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_apk)));
   // AOSP guest-visible data dirs are virtual Android paths; file I/O maps them
-  // back to the host session data root in GuestPathToHost().
+  // back to the host session data root in VmPathToHost().
   SetRef(ctx->application_info, 24,
          reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_data_dir)));
   SetRef(ctx->application_info, 32,
@@ -3680,7 +3730,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   {
     // metaData 真值 = <meta-data> AXML 投影（AOSP parseMetaData 同型：typed
     // value 分型入 Bundle）；无 <meta-data> = null（AOSP 同口径）
-    VObject* bundle = dexvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
+    VObject* bundle = nestvm::framework::AssembleMetaBundle(state, mi.application_meta_data);
     if (bundle != nullptr) {
       SetRef(ctx->application_info, 48, reinterpret_cast<ObjHeader*>(bundle));
       added->push_back("value ApplicationInfo.metaData = Bundle(" +
@@ -3742,7 +3792,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
   // PackageInfo.providers 保持 null（AOSP：未带 GET_PROVIDERS 位即 null）。
   {
     // PackageInfo.versionCode/versionName = manifest 真值（zonfig 请求构造链引用）
-    dexvm::framework::ProjectPackageInfo(state, ctx->package_info, mi);
+    nestvm::framework::ProjectPackageInfo(state, ctx->package_info, mi);
     added->push_back("value PackageInfo.versionCode = " + std::to_string(mi.version_code) +
                      ", versionName = " + (mi.version_name.empty() ? "(null)" : mi.version_name));
   }
@@ -3793,7 +3843,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
     VObject* file = linker->AllocObject(file_cls);
     bool built = false;
     if (file != nullptr) {
-      dexvm::runtime::VMethod* ctor = nullptr;
+      nestvm::runtime::VMethod* ctor = nullptr;
       for (auto& m : file_cls->direct_methods) {
         if (m.name == "<init>" && m.param_types.size() == 1 &&
             m.param_types[0] == "Ljava/lang/String;") {
@@ -3806,7 +3856,7 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
         args[0].ref = file;
         args[1].ref = reinterpret_cast<ObjHeader*>(AllocStr(linker, "/storage/emulated/0"));
         Value ret{};
-        built = dexvm::runtime::InvokeMethod(state, ctor, args, 2, &ret) &&
+        built = nestvm::runtime::InvokeMethod(state, ctor, args, 2, &ret) &&
                 !state.HasPendingException();
         state.ClearException();
       }
@@ -3826,77 +3876,32 @@ void Complete(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker* linke
       added->push_back("value Environment.getExternalStorageDirectory() = File(/storage/emulated/0)");
     }
     // 外部存储根（getExternal*Dirs 基；Environment 单例同源）
-    dexvm::runtime::SetContextExternalRoot("/storage/emulated/0");
+    nestvm::runtime::SetContextExternalRoot("/storage/emulated/0");
     added->push_back("value Context external root = /storage/emulated/0");
   }
 
-  // 把被原生补全覆盖的既有 framework 类中、补全类尚未声明的字段补回：
-  // 静态常量沿用原静态槽值；实例字段追加在补全类布局之后（8 字节槽）。
-  // 方法体按字段名动态解析，不依赖旧偏移；原生补全自己的硬编码字段偏移不变。
-  for (auto& rep : replaced_classes) {
-    VClass* nk = rep.first;
-    VClass* ok = rep.second;
-    auto has_instance = [](VClass* k, const std::string& name) {
-      for (VClass* c = k; c != nullptr; c = c->super_class) {
-        for (const auto& f : c->instance_fields) {
-          if (f.name == name) return true;
-        }
-      }
-      return false;
-    };
-    auto has_static = [](VClass* k, const std::string& name) {
-      for (VClass* c = k; c != nullptr; c = c->super_class) {
-        for (const auto& f : c->static_fields) {
-          if (f.name == name) return true;
-        }
-      }
-      return false;
-    };
-    for (const auto& of : ok->static_fields) {
-      if (has_static(nk, of.name)) continue;
-      dexvm::runtime::VField nf = of;
-      nf.declaring = nk;
-      nf.offset = static_cast<uint32_t>(nk->static_storage.size());
-      nk->static_fields.push_back(nf);
-      Value v{};
-      if (of.offset < ok->static_storage.size()) v = ok->static_storage[of.offset];
-      nk->static_storage.push_back(v);
-    }
-    for (const auto& of : ok->instance_fields) {
-      if (has_instance(nk, of.name)) continue;
-      uint32_t rel = nk->object_size > sizeof(ObjHeader)
-                         ? nk->object_size - static_cast<uint32_t>(sizeof(ObjHeader))
-                         : 0;
-      rel = (rel + 7u) & ~7u;
-      dexvm::runtime::VField nf = of;
-      nf.declaring = nk;
-      nf.offset = rel;
-      nk->instance_fields.push_back(nf);
-      nk->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + rel + 8;
-    }
-  }
 }
 
 }  // namespace semface
 
-bool ResolveServiceComponentInfo(dexvm::runtime::VMState& state,
-                                 dexvm::runtime::ObjHeader* intent,
+bool ResolveServiceComponentInfo(nestvm::runtime::VMState& state,
+                                 nestvm::runtime::ObjHeader* intent,
                                  std::string* package_name,
                                  std::string* class_name) {
   return semface::ResolveServiceComponentInfo(
-      state, reinterpret_cast<dexvm::runtime::VObject*>(intent), package_name,
+      state, reinterpret_cast<nestvm::runtime::VObject*>(intent), package_name,
       class_name);
 }
 
 // 实例字段按名取（超类链回溯；会话 loop 取 Activity.mContentView）。
-dexvm::runtime::VObject* SessionFieldRef(dexvm::runtime::VObject* o, const char* name) {
+nestvm::runtime::VObject* SessionFieldRef(nestvm::runtime::VObject* o, const char* name) {
   if (o == nullptr || o->klass == nullptr) return nullptr;
-  for (dexvm::runtime::VClass* k = o->klass; k != nullptr; k = k->super_class) {
+  for (nestvm::runtime::VClass* k = o->klass; k != nullptr; k = k->super_class) {
     for (const auto& f : k->instance_fields) {
       if (f.name == name) {
-        dexvm::runtime::ObjHeader* v = nullptr;
+        nestvm::runtime::ObjHeader* v = nullptr;
         std::memcpy(&v, o->field_data() + f.offset, sizeof(v));
-        return reinterpret_cast<dexvm::runtime::VObject*>(v);
+        return reinterpret_cast<nestvm::runtime::VObject*>(v);
       }
     }
   }
@@ -3922,7 +3927,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   // 优先，否则 application theme。资源缝幂等挂载后由 framework 解析（宿主只
   // 按协议显示，不做主题/资源逻辑）。
   {
-    dexvm::framework::InstallResourceSeam();
+    nestvm::framework::InstallResourceSeam();
     int32_t sw_theme = run->manifest->application_theme;
     const std::string& launcher = run->manifest->launcher_activity;
     for (const auto& ae : run->manifest->activities) {
@@ -3933,41 +3938,53 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         break;
       }
     }
+    nestvm::runtime::StartingWindowTheme sw;
+    const bool resolved = nestvm::runtime::ResolveStartingWindowTheme(
+        run->target_apk, sw_theme, run->manifest->application_icon, &sw);
     StartingWindowInfo info;
-    if (dexvm::runtime::ResolveStartingWindowTheme(run->target_apk, sw_theme, &info.color,
-                                                   &info.bitmap, &info.gravity)) {
-      info.valid = true;
-    }
-    const bool resolved = info.valid;
+    info.valid = resolved;
+    info.color = sw.color;
+    info.gravity = sw.gravity;
+    info.bitmap = std::move(sw.bitmap);
+    info.icon_kind = sw.icon_kind;
+    info.icon_size_px = sw.icon_size_px;
+    info.icon_bitmap = std::move(sw.icon_bitmap);
+    info.icon_background = std::move(sw.icon_background);
+    info.icon_foreground = std::move(sw.icon_foreground);
     const size_t bitmap_bytes = info.bitmap.size();
-    dexvm::session::StoreStartingWindow(std::move(info));
+    const uint32_t icon_kind = info.icon_kind;
+    const size_t icon_bytes = info.icon_bitmap.size() + info.icon_background.size() +
+                              info.icon_foreground.size();
+    const int32_t icon_size_px = info.icon_size_px;
+    const uint32_t icon_color = info.color;
+    nestvm::session::StoreStartingWindow(std::move(info));
     // 初始状态栏风格：主题的 statusBarColor / windowLightStatusBar / windowFullscreen
     // 经宿主 UI 通道下发，VM 应用运行期再由 Window/View/WindowInsetsController
     // 的实时调用（8/7/6 等请求）覆盖。
     {
       uint32_t bar_color = 0;
-      if (dexvm::runtime::ResolveThemeColorAttr(run->target_apk, sw_theme,
+      if (nestvm::runtime::ResolveThemeColorAttr(run->target_apk, sw_theme,
                                                 0x01010451 /* statusBarColor */,
                                                 &bar_color)) {
-        dexvm::runtime::PushHostUiRequest(
-            {dexvm::runtime::HostUiRequestKind::kStatusBarColor,
+        nestvm::runtime::PushHostUiRequest(
+            {nestvm::runtime::HostUiRequestKind::kStatusBarColor,
              static_cast<int32_t>(bar_color), 0});
       }
       bool light_bars = false;
-      if (dexvm::runtime::ResolveThemeBoolAttr(run->target_apk, sw_theme,
+      if (nestvm::runtime::ResolveThemeBoolAttr(run->target_apk, sw_theme,
                                                0x010104e0 /* windowLightStatusBar */,
                                                &light_bars)) {
-        dexvm::runtime::PushHostUiRequest(
-            {dexvm::runtime::HostUiRequestKind::kInsetsAppearance,
+        nestvm::runtime::PushHostUiRequest(
+            {nestvm::runtime::HostUiRequestKind::kInsetsAppearance,
              light_bars ? 8 : 0, 8});
       }
       bool window_fullscreen = false;
-      if (dexvm::runtime::ResolveThemeBoolAttr(run->target_apk, sw_theme,
+      if (nestvm::runtime::ResolveThemeBoolAttr(run->target_apk, sw_theme,
                                                0x0101020d /* windowFullscreen */,
                                                &window_fullscreen) &&
           window_fullscreen) {
-        dexvm::runtime::PushHostUiRequest(
-            {dexvm::runtime::HostUiRequestKind::kSystemUiVisibility, 0x4, 0});
+        nestvm::runtime::PushHostUiRequest(
+            {nestvm::runtime::HostUiRequestKind::kSystemUiVisibility, 0x4, 0});
       }
     }
     ProgressAppend(std::string("starting window: ") + (resolved ? "resolved" : "none") +
@@ -3976,7 +3993,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                      std::snprintf(b, sizeof(b), "%08x", static_cast<uint32_t>(sw_theme));
                      return std::string(b);
                    }() +
-                   " bitmap=" + std::to_string(bitmap_bytes) + "B");
+                   " bitmap=" + std::to_string(bitmap_bytes) + "B icon_kind=" +
+                   std::to_string(icon_kind) + " icon=" + std::to_string(icon_bytes) +
+                   "B size=" + std::to_string(icon_size_px) + " color=0x" + [&] {
+                     char b[16];
+                     std::snprintf(b, sizeof(b), "%08x", icon_color);
+                     return std::string(b);
+                   }());
   }
 
   ExamDeviceContext ctx;
@@ -4016,30 +4039,30 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     }
   }
   // guest JNI 面（壳 native System.loadLibrary -> JNI_OnLoad(VM JNIEnvExt)）
-  dexvm::jni::JavaVMExt vm;
-  dexvm::jni::InitJavaVMExt(&vm);
-  dexvm::jni::JNIEnvExt jni_env;
-  dexvm::jni::InitJNIEnvExt(&jni_env, &vm, run->state);
+  nestvm::jni::JavaVMExt vm;
+  nestvm::jni::InitJavaVMExt(&vm);
+  nestvm::jni::JNIEnvExt jni_env;
+  nestvm::jni::InitJNIEnvExt(&jni_env, &vm, run->state);
   ctx.vm = &vm;
   ctx.env = &jni_env;
   ctx.app_loader = run->app_loader;
-  dexvm::runtime::LibraryLoader previous_loader = dexvm::runtime::GetLibraryLoader();
-  dexvm::runtime::NamedMemoryMapper previous_mapper =
-      dexvm::runtime::GetNamedMemoryMapper();
-  dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
-  dexvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
+  nestvm::runtime::LibraryLoader previous_loader = nestvm::runtime::GetLibraryLoader();
+  nestvm::runtime::NamedMemoryMapper previous_mapper =
+      nestvm::runtime::GetNamedMemoryMapper();
+  nestvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
+  nestvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
   ExamDeviceContext* prev_exam = g_exam;
   ActivateExamContext(&ctx);
   if (run->state != nullptr) MapAppDexRegions(*run->state, run->target_apk);
   // Interactive sessions are long-lived. Keep a multi-day safety budget
   // instead of the one-shot exam budget, otherwise an untouched VM exits
   // mid-flight after 30 minutes and all subsequent input is rejected.
-  dexvm::runtime::SetGuestRunBudgetMs(7ll * 24 * 60 * 60 * 1000);
-  bool ok = dexvm::runtime::RunGuestMain(*run->state, [&](dexvm::runtime::VMState& s) -> bool {
+  nestvm::runtime::SetGuestRunBudgetMs(7ll * 24 * 60 * 60 * 1000);
+  bool ok = nestvm::runtime::RunGuestMain(*run->state, [&](nestvm::runtime::VMState& s) -> bool {
     // RunGuestMain 已在新会话起点清空 SessionData；窗口度量必须在那之后、任何
     // Application/Activity 初始化之前写入本会话 DialogState，否则 guest 会先
     // 读到默认 720x1280 并把它缓存进设计比例/布局参数。
-    dexvm::runtime::SetDialogHostView(nullptr, run->width, run->height);
+    nestvm::runtime::SetDialogHostView(nullptr, run->width, run->height);
     std::vector<std::string> sem_added;
     // 会话数据根：guest Context 文件面 / SharedPreferences 落盘 = 虚拟应用数据
     // 目录（<hostFiles>/apps/<package>；AOSP dataDir 语义）。未显式设置时回落
@@ -4047,15 +4070,15 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     const std::string data_dir =
         run->files_dir + "/" + run->manifest->package_name;
     ::mkdir(data_dir.c_str(), 0700);
-    dexvm::runtime::SetContextDataDir(data_dir);
+    nestvm::runtime::SetContextDataDir(data_dir);
     ProgressAppend("guest data dir: " + data_dir);
     semface::Complete(s, run->linker, *run->manifest, run->target_apk, data_dir,
                       native_lib_dir, &sem_added);
     ProgressAppend("phase frameworkState ok (semface context)");
     // java.io.tmpdir = files 目录（与考卷入口同口径；lib Runtime 依赖可写临时目录）
-    dexvm::runtime::VClass* sys_cls = run->linker->FindClass("Ljava/lang/System;");
+    nestvm::runtime::VClass* sys_cls = run->linker->FindClass("Ljava/lang/System;");
     if (sys_cls != nullptr) {
-      dexvm::runtime::VMethod* setp = nullptr;
+      nestvm::runtime::VMethod* setp = nullptr;
       for (auto& m : sys_cls->direct_methods) {
         if (m.name == "setProperty" && m.IsStatic() && m.param_types.size() == 2 &&
             m.param_types[0] == "Ljava/lang/String;" &&
@@ -4065,42 +4088,42 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         }
       }
       if (setp != nullptr) {
-        dexvm::runtime::Value sa[2] = {};
+        nestvm::runtime::Value sa[2] = {};
         sa[0].ref = run->linker->AllocString(u"java.io.tmpdir");
         sa[1].ref = run->linker->AllocString(
             std::u16string(run->files_dir.begin(), run->files_dir.end()));
-        dexvm::runtime::Value sr{};
-        dexvm::runtime::InvokeMethod(s, setp, sa, 2, &sr);
+        nestvm::runtime::Value sr{};
+        nestvm::runtime::InvokeMethod(s, setp, sa, 2, &sr);
         s.ClearException();
       }
     }
-    dexvm::framework::GuestUiDispatcher ui_dispatcher(s);
+    nestvm::framework::GuestUiDispatcher ui_dispatcher(s);
     ui_dispatcher.EnterUiTask();
     run->driver_ok = run->driver->Run(*run->cfg);
     ui_dispatcher.ExitUiTask();
     // ---- 常驻会话：首帧后保持 VM 存活，泵消息/增量出画/处理点击 ----
-    dexvm::runtime::VObject* activity =
+    nestvm::runtime::VObject* activity =
         run->activity_slot != nullptr ? *run->activity_slot : nullptr;
     if (run->keep_alive && run->driver_ok && run->ui != nullptr && activity != nullptr) {
-      dexvm::runtime::VObject* content =
-          dexvm::runtime::ResolveActivityContentView(s, activity);
-      dexvm::runtime::DialogWindowInfo session_dialogs[8] = {};
+      nestvm::runtime::VObject* content =
+          nestvm::runtime::ResolveActivityContentView(s, activity);
+      nestvm::runtime::DialogWindowInfo session_dialogs[8] = {};
       const bool has_dialog_session =
           content == nullptr &&
-          dexvm::runtime::CollectDialogWindows(session_dialogs, 8) > 0;
+          nestvm::runtime::CollectDialogWindows(session_dialogs, 8) > 0;
       // AOSP：Activity content 可以尚未 setContentView（隐私/协议 Dialog
       // 先行覆盖窗口）；此时会话仍应接管首帧/后续输入，窗口根是 Dialog。
       if (content != nullptr || has_dialog_session) {
         // Dialog 窗口根以会话内容根为逻辑屏幕（宽高为 guest 逻辑窗口）。
-        dexvm::runtime::SetDialogHostView(content, run->width, run->height);
+        nestvm::runtime::SetDialogHostView(content, run->width, run->height);
         // 首帧 present 后、会话接管前可能已有异步 UI 更新（adapter 数据到达、
         // post 任务 addView 等）；宿主手里还是旧首帧全量，若 last_snap 直接取
         // 新树，后续 diff 会恒为空、更新永远出不了画。会话起始统一重置桥协议并
         // 重新全量导出当前树，保证宿主基线与 last_snap 同源。
-        dexvm::bridge::ResetUiBridgeProtocol();
-        dexvm::bridge::ViewSnapshot session_snap =
-            dexvm::bridge::BuildSnapshotFromGuest(s, content);
-        bool session_snap_exported = dexvm::bridge::ExportViewTreeFromSnapshot(
+        nestvm::bridge::ResetUiBridgeProtocol();
+        nestvm::bridge::ViewSnapshot session_snap =
+            nestvm::framework::BuildSnapshotFromGuest(s, content);
+        bool session_snap_exported = nestvm::framework::ExportViewTreeFromSnapshot(
             &s, content, run->width, run->height, run->ui, session_snap);
         {
           std::lock_guard<std::mutex> lk(g_session_state.mu);
@@ -4147,13 +4170,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               : run->ui->last_view_tree();
           if (session_snap_exported && !session_full.empty()) {
             g_session_state.frames.push_back(session_full);
-            if (auto process = dexvm::session::CurrentAppProcess()) {
+            if (auto process = nestvm::session::CurrentAppProcess()) {
               std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
               process->last_view_tree = session_full;
             }
           } else {
             g_session_state.frames.push_back(run->ui->last_view_tree());
-            if (auto process = dexvm::session::CurrentAppProcess()) {
+            if (auto process = nestvm::session::CurrentAppProcess()) {
               std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
               process->last_view_tree = run->ui->last_view_tree();
             }
@@ -4162,9 +4185,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         ProgressAppend("session: live (first frame ready)");
         int64_t session_loops = 0;
         int64_t session_presented = session_snap_exported ? 1 : 0;
-        dexvm::bridge::ViewSnapshot last_snap = session_snap_exported
+        nestvm::bridge::ViewSnapshot last_snap = session_snap_exported
             ? std::move(session_snap)
-            : dexvm::bridge::BuildSnapshotFromGuest(s, content);
+            : nestvm::framework::BuildSnapshotFromGuest(s, content);
         auto previous_tick = std::chrono::steady_clock::now();
         auto last_idle_probe = previous_tick - std::chrono::milliseconds(1000);
         auto fast_frames_until = previous_tick;
@@ -4185,12 +4208,12 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         // traversal —— 实测表现为「抽屉选段后内容区整棵树 bounds 全 0，退出
         // 重进才恢复」。这里只记账，窗口结束后立刻补一次。
         bool layout_traversal_pending = false;
-        dexvm::runtime::GuestEventLoopInit();
+        nestvm::runtime::GuestEventLoopInit();
         StartGuestStackSampler();
         while (true) {
           // 多会话后台挂起：切到后台的 AppProcess 在帧循环入口协作 park（保留
           // 全部 VM/UI/动画状态），切回前台由 GuestSessionResume 唤醒继续。
-          dexvm::runtime::GuestSessionMaybeSuspend(s);
+          nestvm::runtime::GuestSessionMaybeSuspend(s);
           ui_dispatcher.EnterUiTask();
           auto tick_now = std::chrono::steady_clock::now();
           const auto diag_loop_t0 = tick_now;
@@ -4213,7 +4236,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             const auto extend = tick_now + std::chrono::milliseconds(32);
             if (fast_poll_until < extend) fast_poll_until = extend;
           }
-          dexvm::bridge::AdvanceGuestFlings(&s, std::max<int64_t>(1, tick_elapsed));
+          nestvm::bridge::AdvanceGuestFlings(&s, std::max<int64_t>(1, tick_elapsed));
           uint32_t object_click = 0;
           uint32_t adapter_object = 0;
           int32_t adapter_position = -1;
@@ -4251,10 +4274,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           int32_t resize_height = 0;
           uint32_t focus_object = 0;
           int32_t focus_value = 0;
-          std::deque<dexvm::session::TouchEvent> touch_events;
-          std::deque<dexvm::session::GuestKeyEvent> key_events;
-          std::deque<dexvm::session::GenericMotionEvent> generic_motion_events;
-          std::deque<dexvm::session::WebViewEvent> webview_events;
+          std::deque<nestvm::session::TouchEvent> touch_events;
+          std::deque<nestvm::session::GuestKeyEvent> key_events;
+          std::deque<nestvm::session::GenericMotionEvent> generic_motion_events;
+          std::deque<nestvm::session::WebViewEvent> webview_events;
           bool stop = false;
           bool reset_ui = false;
           {
@@ -4341,14 +4364,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             stop = g_session_state.stop_requested;
           }
           if (reset_ui) {
-            dexvm::bridge::ResetUiBridgeProtocol();
-            last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
-            if (dexvm::bridge::ViewTreeExporterFn exporter =
-                    dexvm::bridge::GetViewTreeExporter()) {
+            nestvm::bridge::ResetUiBridgeProtocol();
+            last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
+            if (nestvm::render::ViewTreeExporterFn exporter =
+                    nestvm::render::GetViewTreeExporter()) {
               exporter(&s, content, run->width, run->height, run->ui);
               std::vector<uint8_t> full = run->ui->last_view_tree();
               if (!full.empty()) {
-                if (auto process = dexvm::session::CurrentAppProcess()) {
+                if (auto process = nestvm::session::CurrentAppProcess()) {
                   std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
                   process->last_view_tree = full;
                 }
@@ -4361,84 +4384,84 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           if (resize_width > 0 && resize_height > 0 && content != nullptr) {
             run->width = resize_width;
             run->height = resize_height;
-            dexvm::runtime::SetDialogHostView(content, resize_width, resize_height);
+            nestvm::runtime::SetDialogHostView(content, resize_width, resize_height);
             semface::VObject* configuration =
-                dexvm::runtime::UpdateGuestWindowConfiguration(s, resize_width, resize_height);
+                nestvm::runtime::UpdateGuestWindowConfiguration(s, resize_width, resize_height);
             if (configuration != nullptr && activity != nullptr) {
               semface::Value cfg_arg{};
               cfg_arg.ref = reinterpret_cast<semface::ObjHeader*>(configuration);
-              if (!dexvm::runtime::CallVirtual(
+              if (!nestvm::runtime::CallVirtual(
                       s, activity, "onConfigurationChanged",
                       {"Landroid/content/res/Configuration;"}, "V", &cfg_arg, 1, nullptr)) {
                 s.ClearException();
               }
             }
-            dexvm::bridge::ResetUiBridgeProtocol();
-            dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
-            dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
-            dexvm::runtime::DispatchViewTreePreDraw(s, content);
-            dexvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            nestvm::bridge::ResetUiBridgeProtocol();
+            nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            nestvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+            nestvm::runtime::DispatchViewTreePreDraw(s, content);
+            nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
             ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
                            std::to_string(resize_height));
           }
           if (focus_object != 0) {
-            std::string focus_status = dexvm::bridge::InjectGuestObjectFocus(
+            std::string focus_status = nestvm::bridge::InjectGuestObjectFocus(
                 &s, focus_object, focus_value != 0);
             ProgressAppend("session focus objectId=" + std::to_string(focus_object) +
                            " focused=" + std::to_string(focus_value) + ": " + focus_status);
           }
           if (object_click != 0) {
-            std::string click_status = dexvm::bridge::InjectGuestObjectClick(&s, object_click);
+            std::string click_status = nestvm::bridge::InjectGuestObjectClick(&s, object_click);
             ProgressAppend("session click objectId=" + std::to_string(object_click) + ": " +
                            click_status);
           } else if (adapter_object != 0) {
-            std::string click_status = dexvm::bridge::InjectGuestObjectAdapterClick(
+            std::string click_status = nestvm::bridge::InjectGuestObjectAdapterClick(
                 &s, adapter_object, adapter_position, adapter_id);
             ProgressAppend("session item-click objectId=" + std::to_string(adapter_object) +
                            " position=" + std::to_string(adapter_position) + ": " +
                            click_status);
           } else if (selection_object != 0) {
-            std::string selection_status = dexvm::bridge::InjectGuestObjectAdapterSelection(
+            std::string selection_status = nestvm::bridge::InjectGuestObjectAdapterSelection(
                 &s, selection_object, selection_position);
             ProgressAppend("session selection objectId=" +
                            std::to_string(selection_object) + " position=" +
                            std::to_string(selection_position) + ": " + selection_status);
           }
           if (long_object != 0) {
-            std::string status = dexvm::bridge::InjectGuestObjectLongClick(&s, long_object);
+            std::string status = nestvm::bridge::InjectGuestObjectLongClick(&s, long_object);
             ProgressAppend("session long-click objectId=" + std::to_string(long_object) + ": " +
                            status);
           }
           if (text_object != 0) {
-            std::string status = dexvm::bridge::InjectGuestObjectText(&s, text_object, text);
+            std::string status = nestvm::bridge::InjectGuestObjectText(&s, text_object, text);
             ProgressAppend("session text objectId=" + std::to_string(text_object) + ": " +
                            status + " kind=" + std::to_string(text_kind));
             if (text_selection_start >= 0 && text_selection_end >= 0) {
-              dexvm::bridge::InjectGuestObjectSelection(
+              nestvm::bridge::InjectGuestObjectSelection(
                   &s, text_object, text_selection_start, text_selection_end);
             }
           }
           if (ime_action_object != 0) {
-            std::string status = dexvm::bridge::InjectGuestObjectImeAction(
+            std::string status = nestvm::bridge::InjectGuestObjectImeAction(
                 &s, ime_action_object, ime_action);
             ProgressAppend("session ime-action objectId=" +
                            std::to_string(ime_action_object) + ": " + status);
           }
-          for (const dexvm::session::WebViewEvent& event : webview_events) {
-            std::string status = dexvm::bridge::InjectGuestWebViewEvent(
+          for (const nestvm::session::WebViewEvent& event : webview_events) {
+            std::string status = nestvm::bridge::InjectGuestWebViewEvent(
                 &s, event.object_id, event.type, event.url, event.extra, event.extra2,
                 event.progress);
             ProgressAppend("session webview objectId=" + std::to_string(event.object_id) +
                            " type=" + std::to_string(event.type) + ": " + status);
           }
           const auto diag_touch_t0 = std::chrono::steady_clock::now();
-          for (const dexvm::session::TouchEvent& touch : touch_events) {
+          for (const nestvm::session::TouchEvent& touch : touch_events) {
             const auto diag_ev_t0 = std::chrono::steady_clock::now();
             // AOSP：输入事件按窗口焦点投递（Dialog/Popup 获得焦点时不由底层
           // Activity 根接收），无焦点窗口回退到会话内容根。
-          dexvm::runtime::VObject* touch_target = content;
-          if (dexvm::runtime::VObject* focused =
-                  dexvm::framework::WindowManagerFor(s).FocusedRoot()) {
+          nestvm::runtime::VObject* touch_target = content;
+          if (nestvm::runtime::VObject* focused =
+                  nestvm::framework::WindowManagerFor(s).FocusedRoot()) {
             touch_target = focused;
           }
           {
@@ -4447,16 +4470,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                                std::to_string(reinterpret_cast<uintptr_t>(touch_target)) +
                                " content=" +
                                std::to_string(reinterpret_cast<uintptr_t>(content));
-            for (const auto& w : dexvm::framework::WindowManagerFor(s).Snapshot()) {
+            for (const auto& w : nestvm::framework::WindowManagerFor(s).Snapshot()) {
               wdbg += " [id=" + std::to_string(w.window_id) +
                       " type=" + std::to_string((int)w.window_type) +
                       " focus=" + (w.focus ? "1" : "0") +
                       " vis=" + (w.visibility ? "1" : "0") + "]";
             }
-            __android_log_print(ANDROID_LOG_INFO, "DexVmInDbg", "touchwin %s", wdbg.c_str());
+            __android_log_print(ANDROID_LOG_INFO, "NestVmInDbg", "touchwin %s", wdbg.c_str());
           }
           std::string status =
-              dexvm::bridge::DispatchGuestTouchEvent(&s, touch_target, touch);
+              nestvm::bridge::DispatchGuestTouchEvent(&s, touch_target, touch);
             {
               const long long ev_ms =
                   (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4466,18 +4489,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 std::string st =
                     "ev action=" + std::to_string((int)(touch.action & 0xff)) +
                     " ms=" + std::to_string(ev_ms);
-                if (auto* ectx = dexvm::runtime::CurrentExecutionContext()) {
+                if (auto* ectx = nestvm::runtime::CurrentExecutionContext()) {
                   const bool b = ectx->blocked_at_safepoint.load(std::memory_order_relaxed);
                   st += b ? " BLOCKED" : "";
                   const uint32_t raw =
                       ectx->sample_depth.load(std::memory_order_acquire);
                   uint32_t sd = raw;
-                  if (sd > dexvm::runtime::ExecutionContext::kSampleStackMax) {
-                    sd = dexvm::runtime::ExecutionContext::kSampleStackMax;
+                  if (sd > nestvm::runtime::ExecutionContext::kSampleStackMax) {
+                    sd = nestvm::runtime::ExecutionContext::kSampleStackMax;
                   }
                   st += " depth=" + std::to_string(raw) + " ";
                   for (uint32_t i = 0; i < 26 && i < sd; ++i) {
-                    const dexvm::runtime::VMethod* m =
+                    const nestvm::runtime::VMethod* m =
                         ectx->sample_methods[sd - 1 - i].load(std::memory_order_relaxed);
                     if (m == nullptr) continue;
                     if (i > 0) st += "<-";
@@ -4486,7 +4509,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                     st += m->name;
                   }
                 }
-                __android_log_print(ANDROID_LOG_INFO, "DexVmTouchSlow", "%s", st.c_str());
+                __android_log_print(ANDROID_LOG_INFO, "NestVmTouchSlow", "%s", st.c_str());
               }
             }
             if ((touch.action & 0xff) == 0 || (touch.action & 0xff) == 1 ||
@@ -4507,60 +4530,60 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   : (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - diag_touch_t0)
                         .count();
-          for (const dexvm::session::GuestKeyEvent& key : key_events) {
+          for (const nestvm::session::GuestKeyEvent& key : key_events) {
             ProgressAppend("session " +
-                           dexvm::bridge::DispatchGuestKeyEvent(&s, content, key));
+                           nestvm::bridge::DispatchGuestKeyEvent(&s, content, key));
           }
-          for (const dexvm::session::GenericMotionEvent& motion :
+          for (const nestvm::session::GenericMotionEvent& motion :
                generic_motion_events) {
             ProgressAppend("session " +
-                           dexvm::bridge::DispatchGuestGenericMotion(
+                           nestvm::bridge::DispatchGuestGenericMotion(
                                &s, content, motion));
           }
           if (seek_object != 0) {
-            std::string status = dexvm::bridge::InjectGuestObjectSeek(
+            std::string status = nestvm::bridge::InjectGuestObjectSeek(
                 &s, seek_object, seek_progress, seek_phase);
             ProgressAppend("session seek objectId=" + std::to_string(seek_object) + ": " +
                            status);
           }
           if (rating_object != 0) {
             std::string status =
-                dexvm::bridge::InjectGuestObjectRating(&s, rating_object, rating_milli);
+                nestvm::bridge::InjectGuestObjectRating(&s, rating_object, rating_milli);
             ProgressAppend("session rating objectId=" + std::to_string(rating_object) + ": " +
                            status);
           }
           if (scroll_object != 0) {
             std::string status =
-                dexvm::bridge::InjectGuestObjectScroll(&s, scroll_object, scroll_x, scroll_y);
+                nestvm::bridge::InjectGuestObjectScroll(&s, scroll_object, scroll_x, scroll_y);
             ProgressAppend("session scroll objectId=" + std::to_string(scroll_object) + ": " +
                            status);
           }
           if (drawer_object != 0) {
-            std::string status = dexvm::bridge::InjectGuestObjectDrawer(
+            std::string status = nestvm::bridge::InjectGuestObjectDrawer(
                 &s, drawer_object, drawer_open != 0);
             ProgressAppend("session drawer objectId=" + std::to_string(drawer_object) + ": " +
                            status);
           }
           if (menu_object != 0) {
             std::string status =
-                dexvm::bridge::InjectGuestObjectMenuClick(&s, menu_object, menu_index);
+                nestvm::bridge::InjectGuestObjectMenuClick(&s, menu_object, menu_index);
             ProgressAppend("session menu objectId=" + std::to_string(menu_object) + ": " +
                            status);
           }
           if (fields_object != 0) {
-            std::string status = dexvm::bridge::InjectGuestObjectFields(
+            std::string status = nestvm::bridge::InjectGuestObjectFields(
                 &s, fields_object, fields_a, fields_b, fields_c);
             ProgressAppend("session fields objectId=" + std::to_string(fields_object) + ": " +
                            status);
           }
           if (popup_token != 0) {
             std::string status =
-                dexvm::bridge::InjectGuestObjectPopup(&s, popup_token, popup_kind, popup_index);
+                nestvm::bridge::InjectGuestObjectPopup(&s, popup_token, popup_kind, popup_index);
             ProgressAppend("session popup token=" + std::to_string(popup_token) + ": " + status);
           }
           {
             const bool has_pending_launch =
-                dexvm::runtime::HasPendingActivityLaunch();
+                nestvm::runtime::HasPendingActivityLaunch();
             bool stop_now = false;
             bool pending_launch_now = false;
             {
@@ -4588,7 +4611,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 run->files_dir + "/vm_dialog_probe_appcompat";
             if (session_loops >= 1 && ::access(appcompat_marker.c_str(), F_OK) == 0) {
               ::unlink(appcompat_marker.c_str());
-              if (dexvm::runtime::DebugDialogProbeShowAppCompat(s, activity)) {
+              if (nestvm::runtime::DebugDialogProbeShowAppCompat(s, activity)) {
                 ProgressAppend("dialog probe: appcompat show");
               } else {
                 ProgressAppend("dialog probe: appcompat show FAILED");
@@ -4597,7 +4620,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             const std::string show_marker = run->files_dir + "/vm_dialog_probe";
             if (session_loops >= 1 && ::access(show_marker.c_str(), F_OK) == 0) {
               ::unlink(show_marker.c_str());
-              if (dexvm::runtime::DebugDialogProbeShow(s, activity)) {
+              if (nestvm::runtime::DebugDialogProbeShow(s, activity)) {
                 ProgressAppend("dialog probe: show");
               } else {
                 ProgressAppend("dialog probe: show FAILED");
@@ -4606,7 +4629,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             const std::string dismiss_marker = run->files_dir + "/vm_dialog_probe_dismiss";
             if (::access(dismiss_marker.c_str(), F_OK) == 0) {
               ::unlink(dismiss_marker.c_str());
-              dexvm::runtime::DebugDialogProbeDismiss(s);
+              nestvm::runtime::DebugDialogProbeDismiss(s);
               ProgressAppend("dialog probe: dismiss");
             }
           }
@@ -4625,25 +4648,25 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             stopping_after_pump = g_session_state.stop_requested;
           }
           if (!stopping_after_pump &&
-              (dexvm::runtime::HasPendingActivityLaunch() ||
-               dexvm::runtime::HasPendingActivityFinish())) {
+              (nestvm::runtime::HasPendingActivityLaunch() ||
+               nestvm::runtime::HasPendingActivityFinish())) {
             ProgressAppend("session activity resume: starting");
-            dexvm::bridge::ResetUiBridgeProtocol();
-            dexvm::runtime::SetGuestMethodProfile(true);
+            nestvm::bridge::ResetUiBridgeProtocol();
+            nestvm::runtime::SetGuestMethodProfile(true);
             bool resumed = run->driver->ResumePendingActivities();
-            dexvm::runtime::SetGuestMethodProfile(false);
+            nestvm::runtime::SetGuestMethodProfile(false);
             if (!resumed) {
               ProgressAppend("session activity resume failed: " + run->driver->error());
             } else {
               activity = run->driver->activity();
-              content = dexvm::runtime::ResolveActivityContentView(s, activity);
+              content = nestvm::runtime::ResolveActivityContentView(s, activity);
               if (content != nullptr) {
-                dexvm::runtime::SetDialogHostView(content, run->width, run->height);
-                last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+                nestvm::runtime::SetDialogHostView(content, run->width, run->height);
+                last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
                 std::vector<uint8_t> full = run->ui->last_view_tree();
                 if (!full.empty()) {
                   session_presented++;
-                  if (auto process = dexvm::session::CurrentAppProcess()) {
+                  if (auto process = nestvm::session::CurrentAppProcess()) {
                     std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
                     process->last_view_tree = full;
                   }
@@ -4657,16 +4680,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                              std::chrono::steady_clock::now() - pump_t0)
                              .count();
           if (session_loops == 80 && content != nullptr) {
-            dexvm::framework::DumpGuestViewTreeForDiag(content, "tick80", 2500);
+            nestvm::framework::DumpGuestViewTreeForDiag(content, "tick80", 2500);
           }
           if (session_loops % 40 == 0) {
             ProgressAppend("session loop " + std::to_string(session_loops) + " pump=" +
                            std::to_string(pump_ms) + "ms msgs=" + std::to_string(pumped) +
-                           " idle=" + std::to_string(dexvm::runtime::IdleHandlerRuns(s)) +
+                           " idle=" + std::to_string(nestvm::runtime::IdleHandlerRuns(s)) +
                            " presented=" + std::to_string(session_presented) +
                            " chp=" + std::to_string(ui_dispatcher.has_pending_frame_work()) +
-                           " lreq=" + std::to_string(dexvm::runtime::GuestLayoutRequestPending(s)) +
-                           " dreq=" + std::to_string(dexvm::runtime::GuestDrawRequestPending(s)) +
+                           " lreq=" + std::to_string(nestvm::runtime::GuestLayoutRequestPending(s)) +
+                           " dreq=" + std::to_string(nestvm::runtime::GuestDrawRequestPending(s)) +
                            " fp=" + std::to_string(
                                std::chrono::duration_cast<std::chrono::milliseconds>(
                                    fast_poll_until - tick_now).count()));
@@ -4677,9 +4700,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           // addView）全靠这个循环产生子视图。
           // Scrolling containers advance before the dirty check so scroller
           // listeners can publish a new visual state on every frame.
-          dexvm::framework::DispatchViewComputeScroll(s, content);
-          bool layout_dirty = dexvm::runtime::TakeGuestLayoutRequest(s);
-          bool draw_dirty = dexvm::runtime::TakeGuestDrawRequest(s);
+          nestvm::framework::DispatchViewComputeScroll(s, content);
+          bool layout_dirty = nestvm::runtime::TakeGuestLayoutRequest(s);
+          bool draw_dirty = nestvm::runtime::TakeGuestDrawRequest(s);
           bool invalidated = layout_dirty || draw_dirty;
           // Input handlers run inside this tick. Guarantee one traversal after
           // any injected interaction so listeners that mutate view state before
@@ -4734,7 +4757,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                     diag_diff_ms = 0;
           bool performed_traversal = false;
           std::string touch_seq;
-          for (const dexvm::session::TouchEvent& te : touch_events) {
+          for (const nestvm::session::TouchEvent& te : touch_events) {
             if (touch_seq.size() < 96) {
               touch_seq += std::to_string(te.action & 0xff);
               touch_seq += " ";
@@ -4751,18 +4774,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             // 得到「确实变了」，随后还要再 walk 一次出帧 —— 直接走 traversal
             // 省掉一次全量快照（实测抽屉滑动期每帧 15ms 里 4ms 是白花）。
             const bool animating = tick_now < fast_poll_until;
-            dexvm::bridge::ViewSnapshot probe;
+            nestvm::bridge::ViewSnapshot probe;
             bool tree_changed = false;
             // 只有「本帧确定要 traversal、绝不需要用探针出帧」时才跳过；
             // defer 帧没有 traversal，跳过后 snap 会是空快照，Diff 会算出
             // 整树删除的假操作。
             if (defer_traversal || (!animating && !invalidated)) {
               auto ts = std::chrono::steady_clock::now();
-              probe = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+              probe = nestvm::framework::BuildSnapshotFromGuest(s, content);
               diag_probe_snap_ms = diag_ms(ts, std::chrono::steady_clock::now());
               auto td = std::chrono::steady_clock::now();
               tree_changed =
-                  !dexvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
+                  !nestvm::bridge::DiffSnapshots(last_snap, probe).ops.empty();
               diag_diff_ms += diag_ms(td, std::chrono::steady_clock::now());
             }
             if (!defer_traversal &&
@@ -4774,38 +4797,38 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               const bool need_layout = layout_dirty || forced_traversal;
               auto tt = std::chrono::steady_clock::now();
               performed_traversal = true;
-              dexvm::framework::PerformTraversals(s, content, run->width, run->height,
+              nestvm::framework::PerformTraversals(s, content, run->width, run->height,
                                                   need_layout);
               diag_trav_ms = diag_ms(tt, std::chrono::steady_clock::now());
               auto tl = std::chrono::steady_clock::now();
               if (need_layout) {
                 // AOSP: dispatchOnGlobalLayout 只在真正完成 layout 后派发。
-                dexvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+                nestvm::runtime::DispatchViewTreeGlobalLayout(s, content);
               }
               // AOSP: dispatchOnPreDraw 属于绘制阶段（每帧 draw 前均派发）。
-              dexvm::runtime::DispatchViewTreePreDraw(s, content);
+              nestvm::runtime::DispatchViewTreePreDraw(s, content);
               diag_listener_ms = diag_ms(tl, std::chrono::steady_clock::now());
               // Global-layout/pre-draw listeners may dirty the tree. Only pay
               // for the second measure/layout pass when they actually did so.
-              if (need_layout && dexvm::runtime::TakeGuestLayoutRequest(s) && !had_input) {
+              if (need_layout && nestvm::runtime::TakeGuestLayoutRequest(s) && !had_input) {
                 auto tt2 = std::chrono::steady_clock::now();
-                dexvm::framework::PerformTraversals(s, content, run->width, run->height, true);
+                nestvm::framework::PerformTraversals(s, content, run->width, run->height, true);
                 diag_trav2_ms = diag_ms(tt2, std::chrono::steady_clock::now());
               }
             }
             // 视图树变化 -> present（mirror 出 patch）并入队
             auto tfs = std::chrono::steady_clock::now();
-            dexvm::bridge::ViewSnapshot snap =
+            nestvm::bridge::ViewSnapshot snap =
                 (!defer_traversal && (invalidated || tree_changed || animating))
-                    ? dexvm::bridge::BuildSnapshotFromGuest(s, content)
+                    ? nestvm::framework::BuildSnapshotFromGuest(s, content)
                     : std::move(probe);
             if (!defer_traversal && (invalidated || tree_changed || animating))
               diag_final_snap_ms = diag_ms(tfs, std::chrono::steady_clock::now());
             auto td2 = std::chrono::steady_clock::now();
-            dexvm::bridge::ViewPatch patch =
-                dexvm::bridge::DiffSnapshots(last_snap, snap);
+            nestvm::bridge::ViewPatch patch =
+                nestvm::bridge::DiffSnapshots(last_snap, snap);
             diag_diff_ms += diag_ms(td2, std::chrono::steady_clock::now());
-            if (dexvm::runtime::VerboseDiagnosticsEnabled() && session_loops % 60 == 0 &&
+            if (nestvm::runtime::VerboseDiagnosticsEnabled() && session_loops % 60 == 0 &&
                 !patch.ops.empty()) {
               std::string kinds;
               for (size_t oi = 0; oi < patch.ops.size() && oi < 6; ++oi) {
@@ -4816,7 +4839,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   kinds += std::to_string(op.props[pi].key) + ",";
                 kinds += ") ";
               }
-              __android_log_print(ANDROID_LOG_INFO, "DexVmFrame",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmFrame",
                   "n=%lld dirty=%d anim=%d ops=%zu snap=%zu fast=%lld kinds=%s",
                   (long long)session_loops, (int)invalidated, (int)animating,
                   patch.ops.size(), snap.nodes().size(),
@@ -4825,7 +4848,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   kinds.c_str());
             }
             if (session_loops == 79 || session_loops == 80 || session_loops == 81) {
-              __android_log_print(ANDROID_LOG_INFO, "DexVmRender",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmRender",
                   "diag tick=%lld dirty=%d probe_due=%d changed=%d defer=%d ops=%zu snap=%zu last=%zu",
                   (long long)session_loops, (int)layout_dirty, (int)probe_due,
                   (int)tree_changed, (int)defer_traversal, patch.ops.size(),
@@ -4841,11 +4864,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 fast_poll_until = extend < poll_deadline ? extend : poll_deadline;
               }
               auto te = std::chrono::steady_clock::now();
-              bool exported = dexvm::bridge::ExportViewTreeFromSnapshot(
+              bool exported = nestvm::framework::ExportViewTreeFromSnapshot(
                       &s, content, run->width, run->height, run->ui, snap);
               diag_export_ms = diag_ms(te, std::chrono::steady_clock::now());
               if (session_loops == 79 || session_loops == 80 || session_loops == 81) {
-                __android_log_print(ANDROID_LOG_INFO, "DexVmRender", "diag tick=%lld export=%d",
+                __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "diag tick=%lld export=%d",
                     (long long)session_loops, (int)exported);
               }
               if (exported) {
@@ -4861,16 +4884,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 }
                 if (overflow) {
                   // 队列防线：宿主滞后太多 -> 重置 mirror 并出全量快照重基
-                  dexvm::bridge::ResetUiBridgeProtocol();
-                  if (dexvm::bridge::ViewTreeExporterFn exp2 =
-                          dexvm::bridge::GetViewTreeExporter()) {
+                  nestvm::bridge::ResetUiBridgeProtocol();
+                  if (nestvm::render::ViewTreeExporterFn exp2 =
+                          nestvm::render::GetViewTreeExporter()) {
                     exp2(&s, content, run->width, run->height, run->ui);
-                    last_snap = dexvm::bridge::BuildSnapshotFromGuest(s, content);
+                    last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
                   }
                 }
                 std::vector<uint8_t> env = run->ui->last_view_tree();
                 session_presented++;
-                if (auto process = dexvm::session::CurrentAppProcess()) {
+                if (auto process = nestvm::session::CurrentAppProcess()) {
                   std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
                   process->last_view_tree = env;
                 }
@@ -4882,7 +4905,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             const long long diag_total = diag_probe_snap_ms + diag_trav_ms + diag_listener_ms +
                 diag_trav2_ms + diag_final_snap_ms + diag_export_ms + diag_diff_ms;
             if (diag_total >= 120) {
-              __android_log_print(ANDROID_LOG_INFO, "DexVmFrameTiming",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmFrameTiming",
                   "tick=%lld total=%lld probeSnap=%lld trav=%lld listener=%lld trav2=%lld "
                   "snap=%lld diff=%lld export=%lld ops=%zu anim=%d inval=%d",
                   (long long)session_loops, diag_total, diag_probe_snap_ms, diag_trav_ms,
@@ -4898,8 +4921,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           const bool traversal_pending =
               drawer_traversal_pending || layout_traversal_pending;
           const bool layout_requested_now =
-              dexvm::runtime::GuestLayoutRequestPending(s) ||
-              dexvm::runtime::GuestDrawRequestPending(s);
+              nestvm::runtime::GuestLayoutRequestPending(s) ||
+              nestvm::runtime::GuestDrawRequestPending(s);
           const bool animation_active = wait_now < fast_frames_until ||
                                         wait_now < fast_poll_until ||
                                         choreographer_pending || layout_requested_now ||
@@ -4918,15 +4941,15 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               // 补足差额；本帧已超预算则下一帧立即开始。
               const int64_t paced_ms =
                   (16 - tick_used_ms) > 0 ? (16 - tick_used_ms) : 0;
-              wait_deadline_ms = dexvm::runtime::VmThreadNowMs() + paced_ms;
+              wait_deadline_ms = nestvm::runtime::VmThreadNowMs() + paced_ms;
             } else {
               bool has_due = false;
-              scheduled_delay_ms = dexvm::runtime::NextLooperMessageDelayMs(s, &has_due);
+              scheduled_delay_ms = nestvm::runtime::NextLooperMessageDelayMs(s, &has_due);
               if (scheduled_delay_ms < 0) scheduled_delay_ms = 0;
               if (!has_due) scheduled_delay_ms = 1000;
               if (scheduled_delay_ms > 1000) scheduled_delay_ms = 1000;
               wait_deadline_ms =
-                  dexvm::runtime::VmThreadNowMs() + scheduled_delay_ms;
+                  nestvm::runtime::VmThreadNowMs() + scheduled_delay_ms;
             }
           }
           const auto diag_wait_t0 = std::chrono::steady_clock::now();
@@ -4935,8 +4958,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 std::chrono::duration_cast<std::chrono::milliseconds>(diag_wait_t0 -
                                                                       tick_now)
                     .count();
-            if (dexvm::runtime::VerboseDiagnosticsEnabled()) {
-              __android_log_print(ANDROID_LOG_INFO, "DexVmTick",
+            if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmTick",
                   "in=%d trav=%d begin=%lld touch=%lld[%s] loop=%lld probe=%lld travms=%lld "
                   "lis=%lld trav2=%lld snap=%lld diff=%lld exp=%lld pump=%lld(%zu) total=%lld",
                   (int)had_input, (int)performed_traversal, (long long)diag_frame_ms,
@@ -4951,12 +4974,12 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           }
           ui_dispatcher.ExitUiTask();
           {
-            void* self = dexvm::runtime::VmThreadCurrentHandle();
+            void* self = nestvm::runtime::VmThreadCurrentHandle();
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = self;
             }
-            dexvm::runtime::VmThreadWaitEventLoop(self, wait_deadline_ms,
+            nestvm::runtime::VmThreadWaitEventLoop(self, wait_deadline_ms,
                                                   SessionWakePred,
                                                   &g_session_state);
             {
@@ -4965,7 +4988,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
           }
         }
-        dexvm::runtime::GuestEventLoopClose();
+        nestvm::runtime::GuestEventLoopClose();
         {
           std::lock_guard<std::mutex> lk(g_session_state.mu);
           g_session_state.active = false;
@@ -4975,18 +4998,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
       }
     }
     // 收卷：生命周期链完成即停调度器（残留 guest 线程不拖住 RunGuestMain）
-    dexvm::runtime::RequestGuestSessionStop();
+    nestvm::runtime::RequestGuestSessionStop();
     return true;
   });
-  dexvm::runtime::SetLibraryLoader(previous_loader);
-  dexvm::runtime::SetNamedMemoryMapper(previous_mapper);
+  nestvm::runtime::SetLibraryLoader(previous_loader);
+  nestvm::runtime::SetNamedMemoryMapper(previous_mapper);
   // 会话/生命周期收尾：清理 guest 线程上下文表（g_ctx_by_task 等跨 VM 残留
   // 会让下一次 RunGuestMain 的新 task 句柄命中旧堆 Thread peer —— dirty
   // intrinsic outside-heap。考卷入口同口径）。
-  dexvm::runtime::GuestRuntimeReset(run->state);
+  nestvm::runtime::GuestRuntimeReset(run->state);
   DeactivateExamContext(&ctx, prev_exam);
   if (!ok) {
-    if (error != nullptr) *error = dexvm::runtime::GuestRunFailureReason();
+    if (error != nullptr) *error = nestvm::runtime::GuestRunFailureReason();
     return false;
   }
   return true;
@@ -5004,7 +5027,7 @@ std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLo
     }
     // 绝对 guest 路径（如 RSo 解压到 /data/user/0/<pkg>/files/... 后
     // System.load(guestPath)）：经 VFS 投影到宿主应用数据目录。
-    const std::string host_path = dexvm::runtime::GuestPathToHost(name);
+    const std::string host_path = nestvm::runtime::VmPathToHost(name);
     if (host_path != name && FileExists(host_path)) {
       rec->extract = "resolved guest path " + name + " -> " + host_path;
       return host_path;
@@ -5068,7 +5091,7 @@ bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
     return false;
   }
   std::vector<std::string> dependencies;
-  if (!dexvm::nativevm::ElfImage::ReadDependencies(bytes, &dependencies, error)) {
+  if (!nestvm::nativevm::ElfImage::ReadDependencies(bytes, &dependencies, error)) {
     return false;
   }
   static const std::set<std::string> kPlatformLibraries = {
@@ -5107,21 +5130,21 @@ bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
 
 // guest 异常归因串（descriptor: detailMessage，cause 链 ≤4 级；loadLibrary 段
 // <clinit> 失败定位用——erroneous 收口后归因要落到底层 cause）。
-std::string DescribeGuestException(dexvm::runtime::ObjHeader* ex) {
+std::string DescribeGuestException(nestvm::runtime::ObjHeader* ex) {
   std::string out;
-  dexvm::runtime::ObjHeader* cur = ex;
+  nestvm::runtime::ObjHeader* cur = ex;
   for (int depth = 0; cur != nullptr && cur->klass != nullptr && depth < 4; depth++) {
     if (depth > 0) out += " <- ";
     out += cur->klass->descriptor;
-    dexvm::runtime::VObject* eo = reinterpret_cast<dexvm::runtime::VObject*>(cur);
-    dexvm::runtime::ObjHeader* cause = nullptr;
-    for (dexvm::runtime::VClass* kk = eo->klass; kk != nullptr; kk = kk->super_class) {
+    nestvm::runtime::VObject* eo = reinterpret_cast<nestvm::runtime::VObject*>(cur);
+    nestvm::runtime::ObjHeader* cause = nullptr;
+    for (nestvm::runtime::VClass* kk = eo->klass; kk != nullptr; kk = kk->super_class) {
       for (const auto& f : kk->instance_fields) {
         if (f.name == "detailMessage") {
-          dexvm::runtime::ObjHeader* s = nullptr;
+          nestvm::runtime::ObjHeader* s = nullptr;
           std::memcpy(&s, eo->field_data() + f.offset, sizeof(s));
           if (s != nullptr) {
-            out += ": " + static_cast<dexvm::runtime::VString*>(s)->ToModifiedUtf8();
+            out += ": " + static_cast<nestvm::runtime::VString*>(s)->ToModifiedUtf8();
           }
         } else if (f.name == "cause" && cause == nullptr) {
           std::memcpy(&cause, eo->field_data() + f.offset, sizeof(cause));
@@ -5131,7 +5154,7 @@ std::string DescribeGuestException(dexvm::runtime::ObjHeader* ex) {
     if (cause == cur) cause = nullptr;  // cause 默认自指（未 initCause）
     if (cause == nullptr) {
       // InvocationTargetException.target（反射构造器/方法包装的根因）
-      for (dexvm::runtime::VClass* kk = eo->klass; kk != nullptr; kk = kk->super_class) {
+      for (nestvm::runtime::VClass* kk = eo->klass; kk != nullptr; kk = kk->super_class) {
         for (const auto& f : kk->instance_fields) {
           if (f.name == "target") {
             std::memcpy(&cause, eo->field_data() + f.offset, sizeof(cause));
@@ -5179,26 +5202,26 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   ExamDeviceContext* current = CurrentExam();
   const std::string package_name =
       current != nullptr && current->package_name_str != nullptr
-          ? reinterpret_cast<dexvm::runtime::VString*>(
+          ? reinterpret_cast<nestvm::runtime::VString*>(
                 current->package_name_str)->ToModifiedUtf8()
           : std::string();
-  auto app_process = dexvm::session::CurrentAppProcess();
+  auto app_process = nestvm::session::CurrentAppProcess();
   const uint32_t virtual_pid =
       app_process == nullptr ? 0
                              : static_cast<uint32_t>(app_process->native_pid);
   const uint32_t virtual_parent_pid =
       app_process == nullptr
           ? static_cast<uint32_t>(
-                dexvm::session::AppProcess::kGuestVmInitPid)
+                nestvm::session::AppProcess::kGuestVmInitPid)
           : static_cast<uint32_t>(app_process->virtual_parent_pid);
   const uint32_t virtual_uid =
       app_process == nullptr ? 0
                              : static_cast<uint32_t>(app_process->native_uid);
   ctx->vm->natives.SetGuestProcessIdentity(
-      package_name, dexvm::runtime::GetContextDataDir(), virtual_pid,
+      package_name, nestvm::runtime::GetContextDataDir(), virtual_pid,
       virtual_parent_pid, virtual_uid,
       &AllocateGuestChildPid, nullptr,
-      dexvm::runtime::GetContextApkPath());
+      nestvm::runtime::GetContextApkPath());
   CrashGuard guard;
   std::string load_error;
   bool loaded = guard.Run(
@@ -5216,7 +5239,7 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
     return false;
   }
 
-  const dexvm::jni::SharedLibrary* library = ctx->vm->natives.Find(path);
+  const nestvm::jni::SharedLibrary* library = ctx->vm->natives.Find(path);
   rec.ok = true;
   if (library != nullptr && library->on_load_called &&
       library->on_load_version != 0) {
@@ -5239,7 +5262,7 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   // JNI_OnLoad 期间 RegisterNatives/FindClass 抛出的 Guest 异常按 loadLibrary
   // 语义上抛（builtins LoadLibraryCommon 传播 pending）。
   if (ctx->state->HasPendingException()) {
-    dexvm::runtime::ObjHeader* exception = ctx->state->pending_exception;
+    nestvm::runtime::ObjHeader* exception = ctx->state->pending_exception;
     std::string description = DescribeGuestException(exception);
     if (exception == nullptr) description = "Ljava/lang/Throwable;";
     for (size_t i = 0; i < ctx->state->last_throw_backtrace.size() && i < 4; ++i) {
@@ -5335,16 +5358,16 @@ std::string SuggestFix(GapType type, const std::string& target) {
       }
       if (javaish) return "VM 内建类（java 常用面，core/builtins 注册）";
       if (dalvik) return "VM 内建（dalvik.system 语义面，core/builtins）";
-      if (androidish) return "framework 内建类补全（core/framework_builtins）";
+      if (androidish) return "framework 内建类补全（framework/intrinsics/framework_builtins）";
       return "app dex 类缺失（loader 覆盖范围/类不存在——归因后置）";
     case GapType::kMissingMethod:
     case GapType::kMissingMethodBody:
       if (javaish || dalvik) return "VM intrinsic 方法面补全（core/builtins）";
-      if (androidish) return "framework 内建方法面补全（core/framework_builtins）";
+      if (androidish) return "framework 内建方法面补全（framework/intrinsics/framework_builtins）";
       return "guest 方法面缺口（接口/父类语义或解释器派发语义）";
     case GapType::kMissingField:
       if (javaish || dalvik) return "VM 内建字段面补全（core/builtins）";
-      if (androidish) return "framework 内建字段面补全（core/framework_builtins）";
+      if (androidish) return "framework 内建字段面补全（framework/intrinsics/framework_builtins）";
       return "guest 字段面缺口（类布局/链接语义）";
     case GapType::kUnsupported:
       return "解释器/内建语义缺口（core/interpreter 或 builtins 按 Android 语义补）";
@@ -5478,32 +5501,32 @@ struct Probe {
   std::string detail;
 };
 
-dexvm::runtime::VMethod* ProbeFindStatic(dexvm::runtime::VClass* klass, const char* name,
+nestvm::runtime::VMethod* ProbeFindStatic(nestvm::runtime::VClass* klass, const char* name,
                                          std::vector<std::string> params, const char* ret) {
   for (auto& m : klass->direct_methods) {
     if (m.IsStatic() && m.name == name && m.return_type == ret && m.param_types == params) return &m;
   }
   return nullptr;
 }
-dexvm::runtime::VMethod* ProbeFindVirtual(dexvm::runtime::VClass* klass, const char* name,
+nestvm::runtime::VMethod* ProbeFindVirtual(nestvm::runtime::VClass* klass, const char* name,
                                           std::vector<std::string> params, const char* ret) {
-  dexvm::runtime::VMethod probe;
+  nestvm::runtime::VMethod probe;
   probe.name = name;
   probe.param_types = std::move(params);
   probe.return_type = ret;
   return klass->FindInterfaceImpl(&probe);
 }
 
-void RunFaceProbes(dexvm::runtime::VMState& state, dexvm::runtime::ClassLinker& linker,
+void RunFaceProbes(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker& linker,
                    std::vector<Probe>* out) {
-  using dexvm::runtime::InvokeMethod;
-  using dexvm::runtime::ObjHeader;
-  using dexvm::runtime::Value;
-  using dexvm::runtime::VArray;
-  using dexvm::runtime::VClass;
-  using dexvm::runtime::VMethod;
-  using dexvm::runtime::VObject;
-  using dexvm::runtime::VString;
+  using nestvm::runtime::InvokeMethod;
+  using nestvm::runtime::ObjHeader;
+  using nestvm::runtime::Value;
+  using nestvm::runtime::VArray;
+  using nestvm::runtime::VClass;
+  using nestvm::runtime::VMethod;
+  using nestvm::runtime::VObject;
+  using nestvm::runtime::VString;
 
   auto add = [&](const char* name, bool ok, const std::string& detail) {
     Probe p;
@@ -5688,15 +5711,15 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
   const char* app_path = apk_path.c_str();
   std::string report;
 
-  using dexvm::framework::ConfigFromManifest;
-  using dexvm::framework::LifecycleConfig;
-  using dexvm::framework::LifecycleDriver;
-  using dexvm::framework::PhaseRecord;
-  using dexvm::runtime::ClassLinker;
-  using dexvm::runtime::InternTable;
-  using dexvm::runtime::VClass;
-  using dexvm::runtime::VObject;
-  using dexvm::runtime::VMState;
+  using nestvm::framework::ConfigFromManifest;
+  using nestvm::framework::LifecycleConfig;
+  using nestvm::framework::LifecycleDriver;
+  using nestvm::framework::PhaseRecord;
+  using nestvm::runtime::ClassLinker;
+  using nestvm::runtime::InternTable;
+  using nestvm::runtime::VClass;
+  using nestvm::runtime::VObject;
+  using nestvm::runtime::VMState;
 
   do {
     if (boot_path == nullptr || app_path == nullptr) {
@@ -5715,40 +5738,40 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     bool so_index_ok = ctx.so_index.Build(target_apk, &so_err);
 
     // ---- 引导 VM（exam_smoke 同款：RegisterBuiltins + RegisterFrameworkBuiltins）----
-    dexvm::mem::Heap heap;
+    nestvm::mem::Heap heap;
     InternTable intern;
     ClassLinker linker(&heap, &intern);
-    dexvm::runtime::RegisterBuiltins(&linker);
-    dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+    nestvm::runtime::RegisterBuiltins(&linker);
+    nestvm::runtime::RegisterFrameworkBuiltins(&linker);
     VMState state;
     state.heap = &heap;
     state.intern = &intern;
     state.linker = &linker;
     // 自动 GC 接线（docs 12 章 22.10）：分配失败→GC 重试链 + OOM 预留单例
-    dexvm::gc::GcAttach(state);
-    dexvm::runtime::EnsureOomReserve(state);
+    nestvm::gc::GcAttach(state);
+    nestvm::runtime::EnsureOomReserve(state);
 
     // guest JNI 面（InitJNIEnvExt：VMState->JNIEnvExt 登记 + native 派发钩子）
-    dexvm::jni::JavaVMExt vm;
-    dexvm::jni::InitJavaVMExt(&vm);
-    dexvm::jni::JNIEnvExt jni_env;
-    dexvm::jni::InitJNIEnvExt(&jni_env, &vm, &state);
+    nestvm::jni::JavaVMExt vm;
+    nestvm::jni::InitJavaVMExt(&vm);
+    nestvm::jni::JNIEnvExt jni_env;
+    nestvm::jni::InitJNIEnvExt(&jni_env, &vm, &state);
     InstallJniTrace(&jni_env);  // JNI 面包屑（诊断；缺口归因用）
 
     std::string err;
-    std::vector<std::unique_ptr<dexvm::apk::Session>> sessions;
-    std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+    std::vector<std::unique_ptr<nestvm::apk::Session>> sessions;
+    std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
     // boot classpath：runtime.dex
     {
-      auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+      auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
       if (boot == nullptr || boot->dex_blobs().empty()) {
         report = "FAIL: open runtime.dex: " + err;
         break;
       }
       for (const auto& blob : boot->dex_blobs()) {
         std::string derr;
-        auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+        auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
         if (dex_file == nullptr) {
           report = "FAIL: parse boot dex " + blob.name + ": " + derr;
           break;
@@ -5761,14 +5784,14 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     }
 
     // 考卷 APK：app loader（18 dex / 梆梆伪加固）
-    auto app_session = dexvm::apk::Session::Open(target_apk, &err);
+    auto app_session = nestvm::apk::Session::Open(target_apk, &err);
     if (app_session == nullptr || app_session->dex_blobs().empty()) {
       report = "FAIL: open target APK: " + err;
       break;
     }
     for (const auto& blob : app_session->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         report = "FAIL: parse app dex " + blob.name + ": " + derr;
         break;
@@ -5789,7 +5812,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
         break;
       }
       linker.loaders().BindObject(app_loader, linker.loaders().default_app());
-      dexvm::runtime::InitializeGuestAppClassLoader(
+      nestvm::runtime::InitializeGuestAppClassLoader(
           state, app_loader, target_apk, DirName(target_apk) + "/nativeLibDir");
       // M5 资源面：APK zip 为 app loader 资源源（META-INF/services 等 entry）
       linker.loaders().default_app()->resource_zips.push_back(target_apk);
@@ -5801,17 +5824,17 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     ctx.state = &state;
     ctx.app_loader = app_loader;
     ActivateExamContext(&ctx);
-    dexvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
-    dexvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
+    nestvm::runtime::SetLibraryLoader(DeviceLibraryLoader);
+    nestvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
     MapAppDexRegions(state, target_apk);
 
     ProgressClear();
     ProgressAppend("target: " + target_apk);
     ProgressAppend("boot: " + runtime_dex);
     // ---- Manifest（考卷身份核对 = 测试数据断言，非壳适配）----
-    const dexvm::apk::ManifestInfo& mi = sessions.back()->manifest();
-    if (auto app_process = dexvm::session::CurrentAppProcess()) {
-      dexvm::runtime::SetContextProcessIdentity(
+    const nestvm::apk::ManifestInfo& mi = sessions.back()->manifest();
+    if (auto app_process = nestvm::session::CurrentAppProcess()) {
+      nestvm::runtime::SetContextProcessIdentity(
           static_cast<uint32_t>(app_process->native_pid),
           static_cast<uint32_t>(app_process->native_uid));
     }
@@ -5863,12 +5886,12 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
           // 设备考 guest 全程预算放大（默认 60s 只救死锁；SecNeo 解密/业务链深跑
       // 数分钟，60s 命中 = mid-flight 放弃、被误报 "unknown signal"——见
       // GuestRunFailureReason 归因）。30min 仍是 hang 安全网。
-      dexvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
+      nestvm::runtime::SetGuestRunBudgetMs(30ll * 60 * 1000);
       CrashGuard guard;
       bool ok = guard.Run(
           [&](std::string* e) {
             (void)e;
-            return dexvm::runtime::RunGuestMain(state, [&](dexvm::runtime::VMState&) -> bool {
+            return nestvm::runtime::RunGuestMain(state, [&](nestvm::runtime::VMState&) -> bool {
               semface::Complete(state, &linker, mi, target_apk, DirName(target_apk),
                                 native_lib_dir, &sem_added);
               RunFaceProbes(state, linker, &probes);
@@ -5877,7 +5900,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
               // GuestSchedOps.request_stop 语义）：调度器残留 guest 线程（juc
               // 线程池常驻 worker）不再把 run_main 拖到 30min 预算——链完成即
               // 产出报告（预算仍兜底中途 hang）。
-              dexvm::runtime::RequestGuestSessionStop();
+              nestvm::runtime::RequestGuestSessionStop();
               return true;
             });
           },
@@ -5887,11 +5910,11 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
         // 深链独帧 = 语义套娃/人工递归）。siglongjmp 跳出 run_main，fiber 栈
         // 未回收（调度器随 longjmp 弃置、栈仍映射），frame 指针可读；必须在
         // GuestRuntimeReset 清表前快照。
-        const std::vector<dexvm::runtime::Frame*>& fs = state.frame_stack;
+        const std::vector<nestvm::runtime::Frame*>& fs = state.frame_stack;
         std::map<std::string, int> freq;
         size_t depth = fs.size();
         for (size_t i = depth; i > 0 && depth - i < 48; i--) {
-          const dexvm::runtime::Frame* f = fs[i - 1];
+          const nestvm::runtime::Frame* f = fs[i - 1];
           std::string s = "<unknown frame>";
           if (f != nullptr && f->method != nullptr) {
             s = (f->method->declaring != nullptr ? f->method->declaring->descriptor : "?") +
@@ -5916,7 +5939,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
                             (depth >= 8 && top_n < 8 ? " (nesting/套娃 suspect)" : "");
       }
       // vm-crash（siglongjmp 跳出 run_main）后 guest task 句柄失效：复位防再入
-      dexvm::runtime::GuestRuntimeReset(&state);
+      nestvm::runtime::GuestRuntimeReset(&state);
       if (!ok) {
         vm_crash = true;
         // 归因分流（"unknown signal" 误报修正）：CrashGuard 的 error 只在信号
@@ -5924,7 +5947,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
         // （调度器预算中止/未进入），走 GuestRunFailureReason，不再冒充信号崩溃。
         vm_signal_crash = vm_crash_detail.rfind("guest native crash", 0) == 0;
         if (vm_crash_detail.empty()) {
-          const char* reason = dexvm::runtime::GuestRunFailureReason();
+          const char* reason = nestvm::runtime::GuestRunFailureReason();
           vm_crash_detail = std::string("guest execution failed without signal (") +
                             (reason != nullptr && reason[0] != 0 ? reason
                                                                 : "RunGuestMain returned false") +
@@ -5958,7 +5981,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
           e.substr(p + std::strlen("ExceptionInInitializerError;: "), q - p -
                std::strlen("ExceptionInInitializerError;: "));
       VClass* k = linker.FindClass(desc);
-      dexvm::runtime::VMethod* clinit = nullptr;
+      nestvm::runtime::VMethod* clinit = nullptr;
       if (k != nullptr) {
         for (auto& m : k->direct_methods) {
           if (m.name == "<clinit>") {
@@ -5969,18 +5992,18 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
       }
       if (clinit == nullptr) continue;
       state.last_throw_backtrace.clear();
-      dexvm::runtime::Value rv{};
+      nestvm::runtime::Value rv{};
       // 复跑同样经 guest main fiber（M4.4）：深 clinit 链递归按 4MB fiber 栈
       // 承载，不压 1MB ART 线程栈（溢出根因修复）。
       bool replay_ok = true;
-      dexvm::runtime::RunGuestMain(state, [&](dexvm::runtime::VMState& s) -> bool {
-        replay_ok = dexvm::runtime::InvokeMethod(s, clinit, nullptr, 0, &rv);
-        dexvm::runtime::RequestGuestSessionStop();
+      nestvm::runtime::RunGuestMain(state, [&](nestvm::runtime::VMState& s) -> bool {
+        replay_ok = nestvm::runtime::InvokeMethod(s, clinit, nullptr, 0, &rv);
+        nestvm::runtime::RequestGuestSessionStop();
         return true;
       });
-      dexvm::runtime::GuestRuntimeReset(&state);
+      nestvm::runtime::GuestRuntimeReset(&state);
       if (!replay_ok && state.HasPendingException()) {
-        dexvm::runtime::ObjHeader* ex = state.pending_exception;
+        nestvm::runtime::ObjHeader* ex = state.pending_exception;
         std::string idesc =
             ex != nullptr && ex->klass != nullptr ? ex->klass->descriptor : "Ljava/lang/Throwable;";
         std::string imsg;
@@ -5989,10 +6012,10 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
           for (VClass* kk = eo->klass; kk != nullptr && imsg.empty(); kk = kk->super_class) {
             for (const auto& f : kk->instance_fields) {
               if (f.name == "detailMessage") {
-                dexvm::runtime::ObjHeader* s = nullptr;
+                nestvm::runtime::ObjHeader* s = nullptr;
                 std::memcpy(&s, eo->field_data() + f.offset, sizeof(s));
                 if (s != nullptr) {
-                  imsg = static_cast<dexvm::runtime::VString*>(s)->ToModifiedUtf8();
+                  imsg = static_cast<nestvm::runtime::VString*>(s)->ToModifiedUtf8();
                 }
                 break;
               }
@@ -6116,7 +6139,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     // RegisterNatives 生效证据：JNI_OnLoad 登记的 native 方法清单
     {
       std::vector<std::string> natives;
-      for (dexvm::runtime::VClass* k : linker.all_classes()) {
+      for (nestvm::runtime::VClass* k : linker.all_classes()) {
         for (const auto& m : k->direct_methods) {
           if (m.jni_native_fn != nullptr) {
             natives.push_back(k->descriptor + "." + m.name + m.shorty + " (direct)");
@@ -6224,7 +6247,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
     (void)bottom_ok;
 
     // 解除设备钩子（上下文随本调用销毁）
-    dexvm::runtime::SetLibraryLoader(nullptr);
+    nestvm::runtime::SetLibraryLoader(nullptr);
     DeactivateExamContext(&ctx, nullptr);
   } while (false);
 
@@ -6232,7 +6255,15 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
 }
 
 void InstallDeviceExamServices() {
-  dexvm::session::InstallGuestSessionRunner(&RunApkLifecycleGuest);
+  nestvm::session::InstallSessionRunner(&RunApkLifecycleGuest);
+  nestvm::runtime::SetDeviceContextResetHook(ResetAppModeDeviceContext);
+  nestvm::framework::SetServiceComponentResolver(
+      [](nestvm::runtime::VMState& state, nestvm::runtime::VObject* intent,
+         std::string* package_name, std::string* class_name) {
+        return ResolveServiceComponentInfo(
+            state, reinterpret_cast<nestvm::runtime::ObjHeader*>(intent),
+            package_name, class_name);
+      });
 }
 
 std::string RunDeviceExam(const std::string& runtime_dex_path,
@@ -6240,4 +6271,4 @@ std::string RunDeviceExam(const std::string& runtime_dex_path,
   return RunDeviceExamImpl(runtime_dex_path, apk_path);
 }
 
-}  // namespace dexvm::diagnostics
+}  // namespace nestvm::diagnostics

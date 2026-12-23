@@ -4,7 +4,7 @@
 #include <memory>
 #include <vector>
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 // AOSP DisplayList 位图引用语义的宿主侧共享负载：
 // bytes = 8 字节 LE width/height + ARGB 像素，hash 只算一次，可跨帧复用。
@@ -20,4 +20,4 @@ uint32_t RegisterDrawImageRaw(const uint32_t* pixels, int32_t width, int32_t hei
 DrawImagePayload LookupDrawImagePayload(uint32_t token);
 void ResetDrawImageRegistryForTests();
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

@@ -9,7 +9,7 @@
 
 #include "dex/dex_file.h"
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 namespace {
 
 enum class Fmt : uint8_t {
@@ -159,4 +159,4 @@ uint32_t InsnWidth(const uint16_t* insns) {
   return kInsnWidthTable[first & 0xff];
 }
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

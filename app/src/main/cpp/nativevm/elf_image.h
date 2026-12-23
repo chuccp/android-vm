@@ -8,10 +8,10 @@
 #include <string>
 #include <vector>
 
-#include "nativevm/guest_address_space.h"
-#include "nativevm/guest_native_types.h"
+#include "nativevm/vm_address_space.h"
+#include "nativevm/native_types.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 struct GuestProgramHeader {
   uint32_t type = 0;
@@ -127,4 +127,4 @@ class ElfImage {
   std::vector<PendingRelocation> pending_relocations_;
 };
 
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

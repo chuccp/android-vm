@@ -1,4 +1,4 @@
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 #include <cerrno>
 #include <chrono>
@@ -8,16 +8,16 @@
 #include "nativevm/thread_internal.h"
 
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
 namespace {
 struct GuestBlockSafeScope {
-  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
-  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+  GuestBlockSafeScope() { NestVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { NestVmGuestNativeBlockEnd(); }
 };
 }
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 int GuestThreadManager::RwLockInit(uint64_t address) {
   if (address == 0)
     return EINVAL;
@@ -279,4 +279,4 @@ int GuestThreadManager::RwLockAttrGetKind(uint64_t address, int *kind) const {
   return 0;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

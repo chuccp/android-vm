@@ -19,7 +19,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
@@ -28,21 +28,21 @@
 
 namespace {
 
-using dexvm::framework::ConfigFromManifest;
-using dexvm::framework::LifecycleConfig;
-using dexvm::framework::LifecycleDriver;
-using dexvm::framework::PhaseRecord;
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VArray;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
+using nestvm::framework::ConfigFromManifest;
+using nestvm::framework::LifecycleConfig;
+using nestvm::framework::LifecycleDriver;
+using nestvm::framework::PhaseRecord;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VArray;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
 
 // ---- 宿主 native 库加载语义（docs 07 章 16.2 宿主侧）：nativeLibraryDir 查找
 // + dlopen。目标 ABI 库在宿主不可执行（如 macOS 无法 dlopen Android ARM64 ELF）
@@ -153,16 +153,16 @@ std::string SuggestFix(GapType type, const std::string& target) {
       }
       if (javaish) return "VM 内建类（java 常用面，core/builtins 注册）";
       if (dalvik) return "VM 内建（dalvik.system 语义面，core/builtins）";
-      if (androidish) return "framework 内建类补全（core/framework_builtins）";
+      if (androidish) return "framework 内建类补全（framework/intrinsics/framework_builtins）";
       return "app dex 类缺失（loader 覆盖范围/类不存在——归因后置）";
     case GapType::kMissingMethod:
     case GapType::kMissingMethodBody:
       if (javaish || dalvik) return "VM intrinsic 方法面补全（core/builtins）";
-      if (androidish) return "framework 内建方法面补全（core/framework_builtins）";
+      if (androidish) return "framework 内建方法面补全（framework/intrinsics/framework_builtins）";
       return "guest 方法面缺口（接口/父类语义或解释器派发语义）";
     case GapType::kMissingField:
       if (javaish || dalvik) return "VM 内建字段面补全（core/builtins）";
-      if (androidish) return "framework 内建字段面补全（core/framework_builtins）";
+      if (androidish) return "framework 内建字段面补全（framework/intrinsics/framework_builtins）";
       return "guest 字段面缺口（类布局/链接语义）";
     case GapType::kUnsupported:
       return "解释器/内建语义缺口（core/interpreter 或 builtins 按 Android 语义补）";
@@ -474,23 +474,23 @@ int main(int argc, char** argv) {
   const std::string report_path =
       argc > 3 ? argv[3] : "tests/out/exam_report.txt";
   g_native_lib_dir = argc > 4 ? argv[4] : "";
-  dexvm::runtime::SetLibraryLoader(ExamLibraryLoader);
+  nestvm::runtime::SetLibraryLoader(ExamLibraryLoader);
 
   // ---- 引导 VM（同 lifecycle_smoke）----
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
-  auto app_session = dexvm::apk::Session::Open(target_apk, &err);
+  auto app_session = nestvm::apk::Session::Open(target_apk, &err);
   if (app_session == nullptr || app_session->dex_blobs().empty()) {
     std::printf("FAIL: open target APK: %s\n", err.c_str());
     return 1;
@@ -499,14 +499,14 @@ int main(int argc, char** argv) {
               app_session->dex_blobs().size());
 
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse boot dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -518,7 +518,7 @@ int main(int argc, char** argv) {
   VObject* app_loader = nullptr;
   for (const auto& blob : app_session->dex_blobs()) {
     std::string derr;
-    auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+    auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
     if (dex_file == nullptr) {
       std::printf("FAIL: parse app dex %s: %s\n", blob.name.c_str(), derr.c_str());
       return 1;
@@ -537,7 +537,7 @@ int main(int argc, char** argv) {
   }
 
   // ---- Manifest（考卷身份核对 = 测试数据断言，非壳适配）----
-  const dexvm::apk::ManifestInfo& mi = app_session->manifest();
+  const nestvm::apk::ManifestInfo& mi = app_session->manifest();
   LifecycleConfig cfg = ConfigFromManifest(mi);
   std::printf("manifest: pkg=%s application=%s launcher=%s providers=%zu\n",
               mi.package_name.c_str(), cfg.application_class.c_str(),

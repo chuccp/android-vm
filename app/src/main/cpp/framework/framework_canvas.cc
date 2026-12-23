@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
 void Canvas::InitClip() {
   clip_l_ = 0;
@@ -154,7 +154,7 @@ void Canvas::DrawTextStyled(const uint16_t *chars, int32_t len, int32_t x,
   std::u16string text(reinterpret_cast<const char16_t *>(chars),
                       static_cast<size_t>(len));
   std::vector<uint32_t> src(static_cast<size_t>(ext_w_) * ext_h_);
-  if (!dexvm::runtime::RenderHostText(font_handle, text_size, scale_x, argb,
+  if (!nestvm::runtime::RenderHostText(font_handle, text_size, scale_x, argb,
                                       align, static_cast<float>(x),
                                       static_cast<float>(y), ext_w_, ext_h_, text,
                                       src.data())) {
@@ -492,4 +492,4 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
 
 // ---- 文字度量 ----
 
-} // namespace dexvm::framework
+} // namespace nestvm::framework

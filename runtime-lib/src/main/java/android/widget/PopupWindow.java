@@ -10,7 +10,7 @@ import android.view.ViewGroup;
  *
  * <p>此前 lib 里没有这个类：guest 调 {@code new PopupWindow(view)} 直接抛
  * {@code NoClassDefFoundError: Landroid/widget/PopupWindow;}（实测日志
- * {@code DexVmTouch: dispatch failed … ClassNotFoundException: android.widget.PopupWindow}），
+ * {@code NestVmTouch: dispatch failed … ClassNotFoundException: android.widget.PopupWindow}），
  * Dialogs 段的 SHOW POPUPWINDOW 点了没有任何反应。
  *
  * <p>浮层本体归宿主：这里只保存内容树与位置/尺寸意图，{@link #showAtLocation}

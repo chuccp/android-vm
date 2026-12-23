@@ -3,7 +3,7 @@
 #include "core/class_linker.h"
 #include "memory/heap.h"
 
-namespace dexvm::session {
+namespace nestvm::session {
 
 // Owns the storage primitives for one Guest runtime session. Session
 // orchestration keeps the context alive; JNI adapters never own these objects.
@@ -19,4 +19,4 @@ class RuntimeContext {
   runtime::ClassLinker linker;
 };
 
-}  // namespace dexvm::session
+}  // namespace nestvm::session

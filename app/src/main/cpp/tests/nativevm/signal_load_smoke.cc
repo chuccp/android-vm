@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
   if (argc != 2) return 2;
   std::vector<uint8_t> elf;
   if (!ReadFile(argv[1], &elf)) return 2;
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   NativeRuntime runtime;
   std::string error;
   NativeLoadResult loaded =

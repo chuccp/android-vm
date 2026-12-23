@@ -19,32 +19,32 @@
 #include "core/builtins_api/thread.h"
 #include "core/class_linker.h"
 #include "core/thread_runtime.h"
-#include "core/framework_builtins.h"
-#include "core/framework_api/misc.h"
-#include "core/framework_dialog.h"
-#include "model/object_access.h"
+#include "framework/intrinsics/framework_builtins.h"
+#include "framework/intrinsics/framework_api/misc.h"
+#include "framework/intrinsics/framework_dialog.h"
+#include "core/object_access.h"
 #include "classpath/loader_registry.h"
-#include "vm/virtual_invoke.h"
+#include "core/virtual_invoke.h"
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
 namespace {
 
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
-using dexvm::runtime::object_access::FindInstanceField;
-using dexvm::runtime::object_access::GetRefField;
-using dexvm::runtime::object_access::SetRefField;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
+using nestvm::runtime::object_access::FindInstanceField;
+using nestvm::runtime::object_access::GetRefField;
+using nestvm::runtime::object_access::SetRefField;
 
 struct LifecycleDispatchScope {
-  LifecycleDispatchScope() { dexvm::runtime::PushLifecycleDispatch(); }
-  ~LifecycleDispatchScope() { dexvm::runtime::PopLifecycleDispatch(); }
+  LifecycleDispatchScope() { nestvm::runtime::PushLifecycleDispatch(); }
+  ~LifecycleDispatchScope() { nestvm::runtime::PopLifecycleDispatch(); }
 };
 
 // AOSP ActivityRecord.finishing：finish() 一旦调用，该实例立即失去复用资格，
@@ -127,9 +127,9 @@ VString* AllocUtf8String(VMState& state, const std::string& s) {
 // guest 虚调用（投影装配用；失败返回 false，pending exception 留给调用方处置）
 bool CallGuest(VMState& state, VObject* obj, const char* name, std::vector<std::string> params,
                const char* ret, const Value* args, size_t n) {
-  dexvm::runtime::VirtualCallPolicy policy;
+  nestvm::runtime::VirtualCallPolicy policy;
   policy.throw_on_null = false;
-  policy.missing_method = dexvm::runtime::VirtualCallFailure::kReturnFalse;
+  policy.missing_method = nestvm::runtime::VirtualCallFailure::kReturnFalse;
   return InvokeVirtualByName(state, obj, name, std::move(params), ret, args, n,
                              nullptr, policy);
 }
@@ -142,7 +142,7 @@ bool CallGuest(VMState& state, VObject* obj, const char* name, std::vector<std::
 // android.R.id.content 时，ResolveActivityContentView 会以该窗口内容容器
 // 作为实际内容根（AOSP 语义）。
 VObject* ActivityContentView(VMState& state, VObject* activity) {
-  return dexvm::runtime::ResolveActivityContentView(state, activity);
+  return nestvm::runtime::ResolveActivityContentView(state, activity);
 }
 
 }  // namespace
@@ -177,7 +177,7 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
   return cfg;
 }
 
-dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
+nestvm::runtime::VObject* AssembleMetaBundle(nestvm::runtime::VMState& state,
                                            const std::vector<apk::MetaEntry>& metas,
                                            std::string* error) {
   if (metas.empty()) return nullptr;  // AOSP：无 <meta-data> = metaData null
@@ -251,7 +251,7 @@ dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
   return bundle;
 }
 
-void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject* package_info,
+void ProjectPackageInfo(nestvm::runtime::VMState& state, nestvm::runtime::VObject* package_info,
                         const apk::ManifestInfo& manifest) {
   if (package_info == nullptr || package_info->klass == nullptr) return;
   VField* vc = FindInstanceField(package_info->klass, "versionCode");
@@ -271,8 +271,8 @@ void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject*
   }
 }
 
-LifecycleDriver::LifecycleDriver(dexvm::runtime::VMState& state,
-                                 dexvm::runtime::VObject* app_class_loader)
+LifecycleDriver::LifecycleDriver(nestvm::runtime::VMState& state,
+                                 nestvm::runtime::VObject* app_class_loader)
     : state_(state), app_loader_(app_class_loader) {}
 
 std::string LifecycleDriver::TakeExceptionDiagnosis() {
@@ -329,7 +329,7 @@ bool LifecycleDriver::CallVirtualOn(VObject* obj, const char* name,
   full.push_back(self_v);
   for (size_t i = 0; i < n; i++) full.push_back(args[i]);
   Value r{};
-  if (!dexvm::runtime::InvokeMethod(state_, m, full.data(), full.size(), &r)) {
+  if (!nestvm::runtime::InvokeMethod(state_, m, full.data(), full.size(), &r)) {
     return Fail("guest exception " + TakeExceptionDiagnosis());
   }
   if (out != nullptr) *out = r;
@@ -339,14 +339,14 @@ bool LifecycleDriver::CallVirtualOn(VObject* obj, const char* name,
 // 实例化：FindClass -> InitializeClass -> AllocObject -> <init>()V
 bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) {
   std::string desc = classpath::DotToDescriptor(class_name);
-  dexvm::runtime::VClass* klass =
+  nestvm::runtime::VClass* klass =
       state_.linker->FindClass(&state_, app_loader_, desc);
   if (klass == nullptr) {
     std::string reason = "instantiate " + class_name + ": class not found: " + desc;
     if (state_.HasPendingException()) reason += " (" + TakeExceptionDiagnosis() + ")";
     return Fail(reason);
   }
-  if (!dexvm::runtime::CheckClassDefinition(state_, klass)) {
+  if (!nestvm::runtime::CheckClassDefinition(state_, klass)) {
     std::string reason = "instantiate " + class_name + ": " + TakeExceptionDiagnosis();
     return Fail(reason);
   }
@@ -367,7 +367,7 @@ bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) 
     Value self_v{};
     self_v.ref = obj;
     Value r{};
-    if (!dexvm::runtime::InvokeMethod(state_, ctor, &self_v, 1, &r)) {
+    if (!nestvm::runtime::InvokeMethod(state_, ctor, &self_v, 1, &r)) {
       return Fail("instantiate " + class_name + ": ctor threw " + TakeExceptionDiagnosis());
     }
   }
@@ -427,7 +427,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     auto now = std::chrono::steady_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - step_t).count();
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
                         "launch step %s %lld ms", step, static_cast<long long>(ms));
 #endif
     step_t = now;
@@ -457,7 +457,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     const bool flag_single_top = (flags & 0x20000000) != 0;
     if (same_top && !top_finishing && (singleton_mode || flag_single_top)) {
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmIntent",
                           "reuse top via onNewIntent cls=%s mode=%d flags=0x%x",
                           class_name.c_str(), mode, flags);
 #endif
@@ -488,7 +488,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 
   VObject* next_activity = nullptr;
   if (!Instantiate(class_name, &next_activity)) return false;
-  dexvm::runtime::SetForegroundActivity(next_activity, auto_launched);
+  nestvm::runtime::SetForegroundActivity(next_activity, auto_launched);
   SyncTopActivityForActivityManager(state_, base_context_, next_activity);
   mark("instantiate");
   if (VField* intent_f = FindInstanceField(next_activity->klass, "mIntent")) {
@@ -543,10 +543,10 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 // ComponentInfo 公开字段）。authority 保留 ';'-多值原串（AOSP ContentProvider
 // setAuthorities 内拆分口径的源串）；name = 相对名展开（AOSP PackageItemInfo）。
 // 供 BuildProviderInfo（attachInfo 链）与 resolveContentProvider 注册表共用。
-dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
+nestvm::runtime::VObject* AssembleProviderInfo(nestvm::runtime::VMState& state,
                                               const std::string& package_name,
                                               const apk::ProviderEntry& entry,
-                                              dexvm::runtime::VObject** out,
+                                              nestvm::runtime::VObject** out,
                                               std::string* error) {
   VClass* klass = state.linker->FindClass("Landroid/content/pm/ProviderInfo;");
   if (klass == nullptr) {
@@ -602,7 +602,7 @@ dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
   // applicationInfo = Context 服务桥单例（AOSP ComponentInfo.applicationInfo 同源）
   VField* ai_f = FindInstanceField(klass, "applicationInfo");
   if (ai_f != nullptr) {
-    SetRefField(info, ai_f->offset, dexvm::runtime::GetContextApplicationInfo());
+    SetRefField(info, ai_f->offset, nestvm::runtime::GetContextApplicationInfo());
   }
   // metaData：<meta-data> 投影（AOSP：无 <meta-data> = null）
   if (!e.meta_data.empty()) {
@@ -624,7 +624,7 @@ dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
 
 // Resources 面字节缝挂载（session -> framework_builtins；幂等）
 void InstallResourceSeam() {
-  dexvm::runtime::SetResourceSeam(dexvm::runtime::ResourceSeam{
+  nestvm::runtime::SetResourceSeam(nestvm::runtime::ResourceSeam{
       &apk::ReadResourceFile,
       &apk::LookupResourceId,
       &apk::ParseResourceXml,
@@ -656,10 +656,10 @@ static void RegisterProviderAuthorities(VMState& state, const std::string& autho
     size_t semi = authorities.find(';', start);
     std::string tok =
         authorities.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
-    if (!tok.empty()) dexvm::runtime::RegisterProviderInfo(state, tok, info);
+    if (!tok.empty()) nestvm::runtime::RegisterProviderInfo(state, tok, info);
     start = semi == std::string::npos ? authorities.size() : semi + 1;
   } while (start < authorities.size());
-  dexvm::runtime::RegisterProviderInfo(state, authorities, info);
+  nestvm::runtime::RegisterProviderInfo(state, authorities, info);
 }
 
 // attachInfo 链装配入口（诊断收口；实例 = AssembleProviderInfo 同型）
@@ -688,7 +688,7 @@ bool LifecycleDriver::Run(const LifecycleConfig& config) {
     bool ok;
   };
   Payload payload{this, &config, false};
-  bool entered = dexvm::runtime::RunGuestMainImpl(
+  bool entered = nestvm::runtime::RunGuestMainImpl(
       state_,
       [](VMState&, void* arg) -> bool {
         Payload* p = static_cast<Payload*>(arg);
@@ -705,8 +705,8 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   error_.clear();
   ok_ = true;
   launch_modes_ = config.activity_launch_modes;
-  dexvm::runtime::ClearPendingActivityLaunch();  // 起点清（跨轮残留）
-  dexvm::runtime::GuestSafepointPoll();  // 主线程 active 期间的 GC 安全点
+  nestvm::runtime::ClearPendingActivityLaunch();  // 起点清（跨轮残留）
+  nestvm::runtime::GuestSafepointPoll();  // 主线程 active 期间的 GC 安全点
 
   // Resources 面字节缝（session arsc/zip/AXML 解析；幂等自挂——设备/宿主测试
   // 零额外接线，未跑 Run 的宿主面保持"查无"语义不变）
@@ -732,7 +732,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 
   // 每步观测 + 失败即停（docs 11 章 S5：Guest 异常记录后终止启动）
   auto phase = [this](const std::string& name, auto&& fn) -> bool {
-    dexvm::runtime::GuestSafepointPoll();  // 阶段边界安全点
+    nestvm::runtime::GuestSafepointPoll();  // 阶段边界安全点
     PhaseRecord rec;
     rec.name = name;
     if (observer_) observer_(name, true, nullptr);
@@ -760,7 +760,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     // 首个画面无关的主流程。
     std::string pump_err;
     auto pump_t0 = std::chrono::steady_clock::now();
-    if (!dexvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, nullptr)) {
+    if (!nestvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, nullptr)) {
       PhaseRecord prec;
       prec.name = "messagePump";
       prec.ok = false;
@@ -776,12 +776,12 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     if (pump_ms >= 100 && diagnostic_sink_) {
       diagnostic_sink_("pump after " + name + " took " + std::to_string(pump_ms) + " ms");
     }
-    dexvm::runtime::GuestSafepointPoll();  // 阶段收尾安全点（pump 后锁已释放）
+    nestvm::runtime::GuestSafepointPoll();  // 阶段收尾安全点（pump 后锁已释放）
     // AOSP 语义：应用可通过 ContextImpl.mPackageInfo.mClassLoader 安装自定义
     // ClassLoader（动态模块 auto-init 钩子）；下一阶段Class加载走新 loader。
     if (base_context_ != nullptr) {
       if (VObject* installed =
-              dexvm::runtime::SyncAppClassLoaderFromContext(state_, base_context_)) {
+              nestvm::runtime::SyncAppClassLoaderFromContext(state_, base_context_)) {
         app_loader_ = installed;
       }
     }
@@ -801,7 +801,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 
   // ---- S4 最小 Framework state（docs 19.1）----
   if (!phase("frameworkState", [&](std::string* reason) {
-        using dexvm::runtime::ClassLinker;
+        using nestvm::runtime::ClassLinker;
         ClassLinker* linker = state_.linker;
         auto* thread_cls = linker->FindClass("Landroid/app/ActivityThread;");
         auto* instr_cls = linker->FindClass("Landroid/app/Instrumentation;");
@@ -925,7 +925,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
           *reason = error_;
           return false;
         }
-        state_.guest.initial_application = application_;
+        state_.guest.services.initial_application = application_;
         VField* app_f = FindInstanceField(activity_thread_->klass, "mInitialApplication");
         if (app_f != nullptr) SetRefField(activity_thread_, app_f->offset, application_);
         // AOSP：ContextImpl.mOuterContext 指向 Application（setOuterContext 语义）
@@ -990,11 +990,11 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   for (size_t i = 0; i < providers.size(); i++) {
     const std::string declared_process = providers[i].entry.process_name;
     if (declared_process.empty()) {
-      state_.guest.current_process_name = config.package_name;
+      state_.guest.services.current_process_name = config.package_name;
     } else if (declared_process.front() == ':') {
-      state_.guest.current_process_name = config.package_name + declared_process;
+      state_.guest.services.current_process_name = config.package_name + declared_process;
     } else {
-      state_.guest.current_process_name = declared_process;
+      state_.guest.services.current_process_name = declared_process;
     }
     const std::string tag = "provider[" + std::to_string(i) + "]";
     VObject* pobj = nullptr;
@@ -1015,9 +1015,9 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
       if (!proc.empty() && proc[0] == ':') {
         proc = config.package_name + proc;
       }
-      dexvm::runtime::RegisterContentProviderAuthorities(
+      nestvm::runtime::RegisterContentProviderAuthorities(
           state_, providers[i].entry.authorities, pobj);
-      dexvm::runtime::RegisterContentProviderProcessName(
+      nestvm::runtime::RegisterContentProviderProcessName(
           state_, providers[i].entry.authorities, proc);
     }
     if (!phase(tag + ".attachInfo", [&](std::string* reason) {
@@ -1055,7 +1055,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
       return false;
     }
   }
-  state_.guest.current_process_name = config.package_name;
+  state_.guest.services.current_process_name = config.package_name;
 
   if (!phase("application.onCreate", [&](std::string* reason) {
         if (!CallVirtualOn(application_, "onCreate", {}, "V", nullptr, 0, nullptr)) {
@@ -1083,7 +1083,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
             *reason = error_;
             return false;
           }
-          dexvm::runtime::SetForegroundActivity(activity_, false);
+          nestvm::runtime::SetForegroundActivity(activity_, false);
           SyncTopActivityForActivityManager(state_, base_context_, activity_);
           return true;
         })) {
@@ -1159,14 +1159,14 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
       ObjHeader* launch_intent = nullptr;
       bool launch_from_lifecycle = false;
       int launch_request_code = -1;
-      if (!dexvm::runtime::TakePendingActivityLaunch(&launch_pkg, &launch_cls,
+      if (!nestvm::runtime::TakePendingActivityLaunch(&launch_pkg, &launch_cls,
                                                      &launch_intent,
                                                      &launch_from_lifecycle,
                                                      &launch_request_code)) {
         break;
       }
       const std::string tag = "activity.launch[" +
-                              dexvm::classpath::DescriptorToDot(launch_cls) + "]";
+                              nestvm::classpath::DescriptorToDot(launch_cls) + "]";
       VObject* next_activity = nullptr;
       if (!phase(tag, [&](std::string* reason) {
             if (!LaunchActivity(launch_cls, launch_intent, &next_activity,
@@ -1207,8 +1207,8 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
 
 bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
   auto has_dialog_window = []() {
-    dexvm::runtime::DialogWindowInfo dialogs[8] = {};
-    return dexvm::runtime::CollectDialogWindows(dialogs, 8) > 0;
+    nestvm::runtime::DialogWindowInfo dialogs[8] = {};
+    return nestvm::runtime::CollectDialogWindows(dialogs, 8) > 0;
   };
   if (ActivityContentView(state_, activity_) != nullptr || has_dialog_window()) return true;
   const auto start_time = std::chrono::steady_clock::now();
@@ -1216,7 +1216,7 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
   bool reported = false;
   size_t total_pumped = 0;
   while (std::chrono::steady_clock::now() < deadline) {
-    if (dexvm::runtime::GuestExecutionCancelled()) return false;
+    if (nestvm::runtime::GuestExecutionCancelled()) return false;
     // 等待首屏期间应用可能在主 Looper 消息里 startActivity（如启动页 ->
     // 首页）：等价于 AMS 切换，旧 Activity 压栈并驱动新 Activity 生命周期。
     for (int guard = 0; guard < 8; guard++) {
@@ -1225,7 +1225,7 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
       ObjHeader* launch_intent = nullptr;
       bool launch_from_lifecycle = false;
       int launch_request_code = -1;
-      if (!dexvm::runtime::TakePendingActivityLaunch(
+      if (!nestvm::runtime::TakePendingActivityLaunch(
               &launch_pkg, &launch_cls, &launch_intent, &launch_from_lifecycle,
               &launch_request_code)) {
         break;
@@ -1239,7 +1239,7 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
       }
       activity_ = next_activity;
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
                           "contentWait switch activity -> %s",
                           launch_cls.c_str());
 #endif
@@ -1247,14 +1247,14 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
     }
     std::string pump_err;
     size_t pumped = 0;
-    dexvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, &pumped);
+    nestvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, &pumped);
     total_pumped += pumped;
     if (state_.HasPendingException()) state_.ClearException();
     if (ActivityContentView(state_, activity_) != nullptr || has_dialog_window()) return true;
     if (!reported) {
       reported = true;
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
                           "activity content pending; pumping main looper");
 #endif
     }
@@ -1266,8 +1266,8 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
       last_log_sec = static_cast<int>(waited_ms / 1000);
 #if defined(__ANDROID__)
       bool has_msg = false;
-      const int64_t msg_delay = dexvm::runtime::NextLooperMessageDelayMs(state_, &has_msg);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmProgress",
+      const int64_t msg_delay = nestvm::runtime::NextLooperMessageDelayMs(state_, &has_msg);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
                           "contentWait t=%lldms pumped_total=%zu last_pumped=%zu has_msg=%d delay=%lld err=%s",
                           static_cast<long long>(waited_ms), total_pumped, pumped,
                           has_msg ? 1 : 0, static_cast<long long>(msg_delay),
@@ -1309,14 +1309,14 @@ bool LifecycleDriver::ResumePendingActivities() {
     ObjHeader* launch_intent = nullptr;
     bool launch_from_lifecycle = false;
     int launch_request_code = -1;
-    if (!dexvm::runtime::TakePendingActivityLaunch(
+    if (!nestvm::runtime::TakePendingActivityLaunch(
             &launch_pkg, &launch_cls, &launch_intent, &launch_from_lifecycle,
             &launch_request_code)) {
       break;
     }
     VObject* next_activity = nullptr;
     const std::string tag = "activity.resume[" +
-                            dexvm::classpath::DescriptorToDot(launch_cls) + "]";
+                            nestvm::classpath::DescriptorToDot(launch_cls) + "]";
     if (!run_phase(tag, [&](std::string* reason) {
           if (!LaunchActivity(launch_cls, launch_intent, &next_activity,
                               launch_from_lifecycle, launch_request_code)) {
@@ -1335,8 +1335,8 @@ bool LifecycleDriver::ResumePendingActivities() {
   // AOSP Activity.finish：当前 Activity onPause -> onStop -> onDestroy，然后
   // 前一个 Activity onRestart -> onStart -> onResume -> onPostResume，把它重新
   // present 给宿主。
-  while (dexvm::runtime::HasPendingActivityFinish()) {
-    dexvm::runtime::VObject* finishing = dexvm::runtime::TakePendingActivityFinish();
+  while (nestvm::runtime::HasPendingActivityFinish()) {
+    nestvm::runtime::VObject* finishing = nestvm::runtime::TakePendingActivityFinish();
     if (finishing == nullptr) break;
     if (finishing == activity_) {
       int child_request_code = -1;
@@ -1355,7 +1355,7 @@ bool LifecycleDriver::ResumePendingActivities() {
         state_.heap->Pin(child_result_data);
       }
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmIntent",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmIntent",
                           "finish top cls=%s stack=%zu req=%d res=%d",
                           activity_->klass && activity_->klass->descriptor.c_str()
                               ? activity_->klass->descriptor.c_str() : "?",
@@ -1363,19 +1363,19 @@ bool LifecycleDriver::ResumePendingActivities() {
 #endif
       CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
       CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
-      dexvm::runtime::NoteActivityFinished(activity_);
+      nestvm::runtime::NoteActivityFinished(activity_);
       CallVirtualOn(activity_, "performDestroy", {}, "V", nullptr, 0, nullptr);
       activity_ = nullptr;
       if (!activity_stack_.empty()) {
         activity_ = activity_stack_.back();
         activity_stack_.pop_back();
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "DexVmIntent", "finish restore cls=%s remain=%zu",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmIntent", "finish restore cls=%s remain=%zu",
                             activity_->klass && activity_->klass->descriptor.c_str()
                                 ? activity_->klass->descriptor.c_str() : "?",
                             activity_stack_.size());
 #endif
-        dexvm::runtime::SetForegroundActivity(activity_, false);
+        nestvm::runtime::SetForegroundActivity(activity_, false);
         SyncTopActivityForActivityManager(state_, base_context_, activity_);
         if (!CallVirtualOn(activity_, "performRestart", {}, "V", nullptr, 0, nullptr)) {
           CallVirtualOn(activity_, "onRestart", {}, "V", nullptr, 0, nullptr);
@@ -1397,7 +1397,7 @@ bool LifecycleDriver::ResumePendingActivities() {
       // 非栈顶 finish：从栈里移除并销毁。
       for (auto it = activity_stack_.begin(); it != activity_stack_.end(); ++it) {
         if (*it == finishing) {
-          dexvm::runtime::NoteActivityFinished(finishing);
+          nestvm::runtime::NoteActivityFinished(finishing);
           CallVirtualOn(finishing, "performDestroy", {}, "V", nullptr, 0, nullptr);
           activity_stack_.erase(it);
           break;
@@ -1420,4 +1420,4 @@ bool LifecycleDriver::ResumePendingActivities() {
   return transitioned;
 }
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

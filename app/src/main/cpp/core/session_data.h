@@ -15,7 +15,7 @@
 
 #include "core/scope_state.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 char* SessionDataEraseStamp();
 
 namespace detail {
@@ -71,4 +71,4 @@ T& SessionData() {
 // 必须在该会话所有 guest 线程已停止访问 framework 之后调用。
 void EraseSessionDataFor(VMState* state);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -1,6 +1,6 @@
 #include "mutf8.h"
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 namespace {
 
 // 追加一个码点的 UTF-8 编码。
@@ -142,4 +142,4 @@ bool DecodeMutf8(const uint8_t* data, size_t max_len, std::string* out,
   return true;
 }
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

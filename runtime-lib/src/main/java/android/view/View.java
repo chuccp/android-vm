@@ -1243,7 +1243,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean performClick() {
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
-        android.util.Log.d("DexVmClick", "performClick cls=" + getClass().getName() + " id=" + getId()
+        android.util.Log.d("NestVmClick", "performClick cls=" + getClass().getName() + " id=" + getId()
                 + " listener=" + (mOnClickListener == null ? "null" : mOnClickListener.getClass().getName()));
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
@@ -1393,7 +1393,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
         final int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
-            android.util.Log.d("DexVmTchV", action + " " + getClass().getName()
+            android.util.Log.d("NestVmTchV", action + " " + getClass().getName()
                     + " @" + ((int) event.getX()) + "," + ((int) event.getY())
                     + " click=" + clickable + " enabled=" + mEnabled + " pressed=" + mPressed);
         }

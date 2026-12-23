@@ -1,6 +1,6 @@
 // ClassLinker：Find/Define/Link/Initialize（语义对照 class_linker.cc，docs 03 章 11.x）
 #include "core/class_linker.h"
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "core/thread_runtime.h"
 
 #include <atomic>
@@ -30,7 +30,7 @@ bool FirstFindMiss(const std::string& desc) {
 #include <android/log.h>
 #include <unistd.h>
 #include <sys/syscall.h>
-#define CLINIT_LOG(...) __android_log_print(ANDROID_LOG_INFO, "DexVmClinitDbg", __VA_ARGS__)
+#define CLINIT_LOG(...) __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDbg", __VA_ARGS__)
 #else
 #define CLINIT_LOG(...) \
   do {               \
@@ -39,7 +39,7 @@ bool FirstFindMiss(const std::string& desc) {
 
 #include <chrono>
 
-#if defined(__ANDROID__) && defined(DEXVM_CLASSLOAD_DIAG)
+#if defined(__ANDROID__) && defined(NESTVM_CLASSLOAD_DIAG)
 namespace {
 // 启动期类加载耗时采样：只计 FindClass 顶层调用（定义级联/Java 回落递归
 // 归并到触发类），超过阈值打一行——定位 onCreate 中“类加载雪崩”的具体类。
@@ -47,7 +47,7 @@ namespace {
 // 会让递增/递减落在不同线程而漂移（顶层判定错乱）。
 int& FindClassDepth() {
   static thread_local int fallback = 0;
-  dexvm::runtime::ExecutionContext* ctx = dexvm::runtime::CurrentExecutionContext();
+  nestvm::runtime::ExecutionContext* ctx = nestvm::runtime::CurrentExecutionContext();
   return ctx != nullptr ? ctx->find_class_depth : fallback;
 }
 struct FindClassTimer {
@@ -63,7 +63,7 @@ struct FindClassTimer {
                   std::chrono::steady_clock::now() - t0)
                   .count();
     if (ms >= 50) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmClassLoad", "%s %lld ms", desc,
+      __android_log_print(ANDROID_LOG_INFO, "NestVmClassLoad", "%s %lld ms", desc,
                           static_cast<long long>(ms));
     }
   }
@@ -75,10 +75,10 @@ struct FindClassTimer {
 #include "core/interpreter.h"
 #include "dex/leb128.h"
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 thread_local std::string ClassLinker::last_error_;
 
@@ -542,7 +542,7 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     return elem == nullptr ? nullptr : FindArrayClass(elem);
   }
   std::string desc(descriptor);
-#if defined(__ANDROID__) && defined(DEXVM_CLASSLOAD_DIAG)
+#if defined(__ANDROID__) && defined(NESTVM_CLASSLOAD_DIAG)
   FindClassTimer find_timer(desc.c_str());
 #endif
   // 2.5 Explicit host-app class overlay. The host APK's complete dex is never
@@ -650,7 +650,7 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     const bool same_dex0 = st != nullptr && !st->dex_files.empty() &&
         !loaders_.default_app()->dex_files.empty() &&
         st->dex_files[0] == loaders_.default_app()->dex_files[0];
-    DEXVM_VERBOSE_LOGI("DexVmFindMiss",
+    NESTVM_VERBOSE_LOGI("NestVmFindMiss",
                         "%s loader=%s st=%p parent=%p dexes=%zu same_default=%d same_dex0=%d st_classes=%zu | default_app=%d boot=%d app_classes=%zu",
                         desc.c_str(),
                         loader != nullptr && loader->klass != nullptr
@@ -679,7 +679,7 @@ VClass* ClassLinker::FindClassInLoaderChain(classpath::LoaderState* state,
   if (k == nullptr) {
     // 定义失败归因（最后一个抛出点）：链命中 dex/class_def 却定义失败，
     // 后续 Java loadClass 回落抛 CNFE 会覆盖 last_error_——在此固化坐标。
-    __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s (in %s): %s", desc.c_str(),
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s (in %s): %s", desc.c_str(),
                         dex != nullptr && owner != nullptr && owner->loader_object != nullptr
                             ? "loader"
                             : "-",
@@ -767,7 +767,7 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
       int in_boot = loaders_.FindClassDef(loaders_.boot(), desc, &tmp);
       classpath::LoaderState* par = lst != nullptr ? lst->parent : nullptr;
       int in_parent = par != nullptr ? loaders_.FindClassDef(par, desc, &tmp) : -2;
-      DEXVM_VERBOSE_LOGI("DexVmFindMiss",
+      NESTVM_VERBOSE_LOGI("NestVmFindMiss",
           "%s loader=%s st=%p self=%d dexes=%zu parent=%p parent_self=%d | app=%d boot=%d",
           desc.c_str(),
           loader != nullptr && loader->klass != nullptr ? loader->klass->descriptor.c_str()
@@ -855,7 +855,7 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     if (!dex->GetClassData(class_def_idx, &cdata, &error)) {
       last_error_ = error;
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s class-data: %s",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s class-data: %s",
                           descriptor.c_str(), error.c_str());
 #endif
       return nullptr;
@@ -903,7 +903,7 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
       if (vm.code == nullptr) {
         last_error_ = error;
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s method=%s code: %s",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s method=%s code: %s",
                             descriptor.c_str(), vm.name.c_str(), error.c_str());
 #endif
         return false;
@@ -936,7 +936,7 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
       last_error_ = "super not found for " + descriptor + " (super=" + super_desc +
                     (nested.empty() ? "" : ", cause=" + nested) + ")";
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s super=%s cause=%s",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s super=%s cause=%s",
                           descriptor.c_str(), super_desc.c_str(), nested.c_str());
 #endif
       return nullptr;
@@ -952,7 +952,7 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
       last_error_ = "interface not found: " +
                     std::string(dex->GetTypeDescriptor(iface_idx)) + " for " + descriptor;
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s super=%s cause=%s",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s super=%s cause=%s",
                           descriptor.c_str(), "iface", last_error_.c_str());
 #endif
       return nullptr;
@@ -962,7 +962,7 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
 
   if (!LinkClass(klass)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmDefineFail", "%s link: %s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s link: %s",
                         descriptor.c_str(), last_error_.c_str());
 #endif
     return nullptr;
@@ -1038,7 +1038,7 @@ VClass* ClassLinker::ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* 
   const std::string type_desc(dex->GetTypeDescriptor(type_idx));
   VClass* k = FindClassImpl(state, loader, type_desc);
   if (k == nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmPm",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                         "ResolveTypeFail dex=%p desc=%s st=%p loader=%p default_has=%d boot_has=%d last=%s",
                         static_cast<void*>(dex), type_desc.c_str(),
                         static_cast<void*>(st), static_cast<void*>(loader),
@@ -1115,7 +1115,7 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMSt
 #if defined(__ANDROID__)
     {
       std::string desc(dex->GetTypeDescriptor(mid.class_idx));
-      __android_log_print(ANDROID_LOG_WARN, "DexVmMethodMissNullClass",
+      __android_log_print(ANDROID_LOG_WARN, "NestVmMethodMissNullClass",
                           "dex=%p idx=%u type_idx=%u desc=%s err=%s",
                           (void*)dex, method_idx, mid.class_idx, desc.c_str(),
                           last_error_.c_str());
@@ -1179,7 +1179,7 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMSt
       };
       for (auto& m : klass->direct_methods) append_sig(m, 'D');
       for (auto& m : klass->virtual_methods) append_sig(m, 'V');
-      __android_log_print(ANDROID_LOG_INFO, "DexVmMethodMiss",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmMethodMiss",
                           "klass=%s status=%d direct=%zu virtual=%zu dex=%p idx=%u loader=%p want=%s(%zu)ret=%s methods=%s",
                           klass->descriptor.c_str(), (int)klass->status,
                           klass->direct_methods.size(), klass->virtual_methods.size(),
@@ -1228,7 +1228,7 @@ VField* ClassLinker::ResolveField(dex::DexFile* dex, uint32_t field_idx) {
       chain += "(if=" + std::to_string(k->instance_fields.size()) +
                ",sf=" + std::to_string(k->static_fields.size()) + ")";
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmFieldMiss", "class=%s name=%s type=%s chain=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFieldMiss", "class=%s name=%s type=%s chain=%s",
                         klass->descriptor.c_str(), name.c_str(), type.c_str(), chain.c_str());
     last_error_ = "field not found: " + name;
   }
@@ -1240,7 +1240,7 @@ namespace {
 }  // namespace
 
 void ClassLinker::FinishClinit(VClass* klass, ClassStatus status) {
-  DEXVM_VERBOSE_LOGI("DexVmClinitDone", "%s status=%d tid=%d",
+  NESTVM_VERBOSE_LOGI("NestVmClinitDone", "%s status=%d tid=%d",
                      klass ? klass->descriptor.c_str() : "(null)",
                      klass ? (int)status : -1, (int)syscall(SYS_gettid));
   {
@@ -1299,7 +1299,7 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
         // 条件变量上不再执行 Java 代码，但调用方帧仍在栈上（GC 会保守扫描）；
         // 登记为 GC 安全点阻塞，避免 GC STW 为等待 clinit 的线程固定空等 5s，
         // 甚至与持有该类初始化权的线程触发 GC 形成等待超时链。
-        DexVmGuestNativeBlockBegin();
+        NestVmGuestNativeBlockBegin();
         // 等待必须是可取消的：guest 进入收卷后，持有 <clinit> 的线程可能已被
         // 静默中止或直接退出，这里不能无限期阻塞在 condition_variable 上。
         // 用短超时轮询取消标志（对应 ART 线程挂起/中断等待 monitor 的语义），
@@ -1316,12 +1316,12 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
             void* cur_owner = nullptr;
             auto cur = clinit_owners_.find(klass);
             if (cur != clinit_owners_.end()) cur_owner = cur->second;
-            DEXVM_VERBOSE_LOGI("DexVmClinitStuck", "%s waited %llu ms owner=%p me=%p",
+            NESTVM_VERBOSE_LOGI("NestVmClinitStuck", "%s waited %llu ms owner=%p me=%p",
                                klass->descriptor.c_str(),
                                (unsigned long long)stalled_ms, cur_owner, me);
           }
         }
-        DexVmGuestNativeBlockEnd();
+        NestVmGuestNativeBlockEnd();
         const bool wait_cancelled = GuestExecutionCancelled() &&
                                     klass->status == ClassStatus::kInitializing;
         const uint64_t waited_ns = static_cast<uint64_t>(
@@ -1329,7 +1329,7 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
                 std::chrono::steady_clock::now() - wait_start).count());
         clinit_wait_nanos_.fetch_add(waited_ns, std::memory_order_relaxed);
         if (waited_ns > 100ull * 1000 * 1000) {
-          DEXVM_VERBOSE_LOGI("DexVmClinitWait", "%s waited %llu ms", klass->descriptor.c_str(),
+          NESTVM_VERBOSE_LOGI("NestVmClinitWait", "%s waited %llu ms", klass->descriptor.c_str(),
                              (unsigned long long)(waited_ns / 1000000));
         }
 
@@ -1351,7 +1351,7 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
         // 认领初始化（状态 + owner 同刻登记）。
         klass->status = ClassStatus::kInitializing;
         clinit_owners_[klass] = me;
-        DEXVM_VERBOSE_LOGI("DexVmClinitClaim", "%s owner=%p tid=%d",
+        NESTVM_VERBOSE_LOGI("NestVmClinitClaim", "%s owner=%p tid=%d",
                            klass->descriptor.c_str(), me,
                            (int)syscall(SYS_gettid));
         break;
@@ -1437,7 +1437,7 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - clinit_start).count());
     if (clinit_ns > 100ull * 1000 * 1000) {
-      DEXVM_VERBOSE_LOGI("DexVmClinitSlow", "%s %llu ms", klass->descriptor.c_str(),
+      NESTVM_VERBOSE_LOGI("NestVmClinitSlow", "%s %llu ms", klass->descriptor.c_str(),
                          (unsigned long long)(clinit_ns / 1000000));
     }
     if (!clinit_ok) {
@@ -1546,7 +1546,7 @@ void ClassLinker::RetireDexFile(dex::DexFile* dex) {
       k->status = ClassStatus::kNotReady;
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmRetireDex",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmRetireDex",
                         "dex=%p classes=%zu sample=%s", (void*)dex, matched,
                         sample.c_str());
 #endif
@@ -1554,4 +1554,4 @@ void ClassLinker::RetireDexFile(dex::DexFile* dex) {
   dex_cache_epoch_.fetch_add(1, std::memory_order_release);
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

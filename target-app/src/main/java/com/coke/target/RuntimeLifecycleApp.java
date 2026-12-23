@@ -16,13 +16,13 @@ public class RuntimeLifecycleApp extends Application {
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
         lifecycleLog += "attachBaseContext;";
-        Log.i("DexVmTargetLifecycle", "attachBaseContext");
+        Log.i("NestVmTargetLifecycle", "attachBaseContext");
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
         lifecycleLog += "onCreate;";
-        Log.i("DexVmTargetLifecycle", "Application.onCreate");
+        Log.i("NestVmTargetLifecycle", "Application.onCreate");
     }
 }

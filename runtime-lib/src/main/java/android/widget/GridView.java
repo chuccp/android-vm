@@ -58,8 +58,32 @@ public class GridView extends AdapterView<ListAdapter> {
         for (int i = 0; i < getChildCount(); i++) {
             android.view.View child = getChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
-            child.measure(MeasureSpec.makeMeasureSpec(cellWidth, MeasureSpec.AT_MOST),
-                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            android.view.ViewGroup.LayoutParams lp = child.getLayoutParams();
+            final int cw = lp != null ? lp.width
+                    : android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            final int ch = lp != null ? lp.height
+                    : android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+            final int childWidthSpec;
+            if (cw == android.view.ViewGroup.LayoutParams.MATCH_PARENT) {
+                childWidthSpec = MeasureSpec.makeMeasureSpec(cellWidth, MeasureSpec.EXACTLY);
+            } else if (cw > 0) {
+                childWidthSpec = MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY);
+            } else {
+                childWidthSpec = MeasureSpec.makeMeasureSpec(cellWidth, MeasureSpec.AT_MOST);
+            }
+            final int childHeightSpec;
+            if (ch > 0) {
+                childHeightSpec = MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY);
+            } else if (ch == android.view.ViewGroup.LayoutParams.MATCH_PARENT) {
+                childHeightSpec = MeasureSpec.makeMeasureSpec(
+                        MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                                ? 0 : MeasureSpec.getSize(heightMeasureSpec),
+                        MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED
+                                ? MeasureSpec.UNSPECIFIED : MeasureSpec.AT_MOST);
+            } else {
+                childHeightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            }
+            child.measure(childWidthSpec, childHeightSpec);
             if (i % columns == 0) rows++;
         }
         int height = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED

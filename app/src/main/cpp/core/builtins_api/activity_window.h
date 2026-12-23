@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 // android.view.Window（framework_activity_window.cc；覆写面落点 BindWellKnownNatives）
 Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -32,4 +32,4 @@ Value WindowInsetsHostHideIme(VMState& state, VObject* self, const Value* args, 
 Value WindowInsetsHostApplied(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

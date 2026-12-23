@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 Value AOAIsAccessible(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AOASetAccessible(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -121,4 +121,4 @@ VField* MirrorField(VObject* o);
 Value ProxyDefine0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProxyIsProxy0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

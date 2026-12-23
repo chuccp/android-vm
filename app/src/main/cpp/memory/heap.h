@@ -14,12 +14,12 @@
 #include "runtime_lib/atomic.h"
 #include "runtime_lib/shared_mutex.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct ObjHeader;
 struct VClass;
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-namespace dexvm::mem {
+namespace nestvm::mem {
 
 // 挂起 GuestTask 的 fiber 栈/寄存器保存区枚举（gc.cc 保守栈扫描消费）：
 // add(base, bytes, arg) 登记一段需保守扫描的内存区。由 core/builtins.cc 在
@@ -274,7 +274,7 @@ inline __attribute__((always_inline)) bool Heap::IsHeapStartLockedFast(const voi
 
 inline __attribute__((always_inline)) bool Heap::IsHeapStart(const void* p) const {
   if (p == nullptr) return false;
-#if defined(DEXVM_HEAP_SELF_LOCK_CHECK)
+#if defined(NESTVM_HEAP_SELF_LOCK_CHECK)
   AssertNoGcLock("IsHeapStart");
 #endif
   const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
@@ -304,4 +304,4 @@ inline __attribute__((always_inline)) bool Heap::IsHeapStart(const void* p) cons
   return false;
 }
 
-}  // namespace dexvm::mem
+}  // namespace nestvm::mem

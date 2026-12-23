@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_shared_prefs_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_shared_prefs_tests"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 
@@ -35,8 +35,8 @@ fi
 # 1. 编译（core 内建 + framework 内建 + session IO + zlib）
 echo "==== compile shared_prefs_smoke ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
-  -DDEXVM_SESSION_IO \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -DNESTVM_SESSION_IO \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

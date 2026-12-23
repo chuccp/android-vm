@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_net_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_net_tests"
 FIXTURE_OUT="$CPP/tests/out"
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 
@@ -92,7 +92,7 @@ SOURCES=(
   "$CPP/tests/core/net_smoke.cc"
 )
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "${SOURCES[@]}" \
   -lz \
@@ -103,7 +103,7 @@ echo "==== run net_smoke (regular) ===="
 
 # 3. ASAN 双过
 echo "==== compile net_smoke (ASAN) ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -fsanitize=address \
   -I "$CPP" \
   "${SOURCES[@]}" \

@@ -2,10 +2,10 @@
 
 #include <string>
 
-namespace dexvm::diagnostics {
+namespace nestvm::diagnostics {
 
 void AppendProgress(const std::string& line);
 void ClearProgress();
 std::string SnapshotProgress();
 
-}  // namespace dexvm::diagnostics
+}  // namespace nestvm::diagnostics

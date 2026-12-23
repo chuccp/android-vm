@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 Value AtomicArrCompareAndExchange(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AtomicArrCompareAndSet(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -137,4 +137,4 @@ Value UnsafeStaticFieldBase(VMState& state, VObject* self, const Value* args, si
 Value UnsafeStaticFieldOffset(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UnsafeThrowException(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

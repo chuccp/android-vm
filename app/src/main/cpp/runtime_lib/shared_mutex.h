@@ -8,7 +8,7 @@
 
 #include "runtime_lib/mutex.h"
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 // VM 自有读写锁（对齐 std::shared_mutex 接口语义：读共享/写独占/写者优先）。
 //
@@ -287,4 +287,4 @@ class VmSharedLock {
 
 using VmSharedMutexUniqueLock = VmUniqueLockT<VmSharedMutex>;
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

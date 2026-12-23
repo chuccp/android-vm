@@ -7,7 +7,7 @@
 
 #include "runtime_lib/mutex.h"
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 class VmCondVar {
  public:
@@ -93,4 +93,4 @@ class VmCondVar {
   std::condition_variable_any impl_;
 };
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

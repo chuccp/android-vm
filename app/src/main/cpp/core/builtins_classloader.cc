@@ -58,12 +58,11 @@
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/builtins_api/classloader.h"
-#include "vm/virtual_invoke.h"
-#include "core/framework_builtins.h"
+#include "core/virtual_invoke.h"
 #include "core/lib_object_factory.h"
-#include "core/framework_api/misc.h"
+#include "core/process_context.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- intrinsic 实现（java/lang/ClassLoader 双亲委派模板 + dalvik.system）----
@@ -216,7 +215,7 @@ void PopulateDexPathList(VMState& state, VObject* loader, classpath::LoaderState
 
 Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmMemDexMap",
                       "BdlInitCore dexPath=%s", Mutf8Arg(args[0]).c_str());
 #endif
   ClassLinker* linker = state.linker;
@@ -270,11 +269,11 @@ Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n
   if (st == nullptr) return Value{};
   auto probe_dir = [&](const std::string& dir) -> std::string {
     if (dir.empty()) return "";
-    std::string host_dir = dexvm::runtime::GuestPathToHost(dir);
-    if (host_dir.empty() || host_dir.rfind("/.dexvm-denied-host-path", 0) == 0) return "";
+    std::string host_dir = nestvm::runtime::VmPathToHost(dir);
+    if (host_dir.empty() || host_dir.rfind("/.nestvm-denied-host-path", 0) == 0) return "";
     const std::string candidate = host_dir + "/" + libname + ".so";
     if (::access(candidate.c_str(), R_OK) != 0) return "";
-    return dexvm::runtime::HostPathToGuest(candidate);
+    return nestvm::runtime::HostPathToGuest(candidate);
   };
   std::string found;
   const std::string& lib_path = st->native_library_path;
@@ -290,7 +289,7 @@ Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n
   if (found.empty()) {
     // 设备安装布局：Context 的 nativeLibraryDir 也属于该类加载器可查目录
     // （AOSP Runtime 安装时会把它加入 DexPathList；此处做等价兜底）。
-    found = probe_dir(dexvm::runtime::GetContextNativeLibDir());
+    found = probe_dir(nestvm::runtime::GetContextNativeLibDir());
   }
   if (found.empty()) return Value{};
   const std::u16string found_u16(found.begin(), found.end());
@@ -333,14 +332,14 @@ namespace {
 void MapInMemoryDexRegion(VMState& state, const std::vector<uint8_t>& bytes) {
   NamedMemoryMapper mapper = GetNamedMemoryMapper();
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmMemDexMap",
                       "enter size=%zu mapper=%p", bytes.size(),
                       reinterpret_cast<void*>(mapper));
 #endif
   if (mapper == nullptr) return;
   uint64_t guest = mapper(state, "apk@classes.dex", bytes.data(), bytes.size());
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmMemDexMap",
                       "map apk@classes.dex size=%zu guest=0x%llx",
                       bytes.size(), (unsigned long long)guest);
 #endif
@@ -413,7 +412,7 @@ void PopulateDexPathList(VMState& state, VObject* loader, classpath::LoaderState
     }
   }
   SetRefField(loader, pl_field->offset, reinterpret_cast<ObjHeader*>(pl));
-  __android_log_print(ANDROID_LOG_INFO, "DexVmSyncDpl", "populate loader=%p cls=%s dexs=%zu", (void*)loader,
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSyncDpl", "populate loader=%p cls=%s dexs=%zu", (void*)loader,
                       loader->klass ? loader->klass->descriptor.c_str() : "?", n);
 }
 }  // namespace
@@ -426,7 +425,7 @@ void SyncDexPathListElements(VMState& state, VObject* path_list) {
     loader = reinterpret_cast<VObject*>(GetRefField(path_list, cf->offset));
   }
   classpath::LoaderState* st = loader != nullptr ? reg.Lookup(loader) : nullptr;
-  __android_log_print(ANDROID_LOG_INFO, "DexVmSyncDpl", "pathList=%p loader=%p st=%p", (void*)path_list, (void*)loader, (void*)st);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSyncDpl", "pathList=%p loader=%p st=%p", (void*)path_list, (void*)loader, (void*)st);
   if (st == nullptr) return;
   VField* ef = FindInstanceField(path_list->klass, "dexElements");
   if (ef == nullptr) return;
@@ -441,7 +440,7 @@ void SyncDexPathListElements(VMState& state, VObject* path_list) {
     VObject* dex_obj = reinterpret_cast<VObject*>(GetRefField(elem, df->offset));
     if (dex::DexFile* d = reg.LookupDexFileObject(dex_obj)) dex_files.push_back(d);
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmSyncDpl", "elements=%d resolved=%zu prev=%zu", elems->length, dex_files.size(), st->dex_files.size());
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSyncDpl", "elements=%d resolved=%zu prev=%zu", elems->length, dex_files.size(), st->dex_files.size());
   if (!dex_files.empty()) st->dex_files = std::move(dex_files);
 }
 
@@ -460,7 +459,7 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
     static int dump_i = 0;
     if (dump_i < 30) {
       char path[128];
-      snprintf(path, sizeof(path), "/data/data/com.dexvm.host/files/dump_%02d.dex", dump_i++);
+      snprintf(path, sizeof(path), "/data/data/com.nestvm.host/files/dump_%02d.dex", dump_i++);
       if (FILE* fp = fopen(path, "wb")) {
         fwrite(blob.data(), 1, blob.size(), fp);
         fclose(fp);
@@ -665,7 +664,7 @@ void ParseServiceConfig(const std::vector<uint8_t>& bytes, std::vector<std::stri
 // 否则恒空——boot runtime.dex 无资源语义一致）
 void SLCollectResources(const std::string& name, classpath::LoaderState* st,
                         std::vector<classpath::ResourceHit>* out) {
-#ifdef DEXVM_SESSION_IO
+#ifdef NESTVM_SESSION_IO
   classpath::GetLoaderResources(st, name, out);
 #else
   (void)name;
@@ -930,7 +929,7 @@ bool ReadResourceURLBytes(VMState& state, VObject* url, std::vector<uint8_t>* ou
     std::string host_zip = zip;
     struct stat zst {};
     if (::stat(host_zip.c_str(), &zst) != 0) {
-      host_zip = dexvm::runtime::GuestPathToHost(zip);
+      host_zip = nestvm::runtime::VmPathToHost(zip);
     }
     std::vector<classpath::ResourceHit> hits;
     std::string err;
@@ -946,7 +945,7 @@ bool ReadResourceURLBytes(VMState& state, VObject* url, std::vector<uint8_t>* ou
     std::string host_path = path;
     struct stat fst {};
     if (::stat(host_path.c_str(), &fst) != 0) {
-      host_path = dexvm::runtime::GuestPathToHost(path);
+      host_path = nestvm::runtime::VmPathToHost(path);
     }
     std::ifstream f(host_path, std::ios::binary);
     if (!f) return false;
@@ -1233,7 +1232,7 @@ Value SLParseConfig(VMState& state, VObject* self, const Value* args, size_t n, 
   std::string spec = URLSpecFromFields(static_cast<VObject*>(args[0].ref));
   std::vector<uint8_t> bytes;
   bool have = false;
-#ifdef DEXVM_SESSION_IO
+#ifdef NESTVM_SESSION_IO
   // "jar:file:<zip>!/<entry>" → zip + entry（ResourceHit.url 生成约定的逆）
   const std::string kPrefix = "jar:file:";
   if (spec.rfind(kPrefix, 0) == 0) {
@@ -1363,7 +1362,7 @@ Value MakeDexElementsCommon(VMState& state, const Value* args, size_t n, bool* o
   if (elem_cls == nullptr) { *ok = false; return Value{}; }
   VClass* elem_arr_cls = state.linker->FindArrayClass(elem_cls);
   if (elem_arr_cls == nullptr) { *ok = false; return Value{}; }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmDpl",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmDpl",
                       "makeDexElements n=%zu loader=%p st=%p elem=%s arr=%s",
                       n, loader_obj, st, elem_cls->descriptor.c_str(),
                       elem_arr_cls->descriptor.c_str());
@@ -1374,15 +1373,15 @@ Value MakeDexElementsCommon(VMState& state, const Value* args, size_t n, bool* o
       VField* def = FindInstanceField(pl->klass, "dexElements");
       VArray* de = def ? reinterpret_cast<VArray*>(GetRefField(pl, def->offset)) : nullptr;
       if (de != nullptr) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmDpl", "before dexElements arrklass=%s len=%d",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDpl", "before dexElements arrklass=%s len=%d",
                             de->klass ? de->klass->descriptor.c_str() : "?", de->length);
         for (int32_t j = 0; j < de->length; j++) {
           VObject* e = reinterpret_cast<VObject*>(GetArrRef(de, j));
-          __android_log_print(ANDROID_LOG_INFO, "DexVmDpl", "  [%d] obj=%p klass=%s", j, e,
+          __android_log_print(ANDROID_LOG_INFO, "NestVmDpl", "  [%d] obj=%p klass=%s", j, e,
                               e && e->klass ? e->klass->descriptor.c_str() : "null");
         }
       } else {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmDpl", "before dexElements null");
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDpl", "before dexElements null");
       }
     }
   }
@@ -1505,4 +1504,4 @@ Value DexPathListOptimizedPathFor(VMState& state, VObject* self, const Value* ar
   return r;
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

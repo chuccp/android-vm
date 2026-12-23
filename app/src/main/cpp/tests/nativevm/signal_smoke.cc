@@ -39,7 +39,7 @@ void MovWide(std::vector<uint32_t>* code, int reg, uint64_t value) {
 }  // namespace
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   NativeRuntime runtime;
   std::string error;
   bool pass = Check(runtime.PrepareJniShell(&error),
@@ -85,7 +85,7 @@ int main() {
 
   uint32_t next_child_pid = 31000;
   runtime.SetProcessIdentity(
-      "com.dexvm.signal-test", "/tmp", 30001, 10000, 20001,
+      "com.nestvm.signal-test", "/tmp", 30001, 10000, 20001,
       [](void* context) {
         return ++*static_cast<uint32_t*>(context);
       },
@@ -786,7 +786,7 @@ int main() {
   NativeRuntime stop_runtime;
   std::string stop_error;
   bool stop_ready = stop_runtime.PrepareJniShell(&stop_error);
-  stop_runtime.SetProcessIdentity("com.dexvm.stop-test", "/tmp", 50001, 10000,
+  stop_runtime.SetProcessIdentity("com.nestvm.stop-test", "/tmp", 50001, 10000,
                                   20003);
   uint64_t stop_kill_token = 0;
   stop_ready &= stop_runtime.FindExternalSymbol("kill", &stop_kill_token);
@@ -841,7 +841,7 @@ int main() {
   std::string kill_error;
   bool kill_ready =
       kill_runtime.PrepareJniShell(&kill_error);
-  kill_runtime.SetProcessIdentity("com.dexvm.kill-test", "/tmp", 40001, 10000,
+  kill_runtime.SetProcessIdentity("com.nestvm.kill-test", "/tmp", 40001, 10000,
                                   20002);
   uint64_t kill_self_token = 0;
   kill_ready &=

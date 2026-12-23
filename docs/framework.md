@@ -19,7 +19,7 @@ Guest APK
   -> Guest Java 生命周期
   -> View measure / layout / draw
   -> SceneFrame / ScenePatch
-  -> 宿主 GuestSceneView
+  -> 宿主 SceneView
   -> Canvas 绘制与平台 View 代理
   <- 触摸 / 键盘 / IME / 控件事件
 ```
@@ -35,7 +35,7 @@ flowchart TB
     subgraph Host["Android 宿主进程 com.dexvm.host"]
         Activity["MainActivity / HostShell"]
         Catalog["ApkCatalog / 导入与替换"]
-        Surface["GuestSurfaceHost / GuestSceneView"]
+        Surface["SurfaceHost / SceneView"]
         Platform["HostUiBridge / 字体 / TLS / Toast / 通知 / 传感器"]
         MCP["McpServerService / JSON-RPC 控制面"]
     end
@@ -51,7 +51,7 @@ flowchart TB
         Session["AppProcessManager / SessionState"]
         Java["DEX / ClassLinker / Interpreter"]
         Heap["Object Model / Heap / GC"]
-        Sched["GuestTask / Carrier / Scheduler"]
+        Sched["Guest OS 线程 / Looper"]
         JNIEnv["Guest JNIEnv / JavaVM"]
         NativeVM["ELF / AArch64 / syscall / pthread / TLS"]
         Framework["LifecycleDriver / View / Resource"]
@@ -108,7 +108,7 @@ flowchart TB
 
 仓库中的 `multi-app-a`、`multi-app-b` 目前没有写入根
 `settings.gradle.kts`，因此不属于默认 Gradle 构建图。多应用能力的正式入口
-仍是 `AppProcessManager` 和宿主 `GuestTask` 管理链。
+仍是 `AppProcessManager` 和宿主 `AppTask` 管理链。
 
 ### 3.1 C++ 链接单元
 
@@ -120,14 +120,12 @@ flowchart TB
 | `dexvm_dex` | DEX 文件、code item、opcode、MUTF-8、校验 |
 | `dexvm_memory` | 非移动对象堆、分配、句柄、GC 扫描支持 |
 | `dexvm_runtime_primitives` | 定时队列等原生执行原语 |
-| `dexvm_coroutine` | GuestTask、fiber 切换、多 Carrier 调度 |
 | `dexvm_hostbridge` | Toast、通知、弹层、传感器、宿主 UI 请求队列 |
 | `dexvm_runtime` | 对象模型、类链接、解释器、异常、内建类、Framework 语义、GC |
 | `dexvm_jni` | Guest JNIEnv/JavaVM、引用表、反射、JNI native 绑定 |
 | `dexvm_nativevm` | ELF、Guest 地址空间、AArch64 CPU、线程、TLS、signal、syscall |
 | `dexvm_apk_resources` | APK zip、DEX 抽取、Manifest、资源表、资源 XML 与 assets |
 | `dexvm_classpath` | LoaderRegistry、DexPathList 等价模型、DEX 归属 |
-| `dexvm_binder` | Guest Binder 域 |
 | `dexvm_framework` | 生命周期、measure/layout/draw 与渲染入口 |
 | `dexvm_bridge` | ViewSnapshot、输入桥、UI 协议、Scene 全量帧与 patch |
 | `dexvm_runtime_session` | App 进程、会话、窗口、展示与输入状态 |
@@ -157,15 +155,15 @@ flowchart TB
 ### 4.1 宿主与 VM
 
 宿主进程级共享对象由
-[HostApplication.java](../app/src/main/java/com/dexvm/host/HostApplication.java)
+[HostApplication.java](../app/src/main/java/com/nestvm/host/HostApplication.java)
 持有，当前包括：
 
 - 一个 `ApkCatalog`。
-- 一个 `GuestSessionCoordinator`。
+- 一个 `SessionCoordinator`。
 - TLS、字体、Skia path 等宿主服务 worker 的一次性启动状态。
 
 `MainActivity` 只负责当前前台显示和交互，不作为 VM 的永久所有权者。它通过
-[ActivitySessionGateway.java](../app/src/main/java/com/dexvm/host/ui/ActivitySessionGateway.java)
+[ActivitySessionGateway.java](../app/src/main/java/com/nestvm/host/ui/ActivitySessionGateway.java)
 向 MCP 暴露受限的 UI 操作面。
 
 ### 4.2 多 Guest App
@@ -180,7 +178,7 @@ flowchart TB
 - 虚拟 PID、UID 与父 PID。
 
 宿主 Java 侧对应的任务对象是
-[GuestAppTask.java](../app/src/main/java/com/dexvm/host/runtime/GuestAppTask.java)。
+[AppTask.java](../app/src/main/java/com/nestvm/host/runtime/AppTask.java)。
 打开新 APK 会创建新任务；切回已有 APK 时调用
 `nativeSetActiveAppProcess()` 和 `nativeRequestAppProcessSnapshot()`，不会重建
 已有 VM。
@@ -192,7 +190,7 @@ flowchart TB
 `g_current_process`，不是按工作线程隔离的 thread-local。源码中的运行假设是
 同一时刻只有一个活跃 VM 会话；因此当前的“多 App”首先应理解为多任务保存与
 前台切换模型，不能直接等同于多个 VM 会话可以无约束地并行推进。若后续要增强
-并行切换，应优先把当前进程绑定改为任务/Carrier 局部上下文。
+并行切换，应优先把当前进程绑定改为任务/线程局部上下文。
 
 ### 4.3 单会话核心对象
 
@@ -212,11 +210,11 @@ Guest 会话持有：
 sequenceDiagram
     participant User as 用户/MCP
     participant UI as MainActivity
-    participant Task as GuestAppTask
+    participant Task as AppTask
     participant Host as 宿主服务
     participant JNI as NativeBridge
     participant VM as AppProcess/VM
-    participant Surface as GuestSurfaceHost
+    participant Surface as SurfaceHost
 
     User->>UI: 点击已安装 APK
     UI->>Task: 按 APK 路径查找或创建任务
@@ -237,11 +235,11 @@ sequenceDiagram
     Surface-->>UI: 首帧可显示
     User->>Surface: 点击、输入、滚动、IME
     Surface->>JNI: 输入回灌
-    JNI->>VM: 写入 SessionState 并唤醒 GuestTask
+    JNI->>VM: 写入 SessionState 并唤醒 guest 线程
 ```
 
 关键入口在
-[MainActivity.java](../app/src/main/java/com/dexvm/host/ui/MainActivity.java)：
+[MainActivity.java](../app/src/main/java/com/nestvm/host/ui/MainActivity.java)：
 
 - `openGuestApp()`：任务查找和激活。
 - `startGuestSession()`：在独立 32 MB 栈工作线程执行
@@ -250,7 +248,7 @@ sequenceDiagram
   snapshot。
 - `requestSessionExit()`：向当前 process 发出停止请求。
 
-[GuestSessionPump.java](../app/src/main/java/com/dexvm/host/runtime/GuestSessionPump.java)
+[SessionPump.java](../app/src/main/java/com/nestvm/host/runtime/SessionPump.java)
 在主线程执行两类轮询：
 
 - 约 16 ms 一次的 frame poll。
@@ -303,7 +301,7 @@ class data、static value 与 bytecode。
 
 `Heap` 使用非移动 mark-sweep 模型。对象地址稳定可简化 JNI handle 和原生引用，
 但堆需要保留分配区、存活块、空闲链和 pinned roots。解释器在解引用前执行堆归属
-检查，GC 则依赖 Carrier/fiber 根范围扫描。
+检查，GC 则依赖线程栈与 JNI 根范围扫描。
 
 ### 6.4 类和 API 的供给
 
@@ -342,59 +340,41 @@ System.loadLibrary / dlopen
 > `native_manager` 的同 ABI 宿主后端经 `LoadNativeLibrary` 加载，不经过下方
 > 的 Guest ELF/A64 链；该模式是不提供 Guest Native 隔离的兼容例外。完整
 > 实现清单、支持矩阵、测试覆盖和待实现项见
-> [Guest Native 运行时](guest-native-runtime.md)。
+> [Guest Native 运行时](native-runtime.md)。
 
 [NativeRuntime](../app/src/main/cpp/nativevm/native_runtime.h) 管理 Guest ELF
 模块、导出符号、依赖、TLS、pthread 身份、虚拟进程信息和 JNI shell。
-[guest_jni/jni_env.h](../app/src/main/cpp/guest_jni/jni_env.h) 提供与 Android
+[vm_jni/jni_env.h](../app/src/main/cpp/vm_jni/jni_env.h) 提供与 Android
 `jni.h` 槽位兼容的 JNIEnv/JavaVM 函数表。
 
 当前 Native 侧按职责拆分：
 
 | 领域 | 主要模块 |
 | --- | --- |
-| ELF/地址空间 | `elf_image.*`、`guest_address_space.*`、`module_loader.*` |
+| ELF/地址空间 | `elf_image.*`、`vm_address_space.*`、`module_loader.*` |
 | CPU | `a64_cpu.*`、`a64_cpu_fp.*`、`a64_cpu_jit.*`、`a64_cpu_memory.*` |
 | syscall | `syscall_dispatch.*`、`syscall_fd.*`、`syscall_vfs.*`、`syscall_io.*`、`syscall_event.*`、`syscall_net.*` |
-| 线程/同步 | `guest_thread.*`、`guest_futex.*`、`thread_mutex/condition/rwlock.*` |
-| ABI 辅助 | `guest_format.*`、`guest_math.*`、`guest_string.*`、`guest_signal.*` |
+| 线程/同步 | `vm_thread.*`、`vm_futex.*`、`thread_mutex/condition/rwlock.*` |
+| ABI 辅助 | `vm_format.*`、`vm_math.*`、`vm_string.*`、`vm_signal.*` |
 
 宿主构建同时产出 `arm64-v8a` 与 `x86_64`。Guest Native 主执行器当前以
 `a64_*` 为核心，涉及地址空间、寄存器、SIMD/NEON、原子、异常与 syscall 的 ABI
-投影；Guest ABI 支持矩阵见 [Guest Native 运行时](guest-native-runtime.md)，
+投影；Guest ABI 支持矩阵见 [Guest Native 运行时](native-runtime.md)，
 32 位当前不支持。
 
-## 8. 协程与多 Carrier 调度
+## 8. Guest Java 线程模型
 
-[scheduler.h](../app/src/main/cpp/coroutine/scheduler.h) 采用 Go GMP 风格：
+VM 内部不再使用 GuestTask / Carrier / fiber 协程调度器。当前模型是：
 
-- G：`GuestTask` 与其固定容量 fiber 栈。
-- M：`Carrier`，代表真实宿主 OS 线程。
-- P：`Processor`，持有本地 run queue 和调度循环。
-
-主要机制包括：
-
-- local run queue 与跨 P work stealing。
-- 全局 run queue 处理外部 spawn/wake。
-- timer queue 处理 sleep/deadline。
-- blocking native 时 handoff P，空闲后再取回。
-- native 回调任务使用 affinity，固定在原 Carrier。
-- GC safepoint、全局 stop-the-world 和 fiber 寄存器/栈根扫描。
-- 六维任务状态和单队列归属，避免同一 GuestTask 被两个 Carrier 同时执行。
-
-调度器头文件声明了锁顺序：
-
-```text
-safepoint_mu_
-  -> pool_mu_
-  -> wait_mu_
-  -> tasks_mu_
-  -> queue locks / affinity_mu
-  -> work_mu_
-  -> timer queue
-```
-
-新增并发路径应沿该方向加锁，任务执行期间不应持有调度器内部锁。
+- 一个 Guest Java `Thread` 对应一个宿主 OS 线程。
+- 该线程同时持有 guest native 执行上下文（A64 CPU context、guest native 栈、
+  TLS、pthread 身份与 JNIEnv）。
+- 阻塞 native 调用和锁等待直接阻塞对应宿主 OS 线程，不再 handoff 调度单元。
+- Guest `Looper` / `MessageQueue` 由阻塞式事件循环驱动，通过 fd/eventfd 或
+  宿主 VSYNC 回调唤醒，避免固定 tick 轮询空转。
+- APK 自身的 Kotlin 协程属于应用层，运行在 Guest Java 线程之上，不是 VM
+  调度器的一部分。
+- GC 根扫描覆盖各 Guest 线程栈、JNI 强引用及 VM 状态根。
 
 ## 9. Guest Java 与宿主能力接缝
 
@@ -432,9 +412,9 @@ Thread、View 等公开状态机仍应位于 `runtime-lib`，native 侧只保存
 宿主真实对象通过 long handle 或 registry id 在边界上传递，不应把宿主
 `jobject` 地址存进 Guest 字段。当前相关入口包括：
 
-- [HostObjectBridge.java](../app/src/main/java/com/dexvm/host/platform/HostObjectBridge.java)
-- [HostUiBridge.java](../app/src/main/java/com/dexvm/host/platform/HostUiBridge.java)
-- [builtins_view_seams.cc](../app/src/main/cpp/core/builtins_view_seams.cc)
+- [HostObjectBridge.java](../app/src/main/java/com/nestvm/host/platform/HostObjectBridge.java)
+- [HostUiBridge.java](../app/src/main/java/com/nestvm/host/platform/HostUiBridge.java)
+- [builtins_view_seams.cc](../app/src/main/cpp/framework/intrinsics/builtins_view_seams.cc)
 
 反射和 View 创建任务由宿主 worker pool 执行；需要 Android UI 线程的操作通过
 `runOnUiThread()` 投递。这样 Guest 可以同步得到句柄，而不把 Guest fiber 直接
@@ -442,7 +422,7 @@ Thread、View 等公开状态机仍应位于 `runtime-lib`，native 侧只保存
 
 ## 10. Android Framework 仿真
 
-Guest Framework 的主链位于 `core/framework_*`、`framework/*` 与
+Guest Framework 的主链位于 `framework/intrinsics/framework_*`、`framework/*` 与
 `runtime-lib/android/**`：
 
 | 领域 | 主要实现 |
@@ -498,7 +478,7 @@ Manifest 生成配置，实例化 Application、Provider 和 launcher Activity�
 - Toolbar、列表、网格、无障碍范围、集合信息等语义属性。
 - 有长度与类型约束的 typed property 表；未知 key 安全跳过。
 
-`SCN1` 当前版本为 11（`SCN1 v11`）。首帧发送全量 `SceneFrame`，后续通常发送
+`SCN1` 当前版本为 12（`SCN1 v12`）。首帧发送全量 `SceneFrame`，后续通常发送
 `ScenePatch`；宿主收到 revision 不匹配、revision 校验失败或 patch 应用失败时，
 请求重新发送全量 snapshot。Host 侧的 `SceneReader`/`SceneStore` 对 magic、
 version、kind、长度、重复 property、类型、引用和资源上限做严格校验。
@@ -509,16 +489,16 @@ version、kind、长度、重复 property、类型、引用和资源上限做严
 
 ```text
 NativeBridge.nativePollAppProcessFrames()
-  -> GuestSurfaceHost.applyFrames()
+  -> SurfaceHost.applyFrames()
   -> SceneCodec.decodeFrame / decodePatch（内部 SceneReader）
   -> SceneStore 事务提交与索引
-  -> GuestSceneView.setScene()（只做组件编排）
+  -> SceneView.setScene()（只做组件编排）
   -> SceneGeometry / ScenePainter / SceneStore
   -> HostWidgetAdapterRegistry / HostViewBinder / SurfaceController
   -> Android Canvas、宿主代理 View 与 Plugin
 ```
 
-[GuestSceneView.java](../app/src/main/java/com/dexvm/host/scene/GuestSceneView.java)
+[SceneView.java](../app/src/main/java/com/nestvm/host/scene/SceneView.java)
 是组合根，不再持有节点索引、Scene 字段解码、Widget 属性同步、Drawer 扫描、
 Overlay 推断、滚动算法或点击识别。对应职责位于：
 
@@ -533,7 +513,7 @@ Overlay 推断、滚动算法或点击识别。对应职责位于：
 - `codec/`：SceneCodec、SceneReader、SceneWriter。
 - `accessibility/AccessibilityAdapter` 与 `diagnostics/SceneDiagnostics`。
 
-[GuestSurfaceHost.java](../app/src/main/java/com/dexvm/host/runtime/GuestSurfaceHost.java)
+[SurfaceHost.java](../app/src/main/java/com/nestvm/host/runtime/SurfaceHost.java)
 负责：
 
 - guest 逻辑窗口与宿主视口尺寸。
@@ -545,10 +525,10 @@ Overlay 推断、滚动算法或点击识别。对应职责位于：
 ### 11.3 输入回灌
 
 触摸、按键、滚轮、手势、IME 与语义控件事件统一由
-[InputRouter.java](../app/src/main/java/com/dexvm/host/scene/controller/InputRouter.java)
+[InputRouter.java](../app/src/main/java/com/nestvm/host/scene/controller/InputRouter.java)
 进入。宿主把未接管的 action、pointer、时间和坐标送入
 `NativeBridge.nativeDispatchTouch()`，VM 写入当前 AppProcess 的
-`SessionState.touch_events`，并唤醒正在等待的 GuestTask。
+`SessionState.touch_events`，并唤醒正在等待的 guest Looper 线程。
 
 InputRouter 同时协调以下场景语义：
 
@@ -595,7 +575,7 @@ Layout 发布后的宿主 View 只做视觉代理，点击、长按、焦点、�
 InputRouter 通过 object id/语义事件回灌 Guest；同一节点不会同时由 Canvas 与
 宿主控件绘制。
 
-组件边界、`SCN1 v11` 协议、输入状态机和验收定义见
+组件边界、`SCN1 v12` 协议、输入状态机和验收定义见
 [`ui-architecture.md`](ui-architecture.md)。
 
 ## 12. 宿主平台桥与控制面
@@ -611,7 +591,7 @@ Guest/native enqueue
   -> BridgePump 轮询
   -> 宿主 Android API
   -> native*Complete / *Reply
-  -> 唤醒 GuestTask
+  -> 唤醒 guest 线程
 ```
 
 `native*Take()` 通常采用短超时，worker 线程可周期性检查退出条件。
@@ -634,13 +614,13 @@ Guest/native enqueue
 
 ### 12.3 MCP
 
-[McpServerService.java](../app/src/main/java/com/dexvm/host/mcp/McpServerService.java)
+[McpServerService.java](../app/src/main/java/com/nestvm/host/mcp/McpServerService.java)
 在宿主进程内提供本地 HTTP JSON-RPC 控制面。
-[McpToolCatalog.java](../app/src/main/java/com/dexvm/host/mcp/McpToolCatalog.java)
+[McpToolCatalog.java](../app/src/main/java/com/nestvm/host/mcp/McpToolCatalog.java)
 定义 APK 管理、启动/停止、输入、UI 查询、截图、日志和属性等工具。
 
-[McpVmGateway.java](../app/src/main/java/com/dexvm/host/mcp/McpVmGateway.java)
-通过 `GuestSessionGateway` 将非主线程调用切到主线程，避免 MCP 直接持有具体
+[McpVmGateway.java](../app/src/main/java/com/nestvm/host/mcp/McpVmGateway.java)
+通过 `SessionGateway` 将非主线程调用切到主线程，避免 MCP 直接持有具体
 `Activity` 类型。MCP 属于控制与验证面，不参与 Guest 类加载或 UI 运行语义。
 
 ## 13. 状态与线程模型
@@ -651,7 +631,7 @@ Guest/native enqueue
 | --- | --- |
 | 宿主 main thread | Activity、View、IME、截图和部分桥接命令 |
 | Guest session worker | 每个 `nativeRunAppProcess()` 的 JNI 入口工作线程 |
-| Carrier OS thread | 调度器 M，执行 GuestTask fiber 和非阻塞 native |
+| Guest OS thread | 一个 Guest Java 线程对应一个宿主 OS 线程，执行 DEX、JNI 与 guest native |
 | 宿主 bridge worker | 字体、TLS、Skia、反射、Toast、通知、传感器等 |
 | MCP worker | HTTP 请求解析，访问 UI 时投递到宿主 main thread |
 
@@ -662,7 +642,7 @@ Guest/native enqueue
 - 跨 App 的宿主状态：`HostApplication`、`ApkCatalog`、
   `AppProcessManager.active_id_`。
 - 宿主 Android 对象状态：宿主 Java bridge，使用 handle 引用。
-- 纯显示缓存：`GuestSceneView` 和 Scene renderer。
+- 纯显示缓存：`SceneView` 和 Scene renderer。
 
 ## 14. 扩展时沿哪条链修改
 
@@ -680,7 +660,7 @@ Guest/native enqueue
 
 按能力来源选择实现位置：
 
-- 仅需 VM 数据：`core/framework_*.cc` 或 `apk_resources`。
+- 仅需 VM 数据：`framework/intrinsics/framework_*.cc` 或 `apk_resources`。
 - 需要真实 Android API：宿主 bridge + opaque handle。
 - 仅需界面状态：`runtime-lib/android/**`。
 - 需要遍历/布局/绘制：同时检查 `framework/render.cc`、`framework_view*.cc`
@@ -736,7 +716,7 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
 ```
 
 其中 `api_stub_gen.py` 会按输入 API dump 生成或更新 `api_stubs.inc`，属于生成
-工具而非只读检查。`builtin_lib_audit.py` 当前仍引用旧 `runtime-libs` 路径和
+工具而非只读检查。`builtin_lib_audit.py` 已指向当前 `runtime-lib` 路径，
 `/tmp/vm_api.txt`，使用前需要先更新路径。运行这两类 Python 工具前都应确认
 输入路径和预期差异。
 
@@ -744,10 +724,10 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
 
 - `core_tests.sh`、`interpreter_smoke`、`gc_tests.sh`
 - `jni_full_tests.sh`、`jni_deep_tests.sh`、`jni_shell_tests.sh`
-- `nativevm_tests.sh`、`thread_wait_tests.sh`、`coroutine_tests.sh`
+- `nativevm_tests.sh`、`thread_wait_tests.sh`
 - `lifecycle_tests.sh`、`resource_tests.sh`
 - `scene_protocol_tests.sh`、`scene_runtime_tests.sh`
-- `render_tests.sh` 是当前 Scene host 验收的兼容入口；`ui_bridge_tests.sh` 已退役（旧 `runtime-libs`/桥接物化链已移除）
+- `render_tests.sh` 是当前 Scene host 验收的兼容入口
 - `app_process_manager_tests.sh`、`device_tests.ps1`
 - `runtime_completion_tests.sh`、`coverage_matrix_tests.sh`
 
@@ -766,8 +746,8 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
    都可能让 patch 被拒绝并触发全量重取。
 5. **Guest 对象不能持有宿主 jobject。** 跨边界应使用 opaque handle；宿主对象
    释放后必须使对应 handle 显式失效。
-6. **不要在 Guest fiber 栈上做宿主 ART AttachCurrentThread。** 当前 native
-   contract 明确检查 GuestTask 栈边界，Carrier 应在 pthread 栈上完成 attach。
+6. **不要在 Guest 线程栈上做宿主 ART AttachCurrentThread。** 当前 native
+   contract 明确检查 Guest 线程栈边界，attach 应在宿主 OS 线程栈上完成。
 7. **未实现语义应显式失败。** API 桩、native call 和 syscall 不应返回会改变
    业务判断的伪成功值。
 8. **公开状态机不要复制到 C++。** C++ 更适合保存 backend 资源、VM 元数据和宿主
@@ -781,21 +761,20 @@ python tools/api_stub_gen.py /tmp/vm_api.txt
 
 首次阅读建议按调用链而非目录字母顺序：
 
-1. [MainActivity.java](../app/src/main/java/com/dexvm/host/ui/MainActivity.java)
-2. [NativeBridge.java](../app/src/main/java/com/dexvm/host/NativeBridge.java)
+1. [MainActivity.java](../app/src/main/java/com/nestvm/host/ui/MainActivity.java)
+2. [NativeBridge.java](../app/src/main/java/com/nestvm/host/NativeBridge.java)
 3. [runtime_contract.cpp](../app/src/main/cpp/contract/host_jni/runtime_contract.cpp)
 4. [AppProcessManager](../app/src/main/cpp/runtime_session/app_process_manager.h)
-5. [guest_session.h](../app/src/main/cpp/runtime_session/guest_session.h)
+5. [session.h](../app/src/main/cpp/runtime_session/session.h)
 6. [LifecycleDriver](../app/src/main/cpp/framework/lifecycle_driver.h)
 7. [ClassLinker](../app/src/main/cpp/core/class_linker.h)
 8. [Interpreter](../app/src/main/cpp/core/interpreter.h)
-9. [Scheduler](../app/src/main/cpp/coroutine/scheduler.h)
-10. [NativeRuntime](../app/src/main/cpp/nativevm/native_runtime.h)
-11. [Scene Protocol](../app/src/main/cpp/bridge/scene_protocol.h)
-12. [GuestSceneView.java](../app/src/main/java/com/dexvm/host/scene/GuestSceneView.java)
-13. [SceneCodec.java](../app/src/main/java/com/dexvm/host/scene/codec/SceneCodec.java)
-    / [SceneStore.java](../app/src/main/java/com/dexvm/host/scene/model/SceneStore.java)
-14. [McpVmGateway.java](../app/src/main/java/com/dexvm/host/mcp/McpVmGateway.java)
+9. [NativeRuntime](../app/src/main/cpp/nativevm/native_runtime.h)
+10. [Scene Protocol](../app/src/main/cpp/bridge/scene_protocol.h)
+11. [SceneView.java](../app/src/main/java/com/nestvm/host/scene/SceneView.java)
+12. [SceneCodec.java](../app/src/main/java/com/nestvm/host/scene/codec/SceneCodec.java)
+    / [SceneStore.java](../app/src/main/java/com/nestvm/host/scene/model/SceneStore.java)
+13. [McpVmGateway.java](../app/src/main/java/com/nestvm/host/mcp/McpVmGateway.java)
 
-掌握这十四处即可沿“安装 -> 启动 -> 执行 -> 出帧 -> 输入 -> 自动化”完整追踪
+掌握这十三处即可沿“安装 -> 启动 -> 执行 -> 出帧 -> 输入 -> 自动化”完整追踪
 主链；其余模块可按故障域再深入。

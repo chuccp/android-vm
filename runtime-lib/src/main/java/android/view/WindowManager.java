@@ -122,7 +122,7 @@ public interface WindowManager extends ViewManager {
         public int format;
         public int windowAnimations;
         public float alpha = 1.0f;
-        public float dimAmount = 1.0f;
+        public float dimAmount = 0.6f;
         public float screenBrightness = BRIGHTNESS_OVERRIDE_NONE;
         public float buttonBrightness = BRIGHTNESS_OVERRIDE_NONE;
         public int softInputMode;

@@ -25,9 +25,9 @@
 
 #include "bridge/bridge.h"
 #include "render_contract/draw_model.h"
-#include "runtime_session/guest_window.h"
+#include "model/app_window.h"
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 // ---- 通用宿主对象句柄（framework 桥接通用形）----
 
@@ -165,8 +165,8 @@ enum PropKey : uint16_t {
   kPropHostViewHandle = 93,     // kInt — real host View registry handle
   kPropWindowOverlayToken = 95, // kInt — 宿主弹层桥 token（PopupWindow/Dialog）
   kPropWindowOutsideTap = 96,   // kBool — 弹层外点关闭语义（Dialog 取消态）
-  kPropWindowId = 97,           // kInt — GuestWindow.windowId
-  kPropWindowType = 98,         // kInt — GuestWindowType（Activity/Dialog/Popup）
+  kPropWindowId = 97,           // kInt — AppWindow.windowId
+  kPropWindowType = 98,         // kInt — AppWindowType（Activity/Dialog/Popup）
   kPropIsImageView = 99,        // kBool — guest 类继承自 android.widget.ImageView
   kPropHint = 100,              // kString — TextView/EditText 提示文案
   kPropTextColorHint = 101,     // kInt — TextView/EditText hint 颜色 ARGB
@@ -229,9 +229,6 @@ struct ViewNode {
   std::vector<uint32_t> children; // 子节点 object_id（展开序追加）
 };
 
-uint32_t GuestStableObjectId(dexvm::runtime::VMState& state,
-                             dexvm::runtime::VObject* object);
-
 class ViewSnapshotBuilder;
 
 // Immutable capture of the Guest UI state at one consistency point. The
@@ -248,7 +245,7 @@ class ViewSnapshot {
   uint64_t captured_at_nanos() const { return captured_at_nanos_; }
   uint32_t revision() const { return revision_; }
   const std::vector<ViewNode>& nodes() const { return nodes_; }
-  const std::vector<session::GuestWindow>& windows() const { return windows_; }
+  const std::vector<session::AppWindow>& windows() const { return windows_; }
   const std::vector<std::array<int32_t, 4>>& damage() const { return damage_; }
 
  private:
@@ -259,7 +256,7 @@ class ViewSnapshot {
   uint64_t captured_at_nanos_ = 0;
   uint32_t revision_ = 0;
   std::vector<ViewNode> nodes_;
-  std::vector<session::GuestWindow> windows_;
+  std::vector<session::AppWindow> windows_;
   std::vector<std::array<int32_t, 4>> damage_;
 };
 
@@ -284,7 +281,7 @@ class ViewSnapshotBuilder {
   uint64_t captured_at_nanos = 0;
   uint32_t revision = 0;
   std::vector<ViewNode> nodes;
-  std::vector<session::GuestWindow> windows;
+  std::vector<session::AppWindow> windows;
   std::vector<std::array<int32_t, 4>> damage;
 
   ViewSnapshot Build() {
@@ -339,6 +336,9 @@ using render::DrawOp;
 // ---- 序列化 ----
 
 // Envelope 编码（全量或 patch + draw 段）。
+std::shared_ptr<const std::vector<uint8_t>> EncodeDrawStreamCached(
+    const void* view, const std::vector<DrawCommand>& commands, bool overlay);
+
 std::vector<uint8_t> SerializeFull(const ViewSnapshot& snap,
                                    const std::vector<DrawCommand>& draw);
 std::vector<uint8_t> SerializePatch(const ViewPatch& patch,
@@ -376,11 +376,6 @@ ViewPatch DiffSnapshots(const ViewSnapshot& base, const ViewSnapshot& next);
 std::map<int32_t, uint32_t> BuildViewIdMap(const ViewSnapshot& snap);
 const ViewNode* FindByGuestId(const ViewSnapshot& snap, int32_t guest_view_id);
 
-// ---- guest View 树 -> 快照（字段态：id/text/visibility/bounds/padding/…）----
-// 字段读取走 framework_view.cc 字段面约定（8 字节槽，按名 FindInstanceField）。
-ViewSnapshot BuildSnapshotFromGuest(dexvm::runtime::VMState& state,
-                                    dexvm::runtime::VObject* content_view);
-
 // ---- 缝A 记录 sink（bridge::DrawSink 实现体；协议流收集）----
 
 using ProtocolDrawSink = render::DrawCommandRecorder;
@@ -394,26 +389,4 @@ ViewTreeMirror& GlobalViewTreeMirror();
 // 会话复位（镜像/命令流/映射清零；测试逐场景调用）。
 void ResetUiBridgeProtocol();
 
-// ---- 缝B 导出器（bridge::ViewTreeExporterFn 实现体）----
-// traversal 后快照（字段态）-> diff/序列化 -> ui->PresentViewTree（桥轨 present，
-// 确认即首帧条件）。加到 Bridge 注册面（加载即挂）。
-bool ExportViewTree(dexvm::runtime::VMState* state,
-                    dexvm::runtime::VObject* content_view, int32_t width,
-                    int32_t height, dexvm::render::RenderOutput* output);
-
-// 同一导出路径，但复用调用方已经建好的快照 —— 帧循环里 DiffSnapshots 与
-// exporter 各建一次全量快照（每次都要逐节点回读 guest 字段），是本帧最大的
-// 单点开销。调用方已有 snap 时走这里，Guest 只 walk 一次。
-bool ExportViewTreeFromSnapshot(dexvm::runtime::VMState* state,
-                               dexvm::runtime::VObject* content_view,
-                               int32_t width, int32_t height,
-                               dexvm::render::RenderOutput* output,
-                               const ViewSnapshot& snap);
-
-// 模块加载自注册（SetViewTreeExporter + SetGlobalDrawSink；幂等）。
-void RegisterUiBridgeProtocol();
-
-// 全局 mirror/draw sink 复位（考卷/会话起点：下一次 present 走全量基线）。
-void ResetUiBridgeProtocol();
-
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

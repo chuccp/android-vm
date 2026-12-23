@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="xml_title">XML Runtime Layout</string>
-    <string name="xml_gallery_title">DexVM UI Gallery</string>
-    <string name="toolbar_title">DexVM Gallery</string>
+    <string name="xml_gallery_title">NestVM UI Gallery</string>
+    <string name="toolbar_title">NestVM Gallery</string>
     <string name="xml_gallery_subtitle">UI showcase on the guest DEX VM</string>
     <string name="menu_open">☰ Menu</string>
     <string name="menu_sections">Sections</string>

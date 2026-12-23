@@ -29,19 +29,19 @@
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::ToIntrinsicSlot;
-using dexvm::runtime::Value;
-using dexvm::runtime::VArray;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::ToIntrinsicSlot;
+using nestvm::runtime::Value;
+using nestvm::runtime::VArray;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
 
 int g_failures = 0;
 
@@ -156,12 +156,12 @@ VClass* MakeTestClass(ClassLinker& linker, VClass* class_class, const char* desc
   k->access_flags = access;
   k->object_size = static_cast<uint32_t>(sizeof(ObjHeader)) + inst_bytes;
   k->klass = class_class;
-  k->status = dexvm::runtime::ClassStatus::kInitialized;
+  k->status = nestvm::runtime::ClassStatus::kInitialized;
   linker.RegisterBuiltinClass(k);
   return k;
 }
 
-VMethod* AddCtorIntrinsic(VClass* k, dexvm::runtime::IntrinsicFn fn) {
+VMethod* AddCtorIntrinsic(VClass* k, nestvm::runtime::IntrinsicFn fn) {
   VMethod m;
   m.declaring = k;
   m.name = "<init>";
@@ -251,24 +251,24 @@ void DumpPending(VMState& state) {
 
 int main(int argc, char** argv) {
   std::printf("== serviceloader smoke (M5, P0 翻转后走 runtime.dex lib 实现) ==\n");
-  const std::string tmp = "/tmp/dexvm_sl_smoke";
+  const std::string tmp = "/tmp/nestvm_sl_smoke";
   const std::string runtime_dex =
       argc > 1 ? argv[1] : std::string("runtime-libs/build/runtime-dex/runtime.dex");
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   // ---- boot classpath：runtime.dex（lib ServiceLoader/URL/Optional/Enumeration 等）----
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
   {
     std::string err;
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) {
       std::printf("  error: %s\n", err.c_str());
@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       linker.AddBootDexFile(dex_file.get());
       owned_dex.push_back(std::move(dex_file));
@@ -389,9 +389,9 @@ int main(int argc, char** argv) {
   CHECK(WriteZip(tmp + "_c.zip", {{"META-INF/services/test.Svc", "test.ImplB\n"}}),
         "write zipC (chain fixture)");
   {
-    std::vector<dexvm::classpath::ResourceHit> hits;
+    std::vector<nestvm::classpath::ResourceHit> hits;
     std::string err;
-    CHECK(dexvm::apk::ReadZipResources(tmp + "_a.zip", "META-INF/services/test.Svc", &hits,
+    CHECK(nestvm::apk::ReadZipResources(tmp + "_a.zip", "META-INF/services/test.Svc", &hits,
                                            &err) &&
               hits.size() == 1,
           "ReadZipResources zipA: one hit");
@@ -429,11 +429,11 @@ int main(int argc, char** argv) {
 
   // ---- Loader 装配：parent(zipA) → child(zipB)；独立 loader 用 zipC ----
   auto& reg = linker.loaders();
-  dexvm::classpath::LoaderState* parent_st = reg.CreateLoader(reg.boot(), "");
+  nestvm::classpath::LoaderState* parent_st = reg.CreateLoader(reg.boot(), "");
   parent_st->resource_zips.push_back(tmp + "_a.zip");
-  dexvm::classpath::LoaderState* child_st = reg.CreateLoader(parent_st, "");
+  nestvm::classpath::LoaderState* child_st = reg.CreateLoader(parent_st, "");
   child_st->resource_zips.push_back(tmp + "_b.zip");
-  dexvm::classpath::LoaderState* solo_st = reg.CreateLoader(reg.boot(), "");
+  nestvm::classpath::LoaderState* solo_st = reg.CreateLoader(reg.boot(), "");
   solo_st->resource_zips.push_back(tmp + "_c.zip");
 
   VClass* cl_cls = linker.FindClass("Ljava/lang/ClassLoader;");
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
     CHECK(WriteZip(tmp + "_e1.zip",
                    {{"META-INF/services/test.Svc", "test.Missing\n"}}),
           "write zipE1 (missing class)");
-    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    nestvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_e1.zip");
     VObject* cl = linker.AllocObject(cl_cls);
     reg.BindObject(cl, st);
@@ -551,7 +551,7 @@ int main(int argc, char** argv) {
     CHECK(WriteZip(tmp + "_e2.zip",
                    {{"META-INF/services/test.Svc", "test.NotSubtype\n"}}),
           "write zipE2 (not a subtype)");
-    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    nestvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_e2.zip");
     VObject* cl = linker.AllocObject(cl_cls);
     reg.BindObject(cl, st);
@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
     CHECK(WriteZip(tmp + "_e3.zip",
                    {{"META-INF/services/test.Svc", "test.NoCtor\ntest.AbstractImpl\n"}}),
           "write zipE3 (not instantiable)");
-    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    nestvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_e3.zip");
     VObject* cl = linker.AllocObject(cl_cls);
     reg.BindObject(cl, st);
@@ -642,7 +642,7 @@ int main(int argc, char** argv) {
   // 5b. 同 loader 多 zip：zipB 在前/zipC 在后（注入序）→ 名序 [ImplA, ImplB]
   {
     bool ok = false;
-    dexvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
+    nestvm::classpath::LoaderState* st = reg.CreateLoader(reg.boot(), "");
     st->resource_zips.push_back(tmp + "_b.zip");
     st->resource_zips.push_back(tmp + "_c.zip");
     VObject* cl = linker.AllocObject(cl_cls);

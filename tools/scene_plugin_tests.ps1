@@ -1,14 +1,17 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Package = "com.coke.target"
 )
 
 # Verifies that plugin views (VideoView/WebView/Surface) are placed at their
 # Scene node origins. This catches the historical bug where
-# GuestSurfaceHostView.applyNode overwrote SurfaceController's resolved origin
+# SurfaceHostView.applyNode overwrote SurfaceController's resolved origin
 # with the node-local matrix translation, pinning plugin content to (0, 0).
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
@@ -40,7 +43,7 @@ function FindMenuRow([string]$Label) {
 }
 
 function TapToolbar([int]$Width, [int]$Height) {
-    $toolbar = Mcp "find_ui" @{ text = "DexVM Gallery"; contains = $true; limit = 1 }
+    $toolbar = Mcp "find_ui" @{ text = "NestVM Gallery"; contains = $true; limit = 1 }
     if ($toolbar.match_count -lt 1) { return }
     $bounds = $toolbar.nodes[0].bounds
     $h = [Math]::Max(1, [int]$bounds.bottom - [int]$bounds.top)

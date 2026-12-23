@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 
 // ---- 跨 TU 共享助手与内建面（定义见各 builtins*.cc）----
@@ -89,4 +89,4 @@ Value VMRuntimeSetHiddenApiAccessLogSampling(VMState& state, VObject* self, cons
 Value VMRuntimeSetHiddenApiExemptions(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VMRuntimeSetTargetHeapUtilization(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -21,7 +21,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_jni_deep_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_jni_deep_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
 
@@ -80,12 +80,12 @@ SOURCES=(
   "$CPP/memory/heap.cc"
   "$CPP/apk_resources/session.cc"
   "$CPP/classpath/loader_registry.cc"
-  "$CPP"/guest_jni/handle_table.cc
-  "$CPP"/guest_jni/jni_env.cc
+  "$CPP"/vm_jni/handle_table.cc
+  "$CPP"/vm_jni/jni_env.cc
   "$CPP"/native_binding/native_manager.cc
-  "$CPP"/native_binding/guest_native_search.cc
-  "$CPP"/native_binding/guest_native_jni_runtime.cc
-  "$CPP"/guest_jni/reflection.cc
+  "$CPP"/native_binding/native_search.cc
+  "$CPP"/native_binding/native_jni_runtime.cc
+  "$CPP"/vm_jni/reflection.cc
   "$CPP"/nativevm/*.cc
   "$CPP"/dex/dex_file.cc
   "$CPP"/dex/dex_verify.cc
@@ -95,7 +95,7 @@ SOURCES=(
   "$CPP/tests/core/jni_deep_smoke.cc"
 )
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "${SOURCES[@]}" \
@@ -107,7 +107,7 @@ echo "==== run jni_deep_smoke (regular) ===="
 
 # 3. ASAN 双过
 echo "==== compile jni_deep_smoke (ASAN) ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -fsanitize=address \
   -I "$CPP" \

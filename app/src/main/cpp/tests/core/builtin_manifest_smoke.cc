@@ -9,7 +9,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "memory/heap.h"
 
 namespace {
@@ -28,16 +28,16 @@ void Check(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
-  using dexvm::runtime::BuiltinClassManifest;
-  using dexvm::runtime::ClassLinker;
-  using dexvm::runtime::CoreBuiltinClassManifest;
-  using dexvm::runtime::FrameworkBuiltinClassManifest;
-  using dexvm::runtime::InternTable;
-  using dexvm::runtime::RegisterBuiltins;
-  using dexvm::runtime::RegisterFrameworkBuiltins;
-  using dexvm::runtime::VerifyBuiltinClassSet;
+  using nestvm::runtime::BuiltinClassManifest;
+  using nestvm::runtime::ClassLinker;
+  using nestvm::runtime::CoreBuiltinClassManifest;
+  using nestvm::runtime::FrameworkBuiltinClassManifest;
+  using nestvm::runtime::InternTable;
+  using nestvm::runtime::RegisterBuiltins;
+  using nestvm::runtime::RegisterFrameworkBuiltins;
+  using nestvm::runtime::VerifyBuiltinClassSet;
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
 

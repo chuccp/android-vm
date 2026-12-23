@@ -32,16 +32,16 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VMethod;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VMethod;
 
 std::string ResultUtf8(const Value& r) {
-  auto* s = reinterpret_cast<dexvm::runtime::VString*>(r.ref);
+  auto* s = reinterpret_cast<nestvm::runtime::VString*>(r.ref);
   return s != nullptr ? s->ToModifiedUtf8() : "<null>";
 }
 
@@ -59,7 +59,7 @@ VMethod* FindStaticNoArgString(VClass* klass, const char* name) {
 
 void DumpThrow(VMState& state) {
   if (state.pending_exception != nullptr) {
-    auto* obj = reinterpret_cast<dexvm::runtime::VObject*>(state.pending_exception.get());
+    auto* obj = reinterpret_cast<nestvm::runtime::VObject*>(state.pending_exception.get());
     std::string desc = obj->klass != nullptr ? obj->klass->descriptor : "null";
     std::string msg;
     for (auto* k = obj->klass; k != nullptr; k = k->super_class) {
@@ -67,7 +67,7 @@ void DumpThrow(VMState& state) {
         if (f.name == "detailMessage") {
           uint64_t slot;
           std::memcpy(&slot, obj->field_data() + f.offset, sizeof(slot));
-          auto* str = reinterpret_cast<dexvm::runtime::VString*>(
+          auto* str = reinterpret_cast<nestvm::runtime::VString*>(
               static_cast<uintptr_t>(slot));
           if (str != nullptr) msg = str->ToModifiedUtf8();
           break;
@@ -92,16 +92,16 @@ int main(int argc, char** argv) {
   const std::string fixture_dex =
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/mh-fixture.dex";
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned;
   // 打开两个 dex（读入内存后 DexFile::Open(data,size)）
   struct Blob {
     std::vector<uint8_t> bytes;
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
   }
   for (auto& b : blobs) {
     std::string err;
-    auto dex = dexvm::dex::DexFile::Open(b.bytes.data(), b.bytes.size(), &err);
+    auto dex = nestvm::dex::DexFile::Open(b.bytes.data(), b.bytes.size(), &err);
     CHECK(dex != nullptr, ("parse " + b.name).c_str());
     if (dex == nullptr) {
       std::printf("  error: %s\n", err.c_str());

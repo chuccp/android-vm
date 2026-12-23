@@ -24,7 +24,7 @@
 - 路线：guest 侧 `android.database.sqlite.SQLiteDatabase` 及 `SQLiteOpenHelper`/`SQLiteStatement`/`SQLiteCursor`/`ContentValues` 保持 Android API 语义，内部只序列化请求与反序列化结果；不在 VM 内实现 SQL 解释器或数据库文件格式。
 - 协议与线程：所有请求走统一小端队列（`id | lane | op | payloadLen | payload`）；guest 线程按 `CurrentGuestThreadHandle()` 映射 lane，宿主 `SqliteBridge` 为每个 lane 建立独立工作线程与连接表，保证事务/连接线程亲和，多 guest 线程可并发访问 SQLite。
 - 宿主执行：宿主 `SqliteBridge` 通过 `BridgePump` 消费 `NativeBridge.nativeSqliteTake()`，在独立 Java 线程调用宿主 `android.database.sqlite.SQLiteDatabase` 执行，再以 `nativeSqliteComplete` 回填响应并唤醒 guest；lane 空闲 60 秒自动关闭该 lane 的连接。
-- 路径映射：guest 数据库路径经 `GuestPathToHost` 映射到宿主应用目录；`Context.openOrCreateDatabase` 转调 `SQLiteDatabase.openOrCreateDatabase`，`deleteDatabase` 同步映射宿主文件。
+- 路径映射：guest 数据库路径经 `VmPathToHost` 映射到宿主应用目录；`Context.openOrCreateDatabase` 转调 `SQLiteDatabase.openOrCreateDatabase`，`deleteDatabase` 同步映射宿主文件。
 - 覆盖操作：OPEN/CLOSE、`execSQL`、INSERT/UPDATE/DELETE、`rawQuery`/`query`、`compileStatement` 的 execute/executeInsert/executeUpdateDelete/simpleQueryForLong/simpleQueryForString、事务 BEGIN/END_TRANSACTION（含 rollback）、版本读写、WAL、外键、最大大小/页大小、完整性检查、yield、`:memory:` 与 deleteDatabase。
 - 异常映射：宿主 `SQLiteConstraintException`/`SQLiteFullException`/`SQLiteException`/`IllegalArgumentException`/`IllegalStateException` 映射回 guest 对应异常类型。
 

@@ -9,7 +9,7 @@ import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 
 /**
- * Context 文件/存储面语义用例（core/framework_builtins.cc B 档方法面）。
+ * Context 文件/存储面语义用例（framework/intrinsics/framework_builtins.cc B 档方法面）。
  * 口径（AOSP ContextImpl）：dataDir/filesDir/cacheDir 路径自洽、目录取用即建、
  * File 面可读写；getDatabasePath/getDatabaseNames/deleteDatabase/getDir/
  * getSharedPreferencesPath/move*From 同族语义。每行输出 "name: OK" 或

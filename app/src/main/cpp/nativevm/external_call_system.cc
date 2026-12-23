@@ -4,7 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 int EmitGuestLog(int priority, const std::string &tag,
                  const std::string &message) {
@@ -527,4 +527,4 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

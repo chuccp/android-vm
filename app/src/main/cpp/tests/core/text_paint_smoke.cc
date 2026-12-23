@@ -18,7 +18,7 @@
 #include "bridge/ui_bridge_protocol.h"
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
@@ -39,18 +39,18 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::ClassStatus;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::ClassStatus;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
 
 // ---- 测试侧辅助 ----
 
@@ -126,25 +126,25 @@ int main(int argc, char** argv) {
       argc > 1 ? argv[1] : "runtime-libs/build/runtime-dex/runtime.dex";
 
   // ---- 引导 VM ----
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddBootDexFile(dex_file.get());
@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
     }
   }
   // 渲染管线登记（Canvas 内建 + View 缝）
-  dexvm::framework::RegisterRenderPipeline(&linker);
+  nestvm::framework::RegisterRenderPipeline(&linker);
 
   // ---- 1. 类面（lib 版 = dex_file != nullptr）----
   VClass* paint_cls = linker.FindClass("Landroid/graphics/Paint;");
@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
   // 测量缝契约：与 render.cc TextMeasureWidth 同值
   {
     const uint16_t chars[3] = {u'a', u'b', u'c'};
-    int32_t native_w = dexvm::framework::TextMeasureWidth(chars, 3, 16.0f);
+    int32_t native_w = nestvm::framework::TextMeasureWidth(chars, 3, 16.0f);
     CHECK(native_w == 48, "native TextMeasureWidth(abc,16)=48");
   }
   // getFontMetricsInt：ascent=-16, descent=4（s=2）
@@ -408,10 +408,10 @@ int main(int argc, char** argv) {
 
   // ---- 6. 命令流断言（测量→draw 同源；缝A，render 管线）----
   {
-    dexvm::framework::Canvas native_canvas(128, 64);
-    native_canvas.SetDrawSink(&dexvm::bridge::GlobalProtocolSink());
-    dexvm::bridge::GlobalProtocolSink().Clear();
-    dexvm::runtime::VObject* canvas_obj = dexvm::framework::WrapCanvas(state, &native_canvas);
+    nestvm::framework::Canvas native_canvas(128, 64);
+    native_canvas.SetDrawSink(&nestvm::bridge::GlobalProtocolSink());
+    nestvm::bridge::GlobalProtocolSink().Clear();
+    nestvm::runtime::VObject* canvas_obj = nestvm::framework::WrapCanvas(state, &native_canvas);
     CHECK(canvas_obj != nullptr, "WrapCanvas");
 
     VString* s = linker.AllocString(std::u16string(u"abc"));
@@ -442,12 +442,12 @@ int main(int argc, char** argv) {
       if (!ok) DumpEx(state);
       // 命令流：drawText(abc) 起点 (0,0)、字号 16；网格口径 3 格 x 16px = 48
       // 与 measureText(abc)=48 同源（文本测量→draw 契约）
-      const std::vector<dexvm::bridge::DrawCommand>& stream =
-          dexvm::bridge::GlobalProtocolSink().stream();
+      const std::vector<nestvm::bridge::DrawCommand>& stream =
+          nestvm::bridge::GlobalProtocolSink().stream();
       int text_ops = 0;
       bool text_ok = false;
-      for (const dexvm::bridge::DrawCommand& c : stream) {
-        if (c.op != dexvm::bridge::DrawOp::kDrawText) continue;
+      for (const nestvm::bridge::DrawCommand& c : stream) {
+        if (c.op != nestvm::bridge::DrawOp::kDrawText) continue;
         text_ops++;
         if (c.text == u"abc" && c.i[0] == 0 && c.i[1] == 0 && c.f[0] == 16.0f) text_ok = true;
       }

@@ -4,7 +4,7 @@
 
 #include "core/vm_types.h"
 
-namespace dexvm::diagnostics {
+namespace nestvm::diagnostics {
 
 void InstallDeviceExamServices();
 // Drop app-mode identity singletons (PackageManager summary objects) before a
@@ -13,12 +13,12 @@ void InstallDeviceExamServices();
 void ResetAppModeDeviceContext();
 std::string RunDeviceExam(const std::string& runtime_dex_path,
                           const std::string& apk_path);
-std::string DescribeGuestException(dexvm::runtime::ObjHeader* exception);
+std::string DescribeGuestException(nestvm::runtime::ObjHeader* exception);
 // Implicit service intent resolution against manifest <service><intent-filter>
 // (AOSP PackageManager.resolveService semantics). Returns false when unresolved.
-bool ResolveServiceComponentInfo(dexvm::runtime::VMState& state,
-                                 dexvm::runtime::ObjHeader* intent,
+bool ResolveServiceComponentInfo(nestvm::runtime::VMState& state,
+                                 nestvm::runtime::ObjHeader* intent,
                                  std::string* package_name,
                                  std::string* class_name);
 
-}  // namespace dexvm::diagnostics
+}  // namespace nestvm::diagnostics

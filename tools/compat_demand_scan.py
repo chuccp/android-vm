@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.join(HERE, "demand_report"))
 from extract_android_demand import Dex  # noqa: E402
 
 DEX_NAME = re.compile(r"classes\d*\.dex")
-BUILTIN_RE = re.compile(r'DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("L([^"]+);"\)')
+BUILTIN_RE = re.compile(r'NESTVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("L([^"]+);"\)')
 
 
 def normalize(desc):

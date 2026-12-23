@@ -2,12 +2,12 @@
 #include <android/log.h>
 #include <poll.h>
 #include <sys/stat.h>
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "nativevm/syscall_runtime.h"
-#include "nativevm/guest_signal.h"
+#include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 namespace {
@@ -161,7 +161,7 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
     if (guest_path == "/proc/self/status") {
       static std::atomic<int> status_open_logs{0};
       if (status_open_logs.fetch_add(1) < 6) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmStatLog",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmStatLog",
                             "openat status fd=%llu len=%zu tid=%d",
                             (unsigned long long)guest_fd,
                             entry.virtual_data.size(), (int)::gettid());
@@ -192,7 +192,7 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
                                static_cast<mode_t>(arguments[3]));
 #if defined(__ANDROID__)
   if (guest_path.find(".apk") != std::string::npos)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmOpenT", "guest=%s host=%s fd=%d",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmOpenT", "guest=%s host=%s fd=%d",
                         guest_path.c_str(), resolved.host_path.c_str(), host_fd);
 #endif
   if (host_fd < 0) return GuestSyscallResult::Error(errno);
@@ -414,7 +414,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
     if (virtual_data.rfind("Name:\tcom.sinyee", 0) == 0) {
       static std::atomic<int> status_read_logs{0};
       if (status_read_logs.fetch_add(1) < 12) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmStatLog",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmStatLog",
                             "read status fd=%llu off=%zu count=%llu copied=%zu tid=%d first=%.32s",
                             (unsigned long long)fd, virtual_offset,
                             (unsigned long long)count, copied, (int)::gettid(),
@@ -510,7 +510,7 @@ std::shared_ptr<EventState> event;
   struct stat st{};
   const bool regular = ::fstat(host_fd, &st) == 0 && S_ISREG(st.st_mode);
 #if defined(__ANDROID__)
-  if (dexvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
     static std::atomic<uint64_t> wr_logs{0};
     if ((wr_logs.fetch_add(1, std::memory_order_relaxed) & 0x3ff) == 0) {
       const size_t sample_len = std::min<size_t>(static_cast<size_t>(count),
@@ -520,7 +520,7 @@ std::shared_ptr<EventState> event;
         sample.assign(static_cast<const char*>(reinterpret_cast<const void*>(address)),
                       sample_len);
       for (char& ch : sample) if (static_cast<unsigned char>(ch) < 0x20) ch = '.';
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSysWr",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSysWr",
                           "fd=%llu host_fd=%d count=%llu regular=%d mode=%o sample=%s",
                           static_cast<unsigned long long>(fd), host_fd,
                           static_cast<unsigned long long>(count), regular ? 1 : 0,
@@ -1358,7 +1358,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
           has_virtual = !f->second.virtual_data.empty();
         }
       }
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmMapDiag",
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmMapDiag",
                           "fd=%llu host_fd=%d path=%s virtual=%d len=%llu prot=%d flags=0x%x off=%llu",
                           (unsigned long long)arguments[4], hfd, p.c_str(),
                           has_virtual ? 1 : 0,
@@ -1426,7 +1426,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       }
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmMmapFixed",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmMmapFixed",
                         "addr=0x%llx size=%zu prot=%d flags=0x%x",
                         static_cast<unsigned long long>(arguments[0]), size,
                         static_cast<int>(arguments[2]), flags);
@@ -1592,7 +1592,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       consumed += static_cast<size_t>(read_size);
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmMmapT",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmMmapT",
                         "addr=%p size=%zu consumed=%zu fd=%llu", memory, size,
                         consumed, static_cast<unsigned long long>(arguments[4]));
 #endif
@@ -1679,4 +1679,4 @@ GuestSyscallResult GuestSyscallDispatcher::Msync(uint64_t address,
              ? GuestSyscallResult::Ok()
              : GuestSyscallResult::Error(errno);
 }
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

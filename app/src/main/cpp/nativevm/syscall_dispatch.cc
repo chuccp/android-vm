@@ -1,15 +1,17 @@
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "nativevm/syscall_runtime.h"
 
 #include <atomic>
 #if defined(__ANDROID__)
+namespace nestvm::jni { const std::string& NativeCurrentGuestMethod(); }
+#endif
+#if defined(__ANDROID__)
 #include <android/log.h>
 #endif
-#include "nativevm/guest_signal.h"
-#include "native_binding/native_manager.h"
+#include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 GuestSyscallDispatcher::GuestSyscallDispatcher(GuestAddressSpace &address_space,
@@ -36,7 +38,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
   {
     static const bool sys_trace_enabled = [] {
       char value[PROP_VALUE_MAX] = {0};
-      return __system_property_get("debug.dexvm.systrace", value) > 0 &&
+      return __system_property_get("debug.nestvm.systrace", value) > 0 &&
              value[0] == '1';
     }();
     if (sys_trace_enabled &&
@@ -51,7 +53,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
         if (number == 56 || number == 48 || number == 78 || number == 79) {
           extra = " path=" + ReadString(arguments[1], 256);
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSysTrace",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSysTrace",
                             "tid=%u host=%d nr=%llu a0=%llx a1=%llx a2=%llx a3=%llx%s",
                             thread != nullptr ? thread->tid() : 0u,
                             static_cast<int>(::gettid()),
@@ -64,9 +66,9 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
       }
     }
   }
-  if (dexvm::runtime::VerboseDiagnosticsEnabled() &&
-      dexvm::jni::NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmSecSys",
+  if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      nestvm::jni::NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmSecSys",
                         "nr=%llu a0=%llx a1=%llx a2=%llx a3=%llx a4=%llx",
                         static_cast<unsigned long long>(number),
                         static_cast<unsigned long long>(arguments[0]),
@@ -331,7 +333,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
 #if defined(__ANDROID__)
     static std::atomic<int> ptrace_logs{0};
     if (ptrace_logs.fetch_add(1) < 24) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmPtrace",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmPtrace",
                           "tid=%u host=%d self_pid=%u req=%lld pid=%lld addr=%llx data=%llx traced=%d",
                           thread != nullptr ? thread->tid() : 0u,
                           static_cast<int>(::getpid()), self_pid,
@@ -584,7 +586,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
       const uint64_t bit = number < 64 ? (uint64_t{1} << number) : 0;
       const uint64_t prev = bit ? seen.fetch_or(bit) : 0;
       if (bit == 0 || (prev & bit) == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSem",
             "syscall ENOSYS num=%llu args=%llx,%llx,%llx,%llx,%llx,%llx",
             (unsigned long long)number,
             (unsigned long long)arguments[0], (unsigned long long)arguments[1],
@@ -836,4 +838,4 @@ GuestSyscallResult GuestSyscallDispatcher::Getrandom(uint64_t output,
   return GuestSyscallResult::Ok(bytes.size());
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

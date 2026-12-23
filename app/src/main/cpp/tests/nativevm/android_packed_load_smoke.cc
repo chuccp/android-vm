@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> provider;
   std::vector<uint8_t> elf;
   if (!ReadFile(argv[1], &provider) || !ReadFile(argv[2], &elf)) return 2;
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   NativeRuntime runtime;
   std::string error;
   NativeLoadResult provider_loaded = runtime.Load(

@@ -26,7 +26,7 @@
 #include <android/log.h>
 #endif
 
-namespace dexvm::mem {
+namespace nestvm::mem {
 
 namespace {
 constexpr size_t kAlign = 16;
@@ -43,13 +43,13 @@ uint32_t NextObjectIdentity() {
   return identity;
 }
 
-// 堆不变量诊断（低量：仅新建 region / 坏块时打点）。设备 logcat 标签 DexVmHeap；
+// 堆不变量诊断（低量：仅新建 region / 坏块时打点）。设备 logcat 标签 NestVmHeap；
 // 宿主测试无 android/log.h → printf。
 void HeapLog(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
 #if defined(__ANDROID__)
-  __android_log_vprint(ANDROID_LOG_INFO, "DexVmHeap", fmt, ap);
+  __android_log_vprint(ANDROID_LOG_INFO, "NestVmHeap", fmt, ap);
 #else
   std::vfprintf(stderr, fmt, ap);
   std::fputc('\n', stderr);
@@ -298,7 +298,7 @@ Heap::GcExclusiveLock::~GcExclusiveLock() {
 }
 
 void Heap::AssertNoGcLock(const char* api) const {
-#if defined(DEXVM_HEAP_SELF_LOCK_CHECK)
+#if defined(NESTVM_HEAP_SELF_LOCK_CHECK)
   if (g_gc_lock_owner == this) {
     std::fprintf(stderr,
                  "heap self-lock: public API %s called on the thread that "
@@ -647,7 +647,7 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
   // 本线程已持 GC 独占锁时的嵌套分配直接失败（防自锁；§8.1 要求分配路径
   // 不得在持写锁状态下进入 GC，反向亦然——GC 期间不允许继续分配）。
   // 其他线程在 GC 期间分配则正常阻塞在 mu_ 上，GC 结束后继续。
-#if defined(DEXVM_HEAP_SELF_LOCK_CHECK)
+#if defined(NESTVM_HEAP_SELF_LOCK_CHECK)
   if (g_gc_lock_owner == this) return nullptr;
 #endif
 
@@ -782,4 +782,4 @@ void Heap::Sweep(const std::vector<void*>& live) {
   SweepLocked(live);
 }
 
-}  // namespace dexvm::mem
+}  // namespace nestvm::mem

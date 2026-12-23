@@ -1,16 +1,16 @@
 // External ABI dispatch: DispatchFileThreadDl.
 #include "nativevm/external_call.h"
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
 namespace {
 struct GuestBlockSafeScope {
-  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
-  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+  GuestBlockSafeScope() { NestVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { NestVmGuestNativeBlockEnd(); }
 };
 }
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchFileThreadDl(bool *handled) {
   *handled = false;
@@ -351,7 +351,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
         !threads_->Start(thread, start_routine, {start_arg}, &create_error) ||
         !address_space_.WriteU64(thread_out, thread->pthread_identity())) {
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_WARN, "DexVmSem",
+      __android_log_print(ANDROID_LOG_WARN, "NestVmSem",
                           "pthread_create FAILED routine=0x%llx err=%s",
                           static_cast<unsigned long long>(start_routine),
                           create_error.c_str());
@@ -371,7 +371,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
         std::snprintf(item, sizeof(item), " %08x", word);
         words += item;
       }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSem",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSem",
                           "pthread_create ok tid=%u routine=0x%llx arg=0x%llx module=%s code:%s",
                           thread->tid(),
                           static_cast<unsigned long long>(start_routine),
@@ -731,4 +731,4 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

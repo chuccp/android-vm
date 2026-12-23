@@ -14,7 +14,7 @@
 #include <android/log.h>
 #endif
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 namespace {
 
 bool ReadByteArray(VArray* arr, int32_t offset, int32_t length,
@@ -167,7 +167,7 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
             result.ref = reinterpret_cast<ObjHeader*>(BuildPixelArray(state, argb));
             return result;
           }
-          __android_log_print(ANDROID_LOG_WARN, "DexVmImage",
+          __android_log_print(ANDROID_LOG_WARN, "NestVmImage",
                               "image decode failed size=%zu stride=%zu", rgba.size(), stride);
           AImageDecoder_delete(decoder);
           a_decoder_ok = false;
@@ -189,4 +189,4 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   return none;
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

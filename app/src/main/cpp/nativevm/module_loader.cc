@@ -23,7 +23,7 @@
 
 #include <sys/mman.h>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 bool IsPlatformLibraryDependency(const std::string &name) {
   // Keep aligned with the device public.libraries manifest collected by
@@ -131,7 +131,7 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     return 1;
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmDlopen", "dlopen path=%s flags=0x%x",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmDlopen", "dlopen path=%s flags=0x%x",
                       path.c_str(), flags);
 #endif
   auto existing_handle = dl_handles_.find(path);
@@ -191,7 +191,7 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
       if (!guest_library_resolver_(path, &elf, &resolver_error) ||
           elf.empty()) {
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "DexVmDlopen", "dlopen fail path=%s err=%s",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDlopen", "dlopen fail path=%s err=%s",
                             path.c_str(), resolver_error.c_str());
 #endif
         dl_error_ = AllocateGuestString(
@@ -278,7 +278,7 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
       if (FindExternalSymbol(name, &external)) {
 #if defined(__ANDROID__)
         if (name.find("OatVersion") != std::string::npos)
-          __android_log_print(ANDROID_LOG_INFO, "DexVmDlsym",
+          __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
                               "hit %s=0x%llx", name.c_str(),
                               static_cast<unsigned long long>(external));
 #endif
@@ -289,7 +289,7 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
           name.find("Art") != std::string::npos ||
           name.find("Dex") != std::string::npos ||
           name.find("Oat") != std::string::npos)
-        __android_log_print(ANDROID_LOG_INFO, "DexVmDlsym", "miss %s",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym", "miss %s",
                             name.c_str());
 #endif
       dl_error_ = AllocateGuestString(
@@ -778,7 +778,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   modules_.push_back(std::move(image));
   ElfImage *loaded = modules_.back().get();
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmInit",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmInit",
                       "%s run_initializers=%d exported=%d allow=%d inits=%zu",
                       guest_path.c_str(), run_initializers ? 1 : 0,
                       exported_initializers_only ? 1 : 0,
@@ -799,7 +799,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         continue;
       }
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmRunInit",
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmRunInit",
                           "%s initializer=0x%llx count=%zu",
                           guest_path.c_str(),
                           static_cast<unsigned long long>(initializer),
@@ -995,7 +995,7 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
       existing->SetJniAttached(true);
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAttach",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAttach",
                         "existing host=%d g_tid=%u main=%d name=%s",
                         static_cast<int>(::gettid()), existing->tid(),
                         existing->is_main() ? 1 : 0, name.c_str());
@@ -1010,7 +1010,7 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
     thread = threads_->Create(error);
     if (thread == nullptr) {
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmAttach",
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmAttach",
                           "create failed host=%d err=%s", static_cast<int>(::gettid()),
                           error != nullptr ? error->c_str() : "");
 #endif
@@ -1018,7 +1018,7 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
     }
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmAttach",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmAttach",
                       "new host=%d g_tid=%u main=%d name=%s",
                       static_cast<int>(::gettid()), thread->tid(),
                       thread->is_main() ? 1 : 0, name.c_str());
@@ -1047,7 +1047,7 @@ bool NativeRuntime::EnsureCurrentJavaThreadAttached() {
   std::string error;
   if (!AttachJavaThread(peer, is_main, name != nullptr ? name : "", &error)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmAttach",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmAttach",
                         "lazy attach failed host=%d: %s",
                         static_cast<int>(::gettid()), error.c_str());
 #endif
@@ -1067,7 +1067,7 @@ void NativeRuntime::DetachJavaThread() {
   GuestThread *thread = threads_->Current();
 #if defined(__ANDROID__)
   if (thread != nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmAttach",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAttach",
                         "detach host=%d g_tid=%u main=%d",
                         static_cast<int>(::gettid()), thread->tid(),
                         thread->is_main() ? 1 : 0);
@@ -1110,7 +1110,7 @@ NativeRuntime::CallInternal(uint64_t address,
   if (!run.ok || run.termination != A64CallTermination::kReturned) {
     static std::atomic<int> fail_logs{0};
     if (fail_logs.fetch_add(1) < 80) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmCallEnd",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmCallEnd",
                           "host=%d g_tid=%u ok=%d term=%d entry=0x%llx first=0x%llx last=0x%llx steps=%llu err=%s",
                           static_cast<int>(::gettid()), current->tid(),
                           run.ok ? 1 : 0, static_cast<int>(run.termination),
@@ -1156,7 +1156,7 @@ NativeRuntime::CallInternalAbi(uint64_t address,
   if (DiagTlsHeldMutexCount() > 0) {
     static std::atomic<int> held_logs{0};
     if (held_logs.fetch_add(1) < 40) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmHeld",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmHeld",
                           "host=%d g_tid=%u held=%d ok=%d term=%d entry=0x%llx first=0x%llx last=0x%llx value=0x%llx err=%s",
                           static_cast<int>(::gettid()), current->tid(),
                           DiagTlsHeldMutexCount(), run.ok ? 1 : 0,
@@ -1223,4 +1223,4 @@ bool NativeRuntime::ResolveIfuncs(ElfImage &image, std::string *error) {
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

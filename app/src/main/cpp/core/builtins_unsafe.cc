@@ -58,9 +58,9 @@
 #include "core/builtins_api/string.h"
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/unsafe.h"
-#include "vm/virtual_invoke.h"
+#include "core/virtual_invoke.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ==== M4.2 runtime.dex 类覆盖的 VM 内建依赖面 =====================
@@ -1999,4 +1999,4 @@ void ResetFieldUpdaterSessionCache() {
 }
 
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

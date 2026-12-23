@@ -17,7 +17,7 @@
 //  1) 线程绑定的 AppProcess（RunAppProcess 启动线程/旧单测）；
 //  2) 当前线程 VMState 对应的 AppProcess（guest 线程经 scope TLS 解析自己会话）；
 //  3) 活跃 AppProcess（宿主 UI 线程，无 TLS）。
-namespace dexvm::session {
+namespace nestvm::session {
 namespace {
 
 thread_local std::shared_ptr<AppProcess> t_bound_process;
@@ -119,7 +119,7 @@ bool AppProcessManager::SetActive(int32_t id) {
     active_id_ = id;
     state = found->second->vm_state;
   }
-  dexvm::runtime::scope::SetActiveVMState(static_cast<dexvm::runtime::VMState*>(state));
+  nestvm::runtime::scope::SetActiveVMState(static_cast<nestvm::runtime::VMState*>(state));
   return true;
 }
 
@@ -133,7 +133,7 @@ void AppProcessManager::Release(int32_t id) {
       was_active = true;
     }
   }
-  if (was_active) dexvm::runtime::scope::SetActiveVMState(nullptr);
+  if (was_active) nestvm::runtime::scope::SetActiveVMState(nullptr);
 }
 
 void AppProcessManager::SetWindowSize(int32_t id, int32_t width, int32_t height) {
@@ -153,7 +153,7 @@ void AppProcessManager::SetVmState(int32_t id, void* state) {
     was_active = active_id_ == id;
   }
   if (was_active) {
-    dexvm::runtime::scope::SetActiveVMState(static_cast<dexvm::runtime::VMState*>(state));
+    nestvm::runtime::scope::SetActiveVMState(static_cast<nestvm::runtime::VMState*>(state));
   }
 }
 
@@ -211,8 +211,8 @@ bool AppProcessManager::QueryMetrics(int32_t id, uint64_t* heap_used,
   uint64_t used = 0;
   uint64_t capacity = 0;
   if (vm_state != nullptr) {
-    auto* state = static_cast<dexvm::runtime::VMState*>(vm_state);
-    dexvm::mem::Heap* heap = state->heap;
+    auto* state = static_cast<nestvm::runtime::VMState*>(vm_state);
+    nestvm::mem::Heap* heap = state->heap;
     if (heap != nullptr) {
       used = static_cast<uint64_t>(heap->bytes_allocated());
       capacity = static_cast<uint64_t>(heap->capacity());
@@ -259,7 +259,7 @@ void BindCurrentAppProcess(std::shared_ptr<AppProcess> process) {
 
 std::shared_ptr<AppProcess> CurrentAppProcess() {
   if (t_bound_process != nullptr) return t_bound_process;
-  if (auto* state = dexvm::runtime::scope::CurrentVMState()) {
+  if (auto* state = nestvm::runtime::scope::CurrentVMState()) {
     if (auto process = AppProcessManager::Instance().FindByVmState(state)) {
       return process;
     }
@@ -267,4 +267,4 @@ std::shared_ptr<AppProcess> CurrentAppProcess() {
   return AppProcessManager::Instance().Active();
 }
 
-}  // namespace dexvm::session
+}  // namespace nestvm::session

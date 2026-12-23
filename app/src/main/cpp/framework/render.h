@@ -20,8 +20,8 @@
 #include "framework/lifecycle_driver.h"
 #include "render_contract/render_output.h"
 
-namespace dexvm::runtime { struct VObject; }
-namespace dexvm::framework {
+namespace nestvm::runtime { struct VObject; }
+namespace nestvm::framework {
 
 // ---- MeasureSpec（AOSP 打包：高 2 位 mode，低 30 位 size）----
 enum MeasureSpecMode : int32_t {
@@ -47,16 +47,16 @@ class Canvas {
  public:
   explicit Canvas(int32_t width, int32_t height) : vp_w_(width), vp_h_(height) {
     InitClip();
-    sink_ = dexvm::render::GetDrawSink();
+    sink_ = nestvm::render::GetDrawSink();
   }
   Canvas() : vp_w_(0), vp_h_(0) {
     InitClip();
-    sink_ = dexvm::render::GetDrawSink();
+    sink_ = nestvm::render::GetDrawSink();
   }
 
   // 显式挂载/查询记录 sink（测试可替换；nullptr = 不记录）。
-  void SetDrawSink(dexvm::render::DrawSink* sink) { sink_ = sink; }
-  dexvm::render::DrawSink* draw_sink() const { return sink_; }
+  void SetDrawSink(nestvm::render::DrawSink* sink) { sink_ = sink; }
+  nestvm::render::DrawSink* draw_sink() const { return sink_; }
   // 帧起点（清命令流）；PerformTraversals draw 前调用。
   void BeginFrame() {
     if (sink_ != nullptr) sink_->OnFrameBegin();
@@ -164,7 +164,7 @@ class Canvas {
   int32_t origin_x_ = 0;
   int32_t origin_y_ = 0;
   // 缝A 记录（bridge::DrawSink；nullptr = 不记录）。
-  dexvm::render::DrawSink* sink_ = nullptr;
+  nestvm::render::DrawSink* sink_ = nullptr;
   bool record_suppress_ = false;
 };
 
@@ -179,19 +179,19 @@ int32_t TextMeasureHeight(const uint16_t* chars, int32_t len, float text_size);
 // 登记渲染面 guest 方法（measure/layout/draw/onMeasure/onLayout/onDraw/
 // setMeasuredDimension/getXxx/setBackgroundColor/setTextColor + Canvas 类）
 // 到 RegisterFrameworkBuiltins 建好的 View 类上（幂等：重复调用无副作用）。
-void RegisterRenderPipeline(dexvm::runtime::ClassLinker* linker);
-void RegisterRenderCanvasBootstrap(dexvm::runtime::ClassLinker* linker);
+void RegisterRenderPipeline(nestvm::runtime::ClassLinker* linker);
+void RegisterRenderCanvasBootstrap(nestvm::runtime::ClassLinker* linker);
 
 // 包一层 guest android.graphics.Canvas（mNativePtr 指向原生 Canvas）。
-dexvm::runtime::VObject* WrapCanvas(dexvm::runtime::VMState& state, Canvas* native);
+nestvm::runtime::VObject* WrapCanvas(nestvm::runtime::VMState& state, Canvas* native);
 
 // ViewRootImpl 等价：performTraversals（measure->layout->draw，缝A 命令记录）。
 // content_view == nullptr（setContentView 未调用）：不产出绘制面，返回 false。
-bool PerformTraversals(dexvm::runtime::VMState& state, dexvm::runtime::VObject* content_view,
+bool PerformTraversals(nestvm::runtime::VMState& state, nestvm::runtime::VObject* content_view,
                        int32_t width, int32_t height, bool do_layout = true);
-void DumpGuestViewTreeForDiag(dexvm::runtime::VObject* v, const char* tag, int32_t budget);
-void DispatchViewComputeScroll(dexvm::runtime::VMState& state,
-                               dexvm::runtime::VObject* root);
+void DumpGuestViewTreeForDiag(nestvm::runtime::VObject* v, const char* tag, int32_t budget);
+void DispatchViewComputeScroll(nestvm::runtime::VMState& state,
+                               nestvm::runtime::VObject* root);
 
 // docs 19.6 首帧管线：addView→traversal→submit→present→mark first frame。
 // activity = RESUMED launcher Activity（run() 经 FirstFramePresenter 在
@@ -200,8 +200,8 @@ void DispatchViewComputeScroll(dexvm::runtime::VMState& state,
 // firstFrame.present / firstFrame.marked。present = 缝B View 树导出
 // （PresentViewTree 桥轨；导出器未注册/导出失败即管线失败）。失败写 *error
 // 返回 false。
-bool RunFirstFramePipeline(dexvm::runtime::VMState& state, dexvm::runtime::VObject* activity,
-                           dexvm::render::RenderOutput* output, int32_t width, int32_t height,
+bool RunFirstFramePipeline(nestvm::runtime::VMState& state, nestvm::runtime::VObject* activity,
+                           nestvm::render::RenderOutput* output, int32_t width, int32_t height,
                            const PhaseRunner& run_phase, std::string* error);
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

@@ -2,9 +2,9 @@
 #include "nativevm/external_call.h"
 
 
-extern "C" void dexvm_mark_fork_child_logging_suppressed();
+extern "C" void nestvm_mark_fork_child_logging_suppressed();
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     bool *handled) {
@@ -632,7 +632,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
-      dexvm_mark_fork_child_logging_suppressed();
+      nestvm_mark_fork_child_logging_suppressed();
       cpu.PrivatizeJitCodeAfterForkChild();
       owner.ResetMutexesAfterForkChild();
       forked_child_process_ = true;
@@ -666,7 +666,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
-      dexvm_mark_fork_child_logging_suppressed();
+      nestvm_mark_fork_child_logging_suppressed();
       cpu.PrivatizeJitCodeAfterForkChild();
       owner.ResetMutexesAfterForkChild();
       forked_child_process_ = true;
@@ -1144,4 +1144,4 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

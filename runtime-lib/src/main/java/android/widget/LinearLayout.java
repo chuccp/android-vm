@@ -131,6 +131,10 @@ public class LinearLayout extends ViewGroup {
                 child.measure(probeWidthSpec, probeHeightSpec);
                 maxWidth = Math.max(maxWidth, child.getMeasuredWidth() + ml + mr);
                 maxHeight = Math.max(maxHeight, child.getMeasuredHeight() + mt + mb);
+                // AOSP measureVertical/measureHorizontal 第一遍仍把 margin 计入
+                // mTotalLength；否则 weight 第二遍会把 margin 再叠加一次导致
+                // 2 张卡片总宽超出父内容区。
+                mainUsed += vertical ? mt + mb : ml + mr;
                 continue;
             }
             // AOSP：主轴要扣掉前面子项已占的空间（横向容器不扣会让同一行
@@ -174,7 +178,7 @@ public class LinearLayout extends ViewGroup {
             // AOSP：mWeightSum（android:weightSum）> 0 时作为权重分母，
             // 只分配对应比例，剩余空间保留（Dialog 根 weightSum=2、单子项 weight=1
             // 时子卡片只占可用高度一半并居中）。
-            final float weightDenom = mWeightSum > 0f ? mWeightSum : totalWeight;
+            float remainingWeight = mWeightSum > 0f ? mWeightSum : totalWeight;
             for (int i = 0; i < getChildCount(); i++) {
                 View child = getChildAt(i);
                 if (child == null || child.getVisibility() == GONE) continue;
@@ -191,8 +195,14 @@ public class LinearLayout extends ViewGroup {
                     mr = mlp.rightMargin;
                     mb = mlp.bottomMargin;
                 }
-                final int share = weightDenom <= 0f ? 0
-                        : (int) (remaining * (weight / weightDenom));
+                // AOSP 逐子消耗剩余空间：share 按当前剩余像素 delta 与剩余权重
+                // remainingWeight 计算，并扣减 delta/remainingWeight。像素余数
+                // 落到最后一个 weight 子项（两张 1:1 卡片因此是 202/203 而非
+                // 各 207 并溢出父容器）。
+                final int share = remainingWeight <= 0f ? 0
+                        : (int) ((long) remaining * weight / remainingWeight);
+                remainingWeight -= weight;
+                remaining -= share;
                 consumed += share;
                 // AOSP measureVertical/measureHorizontal 第二遍：weight 子项都按
                 // 自身已测主轴尺寸 + share 重新 EXACTLY 测量（不只是 0dp 子项）。
@@ -240,6 +250,14 @@ public class LinearLayout extends ViewGroup {
 
         public LayoutParams(Context context, AttributeSet attrs) {
             super(context, attrs);
+            if (context == null || attrs == null) return;
+            android.content.res.TypedArray a = context.obtainStyledAttributes(
+                    attrs, new int[] { android.R.attr.layout_weight, android.R.attr.layout_gravity });
+            this.weight = a.getFloat(0, 0f);
+            if (a.hasValue(1)) {
+                this.gravity = a.getInt(1, UNSPECIFIED_GRAVITY);
+            }
+            a.recycle();
         }
 
         public LayoutParams(int width, int height) {

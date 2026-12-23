@@ -19,15 +19,20 @@ public class ArrayAdapter<T> extends BaseAdapter {
     private final Context mContext;
     private final List<T> mItems;
     private final int mResource;
+    private int mFieldId;
+    private int mDropDownResource;
+    private android.view.LayoutInflater mInflater;
 
     public ArrayAdapter(Context context, int resource) {
         mContext = context;
         mResource = resource;
+        mDropDownResource = resource;
         mItems = new ArrayList<>();
     }
 
     public ArrayAdapter(Context context, int resource, int textViewResourceId) {
         this(context, resource);
+        mFieldId = textViewResourceId;
     }
 
     public ArrayAdapter(Context context, int resource, T[] objects) {
@@ -36,7 +41,8 @@ public class ArrayAdapter<T> extends BaseAdapter {
     }
 
     public ArrayAdapter(Context context, int resource, int textViewResourceId, T[] objects) {
-        this(context, resource, objects);
+        this(context, resource, textViewResourceId);
+        if (objects != null) mItems.addAll(Arrays.asList(objects));
     }
 
     public ArrayAdapter(Context context, int resource, List<T> objects) {
@@ -45,7 +51,8 @@ public class ArrayAdapter<T> extends BaseAdapter {
     }
 
     public ArrayAdapter(Context context, int resource, int textViewResourceId, List<T> objects) {
-        this(context, resource, objects);
+        this(context, resource, textViewResourceId);
+        if (objects != null) mItems.addAll(objects);
     }
 
     public void add(T object) {
@@ -76,8 +83,9 @@ public class ArrayAdapter<T> extends BaseAdapter {
         return mContext;
     }
 
-    /** AOSP 同形：下拉项布局资源（悬浮弹层由宿主/渲染面承接）。 */
+    /** AOSP 同形：下拉项布局资源。 */
     public void setDropDownViewResource(int resource) {
+        mDropDownResource = resource;
     }
 
     public void setNotifyOnChange(boolean notifyOnChange) {
@@ -108,26 +116,63 @@ public class ArrayAdapter<T> extends BaseAdapter {
 
     @Override
     public View getView(int position, View convertView, ViewGroup parent) {
-        TextView view = convertView instanceof TextView
-                ? (TextView) convertView : new TextView(mContext);
-        if (!(convertView instanceof TextView)) applyRowStyle(view, parent);
-        T item = getItem(position);
-        view.setText(item == null ? "" : item.toString());
-        return view;
+        return createViewFromResource(mResource, position, convertView, parent);
     }
 
     /**
-     * 按 {@code android.R.layout.simple_list_item_1} 的口径给新建的行视图补样式。
-     *
-     * <p>guest 没有框架布局资源，适配器只能自己造 TextView；不补样式时行只有
-     * 默认 14sp / 主题默认色 / 无内距。直装实测（StackView 子项 259×144）：
+     * AOSP ArrayAdapter 口径：优先按构造传入的 item 布局资源 inflate，
+     * 资源不可用（例如框架内建的 android.R.layout.simple_list_item_1 在 VM
+     * 资源表里没有实体条目）时才回退到等价的 simple_list_item_1 TextView。
+     */
+    private View createViewFromResource(int resource, int position, View convertView,
+                                        ViewGroup parent) {
+        View view = convertView;
+        TextView textView = null;
+        if (view == null) {
+            view = inflateResource(resource, parent);
+        }
+        if (view != null) {
+            if (mFieldId == 0) {
+                if (view instanceof TextView) textView = (TextView) view;
+            } else {
+                View found = view.findViewById(mFieldId);
+                if (found instanceof TextView) textView = (TextView) found;
+            }
+        }
+        if (view == null || textView == null) {
+            if (mFieldId == 0) {
+                textView = view instanceof TextView ? (TextView) view : new TextView(mContext);
+                view = textView;
+                if (convertView == null) applyRowStyle(textView, parent);
+            } else {
+                // 指定了 textViewResourceId 但 item 根布局没有该 TextView：
+                // 与 AOSP 一样在运行期暴露布局错误，而不是静默显示空白行。
+                throw new IllegalStateException("ArrayAdapter requires a TextView with id "
+                        + mFieldId + " in resource " + resource);
+            }
+        }
+        T item = getItem(position);
+        textView.setText(item == null ? "" : item.toString());
+        return view;
+    }
+
+    private View inflateResource(int resource, ViewGroup parent) {
+        if (resource == 0 || mContext == null) return null;
+        if (mInflater == null) {
+            mInflater = android.view.LayoutInflater.from(mContext);
+        }
+        try {
+            return mInflater.inflate(resource, parent, false);
+        } catch (RuntimeException missingResourceFallback) {
+            return null;
+        }
+    }
+
+    /**
+     * 按 {@code android.R.layout.simple_list_item_1} 的口径给回退行视图补样式：
      * 文本 16sp、颜色 #202020、左右内距 16dp、最小高度 48dp、垂直居中。
-     *
-     * <p>只在 StackView 下生效：其它容器（Spinner 下拉、GridView 等）用的是
-     * 各自的框架行布局，口径不同，本轮不动。
      */
     private void applyRowStyle(TextView view, ViewGroup parent) {
-        if (!(parent instanceof StackView)) return;
         final float density = density();
         view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16f);
         view.setTextColor(0xFF202020);
@@ -147,6 +192,7 @@ public class ArrayAdapter<T> extends BaseAdapter {
 
     @Override
     public View getDropDownView(int position, View convertView, ViewGroup parent) {
-        return getView(position, convertView, parent);
+        final int resource = mDropDownResource != 0 ? mDropDownResource : mResource;
+        return createViewFromResource(resource, position, convertView, parent);
     }
 }

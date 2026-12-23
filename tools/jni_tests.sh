@@ -7,22 +7,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_jni_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_jni_tests"
 
 # fixture（jni_smoke 复用 tests/fixture-src 产物 fixture.dex）
 if [ ! -f "$CPP/tests/out/fixture.dex" ]; then
   "$ROOT/tools/make_fixture.sh"
 fi
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
-  "$CPP/guest_jni/handle_table.cc" \
-  "$CPP/guest_jni/jni_env.cc" \
+  "$CPP/vm_jni/handle_table.cc" \
+  "$CPP/vm_jni/jni_env.cc" \
   "$CPP/native_binding/native_manager.cc" \
-  "$CPP/native_binding/guest_native_search.cc" \
-  "$CPP/native_binding/guest_native_jni_runtime.cc" \
-  "$CPP/guest_jni/reflection.cc" \
+  "$CPP/native_binding/native_search.cc" \
+  "$CPP/native_binding/native_jni_runtime.cc" \
+  "$CPP/vm_jni/reflection.cc" \
   "$CPP"/nativevm/*.cc \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

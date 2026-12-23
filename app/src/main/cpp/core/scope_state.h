@@ -1,17 +1,17 @@
 #pragma once
 // 多会话共享的线程局部/进程级“当前 VM 会话”指针。
 // 该头只含 inline 变量与内联函数，不引入额外链接依赖：
-//   - dexvm_runtime（解释器/framework）与 dexvm_runtime_session（AppProcess）
+//   - nestvm_runtime（解释器/framework）与 nestvm_runtime_session（AppProcess）
 //     都包含本头，链接进同一个二进制后共享同一份 TLS / atomic。
 #include <atomic>
 
-#include "core/guest_thread_tls.h"
+#include "core/thread_tls.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VMState;
 namespace scope {
 
-// 线程所属 VMState 存放在 GuestHotTls（core/guest_thread_tls.h）里，与
+// 线程所属 VMState 存放在 GuestHotTls（core/thread_tls.h）里，与
 // ExecutionContext / 挂接句柄共用一次 TLS 解析：
 //  - guest_state：当前 OS 线程正在执行 guest Java 代码时所属的 VMState
 //    （builtins_thread 切换当前上下文时同步维护）。优先级最高：懒挂接线程/
@@ -60,4 +60,4 @@ struct ScopedHostVMState {
 };
 
 }  // namespace scope
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

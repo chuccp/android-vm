@@ -25,7 +25,7 @@ int g_fail = 0;
     }                                             \
   } while (0)
 
-using namespace dexvm;
+using namespace nestvm;
 
 }  // namespace
 

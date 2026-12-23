@@ -55,7 +55,7 @@ public class ContextWrapper extends Context {
 
     @Override
     public void startActivity(Intent intent) {
-        android.util.Log.i("DexVmCtxDbg", "CW.startActivity cls=" + getClass().getName()
+        android.util.Log.i("NestVmCtxDbg", "CW.startActivity cls=" + getClass().getName()
                 + " base=" + (mBase == null ? "null" : mBase.getClass().getName()));
         if (mBase == null) {
             throw new IllegalStateException("base context is null");

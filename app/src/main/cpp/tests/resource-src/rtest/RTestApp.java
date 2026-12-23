@@ -1,4 +1,4 @@
-package com.dexvm.rtest;
+package com.nestvm.rtest;
 
 import android.app.Application;
 

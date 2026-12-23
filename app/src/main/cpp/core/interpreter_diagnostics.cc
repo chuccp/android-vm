@@ -1,3 +1,4 @@
+#include "core/event_loop.h"
 #include "core/interpreter_diagnostics.h"
 
 #include <atomic>
@@ -8,10 +9,9 @@
 #include "core/builtins_api/thread.h"
 #include "core/interpreter.h"
 #include "core/thread_runtime.h"
-#include "core/framework_builtins.h"
 #include "core/scope_state.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 namespace {
 
 std::vector<std::string> g_guest_trace_patterns;
@@ -92,4 +92,4 @@ bool GuestExecutionCancelled() {
   return g_guest_execution_cancelled.load(std::memory_order_relaxed);
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

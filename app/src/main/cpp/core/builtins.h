@@ -12,7 +12,7 @@
 #include "core/builtins_api/thread.h"
 
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 class ClassLinker;
 struct VMState;
@@ -58,6 +58,12 @@ bool IsClinitFailed(const VClass* klass);
 // 非考卷特判；幂等（已绑/有码/有 JNI 者跳过）。
 void BindWellKnownNatives(VClass* klass);
 
+// Framework-owned Android native seams (Looper/Clock, Dialog/Popup, window
+// insets) bind through this hook after RegisterFrameworkBuiltins installs it.
+using FrameworkNativeBinder = void (*)(VClass* klass);
+void SetFrameworkNativeBinder(FrameworkNativeBinder binder);
+void BindFrameworkKnownNatives(VClass* klass);
+
 // ---- 宿主 native 库加载钩子（System.loadLibrary/Runtime.loadLibrary 语义落点，
 // docs 07 章 16.2）：按名加载 guest native 库并执行 JNI_OnLoad 由宿主侧实现
 // （jni NativeManager 或宿主测试 loader）。未安装钩子时 loadLibrary 抛
@@ -69,7 +75,7 @@ LibraryLoader GetLibraryLoader();
 // ---- 消息泵钩子（M4.3，docs 14.10 单线程投影）：Thread.sleep 即泵点——
 // 休眠前泵出已投递的 Looper 消息（postDelayed 虚拟时间推进；保证
 // "postDelayed(Runnable, 0/小延迟) 必须能被执行到"）。由
-// core/framework_builtins 安装（PumpLooperQueues 落点）；未安装时 sleep
+// framework/intrinsics/framework_builtins 安装（PumpLooperQueues 落点）；未安装时 sleep
 // 仅真实休眠。返回 false = 泵出的 guest 异常（错误经 error 上报，与
 // loadLibrary 钩子同约定）。----
 using MessagePump = bool (*)(VMState& state, std::string* error);
@@ -130,4 +136,4 @@ void UpgradeBareOomIfExhausted(VMState& state);
 // state 非空时同清其残留活跃帧/异常——被终止 task 的帧是悬挂指针）。
 void GuestRuntimeReset(VMState* state = nullptr);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

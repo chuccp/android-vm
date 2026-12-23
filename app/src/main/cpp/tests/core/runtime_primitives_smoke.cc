@@ -11,19 +11,18 @@
 namespace {
 
 using namespace std::chrono_literals;
-using dexvm::runtime_lib::CarrierThreadHandle;
-using dexvm::runtime_lib::VmAtomic;
-using dexvm::runtime_lib::VmCondVar;
-using dexvm::runtime_lib::VmFence;
-using dexvm::runtime_lib::VmLockGuard;
-using dexvm::runtime_lib::VmMemoryOrder;
-using dexvm::runtime_lib::VmMutex;
-using dexvm::runtime_lib::VmSharedLock;
-using dexvm::runtime_lib::VmSharedMutex;
-using dexvm::runtime_lib::VmSharedMutexUniqueLock;
-using dexvm::runtime_lib::VmTimerQueue;
-using dexvm::runtime_lib::VmTimerTimePoint;
-using dexvm::runtime_lib::VmUniqueLock;
+using nestvm::runtime_lib::VmAtomic;
+using nestvm::runtime_lib::VmCondVar;
+using nestvm::runtime_lib::VmFence;
+using nestvm::runtime_lib::VmLockGuard;
+using nestvm::runtime_lib::VmMemoryOrder;
+using nestvm::runtime_lib::VmMutex;
+using nestvm::runtime_lib::VmSharedLock;
+using nestvm::runtime_lib::VmSharedMutex;
+using nestvm::runtime_lib::VmSharedMutexUniqueLock;
+using nestvm::runtime_lib::VmTimerQueue;
+using nestvm::runtime_lib::VmTimerTimePoint;
+using nestvm::runtime_lib::VmUniqueLock;
 
 int g_failures = 0;
 
@@ -42,19 +41,18 @@ void TestAtomicAndFence() {
   VmAtomic<bool> published{false};
   int observed = 0;
 
-  std::vector<CarrierThreadHandle> workers;
+  std::vector<std::thread> workers;
   for (int i = 0; i < 4; ++i) {
-    CarrierThreadHandle worker;
-    CHECK(worker.Start([&] {
+    workers.emplace_back([&] {
       for (int n = 0; n < 25000; ++n) {
         counter.FetchAdd(1, VmMemoryOrder::kRelaxed);
       }
-    }), "carrier thread starts for atomic stress");
-    workers.push_back(std::move(worker));
+    });
   }
   for (auto& worker : workers) {
-    CHECK(worker.Join(), "carrier thread joins after atomic stress");
+    worker.join();
   }
+  CHECK(workers.size() == 4, "worker threads joined after atomic stress");
   CHECK(counter.Load() == 100000, "VmAtomic fetch-add preserves updates");
 
   VmAtomic<int*> slot{nullptr};
@@ -80,35 +78,32 @@ void TestMutexAndConditionVariable() {
   int counter = 0;
   bool ready = false;
 
-  std::vector<CarrierThreadHandle> workers;
+  std::vector<std::thread> workers;
   for (int i = 0; i < 3; ++i) {
-    CarrierThreadHandle worker;
-    CHECK(worker.Start([&] {
+    workers.emplace_back([&] {
       for (int n = 0; n < 10000; ++n) {
         VmLockGuard lock(mutex);
         ++counter;
       }
-    }), "carrier thread starts for mutex stress");
-    workers.push_back(std::move(worker));
+    });
   }
   for (auto& worker : workers) {
-    CHECK(worker.Join(), "carrier thread joins after mutex stress");
+    worker.join();
   }
   CHECK(counter == 30000, "VmMutex protects shared state");
 
-  CarrierThreadHandle waiter;
   bool woke = false;
-  CHECK(waiter.Start([&] {
+  std::thread waiter([&] {
     VmUniqueLock lock(mutex);
     condition.Wait(lock, [&] { return ready; });
     woke = true;
-  }), "condition waiter starts");
+  });
   {
     VmUniqueLock lock(mutex);
     ready = true;
   }
   condition.NotifyAll();
-  CHECK(waiter.Join(), "condition waiter joins");
+  waiter.join();
   CHECK(woke, "VmCondVar wakes waiter");
 }
 
@@ -144,32 +139,18 @@ void TestTimerQueue() {
   const auto third = timers.Schedule(9, base + 30ms, &third_payload);
   CHECK(static_cast<bool>(third), "timer token is valid");
 
-  dexvm::runtime_lib::VmExpiredTimer expired;
+  nestvm::runtime_lib::VmExpiredTimer expired;
   CHECK(timers.PopExpired(base + 20ms, &expired),
         "timer queue pops earliest valid deadline");
   CHECK(expired.token.key == 7 && expired.payload == &second_payload,
         "timer queue returns newest generation payload");
   CHECK(timers.Cancel(third), "future timer can be cancelled");
 
-  dexvm::runtime_lib::VmTimerTimePoint next;
+  nestvm::runtime_lib::VmTimerTimePoint next;
   CHECK(!timers.PeekNextDeadline(&next), "cancelled timers do not become next");
   CHECK(timers.Size() == 0, "timer queue tracks active timer count");
 }
 
-void TestCarrierThreadHandle() {
-  CarrierThreadHandle external = CarrierThreadHandle::AdoptCurrent();
-  CHECK(external.IsExternal(), "adopted caller carrier is external");
-  CHECK(!external.Join(), "external carrier is not joined by thread handle");
-  CHECK(CarrierThreadHandle::HardwareConcurrency() >= 1,
-        "hardware concurrency fallback is nonzero");
-
-  VmAtomic<int> value{0};
-  CarrierThreadHandle worker;
-  CHECK(worker.Start([&] { value.Store(11); }), "carrier thread starts");
-  CHECK(worker.Joinable(), "started carrier reports joinable");
-  CHECK(worker.Join(), "started carrier joins");
-  CHECK(value.Load() == 11, "carrier thread body executes");
-}
 
 }  // namespace
 
@@ -178,7 +159,6 @@ int main() {
   TestMutexAndConditionVariable();
   TestSharedMutex();
   TestTimerQueue();
-  TestCarrierThreadHandle();
   if (g_failures != 0) {
     std::printf("runtime primitives smoke failed: %d\n", g_failures);
     return 1;

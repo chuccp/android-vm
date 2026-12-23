@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_methodhandles_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_methodhandles_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
@@ -62,7 +62,7 @@ echo "wrote $FIXTURE_OUT/mh-fixture.dex"
 
 # 2. 编译 methodhandles_smoke（core 源集，同 core_tests.sh 口径）
 echo "==== compile methodhandles_smoke ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

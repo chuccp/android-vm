@@ -26,16 +26,16 @@
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 VMethod* FindStaticRun(VClass* klass) {
   for (auto& m : klass->direct_methods) {
@@ -94,27 +94,27 @@ int main(int argc, char** argv) {
   const std::string fixture_dex =
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/security_unsafe.dex";
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse boot dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -124,14 +124,14 @@ int main(int argc, char** argv) {
     }
   }
   {
-    auto app = dexvm::apk::Session::Open(fixture_dex, &err);
+    auto app = nestvm::apk::Session::Open(fixture_dex, &err);
     if (app == nullptr || app->dex_blobs().empty()) {
       std::printf("FAIL: open fixture dex: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : app->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse app dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
   }
 
   // stderr 截获（Debug.println -> System.err -> 宿主 stderr）
-  const char* capture_path = "/tmp/dexvm_security_unsafe_err.txt";
+  const char* capture_path = "/tmp/nestvm_security_unsafe_err.txt";
   std::fflush(stderr);
   int saved_stderr = dup(2);
   int cap_fd = open(capture_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);

@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 namespace detail {
 SessionDataRegistry& SessionDataGlobal() {
@@ -33,4 +33,4 @@ void EraseSessionDataFor(VMState* state) {
   }
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -24,23 +24,23 @@
 #include "core/class_linker.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "guest_jni/jni_env.h"
+#include "vm_jni/jni_env.h"
 #include "native_binding/native_manager.h"
 #include "memory/heap.h"
 #include "apk_resources/session.h"
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 int g_failures = 0;
 
@@ -97,8 +97,8 @@ std::string ExceptionDiag(VMState& state) {
 }
 
 // ---- LibraryLoader：guest System.load(path) -> NativeManager ----
-dexvm::jni::JavaVMExt* g_loader_vm = nullptr;
-dexvm::jni::JNIEnvExt* g_loader_env = nullptr;
+nestvm::jni::JavaVMExt* g_loader_vm = nullptr;
+nestvm::jni::JNIEnvExt* g_loader_env = nullptr;
 
 bool LoadShellLibrary(const std::string& name, std::string* error) {
   if (g_loader_vm == nullptr || g_loader_env == nullptr) {
@@ -168,26 +168,26 @@ int main(int argc, char** argv) {
   std::string runtime_dex =
       "runtime-lib/build/outputs/apk/debug/runtime-lib-debug.apk";
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime boot APK: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse boot dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
   }
   {
     std::string derr;
-    auto app = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &derr);
+    auto app = nestvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &derr);
     if (app == nullptr) {
       std::printf("FAIL: parse app dex: %s\n", derr.c_str());
       return 1;
@@ -208,13 +208,13 @@ int main(int argc, char** argv) {
   }
 
   // JNI 接线（trampoline + native 库加载）
-  dexvm::jni::JavaVMExt vm;
-  dexvm::jni::InitJavaVMExt(&vm);
-  dexvm::jni::JNIEnvExt env;
-  dexvm::jni::InitJNIEnvExt(&env, &vm, &state);
+  nestvm::jni::JavaVMExt vm;
+  nestvm::jni::InitJavaVMExt(&vm);
+  nestvm::jni::JNIEnvExt env;
+  nestvm::jni::InitJNIEnvExt(&env, &vm, &state);
   g_loader_vm = &vm;
   g_loader_env = &env;
-  dexvm::runtime::SetLibraryLoader(&LoadShellLibrary);
+  nestvm::runtime::SetLibraryLoader(&LoadShellLibrary);
 
   VClass* checks = linker.FindClass("Lshelltest/ShellChecks;");
   CHECK(checks != nullptr, "find ShellChecks");
@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
                                            &load_err);
     CHECK(ok, "real vendor .so loads (JNI_OnLoad chain)");
     if (!ok) std::printf("  error: %s\n", load_err.c_str());
-    dexvm::jni::SharedLibrary* lib = vm.natives.Find(real_so_path);
+    nestvm::jni::SharedLibrary* lib = vm.natives.Find(real_so_path);
     CHECK(lib != nullptr && lib->on_load_ok && lib->on_load_version > 0,
           "real vendor .so JNI_OnLoad version > 0");
   }

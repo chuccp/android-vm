@@ -4,7 +4,7 @@
 #include <memory>
 #include <vector>
 
-namespace dexvm::render {
+namespace nestvm::render {
 
 enum FirstFrameCondition : uint32_t {
   kActivityResumed = 1u << 0,
@@ -145,4 +145,4 @@ inline ViewTreeExporterFn GetViewTreeExporter() {
   return GlobalViewTreeExporter();
 }
 
-}  // namespace dexvm::render
+}  // namespace nestvm::render

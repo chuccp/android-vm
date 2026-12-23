@@ -4,7 +4,7 @@
 #include <new>
 #include <shared_mutex>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 // A guest `fork()` calls the host `::fork()` from a multi-threaded VM process.
 // Only the calling host thread survives in the child, but the inherited VM
@@ -24,4 +24,4 @@ inline void ResetMutexAfterForkChild(Mutex &mutex) {
   new (&mutex) Mutex();
 }
 
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

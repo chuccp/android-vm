@@ -2,7 +2,6 @@
 #pragma once
 
 #include "runtime_lib/atomic.h"
-#include "runtime_lib/carrier_thread.h"
 #include "runtime_lib/condition_variable.h"
 #include "runtime_lib/fence.h"
 #include "runtime_lib/mutex.h"

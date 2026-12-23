@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 DEVICE_SERIAL="${IMPORTED_APK_DEVICE:-emulator-5554}"
 APK="${IMPORTED_APK:-${1:-$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk}}"
-HOST_PACKAGE="com.dexvm.host"
+HOST_PACKAGE="com.nestvm.host"
 DEVICE_ABI=""
 RUN_ANIMATION_TESTS="${RUN_ANIMATION_TESTS:-0}"
 
@@ -43,8 +43,8 @@ host_path() {
 }
 
 dump_ui() {
-  "$ADB_BIN" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/dexvm_test_ui.xml >/dev/null 2>&1
-  "$ADB_BIN" -s "$DEVICE_SERIAL" shell cat /sdcard/dexvm_test_ui.xml
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell uiautomator dump /sdcard/nestvm_test_ui.xml >/dev/null 2>&1
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell cat /sdcard/nestvm_test_ui.xml
 }
 
 tap_label() {
@@ -153,7 +153,7 @@ wait_for_log_contains() {
 }
 
 bridge_revision_count() {
-  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmUiBridge:I |
+  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s NestVmUiBridge:I |
     awk '/materialized rev=/{count++} END{print count + 0}'
 }
 
@@ -228,9 +228,9 @@ if ! "$ADB_BIN" devices | grep -Eq "^${DEVICE_SERIAL}[[:space:]]+device$"; then
   exit 1
 fi
 
-"$ADB_BIN" -s "$DEVICE_SERIAL" shell setprop debug.dexvm.viewtree 1
+"$ADB_BIN" -s "$DEVICE_SERIAL" shell setprop debug.nestvm.viewtree 1
 cleanup_viewtree_logging() {
-  "$ADB_BIN" -s "$DEVICE_SERIAL" shell setprop debug.dexvm.viewtree 0 >/dev/null 2>&1 || true
+  "$ADB_BIN" -s "$DEVICE_SERIAL" shell setprop debug.nestvm.viewtree 0 >/dev/null 2>&1 || true
 }
 trap cleanup_viewtree_logging EXIT
 DEVICE_ABI="$("$ADB_BIN" -s "$DEVICE_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
@@ -277,7 +277,7 @@ fi
 APK_HOST_PATH="$(host_path "$APK")"
 UPLOAD_RESPONSE="$(curl -fsS --max-time 300 -X POST \
   --data-binary "@$APK_HOST_PATH" \
-  "$MCP_BASE/upload?filename=dexvm-imported-test.apk")"
+  "$MCP_BASE/upload?filename=nestvm-imported-test.apk")"
 UPLOAD_ID="$(printf '%s' "$UPLOAD_RESPONSE" |
   sed -n 's/.*"upload_id":"\([^"]*\)".*/\1/p')"
 if [ -z "$UPLOAD_ID" ]; then
@@ -300,8 +300,8 @@ echo "==== wait for normal APK session startup ===="
 SESSION_OK=0
 for _ in $(seq 1 60); do
   sleep 2
-  PROGRESS="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmProgress:I)"
-  BRIDGE="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmUiBridge:I)"
+  PROGRESS="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s NestVmProgress:I)"
+  BRIDGE="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s NestVmUiBridge:I)"
   if printf '%s\n' "$PROGRESS" | grep -q "phase firstFrame.present ok" &&
       printf '%s\n' "$BRIDGE" | grep -q "materialized rev="; then
     SESSION_OK=1
@@ -310,7 +310,7 @@ for _ in $(seq 1 60); do
 done
 
 if [ "$SESSION_OK" -ne 1 ]; then
-  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmProgress:I DexVmOpen:I DexVmUiBridge:I |
+  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s NestVmProgress:I NestVmOpen:I NestVmUiBridge:I |
     tail -n 160
   echo "imported_apk_tests: imported APK did not reach first frame" >&2
   exit 1
@@ -320,8 +320,8 @@ echo "PASS: APK uploaded and installed through the device-local MCP HTTP server"
 echo "PASS: MCP install_app launched the normal VM session"
 echo "PASS: normal session reached firstFrame.present"
 echo "PASS: guest View tree materialized in the host"
-if ! wait_for_log_contains DexVmViewSemantics "Extended view semantics PASS"; then
-  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmViewSemantics:I >&2 || true
+if ! wait_for_log_contains NestVmViewSemantics "Extended view semantics PASS"; then
+  "$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s NestVmViewSemantics:I >&2 || true
   echo "imported_apk_tests: extended platform View semantics failed" >&2
   exit 1
 fi
@@ -367,19 +367,19 @@ if ! tap_label "Component lab"; then
   fi
 fi
 sleep 1
-if ! wait_for_log_contains DexVmTarget "section selected components"; then
+if ! wait_for_log_contains NestVmTarget "section selected components"; then
   echo "imported_apk_tests: Component lab section did not become active" >&2
   exit 1
 fi
 for expected in "GridLayout id=" "Chronometer id=" "ViewFlipper id=" \
     "MultiAutoCompleteTextView id=" "TextSwitcher id=" "StackView id=" \
     "Space id=" "TextClock id=" "ExpandableListView id="; do
-  if ! wait_for_log_contains DexVmViewTree "$expected"; then
+  if ! wait_for_log_contains NestVmViewTree "$expected"; then
     echo "imported_apk_tests: SDK widget $expected missing from the guest tree" >&2
     exit 1
   fi
 done
-if ! wait_for_log_contains DexVmViewSemantics "Expandable collapse semantics PASS"; then
+if ! wait_for_log_contains NestVmViewSemantics "Expandable collapse semantics PASS"; then
   echo "imported_apk_tests: ExpandableListView expand/collapse semantics failed" >&2
   exit 1
 fi
@@ -390,20 +390,20 @@ if ! tap_label "Runtime status"; then
   tap_drawer_row 9
 fi
 sleep 1
-if ! wait_for_log_contains DexVmTarget "section selected status"; then
+if ! wait_for_log_contains NestVmTarget "section selected status"; then
   echo "imported_apk_tests: Runtime status section did not become active" >&2
   exit 1
 fi
-if ! wait_for_log_contains DexVmTargetStatus "Guest files: "; then
+if ! wait_for_log_contains NestVmTargetStatus "Guest files: "; then
   echo "imported_apk_tests: guest file and pipe I/O did not transfer data" >&2
   exit 1
 fi
 echo "PASS: Guest file and ParcelFileDescriptor pipe transfer completed"
-if ! wait_for_log_contains DexVmTargetStatus "Guest socket: 90"; then
+if ! wait_for_log_contains NestVmTargetStatus "Guest socket: 90"; then
   echo "imported_apk_tests: guest socket did not recover after first frame" >&2
   exit 1
 fi
-if ! wait_for_log_contains DexVmTargetStatus "Guest HTTP: 200 pong-from-guest"; then
+if ! wait_for_log_contains NestVmTargetStatus "Guest HTTP: 200 pong-from-guest"; then
   echo "imported_apk_tests: guest HTTP did not recover after first frame" >&2
   exit 1
 fi
@@ -542,7 +542,7 @@ if ! printf '%s' "$PATH_STATUS" | grep -q 'POS_OK=true' ||
   echo "imported_apk_tests: PathMeasure position/segment invalid: $PATH_STATUS" >&2
   exit 1
 fi
-SKIA_LOG="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s DexVmSkia:I)"
+SKIA_LOG="$("$ADB_BIN" -s "$DEVICE_SERIAL" logcat -d -s NestVmSkia:I)"
 if ! printf '%s\n' "$SKIA_LOG" | grep 'worker started' >/dev/null ||
     ! printf '%s\n' "$SKIA_LOG" | grep 'boolean op=' >/dev/null ||
     ! printf '%s\n' "$SKIA_LOG" | grep 'rasterized ' >/dev/null; then
@@ -740,7 +740,7 @@ fi
 echo "==== MCP replace/relaunch/input/screenshot regression ===="
 UPLOAD_RESPONSE="$(curl -fsS --max-time 300 -X POST \
   --data-binary "@$APK_HOST_PATH" \
-  "$MCP_BASE/upload?filename=dexvm-imported-test.apk")"
+  "$MCP_BASE/upload?filename=nestvm-imported-test.apk")"
 UPLOAD_ID="$(printf '%s' "$UPLOAD_RESPONSE" |
   sed -n 's/.*"upload_id":"\([^"]*\)".*/\1/p')"
 if [ -z "$UPLOAD_ID" ]; then
@@ -753,8 +753,8 @@ REPLACE_REQUEST="$(printf \
 REPLACE_RESPONSE="$(curl -fsS --max-time 300 -X POST \
   -H 'Content-Type: application/json' --data-binary "$REPLACE_REQUEST" "$MCP_BASE/mcp")"
 if ! printf '%s' "$REPLACE_RESPONSE" | grep -Eq '"isError":[[:space:]]*false' ||
-    ! printf '%s' "$REPLACE_RESPONSE" | grep -q 'dexvm-imported-test.apk' ||
-    printf '%s' "$REPLACE_RESPONSE" | grep -q 'dexvm-imported-test-1.apk'; then
+    ! printf '%s' "$REPLACE_RESPONSE" | grep -q 'nestvm-imported-test.apk' ||
+    printf '%s' "$REPLACE_RESPONSE" | grep -q 'nestvm-imported-test-1.apk'; then
   echo "imported_apk_tests: MCP replace did not preserve catalog path" >&2
   exit 1
 fi

@@ -93,7 +93,7 @@ Java_com_coke_vm_HardenedNativeFixture_nativeAdvancedProbe(
     return -5;
   }
   FILE* regression =
-      std::fopen("/tmp/dexvm-fread-regression.bin", "w+");
+      std::fopen("/tmp/nestvm-fread-regression.bin", "w+");
   if (regression == nullptr) return -6;
   const char expected[] = "guest-fread-regression";
   const bool wrote =
@@ -101,13 +101,13 @@ Java_com_coke_vm_HardenedNativeFixture_nativeAdvancedProbe(
       sizeof(expected);
   std::fclose(regression);
   if (!wrote) return -7;
-  regression = std::fopen("/tmp/dexvm-fread-regression.bin", "r");
+  regression = std::fopen("/tmp/nestvm-fread-regression.bin", "r");
   if (regression == nullptr) return -8;
   std::array<char, sizeof(expected)> actual{};
   const size_t read =
       std::fread(actual.data(), 1, actual.size(), regression);
   std::fclose(regression);
-  ::unlink("/tmp/dexvm-fread-regression.bin");
+  ::unlink("/tmp/nestvm-fread-regression.bin");
   if (read != actual.size() ||
       std::memcmp(actual.data(), expected, sizeof(expected)) != 0) {
     return -9;

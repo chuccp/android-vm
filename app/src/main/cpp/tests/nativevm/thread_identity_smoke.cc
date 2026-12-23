@@ -6,7 +6,7 @@
 #include <iostream>
 #include <string>
 
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 namespace {
 
@@ -22,7 +22,7 @@ bool Check(bool condition, const std::string& message) {
 }  // namespace
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   GuestAddressSpace memory;
   std::string error;
   GuestThreadManager manager(

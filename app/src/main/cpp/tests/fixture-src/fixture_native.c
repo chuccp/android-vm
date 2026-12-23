@@ -9,7 +9,7 @@
 #include <jni.h>
 
 /* 主测试程序导出的探针（读 env 的 ClassLoader override，验证 OnLoad 期间 override 生效） */
-extern void* dexvm_test_loader_probe(void* env);
+extern void* nestvm_test_loader_probe(void* env);
 
 void* g_onload_loader = 0;      /* OnLoad 期间观察到的 class loader override */
 int g_onload_calls = 0;
@@ -31,7 +31,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     return JNI_ERR;
   }
   g_onload_calls++;
-  g_onload_loader = dexvm_test_loader_probe(env);
+  g_onload_loader = nestvm_test_loader_probe(env);
 
   jclass cls = (*env)->FindClass(env, "fixture.NativeHost");
   if (cls != 0) {

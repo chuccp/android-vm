@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 void AppendInt64(std::u16string* out, int64_t v);
 void AppendJavaDouble(std::u16string* out, double d, bool is_float);
@@ -136,4 +136,4 @@ Value StrValueOfLong(VMState& state, VObject* self, const Value* args, size_t n,
 Value StrValueOfObject(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StringUTF16IsBigEndian(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

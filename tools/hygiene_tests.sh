@@ -15,7 +15,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_hygiene_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_hygiene_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
 
@@ -102,7 +102,7 @@ SOURCES=(
   "$CPP/tests/core/hygiene_smoke.cc"
 )
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "${SOURCES[@]}" \
@@ -115,7 +115,7 @@ echo "==== run hygiene_smoke (regular) ===="
 
 # 4. ASAN 双过（精确根口径下同断言）
 echo "==== compile hygiene_smoke (ASAN) ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -fsanitize=address \
   -I "$CPP" \

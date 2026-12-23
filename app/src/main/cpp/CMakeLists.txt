@@ -1,7 +1,7 @@
-# libdexvm.so —— 全自研 DEX VM（无 ART/AOSP 编译依赖）
+# libnestvm.so —— 全自研 DEX VM（无 ART/AOSP 编译依赖）
 # Targets follow dependency direction; directories are source organization.
 cmake_minimum_required(VERSION 3.22.1)
-project(dexvm CXX ASM)
+project(nestvm CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,21 +10,21 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti -fno-exceptions
                     -fvisibility=hidden)
 
-option(DEXVM_VIEW_DIAG "Enable bounded view seam diagnostics" OFF)
-if(DEXVM_VIEW_DIAG)
-  add_compile_definitions(DEXVM_VIEW_DIAG=1)
+option(NESTVM_VIEW_DIAG "Enable bounded view seam diagnostics" OFF)
+if(NESTVM_VIEW_DIAG)
+  add_compile_definitions(NESTVM_VIEW_DIAG=1)
 endif()
 
-option(DEXVM_CALL_DIAGNOSTICS "Enable bounded guest JNI call diagnostics" OFF)
-if(DEXVM_CALL_DIAGNOSTICS)
-  add_compile_definitions(DEXVM_CALL_DIAGNOSTICS=1)
+option(NESTVM_CALL_DIAGNOSTICS "Enable bounded guest JNI call diagnostics" OFF)
+if(NESTVM_CALL_DIAGNOSTICS)
+  add_compile_definitions(NESTVM_CALL_DIAGNOSTICS=1)
 endif()
 
-option(DEXVM_ALLOW_HOST_ABI_GUEST "Allow x86_64 Guest ELF to use the host-ABI compatibility backend outside Guest Native isolation" OFF)
-if(DEXVM_ALLOW_HOST_ABI_GUEST)
-  add_compile_definitions(DEXVM_ALLOW_HOST_ABI_GUEST=1)
+option(NESTVM_ALLOW_HOST_ABI_GUEST "Allow x86_64 Guest ELF to use the host-ABI compatibility backend outside Guest Native isolation" OFF)
+if(NESTVM_ALLOW_HOST_ABI_GUEST)
+  add_compile_definitions(NESTVM_ALLOW_HOST_ABI_GUEST=1)
 else()
-  add_compile_definitions(DEXVM_ALLOW_HOST_ABI_GUEST=0)
+  add_compile_definitions(NESTVM_ALLOW_HOST_ABI_GUEST=0)
 endif()
 
 # ART 对齐：设备侧运行时是优化构建（官方 ART 解释器/运行时以 -O2 编译）。
@@ -33,30 +33,49 @@ endif()
 add_compile_options($<$<CONFIG:Debug>:-O2>)
 
 # Android 构建带完整 session IO（apk/jar zip 解析，classpath/loader_registry.cc）
-add_compile_definitions(DEXVM_SESSION_IO)
+add_compile_definitions(NESTVM_SESSION_IO)
 
 # fork 子进程静默 VM 日志，避免继承 ART logging 互斥锁后死锁。
-add_compile_definitions(__android_log_print=dexvm_android_log_print)
+add_compile_definitions(__android_log_print=nestvm_android_log_print)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 find_package(Threads REQUIRED)
 
-add_library(dexvm_model INTERFACE)
-target_include_directories(dexvm_model INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(nestvm_model INTERFACE)
+target_include_directories(nestvm_model INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_library(dexvm_render_contract INTERFACE)
-target_include_directories(dexvm_render_contract INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(nestvm_render_contract INTERFACE)
+target_include_directories(nestvm_render_contract INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_library(dexvm_runtime_session STATIC
+add_library(nestvm_runtime_session STATIC
   runtime_session/app_process_manager.cc
-  runtime_session/guest_session.cc
-  runtime_session/guest_window.cc
+  runtime_session/session.cc
+  runtime_session/window_runtime.cc
   runtime_session/presentation_state.cc
   runtime_session/session_state.cc
 )
-target_link_libraries(dexvm_runtime_session PRIVATE dexvm_model)
+target_link_libraries(nestvm_runtime_session PUBLIC nestvm_model nestvm_apk_resources nestvm_runtime PRIVATE nestvm_dex)
 
-add_library(dexvm_dex STATIC
+add_library(nestvm_session_controller STATIC
+  runtime_session/session_controller.cc
+)
+target_link_libraries(nestvm_session_controller
+  PUBLIC
+    nestvm_runtime_session
+    nestvm_framework
+    nestvm_diagnostics
+    nestvm_bridge
+    nestvm_runtime
+    nestvm_hostbridge
+    nestvm_apk_resources
+    nestvm_classpath
+    nestvm_memory
+    nestvm_dex
+    nestvm_nativevm
+    z
+)
+
+add_library(nestvm_dex STATIC
   dex/dex_file.cc
   dex/dex_verify.cc
   dex/leb128.cc
@@ -64,26 +83,31 @@ add_library(dexvm_dex STATIC
   dex/opcodes.cc
 )
 
-add_library(dexvm_memory STATIC
+add_library(nestvm_memory STATIC
   memory/heap.cc
-  memory/handle_table.cc
 )
+target_link_libraries(nestvm_memory PUBLIC nestvm_model)
 
-add_library(dexvm_runtime_primitives STATIC
+add_library(nestvm_runtime_primitives STATIC
   runtime_lib/timer_queue.cc
 )
-target_link_libraries(dexvm_runtime_primitives PUBLIC Threads::Threads)
+target_link_libraries(nestvm_runtime_primitives PUBLIC Threads::Threads nestvm_model)
 
-add_library(dexvm_hostbridge STATIC
-  core/notification_bridge.cc
-  core/toast_bridge.cc
-  core/popup_bridge.cc
-  core/sensor_bridge.cc
-  core/ui_host_bridge.cc
+add_library(nestvm_hostbridge STATIC
+  hostbridge/host_vm.cc
+  hostbridge/notification_bridge.cc
+  hostbridge/toast_bridge.cc
+  hostbridge/popup_bridge.cc
+  hostbridge/sensor_bridge.cc
+  hostbridge/ui_host_bridge.cc
 )
+target_link_libraries(nestvm_hostbridge PRIVATE nestvm_model)
 
-add_library(dexvm_runtime STATIC
+add_library(nestvm_runtime STATIC
   core/object_model.cc
+  core/process_context.cc
+  core/session_hooks.cc
+  core/event_loop.cc
   core/lib_object_factory.cc
   core/class_linker.cc
   core/interpreter.cc
@@ -96,7 +120,6 @@ add_library(dexvm_runtime STATIC
   core/builtins_system.cc
   core/builtins_thread.cc
   core/builtins_runtime_primitives.cc
-  core/builtins_view_seams.cc
   core/builtins_unsafe.cc
   core/builtins_class_metadata.cc
   core/builtins_reflect.cc
@@ -113,56 +136,27 @@ add_library(dexvm_runtime STATIC
   core/builtins_exceptions.cc
   core/builtins_classloader.cc
   core/tls_bridge.cc
-  core/framework_sensor.cc
-  core/framework_notification.cc
-  core/framework_builtins.cc
-  core/framework_gles.cc
-  core/framework_dialog.cc
-  core/framework_digest.cc
-  core/framework_collections.cc
-  core/framework_font.cc
   core/skia_path_worker.cc
   core/sqlite_worker.cc
-  core/framework_sqlite.cc
-  core/framework_fragment.cc
-  core/framework_inflate.cc
-  core/framework_resource_args.cc
-  core/framework_media.cc
-  core/framework_net.cc
-  core/framework_os.cc
-  core/framework_activity_window.cc
-  core/framework_intent_identity.cc
-  core/framework_uri.cc
-  core/framework_content_storage.cc
-  core/framework_resources_theme.cc
-  core/framework_view.cc
-  core/framework_view_bridge.cc
-  core/framework_log.cc
-  core/framework_view_state.cc
-  core/framework_view_touch.cc
-  core/framework_view_ime.cc
-  core/framework_window_host.cc
   core/intern_table.cc
   core/gc.cc
 )
 
-target_link_libraries(dexvm_runtime PRIVATE dexvm_hostbridge)
-target_link_libraries(dexvm_runtime PRIVATE dexvm_model)
-target_link_libraries(dexvm_runtime PRIVATE dexvm_runtime_primitives)
+target_link_libraries(nestvm_runtime PUBLIC nestvm_model nestvm_classpath PRIVATE nestvm_hostbridge nestvm_runtime_primitives z)
 
-add_library(dexvm_jni STATIC
-  native_binding/guest_native_jni_runtime.cc
-  native_binding/guest_native_search.cc
-  guest_jni/handle_table.cc
-  guest_jni/jni_env.cc
+add_library(nestvm_jni STATIC
+  native_binding/native_jni_runtime.cc
+  native_binding/native_search.cc
+  vm_jni/handle_table.cc
+  vm_jni/jni_env.cc
   native_binding/native_manager.cc
-  guest_jni/native_shield.S
-  guest_jni/reflection.cc
+  vm_jni/native_shield.S
+  vm_jni/reflection.cc
 )
 
-add_library(dexvm_nativevm STATIC
-  nativevm/guest_address_space.cc
-  nativevm/guest_heap_allocator.cc
+add_library(nestvm_nativevm STATIC
+  nativevm/vm_address_space.cc
+  nativevm/vm_heap_allocator.cc
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
   nativevm/a64_cpu_fp.cc
@@ -178,10 +172,10 @@ add_library(dexvm_nativevm STATIC
   nativevm/external_call_pthread.cc
   nativevm/external_call_system.cc
   nativevm/external_call_time.cc
-  nativevm/guest_futex.cc
-  nativevm/guest_format.cc
-  nativevm/guest_math.cc
-  nativevm/guest_string.cc
+  nativevm/vm_futex.cc
+  nativevm/vm_format.cc
+  nativevm/vm_math.cc
+  nativevm/vm_string.cc
   nativevm/module_loader.cc
   nativevm/native_runtime.cc
   nativevm/process_fs.cc
@@ -191,8 +185,8 @@ add_library(dexvm_nativevm STATIC
   nativevm/syscall_io.cc
   nativevm/syscall_net.cc
   nativevm/syscall_vfs.cc
-  nativevm/guest_signal.cc
-  nativevm/guest_thread.cc
+  nativevm/vm_signal.cc
+  nativevm/vm_thread.cc
   nativevm/thread_attributes.cc
   nativevm/thread_barrier.cc
   nativevm/thread_cancel.cc
@@ -201,58 +195,85 @@ add_library(dexvm_nativevm STATIC
   nativevm/thread_rwlock.cc
 )
 
-target_link_libraries(dexvm_jni PRIVATE dexvm_nativevm)
-target_link_libraries(dexvm_jni PRIVATE dexvm_model)
+target_link_libraries(nestvm_jni PRIVATE nestvm_nativevm nestvm_model nestvm_runtime)
+target_link_libraries(nestvm_nativevm PUBLIC nestvm_model PRIVATE Threads::Threads z)
 
-add_library(dexvm_apk_resources STATIC
+add_library(nestvm_apk_resources STATIC
   apk_resources/session.cc
 )
-target_link_libraries(dexvm_apk_resources PRIVATE dexvm_model)
+target_link_libraries(nestvm_apk_resources PUBLIC nestvm_model nestvm_hostbridge PRIVATE z)
 
-add_library(dexvm_classpath STATIC
+add_library(nestvm_classpath STATIC
   classpath/loader_registry.cc
 )
-target_link_libraries(dexvm_classpath PRIVATE dexvm_model dexvm_apk_resources)
+target_link_libraries(nestvm_classpath PUBLIC nestvm_model nestvm_apk_resources PRIVATE z)
 
-add_library(dexvm_binder STATIC
-  binder/binder_domain.cc
-)
-
-add_library(dexvm_framework STATIC
-  framework/framework.cc
+add_library(nestvm_framework STATIC
   framework/framework_canvas.cc
+  framework/view_snapshot.cc
   framework/lifecycle_driver.cc
   framework/render.cc
   framework/ui_dispatcher.cc
+  framework/intrinsics/builtins_view_seams.cc
+  framework/intrinsics/framework_sensor.cc
+  framework/intrinsics/framework_notification.cc
+  framework/intrinsics/framework_builtins.cc
+  framework/intrinsics/framework_gles.cc
+  framework/intrinsics/framework_dialog.cc
+  framework/intrinsics/framework_digest.cc
+  framework/intrinsics/framework_collections.cc
+  framework/intrinsics/framework_font.cc
+  framework/intrinsics/framework_sqlite.cc
+  framework/intrinsics/framework_fragment.cc
+  framework/intrinsics/framework_inflate.cc
+  framework/intrinsics/framework_resource_args.cc
+  framework/intrinsics/framework_media.cc
+  framework/intrinsics/framework_net.cc
+  framework/intrinsics/framework_os.cc
+  framework/intrinsics/framework_session.cc
+  framework/intrinsics/framework_native_bindings.cc
+  framework/intrinsics/framework_activity_window.cc
+  framework/intrinsics/framework_intent_identity.cc
+  framework/intrinsics/framework_uri.cc
+  framework/intrinsics/framework_content_storage.cc
+  framework/intrinsics/framework_resources_theme.cc
+  framework/intrinsics/framework_view.cc
+  framework/intrinsics/framework_view_bridge.cc
+  framework/intrinsics/framework_log.cc
+  framework/intrinsics/framework_view_state.cc
+  framework/intrinsics/framework_view_touch.cc
+  framework/intrinsics/framework_view_ime.cc
+  framework/intrinsics/framework_window_host.cc
 )
-target_link_libraries(dexvm_framework PRIVATE dexvm_model dexvm_render_contract)
+target_link_libraries(nestvm_framework PUBLIC nestvm_model nestvm_render_contract nestvm_runtime nestvm_bridge)
 
-add_library(dexvm_bridge STATIC
+add_library(nestvm_bridge STATIC
   bridge/bridge.cc
   bridge/scene_protocol.cc
   bridge/ui_bridge_protocol.cc
 )
-target_link_libraries(dexvm_bridge PRIVATE dexvm_model dexvm_render_contract)
+target_link_libraries(nestvm_bridge PUBLIC nestvm_model nestvm_render_contract)
 
-add_library(dexvm_diagnostics STATIC
+add_library(nestvm_diagnostics STATIC
   diagnostics/progress_log.cc
   diagnostics/fork_child_log.cc
   diagnostics/device_exam/device_exam.cc
 )
-target_link_libraries(dexvm_diagnostics
+target_link_libraries(nestvm_diagnostics
   PRIVATE
-    dexvm_runtime_session
-    dexvm_runtime
-    dexvm_jni
-    dexvm_nativevm
-    dexvm_apk_resources
-    dexvm_classpath
-    dexvm_framework
-    dexvm_bridge
+    nestvm_runtime_session
+    nestvm_runtime
+    nestvm_hostbridge
+    nestvm_jni
+    nestvm_nativevm
+    nestvm_apk_resources
+    nestvm_classpath
+    nestvm_framework
+    nestvm_bridge
     z
 )
 
-add_library(dexvm SHARED
+add_library(nestvm SHARED
   contract/host_jni/runtime_contract.cpp
   contract/host_jni/runtime_backend_jni.cc
   contract/host_jni/runtime_control_jni.cc
@@ -260,21 +281,21 @@ add_library(dexvm SHARED
   contract/host_jni/ui_bridge_jni.cc
 )
 
-target_link_libraries(dexvm
+target_link_libraries(nestvm
   PRIVATE
-    dexvm_runtime_session
-    dexvm_diagnostics
-    dexvm_runtime
-    dexvm_hostbridge
-    dexvm_jni
-    dexvm_nativevm
-    dexvm_apk_resources
-    dexvm_classpath
-    dexvm_framework
-    dexvm_bridge
-    dexvm_binder
-    dexvm_memory
-    dexvm_dex
+    nestvm_session_controller
+    nestvm_runtime_session
+    nestvm_diagnostics
+    nestvm_runtime
+    nestvm_hostbridge
+    nestvm_jni
+    nestvm_nativevm
+    nestvm_apk_resources
+    nestvm_classpath
+    nestvm_framework
+    nestvm_bridge
+    nestvm_memory
+    nestvm_dex
     z
     android
     EGL
@@ -285,11 +306,11 @@ target_link_libraries(dexvm
 )
 
 # 对 App 只导出 JNI contract symbol（JNIEXPORT 已带 default visibility）
-target_link_options(dexvm PRIVATE -Wl,--exclude-libs,ALL)
+target_link_options(nestvm PRIVATE -Wl,--exclude-libs,ALL)
 
-option(DEXVM_BUILD_DEVICE_TESTS "Build adb-pushable VM conformance executables" OFF)
-if(DEXVM_BUILD_DEVICE_TESTS)
-  add_executable(dexvm_thread_wait_smoke
+option(NESTVM_BUILD_DEVICE_TESTS "Build adb-pushable VM conformance executables" OFF)
+if(NESTVM_BUILD_DEVICE_TESTS)
+  add_executable(nestvm_thread_wait_smoke
     tests/core/thread_wait_smoke.cc
     contract/host_jni/runtime_contract.cpp
     contract/host_jni/runtime_backend_jni.cc
@@ -297,21 +318,20 @@ if(DEXVM_BUILD_DEVICE_TESTS)
     contract/host_jni/host_event_bridge_jni.cc
     contract/host_jni/ui_bridge_jni.cc
   )
-  target_link_libraries(dexvm_thread_wait_smoke
+  target_link_libraries(nestvm_thread_wait_smoke
     PRIVATE
-      dexvm_runtime
-      dexvm_runtime_session
-      dexvm_diagnostics
-      dexvm_framework
-      dexvm_bridge
-      dexvm_hostbridge
-      dexvm_jni
-      dexvm_nativevm
-      dexvm_binder
-      dexvm_apk_resources
-      dexvm_classpath
-        dexvm_memory
-      dexvm_dex
+      nestvm_runtime
+      nestvm_runtime_session
+      nestvm_diagnostics
+      nestvm_framework
+      nestvm_bridge
+      nestvm_hostbridge
+      nestvm_jni
+      nestvm_nativevm
+      nestvm_apk_resources
+      nestvm_classpath
+        nestvm_memory
+      nestvm_dex
       z
       EGL
       GLESv2

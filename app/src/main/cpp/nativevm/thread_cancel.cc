@@ -1,4 +1,4 @@
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 #include <cerrno>
 #include <chrono>
@@ -7,7 +7,7 @@
 
 #include "nativevm/thread_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 namespace {
 
@@ -140,4 +140,4 @@ bool GuestThreadManager::RunCleanupHandlers(GuestThread *thread, A64Cpu &cpu,
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

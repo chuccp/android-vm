@@ -50,7 +50,7 @@
 #include "core/builtins_api/string.h"
 #include "core/builtins_api/unsafe.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ==== M3：java.lang.String 方法面（intrinsic）====
@@ -2732,4 +2732,4 @@ Value StrGetBytesInternal(VMState& state, VObject* self, const Value* args, size
   return Value{};
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

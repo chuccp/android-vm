@@ -172,7 +172,7 @@ public class TextUtils {
             String rs = right.toString();
             if (ls.contains("BB_VideoView") || rs.contains("BB_VideoView")
                     || ls.contains("StartupManager") || rs.contains("StartupManager")) {
-                android.util.Log.i("DexVmTxt", "equals(" + ls + "," + rs + ")");
+                android.util.Log.i("NestVmTxt", "equals(" + ls + "," + rs + ")");
             }
         }
         if (left == right) return true;

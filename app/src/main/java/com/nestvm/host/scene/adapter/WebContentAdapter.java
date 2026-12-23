@@ -1,0 +1,56 @@
+package com.nestvm.host.scene.adapter;
+
+import android.content.Context;
+
+import com.nestvm.host.scene.SurfaceHostView;
+import com.nestvm.host.scene.controller.SceneRoutedEvent;
+import com.nestvm.host.scene.model.SceneNode;
+import com.nestvm.host.scene.model.SceneSemantics;
+
+/** PLUGIN adapter for WebView content. */
+public final class WebContentAdapter implements HostWidgetAdapter {
+    private final SceneAdapterEnvironment environment;
+
+    public WebContentAdapter(SceneAdapterEnvironment environment) {
+        this.environment = environment;
+    }
+
+    @Override
+    public boolean supports(SceneNode node) {
+        return node.renderPath == SceneSemantics.RENDER_PATH_PLUGIN
+                && node.semanticRole == SceneSemantics.SCENE_ROLE_WEB_CONTENT;
+    }
+
+    @Override
+    public ViewBinding create(Context context, SceneNode node) {
+        SurfaceHostView view = new SurfaceHostView(context, environment.apkPath());
+        ViewBinding binding = new ViewBinding(view, node);
+        binding.pluginId = "web:" + node.objectId;
+        update(binding, node);
+        return binding;
+    }
+
+    @Override
+    public void update(ViewBinding binding, SceneNode node) {
+        if (binding.view instanceof SurfaceHostView) {
+            ((SurfaceHostView) binding.view).bind(node);
+        }
+        binding.node = node;
+    }
+
+    @Override
+    public void onInput(ViewBinding binding, SceneRoutedEvent event) {
+    }
+
+    @Override
+    public void describeAccessibility(ViewBinding binding, SceneNode node) {
+        binding.view.setContentDescription(node.contentDescription);
+    }
+
+    @Override
+    public void release(ViewBinding binding) {
+        if (binding.view instanceof SurfaceHostView) {
+            ((SurfaceHostView) binding.view).unbind();
+        }
+    }
+}

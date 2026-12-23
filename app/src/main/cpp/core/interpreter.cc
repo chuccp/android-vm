@@ -15,10 +15,10 @@
 //   这样 32-bit vreg 槽宽下引用/wide 无损（宿主 64 位指针不可截断）。
 //   regs 容量 = 2 * (registers_size + 1)；payload[registers_size] 为返回值槽。
 #include "core/interpreter.h"
-#include "model/object_access.h"
+#include "core/object_access.h"
 #include "core/execution_context.h"
 #include "core/thread_runtime.h"
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -50,18 +50,18 @@
 #include "dex/dex_file.h"
 #include "dex/opcodes.h"
 
-namespace dexvm::runtime {
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
-extern "C" void DexVmGuestSafepointPollIfNeeded();
+namespace nestvm::runtime {
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestSafepointPollIfNeeded();
 namespace {
 // 进入宿主 intrinsic / JNI native 调用期间，本线程不执行 guest 字节码：
 // 标记为 GC 安全（blocked_at_safepoint），避免长阻塞调用（SQLite 宿主桥、
 // 原生库初始化等）把 STW 拖满 5s 兜底后并发 GC 踩堆。若 native 回调重入
 // guest Java，ExecuteFrameWithSlots 会临时清除该标志并恢复。
 struct GuestNativeBlockScope {
-  GuestNativeBlockScope() { DexVmGuestNativeBlockBegin(); }
-  ~GuestNativeBlockScope() { DexVmGuestNativeBlockEnd(); }
+  GuestNativeBlockScope() { NestVmGuestNativeBlockBegin(); }
+  ~GuestNativeBlockScope() { NestVmGuestNativeBlockEnd(); }
 };
 }  // namespace
 
@@ -75,9 +75,9 @@ namespace {
 // ---- payload 访问 ----
 // 解释器主循环每条指令都调用这些读写器：强制内联，使其折叠成「帧寄存
 // 器基址 + 偏移」的单条访存（不再走函数调用 + payload() 二次调用）。
-#define DEXVM_REG_INLINE inline __attribute__((always_inline))
+#define NESTVM_REG_INLINE inline __attribute__((always_inline))
 
-DEXVM_REG_INLINE uint64_t GetP(const Frame& f, uint32_t v) {
+NESTVM_REG_INLINE uint64_t GetP(const Frame& f, uint32_t v) {
   return f.regs.payload(v);
 }
 
@@ -97,13 +97,13 @@ thread_local VregWriteRec g_vreg_writes[kVregWriteRing] = {};
 thread_local uint32_t g_vreg_write_pos = 0;
 
 // 诊断环默认关闭（DQ 性能面：ART 发布构建同样不带逐指令写点记录）。
-// 归因需要时 -DDEXVM_VREG_DIAG=1 重新打开。
-#ifndef DEXVM_VREG_DIAG
-#define DEXVM_VREG_DIAG 0
+// 归因需要时 -DNESTVM_VREG_DIAG=1 重新打开。
+#ifndef NESTVM_VREG_DIAG
+#define NESTVM_VREG_DIAG 0
 #endif
 
 inline void NoteVregWrite(const Frame& f, uint32_t v, uint64_t bits) {
-#if DEXVM_VREG_DIAG
+#if NESTVM_VREG_DIAG
   VregWriteRec& rec = g_vreg_writes[g_vreg_write_pos++ & (kVregWriteRing - 1u)];
   rec.frame = &f;
   rec.method = f.method;
@@ -120,14 +120,14 @@ inline void NoteVregWrite(const Frame& f, uint32_t v, uint64_t bits) {
 // 倒查 (frame, vreg) 最近写点 → 文本（无命中返回 nullptr）
 const char* VregSrcNote(const Frame& frame, uint32_t vreg, char* buf, size_t buf_sz);
 
-DEXVM_REG_INLINE void SetP(Frame& f, uint32_t v, uint64_t bits) {
+NESTVM_REG_INLINE void SetP(Frame& f, uint32_t v, uint64_t bits) {
   f.regs.payload(v) = bits;
   NoteVregWrite(f, v, bits);
 }
 
 // wide 值写入（头注释布局不变式：P(v+1) 与 P(v) 同步镜像）。
 // v+1 越出 vreg 文件（return 槽或更后）时只写 P(v)——return 槽不是 wide 对。
-DEXVM_REG_INLINE void SetWideP(Frame& f, uint32_t v, uint64_t bits) {
+NESTVM_REG_INLINE void SetWideP(Frame& f, uint32_t v, uint64_t bits) {
   SetP(f, v, bits);
   // regs 容量 = 2*(nregs+1)，vreg 文件 = 2*nregs 槽；v+1 必须仍在 vreg 文件内
   if (2 * (v + 1) + 1 < f.regs.size() - 2) {
@@ -135,45 +135,45 @@ DEXVM_REG_INLINE void SetWideP(Frame& f, uint32_t v, uint64_t bits) {
   }
 }
 
-DEXVM_REG_INLINE int32_t GetI(const Frame& f, uint32_t v) { return static_cast<int32_t>(GetP(f, v)); }
+NESTVM_REG_INLINE int32_t GetI(const Frame& f, uint32_t v) { return static_cast<int32_t>(GetP(f, v)); }
 
-DEXVM_REG_INLINE void SetI(Frame& f, uint32_t v, int32_t x) {
+NESTVM_REG_INLINE void SetI(Frame& f, uint32_t v, int32_t x) {
   SetP(f, v, static_cast<uint32_t>(x));  // 零扩展高位
 }
 
-DEXVM_REG_INLINE int64_t GetL(const Frame& f, uint32_t v) { return static_cast<int64_t>(GetP(f, v)); }
+NESTVM_REG_INLINE int64_t GetL(const Frame& f, uint32_t v) { return static_cast<int64_t>(GetP(f, v)); }
 
-DEXVM_REG_INLINE void SetL(Frame& f, uint32_t v, int64_t x) { SetWideP(f, v, static_cast<uint64_t>(x)); }
+NESTVM_REG_INLINE void SetL(Frame& f, uint32_t v, int64_t x) { SetWideP(f, v, static_cast<uint64_t>(x)); }
 
-DEXVM_REG_INLINE ObjHeader* GetRef(const Frame& f, uint32_t v) {
+NESTVM_REG_INLINE ObjHeader* GetRef(const Frame& f, uint32_t v) {
   return reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(GetP(f, v)));
 }
 
-DEXVM_REG_INLINE void SetRef(Frame& f, uint32_t v, ObjHeader* o) {
+NESTVM_REG_INLINE void SetRef(Frame& f, uint32_t v, ObjHeader* o) {
   SetP(f, v, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(o)));
 }
 
-DEXVM_REG_INLINE float GetF(const Frame& f, uint32_t v) {
+NESTVM_REG_INLINE float GetF(const Frame& f, uint32_t v) {
   uint32_t bits = static_cast<uint32_t>(GetP(f, v));
   float out;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
 }
 
-DEXVM_REG_INLINE void SetF(Frame& f, uint32_t v, float x) {
+NESTVM_REG_INLINE void SetF(Frame& f, uint32_t v, float x) {
   uint32_t bits;
   std::memcpy(&bits, &x, sizeof(bits));
   SetP(f, v, bits);
 }
 
-DEXVM_REG_INLINE double GetD(const Frame& f, uint32_t v) {
+NESTVM_REG_INLINE double GetD(const Frame& f, uint32_t v) {
   uint64_t bits = GetP(f, v);
   double out;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
 }
 
-DEXVM_REG_INLINE void SetD(Frame& f, uint32_t v, double x) {
+NESTVM_REG_INLINE void SetD(Frame& f, uint32_t v, double x) {
   uint64_t bits;
   std::memcpy(&bits, &x, sizeof(bits));
   SetWideP(f, v, bits);
@@ -221,7 +221,7 @@ const char* VregSrcNote(const Frame& frame, uint32_t vreg, char* buf, size_t buf
 // 用来区分 GC 根集缺口的两种形态：
 //   (a) 持有者是【存活 guest 对象】的字段槽 —— 传递闭包漏标（字段类型/偏移/
 //       继承链口径问题），应修 gc.cc 的 Marker::Process；
-//   (b) 持有者在【堆外内存】（C++ 容器 / TLS / 栈 / dexvm 静态段）—— 根枚举
+//   (b) 持有者在【堆外内存】（C++ 容器 / TLS / 栈 / nestvm 静态段）—— 根枚举
 //       缺面，应补根访问器或保守扫描面。
 // 做法：按 /proc/self/maps 逐个可读、不可执行的 VMA 做 8 字节对齐字扫描，命中
 // 原值即报告所在 VMA（区间/权限/路径）与该地址在 guest 堆内的归属（ClassifyPtr
@@ -246,7 +246,7 @@ void LocateDanglingRef(VMState& state, const void* target) {
                                (static_cast<uint64_t>(f->regs[i + 1]) << 32);
             if (v != needle) continue;
             __android_log_print(
-                ANDROID_LOG_ERROR, "DexVmRefLocate",
+                ANDROID_LOG_ERROR, "NestVmRefLocate",
                 "needle=0x%016llx in FRAME %s%s v%zu pc=%u",
                 static_cast<unsigned long long>(needle),
                 f->method != nullptr && f->method->declaring != nullptr
@@ -265,7 +265,7 @@ void LocateDanglingRef(VMState& state, const void* target) {
         },
         &fp);
     frame_hits = fp.hits;
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmRefLocate",
                         "needle=0x%016llx frame_hits=%d",
                         static_cast<unsigned long long>(needle), fp.hits);
   }
@@ -273,14 +273,14 @@ void LocateDanglingRef(VMState& state, const void* target) {
 #if defined(__ANDROID__)
   // 逐 VMA 原样扫描会与其他线程的 munmap/mprotect 竞争（读到已撤销映射会
   // SIGBUS 直接把宿主带走），诊断价值低于稳定性：设备端只保留 frame 反查。
-  __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmRefLocate",
                       "needle=0x%016llx frame_hits=%d (vma scan skipped on device)",
                       static_cast<unsigned long long>(needle), frame_hits);
   return;
 #endif
   std::FILE* maps = std::fopen("/proc/self/maps", "r");
   if (maps == nullptr) {
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmRefLocate",
                         "needle=0x%016llx /proc/self/maps unavailable",
                         static_cast<unsigned long long>(needle));
     return;
@@ -312,7 +312,7 @@ void LocateDanglingRef(VMState& state, const void* target) {
               : mem::Heap::PtrShape::kOutside;
       const bool in_heap = state.heap != nullptr &&
                            state.heap->IsHeapPointer(reinterpret_cast<const void*>(p));
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmRefLocate",
                           "needle=0x%016llx hit@0x%016llx shape=%s in_heap=%d owner=%p +%zu "
                           "vma=%llx-%llx %s %s",
                           static_cast<unsigned long long>(needle),
@@ -323,7 +323,7 @@ void LocateDanglingRef(VMState& state, const void* target) {
     }
   }
   std::fclose(maps);
-  __android_log_print(ANDROID_LOG_ERROR, "DexVmRefLocate",
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmRefLocate",
                       "needle=0x%016llx vma_hits=%d scanned=%zuMB",
                       static_cast<unsigned long long>(needle), hits, scanned >> 20);
 }
@@ -363,14 +363,14 @@ __attribute__((noinline)) bool CheckRefFailed(VMState& state, const Frame& frame
 }
 
 // ART release 不在每条引用指令上做堆成员校验：引用由 verifier/GC 保证，
-// JNI/宿主边界保留校验。仅在调试脏引用时打开 DEXVM_STRICT_REF_CHECK。
-#ifndef DEXVM_STRICT_REF_CHECK
-#define DEXVM_STRICT_REF_CHECK 0
+// JNI/宿主边界保留校验。仅在调试脏引用时打开 NESTVM_STRICT_REF_CHECK。
+#ifndef NESTVM_STRICT_REF_CHECK
+#define NESTVM_STRICT_REF_CHECK 0
 #endif
 inline __attribute__((always_inline)) bool CheckRef(VMState& state, const Frame& frame, ObjHeader* obj,
                                 uint32_t vreg, const char* what,
                                 const char* slot_note = nullptr) {
-#if !DEXVM_STRICT_REF_CHECK
+#if !NESTVM_STRICT_REF_CHECK
   (void)state; (void)frame; (void)obj; (void)vreg; (void)what; (void)slot_note;
   return true;
 #else
@@ -1255,7 +1255,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
                                d.c_str(), f->method->name.c_str(), f->dex_pc);
         }
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_ERROR, "DexVmBadReceiver", "%s", buf);
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmBadReceiver", "%s", buf);
 #endif
         ThrowNullPointerException(state, buf);
         return false;
@@ -1286,7 +1286,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
             std::memcpy(kw, rk, sizeof(kw));
           }
           __android_log_print(
-              ANDROID_LOG_ERROR, "DexVmBadRk",
+              ANDROID_LOG_ERROR, "NestVmBadRk",
               "receiver=%p rk=%p magic=0x%llx recv_words=%p,%p,%p,%p,%p,%p "
               "rk_words=%p,%p,%p,%p caller=%s.%s@%u callee=%s",
               receiver, rk,
@@ -1309,7 +1309,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
               if (k == rk) exact = k;
               if (k != nullptr && k->klass == rk) owner = k;
             }
-            __android_log_print(ANDROID_LOG_ERROR, "DexVmBadRk",
+            __android_log_print(ANDROID_LOG_ERROR, "NestVmBadRk",
                 "rk_in_classes=%s exact_desc=%s owner_desc=%s recv_in_heap=%d nclasses=%zu",
                 exact ? "yes" : "no",
                 exact ? exact->descriptor.c_str() : "-",
@@ -1358,7 +1358,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
           target = rk->FindInterfaceImpl(resolved);
           if (target == nullptr) {
 #if defined(__ANDROID__)
-            __android_log_print(ANDROID_LOG_INFO, "DexVmNoSuchMethod",
+            __android_log_print(ANDROID_LOG_INFO, "NestVmNoSuchMethod",
                                 "dispatch-miss recv=%s resolved.declaring=%s name=%s np=%zu pc=%d m=%s.%s heap_ptr=%d recv_ptr=%p rk=%p",
                                 rk->descriptor.c_str(),
                                 resolved->declaring != nullptr
@@ -1406,7 +1406,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
             resolved->declaring->descriptor == "Landroidx/compose/ui/node/DrawModifierNode;") {
           static std::atomic<int> dbg_draw{0};
           if (dbg_draw.fetch_add(1) < 80) {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmDrawDbg",
+            __android_log_print(ANDROID_LOG_INFO, "NestVmDrawDbg",
                 "rk=%s target=%s.%s impl=%d",
                 rk->descriptor.c_str(),
                 target->declaring ? target->declaring->descriptor.c_str() : "?",
@@ -1435,7 +1435,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
   }
   if (target == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNoSuchMethod",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmNoSuchMethod",
                         "target-null resolved.declaring=%s name=%s np=%zu code=%d bridge=%d",
                         resolved->declaring != nullptr
                             ? resolved->declaring->descriptor.c_str()
@@ -2277,7 +2277,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   // 多线程共用 fallback frame_stack。宿主桥接线程的 TLS 可能残留上一会话
   // 的 context/ctx（state 不匹配），此时也必须重新按需挂接。
   if (__builtin_expect(!GuestThreadContextMatchesCtx(&state, hot.exec_ctx, hot.current_ctx), 0)) {
-    DEXVM_VERBOSE_LOGI("DexVmAttachDbg", "Ensure from invoke method=%s cur=%p ctx=%p state=%p tid=%d",
+    NESTVM_VERBOSE_LOGI("NestVmAttachDbg", "Ensure from invoke method=%s cur=%p ctx=%p state=%p tid=%d",
                        method ? method->name.c_str() : "(null)",
                        CurrentGuestThreadHandle(), hot.exec_ctx, &state,
                        (int)syscall(SYS_gettid));
@@ -2296,7 +2296,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     }
   } guest_call_presence(t_guest_call_depth);
   if (*t_guest_call_depth >= 400 && *t_guest_call_depth < 430 && method != nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmRecur", "depth=%d decl=%s name=%s sig=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmRecur", "depth=%d decl=%s name=%s sig=%s",
                         *t_guest_call_depth,
                         method->declaring ? method->declaring->descriptor.c_str() : "(null)",
                         method->name.c_str(), method->return_type.c_str());
@@ -2308,7 +2308,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     VMState* st = hot.exec_ctx != nullptr ? hot.exec_ctx->state : &state;
     const bool suspended = st != nullptr && st->session_suspended.load(std::memory_order_relaxed);
     if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) || suspended, 0)) {
-      DexVmGuestSafepointPollIfNeeded();
+      NestVmGuestSafepointPollIfNeeded();
     }
   }
   Value local_result{};
@@ -2388,7 +2388,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   if (GuestTraceEnabled() && method->declaring != nullptr &&
       GuestTraceMatches(method->declaring->descriptor)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmTrace",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmTrace",
                         "%s.%s argc=%zu a0=%d a1=%d a2=%d",
                         method->declaring->descriptor.c_str(), method->name.c_str(),
                         arg_count,
@@ -2435,7 +2435,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   // self 语义：实例方法 = args[0].ref（receiver），static = nullptr；args/n 不含 self。
   if (method->native_fn != nullptr) {
     IntrinsicFn fn = AsIntrinsic(method->native_fn);
-#if DEXVM_VIEW_DIAG
+#if NESTVM_VIEW_DIAG
     // 取证：默认返回族（补桩 / 显式空实现）命中统计。首命中逐条记录，
     // 之后只按阈值打汇总，避免日志淹没。
     if (IsDefaultReturnIntrinsic(fn)) {
@@ -2443,9 +2443,9 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
           (method->declaring != nullptr ? method->declaring->descriptor : std::string("?")) +
           "#" + method->name + "->" + method->return_type;
       const uint32_t hits = ViewDiagBump("stub:" + key);
-      if (hits == 1) DEXVM_VIEW_LOG("stub-hit %s", key.c_str());
+      if (hits == 1) NESTVM_VIEW_LOG("stub-hit %s", key.c_str());
       if (hits == 500 || hits % 20000 == 0) {
-        DEXVM_VIEW_LOG("stub-summary distinct=%zu hits=%u", ViewDiagDistinct(), hits);
+        NESTVM_VIEW_LOG("stub-summary distinct=%zu hits=%u", ViewDiagDistinct(), hits);
       }
     }
 #endif
@@ -2490,7 +2490,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
         case 'D':
           break;
         default: {  // L / [
-#if DEXVM_STRICT_REF_CHECK
+#if NESTVM_STRICT_REF_CHECK
           if (r.ref != nullptr && state.heap != nullptr && !state.heap->IsHeapStart(r.ref)) {
             const void* owner = nullptr;
             size_t owner_off = 0;
@@ -2683,7 +2683,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
   return true;
 }
 
-#define DEXVM_IGET_CASE(OPC, NARROW)                                                     \
+#define NESTVM_IGET_CASE(OPC, NARROW)                                                     \
   case dex::OPC: {                                                                      \
     VField* f = CachedField(method, ins[1]);                                           \
     if (__builtin_expect(f == nullptr, 0)) {                                           \
@@ -2695,6 +2695,17 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
       ThrowFieldNull(state, f, true);                                                  \
       continue;                                                                        \
     }                                                                                  \
+    if (__builtin_expect(reinterpret_cast<uintptr_t>(obj) < 0x10000u, 0)) {            \
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmBadRef",                           \
+                          "iget bad obj=%p method=%s.%s field=%s pc=%u",               \
+                          (void*)obj,                                                  \
+                          frame.method && frame.method->declaring                       \
+                              ? frame.method->declaring->descriptor.c_str() : "?",       \
+                          frame.method ? frame.method->name.c_str() : "?",              \
+                          f ? f->name.c_str() : "?", frame.dex_pc);                     \
+      ThrowNullPointerException(state, "iget invalid receiver");                        \
+      continue;                                                                        \
+    }                                                                                  \
     if (__builtin_expect(f->bridge_fn != nullptr || (f->access_flags & 0x40u) != 0, 0)) { \
       if (!ExecuteFieldSlow(state, frame, f, obj, a4, true, Narrow::NARROW)) continue; \
       break;                                                                           \
@@ -2704,7 +2715,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
     break;                                                                             \
   }
 
-#define DEXVM_IPUT_CASE(OPC, NARROW)                                                     \
+#define NESTVM_IPUT_CASE(OPC, NARROW)                                                     \
   case dex::OPC: {                                                                      \
     VField* f = CachedField(method, ins[1]);                                           \
     if (__builtin_expect(f == nullptr, 0)) {                                           \
@@ -2716,6 +2727,15 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
       ThrowFieldNull(state, f, false);                                                 \
       continue;                                                                        \
     }                                                                                  \
+    if (__builtin_expect(reinterpret_cast<uintptr_t>(obj) < 0x10000u, 0)) {            \
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmBadRef",                           \
+                          "iput bad obj=%p method=%s field=%s pc=%u",                  \
+                          (void*)obj,                                                  \
+                          frame.method ? frame.method->name.c_str() : "?",              \
+                          f ? f->name.c_str() : "?", frame.dex_pc);                     \
+      ThrowNullPointerException(state, "iput invalid receiver");                        \
+      continue;                                                                        \
+    }                                                                                  \
     if (__builtin_expect(f->bridge_fn != nullptr || (f->access_flags & 0x40u) != 0, 0)) { \
       if (!ExecuteFieldSlow(state, frame, f, obj, a4, false, Narrow::NARROW)) continue; \
       break;                                                                           \
@@ -2725,7 +2745,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
     break;                                                                             \
   }
 
-#define DEXVM_AGET_CASE(OPC, NARROW)                                                     \
+#define NESTVM_AGET_CASE(OPC, NARROW)                                                     \
   case dex::OPC: {                                                                      \
     uint32_t idx_reg = ins[1] >> 8;                                                    \
     uint32_t arr_reg = ins[1] & 0xffu;                                                 \
@@ -2738,7 +2758,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
     int32_t idx = GetI(frame, idx_reg);                                                \
     if (__builtin_expect(arr->elem_size > 8, 0)) {                                     \
       VClass* kc = obj->klass;                                                         \
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmBadArray",                          \
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmBadArray",                          \
                           "aget op=%d ptr=%p klass=%p desc=%s len=%d es=%u idx=%d "    \
                           "pc=%u method=%s.%s",                                        \
                           static_cast<int>(op), static_cast<void*>(arr),               \
@@ -2761,7 +2781,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
     break;                                                                             \
   }
 
-#define DEXVM_APUT_CASE(OPC, NARROW)                                                     \
+#define NESTVM_APUT_CASE(OPC, NARROW)                                                     \
   case dex::OPC: {                                                                      \
     uint32_t idx_reg = ins[1] >> 8;                                                    \
     uint32_t arr_reg = ins[1] & 0xffu;                                                 \
@@ -3454,19 +3474,19 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       }
 
       // ---- aget / aput ----
-      DEXVM_AGET_CASE(kAget, kWord)
-      DEXVM_AGET_CASE(kAgetWide, kWide)
-      DEXVM_AGET_CASE(kAgetObject, kRef)
-      DEXVM_AGET_CASE(kAgetBoolean, kBool)
-      DEXVM_AGET_CASE(kAgetByte, kByte)
-      DEXVM_AGET_CASE(kAgetChar, kChar)
-      DEXVM_AGET_CASE(kAgetShort, kShort)
-      DEXVM_APUT_CASE(kAput, kWord)
-      DEXVM_APUT_CASE(kAputWide, kWide)
-      DEXVM_APUT_CASE(kAputBoolean, kBool)
-      DEXVM_APUT_CASE(kAputByte, kByte)
-      DEXVM_APUT_CASE(kAputChar, kChar)
-      DEXVM_APUT_CASE(kAputShort, kShort)
+      NESTVM_AGET_CASE(kAget, kWord)
+      NESTVM_AGET_CASE(kAgetWide, kWide)
+      NESTVM_AGET_CASE(kAgetObject, kRef)
+      NESTVM_AGET_CASE(kAgetBoolean, kBool)
+      NESTVM_AGET_CASE(kAgetByte, kByte)
+      NESTVM_AGET_CASE(kAgetChar, kChar)
+      NESTVM_AGET_CASE(kAgetShort, kShort)
+      NESTVM_APUT_CASE(kAput, kWord)
+      NESTVM_APUT_CASE(kAputWide, kWide)
+      NESTVM_APUT_CASE(kAputBoolean, kBool)
+      NESTVM_APUT_CASE(kAputByte, kByte)
+      NESTVM_APUT_CASE(kAputChar, kChar)
+      NESTVM_APUT_CASE(kAputShort, kShort)
       case dex::kAputObject: {
         uint32_t idx_reg = ins[1] >> 8;
         uint32_t arr_reg = ins[1] & 0xffu;
@@ -3486,7 +3506,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         if (__builtin_expect(val != nullptr, 0)) {
           if (__builtin_expect(state.heap != nullptr &&
                                    !state.heap->IsHeapPointer(val), 0)) {
-            DEXVM_VERBOSE_LOGI("DexVmAputBad",
+            NESTVM_VERBOSE_LOGI("NestVmAputBad",
                                "method=%s.%s pc=%u val=%p heap_live=%zu arr=%p",
                                frame.method && frame.method->declaring
                                    ? frame.method->declaring->descriptor.c_str() : "(?)",
@@ -3495,7 +3515,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                                state.heap ? state.heap->bytes_allocated() : 0, arr);
             int bd = 0;
             for (Frame* cf = frame.caller; cf != nullptr && bd < 12; cf = cf->caller, ++bd) {
-              DEXVM_VERBOSE_LOGI("DexVmAputBad",
+              NESTVM_VERBOSE_LOGI("NestVmAputBad",
                                  "  caller[%d]=%s.%s pc=%u",
                                  bd,
                                  cf->method && cf->method->declaring
@@ -3520,20 +3540,20 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       }
 
       // ---- iget / iput ----
-      DEXVM_IGET_CASE(kIget, kWord)
-      DEXVM_IGET_CASE(kIgetWide, kWide)
-      DEXVM_IGET_CASE(kIgetObject, kRef)
-      DEXVM_IGET_CASE(kIgetBoolean, kBool)
-      DEXVM_IGET_CASE(kIgetByte, kByte)
-      DEXVM_IGET_CASE(kIgetChar, kChar)
-      DEXVM_IGET_CASE(kIgetShort, kShort)
-      DEXVM_IPUT_CASE(kIput, kWord)
-      DEXVM_IPUT_CASE(kIputWide, kWide)
-      DEXVM_IPUT_CASE(kIputObject, kRef)
-      DEXVM_IPUT_CASE(kIputBoolean, kBool)
-      DEXVM_IPUT_CASE(kIputByte, kByte)
-      DEXVM_IPUT_CASE(kIputChar, kChar)
-      DEXVM_IPUT_CASE(kIputShort, kShort)
+      NESTVM_IGET_CASE(kIget, kWord)
+      NESTVM_IGET_CASE(kIgetWide, kWide)
+      NESTVM_IGET_CASE(kIgetObject, kRef)
+      NESTVM_IGET_CASE(kIgetBoolean, kBool)
+      NESTVM_IGET_CASE(kIgetByte, kByte)
+      NESTVM_IGET_CASE(kIgetChar, kChar)
+      NESTVM_IGET_CASE(kIgetShort, kShort)
+      NESTVM_IPUT_CASE(kIput, kWord)
+      NESTVM_IPUT_CASE(kIputWide, kWide)
+      NESTVM_IPUT_CASE(kIputObject, kRef)
+      NESTVM_IPUT_CASE(kIputBoolean, kBool)
+      NESTVM_IPUT_CASE(kIputByte, kByte)
+      NESTVM_IPUT_CASE(kIputChar, kChar)
+      NESTVM_IPUT_CASE(kIputShort, kShort)
 
       // ---- sget / sput ----
       case dex::kSget:
@@ -3611,7 +3631,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           uint64_t bits = NarrowRead(n, raw_bits);
           if (n == Narrow::kRef) {
             // 静态引用槽读出即校验（脏槽位型诊断直接指向字段）
-#if DEXVM_STRICT_REF_CHECK
+#if NESTVM_STRICT_REF_CHECK
             ObjHeader* o = reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(bits));
             if (o != nullptr &&
                 (state.heap == nullptr || !state.heap->IsHeapStart(o))) {
@@ -4054,4 +4074,4 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
   }
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

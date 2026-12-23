@@ -4,9 +4,9 @@
 // 持有；本文件只实现 VmThread/VmMonitor/VmPark 及解释器 monitor/阻塞原语、
 // 线程生命周期、GC 安全点与栈根枚举。旧协程调度器（coroutine/）已删除：
 // 不再有 fiber/carrier/GuestTask 概念。
+#include "core/event_loop.h"
 #include "core/builtins.h"
-#include "core/framework_builtins.h"
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include <sys/syscall.h>
 
 #include <algorithm>
@@ -50,28 +50,27 @@
 #include <arpa/inet.h>
 
 // 备用信号栈安装入口（a64_cpu_jit.cc）。声明必须在文件作用域。
-extern "C" void DexVmEnsureThreadSignalStack();
+extern "C" void NestVmEnsureThreadSignalStack();
 
 // 宿主切换面板的运行统计（app_process_manager.cc）：guest OS 线程出生/退出
 // 时登记到所属 AppProcess，按线程 CPU 时间累计。
-namespace dexvm::session {
+namespace nestvm::session {
 void NoteGuestThreadStarted(void* vm_state);
 void NoteGuestThreadExited(void* vm_state);
-}  // namespace dexvm::session
+}  // namespace nestvm::session
 
 #include "core/exception.h"
 #include "core/execution_context.h"
 #include "core/gc.h"
-#include "core/host_java.h"
+#include "hostbridge/host_vm.h"
 #include "core/thread_runtime.h"
 
 #include "core/class_linker.h"
 #include "core/session_data.h"
+#include "core/session_hooks.h"
 #include "core/scope_state.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
-#include "core/framework_dialog.h"
-#include "framework/view_root_runtime.h"
 #include "classpath/loader_registry.h"
 #include "apk_resources/session.h"
 #include "memory/heap.h"
@@ -89,18 +88,15 @@ void NoteGuestThreadExited(void* vm_state);
 #include <android/log.h>
 #include "core/sqlite_worker.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VMState;
-void ResetFrameworkResourcesSessionCaches();
-void ResetFrameworkContentSessionCaches();
-void ResetIntentIdentitySessionCaches();
 void ResetFieldUpdaterSessionCache();
 void ResetFailedClinitTable();
 void ResetProxySessionCaches();
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 #endif
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 void GuestEventLoopWakeForState(VMState* state);
 int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms);
@@ -180,9 +176,9 @@ std::mutex g_thread_mu;
 // 收敛到 GuestHotTls 单一 TLS 结构：本文件内沿用旧名（宏展开为热结构字段），
 // 热路径一次解析后可直接读多个字段。
 #define g_current_ctx \
-  (reinterpret_cast<VmThreadContext*>(dexvm::runtime::g_guest_hot_tls.current_ctx))
+  (reinterpret_cast<VmThreadContext*>(nestvm::runtime::g_guest_hot_tls.current_ctx))
 inline void SetRawCurrentCtx(VmThreadContext* ctx) {
-  dexvm::runtime::g_guest_hot_tls.current_ctx = ctx;
+  nestvm::runtime::g_guest_hot_tls.current_ctx = ctx;
 }
 
 void SetCurrentCtx(VmThreadContext* ctx) {
@@ -201,7 +197,7 @@ std::mutex g_suspend_mu;
 std::condition_variable g_suspend_cv;
 // 仅记录通过 lazy 挂接（原生回调线程首次进入 Java）建立的上下文，
 // 原生 guest pthread carrier 退出时按它解除挂接，避免留下已退出线程的栈范围。
-#define g_lazy_attach_ctx (dexvm::runtime::g_guest_hot_tls.lazy_attach_ctx)
+#define g_lazy_attach_ctx (nestvm::runtime::g_guest_hot_tls.lazy_attach_ctx)
 
 std::atomic<uint64_t> g_generation_counter{0};
 std::atomic<bool> g_legacy_stop_requested{false};
@@ -451,7 +447,7 @@ VObject* MainThreadPeerImpl(VMState& state) {
       !state.linker->InitializeClass(k, &state)) {
     return nullptr;
   }
-  if (state.guest.main_thread == nullptr) {
+  if (state.guest.looper.main_thread == nullptr) {
     VMethod* factory =
         FindStaticDirectMethod(k, "vmCreateMainThread", "Ljava/lang/Thread;");
     if (factory == nullptr) {
@@ -462,9 +458,9 @@ VObject* MainThreadPeerImpl(VMState& state) {
     if (!InvokeMethod(state, factory, nullptr, 0, &result) || result.ref == nullptr) {
       return nullptr;
     }
-    state.guest.main_thread = static_cast<VObject*>(result.ref);
+    state.guest.looper.main_thread = static_cast<VObject*>(result.ref);
   }
-  return state.guest.main_thread;
+  return state.guest.looper.main_thread;
 }
 
 VObject* EnsureMainThreadObj(VMState& state) { return MainThreadPeerImpl(state); }
@@ -618,10 +614,10 @@ void ReportUncaught(VMState& state, VmThreadContext* ctx, ObjHeader* ex) {
         }
       }
     }
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmUncaught", "thread=%s ex=%s msg=%s",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmUncaught", "thread=%s ex=%s msg=%s",
                         tn.c_str(), d.c_str(), m.c_str());
     for (const std::string& frame : state.last_throw_backtrace) {
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmUncaught", "  at %s", frame.c_str());
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmUncaught", "  at %s", frame.c_str());
     }
   }
 #endif
@@ -794,11 +790,11 @@ void PrepareCrashSignalDelivery() {
       sigismember(&before, SIGSEGV) != 0 || sigismember(&before, SIGBUS) != 0 ||
       sigismember(&before, SIGILL) != 0 || sigismember(&before, SIGFPE) != 0;
   pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
-  DexVmEnsureThreadSignalStack();
+  NestVmEnsureThreadSignalStack();
 #if defined(__ANDROID__)
   // 只在异常时打：线程一出生就屏蔽了崩溃信号，说明掩码是从创建者继承来的。
   if (crash_blocked) {
-    __android_log_print(ANDROID_LOG_WARN, "DexVmSigMask",
+    __android_log_print(ANDROID_LOG_WARN, "NestVmSigMask",
                         "thread born with crash signals blocked host_tid=%d",
                         static_cast<int>(::gettid()));
   }
@@ -817,7 +813,7 @@ void* JavaThreadEntry(void* raw) {
   ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_release);
   delete p;
   VMState& state = *ctx->state;
-  dexvm::session::NoteGuestThreadStarted(&state);
+  nestvm::session::NoteGuestThreadStarted(&state);
   EnterThreadEnv(ctx);
   VMethod probe;
   probe.name = "run";
@@ -842,7 +838,7 @@ void* JavaThreadEntry(void* raw) {
   FinishThreadCommon(ctx, true);
   LeaveThreadEnv(ctx);
   ctx->host_exited.store(true, std::memory_order_release);
-  dexvm::session::NoteGuestThreadExited(&state);
+  nestvm::session::NoteGuestThreadExited(&state);
   g_main_wait_cv.notify_all();
   return nullptr;
 }
@@ -867,7 +863,7 @@ void* MainThreadEntry(void* raw) {
   PrepareCrashSignalDelivery();
   MainPayload* payload = static_cast<MainPayload*>(raw);
   VMState& state = *payload->state;
-  dexvm::session::NoteGuestThreadStarted(&state);
+  nestvm::session::NoteGuestThreadStarted(&state);
   VmThreadContext* ctx = new VmThreadContext();
   ctx->state = &state;
   ctx->tid = 1;
@@ -876,9 +872,9 @@ void* MainThreadEntry(void* raw) {
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     g_all_ctxs.push_back(ctx);
-    if (state.guest.main_thread != nullptr && ctx->thread == nullptr) {
+    if (state.guest.looper.main_thread != nullptr && ctx->thread == nullptr) {
       // main peer 可能已由宿主预先创建（如初始化期）；若有则绑定。
-      ctx->thread = state.guest.main_thread;
+      ctx->thread = state.guest.looper.main_thread;
       g_ctx_by_thread[ctx->thread] = ctx;
     }
   }
@@ -939,7 +935,7 @@ void* MainThreadEntry(void* raw) {
   FinishThreadCommon(ctx, false);
   LeaveThreadEnv(ctx);
   ctx->host_exited.store(true, std::memory_order_release);
-  dexvm::session::NoteGuestThreadExited(&state);
+  nestvm::session::NoteGuestThreadExited(&state);
 
   {
     std::lock_guard<std::mutex> lock(payload->mu);
@@ -1032,7 +1028,7 @@ bool BeginGcStw() {
           }
         }
       }
-      __android_log_print(ANDROID_LOG_WARN, "DexVmGcStw",
+      __android_log_print(ANDROID_LOG_WARN, "NestVmGcStw",
                           "STW deadline: %zu thread(s) not at safepoint:%s",
                           wait_for.size(), detail.c_str());
 #endif
@@ -1136,7 +1132,7 @@ void GuestSafepointPoll() {
 // A64 JIT（guest 原生代码 / JNI 实现）的 GC 安全点轮询入口：
 // nativevm 在每个块边界调用；仅当 GC 正在请求 STW 或本会话被挂起时才会进入
 // 条件变量等待，非 GC/非后台期间只是一条 relaxed load，不改变热路径成本。
-extern "C" void DexVmGuestSafepointPollIfNeeded() {
+extern "C" void NestVmGuestSafepointPollIfNeeded() {
   ExecutionContext* ec = CurrentExecutionContext();
   VMState* st = ec != nullptr && ec->state != nullptr ? ec->state : scope::CurrentVMState();
   const bool suspended = st != nullptr && st->session_suspended.load(std::memory_order_relaxed);
@@ -1188,7 +1184,7 @@ void DumpActiveGuestThreadsDiag() {
       chain += "@";
       chain += std::to_string(f->dex_pc);
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmThreadDiag",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDiag",
                         "host_tid=%d guest_tid=%lld main=%d depth=%d blocked=%d chain=%s",
                         c->host_tid.load(std::memory_order_relaxed),
                         (long long)c->tid, (int)c->is_main, depth,
@@ -1230,7 +1226,7 @@ void DumpMainGuestThreadDiag() {
       chain += "@";
       chain += std::to_string(f->dex_pc);
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmMainDiag", "tid=%lld main=%d depth=%d top=%s chain=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmMainDiag", "tid=%lld main=%d depth=%d top=%s chain=%s",
                         (long long)c->tid, (int)c->is_main, depth,
                         topf && topf->method ? topf->method->name.c_str() : "?", chain.c_str());
   }
@@ -1248,9 +1244,9 @@ thread_local int g_native_block_overflow = 0;
 }  // namespace
 
 // nativevm 提供：执行取消时唤醒阻塞中的 guest 原生线程（poll/read/futex 等）。
-extern "C" __attribute__((weak)) void DexVmGuestExecutionCancelNotify();
+extern "C" __attribute__((weak)) void NestVmGuestExecutionCancelNotify();
 
-extern "C" void DexVmGuestNativeBlockBegin() {
+extern "C" void NestVmGuestNativeBlockBegin() {
   ExecutionContext* ec = CurrentExecutionContext();
   if (ec == nullptr) {
     if (g_native_block_depth < kMaxNativeBlockDepth) {
@@ -1274,7 +1270,7 @@ extern "C" void DexVmGuestNativeBlockBegin() {
   }
 }
 
-extern "C" void DexVmGuestNativeBlockEnd() {
+extern "C" void NestVmGuestNativeBlockEnd() {
   if (g_native_block_depth > 0) {
     NativeBlockFrame frame = g_native_block_stack[--g_native_block_depth];
     if (frame.ec != nullptr) {
@@ -1291,8 +1287,8 @@ void GuestRuntimeNotifyAll() {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     NotifyAllCtxsLocked();
   }
-  if (DexVmGuestExecutionCancelNotify != nullptr) {
-    DexVmGuestExecutionCancelNotify();
+  if (NestVmGuestExecutionCancelNotify != nullptr) {
+    NestVmGuestExecutionCancelNotify();
   }
   std::lock_guard<std::mutex> lock(g_thread_mu);
   g_main_wait_cv.notify_all();
@@ -1586,13 +1582,13 @@ void* GuestThreadAttachCurrentLazy(VMState* state) {
     if (state == nullptr && old->state == nullptr && old->exec_ctx != nullptr) return old;
     // 上一会话遗留的线程本地绑定：旧 state/heap 已随会话收尾失效，丢弃重挂。
     if (g_lazy_attach_ctx == old) g_lazy_attach_ctx = nullptr;
-    DEXVM_VERBOSE_LOGI("DexVmAttachDbg", "lazy stale old=%p old_state=%p state=%p tid=%d",
+    NESTVM_VERBOSE_LOGI("NestVmAttachDbg", "lazy stale old=%p old_state=%p state=%p tid=%d",
                        old, old->state, state, (int)syscall(SYS_gettid));
     SetCurrentCtx(nullptr);
     InstallExecutionContext(nullptr);
   }
   auto* ctx = new VmThreadContext();
-  DEXVM_VERBOSE_LOGI("DexVmAttachDbg", "lazy new ctx=%p state=%p tid=%d cur=%p gen=%llu",
+  NESTVM_VERBOSE_LOGI("NestVmAttachDbg", "lazy new ctx=%p state=%p tid=%d cur=%p gen=%llu",
                      ctx, state, (int)syscall(SYS_gettid), g_current_ctx,
                      (unsigned long long)CurrentGuestSessionGeneration());
   ctx->state = state;
@@ -1641,7 +1637,7 @@ void* GuestThreadAttachCurrentLazy(VMState* state) {
 void GuestThreadDetachCurrentLazy(void* handle) {
   auto* ctx = static_cast<VmThreadContext*>(handle);
   if (ctx == nullptr) return;
-  DEXVM_VERBOSE_LOGI("DexVmAttachDbg", "detach ctx=%p tid=%d", ctx, (int)syscall(SYS_gettid));
+  NESTVM_VERBOSE_LOGI("NestVmAttachDbg", "detach ctx=%p tid=%d", ctx, (int)syscall(SYS_gettid));
   GuestSafepointPoll();  // 若 GC 正在 STW，先等它完成再注销
   const VmThreadLifecycleHooks* hooks =
       g_lifecycle_hooks.load(std::memory_order_acquire);
@@ -2203,7 +2199,7 @@ void DumpJavaStackForDiag(const char* tag) {
     const Frame* f = *it;
     if (f == nullptr || f->method == nullptr) continue;
     const VMethod* m = f->method;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmStack", "%s #%d %s.%s", tag, idx++,
+    __android_log_print(ANDROID_LOG_INFO, "NestVmStack", "%s #%d %s.%s", tag, idx++,
                         m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
                         m->name.c_str());
   }
@@ -2220,7 +2216,7 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
     if (c == nullptr || c->exec_ctx == nullptr) continue;
     const int wait = c->wait_state.load(std::memory_order_relaxed);
     const int depth = c->exec_ctx->interpreter_depth.load(std::memory_order_relaxed);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmStack",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmStack",
                         "%s tid=%lld host_tid=%d wait=%d depth=%d completed=%d", tag,
                         static_cast<long long>(c->tid), c->host_tid.load(), wait, depth,
                         c->completed.load() ? 1 : 0);
@@ -2233,7 +2229,7 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
       const Frame* f = *it;
       if (f == nullptr || f->method == nullptr) continue;
       const VMethod* m = f->method;
-      __android_log_print(ANDROID_LOG_INFO, "DexVmStack", "%s   #%d %s.%s", tag, idx++,
+      __android_log_print(ANDROID_LOG_INFO, "NestVmStack", "%s   #%d %s.%s", tag, idx++,
                           m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
                           m->name.c_str());
     }
@@ -2429,15 +2425,11 @@ void FinalizeSessionState(VMState& state, SessionThreadState* session) {
   // 清掉 framework 层按会话缓存的原始 VObject*（Context 资源/AssetManager/PMS/
   // 提供者/弹层/Intent 身份/Unsafe updater 等）：下一会话是新 Heap 新 linker，
   // 任何残留都会把旧堆指针交给 guest，表现为二次进入时崩溃或字段错乱。
-  dexvm::runtime::ResetFrameworkResourcesSessionCaches();
-  dexvm::runtime::ResetFrameworkContentSessionCaches();
-  dexvm::runtime::ResetIntentIdentitySessionCaches();
-  dexvm::runtime::ResetFieldUpdaterSessionCache();
-  dexvm::runtime::ResetFailedClinitTable();
-  dexvm::runtime::ResetProxySessionCaches();
-  dexvm::runtime::ResetHostSqliteSession();
-  dexvm::runtime::ResetDialogWindowsForState(&state);
-  dexvm::framework::ResetWindowManagerForState(&state);
+  nestvm::runtime::ResetFrameworkSessionState(&state);
+  nestvm::runtime::ResetFieldUpdaterSessionCache();
+  nestvm::runtime::ResetFailedClinitTable();
+  nestvm::runtime::ResetProxySessionCaches();
+  nestvm::runtime::ResetHostSqliteSession();
   state.frame_stack.clear();
   state.last_throw_backtrace.clear();
   state.session_suspended.store(false, std::memory_order_release);
@@ -2595,15 +2587,11 @@ void GuestRuntimeReset(VMState* state) {
     }
     ResetExecutionContexts();
     g_legacy_stop_requested.store(false, std::memory_order_release);
-    dexvm::runtime::ResetFrameworkResourcesSessionCaches();
-    dexvm::runtime::ResetFrameworkContentSessionCaches();
-    dexvm::runtime::ResetIntentIdentitySessionCaches();
-    dexvm::runtime::ResetFieldUpdaterSessionCache();
-    dexvm::runtime::ResetFailedClinitTable();
-    dexvm::runtime::ResetProxySessionCaches();
-    dexvm::runtime::ResetHostSqliteSession();
-    dexvm::runtime::ResetDialogWindowsForState(nullptr);
-    dexvm::framework::ResetWindowManagerForState(nullptr);
+    nestvm::runtime::ResetFrameworkSessionState(nullptr);
+    nestvm::runtime::ResetFieldUpdaterSessionCache();
+    nestvm::runtime::ResetFailedClinitTable();
+    nestvm::runtime::ResetProxySessionCaches();
+    nestvm::runtime::ResetHostSqliteSession();
     return;
   }
   if (state->session_thread_state == nullptr) {
@@ -2655,18 +2643,14 @@ void GuestRuntimeReset(VMState* state) {
         }
       }
     }
-    state->guest.main_thread = nullptr;
+    state->guest.looper.main_thread = nullptr;
     state->session_suspended.store(false, std::memory_order_release);
     state->session_stop_requested.store(false, std::memory_order_release);
-    dexvm::runtime::ResetFrameworkResourcesSessionCaches();
-    dexvm::runtime::ResetFrameworkContentSessionCaches();
-    dexvm::runtime::ResetIntentIdentitySessionCaches();
-    dexvm::runtime::ResetFieldUpdaterSessionCache();
-    dexvm::runtime::ResetFailedClinitTable();
-    dexvm::runtime::ResetProxySessionCaches();
-    dexvm::runtime::ResetHostSqliteSession();
-    dexvm::runtime::ResetDialogWindowsForState(state);
-    dexvm::framework::ResetWindowManagerForState(state);
+    nestvm::runtime::ResetFrameworkSessionState(state);
+    nestvm::runtime::ResetFieldUpdaterSessionCache();
+    nestvm::runtime::ResetFailedClinitTable();
+    nestvm::runtime::ResetProxySessionCaches();
+    nestvm::runtime::ResetHostSqliteSession();
     state->session_thread_state = nullptr;
     EraseSessionDataFor(state);
   }
@@ -2988,10 +2972,10 @@ Value VmUnpark(VMState& state, VObject* self, const Value* args, size_t n, bool*
   return UnsafeUnpark(state, nullptr, args, n, ok);
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-// guest 原生 pthread carrier 退出时回调（nativevm/guest_thread.cc 弱引用）。
+// guest 原生 pthread carrier 退出时回调（nativevm/vm_thread.cc 弱引用）。
 // 解除该 OS 线程通过 lazy 挂接建立的 VmThreadContext / JNIEnv。
-extern "C" void DexVmGuestThreadCarrierExit() {
-  dexvm::runtime::GuestThreadDetachLazyCurrentThread();
+extern "C" void NestVmGuestThreadCarrierExit() {
+  nestvm::runtime::GuestThreadDetachLazyCurrentThread();
 }

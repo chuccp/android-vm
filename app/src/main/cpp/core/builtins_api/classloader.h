@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value BDCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -45,4 +45,4 @@ Value SLModuleIteratorFor(VMState& state, VObject* self, const Value* args, size
 Value SLParseConfig(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value URLToExternalForm(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

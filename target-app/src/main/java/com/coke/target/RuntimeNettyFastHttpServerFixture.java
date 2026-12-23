@@ -36,8 +36,8 @@ public final class RuntimeNettyFastHttpServerFixture {
 
     public static int fastHttpServerFlow() {
         return fastHttpServerFlow(
-                intEnvironment("DEXVM_HTTP_PORT", DEFAULT_PORT),
-                intEnvironment("DEXVM_HTTP_SECONDS", DEFAULT_SECONDS));
+                intEnvironment("NESTVM_HTTP_PORT", DEFAULT_PORT),
+                intEnvironment("NESTVM_HTTP_SECONDS", DEFAULT_SECONDS));
     }
 
     public static int fastHttpServerFlow(int port, int seconds) {

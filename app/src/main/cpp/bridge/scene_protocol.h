@@ -7,7 +7,7 @@
 #include "bridge/ui_bridge_protocol.h"
 #include "render_contract/scene_graph.h"
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 constexpr uint16_t kSceneProtocolVersion = 12;
 constexpr uint32_t kSceneMaxNodes = 200000;
@@ -47,4 +47,4 @@ std::vector<uint8_t> CopyLastSceneFrame();
 void ResetSceneFrameCache();
 uint32_t LastSceneRevision();
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

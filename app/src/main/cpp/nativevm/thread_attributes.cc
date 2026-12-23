@@ -1,4 +1,4 @@
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 #include <cerrno>
 #include <chrono>
@@ -7,7 +7,7 @@
 
 #include "nativevm/thread_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 constexpr uint64_t kThreadStackMinimum = 16 * 1024;
@@ -377,4 +377,4 @@ int GuestThreadManager::GetThreadAffinity(GuestThread *thread, void *mask,
   return 0;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

@@ -71,7 +71,6 @@ if [[ -n "${JAVAC:-}" ]]; then
     -d "$OUT_REL/java" \
     runtime-lib/src/main/java/java/lang/VmFence.java \
     runtime-lib/src/main/java/java/lang/VmTimerQueue.java \
-    runtime-lib/src/main/java/java/lang/CarrierThreadHandle.java \
     runtime-lib/src/main/java/java/lang/VmThread.java \
     runtime-lib/src/main/java/java/lang/VmMonitor.java \
     runtime-lib/src/main/java/java/util/concurrent/locks/VmPark.java

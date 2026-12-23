@@ -18,19 +18,19 @@
     <uses-permission android:name="com.google.android.gms.permission.AD_ID" />
 
     <queries>
-        <package android:name="com.dexvm.host.viewpack" />
+        <package android:name="com.nestvm.host.viewpack" />
         <package android:name="com.google.android.gms" />
     </queries>
 
     <application
-        android:name=".HostApplication"
-        android:label="DexVM Host"
+        android:name="com.nestvm.host.HostApplication"
+        android:label="nestVM Host"
         android:largeHeap="true"
         android:allowBackup="false"
         android:networkSecurityConfig="@xml/network_security_config">
 
         <activity
-            android:name=".ui.MainActivity"
+            android:name="com.nestvm.host.ui.MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden">
             <intent-filter>
@@ -40,7 +40,7 @@
         </activity>
 
         <service
-            android:name=".mcp.McpServerService"
+            android:name="com.nestvm.host.mcp.McpServerService"
             android:exported="false"
             android:stopWithTask="false" />
 

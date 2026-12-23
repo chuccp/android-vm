@@ -28,6 +28,11 @@ public class FrameLayout extends ViewGroup {
 
         public LayoutParams(Context context, AttributeSet attrs) {
             super(context, attrs);
+            if (context == null || attrs == null) return;
+            android.content.res.TypedArray a = context.obtainStyledAttributes(
+                    attrs, new int[] { android.R.attr.layout_gravity });
+            if (a.hasValue(0)) gravity = a.getInt(0, UNSPECIFIED_GRAVITY);
+            a.recycle();
         }
 
         public LayoutParams(int width, int height) {

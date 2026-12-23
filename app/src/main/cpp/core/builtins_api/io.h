@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 Value FCCleanupClose0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value FCNativeMap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -171,4 +171,4 @@ Value ChannelWakeupSignal(VMState& state, VObject* self, const Value* args, size
 Value ChannelSelect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 bool UnboxValue(VMState& state, ObjHeader* obj, char type, Value* out);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

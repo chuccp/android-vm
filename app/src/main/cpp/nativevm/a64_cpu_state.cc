@@ -27,10 +27,10 @@
 #include <android/log.h>
 #endif
 
-#include "nativevm/guest_native_types.h"
+#include "nativevm/native_types.h"
 
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace a64_internal;
 
 A64Cpu::A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
@@ -225,9 +225,9 @@ bool A64Cpu::PollCancellation() {
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 void A64Cpu::FlushJitStats() {
   if (pending_jit_execs_ != 0) {
     A64JitExecutionStorage().fetch_add(pending_jit_execs_,
@@ -240,4 +240,4 @@ void A64Cpu::FlushJitStats() {
     pending_jit_insns_ = 0;
   }
 }
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

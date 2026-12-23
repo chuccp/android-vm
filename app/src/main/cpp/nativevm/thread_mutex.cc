@@ -1,4 +1,4 @@
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 #include <cerrno>
 #include <chrono>
@@ -13,16 +13,16 @@
 #include "nativevm/thread_internal.h"
 
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
 namespace {
 struct GuestBlockSafeScope {
-  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
-  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+  GuestBlockSafeScope() { NestVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { NestVmGuestNativeBlockEnd(); }
 };
 }
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace { thread_local int g_diag_tls_held = 0; }
 int DiagTlsHeldMutexCount() { return g_diag_tls_held; }
 void DiagTlsResetHeld() { g_diag_tls_held = 0; }
@@ -169,13 +169,13 @@ static inline void MtxDiagPush(GuestMutexState* state, char op, uint32_t tid,
 #if defined(__ANDROID__)
 static void MtxDiagDump(GuestMutexState* state, uint64_t address, unsigned count) {
   unsigned start = state->diag_next >= count ? state->diag_next - count : 0;
-  __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmMtx",
                       "hist addr=0x%llx next=%u",
                       static_cast<unsigned long long>(address), state->diag_next);
   for (unsigned i = 0; i < count; ++i) {
     const GuestMutexState::DiagEvent& e = state->diag[(start + i) & 31u];
     if (e.op == 0) continue;
-    __android_log_print(ANDROID_LOG_INFO, "DexVmMtx",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmMtx",
                         "hist addr=0x%llx #%u op=%c tid=%u host=%d owner=%u depth=%u lr=0x%llx fp=0x%llx caller=0x%llx",
                         static_cast<unsigned long long>(address), start + i, e.op,
                         e.tid, e.host, e.owner, e.depth,
@@ -406,4 +406,4 @@ int GuestThreadManager::SpinUnlock(uint64_t address) {
   return 0;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

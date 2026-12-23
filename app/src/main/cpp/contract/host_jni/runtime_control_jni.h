@@ -1,8 +1,8 @@
 #pragma once
 
-#include "guest_jni/jni_env.h"
+#include "vm_jni/jni_env.h"
 
-namespace dexvm::contract {
+namespace nestvm::contract {
 
 jstring NativeVmVersion(JNIEnv* env, jclass);
 void NativeSetHostValues(JNIEnv* env, jclass, jstring encoded);
@@ -41,4 +41,4 @@ void NativeSetGuestTrace(JNIEnv* env, jclass, jstring patterns);
 
 jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path, jstring apk_path);
 
-}  // namespace dexvm::contract
+}  // namespace nestvm::contract

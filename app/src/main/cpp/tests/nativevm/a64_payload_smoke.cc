@@ -39,14 +39,14 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  dexvm::nativevm::NativeRuntime runtime;
-  dexvm::nativevm::NativeLoadResult loaded =
+  nestvm::nativevm::NativeRuntime runtime;
+  nestvm::nativevm::NativeLoadResult loaded =
       runtime.Load(elf, "/data/app/lib/arm64/libhardened_payload.so");
   bool pass = true;
   pass &= Check(loaded.ok, loaded.ok ? "payload loaded by guest ELF loader" : loaded.error);
   if (!loaded.ok) return 1;
 
-  const dexvm::nativevm::ElfImage* image = runtime.image();
+  const nestvm::nativevm::ElfImage* image = runtime.image();
   pass &= Check(image != nullptr, "guest image present");
   pass &= Check(!runtime.has_executable_guest_range(),
                 "guest image has no executable mapping");
@@ -54,10 +54,10 @@ int main(int argc, char** argv) {
   pass &= Check(image->external_symbol_count() == 3,
                 "three libc stubs resolved as guest thunk tokens");
 
-  dexvm::nativevm::NativeCallResult alive = runtime.CallExport("hp_alive_7f", {});
+  nestvm::nativevm::NativeCallResult alive = runtime.CallExport("hp_alive_7f", {});
   pass &= Check(alive.ok && alive.value == 1, "hp_alive_7f() == 1");
 
-  dexvm::nativevm::NativeCallResult mixed =
+  nestvm::nativevm::NativeCallResult mixed =
       runtime.CallExport("hp_mix_7f", {11});
   if (!mixed.ok || mixed.value != 204) {
     std::cerr << "hp_mix_7f(11): ok=" << mixed.ok << " got=" << mixed.value

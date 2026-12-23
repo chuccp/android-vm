@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 
 // 从 [p, end) 读取一个 ULEB128（最多 5 字节编码 32 位值）。
 // 成功时 *p 前进越过该值并返回 true；输入截断或 5 字节仍带续位时返回 false。
@@ -22,4 +22,4 @@ uint8_t* WriteSleb128(uint8_t* dst, int32_t value);
 size_t Uleb128Size(uint32_t value);
 size_t Sleb128Size(int32_t value);
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

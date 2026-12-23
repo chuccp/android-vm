@@ -7,27 +7,28 @@
 #include <unordered_map>
 #include <vector>
 
-#include "runtime_session/guest_window.h"
-#include "vm/runtime_state.h"
+#include "model/app_window.h"
+#include "core/interpreter.h"
+#include "core/runtime_state.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VObject;
 struct VMState;
 }
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
-// Runtime state for one GuestWindow's root. Traversal itself stays in the
+// Runtime state for one AppWindow's root. Traversal itself stays in the
 // framework renderer; this object is the authority for window identity,
 // bounds, focus, visibility, insets and surface state.
 class ViewRootRuntime {
  public:
-  ViewRootRuntime(runtime::VObject* root, session::GuestWindow window)
+  ViewRootRuntime(runtime::VObject* root, session::AppWindow window)
       : root_(root), window_(window) {}
 
   runtime::VObject* root() const { return root_; }
-  const session::GuestWindow& window() const { return window_; }
-  session::GuestWindow& mutable_window() { return window_; }
+  const session::AppWindow& window() const { return window_; }
+  session::AppWindow& mutable_window() { return window_; }
 
   void UpdateBounds(int32_t left, int32_t top, int32_t right, int32_t bottom) {
     window_.bounds[0] = left;
@@ -65,20 +66,20 @@ class ViewRootRuntime {
 
  private:
   runtime::VObject* root_ = nullptr;
-  session::GuestWindow window_{};
+  session::AppWindow window_{};
 };
 
 // One WindowManagerRuntime exists per VMState/AppProcess. It owns logical
 // activity, dialog and popup windows and assigns stable window IDs.
 class WindowManagerRuntime {
  public:
-  uint32_t RegisterWindow(runtime::VObject* root, session::GuestWindowType type,
+  uint32_t RegisterWindow(runtime::VObject* root, session::AppWindowType type,
                           uint32_t token, uint32_t process_id) {
     if (root == nullptr) return 0;
     std::lock_guard<std::mutex> lock(mu_);
     auto found = windows_.find(root);
     if (found != windows_.end()) {
-      session::GuestWindow& window = found->second->mutable_window();
+      session::AppWindow& window = found->second->mutable_window();
       window.window_type = type;
       window.token = token;
       window.process_id = process_id;
@@ -86,7 +87,7 @@ class WindowManagerRuntime {
       window.generation++;
       return window.window_id;
     }
-    session::GuestWindow window;
+    session::AppWindow window;
     window.process_id = process_id;
     window.window_id = next_window_id_++;
     window.window_type = type;
@@ -100,7 +101,7 @@ class WindowManagerRuntime {
     return id;
   }
 
-  bool FindByRoot(runtime::VObject* root, session::GuestWindow* out) const {
+  bool FindByRoot(runtime::VObject* root, session::AppWindow* out) const {
     if (root == nullptr || out == nullptr) return false;
     std::lock_guard<std::mutex> lock(mu_);
     auto found = windows_.find(root);
@@ -109,7 +110,7 @@ class WindowManagerRuntime {
     return true;
   }
 
-  bool FindById(uint32_t window_id, session::GuestWindow* out) const {
+  bool FindById(uint32_t window_id, session::AppWindow* out) const {
     if (window_id == 0 || out == nullptr) return false;
     std::lock_guard<std::mutex> lock(mu_);
     auto id = by_id_.find(window_id);
@@ -121,15 +122,30 @@ class WindowManagerRuntime {
   }
 
   uint32_t WindowIdForRoot(runtime::VObject* root) const {
-    session::GuestWindow window;
+    session::AppWindow window;
     return FindByRoot(root, &window) ? window.window_id : 0;
+  }
+
+  // Activity 切换：旧 Activity 窗口整体退到后台（不可见、失焦），随后由
+  // 新 Activity 的 window.attach 重新登记并取得焦点/可见性。
+  void HideAllActivityWindows() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& entry : windows_) {
+      session::AppWindow& w = entry.second->mutable_window();
+      if (w.window_type != session::AppWindowType::kActivity) continue;
+      if (w.visibility || w.focus) {
+        w.visibility = false;
+        w.focus = false;
+        w.generation++;
+      }
+    }
   }
 
   // AOSP InputDispatcher 语义：输入事件投递给当前获得焦点且可见的窗口根。
   runtime::VObject* FocusedRoot() const {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& entry : windows_) {
-      const session::GuestWindow& window = entry.second->window();
+      const session::AppWindow& window = entry.second->window();
       if (window.focus && window.visibility) return entry.second->root();
     }
     return nullptr;
@@ -167,8 +183,8 @@ class WindowManagerRuntime {
   bool HasVisibleDialogOrPopup() const {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& entry : windows_) {
-      const session::GuestWindow& w = entry.second->window();
-      if (w.visibility && w.window_type != session::GuestWindowType::kActivity) {
+      const session::AppWindow& w = entry.second->window();
+      if (w.visibility && w.window_type != session::AppWindowType::kActivity) {
         return true;
       }
     }
@@ -214,12 +230,12 @@ class WindowManagerRuntime {
         // Activity 时回退 Activity），而不是固定回退到最早创建的 Activity。
         ViewRootRuntime* fallback = nullptr;
         for (auto& entry : windows_) {
-          const session::GuestWindow& w = entry.second->window();
+          const session::AppWindow& w = entry.second->window();
           if (!w.visibility) continue;
-          const bool candidate_top = w.window_type != session::GuestWindowType::kActivity;
+          const bool candidate_top = w.window_type != session::AppWindowType::kActivity;
           const bool fallback_top =
               fallback != nullptr &&
-              fallback->window().window_type != session::GuestWindowType::kActivity;
+              fallback->window().window_type != session::AppWindowType::kActivity;
           if (fallback == nullptr || (candidate_top && !fallback_top) ||
               (candidate_top == fallback_top &&
                w.window_id > fallback->window().window_id)) {
@@ -231,15 +247,15 @@ class WindowManagerRuntime {
     }
   }
 
-  std::vector<session::GuestWindow> Snapshot() const {
-    std::vector<session::GuestWindow> result;
+  std::vector<session::AppWindow> Snapshot() const {
+    std::vector<session::AppWindow> result;
     std::lock_guard<std::mutex> lock(mu_);
     result.reserve(windows_.size());
     for (const auto& entry : windows_) {
       result.push_back(entry.second->window());
     }
     std::sort(result.begin(), result.end(),
-              [](const session::GuestWindow& a, const session::GuestWindow& b) {
+              [](const session::AppWindow& a, const session::AppWindow& b) {
                 return a.window_id < b.window_id;
               });
     return result;
@@ -271,17 +287,17 @@ inline std::mutex& WindowManagerInitMutex() {
 
 inline WindowManagerRuntime& WindowManagerFor(runtime::VMState& state) {
   std::lock_guard<std::mutex> lock(WindowManagerInitMutex());
-  if (state.guest.window_manager == nullptr) {
-    state.guest.window_manager = new WindowManagerRuntime();
+  if (state.guest.services.window_manager == nullptr) {
+    state.guest.services.window_manager = new WindowManagerRuntime();
   }
-  return *state.guest.window_manager;
+  return *state.guest.services.window_manager;
 }
 
 inline void ResetWindowManagerForState(runtime::VMState* state) {
   if (state == nullptr) return;
   std::lock_guard<std::mutex> lock(WindowManagerInitMutex());
-  delete state->guest.window_manager;
-  state->guest.window_manager = nullptr;
+  delete state->guest.services.window_manager;
+  state->guest.services.window_manager = nullptr;
 }
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

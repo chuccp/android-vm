@@ -48,14 +48,14 @@
 #include <utility>
 #include <vector>
 
-#include "core/diag_log.h"
-#include "nativevm/guest_format.h"
-#include "nativevm/guest_math.h"
-#include "nativevm/guest_string.h"
+#include "runtime_lib/diag_log.h"
+#include "nativevm/vm_format.h"
+#include "nativevm/vm_math.h"
+#include "nativevm/vm_string.h"
 #include "nativevm/native_runtime.h"
 #include "nativevm/syscall_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 inline constexpr uint64_t kGuestAtFdcwd = static_cast<uint64_t>(-100);
 
@@ -232,28 +232,28 @@ struct NativeRuntime::ExternalCallContext {
     }
     if (result.error != 0) {
 #if defined(__ANDROID__)
-      if (dexvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kMmap) {
-        __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+      if (nestvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kMmap) {
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmNative",
                             "mmap failed errno=%d length=%llu flags=0x%llx",
                             result.error,
                             static_cast<unsigned long long>(arguments[1]),
                             static_cast<unsigned long long>(arguments[3]));
       }
-      if (dexvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kOpenAt) {
+      if (nestvm::runtime::VerboseDiagnosticsEnabled() && number == syscall_numbers::kOpenAt) {
         std::string diag_path = read_string(arguments[1]);
         __android_log_print(
-            ANDROID_LOG_ERROR, "DexVmNative",
+            ANDROID_LOG_ERROR, "NestVmNative",
             "openat failed errno=%d dirfd=%lld flags=0x%llx path=%s", result.error,
             static_cast<long long>(arguments[0]),
             static_cast<unsigned long long>(arguments[2]), diag_path.c_str());
       }
-      if (dexvm::runtime::VerboseDiagnosticsEnabled() &&
+      if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
           (number == syscall_numbers::kNewfstatat || number == syscall_numbers::kFaccessAt ||
            number == syscall_numbers::kUnlinkAt || number == syscall_numbers::kMkdirAt ||
            number == syscall_numbers::kReadlinkAt) &&
           1) {
         std::string diag_path = read_string(arguments[1]);
-        __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmNative",
                             "fs syscall=%llu failed errno=%d dirfd=%lld path=%s",
                             static_cast<unsigned long long>(number), result.error,
                             static_cast<long long>(arguments[0]), diag_path.c_str());
@@ -478,4 +478,4 @@ struct NativeRuntime::ExternalCallContext {
   bool DispatchProcessFilesystem(bool *handled);
 };
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

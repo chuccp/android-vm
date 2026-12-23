@@ -11,7 +11,7 @@
 #include "core/thread_runtime.h"
 #include "core/scope_state.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 namespace {
 
 struct SqlitePendingRequest {
@@ -162,4 +162,4 @@ void ResetHostSqliteSession() {
   g_sqlite_inflight.erase(reset->id);
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <string>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 Value ClsGetSuperclass(VMState &state, VObject *self, const Value *args,
@@ -542,7 +542,7 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
   VObject *loader = (n > 2) ? static_cast<VObject *>(args[2].ref) : nullptr;
   VClass *k = state.linker->FindClass(&state, loader, desc);
   if (dot.find("servertransaction") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "forName %s -> %s pending=%d", dot.c_str(), k ? "ok" : "null", (int)state.HasPendingException());
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "forName %s -> %s pending=%d", dot.c_str(), k ? "ok" : "null", (int)state.HasPendingException());
   }
   if (k == nullptr) {
     if (!state.HasPendingException()) {
@@ -551,7 +551,7 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
       if (!state.linker->last_error().empty()) {
         msg += " (linker: " + state.linker->last_error() + ")";
       }
-      std::fprintf(stderr, "dexvm: Class.forName not found: %s\n", msg.c_str());
+      std::fprintf(stderr, "nestvm: Class.forName not found: %s\n", msg.c_str());
       state.ThrowNew("Ljava/lang/ClassNotFoundException;", msg);
     }
     *ok = false;
@@ -587,4 +587,4 @@ Value ClsGetClassLoader(VMState &state, VObject *self, const Value *args,
 }
 // ---- Class.getPrimitiveClass（Boolean.TYPE 等 <clinit> 语义面）----
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

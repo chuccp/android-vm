@@ -13,7 +13,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
@@ -34,21 +34,21 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::framework::ConfigFromManifest;
-using dexvm::framework::LifecycleConfig;
-using dexvm::framework::LifecycleDriver;
-using dexvm::framework::PhaseRecord;
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VString;
+using nestvm::framework::ConfigFromManifest;
+using nestvm::framework::LifecycleConfig;
+using nestvm::framework::LifecycleDriver;
+using nestvm::framework::PhaseRecord;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VString;
 
 VMethod* FindStaticStringGetter(VClass* klass, const char* name) {
   for (auto& m : klass->direct_methods) {
@@ -130,7 +130,7 @@ bool CallVirtual(VMState& state, VObject* obj, const char* name,
   return true;
 }
 
-// ---- 手写最小 DEX：Lcom/dexvm/neg/NegProvider; extends ContentProvider ----
+// ---- 手写最小 DEX：Lcom/nestvm/neg/NegProvider; extends ContentProvider ----
 // onCreate()Z：new RuntimeException("neg provider boom") 并 throw（S5 负例注入）。
 // 结构校验面 = dex_verify.cc（map 可缺、checksum 不校验）；布局对照 DEX 规范。
 struct DexWriter {
@@ -160,7 +160,7 @@ std::vector<uint8_t> BuildNegProviderDex() {
   const char* kStrings[] = {
       "<init>",                         // 0
       "Landroid/content/ContentProvider;",  // 1
-      "Lcom/dexvm/neg/NegProvider;",    // 2
+      "Lcom/nestvm/neg/NegProvider;",    // 2
       "Ljava/lang/RuntimeException;",   // 3
       "Ljava/lang/String;",             // 4
       "V",                              // 5
@@ -320,20 +320,20 @@ int main(int argc, char** argv) {
       argc > 2 ? argv[2] : "target-app/build/outputs/apk/debug/target-app-debug.apk";
 
   // ---- 引导 VM（同 apk_run_smoke）----
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
-  auto app_session = dexvm::apk::Session::Open(target_apk, &err);
+  auto app_session = nestvm::apk::Session::Open(target_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open target APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());
@@ -341,24 +341,24 @@ int main(int argc, char** argv) {
   }
 
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddBootDexFile(dex_file.get());
       owned_dex.push_back(std::move(dex_file));
     }
-    dexvm::runtime::ApplyFrameworkApiStubs(&linker);
+    nestvm::runtime::ApplyFrameworkApiStubs(&linker);
   }
   VObject* app_loader = nullptr;
   {
     for (const auto& blob : app_session->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse app dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddAppDexFile(dex_file.get());
@@ -404,7 +404,7 @@ int main(int argc, char** argv) {
   }
 
   // ---- Manifest（docs 19.2/19.3 组件来源；aapt2 已展开相对名为全名） ----
-  const dexvm::apk::ManifestInfo& mi = app_session->manifest();
+  const nestvm::apk::ManifestInfo& mi = app_session->manifest();
   CHECK(mi.package_name == "com.coke.target", "manifest package_name");
   CHECK(mi.application_class == "com.coke.target.RuntimeLifecycleApp",
         "manifest application_class");
@@ -556,7 +556,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> neg_bytes = BuildNegProviderDex();
     std::string derr;
     auto neg_dex =
-        dexvm::dex::DexFile::Open(neg_bytes.data(), neg_bytes.size(), &derr);
+        nestvm::dex::DexFile::Open(neg_bytes.data(), neg_bytes.size(), &derr);
     CHECK(neg_dex != nullptr, "open hand-written NegProvider dex");
     if (neg_dex == nullptr) {
       std::printf("  error: %s\n", derr.c_str());
@@ -576,7 +576,7 @@ int main(int argc, char** argv) {
       // initOrder 降序：NegProvider(5) 先于 RuntimeLifecycleProvider(0)——若顺序反了，
       // RuntimeLifecycleProvider.onCreate 会先把 "provider.onCreate;" 写进 log。
       neg_cfg.providers.push_back({"com.coke.target.RuntimeLifecycleProvider", 0});
-      neg_cfg.providers.push_back({"com.dexvm.neg.NegProvider", 5});
+      neg_cfg.providers.push_back({"com.nestvm.neg.NegProvider", 5});
       neg_cfg.activity_class = "com.coke.target.MainActivity";
 
       LifecycleDriver neg_driver(state, app_loader);

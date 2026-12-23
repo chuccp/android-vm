@@ -299,12 +299,12 @@ std::vector<uint8_t> BuildDex() {
   return d.b;
 }
 
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VString;
-using dexvm::runtime::VMState;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VString;
+using nestvm::runtime::VMState;
 
 VMethod* FindMethod(VClass* klass, const char* name, size_t param_count) {
   for (auto& m : klass->direct_methods) {
@@ -318,16 +318,16 @@ VMethod* FindMethod(VClass* klass, const char* name, size_t param_count) {
 int main() {
   static std::vector<uint8_t> dex_bytes = BuildDex();
   std::string error;
-  auto dex = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
+  auto dex = nestvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
   if (dex == nullptr) {
     std::printf("FAIL: DexFile::Open: %s\n", error.c_str());
     return 1;
   }
 
-  dexvm::mem::Heap heap;
-  dexvm::runtime::InternTable intern;
-  dexvm::runtime::ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::mem::Heap heap;
+  nestvm::runtime::InternTable intern;
+  nestvm::runtime::ClassLinker linker(&heap, &intern);
+  nestvm::runtime::RegisterBuiltins(&linker);
   linker.AddAppDexFile(dex.get());
 
   VMState state;
@@ -366,7 +366,7 @@ int main() {
     std::u16string world = u"world";
     VString* src = linker.AllocString(world);
     Value args[1] = {};
-    args[0].ref = reinterpret_cast<dexvm::runtime::ObjHeader*>(src);
+    args[0].ref = reinterpret_cast<nestvm::runtime::ObjHeader*>(src);
     Value result{};
     bool ok = mk != nullptr && InvokeMethod(state, mk, args, 1, &result);
     CHECK(ok && !state.HasPendingException(), "mk invoke ok");
@@ -403,7 +403,7 @@ int main() {
     bool ok = uncaught != nullptr && InvokeMethod(state, uncaught, args, 2, &result);
     CHECK(!ok, "uncaught invoke returns false");
     CHECK(state.HasPendingException(), "uncaught pending exception");
-    dexvm::runtime::ObjHeader* ex = state.pending_exception;
+    nestvm::runtime::ObjHeader* ex = state.pending_exception;
     CHECK(ex != nullptr && ex->klass != nullptr &&
               ex->klass->descriptor == "Ljava/lang/ArithmeticException;",
           "pending is ArithmeticException");

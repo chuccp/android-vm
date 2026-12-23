@@ -27,11 +27,11 @@
 #include <android/log.h>
 #endif
 
-#include "nativevm/guest_native_types.h"
+#include "nativevm/native_types.h"
 
 
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace a64_internal;
 
 bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
@@ -39,7 +39,7 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
                                          bool* handled,
                                          std::string* error) {
   *handled = false;
-  static const bool trace = std::getenv("DEXVM_A64_TRACE") != nullptr;
+  static const bool trace = std::getenv("NESTVM_A64_TRACE") != nullptr;
   if ((instruction & 0xFFFFFC00u) == 0x9E670000u ||
       (instruction & 0xFFFFFC00u) == 0x9E660000u ||
       (instruction & 0xFFFFFC00u) == 0x1E270000u ||
@@ -3756,4 +3756,4 @@ bool A64Cpu::ExecuteAtomicMemory(uint32_t instruction,
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

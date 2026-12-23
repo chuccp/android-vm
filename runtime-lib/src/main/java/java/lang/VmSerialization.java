@@ -3,7 +3,7 @@ package java.lang;
 import java.lang.reflect.Constructor;
 
 /**
- * VM 序列化构造器钩子（编译期脚手架）：实现由 libdexvm.so 内建类提供
+ * VM 序列化构造器钩子（编译期脚手架）：实现由 libnestvm.so 内建类提供
  * （core/builtins_reflect.cc 注册 intrinsic；builtin_classes.def 排除本类
  * 的 Java 版本，双实现零容忍——本文件仅让 lib 源码可编译）。
  *

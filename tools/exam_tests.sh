@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_exam_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_exam_tests"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 ZHIHU_APK="${ZHIHU_APK:-/tmp/target-apks/zhihu.apk}"
@@ -41,8 +41,8 @@ fi
 echo "==== compile exam_smoke ===="
 mkdir -p "$OUT"
 mkdir -p "$CPP/tests/out"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
-  -DDEXVM_SESSION_IO \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -DNESTVM_SESSION_IO \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

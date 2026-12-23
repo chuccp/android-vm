@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_host_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_host_tests"
 
 # 0. fixture（dex 测试需要）
 if [ ! -f "$CPP/tests/out/fixture.dex" ]; then
@@ -16,7 +16,7 @@ fi
 # 1. DEX 解析测试
 echo "==== dex tests ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/dex/*.cc \
   "$CPP/tests/dex/dex_tests.cc" \

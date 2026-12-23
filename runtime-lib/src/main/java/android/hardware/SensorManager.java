@@ -113,7 +113,7 @@ public class SensorManager {
             if (sEventLogCount < 3) {
                 sEventLogCount++;
                 try {
-                    android.util.Log.i("DexVmGuestSensor", "event type=" + type
+                    android.util.Log.i("NestVmGuestSensor", "event type=" + type
                             + " count=" + count + " listeners=" + snapshot.length);
                 } catch (Throwable ignored) {
                 }
@@ -180,7 +180,7 @@ public class SensorManager {
             }
         }
         try {
-            android.util.Log.i("DexVmGuestSensor", "register type=" + type
+            android.util.Log.i("NestVmGuestSensor", "register type=" + type
                     + " name=" + (sensor != null ? sensor.name : "all"));
         } catch (Throwable ignored) {
         }

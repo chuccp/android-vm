@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "nativevm/elf_image.h"
-#include "nativevm/guest_address_space.h"
+#include "nativevm/vm_address_space.h"
 
 namespace {
 
@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   std::vector<std::string> dependencies;
   std::string error;
   bool pass = Check(ElfImage::ReadDependencies(bytes, &dependencies, &error),

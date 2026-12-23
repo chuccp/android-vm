@@ -4,7 +4,7 @@
 #include <array>
 #include <cstring>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 uint8_t RotateLeft8(uint8_t value, unsigned amount) {
@@ -491,4 +491,4 @@ A64CryptoResult ExecuteA64CryptoInstruction(A64ThreadContext& context,
   return A64CryptoResult::kNotHandled;
 }
 
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

@@ -12,19 +12,40 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
 
     public Spinner(Context context) {
         super(context);
+        applyDefaultSpinnerMetrics(context);
     }
 
     public Spinner(Context context, AttributeSet attrs) {
         super(context, attrs);
+        applyDefaultSpinnerMetrics(context);
     }
 
     public Spinner(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        applyDefaultSpinnerMetrics(context);
     }
 
     public Spinner(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        applyDefaultSpinnerMetrics(context);
     }
+
+    /**
+     * Widget.Material.Spinner 默认背景 btn_dropdown 的箭头区留白：
+     * 选中项右侧保留 48dp 给下拉指示器。XML 显式 padding 会在 inflate 阶段
+     * 覆盖这里的默认值。
+     */
+    private void applyDefaultSpinnerMetrics(Context context) {
+        float density = 3f;
+        if (context != null && context.getResources() != null) {
+            float d = context.getResources().getDisplayMetrics().density;
+            if (d > 0f) density = d;
+        }
+        setPadding(getPaddingLeft(), getPaddingTop(),
+                Math.round(48f * density), getPaddingBottom());
+    }
+
+    private android.view.View mArrow;
 
     private android.widget.SpinnerAdapter mAdapter;
 
@@ -32,9 +53,14 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
         mAdapter = adapter;
         // AOSP 同形：Spinner 只显示当前选中项，没有条目视图就只剩空白。
         removeAllViews();
+        mArrow = null;
         if (adapter != null && adapter.getCount() > 0) {
             android.view.View child = adapter.getView(0, null, this);
             if (child != null) addView(child);
+        }
+        if (mArrow == null) {
+            mArrow = new SpinnerArrow(getContext());
+            addView(mArrow);
         }
         requestLayout();
         invalidate();
@@ -42,6 +68,22 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
 
     public android.widget.SpinnerAdapter getAdapter() {
         return mAdapter;
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (mArrow == null || getWidth() <= 0 || getHeight() <= 0) return;
+        float d = 3f;
+        if (getContext() != null && getContext().getResources() != null) {
+            float v = getContext().getResources().getDisplayMetrics().density;
+            if (v > 0f) d = v;
+        }
+        final int arrowW = Math.max(1, Math.round(8.5f * d));
+        final int arrowH = Math.max(1, Math.round(4.3f * d));
+        final int x = getWidth() - Math.round(19f * d) - arrowW;
+        final int y = Math.round((getHeight() - arrowH) * 0.5f);
+        mArrow.layout(x, y, x + arrowW, y + arrowH);
     }
 
     public void setSelection(int position) {

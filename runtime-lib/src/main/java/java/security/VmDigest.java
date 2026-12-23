@@ -1,8 +1,8 @@
 package java.security;
 
 /**
- * VM 摘要钩子（编译期脚手架）：实现由 libdexvm.so 内建类提供
- * （core/framework_digest.cc 注册 intrinsic；builtin_classes.def 排除本类
+ * VM 摘要钩子（编译期脚手架）：实现由 libnestvm.so 内建类提供
+ * （framework/intrinsics/framework_digest.cc 注册 intrinsic；builtin_classes.def 排除本类
  * 的 Java 版本，双实现零容忍——本文件仅让 lib 源码可编译）。
  *
  * 放在 java 桶（java.base patch 源）而非 android 桶：sun.security.provider

@@ -5,7 +5,7 @@
 
 #include "runtime_lib/atomic.h"
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 class VmFence {
  public:
@@ -36,4 +36,4 @@ class VmFence {
   }
 };
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

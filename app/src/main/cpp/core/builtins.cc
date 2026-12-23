@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -55,7 +56,6 @@
 #include "core/exception.h"
 
 #include "core/class_linker.h"
-#include "core/framework_dialog.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "classpath/loader_registry.h"
@@ -76,13 +76,9 @@
 #include "core/builtins_api/exceptions.h"
 #include "core/builtins_api/ref.h"
 #include "core/builtins_api/tls_bridge.h"
-#include "core/framework_api/os.h"
-#include "core/framework_api/misc.h"
-#include "core/builtins_api/activity_window.h"
-#include "core/framework_builtins.h"
 #include "core/host_view_seams.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 
@@ -306,11 +302,11 @@ bool ExtractDexBytes(const Value& v, std::vector<std::vector<uint8_t>>* out, std
 }
 
 // 读单 .dex / .apk(.jar) 为 dex 字节组。完整形态（zip 解析）在
-// classpath/loader_registry.cc，需 DEXVM_SESSION_IO 构建（classloader_tests.sh /
+// classpath/loader_registry.cc，需 NESTVM_SESSION_IO 构建（classloader_tests.sh /
 // Android CMake）；宿主旧脚本编译面退化为单 .dex 直读。
 bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>* out,
                       std::string* err) {
-#ifdef DEXVM_SESSION_IO
+#ifdef NESTVM_SESSION_IO
   return classpath::ReadDexPathBytes(path, out, err);
 #else
   std::ifstream f(path, std::ios::binary);
@@ -325,7 +321,7 @@ bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>
     return true;
   }
   if (err != nullptr) {
-    *err = "apk/jar dexPath requires DEXVM_SESSION_IO build: " + path;
+    *err = "apk/jar dexPath requires NESTVM_SESSION_IO build: " + path;
   }
   return false;
 #endif
@@ -513,6 +509,19 @@ Value ForwardInstanceIntrinsic(VMState& state, VObject* self, const Value* args,
   return Fn(state, reinterpret_cast<VObject*>(args[0].ref), args + 1, n - 1, ok);
 }
 }  // namespace
+namespace {
+std::atomic<FrameworkNativeBinder> g_framework_native_binder{nullptr};
+}  // namespace
+
+void SetFrameworkNativeBinder(FrameworkNativeBinder binder) {
+  g_framework_native_binder.store(binder, std::memory_order_release);
+}
+
+void BindFrameworkKnownNatives(VClass* klass) {
+  FrameworkNativeBinder binder = g_framework_native_binder.load(std::memory_order_acquire);
+  if (binder != nullptr) binder(klass);
+}
+
 void BindWellKnownNatives(VClass* klass) {
   if (klass == nullptr) return;
   struct Known {
@@ -522,49 +531,13 @@ void BindWellKnownNatives(VClass* klass) {
     const char* ret;
     IntrinsicFn fn;
   };
-  static const Known kKnown[] = {
-      // android.app.Dialog 的窗口缝（guest 的 Dialog 在 lib，窗口登记在 VM）：
-      // 内容树作为独立窗口根进入 UI 桥快照，宿主按 kPropWindowDim 加遮罩叠加。
-      {"Landroid/app/VmHostDialog;", "show",
-       {"Ljava/lang/Object;", "Landroid/view/View;", "I", "I", "I", "F", "Z"}, "V",
-       VmDialogShow},
-      {"Landroid/app/VmHostDialog;", "dismiss", {"Ljava/lang/Object;"}, "V", VmDialogDismiss},
-      {"Landroid/app/VmHostDialog;", "updateWindow", {"Ljava/lang/Object;", "I", "I", "I"}, "V",
-       VmDialogUpdateWindow},
-      // android.widget.PopupMenu 的弹层缝（guest 的 PopupMenu 在 lib，弹层在宿主）。
-      {"Landroid/widget/VmHostPopupMenu;", "showMenu",
-       {"Ljava/lang/Object;", "Landroid/view/View;", "[Ljava/lang/String;"}, "V",
-       VmPopupShowMenu},
-      {"Landroid/widget/VmHostPopupMenu;", "dismissMenu", {"Ljava/lang/Object;"}, "V",
-       VmPopupDismissMenu},
-      // android.widget.PopupWindow 的浮层缝（内容树与位置/尺寸交给宿主物化）。
-      {"Landroid/widget/VmHostPopupWindow;", "showWindow",
-       {"Ljava/lang/Object;", "Landroid/view/View;", "I", "I", "I", "I"}, "V",
-       VmPopupShowWindow},
-      {"Landroid/widget/VmHostPopupWindow;", "dismissWindow", {"Ljava/lang/Object;"}, "V",
-       VmPopupDismissWindow},
-      {"Landroid/view/VmHostWindowInsets;", "show", {"I"}, "V", WindowInsetsHostShow},
-      {"Landroid/view/VmHostWindowInsets;", "hide", {"I"}, "V", WindowInsetsHostHide},
-      {"Landroid/view/VmHostWindowInsets;", "appearance", {"I", "I"}, "V",
-       WindowInsetsHostAppearance},
-      {"Landroid/view/VmHostWindowInsets;", "systemUiVisibility", {"I"}, "V",
-       WindowInsetsHostSystemUiVisibility},
-      {"Landroid/view/VmHostWindowInsets;", "windowFlags", {"I"}, "V",
-       WindowInsetsHostWindowFlags},
-      {"Landroid/view/VmHostWindowInsets;", "statusBarColor", {"I"}, "V",
-       WindowInsetsHostStatusBarColor},
-      {"Landroid/view/VmHostWindowInsets;", "showIme", {}, "Z", WindowInsetsHostShowIme},
-      {"Landroid/view/VmHostWindowInsets;", "hideIme", {}, "Z", WindowInsetsHostHideIme},
-      {"Landroid/view/VmHostWindowInsets;", "appliedCount", {"I"}, "I",
-       WindowInsetsHostApplied},
+    static const Known kKnown[] = {
       {"Ljava/lang/Float;", "floatToRawIntBits", {"F"}, "I", FloatFloatToRawIntBits},
-      // java.io.ObjectStreamClass native 面：类是否声明 <clinit>（序列化描述符）。
       {"Ljava/io/ObjectStreamClass;", "hasStaticInitializer", {"Ljava/lang/Class;"}, "Z",
        ObjectStreamClassHasStaticInitializer},
       {"Ljava/lang/Float;", "intBitsToFloat", {"I"}, "F", FloatIntBitsToFloat},
       {"Ljava/lang/Double;", "doubleToRawLongBits", {"D"}, "J", DoubleDoubleToRawLongBits},
       {"Ljava/lang/Double;", "longBitsToDouble", {"J"}, "D", DoubleLongBitsToDouble},
-      // java.lang.StrictMath（lib native 面：fdlibm 超越函数，libm 直通）
       {"Ljava/lang/StrictMath;", "sin", {"D"}, "D", MathSin},
       {"Ljava/lang/StrictMath;", "cos", {"D"}, "D", MathCos},
       {"Ljava/lang/StrictMath;", "tan", {"D"}, "D", MathTan},
@@ -582,9 +555,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/lang/StrictMath;", "cosh", {"D"}, "D", MathCosh},
       {"Ljava/lang/StrictMath;", "tanh", {"D"}, "D", MathTanh},
       {"Ljava/lang/StrictMath;", "IEEEremainder", {"D", "D"}, "D", MathIEEERemainder},
-      // java.io 文件 IO native 面（Q2：/dev/urandom 链 + java.io 文件面；POSIX 直通）
-      // java.io.VmFileIO: file descriptor/stream natives on the VM seam; public
-      // java.io classes keep state/lifecycle and delegate here.
       {"Ljava/io/VmFileIO;", "fileInputStreamInitIDs", {}, "V", FISInitIDs},
       {"Ljava/io/VmFileIO;", "fileInputStreamOpen0",
        {"Ljava/io/FileInputStream;", "Ljava/lang/String;"}, "V",
@@ -630,12 +600,8 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/io/VmFileIO;", "fileCleanableCleanupClose0", {"I", "J"}, "V",
        FCCleanupClose0},
       {"Ljava/net/VmSocketCleanable;", "cleanupClose0", {"I"}, "V", FCCleanupClose0},
-      // java.io.RandomAccessFile native 面（sun-compat path 键直通；java.io 文件面）
       {"Ljava/io/VmFileIO;", "randomAccessPrepare", {"Ljava/lang/String;", "Z"}, "Z",
        RafNativePrepare},
-      // getFD/seek 的共享 fd 面：AOSP 语义 RAF 持有真实 fd，seek=lseek，
-      // FileOutputStream(getFD()) 的 write 才与 RAF 的 seek 偏移一致
-      // （FileDownloadRandomAccessFile 分段下载依赖）。
       {"Ljava/io/VmFileIO;", "randomAccessGetFD",
        {"Ljava/lang/String;", "Z"}, "Ljava/io/FileDescriptor;", RafNativeGetFD},
       {"Ljava/io/VmFileIO;", "randomAccessSeekFd",
@@ -648,11 +614,8 @@ void BindWellKnownNatives(VClass* klass) {
        {"Ljava/lang/String;", "J", "[B", "I", "I"}, "I", RafNativeWriteAt},
       {"Ljava/io/VmFileIO;", "randomAccessSetLength", {"Ljava/lang/String;", "J"}, "V",
        RafNativeSetLength},
-      // java.nio.channels.FileChannel nativeMap（mmap 面：POSIX mmap 直通，
-      // 返回 lib java.nio.DirectByteBuffer 数据面）
       {"Ljava/nio/channels/VmFileChannel;", "nativeMap",
        {"Ljava/lang/String;", "Z", "J", "J"}, "Ljava/nio/MappedByteBuffer;", FCNativeMap},
-      // java.io.File -> VmFile narrow seam.
       {"Ljava/io/VmFile;", "resolvePath", {"Ljava/lang/String;", "Ljava/lang/String;"},
        "Ljava/lang/String;", FileResolvePath},
       {"Ljava/io/VmFile;", "exists", {"Ljava/lang/String;"}, "Z", FileNativeExists},
@@ -680,11 +643,6 @@ void BindWellKnownNatives(VClass* klass) {
        FileNativeRename},
       {"Ljava/io/VmFile;", "list", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
        FileNativeList},
-      // The compatibility JDK overlay still carries Android's libcore
-      // java.io.File, whose native names differ from the VmFile seam. Register
-      // the same POSIX implementations under both spellings so the overlay's
-      // File constructors and filesystem queries do not hit an
-      // UnsatisfiedLinkError.
       {"Ljava/io/File;", "resolvePath", {"Ljava/lang/String;", "Ljava/lang/String;"},
        "Ljava/lang/String;", FileResolvePath},
       {"Ljava/io/File;", "nativeExists", {"Ljava/lang/String;"}, "Z", FileNativeExists},
@@ -716,8 +674,6 @@ void BindWellKnownNatives(VClass* klass) {
        FileNativeList},
       {"Landroid/graphics/BitmapFactory;", "nativeDecodePixels",
        {"[B", "I", "I", "I", "Z", "[I"}, "[I", BitmapFactoryDecodePixels},
-      // java.io.FileOutputStream native 面（java.io 文件面补全；POSIX 直通。
-      // SocketOutputStream extends FOS：<clinit> initIDs 依赖）
       {"Ljava/io/VmFileIO;", "fileOutputStreamInitIDs", {}, "V", NoopClinit},
       {"Ljava/io/VmFileIO;", "fileOutputStreamOpen0",
        {"Ljava/io/FileOutputStream;", "Ljava/lang/String;", "Z"}, "V",
@@ -728,8 +684,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/io/VmFileIO;", "fileOutputStreamWriteBytes",
        {"Ljava/io/FileOutputStream;", "[B", "I", "I", "Z"}, "V",
        ForwardInstanceIntrinsic<FOSWriteBytes>},
-      // java.net socket native 面（Q2：java.net socket 缝；POSIX 直通。签名按
-      // vendored runtime-libs java.net 源实际 native 引用清单）
       {"Ljava/net/VmPlainSocketImpl;", "socketCreate",
        {"Ljava/net/PlainSocketImpl;", "Z"}, "V",
        ForwardInstanceIntrinsic<NetSocketCreate>},
@@ -774,7 +728,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/net/VmSocketOutputStream;", "init", {}, "V", NoopClinit},
       {"Ljava/net/VmAbstractPlainSocketImpl;", "isReusePortAvailable0", {}, "Z",
        NetIsReusePortAvailable0},
-      // InetAddress 解析面（Inet4/6AddressImpl 共名直通；isReachable0 签名不同）
       {"Ljava/net/VmInet4AddressImpl;", "getLocalHostName",
        {"Ljava/net/Inet4AddressImpl;"}, "Ljava/lang/String;",
        ForwardInstanceIntrinsic<NetGetLocalHostName>},
@@ -807,15 +760,11 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/net/VmInetAddress;", "isIPv6Supported", {}, "Z", NetIsIPv6Supported},
       {"Ljava/net/VmInet4Address;", "init", {}, "V", NoopClinit},
       {"Ljava/net/VmInet6Address;", "init", {}, "V", NoopClinit},
-      // java.lang.StringUTF16 字节序探测（<clinit> HI/LO_BYTE_SHIFT 消费）
       {"Ljava/lang/StringUTF16;", "isBigEndian", {}, "Z", StringUTF16IsBigEndian},
-      // java.nio.VmBuffer: bulk direct-buffer <-> byte[] transfers.
       {"Ljava/nio/VmBuffer;", "copyFromAddress", {"J", "[B", "I", "I"}, "V",
        VmBufferCopyFromAddress},
       {"Ljava/nio/VmBuffer;", "copyToAddress", {"J", "[B", "I", "I"}, "V",
        VmBufferCopyToAddress},
-      // java.util.zip.Inflater native 面（zlib 直通；OkHttp 透明 gzip /
-      // GZIPInputStream 响应解码必需）
       {"Ljava/util/zip/VmInflater;", "init", {"Z"}, "J", InflaterInit},
       {"Ljava/util/zip/VmInflater;", "nativeInflate",
        {"J", "[B", "I", "I", "[B", "I", "I"}, "I", InflaterInflate},
@@ -828,7 +777,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/util/zip/VmInflater;", "nativeAdler", {"J"}, "I", InflaterAdler},
       {"Ljava/util/zip/VmInflater;", "nativeReset", {"J"}, "V", InflaterReset},
       {"Ljava/util/zip/VmInflater;", "nativeEnd", {"J"}, "V", InflaterEnd},
-      // java.util.zip.Deflater native 面（zlib 直通；HTTP 请求体压缩必需）
       {"Ljava/util/zip/VmDeflater;", "init", {"I", "I", "Z"}, "J", DeflaterInit},
       {"Ljava/util/zip/VmDeflater;", "nativeDeflate",
        {"J", "[B", "I", "I", "[B", "I", "I", "I", "I"}, "I", DeflaterDeflate},
@@ -839,7 +787,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/util/zip/VmDeflater;", "nativeAdler", {"J"}, "I", DeflaterAdler},
       {"Ljava/util/zip/VmDeflater;", "nativeReset", {"J"}, "V", DeflaterReset},
       {"Ljava/util/zip/VmDeflater;", "nativeEnd", {"J"}, "V", DeflaterEnd},
-      // java.security.AccessController 特权栈 native（无 SecurityManager：action.run()）
       {"Ljava/security/AccessController;", "doPrivileged", {"Ljava/security/PrivilegedAction;"},
        "Ljava/lang/Object;", ACDoPrivileged},
       {"Ljava/security/AccessController;", "doPrivileged",
@@ -862,19 +809,13 @@ void BindWellKnownNatives(VClass* klass) {
        "Ljava/security/AccessControlContext;", ACNoContext},
       {"Ljava/security/AccessController;", "getInheritedAccessControlContext", {},
        "Ljava/security/AccessControlContext;", ACNoContext},
-      // java.util.concurrent.atomic.AtomicLong（lib 本体 <clinit> 探测面）
       {"Ljava/util/concurrent/atomic/AtomicLong;", "VMSupportsCS8", {}, "Z", IntrinsicTrue},
-      // java.nio.ByteBuffer.allocateDirect（netty 直接缓冲区面；mmap + DirectByteBuffer）
       {"Ljava/nio/ByteBuffer;", "allocateDirect", {"I"}, "Ljava/nio/ByteBuffer;",
        ByteBufferAllocateDirect},
-      // java.nio.DirectByteBuffer：地址形字节缝（glReadPixels / 直连缓冲读写）
-      // java.lang.VmPrimitiveTypes：基元 Class 入口（lib 侧 Integer.TYPE 等用它，
-      // 避免 javac 的自引用降级把 TYPE 写成 null）
       {"Ljava/lang/VmPrimitiveTypes;", "type", {"C"}, "Ljava/lang/Class;",
        VmPrimitiveTypeOf},
       {"Ljava/nio/DirectByteBuffer;", "nativeGet", {"I"}, "B", DirectByteBufferNativeGet},
       {"Ljava/nio/DirectByteBuffer;", "nativeSet", {"IB"}, "V", DirectByteBufferNativeSet},
-      // java.net.VmNetworkInterface（ifaddrs 枚举；netty NetUtil 探测）
       {"Ljava/net/VmNetworkInterface;", "init", {}, "V", NetIfInit},
       {"Ljava/net/VmNetworkInterface;", "getAll", {}, "[Ljava/net/NetworkInterface;",
        NetIfGetAll},
@@ -895,7 +836,6 @@ void BindWellKnownNatives(VClass* klass) {
        {"[B", "Ljava/lang/String;", "I"}, "[B", NetIfGetMacAddr},
       {"Ljava/net/VmNetworkInterface;", "getMTU0", {"Ljava/lang/String;", "I"}, "I",
        NetIfGetMTU},
-      // sun.nio.ch.VmChannelIO（NIO 通道/选择器 native 面；netty NIO 传输）
       {"Lsun/nio/ch/VmChannelIO;", "openStreamSocket", {}, "I", ChannelOpenStreamSocket},
       {"Lsun/nio/ch/VmChannelIO;", "bind", {"I", "Ljava/net/InetSocketAddress;"}, "V",
        ChannelBind},
@@ -922,8 +862,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Lsun/nio/ch/VmChannelIO;", "newWakeupPipe", {}, "[I", ChannelNewWakeupPipe},
       {"Lsun/nio/ch/VmChannelIO;", "wakeupSignal", {"I"}, "V", ChannelWakeupSignal},
       {"Lsun/nio/ch/VmChannelIO;", "select", {"[I", "[I", "I", "J"}, "I", ChannelSelect},
-      // java.util.concurrent.atomic.*FieldUpdater（lib native 面，AOSP 同形；
-      // newUpdater 槽偏移 + get/set/CAS/自增直访，实现见 builtins_unsafe.cc）
       {"Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", "newUpdater",
        {"Ljava/lang/Class;", "Ljava/lang/Class;", "Ljava/lang/String;"},
        "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;", UpdaterRefNew},
@@ -989,12 +927,9 @@ void BindWellKnownNatives(VClass* klass) {
        {"Ljava/lang/Object;"}, "J", UpdaterLongDecrementAndGet},
       {"Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;", "addAndGet",
        {"Ljava/lang/Object;", "J"}, "J", UpdaterLongAddAndGet},
-      // java.lang.reflect.Proxy 分发接缝（§31.7：lib 本体 + VM 合成/分发缝）
       {"Ljava/lang/reflect/Proxy;", "defineProxyClass0",
        {"Ljava/lang/ClassLoader;", "[Ljava/lang/Class;"}, "Ljava/lang/Class;", ProxyDefine0},
       {"Ljava/lang/reflect/Proxy;", "isProxyClass0", {"Ljava/lang/Class;"}, "Z", ProxyIsProxy0},
-      // java.lang.reflect.Array（lib native 面：数组建/长/读写 VM 原语；
-      // java.lang.invoke 裁剪家族参数解析 + juc ArrayList.toArray 消费面）
       {"Ljava/lang/reflect/Array;", "newArray", {"Ljava/lang/Class;", "I"},
        "Ljava/lang/Object;", ArrayNewArray},
       {"Ljava/lang/reflect/Array;", "multiNewArray", {"Ljava/lang/Class;", "[I"},
@@ -1028,7 +963,6 @@ void BindWellKnownNatives(VClass* klass) {
        ArraySetRaw},
       {"Ljava/lang/reflect/Array;", "setDouble", {"Ljava/lang/Object;", "I", "D"}, "V",
        ArraySetRaw},
-      // javax.net.ssl.VmTls：guest TLS 薄壳 -> 宿主真 TLS 栈（core/tls_bridge.cc）
       {"Ljavax/net/ssl/VmTls;", "open", {"Ljava/lang/String;", "I", "I"},
        "Ljava/lang/String;", TlsNativeOpen},
       {"Ljavax/net/ssl/VmTls;", "write", {"J", "[B", "I", "I"}, "V", TlsNativeWrite},
@@ -1036,8 +970,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljavax/net/ssl/VmTls;", "close", {"J"}, "V", TlsNativeClose},
       {"Ljavax/net/ssl/VmTls;", "trustAnchors", {}, "Ljava/lang/String;",
        TlsNativeTrustAnchors},
-      // Guest Java primitive facades. Public lifecycle and validation stay in
-      // runtime-lib/src/main/java/java/lang; C++ owns only the native handle and backend.
       {"Ljava/lang/VmFence;", "acquire", {}, "V", VmFenceAcquire},
       {"Ljava/lang/VmFence;", "release", {}, "V", VmFenceRelease},
       {"Ljava/lang/VmFence;", "acqRel", {}, "V", VmFenceAcqRel},
@@ -1054,29 +986,6 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/lang/VmTimerQueue;", "nativeSize", {"J"}, "I", VmTimerQueueSize},
       {"Ljava/lang/VmTimerQueue;", "nativeClear", {"J"}, "V", VmTimerQueueClear},
       {"Ljava/lang/VmTimerQueue;", "nativeClose", {"J"}, "V", VmTimerQueueClose},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeCreate", {}, "J", CarrierHandleCreate},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeStart",
-       {"J", "Ljava/lang/Runnable;"}, "Z", CarrierHandleStart},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeJoin", {"J"}, "Z", CarrierHandleJoin},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeDetach", {"J"}, "Z", CarrierHandleDetach},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeIsJoinable", {"J"}, "Z",
-       CarrierHandleIsJoinable},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeIsExternal", {"J"}, "Z",
-       CarrierHandleIsExternal},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeThreadId", {"J"}, "J",
-       CarrierHandleThreadId},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeCurrentThreadId", {}, "J",
-       CarrierHandleCurrentThreadId},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeHardwareConcurrency", {}, "I",
-       CarrierHandleHardwareConcurrency},
-      {"Ljava/lang/CarrierThreadHandle;", "nativeClose", {"J"}, "V", CarrierHandleClose},
-      // android.util.Log 的宿主输出缝（guest 的 Log 在 lib）。
-      {"Landroid/util/VmHostLog;", "println", {"I", "Ljava/lang/String;", "Ljava/lang/String;"},
-       "I", VmHostLogPrintln},
-      // android.webkit.VmWebViewBridge：JS 对话框结果回传宿主 WebView。
-      {"Landroid/webkit/VmWebViewBridge;", "dispatchJsResult",
-       {"I", "I", "Ljava/lang/String;"}, "V", WebViewDispatchJsResult},
-      // Guest Java thread classes: only scheduler/storage seams cross into C++.
       {"Ljava/lang/VmThread;", "initialize", {"Ljava/lang/Thread;", "Z"}, "J",
        VmThreadInitialize},
       {"Ljava/lang/VmThread;", "initializeMain", {"Ljava/lang/Thread;"}, "J",
@@ -1109,21 +1018,7 @@ void BindWellKnownNatives(VClass* klass) {
        VmMonitorHoldsLock},
       {"Ljava/util/concurrent/locks/VmPark;", "park", {"Z", "J"}, "V", VmPark},
       {"Ljava/util/concurrent/locks/VmPark;", "unpark", {"Ljava/lang/Thread;"}, "V",
-       VmUnpark},
-      {"Landroid/os/VmLooper;", "prepare", {"Z"}, "V", VmLooperPrepare},
-      {"Landroid/os/VmLooper;", "myLooper", {}, "Landroid/os/Looper;", VmLooperMyLooper},
-      {"Landroid/os/VmLooper;", "getMainLooper", {}, "Landroid/os/Looper;",
-       VmLooperGetMainLooper},
-      {"Landroid/os/VmLooper;", "prepareForThread", {"Ljava/lang/Thread;"},
-       "Landroid/os/Looper;", VmLooperPrepareForThread},
-      {"Landroid/os/VmLooper;", "uptimeMillis", {}, "J", VmLooperUptimeMillis},
-      {"Landroid/os/VmLooper;", "noteIdleRun", {}, "V", VmLooperNoteIdleRun},
-      {"Landroid/os/VmLooper;", "wake", {}, "V", VmLooperWake},
-      {"Landroid/os/VmClock;", "uptimeMillis", {}, "J", SCUptimeMillis},
-      {"Landroid/os/VmClock;", "elapsedRealtime", {}, "J", SCElapsedRealtime},
-      {"Landroid/os/VmClock;", "elapsedRealtimeNanos", {}, "J",
-       SCElapsedRealtimeNanos},
-      {"Landroid/os/VmClock;", "sleep", {"J"}, "V", SCSleep},
+       VmUnpark}
   };
   auto bind = [&](VMethod& m) {
     if (m.code != nullptr || m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
@@ -1137,6 +1032,7 @@ void BindWellKnownNatives(VClass* klass) {
   };
   for (VMethod& m : klass->direct_methods) bind(m);
   for (VMethod& m : klass->virtual_methods) bind(m);
+  BindFrameworkKnownNatives(klass);
   if (klass->descriptor == "Landroid/view/VmHostView;") {
     BindVmHostViewMethods(klass);
   } else if (klass->descriptor == "Landroid/content/VmContext;") {
@@ -1223,29 +1119,6 @@ void BindWellKnownNatives(VClass* klass) {
       } else if (m.name.rfind("compareAndExchange", 0) == 0) {
         fn = AtomicRefCompareAndExchange;
       }
-    } else if (d == "Landroid/view/Window;") {
-      // 窗口系统归桥接层：decor View 由 VM 承接（Activity.getWindow 落点）
-      if (m.name == "getDecorView" && m.return_type == "Landroid/view/View;") {
-        fn = WindowGetDecorView;
-      } else if (m.name == "peekDecorView" && m.return_type == "Landroid/view/View;") {
-        fn = WindowPeekDecorView;
-      } else if (m.name == "setContentView" && m.return_type == "V") {
-        fn = WindowSetContentView;
-      } else if (m.name == "getCallback" &&
-                 m.return_type == "Landroid/view/Window$Callback;") {
-        // AOSP：attach 时 Window.setCallback(activity)；AppCompat 断言非空
-        fn = WindowGetCallback;
-      } else if (m.name == "setCallback" && m.return_type == "V") {
-        fn = WindowSetCallback;
-      } else if (m.name == "setDecorFitsSystemWindows" && m.return_type == "V") {
-        fn = WindowSetDecorFitsSystemWindows;
-      } else if (m.name == "setNavigationBarColor" && m.return_type == "V") {
-        fn = WindowSetStatusBarColor;
-      } else if (m.name == "setSoftInputMode" && m.return_type == "V") {
-        fn = WindowSetStatusBarColor;
-      } else if (m.name == "findViewById" && m.return_type == "Landroid/view/View;") {
-        fn = WindowFindViewById;
-      }
     } else if (d == "Ljava/util/concurrent/atomic/AtomicReferenceArray;") {
       if (m.name == "<clinit>") {
         fn = NoopClinit;
@@ -1275,22 +1148,22 @@ void BindWellKnownNatives(VClass* klass) {
 // （tools/runtime_coverage_tests.sh）同源读取，废除 allowlist/excluded 双表单。
 const std::vector<std::string>& CoreBuiltinClassManifest() {
   static const std::vector<std::string> kManifest = {
-#define DEXVM_CORE_BUILTIN_CLASS(descriptor) descriptor,
-#define DEXVM_FRAMEWORK_BUILTIN_CLASS(descriptor)
+#define NESTVM_CORE_BUILTIN_CLASS(descriptor) descriptor,
+#define NESTVM_FRAMEWORK_BUILTIN_CLASS(descriptor)
 #include "core/builtin_classes.def"
-#undef DEXVM_CORE_BUILTIN_CLASS
-#undef DEXVM_FRAMEWORK_BUILTIN_CLASS
+#undef NESTVM_CORE_BUILTIN_CLASS
+#undef NESTVM_FRAMEWORK_BUILTIN_CLASS
   };
   return kManifest;
 }
 
 const std::vector<std::string>& FrameworkBuiltinClassManifest() {
   static const std::vector<std::string> kManifest = {
-#define DEXVM_CORE_BUILTIN_CLASS(descriptor)
-#define DEXVM_FRAMEWORK_BUILTIN_CLASS(descriptor) descriptor,
+#define NESTVM_CORE_BUILTIN_CLASS(descriptor)
+#define NESTVM_FRAMEWORK_BUILTIN_CLASS(descriptor) descriptor,
 #include "core/builtin_classes.def"
-#undef DEXVM_CORE_BUILTIN_CLASS
-#undef DEXVM_FRAMEWORK_BUILTIN_CLASS
+#undef NESTVM_CORE_BUILTIN_CLASS
+#undef NESTVM_FRAMEWORK_BUILTIN_CLASS
   };
   return kManifest;
 }
@@ -1354,7 +1227,7 @@ void AssertBuiltinRegistration(const std::vector<VClass*>& all,
     std::fflush(stderr);
 #if defined(__ANDROID__)
     // 应用进程的 stderr 取不到，逐行转进 logcat 以便对齐清单。
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmBuiltinManifest",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmBuiltinManifest",
                         "mismatch in %s: registered=%zu manifest=%zu",
                         registrar, registered.size(), manifest.size());
     int logged = 0;
@@ -1364,7 +1237,7 @@ void AssertBuiltinRegistration(const std::vector<VClass*>& all,
       if (line_end == std::string::npos) line_end = error.size();
       const std::string line = error.substr(line_start, line_end - line_start);
       if (!line.empty()) {
-        __android_log_print(ANDROID_LOG_ERROR, "DexVmBuiltinManifest", "%s",
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmBuiltinManifest", "%s",
                             line.c_str());
         logged++;
       }
@@ -2228,7 +2101,7 @@ void RegisterBuiltins(ClassLinker* linker) {
                          ITEGetTargetException);
     }
 
-    // -- java.lang.reflect 全套（镜像布局契约 guest_jni/reflection.cc：artX @0、
+    // -- java.lang.reflect 全套（镜像布局契约 vm_jni/reflection.cc：artX @0、
     //    declaringClass @8、accessible @16；docs 29：getDeclaredMethod/setAccessible）--
     VClass* member = reg(MakeClass(linker, &all, "Ljava/lang/reflect/Member;", object, 0,
                                    pub | kAccIface | kAccAbstract));
@@ -3183,4 +3056,4 @@ bool IsClinitFailed(const VClass* klass) {
 void ResetFailedClinitTable() { FailedClinitTable().clear(); }
 
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

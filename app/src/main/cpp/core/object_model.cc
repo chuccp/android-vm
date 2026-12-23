@@ -3,7 +3,7 @@
 
 #include <algorithm>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 std::string VString::ToModifiedUtf8() const {
   std::string out;
@@ -221,4 +221,4 @@ bool VClass::IsAssignableFrom(VClass* other) const {
   return false;
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

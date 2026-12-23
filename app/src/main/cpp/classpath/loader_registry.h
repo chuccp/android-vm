@@ -6,7 +6,7 @@
 //
 // 实现全部 inline（header-only）：既有宿主测试脚本按固定源文件列表编译 core/*，
 // loader 模型不得给 core/ 引入额外链接单元；dexPath 的 APK/JAR 字节读取在
-// apk_resources/session.cc（需 DEXVM_SESSION_IO + zlib）。
+// apk_resources/session.cc（需 NESTVM_SESSION_IO + zlib）。
 #pragma once
 
 #include <algorithm>
@@ -18,10 +18,14 @@
 #include <unordered_map>
 #include <vector>
 
-#include "core/vm_types.h"
+#include "dex/dex_file.h"
 #include "model/resource_types.h"
 
-namespace dexvm::classpath {
+namespace nestvm::runtime {
+struct VObject;
+}
+
+namespace nestvm::classpath {
 
 // "Lfoo/Bar;" <-> "foo.Bar"（descriptor ↔ dot 名，dalvik_system_DexFile.cc
 // DotToDescriptor / DescriptorToDot 等价）
@@ -69,7 +73,7 @@ using model::ResourceHit;
 
 // 沿双亲链聚合资源（ClassLoader.getResources 语义：parent 先、自身后；
 // 自身多个 zip 按 resource_zips 序，zip 内同名多 entry 保序）。
-// zip 抽取（stored/deflate）在 classpath/loader_registry.cc（DEXVM_SESSION_IO 构建）；
+// zip 抽取（stored/deflate）在 classpath/loader_registry.cc（NESTVM_SESSION_IO 构建）；
 // 无命中返回空（"查无此资源"非错误，zip 损坏跳过该 zip 不致命）。
 void GetLoaderResources(LoaderState* st, const std::string& name,
                         std::vector<ResourceHit>* out);
@@ -387,10 +391,16 @@ class LoaderRegistry {
   uint64_t next_cookie_ = 1;
 };
 
-// dexPath 段读取（.dex 直读；.apk/.jar zip 走 apk::Session，需 DEXVM_SESSION_IO
+// dexPath 段读取（.dex 直读；.apk/.jar zip 走 apk::Session，需 NESTVM_SESSION_IO
 // 构建：classpath/loader_registry.cc + apk_resources/session.cc + zlib）。非该构建下仅支持
 // 单 .dex（宿主旧脚本编译面）。
+// 宿主路径解析注入：classpath 不依赖 core/process_context；由 core 启动时
+// 注册 VmPathToHost，未注册时按原路径透传。
+using HostPathResolver = std::string (*)(const std::string& path);
+void SetHostPathResolver(HostPathResolver resolver);
+std::string ResolveHostPath(const std::string& path);
+
 bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>* out,
                       std::string* error);
 
-}  // namespace dexvm::classpath
+}  // namespace nestvm::classpath

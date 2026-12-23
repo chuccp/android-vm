@@ -2,7 +2,7 @@
 
 #include "core/intrinsic.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct VClass;
 
@@ -22,4 +22,4 @@ void HostBridgeReleaseView(int64_t handle);
 void BindVmContextMethods(VClass* klass);
 
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

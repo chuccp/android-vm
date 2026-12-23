@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_jni_shell_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_jni_shell_tests"
 FIXTURE_OUT="$CPP/tests/out"
 REAL_SO="${1:-}"
 
@@ -86,12 +86,12 @@ echo "wrote $FIXTURE_OUT/jni_shell.dex"
 
 # 3. 测试 .so ×2（payload 跨库依赖 + fixture 壳形态）
 echo "==== build shell native .so ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
   -install_name @loader_path/libshell_payload.so \
   -I "$JNI_STAGE" \
   "$CPP/tests/jni_shell-src/shell_payload.cpp" \
   -o "$OUT/libshell_payload.so"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -shared -fPIC \
   -I "$JNI_STAGE" \
   "$CPP/tests/jni_shell-src/shell_fixture.cpp" \
   "$OUT/libshell_payload.so" \
@@ -101,7 +101,7 @@ echo "built $OUT/libshell_fixture.so (+ libshell_payload.so)"
 
 # 4. 编译 harness（core VM + jni + session）
 echo "==== compile jni_shell_smoke ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \
@@ -111,12 +111,12 @@ echo "==== compile jni_shell_smoke ===="
   "$CPP/apk_resources/session.cc" \
   "$CPP/classpath/loader_registry.cc" \
   "$CPP"/dex/*.cc \
-  "$CPP"/guest_jni/handle_table.cc \
-  "$CPP"/guest_jni/jni_env.cc \
+  "$CPP"/vm_jni/handle_table.cc \
+  "$CPP"/vm_jni/jni_env.cc \
   "$CPP"/native_binding/native_manager.cc \
-  "$CPP"/native_binding/guest_native_search.cc \
-  "$CPP"/native_binding/guest_native_jni_runtime.cc \
-  "$CPP"/guest_jni/reflection.cc \
+  "$CPP"/native_binding/native_search.cc \
+  "$CPP"/native_binding/native_jni_runtime.cc \
+  "$CPP"/vm_jni/reflection.cc \
   "$CPP"/nativevm/*.cc \
   "$CPP/tests/core/jni_shell_smoke.cc" \
   -lz \

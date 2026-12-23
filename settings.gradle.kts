@@ -15,7 +15,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "android-vm"
+rootProject.name = "nestVM"
 
 include(":app")
 include(":runtime-lib")

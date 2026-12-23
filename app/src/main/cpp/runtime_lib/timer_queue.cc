@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 VmTimerToken VmTimerQueue::Schedule(uint64_t key, VmTimerTimePoint deadline,
                                     void* payload) {
@@ -85,4 +85,4 @@ void VmTimerQueue::PruneStaleFrontLocked() const {
   }
 }
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

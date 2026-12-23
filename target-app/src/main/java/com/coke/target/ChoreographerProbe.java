@@ -9,7 +9,7 @@ import android.view.View;
 
 /** Device probe for the Guest Choreographer frame callback contract. */
 final class ChoreographerProbe {
-    private static final String TAG = "DexVmChoreographerProbe";
+    private static final String TAG = "NestVmChoreographerProbe";
     private static final long DELAY_MS = 120L;
 
     private static boolean sReturned;

@@ -1,7 +1,7 @@
 package javax.net.ssl;
 
 /**
- * 宿主 TLS 桥接接缝（VM intrinsic：libdexvm.so 的 BindWellKnownNatives 绑定，
+ * 宿主 TLS 桥接接缝（VM intrinsic：libnestvm.so 的 BindWellKnownNatives 绑定，
  * 实现见 app/src/main/cpp/core/tls_bridge.cc）。
  *
  * 语义口径（bridge-first）：TLS 握手/证书链/主机名校验/SNI/协议/cipher 全部由

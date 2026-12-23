@@ -65,7 +65,7 @@ import re
 
 slot_text = (out / "jni_slots.generated.inc").read_text()
 slot_rows = re.findall(
-    r"^DEXVM_JNI_SLOT\((env|vm), (\w+), (\d+), ([01])\)$",
+    r"^NESTVM_JNI_SLOT\((env|vm), (\w+), (\d+), ([01])\)$",
     slot_text,
     re.MULTILINE,
 )
@@ -132,8 +132,8 @@ if [ -n "$HOST_LOADER_FILES" ]; then
     fi
   done <<< "$HOST_LOADER_FILES"
 fi
-if ! grep -Fq '#if DEXVM_ALLOW_HOST_ABI_GUEST' "$HOST_LOADER_FILE" ||
-   ! grep -Eq 'option\(DEXVM_ALLOW_HOST_ABI_GUEST[[:space:]].*[[:space:]]OFF\)' \
+if ! grep -Fq '#if NESTVM_ALLOW_HOST_ABI_GUEST' "$HOST_LOADER_FILE" ||
+   ! grep -Eq 'option\(NESTVM_ALLOW_HOST_ABI_GUEST[[:space:]].*[[:space:]]OFF\)' \
      "$ROOT/app/src/main/cpp/CMakeLists.txt"; then
   echo "FAIL: x86_64 host-ABI guest backend is not build-gated with default OFF" >&2
   exit 1

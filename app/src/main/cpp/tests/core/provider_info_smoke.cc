@@ -22,7 +22,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "framework/lifecycle_driver.h"
@@ -42,27 +42,27 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::framework::AssembleMetaBundle;
-using dexvm::framework::ConfigFromManifest;
-using dexvm::framework::LifecycleConfig;
-using dexvm::framework::LifecycleDriver;
-using dexvm::framework::PhaseRecord;
-using dexvm::framework::ProjectPackageInfo;
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::ClassStatus;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
-using dexvm::apk::MetaEntry;
-using dexvm::apk::ManifestInfo;
-using dexvm::apk::ProviderEntry;
+using nestvm::framework::AssembleMetaBundle;
+using nestvm::framework::ConfigFromManifest;
+using nestvm::framework::LifecycleConfig;
+using nestvm::framework::LifecycleDriver;
+using nestvm::framework::PhaseRecord;
+using nestvm::framework::ProjectPackageInfo;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::ClassStatus;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
+using nestvm::apk::MetaEntry;
+using nestvm::apk::ManifestInfo;
+using nestvm::apk::ProviderEntry;
 
 std::u16string ToU16(const std::string& s) { return std::u16string(s.begin(), s.end()); }
 
@@ -157,21 +157,21 @@ int main(int argc, char** argv) {
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/provider_info.apk";
 
   // ---- 引导 VM（同 lifecycle_smoke）----
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
   // ---- fixture APK（真 binary manifest）----
-  auto app_session = dexvm::apk::Session::Open(fixture_apk, &err);
+  auto app_session = nestvm::apk::Session::Open(fixture_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open fixture APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());
@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
 
   // ---- 1) manifest 值投影（session 解析面）----
   const ManifestInfo& mi = app_session->manifest();
-  CHECK(mi.package_name == "com.dexvm.pitest", "manifest package_name");
+  CHECK(mi.package_name == "com.nestvm.pitest", "manifest package_name");
   CHECK(mi.version_code == 77001, "manifest versionCode == 77001");
   CHECK(mi.version_name == "7.7.1", "manifest versionName == 7.7.1");
   CHECK(mi.min_sdk == 21 && mi.target_sdk == 34, "manifest min/target sdk");
@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
 
   if (mi.providers.size() == 3) {
     const ProviderEntry& d = mi.providers[0];  // 声明序：Defaults/Perms/Multi
-    CHECK(d.name == ".DefaultsProbe" && d.authorities == "com.dexvm.pitest.gamma",
+    CHECK(d.name == ".DefaultsProbe" && d.authorities == "com.nestvm.pitest.gamma",
           "entry DefaultsProbe name/authorities");
     CHECK(!d.exported && d.enabled && !d.multiprocess && d.init_order == 0,
           "entry DefaultsProbe exported=false enabled=true multiprocess=false initOrder=0");
@@ -200,24 +200,24 @@ int main(int argc, char** argv) {
     CHECK(d.meta_data.empty(), "entry DefaultsProbe meta_data empty");
 
     const ProviderEntry& p = mi.providers[1];
-    CHECK(p.name == "com.dexvm.pitest.PermsProbe" && p.authorities == "com.dexvm.pitest.delta",
+    CHECK(p.name == "com.nestvm.pitest.PermsProbe" && p.authorities == "com.nestvm.pitest.delta",
           "entry PermsProbe name/authorities");
     CHECK(p.exported && !p.enabled && p.init_order == 5,
           "entry PermsProbe exported(缺省=intent-filter)=true enabled=false initOrder=5");
-    CHECK(p.read_permission == "com.dexvm.pitest.R" &&
-              p.write_permission == "com.dexvm.pitest.W",
+    CHECK(p.read_permission == "com.nestvm.pitest.R" &&
+              p.write_permission == "com.nestvm.pitest.W",
           "entry PermsProbe read/writePermission 分立");
     CHECK(p.permission.empty(), "entry PermsProbe permission 未声明为空（无回落改写）");
 
     const ProviderEntry& m = mi.providers[2];
-    CHECK(m.name == ".MultiProbe" && m.authorities == "com.dexvm.pitest.alpha;com.dexvm.pitest.beta",
+    CHECK(m.name == ".MultiProbe" && m.authorities == "com.nestvm.pitest.alpha;com.nestvm.pitest.beta",
           "entry MultiProbe 相对名 + authorities 分号多值原串");
     CHECK(m.exported && m.enabled && m.multiprocess && m.init_order == 10,
           "entry MultiProbe exported/enabled/multiprocess/initOrder");
     CHECK(m.process_name == ":remote", "entry MultiProbe process 原串 ':remote'");
-    CHECK(m.permission == "com.dexvm.pitest.PERM" &&
-              m.read_permission == "com.dexvm.pitest.PERM" &&
-              m.write_permission == "com.dexvm.pitest.PERM",
+    CHECK(m.permission == "com.nestvm.pitest.PERM" &&
+              m.read_permission == "com.nestvm.pitest.PERM" &&
+              m.write_permission == "com.nestvm.pitest.PERM",
           "entry MultiProbe read/writePermission 缺省回落 permission");
     CHECK(m.meta_data.size() == 3, "entry MultiProbe meta_data 3 条");
     if (m.meta_data.size() == 3) {
@@ -254,12 +254,12 @@ int main(int argc, char** argv) {
 
   // ---- boot + app dex 装载 ----
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddBootDexFile(dex_file.get());
@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
   {
     for (const auto& blob : app_session->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse app dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddAppDexFile(dex_file.get());
@@ -299,9 +299,9 @@ int main(int argc, char** argv) {
     ai_stub = linker.AllocObject(ai);
     pi_stub = linker.AllocObject(pi);
     if (ai_stub != nullptr) {
-      SetRef(ai_stub, 0, reinterpret_cast<ObjHeader*>(linker.AllocString(ToU16("com.dexvm.pitest"))));
+      SetRef(ai_stub, 0, reinterpret_cast<ObjHeader*>(linker.AllocString(ToU16("com.nestvm.pitest"))));
     }
-    dexvm::runtime::SetContextApplicationInfo(ai_stub);
+    nestvm::runtime::SetContextApplicationInfo(ai_stub);
   }
 
   // ---- 4) ProjectPackageInfo（semface 共用：versionCode/versionName = manifest 真值）----
@@ -361,11 +361,11 @@ int main(int argc, char** argv) {
   CHECK(cfg.providers.size() == 3, "cfg provider count == 3");
   if (cfg.providers.size() == 3) {
     // install 序 = initOrder 降序（docs 19.2）
-    CHECK(cfg.providers[0].class_name == "com.dexvm.pitest.MultiProbe" &&
-              cfg.providers[1].class_name == "com.dexvm.pitest.PermsProbe" &&
-              cfg.providers[2].class_name == "com.dexvm.pitest.DefaultsProbe",
+    CHECK(cfg.providers[0].class_name == "com.nestvm.pitest.MultiProbe" &&
+              cfg.providers[1].class_name == "com.nestvm.pitest.PermsProbe" &&
+              cfg.providers[2].class_name == "com.nestvm.pitest.DefaultsProbe",
           "cfg 相对名展开 + initOrder 降序（Multi/Perms/Defaults）");
-    CHECK(cfg.application_class == "com.dexvm.pitest.ProbeApp", "cfg application 展开");
+    CHECK(cfg.application_class == "com.nestvm.pitest.ProbeApp", "cfg application 展开");
     CHECK(cfg.activity_class.empty(), "cfg activity 跳过");
     CHECK(cfg.providers[0].entry.process_name == ":remote", "cfg entry 值投影保留");
   }
@@ -393,24 +393,24 @@ int main(int argc, char** argv) {
   CHECK(phases_ok, "phase 序列 = AOSP 序，全 ok（provider 链推进至 application.onCreate）");
 
   // ProbeApp 生命周期序（provider 全链后 Application.onCreate）
-  CHECK(ReadStaticString(linker.FindClass("Lcom/dexvm/pitest/ProbeApp;"), "lifecycleLog") ==
+  CHECK(ReadStaticString(linker.FindClass("Lcom/nestvm/pitest/ProbeApp;"), "lifecycleLog") ==
             "attachBaseContext;onCreate;",
         "ProbeApp.lifecycleLog");
 
   // ---- 3) attachInfo 链：fixture provider 读字段断言（静态记录面）----
   {
-    std::string obs = ReadStaticString(linker.FindClass("Lcom/dexvm/pitest/InfoProbeProvider;"),
+    std::string obs = ReadStaticString(linker.FindClass("Lcom/nestvm/pitest/InfoProbeProvider;"),
                                        "observations");
     std::printf("observations:\n%s", obs.c_str());
     const std::string kExpected =
         // install 序：Multi(10) -> Perms(5) -> Defaults(0)；字段序 = 探针读序
-        "com.dexvm.pitest.MultiProbe|com.dexvm.pitest.alpha;com.dexvm.pitest.beta|"
-        "com.dexvm.pitest|com.dexvm.pitest:remote|true|true|10|com.dexvm.pitest.PERM|"
-        "com.dexvm.pitest.PERM|true|pval,7,true|com.dexvm.pitest\n"
-        "com.dexvm.pitest.PermsProbe|com.dexvm.pitest.delta|com.dexvm.pitest|com.dexvm.pitest|"
-        "true|false|5|com.dexvm.pitest.R|com.dexvm.pitest.W|false|null|com.dexvm.pitest\n"
-        "com.dexvm.pitest.DefaultsProbe|com.dexvm.pitest.gamma|com.dexvm.pitest|"
-        "com.dexvm.pitest|false|true|0|null|null|false|null|com.dexvm.pitest\n";
+        "com.nestvm.pitest.MultiProbe|com.nestvm.pitest.alpha;com.nestvm.pitest.beta|"
+        "com.nestvm.pitest|com.nestvm.pitest:remote|true|true|10|com.nestvm.pitest.PERM|"
+        "com.nestvm.pitest.PERM|true|pval,7,true|com.nestvm.pitest\n"
+        "com.nestvm.pitest.PermsProbe|com.nestvm.pitest.delta|com.nestvm.pitest|com.nestvm.pitest|"
+        "true|false|5|com.nestvm.pitest.R|com.nestvm.pitest.W|false|null|com.nestvm.pitest\n"
+        "com.nestvm.pitest.DefaultsProbe|com.nestvm.pitest.gamma|com.nestvm.pitest|"
+        "com.nestvm.pitest|false|true|0|null|null|false|null|com.nestvm.pitest\n";
     CHECK(obs == kExpected, "attachInfo 全字段断言（fixture provider 读字段）");
   }
 

@@ -8,13 +8,14 @@ import android.text.InputFilter;
 import android.text.TextPaint;
 import android.util.AttributeSet;
 import android.view.View;
+import android.view.MotionEvent;
 
 /**
  * Guest 侧 android.widget.TextView（lib owner）。
  *
  * <p>只维护文本状态；真正的绘制/宿主控件由 UI 桥承接：场景导出把本类节点
  * 作为宿主视图节点下发（合成句柄），宿主侧 createView 物化真实 TextView 后
- * 由 GuestSceneView 把文本推过去。
+ * 由 SceneView 把文本推过去。
  */
 public class TextView extends View {
 
@@ -63,6 +64,9 @@ public class TextView extends View {
     private final TextPaint mTextPaint = new TextPaint();
     /** AOSP 默认 true：行高在 ascent/descent 之外再算 top/bottom 的额外行距。 */
     private boolean mIncludeFontPadding = true;
+    /** AOSP TextView.mSpacingAdd/mSpacingMult（setLineSpacing 的布局度量输入）。 */
+    private float mSpacingAdd = 0f;
+    private float mSpacingMult = 1f;
     /** 最近一次 onMeasure 折行后的行数（TextView.getLineCount/TabLayout 依赖）。 */
     private int mLineCount = 1;
     /** 最近一次 onMeasure 使用的行高（TextView.getLineHeight 依赖）。 */
@@ -599,7 +603,8 @@ public class TextView extends View {
         if (width <= 0) width = Integer.MAX_VALUE / 2;
         CharSequence text = mText == null ? "" : mText;
         return new android.text.StaticLayout(text, mTextPaint, width,
-                android.text.Layout.Alignment.ALIGN_NORMAL, 1.0f, 0f, mIncludeFontPadding);
+                android.text.Layout.Alignment.ALIGN_NORMAL, mSpacingMult, mSpacingAdd,
+                mIncludeFontPadding);
     }
 
     /**
@@ -785,6 +790,39 @@ public class TextView extends View {
     }
 
     public void setLineSpacing(float add, float mult) {
+        if (mSpacingAdd != add || mSpacingMult != mult) {
+            mSpacingAdd = add;
+            mSpacingMult = mult <= 0f ? 1f : mult;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public float getLineSpacingExtra() {
+        return mSpacingAdd;
+    }
+
+    public float getLineSpacingMultiplier() {
+        return mSpacingMult;
+    }
+
+    /**
+     * AOSP TextView.onTouchEvent：滚动/链接移动方法优先消费触摸；
+     * ClickableSpan 由 LinkMovementMethod 在 UP 时按 Layout 坐标命中回调。
+     */
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (event == null) return false;
+        final boolean superResult = super.onTouchEvent(event);
+        if (!mEnabled) return superResult;
+        final int action = event.getActionMasked();
+        boolean handled = false;
+        if (mMovementMethod != null && mText instanceof android.text.Spannable
+                && action != MotionEvent.ACTION_CANCEL) {
+            handled = mMovementMethod.onTouchEvent(
+                    this, (android.text.Spannable) mText, event);
+        }
+        return handled || superResult;
     }
 
     public interface OnEditorActionListener {

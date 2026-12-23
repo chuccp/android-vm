@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_provider_info_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_provider_info_tests"
 FIXTURE_OUT="$CPP/tests/out"
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 
@@ -108,8 +108,8 @@ SOURCES=(
 
 echo "==== compile provider_info_smoke ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
-  -DDEXVM_SESSION_IO \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -DNESTVM_SESSION_IO \
   -I "$CPP" \
   "${SOURCES[@]}" \
   -lz \
@@ -120,9 +120,9 @@ echo "==== run provider_info_smoke (regular) ===="
 
 # 4. ASAN 双过
 echo "==== compile provider_info_smoke (ASAN) ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -fsanitize=address \
-  -DDEXVM_SESSION_IO \
+  -DNESTVM_SESSION_IO \
   -I "$CPP" \
   "${SOURCES[@]}" \
   -lz \

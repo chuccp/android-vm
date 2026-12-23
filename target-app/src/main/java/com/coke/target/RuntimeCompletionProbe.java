@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** Ordered completion probes executed inside the Guest target APK. */
 final class RuntimeCompletionProbe {
-    private static final String TAG = "DexVmCompletionProbe";
+    private static final String TAG = "NestVmCompletionProbe";
 
     interface Check {
         void run() throws Throwable;

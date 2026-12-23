@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_scene_protocol_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_scene_protocol_tests"
 CXX="${CXX:-clang++}"
 
 mkdir -p "$OUT"

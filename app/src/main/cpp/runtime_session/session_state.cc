@@ -2,7 +2,7 @@
 
 #include "runtime_session/app_process_manager.h"
 
-namespace dexvm::session {
+namespace nestvm::session {
 namespace {
 
 SessionState g_session_state;
@@ -32,4 +32,4 @@ bool SessionWakePredicate(void* state) {
          session->reset_ui_requested;
 }
 
-}  // namespace dexvm::session
+}  // namespace nestvm::session

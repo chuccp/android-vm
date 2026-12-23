@@ -14,9 +14,9 @@
 #include <unistd.h>
 #if __has_include(<sys/inotify.h>)
 #include <sys/inotify.h>
-#define DEXVM_HAS_INOTIFY 1
+#define NESTVM_HAS_INOTIFY 1
 #else
-#define DEXVM_HAS_INOTIFY 0
+#define NESTVM_HAS_INOTIFY 0
 #endif
 
 #include <algorithm>
@@ -35,7 +35,7 @@
 
 #include "nativevm/syscall_runtime.h"
 
-namespace dexvm::nativevm::syscall_internal {
+namespace nestvm::nativevm::syscall_internal {
 
 using namespace syscall_numbers;
 
@@ -253,15 +253,15 @@ inline std::string GuestMappingLabel(const GuestRange &range) {
   case GuestMemoryKind::kTls:
     return "[anon:guest-tls]";
   case GuestMemoryKind::kJitMetadata:
-    return "[anon:dexvm-jit]";
+    return "[anon:nestvm-jit]";
   case GuestMemoryKind::kGuard:
     return "[anon:guest-guard]";
   case GuestMemoryKind::kIo:
     return "[anon:guest-io]";
   case GuestMemoryKind::kGeneric:
-    return range.name.empty() ? "[anon:dexvm]" : range.name;
+    return range.name.empty() ? "[anon:nestvm]" : range.name;
   }
-  return "[anon:dexvm]";
+  return "[anon:nestvm]";
 }
 
 inline std::string GuestMapsDocument(const GuestAddressSpace &space,
@@ -335,4 +335,4 @@ inline std::string GuestSelinuxLabel(uint32_t uid) {
          std::to_string(high) + ",c512,c768";
 }
 
-} // namespace dexvm::nativevm::syscall_internal
+} // namespace nestvm::nativevm::syscall_internal

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 enum SqliteOp : int32_t {
   kSqliteOpOpen = 1,
@@ -59,4 +59,4 @@ bool RequestHostSqlite(int32_t op, const std::string& payload,
 // SqliteBridge 关闭所有遗留的 SQLiteDatabase/lane（不等 60s 空闲超时）。
 void ResetHostSqliteSession();
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

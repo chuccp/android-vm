@@ -33,23 +33,6 @@ public class PrimitiveFacadeProbe {
             timers.close();
         }
 
-        CarrierThreadHandle carrier = new CarrierThreadHandle();
-        try {
-            out.append(check(CarrierThreadHandle.hardwareConcurrency() >= 1,
-                    "primitive-carrier-cpu"));
-            boolean rejected = false;
-            try {
-                carrier.start(new Runnable() {
-                    public void run() {
-                    }
-                });
-            } catch (UnsupportedOperationException expected) {
-                rejected = true;
-            }
-            out.append(check(rejected, "primitive-carrier-gmp-guard"));
-        } finally {
-            carrier.close();
-        }
         return out.toString();
     }
 }

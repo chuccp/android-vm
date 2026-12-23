@@ -11,9 +11,9 @@
 #include <string>
 #include <vector>
 
-#include "core/guest_thread_tls.h"
+#include "core/thread_tls.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct ObjHeader;
 struct Frame;
@@ -83,7 +83,7 @@ struct ExecutionContext {
 };
 
 // 诊断栈采样开关：默认关闭，避免每次 guest 方法调用的 sample_depth 原子写
-// 进入正常执行热路径；仅在诊断（debug.dexvm.stacksample=1）时由采样线程置位。
+// 进入正常执行热路径；仅在诊断（debug.nestvm.stacksample=1）时由采样线程置位。
 extern std::atomic<bool> g_guest_stack_sampler_on;
 
 // 当前 OS 线程绑定的执行上下文；非 guest 线程为 nullptr。
@@ -119,4 +119,4 @@ inline void ClearGcRegisters(ExecutionContext* ctx) {
 // 注意：只清表，不释放仍在运行的线程所持有的上下文对象。
 void ResetExecutionContexts(VMState* state = nullptr);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

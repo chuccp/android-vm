@@ -4,7 +4,7 @@
 
 #include "leb128.h"
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 namespace {
 
 // header_item 字段偏移（standard dex，对照 dex_file_structs.h / DEX 规范）。
@@ -445,4 +445,4 @@ bool VerifyDexFile(const uint8_t* data, size_t size, std::string* error) {
   return true;
 }
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

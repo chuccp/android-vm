@@ -12,9 +12,9 @@
 #include <vector>
 
 #include "nativevm/a64_thread_context.h"
-#include "nativevm/guest_address_space.h"
+#include "nativevm/vm_address_space.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 void SetDiagThrowPc(uint64_t pc);
 int DiagTlsHeldMutexCount();
@@ -386,4 +386,4 @@ private:
   uint32_t injected_instruction_ = 0;
 };
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

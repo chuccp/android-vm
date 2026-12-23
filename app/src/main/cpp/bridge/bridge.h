@@ -12,12 +12,12 @@
 
 #include "render_contract/render_output.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VMState;
 struct VObject;
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 class UIBridge;
 
@@ -36,16 +36,6 @@ using render::SetGlobalDrawSink;
 // 矩阵进协议流）----
 // Canvas 构造自动挂全局 sink（GetDrawSink）；未登记（自绘轨）= 零行为变化。
 // 实现体在 bridge/ui_bridge_protocol.cc（协议流收集）。
-// ---- 缝B 导出器钩子（View 树快照/patch 导出）----
-// 由 bridge/ui_bridge_protocol.cc 注册（app / ui_bridge 测试）；未注册时
-// 自绘轨零行为变化。导出器内部完成 diff/序列化并 ui->PresentViewTree。
-using ViewTreeExporterFn = bool (*)(dexvm::runtime::VMState* state,
-                                    dexvm::runtime::VObject* content_view,
-                                    int32_t width, int32_t height,
-                                    render::RenderOutput* output);
-void SetViewTreeExporter(ViewTreeExporterFn fn);
-ViewTreeExporterFn GetViewTreeExporter();
-
 class UIBridge : public render::RenderOutput {
  public:
   // 置位条件位（OR 语义）；条件集齐时打 "mark first guest frame" 标记（只标一次）。
@@ -64,21 +54,16 @@ class UIBridge : public render::RenderOutput {
   bool PresentViewTree(std::vector<uint8_t> envelope) override;
 
   const std::vector<uint8_t>& last_view_tree() const { return last_view_tree_; }
-  // 首个全量快照（便于消费端/考卷断言取完整树；patch 流以它为基线）
-  const std::vector<uint8_t>& first_full_tree() const { return first_full_tree_; }
   int32_t view_tree_present_count() const { return view_tree_present_count_; }
 
  private:
   uint32_t conditions_ = 0;
   bool first_frame_marked_ = false;
   std::vector<uint8_t> last_view_tree_;
-  std::vector<uint8_t> first_full_tree_;
   int32_t view_tree_present_count_ = 0;
 };
 
 // 全局留存面（JNI/宿主物化器取走；PresentViewTree 成功时更新）。
-const std::vector<uint8_t>* LastPresentedViewTree();
 std::vector<uint8_t> CopyLastPresentedViewTree();
-void ClearLastPresentedViewTree();
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

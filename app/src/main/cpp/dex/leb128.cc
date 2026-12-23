@@ -1,6 +1,6 @@
 #include "leb128.h"
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 
 bool ReadUleb128(const uint8_t** p, const uint8_t* end, uint32_t* out) {
   const uint8_t* ptr = *p;
@@ -94,4 +94,4 @@ size_t Sleb128Size(int32_t value) {
   return size;
 }
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

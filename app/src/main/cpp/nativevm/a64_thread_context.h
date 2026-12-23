@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 struct A64JitBlockMeta;
 
@@ -21,4 +21,4 @@ struct A64ThreadContext {
   const A64JitBlockMeta* active_jit_meta = nullptr;
 };
 
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

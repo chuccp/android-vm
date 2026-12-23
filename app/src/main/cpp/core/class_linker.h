@@ -16,7 +16,7 @@
 #include "runtime_lib/shared_mutex.h"
 #include "classpath/loader_registry.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct VMState;
 
@@ -226,4 +226,4 @@ class ClassLinker {
   BridgeMethodRefresher bridge_method_refresher_ = nullptr;
 };
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

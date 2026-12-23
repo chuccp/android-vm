@@ -1,11 +1,11 @@
 #include "nativevm/syscall_runtime.h"
-#include "nativevm/guest_signal.h"
+#include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
 
 #include <fcntl.h>
 #include <poll.h>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 namespace {
@@ -552,4 +552,4 @@ GuestSyscallResult GuestSyscallDispatcher::Shutdown(uint64_t guest_fd,
   return ::shutdown(host_fd, how) == 0 ? GuestSyscallResult::Ok()
                                        : GuestSyscallResult::Error(errno);
 }
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

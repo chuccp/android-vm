@@ -17,7 +17,7 @@
 #include <string>
 
 #include "nativevm/syscall_runtime.h"
-#include "nativevm/guest_signal.h"
+#include "nativevm/vm_signal.h"
 
 namespace {
 
@@ -30,7 +30,7 @@ bool Check(bool condition, const std::string& message) {
   return true;
 }
 
-uint64_t WriteString(dexvm::nativevm::GuestAddressSpace& memory,
+uint64_t WriteString(nestvm::nativevm::GuestAddressSpace& memory,
                      const std::string& value) {
   const uint64_t address = reinterpret_cast<uint64_t>(memory.Reserve(
       value.size() + 1, PROT_READ | PROT_WRITE, "syscall-string", nullptr));
@@ -43,7 +43,7 @@ uint64_t WriteString(dexvm::nativevm::GuestAddressSpace& memory,
 }  // namespace
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   GuestAddressSpace memory;
   std::string error;
   void* scratch =
@@ -126,8 +126,8 @@ int main() {
                     set_resgid_other.error == EPERM,
                 "Guest getpid/getppid/getuid return VM process identity");
 
-  char data_root_template[] = "/tmp/dexvm-syscall-root-XXXXXX";
-  char outside_root_template[] = "/tmp/dexvm-syscall-outside-XXXXXX";
+  char data_root_template[] = "/tmp/nestvm-syscall-root-XXXXXX";
+  char outside_root_template[] = "/tmp/nestvm-syscall-outside-XXXXXX";
   char* data_root_path = ::mkdtemp(data_root_template);
   char* outside_root_path = ::mkdtemp(outside_root_template);
   if (data_root_path == nullptr || outside_root_path == nullptr) return 1;
@@ -139,8 +139,8 @@ int main() {
       ::open((outside_root + "/secret.txt").c_str(),
              O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (outside_file >= 0) ::close(outside_file);
-  syscalls.SetPathMapping("com.dexvm.test", data_root);
-  char path_template[] = "/tmp/dexvm-syscall-XXXXXX";
+  syscalls.SetPathMapping("com.nestvm.test", data_root);
+  char path_template[] = "/tmp/nestvm-syscall-XXXXXX";
   const int seed_fd = ::mkstemp(path_template);
   if (seed_fd < 0) return 1;
   ::close(seed_fd);
@@ -161,7 +161,7 @@ int main() {
   GuestSyscallResult previous_umask = syscalls.Dispatch(
       syscall_numbers::kUmask, {0027, 0, 0, 0, 0, 0}, cpu, main_thread);
   const uint64_t umask_file_path =
-      WriteString(memory, "/data/data/com.dexvm.test/umask-file.txt");
+      WriteString(memory, "/data/data/com.nestvm.test/umask-file.txt");
   GuestSyscallResult umask_file = syscalls.Dispatch(
       syscall_numbers::kOpenAt,
       {kAtFdcwd, umask_file_path, 2 | 0100 | 01000, 0666, 0, 0}, cpu,
@@ -171,7 +171,7 @@ int main() {
                       {umask_file.value, 0, 0, 0, 0, 0}, cpu, main_thread);
   }
   const uint64_t umask_directory_path =
-      WriteString(memory, "/data/data/com.dexvm.test/umask-directory");
+      WriteString(memory, "/data/data/com.nestvm.test/umask-directory");
   GuestSyscallResult umask_directory = syscalls.Dispatch(
       syscall_numbers::kMkdirAt,
       {kAtFdcwd, umask_directory_path, 0777, 0, 0, 0}, cpu, main_thread);
@@ -240,9 +240,9 @@ int main() {
                 "Guest /proc/self/smaps includes per-range size fields");
   pass &= Check(mountinfo.first.error == 0 &&
                     mountinfo.second.find(
-                        "/data/user/0/com.dexvm.test") != std::string::npos &&
+                        "/data/user/0/com.nestvm.test") != std::string::npos &&
                     mountinfo.second.find(
-                        "/storage/emulated/0/Android/data/com.dexvm.test") !=
+                        "/storage/emulated/0/Android/data/com.nestvm.test") !=
                         std::string::npos &&
                     mountinfo.second.find(data_root) == std::string::npos,
                 "Guest /proc/self/mountinfo exposes virtual mounts only");
@@ -324,7 +324,7 @@ int main() {
                         std::string::npos &&
                     proc_mounts.first.error == 0 &&
                     proc_mounts.second.find(
-                        "/data/user/0/com.dexvm.test") != std::string::npos &&
+                        "/data/user/0/com.nestvm.test") != std::string::npos &&
                     proc_mounts.second.find(data_root) == std::string::npos,
                 "Guest procfs projects statm, limits and mounts");
   const auto selinux =
@@ -346,14 +346,14 @@ int main() {
                 "Guest procfs identity files project SELinux/cgroup state");
 
   const uint64_t system_escape =
-      WriteString(memory, "/system/dexvm-policy-write");
+      WriteString(memory, "/system/nestvm-policy-write");
   GuestSyscallResult read_only_mkdir = syscalls.Dispatch(
       syscall_numbers::kMkdirAt,
       {kAtFdcwd, system_escape, 0700, 0, 0, 0}, cpu, main_thread);
   GuestSyscallResult unknown_open =
-      open_guest("/etc/dexvm-policy", kAtFdcwd, O_RDONLY);
+      open_guest("/etc/nestvm-policy", kAtFdcwd, O_RDONLY);
   const uint64_t traversal_path = WriteString(
-      memory, "/data/data/com.dexvm.test/../../dexvm-policy");
+      memory, "/data/data/com.nestvm.test/../../nestvm-policy");
   GuestSyscallResult traversal_open = syscalls.Dispatch(
       syscall_numbers::kOpenAt,
       {kAtFdcwd, traversal_path, O_RDONLY, 0, 0, 0}, cpu, main_thread);
@@ -365,7 +365,7 @@ int main() {
   const std::string escape_link = data_root + "/escape";
   if (::symlink(outside_root.c_str(), escape_link.c_str()) != 0) return 1;
   GuestSyscallResult symlink_escape =
-      open_guest("/data/data/com.dexvm.test/escape/secret.txt", kAtFdcwd,
+      open_guest("/data/data/com.nestvm.test/escape/secret.txt", kAtFdcwd,
                  O_RDONLY);
   pass &= Check(symlink_escape.error == EACCES,
                 "Guest VFS rejects symlink escapes from the data root");
@@ -375,7 +375,7 @@ int main() {
   constexpr int kGuestODirectory = 040000;
   constexpr int kGuestONofollow = 0400000;
   GuestSyscallResult directory_fd =
-      open_guest("/data/data/com.dexvm.test/directory", kAtFdcwd,
+      open_guest("/data/data/com.nestvm.test/directory", kAtFdcwd,
                  kGuestODirectory);
   if (directory_fd.error == 0) {
     const uint64_t child_path = WriteString(memory, "child.txt");
@@ -728,7 +728,7 @@ int main() {
   }
   pass &= Check(opened_stat.error == 0 && read_stat.error == 0 &&
                     stat_text.rfind(
-                        "10001 (com.dexvm.test) S 10000 10002 10003 ",
+                        "10001 (com.nestvm.test) S 10000 10002 10003 ",
                         0) == 0,
                 "Guest /proc/<VM PID>/stat exposes PID/PPID/PGID/SID");
 
@@ -1102,7 +1102,7 @@ int main() {
                 "Guest MAP_SHARED mmap/msync writes back through the FD");
 
   const uint64_t vector_io_path =
-      WriteString(memory, "/data/data/com.dexvm.test/vector-io.bin");
+      WriteString(memory, "/data/data/com.nestvm.test/vector-io.bin");
   GuestSyscallResult vector_io_file = syscalls.Dispatch(
       syscall_numbers::kOpenAt,
       {kAtFdcwd, vector_io_path,
@@ -1220,13 +1220,13 @@ int main() {
         syscall_numbers::kFaccessAt2,
         {kAtFdcwd, vector_io_path, F_OK, 0x8000, 0, 0}, cpu, main_thread);
     GuestSyscallResult copy_input =
-        open_guest("/data/data/com.dexvm.test/vector-io.bin", kAtFdcwd,
+        open_guest("/data/data/com.nestvm.test/vector-io.bin", kAtFdcwd,
                    O_RDONLY);
     GuestSyscallResult copy_output = syscalls.Dispatch(
         syscall_numbers::kOpenAt,
         {kAtFdcwd,
          WriteString(memory,
-                     "/data/data/com.dexvm.test/copy-file-range.bin"),
+                     "/data/data/com.nestvm.test/copy-file-range.bin"),
          static_cast<uint64_t>(kGuestReadWrite | kGuestOCreate |
                                kGuestOTruncate),
          0600, 0, 0},
@@ -1266,7 +1266,7 @@ int main() {
                         {copy_output.value, 0, 0, 0, 0, 0}, cpu,
                         main_thread);
     }
-    fallocate_file = open_guest("/data/data/com.dexvm.test/fallocate.bin",
+    fallocate_file = open_guest("/data/data/com.nestvm.test/fallocate.bin",
                                 kAtFdcwd,
                                 kGuestReadWrite | kGuestOCreate |
                                     kGuestOTruncate);
@@ -1298,13 +1298,13 @@ int main() {
         {UINT32_MAX, 0, 0, 4096, 0, 0}, cpu, main_thread);
 
     GuestSyscallResult sendfile_input =
-        open_guest("/data/data/com.dexvm.test/vector-io.bin", kAtFdcwd,
+        open_guest("/data/data/com.nestvm.test/vector-io.bin", kAtFdcwd,
                    O_RDONLY);
     GuestSyscallResult sendfile_output = syscalls.Dispatch(
         syscall_numbers::kOpenAt,
         {kAtFdcwd,
          WriteString(memory,
-                     "/data/data/com.dexvm.test/sendfile-direct.bin"),
+                     "/data/data/com.nestvm.test/sendfile-direct.bin"),
          static_cast<uint64_t>(kGuestReadWrite | kGuestOCreate |
                                kGuestOTruncate),
          0600, 0, 0},
@@ -1611,7 +1611,7 @@ int main() {
   GuestSyscallResult ashmem_open = syscalls.Dispatch(
       syscall_numbers::kOpenAt,
       {kAtFdcwd, ashmem_path, O_RDWR, 0, 0, 0}, cpu, main_thread);
-  const uint64_t ashmem_name = WriteString(memory, "dexvm-test-ashmem");
+  const uint64_t ashmem_name = WriteString(memory, "nestvm-test-ashmem");
   constexpr uint64_t kAshMemSetName = 0x40107701;
   constexpr uint64_t kAshMemGetName = 0x80107702;
   constexpr uint64_t kAshMemSetSize = 0x40087703;
@@ -1683,7 +1683,7 @@ int main() {
       ashmem_get_size.value != 32768 || ashmem_set_prot.error != 0 ||
       ashmem_get_prot.value != PROT_READ || ashmem_file_id.error != 0 ||
       ashmem_mapping.error != 0 || ashmem_remapping.error != 0 ||
-      std::string(ashmem_name_text) != "dexvm-test-ashmem" ||
+      std::string(ashmem_name_text) != "nestvm-test-ashmem" ||
       std::string(ashmem_text) != "ash") {
     std::cerr << "ashmem open=" << ashmem_open.error
               << " setName=" << ashmem_set_name.error
@@ -1700,7 +1700,7 @@ int main() {
   }
   pass &= Check(ashmem_open.error == 0 && ashmem_set_name.error == 0 &&
                     ashmem_get_name.error == 0 &&
-                    std::string(ashmem_name_text) == "dexvm-test-ashmem" &&
+                    std::string(ashmem_name_text) == "nestvm-test-ashmem" &&
                     ashmem_set_size.error == 0 &&
                     ashmem_get_size.value == 32768 &&
                     ashmem_set_prot.error == 0 &&
@@ -1823,7 +1823,7 @@ int main() {
                         (POLLIN | POLLOUT),
                 "Guest poll/epoll report virtual fd readiness counts");
 
-  const uint64_t memfd_name = WriteString(memory, "dexvm-memfd-test");
+  const uint64_t memfd_name = WriteString(memory, "nestvm-memfd-test");
   GuestSyscallResult memfd =
       syscalls.Dispatch(syscall_numbers::kMemfdCreate,
                         {memfd_name, 3, 0, 0, 0, 0}, cpu, main_thread);
@@ -1895,7 +1895,7 @@ int main() {
   pass &= Check(memfd.error == 0 && memfd_cloexec.value == 1 &&
                     memfd_link.error == 0 &&
                     std::string(memfd_link_text) ==
-                        "/memfd:dexvm-memfd-test (deleted)" &&
+                        "/memfd:nestvm-memfd-test (deleted)" &&
                     memfd_truncate.error == 0 && memfd_mapping.error == 0 &&
                     memfd_remapping.error == 0 &&
                     std::string(memfd_text) == "mfd" &&

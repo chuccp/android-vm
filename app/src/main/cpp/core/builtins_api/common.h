@@ -12,9 +12,9 @@
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "core/vm_types.h"
-#include "model/object_access.h"
+#include "core/object_access.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 
 
@@ -54,4 +54,4 @@ Value FieldSetTyped(VMState& state, VObject* self, const Value* args, size_t n, 
 
 
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -29,7 +29,7 @@ final class RuntimeVfsProbe {
             }
         });
         RuntimeCompletionProbe.check("vfs.host_private_denied", () -> {
-            if (new File("/data/data/com.dexvm.host").exists()) {
+            if (new File("/data/data/com.nestvm.host").exists()) {
                 throw new AssertionError("host private directory visible to Guest");
             }
         });

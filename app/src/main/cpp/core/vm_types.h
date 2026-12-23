@@ -10,7 +10,7 @@
 
 #include "dex/dex_file.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct VClass;
 struct VMethod;
@@ -206,4 +206,4 @@ struct VClass : ObjHeader {
   uint64_t vclass_magic = kMagic;
 };
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

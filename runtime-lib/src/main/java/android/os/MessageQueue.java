@@ -66,7 +66,7 @@ public final class MessageQueue {
 
     private synchronized int postSyncBarrier(long when) {
         final int token = mNextBarrierToken++;
-        android.util.Log.d("DexVmBarrier", "post thread=" + Thread.currentThread().getName()
+        android.util.Log.d("NestVmBarrier", "post thread=" + Thread.currentThread().getName()
                 + " when=" + when + " token=" + token + " q=" + System.identityHashCode(this)
                 + " uptime=" + VmLooper.uptimeMillis());
         final Message msg = Message.obtain();
@@ -101,7 +101,7 @@ public final class MessageQueue {
             prev = current;
             current = current.next;
         }
-        android.util.Log.d("DexVmBarrier", "remove thread=" + Thread.currentThread().getName()
+        android.util.Log.d("NestVmBarrier", "remove thread=" + Thread.currentThread().getName()
                 + " token=" + token + " found=" + (current != null)
                 + " q=" + System.identityHashCode(this));
         if (current == null) {
@@ -195,7 +195,7 @@ public final class MessageQueue {
                         wait();
                     } else if (head.target == null) {
                         // 同步屏障阻挡：等待 removeSyncBarrier 或新消息入队唤醒。
-                        android.util.Log.d("DexVmBarrier", "blocked thread=" + Thread.currentThread().getName()
+                        android.util.Log.d("NestVmBarrier", "blocked thread=" + Thread.currentThread().getName()
                                 + " q=" + System.identityHashCode(this) + " barrierToken=" + head.arg1);
                         wait();
                     } else {

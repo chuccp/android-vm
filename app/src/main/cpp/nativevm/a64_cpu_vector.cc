@@ -27,10 +27,10 @@
 #include <android/log.h>
 #endif
 
-#include "nativevm/guest_native_types.h"
+#include "nativevm/native_types.h"
 
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace a64_internal;
 
 bool A64Cpu::ExecuteVectorPairwise(uint32_t instruction, uint64_t current_pc,
@@ -585,4 +585,4 @@ bool A64Cpu::ExecuteVectorLongMultiply(uint32_t instruction,
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

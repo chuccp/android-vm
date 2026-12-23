@@ -3,7 +3,7 @@
 
 输入：
   - app/src/main/cpp/core/builtin_classes.def（内建类清单）
-  - runtime-libs/src/main/java（lib 源）
+  - runtime-lib/src/main/java（lib 源）
   - /tmp/vm_api.txt（tests/core/api_dump.cc：内建类方法面 + N/C 实现标记）
 
 输出两类问题：
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEF = ROOT / "app/src/main/cpp/core/builtin_classes.def"
-LIB_SRC = ROOT / "runtime-libs/src/main/java"
+LIB_SRC = ROOT / "runtime-lib/src/main/java"
 VM_API = Path("/tmp/vm_api.txt")
 
 # VM 布局/mirror 类：即使当前无 intrinsic，也必须内建（实例字段由 VM 消费）。
@@ -35,7 +35,7 @@ MIRROR_KEEP = {
 }
 
 def parse_def():
-    pat = re.compile(r'^DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)')
+    pat = re.compile(r'^NESTVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)')
     out = []
     for line in DEF.read_text().splitlines():
         m = pat.match(line.strip())

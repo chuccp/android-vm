@@ -43,10 +43,10 @@
 #include <sys/auxv.h>
 #endif
 
-#include "nativevm/guest_native_types.h"
+#include "nativevm/native_types.h"
 
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace a64_internal;
 namespace {
 
@@ -276,7 +276,7 @@ void ForwardUnhandledJitFault(int signal_number, siginfo_t* info,
                               void* raw_context) {
   TraceJitFaultSignal("ForwardUnhandledJitFault", signal_number, 0);
   if (signal_number == SIGILL) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                         "sig=ILL unhandled forwarding");
   }
   for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
@@ -321,7 +321,7 @@ bool TryRecoverJitFault(int signal_number, siginfo_t* info, void* raw_context,
     host_x29 = static_cast<uint64_t>(context->uc_mcontext.regs[29]);
     host_lr = static_cast<uint64_t>(context->uc_mcontext.regs[30]);
 #endif
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                         "forward-range sig=%d pc=0x%llx begin=0x%llx end=0x%llx scope=%p frame=0x%llx guest_sp_entry=0x%llx sp=0x%llx x18=0x%llx x29=0x%llx lr=0x%llx meta=%p",
                         signal_number, (unsigned long long)host_pc,
                         (unsigned long long)code_begin, (unsigned long long)code_end,
@@ -343,7 +343,7 @@ bool TryRecoverJitFault(int signal_number, siginfo_t* info, void* raw_context,
   } else {
     scope->guest_pc = ResolveJitGuestPc(*scope, host_pc, &guest_instruction);
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                       "sig=%d guest_pc=0x%llx insn=0x%08x host_pc=0x%llx",
                       signal_number, (unsigned long long)scope->guest_pc,
                       guest_instruction, (unsigned long long)host_pc);
@@ -383,13 +383,13 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
     TraceJitFaultSignal("HandleJitFault scope", signal_number,
                         reinterpret_cast<uint64_t>(scope));
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                       "enter sig=%d scope=%p addr=%p", signal_number,
                       (void*)scope,
                       info != nullptr ? info->si_addr : nullptr);
   if (signal_number == SIGILL) {
     auto* c = static_cast<ucontext_t*>(raw_context);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                         "sig=ILL scope=%p host_pc=0x%llx", (void*)scope,
                         (unsigned long long)JitHostPc(c));
   }
@@ -405,7 +405,7 @@ void HandleJitFault(int signal_number, siginfo_t* info, void* raw_context) {
       f_sp = static_cast<uint64_t>(fc->uc_mcontext.sp);
 #endif
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                         "forward-early sig=%d scope=%p pc=0x%llx lr=0x%llx sp=0x%llx x29=0x%llx x0=0x%llx addr=%p",
                         signal_number, (void*)scope,
                         (unsigned long long)f_pc, (unsigned long long)f_lr,
@@ -555,7 +555,7 @@ void EnsureJitFaultHandlers() {
   static std::once_flag once;
   std::call_once(once, [] {
     g_jit_fault_trace_fd = ::open(
-        "/data/user/0/com.dexvm.host/files/jit-fault.log",
+        "/data/user/0/com.nestvm.host/files/jit-fault.log",
         O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     TraceJitFaultText("== install begin ==\n");
     struct sigaction action = {};
@@ -574,7 +574,7 @@ void EnsureJitFaultHandlers() {
             dlsym(chain, "AddSpecialSignalHandlerFn"));
       }
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                         "sigchain AddSpecialSignalHandlerFn=%p",
                         reinterpret_cast<void*>(add_special));
     for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
@@ -584,7 +584,7 @@ void EnsureJitFaultHandlers() {
       struct sigaction verify = {};
       sigaction(signal_number, nullptr, &verify);
       __android_log_print(
-          ANDROID_LOG_INFO, "DexVmJitFault",
+          ANDROID_LOG_INFO, "NestVmJitFault",
           "install sig=%d rc=%d prev=%p verify=%p ours=%d",
           signal_number, rc,
           reinterpret_cast<void*>(previous_jit_fault_actions[index].sa_sigaction),
@@ -596,7 +596,7 @@ void EnsureJitFaultHandlers() {
         sigemptyset(&sa.sc_mask);
         sa.sc_flags = 0;
         add_special(signal_number, &sa);
-        __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                             "sigchain add sig=%d handler=%p", signal_number,
                             reinterpret_cast<void*>(JitSigchainHandler));
       }
@@ -1485,7 +1485,7 @@ bool A64Cpu::GrowDualMappedChunk(size_t size, uint8_t** code,
       std::max<size_t>(8 * 1024 * 1024,
                        ((size + page_size - 1) / page_size) * page_size);
   const int fd = static_cast<int>(
-      ::syscall(SYS_memfd_create, "dexvm-jit", 1 /* MFD_CLOEXEC */));
+      ::syscall(SYS_memfd_create, "nestvm-jit", 1 /* MFD_CLOEXEC */));
   if (fd < 0) return false;
   if (::ftruncate(fd, static_cast<off_t>(chunk_size)) != 0) {
     ::close(fd);
@@ -1525,7 +1525,7 @@ void A64Cpu::PrivatizeJitCodeAfterForkChild() {
   for (JitCodeChunk& chunk : native_code_chunks_) {
     if (chunk.rw == nullptr || chunk.rx == nullptr || chunk.size == 0) continue;
     const int fd = static_cast<int>(
-        ::syscall(SYS_memfd_create, "dexvm-jit", 1 /* MFD_CLOEXEC */));
+        ::syscall(SYS_memfd_create, "nestvm-jit", 1 /* MFD_CLOEXEC */));
     if (fd < 0) continue;
     if (::ftruncate(fd, static_cast<off_t>(chunk.size)) != 0) {
       ::close(fd);
@@ -2337,7 +2337,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       uintptr_t ob_b = reinterpret_cast<uintptr_t>(ob.code);
       uintptr_t ob_e = ob_b + ob.code_size;
       if (nb < ob_e && ob_b < ne) {
-        __android_log_print(ANDROID_LOG_ERROR, "DexVmJit",
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmJit",
             "LIVE-OVERLAP tid=%d new_pc=%llx new=[%llx,%llx) new_cs=%zx old_pc=%llx old=[%llx,%llx) old_cs=%zx chunks=%zu",
             gettid(), (unsigned long long)guest_pc,
             (unsigned long long)nb, (unsigned long long)ne, code_size,
@@ -2443,15 +2443,15 @@ thread_local bool g_block_trace_on = false;
 thread_local uint64_t g_block_trace[4096];
 thread_local size_t g_block_trace_count = 0;
 }
-extern "C" void DexVmBlockTraceBegin() {
+extern "C" void NestVmBlockTraceBegin() {
   g_block_trace_on = true;
   g_block_trace_count = 0;
 }
-extern "C" void DexVmBlockTraceEnd() {
+extern "C" void NestVmBlockTraceEnd() {
   g_block_trace_on = false;
   g_block_trace_count = 0;
 }
-extern "C" void DexVmBlockTraceDump() {
+extern "C" void NestVmBlockTraceDump() {
   g_block_trace_on = false;
 #if defined(__ANDROID__)
   char line[512];
@@ -2467,12 +2467,12 @@ extern "C" void DexVmBlockTraceDump() {
       if (n > 0) at += static_cast<size_t>(n);
       if (at + 40 >= sizeof(line)) break;
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmBlk", "%s", line);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmBlk", "%s", line);
   }
 #endif
   g_block_trace_count = 0;
 }
-inline void DexVmBlockTraceRecord(uint64_t pc) {
+inline void NestVmBlockTraceRecord(uint64_t pc) {
   if (!g_block_trace_on) return;
   g_block_trace[g_block_trace_count % 2048] = pc;
   ++g_block_trace_count;
@@ -2501,11 +2501,11 @@ bool WatchOffset(uint64_t off, uint64_t* out) {
   }
 }
 }
-extern "C" void DexVmWatchSetBase(uint64_t base) {
+extern "C" void NestVmWatchSetBase(uint64_t base) {
   g_watch_base.store(base, std::memory_order_relaxed);
   g_watch_seq.store(0, std::memory_order_relaxed);
 }
-extern "C" void DexVmWatchBlockDump(uint64_t pc, const A64ThreadContext& ctx) {
+extern "C" void NestVmWatchBlockDump(uint64_t pc, const A64ThreadContext& ctx) {
   uint64_t base = g_watch_base.load(std::memory_order_relaxed);
   if (base == 0 || pc < base) return;
   uint64_t off = 0;
@@ -2527,7 +2527,7 @@ extern "C" void DexVmWatchBlockDump(uint64_t pc, const A64ThreadContext& ctx) {
   uint32_t seq = g_watch_seq.fetch_add(1, std::memory_order_relaxed);
   if (seq > 30000) return;
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmWatch",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmWatch",
                       "tid=%d off=%llx x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx x19=%llx x23=%llx x30=%llx",
                       (int)syscall(SYS_gettid),
                       (unsigned long long)off,
@@ -2658,8 +2658,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     size_t total_ops = 0;
     constexpr size_t kMaxChainedBlocks = 128;
     for (size_t chained = 0;; ++chained) {
-      DexVmBlockTraceRecord(current_block->meta.block_pc);
-      DexVmWatchBlockDump(current_block->meta.block_pc, context_);
+      NestVmBlockTraceRecord(current_block->meta.block_pc);
+      NestVmWatchBlockDump(current_block->meta.block_pc, context_);
       make_entry(current_block)(&context_);
       total_ops += current_block->native_instruction_count;
       ++pending_jit_execs_;
@@ -2755,13 +2755,13 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
 // 供宿主诊断护栏（device_exam 的 CrashGuard）转交：护栏会整进程替换 SIGSEGV 等
 // 处理器，若不把 JIT 故障交回 nativevm，guest 原生故障（空指针调用等）会被升级成
 // 宿主进程崩溃。返回 1 = 已接管（成功路径 siglongjmp 不返回）；0 = 不在 JIT 作用域内。
-extern "C" int DexVmTryHandleJitFault(int signal_number, siginfo_t* info,
+extern "C" int NestVmTryHandleJitFault(int signal_number, siginfo_t* info,
                                       void* raw_context) {
 #if defined(__aarch64__)
   JitFaultScope* scope = current_jit_fault_scope;
   TraceJitFaultSignal("guard-delegate scope", signal_number,
                       reinterpret_cast<uint64_t>(scope));
-  __android_log_print(ANDROID_LOG_INFO, "DexVmJitFault",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmJitFault",
                       "guard-delegate sig=%d scope=%p", signal_number,
                       (void*)scope);
   if (scope == nullptr || scope->faulted != 0) return 0;
@@ -2780,13 +2780,13 @@ extern "C" int DexVmTryHandleJitFault(int signal_number, siginfo_t* info,
 // 供 guest 宿主线程入口安装备用信号栈：处理器带 SA_ONSTACK，没有备用栈的线程在
 // 宿主栈耗尽时根本跑不起来处理器，同步故障会直接以默认动作结束进程（既没有
 // "Fatal signal" 也没有 tombstone）。只在跑过 JIT 块的线程上装是不够的。
-extern "C" void DexVmEnsureThreadSignalStack() {
+extern "C" void NestVmEnsureThreadSignalStack() {
 #if defined(__aarch64__)
   EnsureThreadSignalStack();
 #endif
 }
 
-extern "C" int DexVmOwnsSignalHandler(int signal_number) {
+extern "C" int NestVmOwnsSignalHandler(int signal_number) {
 #if defined(__aarch64__)
   struct sigaction current = {};
   if (sigaction(signal_number, nullptr, &current) != 0) return 0;
@@ -2798,7 +2798,7 @@ extern "C" int DexVmOwnsSignalHandler(int signal_number) {
 }
 
 // 供宿主诊断护栏写同一份异步信号安全轨迹（__android_log_print 在处理器里不可靠）。
-extern "C" void DexVmJitFaultTrace(const char* text) {
+extern "C" void NestVmJitFaultTrace(const char* text) {
 #if defined(__aarch64__)
   TraceJitFaultText(text);
 #else
@@ -2806,7 +2806,7 @@ extern "C" void DexVmJitFaultTrace(const char* text) {
 #endif
 }
 
-extern "C" uint64_t DexVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_insn) {
+extern "C" uint64_t NestVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_insn) {
 #if defined(__aarch64__)
   JitFaultScope* scope = current_jit_fault_scope;
   if (scope == nullptr || scope->cpu == nullptr) return 0;
@@ -2831,4 +2831,4 @@ extern "C" uint64_t DexVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_i
 #endif
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

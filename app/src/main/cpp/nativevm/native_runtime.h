@@ -15,14 +15,14 @@
 
 #include "nativevm/a64_cpu.h"
 #include "nativevm/elf_image.h"
-#include "nativevm/guest_address_space.h"
-#include "nativevm/guest_heap_allocator.h"
-#include "nativevm/guest_native_types.h"
-#include "nativevm/guest_signal.h"
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_address_space.h"
+#include "nativevm/vm_heap_allocator.h"
+#include "nativevm/native_types.h"
+#include "nativevm/vm_signal.h"
+#include "nativevm/vm_thread.h"
 #include "nativevm/syscall_runtime.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 struct NativeLoadResult {
   bool ok = false;
@@ -289,4 +289,4 @@ private:
   uint64_t dl_error_ = 0;
 };
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

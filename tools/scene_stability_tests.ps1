@@ -1,6 +1,6 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Package = "com.coke.target",
     [int]$Sessions = 20
 )
@@ -11,6 +11,9 @@ param(
 # previously showed up as intermittent native heap corruption. The host process
 # must stay identical and no new tombstone may appear.
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
@@ -35,7 +38,7 @@ function Mcp([string]$Name, [hashtable]$Arguments = @{}) {
 }
 
 function HostPid {
-    return ((& $adb -s $Serial shell pidof com.dexvm.host 2>$null) -join "").Trim()
+    return ((& $adb -s $Serial shell pidof com.nestvm.host 2>$null) -join "").Trim()
 }
 
 function Tombstones {

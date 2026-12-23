@@ -266,10 +266,10 @@ static jint JNICALL FixtureSyscall(JNIEnv*, jclass) {
     return -3;
   }
 
-  const char* shared_path = "/tmp/dexvm-shared-mmap.tmp";
-  if (access("/data/user/0/com.dexvm.host/cache", F_OK) == 0) {
+  const char* shared_path = "/tmp/nestvm-shared-mmap.tmp";
+  if (access("/data/user/0/com.nestvm.host/cache", F_OK) == 0) {
     shared_path =
-        "/data/user/0/com.dexvm.host/cache/dexvm-shared-mmap.tmp";
+        "/data/user/0/com.nestvm.host/cache/nestvm-shared-mmap.tmp";
   }
   const int shared_fd = open(shared_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
   if (shared_fd < 0) return -9;

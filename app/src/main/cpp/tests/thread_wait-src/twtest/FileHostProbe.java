@@ -11,7 +11,7 @@ public final class FileHostProbe {
     public static String run() {
         StringBuilder out = new StringBuilder();
         File runtime = new File(
-                "/data/local/tmp/dexvm-thread-hostless/runtime-lib-debug.apk");
+                "/data/local/tmp/nestvm-thread-hostless/runtime-lib-debug.apk");
         out.append(check(runtime.isFile(), "file-host-is-file"));
         out.append(check(runtime.exists(), "file-host-exists"));
         out.append(check(runtime.length() > 0L, "file-host-length"));

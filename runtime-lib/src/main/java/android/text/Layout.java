@@ -6,12 +6,11 @@ import android.graphics.Path;
 import android.graphics.Rect;
 
 /**
- * 文本布局基类（AOSP android.text.Layout 公开面；§31.7 C 档 lib——复杂类禁
- * native，行折断纯 Java + Paint 测量缝）。
+ * 文本布局基类（AOSP android.text.Layout 公开面）。
  *
- * <p>行模型（render 管线网格口径，docs 10 章 19.4）：行 i 占 y∈[i·10s,(i+1)·10s)，
- * baseline = i·10s+8s；行折断 = 贪心按字符格 8s×8s 折（'\n' 强制断行）。
- * draw(Canvas) 逐行 canvas.drawText，y 取 getLineBaseline(line)（AOSP baseline 语义）。
+ * <p>行折断与度量走 Paint.measureText / getFontMetricsInt（宿主字体栈），
+ * 与真实 TextView 的排版、命中映射（LinkMovementMethod 坐标→偏移）保持同口径；
+ * 字体栈不可用时 Paint 自身会回落网格近似。
  */
 public class Layout {
 
@@ -37,12 +36,14 @@ public class Layout {
     final TextUtils$TruncateAt mEllipsize;
     final int mEllipsizedWidth;
 
-    // 行折断结果（贪心；构造时算好）
+    // 行折断结果（构造时算好）
     final int mLineCount;
-    final int[] mLineStarts;   // 行起点（含），长度 = lineCount+1（末位 = text.length）
-    final int[] mLineEnds;     // 行终点（不含）
-    final int mLineHeight;     // 10s
-    final int mCellWidth;      // 8s
+    final int[] mLineStarts;   // 行起点（含），长度 = lineCount
+    final int[] mLineEnds;     // 行终点（不含换行符）
+    final int mLinePitch;      // 相邻行顶间距（px）
+    final int mTopPad;         // includeFontPadding 首行上方额外留白
+    final int mBottomPad;      // 末行下方额外留白
+    final int mBaselineOffset;
 
     protected Layout(CharSequence source, TextPaint paint, int width, Alignment align,
                      float spacingMult, float spacingAdd, boolean includePad,
@@ -54,71 +55,118 @@ public class Layout {
         this.mPaint = paint != null ? paint : new TextPaint();
         this.mWidth = width;
         this.mAlignment = align != null ? align : Alignment.ALIGN_NORMAL;
-        this.mSpacingMult = spacingMult;
+        this.mSpacingMult = spacingMult <= 0f ? 1f : spacingMult;
         this.mSpacingAdd = spacingAdd;
         this.mIncludePad = includePad;
         this.mEllipsize = ellipsize;
-        this.mEllipsizedWidth = ellipsize != null ? ellipsizedWidth : width;
+        this.mEllipsizedWidth = ellipsizedWidth;
 
-        int s = scale(this.mPaint);
-        this.mCellWidth = 8 * s;
-        this.mLineHeight = 10 * s;
+        final Paint.FontMetricsInt fm = this.mPaint.getFontMetricsInt();
+        final float base = (fm.descent - fm.ascent) * this.mSpacingMult + this.mSpacingAdd;
+        this.mLinePitch = Math.max(1, (int) Math.ceil(base));
+        this.mTopPad = includePad ? Math.max(0, fm.ascent - fm.top) : 0;
+        this.mBottomPad = includePad ? Math.max(0, fm.bottom - fm.descent) : 0;
+        this.mBaselineOffset = (includePad ? -fm.top : -fm.ascent);
 
-        int[] breaks = breakLines(this.mText, this.mEllipsizedWidth > 0 ? this.mEllipsizedWidth
-                : this.mWidth, this.mCellWidth);
-        this.mLineStarts = breaks;
-        this.mLineCount = breaks.length - 1;
-        this.mLineEnds = new int[this.mLineCount];
-        for (int i = 0; i < this.mLineCount; i++) {
-            int end = breaks[i + 1];
-            // 行尾 '\n' 不计入行内容（AOSP getLineEnd 不含换行符语义近似）
-            if (end > breaks[i] && this.mText.charAt(end - 1) == '\n') {
-                end--;
-            }
-            this.mLineEnds[i] = end;
-        }
+        int[][] lines = breakLines(this.mText, this.mPaint,
+                this.mEllipsizedWidth > 0 ? this.mEllipsizedWidth : this.mWidth);
+        this.mLineStarts = lines[0];
+        this.mLineEnds = lines[1];
+        this.mLineCount = this.mLineStarts.length;
     }
 
-    static int scale(TextPaint paint) {
-        float ts = paint != null ? paint.getTextSize() : 0f;
-        if (ts <= 0) ts = 15f;
-        int s = Math.round(ts / 8f);
-        return s < 1 ? 1 : s;
-    }
-
-    /** 贪心行折断（字符格粒度；'\n' 强制断行）。返回行起点数组（末位=text.length）。 */
-    static int[] breakLines(CharSequence text, int width, int cellWidth) {
+    /** 真实 Paint 度量折行（贪心：优先空格断行，长词按字符断）。 */
+    static int[][] breakLines(CharSequence text, Paint paint, int width) {
         int len = text.length();
-        if (cellWidth <= 0) cellWidth = 1;
-        int maxChars = width <= 0 ? 1 : Math.max(1, width / cellWidth);
-        int[] tmp = new int[32];
+        int[] starts = new int[Math.max(4, len / 16 + 2)];
+        int[] ends = new int[starts.length];
         int n = 0;
-        tmp[n++] = 0;
-        int lineStart = 0;
-        int col = 0;
-        for (int i = 0; i < len; i++) {
-            char ch = text.charAt(i);
-            if (ch == '\n') {
-                if (n == tmp.length) tmp = grow(tmp);
-                tmp[n++] = i + 1;
-                lineStart = i + 1;
-                col = 0;
-                continue;
+        int pos = 0;
+        if (len == 0) {
+            return new int[][] {{0}, {0}};
+        }
+        while (pos <= len) {
+            int nl = pos;
+            while (nl < len && text.charAt(nl) != '\n') nl++;
+            int paraEnd = nl;
+            if (paraEnd == pos) {
+                if (n == starts.length) {
+                    starts = grow(starts);
+                    ends = grow(ends);
+                }
+                starts[n] = pos;
+                ends[n] = pos;
+                n++;
+            } else {
+                int s = pos;
+                while (s < paraEnd) {
+                    float whole = paint.measureText(text, s, paraEnd);
+                    int e;
+                    if (width <= 0) {
+                        e = paraEnd;
+                    } else if (whole <= width) {
+                        e = paraEnd;
+                    } else {
+                        e = fitEnd(paint, text, s, paraEnd, width);
+                        if (e <= s) e = s + 1;
+                        if (e < paraEnd) {
+                            // 行尾断在最后一个空格后（尾随空白留在本行）。
+                            int sp = -1;
+                            for (int j = e - 1; j > s; j--) {
+                                if (text.charAt(j) == ' ') {
+                                    sp = j;
+                                    break;
+                                }
+                            }
+                            if (sp > s) e = sp + 1;
+                        }
+                        if (e > paraEnd) e = paraEnd;
+                    }
+                    if (n == starts.length) {
+                        starts = grow(starts);
+                        ends = grow(ends);
+                    }
+                    starts[n] = s;
+                    ends[n] = e;
+                    n++;
+                    s = e;
+                }
             }
-            col++;
-            if (col > maxChars && i + 1 > lineStart) {
-                // 在 i 处断行（i 归下一行）
-                if (n == tmp.length) tmp = grow(tmp);
-                tmp[n++] = i;
-                lineStart = i;
-                col = 1;
+            if (nl >= len) break;
+            pos = nl + 1;
+            if (pos == len) {
+                if (n == starts.length) {
+                    starts = grow(starts);
+                    ends = grow(ends);
+                }
+                starts[n] = pos;
+                ends[n] = pos;
+                n++;
+                break;
             }
         }
-        if (n == tmp.length) tmp = grow(tmp);
-        tmp[n++] = len;
-        int[] out = new int[n];
-        System.arraycopy(tmp, 0, out, 0, n);
-        return out;
+        int[] outS = new int[n];
+        int[] outE = new int[n];
+        System.arraycopy(starts, 0, outS, 0, n);
+        System.arraycopy(ends, 0, outE, 0, n);
+        return new int[][] {outS, outE};
+    }
+
+    private static int fitEnd(Paint paint, CharSequence text, int start, int end, int width) {
+        int lo = start + 1;
+        int hi = end;
+        int best = start + 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            float w = paint.measureText(text, start, mid);
+            if (w <= width) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return Math.min(best, end);
     }
 
     private static int[] grow(int[] a) {
@@ -146,11 +194,11 @@ public class Layout {
     }
 
     public void increaseWidthTo(int wid) {
-        // 宽度收窄语义后置（宽度即构造型；此处无状态可增）。
+        // 宽度由构造型固定；此处保留空实现兼容旧调用。
     }
 
     public int getHeight() {
-        return getLineTop(this.mLineCount);
+        return getLineBottom(this.mLineCount - 1);
     }
 
     public int getLineCount() {
@@ -158,31 +206,34 @@ public class Layout {
     }
 
     public int getLineTop(int line) {
-        return (int) (line * this.mLineHeight * this.mSpacingMult
-                + line * this.mSpacingAdd);
+        if (line <= 0) return 0;
+        if (line >= this.mLineCount) return this.mLineCount * this.mLinePitch;
+        return line * this.mLinePitch;
     }
 
     public int getLineBottom(int line) {
-        return getLineTop(line + 1);
+        if (line < 0) return 0;
+        if (line >= this.mLineCount - 1) {
+            return this.mLineCount * this.mLinePitch + this.mBottomPad;
+        }
+        return (line + 1) * this.mLinePitch;
     }
 
     public int getLineDescent(int line) {
-        int s = this.mLineHeight / 10;
-        return 2 * s;
+        return this.mPaint.getFontMetricsInt().descent;
     }
 
     public int getLineAscent(int line) {
-        int s = this.mLineHeight / 10;
-        return -8 * s;
+        return this.mPaint.getFontMetricsInt().ascent;
     }
 
     public int getLineBaseline(int line) {
-        return getLineTop(line) + 8 * (this.mLineHeight / 10);
+        return getLineTop(line) + this.mBaselineOffset;
     }
 
     public int getLineBounds(int line, Rect bounds) {
         int top = getLineTop(line);
-        int bottom = getLineTop(line + 1);
+        int bottom = getLineBottom(line);
         if (bounds != null) {
             bounds.set(0, top, getLineMax(line) > 0 ? (int) getLineMax(line) : 0, bottom);
         }
@@ -206,22 +257,33 @@ public class Layout {
     }
 
     public float getLineWidth(int line) {
-        return (getLineEnd(line) - getLineStart(line)) * this.mCellWidth;
+        int s = getLineStart(line);
+        int e = getLineEnd(line);
+        if (e <= s) return 0f;
+        int ve = e;
+        while (ve > s && this.mText.charAt(ve - 1) == ' ') ve--;
+        return this.mPaint.measureText(this.mText, s, ve);
     }
 
-    /** 行最大绘制宽度（与 getLineWidth 同值；省略/制表符语义后置）。 */
     public float getLineMax(int line) {
         return getLineWidth(line);
     }
 
     public float getLineLeft(int line) {
-        return getParagraphDirection(line) == DIR_RIGHT_TO_LEFT
-                ? this.mWidth - getLineWidth(line) : 0;
+        if (getParagraphDirection(line) == DIR_RIGHT_TO_LEFT) {
+            return this.mWidth - getLineWidth(line);
+        }
+        if (this.mAlignment == Alignment.ALIGN_CENTER) {
+            return Math.max(0f, (this.mWidth - getLineWidth(line)) * 0.5f);
+        }
+        if (this.mAlignment == Alignment.ALIGN_OPPOSITE || this.mAlignment == Alignment.ALIGN_RIGHT) {
+            return Math.max(0f, this.mWidth - getLineWidth(line));
+        }
+        return 0f;
     }
 
     public float getLineRight(int line) {
-        return getParagraphDirection(line) == DIR_RIGHT_TO_LEFT
-                ? this.mWidth : getLineWidth(line);
+        return getLineLeft(line) + getLineWidth(line);
     }
 
     public int getParagraphDirection(int line) {
@@ -241,8 +303,8 @@ public class Layout {
             int end = this.mLineEnds[mid];
             if (offset < start) {
                 high = mid - 1;
-            } else if (offset >= end && mid < this.mLineCount - 1
-                    && offset >= this.mLineStarts[mid + 1]) {
+            } else if (offset > end || (offset == end && mid < this.mLineCount - 1
+                    && offset >= this.mLineStarts[mid + 1])) {
                 low = mid + 1;
             } else {
                 return mid;
@@ -252,10 +314,10 @@ public class Layout {
     }
 
     public int getLineForVertical(int vertical) {
-        int line = 0;
-        while (line < this.mLineCount - 1 && getLineTop(line + 1) <= vertical) {
-            line++;
-        }
+        if (vertical <= 0) return 0;
+        int line = this.mLinePitch > 0 ? vertical / this.mLinePitch : 0;
+        if (line < 0) line = 0;
+        if (line >= this.mLineCount) line = this.mLineCount - 1;
         return line;
     }
 
@@ -265,11 +327,13 @@ public class Layout {
 
     public float getPrimaryHorizontal(int offset) {
         int line = getLineForOffset(offset);
-        int col = offset - getLineStart(line);
-        if (col < 0) col = 0;
-        float x = col * this.mCellWidth;
-        return getParagraphDirection(line) == DIR_RIGHT_TO_LEFT
-                ? this.mWidth - x : x;
+        int start = getLineStart(line);
+        int end = getLineEnd(line);
+        int off = offset;
+        if (off < start) off = start;
+        if (off > end) off = end;
+        float x = off > start ? this.mPaint.measureText(this.mText, start, off) : 0f;
+        return getLineLeft(line) + x;
     }
 
     public float getSecondaryHorizontal(int offset) {
@@ -285,13 +349,27 @@ public class Layout {
     }
 
     public int getOffsetForHorizontal(int line, float horiz) {
+        if (line < 0) line = 0;
+        if (line >= this.mLineCount) line = this.mLineCount - 1;
         int start = getLineStart(line);
         int end = getLineEnd(line);
         if (end <= start) return start;
-        int col = (int) (Math.abs(horiz) / this.mCellWidth);
-        if (col < 0) col = 0;
-        if (col > end - start) col = end - start;
-        return start + col;
+        float x = horiz - getLineLeft(line);
+        if (x <= 0f) return start;
+        int lo = 0;
+        int hi = end - start;
+        int best = 0;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            float w = mid == 0 ? 0f : this.mPaint.measureText(this.mText, start, start + mid);
+            if (w <= x) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return start + best;
     }
 
     public int getOffsetToLeftOf(int offset) {
@@ -306,14 +384,12 @@ public class Layout {
         return 0;
     }
 
-    /** 首行上方额外内边距（AOSP includePad 语义；本行模型 ascent 与行顶齐平，故为 0）。 */
     public int getTopPadding() {
-        return 0;
+        return this.mTopPad;
     }
 
-    /** 末行下方额外内边距（AOSP includePad 语义）。 */
     public int getBottomPadding() {
-        return 0;
+        return this.mBottomPad;
     }
 
     public float getSpacingAdd() {
@@ -351,9 +427,6 @@ public class Layout {
             float x2 = getPrimaryHorizontal(e);
             float top = getLineTop(line);
             float bottom = getLineBottom(line);
-            if (e == end && lastLine > line || end == le) {
-                // selection rectangle for full line segment
-            }
             dest.addRect(Math.min(x1, x2), top, Math.max(x1, x2), bottom, Path.Direction.CW);
         }
     }
@@ -382,7 +455,6 @@ public class Layout {
 
     // ---- 静态测量面 ----
 
-    /** 期望宽度（无折行单行最长字符数 × 格宽；AOSP getDesiredWidth 同形）。 */
     public static float getDesiredWidth(CharSequence source, TextPaint paint) {
         return getDesiredWidth(source, 0, source == null ? 0 : source.length(), paint);
     }
@@ -391,21 +463,22 @@ public class Layout {
                                         TextPaint paint) {
         if (source == null) return 0f;
         TextPaint p = paint != null ? paint : new TextPaint();
-        int s = scale(p);
-        int maxLen = 0;
-        int cur = 0;
-        for (int i = start; i < end && i < source.length(); i++) {
-            if (source.charAt(i) == '\n') {
-                if (cur > maxLen) maxLen = cur;
-                cur = 0;
-            } else {
-                cur++;
+        if (end > source.length()) end = source.length();
+        if (start < 0) start = 0;
+        float max = 0f;
+        int para = start;
+        for (int i = start; i <= end; i++) {
+            if (i == end || source.charAt(i) == '\n') {
+                if (i > para) {
+                    float w = p.measureText(source, para, i);
+                    if (w > max) max = w;
+                }
+                para = i + 1;
             }
         }
-        return Math.max(maxLen, cur) * 8 * s * p.getTextScaleX();
+        return max;
     }
 
-    /** 段方向（LTR 恒定；复杂 BiDi 后置）。 */
     public int getParagraphDirectionAt(int line) {
         return getParagraphDirection(line);
     }

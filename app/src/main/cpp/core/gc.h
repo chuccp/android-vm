@@ -4,11 +4,11 @@
 
 #include <cstddef>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VMState;
 }
 
-namespace dexvm::gc {
+namespace nestvm::gc {
 
 // 从 VMState 收集根（InternTable/类静态/解释器帧保守扫描/pending exception/
 // 钉住根/保守 C++ 栈）并 mark-sweep；复用 Heap 空闲链。
@@ -38,6 +38,12 @@ void AddExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx);
 // 触碰其他 AppProcess 的 bridge/framework 根表，避免并发修改竞态/UAF）。
 void AddExternalRootVisitorForHeap(void* heap, ExternalRootVisitorFn fn, void* ctx);
 void RemoveExternalRootVisitorForHeap(void* heap, ExternalRootVisitorFn fn, void* ctx);
+// 会话级外部根提供者（如 JNI 全局/局部引用表）：不属于单个 Heap，GC 时
+// 对所有已附加的 VMState 调用。由外层模块在初始化时注册，core 不反向依赖。
+using StateRootVisitorFn = void (*)(runtime::VMState& state, ExternalMarkFn mark,
+                                    void* mark_ctx);
+void AddStateRootVisitor(StateRootVisitorFn fn);
+void RemoveStateRootVisitor(StateRootVisitorFn fn);
 // 移除一个外部根提供者（Carrier 退出 / 会话结束时的对称收口）。
 void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx);
 // 会话收尾：摘掉该 VMState 的 GC 触发回调与外部根 visitor。
@@ -49,4 +55,4 @@ void GcDetach(runtime::VMState& state);
 // 未安装（nullptr）= 单流同步 GC，行为与旧语义一致。
 void SetGcStwHooks(bool (*begin)(), void (*end)());
 
-}  // namespace dexvm::gc
+}  // namespace nestvm::gc

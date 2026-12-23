@@ -21,7 +21,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 #include "classpath/loader_registry.h"
@@ -41,16 +41,16 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 std::string ExceptionDiag(VMState& state) {
   std::string diag = "invoke failed";
@@ -231,11 +231,11 @@ int main(int argc, char** argv) {
   const std::string target_apk = argc > 2 ? argv[2] : DefaultPath("target-app/build/outputs/apk/debug/target-app-debug.apk");
 
   // ---- 引导 VM ----
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);  // Intent/Bundle 等 fixture 依赖面
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);  // Intent/Bundle 等 fixture 依赖面
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
@@ -244,9 +244,9 @@ int main(int argc, char** argv) {
   std::string err;
 
   // ---- boot classpath：runtime.dex（Session::Open 单 .dex → AddBootDexFile）----
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) {
       std::printf("  error: %s\n", err.c_str());
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       if (dex_file == nullptr) {
         std::printf("  error: %s\n", derr.c_str());
@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
   // 语义 parent=boot = loaders().default_app()）→ AddAppDexFile/DefineClass 绑定 loader ----
   VObject* app_loader = nullptr;
   {
-    auto app = dexvm::apk::Session::Open(target_apk, &err);
+    auto app = nestvm::apk::Session::Open(target_apk, &err);
     CHECK(app != nullptr && !app->dex_blobs().empty(), "open target-app-debug.apk");
     if (app == nullptr) {
       std::printf("  error: %s\n", err.c_str());
@@ -278,7 +278,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& blob : app->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse app dex: " + blob.name).c_str());
       if (dex_file == nullptr) {
         std::printf("  error: %s\n", derr.c_str());
@@ -315,14 +315,14 @@ int main(int argc, char** argv) {
           "cancellation fixture class ready");
     VMethod* run = entry != nullptr ? FindMethod(entry, "run", {}, "I", true) : nullptr;
     CHECK(run != nullptr, "cancellation fixture method ready");
-    dexvm::runtime::RequestGuestExecutionCancel();
+    nestvm::runtime::RequestGuestExecutionCancel();
     Value result{};
     bool invoked = run != nullptr &&
                    InvokeMethod(state, run, nullptr, 0, &result);
-    CHECK(!invoked && dexvm::runtime::GuestExecutionCancelled() &&
+    CHECK(!invoked && nestvm::runtime::GuestExecutionCancelled() &&
               !state.HasPendingException(),
           "guest execution cancellation aborts without a Java exception");
-    dexvm::runtime::ResetGuestExecutionCancel();
+    nestvm::runtime::ResetGuestExecutionCancel();
   }
 
   // ---- 哨兵 int 断言表（34 类分发契约；main GuestTask 上下文执行）----
@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
     run.linker = &linker;
     run.app_loader = app_loader;
     run.probe = &probe;
-    bool ok = dexvm::runtime::RunGuestMainImpl(state, ProbeMain, &run);
+    bool ok = nestvm::runtime::RunGuestMainImpl(state, ProbeMain, &run);
     std::string label = std::string(probe.owner) + "." + probe.method;
     bool pass = ok && run.got == probe.expect;
     if (probe.gap) {

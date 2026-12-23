@@ -1,7 +1,7 @@
 // UI 桥接 JNI 面（设备侧桥轨取画/点击回灌通道）。
-// 符号按 JNI 命名约定导出（Java_com_dexvm_host_NativeBridge_*）——不进
+// 符号按 JNI 命名约定导出（Java_com_nestvm_host_NativeBridge_*）——不进
 // runtime_contract 的 RegisterNatives 表（jni/ 不动），由 VM 标准 native 名
-// 查找解析。编入 dexvm SHARED 目标（--exclude-libs 只放行 SHARED 直编单元，
+// 查找解析。编入 nestvm SHARED 目标（--exclude-libs 只放行 SHARED 直编单元，
 // JNIEXPORT = default visibility）。
 //
 //   nativeGetViewSnapshot()   [B  —— 桥轨 last PresentedViewTree envelope
@@ -9,8 +9,9 @@
 // 本 TU 同时锚定 bridge/ui_bridge_protocol.cc（RegisterUiBridgeProtocol）：
 // 其加载自注册 SetViewTreeExporter/SetGlobalDrawSink 才会生效。
 #include "bridge/bridge.h"
-#include "bridge/ui_bridge_input.h"
+#include "framework/input/ui_bridge_input.h"
 #include "bridge/ui_bridge_protocol.h"
+#include "framework/view_snapshot.h"
 #include "runtime_session/app_process_manager.h"
 
 #if defined(__ANDROID__)
@@ -27,7 +28,7 @@ namespace {
 
 // 锚定协议 TU + 模块加载即挂缝A/缝B（幂等）。
 struct JniAnchor {
-  JniAnchor() { dexvm::bridge::RegisterUiBridgeProtocol(); }
+  JniAnchor() { nestvm::framework::RegisterUiBridgeProtocol(); }
 } g_jni_anchor;
 
 std::mutex g_external_window_mu;
@@ -35,7 +36,7 @@ std::map<uint32_t, ANativeWindow*> g_external_windows;
 
 }  // namespace
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 void RegisterExternalNativeWindow(uint32_t guest_surface_id, void* native_window) {
   std::lock_guard<std::mutex> lock(g_external_window_mu);
@@ -53,37 +54,37 @@ void* FindExternalNativeWindow(uint32_t guest_surface_id) {
   return found == g_external_windows.end() ? nullptr : found->second;
 }
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_dexvm_host_NativeBridge_nativeRegisterExternalSurface(
+Java_com_nestvm_host_NativeBridge_nativeRegisterExternalSurface(
     JNIEnv* env, jclass, jint guest_surface_id, jobject surface) {
   if (guest_surface_id <= 0 || surface == nullptr) return;
   ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
   if (window == nullptr) return;
   ANativeWindow* previous = static_cast<ANativeWindow*>(
-      dexvm::bridge::FindExternalNativeWindow(guest_surface_id));
-  dexvm::bridge::RegisterExternalNativeWindow(guest_surface_id, window);
+      nestvm::bridge::FindExternalNativeWindow(guest_surface_id));
+  nestvm::bridge::RegisterExternalNativeWindow(guest_surface_id, window);
   if (previous != nullptr) ANativeWindow_release(previous);
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_dexvm_host_NativeBridge_nativeUnregisterExternalSurface(
+Java_com_nestvm_host_NativeBridge_nativeUnregisterExternalSurface(
     JNIEnv*, jclass, jint guest_surface_id) {
   ANativeWindow* previous = static_cast<ANativeWindow*>(
-      dexvm::bridge::FindExternalNativeWindow(guest_surface_id));
-  dexvm::bridge::UnregisterExternalNativeWindow(guest_surface_id);
+      nestvm::bridge::FindExternalNativeWindow(guest_surface_id));
+  nestvm::bridge::UnregisterExternalNativeWindow(guest_surface_id);
   if (previous != nullptr) ANativeWindow_release(previous);
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_dexvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
+Java_com_nestvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
   std::vector<uint8_t> bytes;
-  if (auto process = dexvm::session::AppProcessManager::Instance().Active()) {
+  if (auto process = nestvm::session::AppProcessManager::Instance().Active()) {
     std::lock_guard<std::mutex> lock(process->snapshot_mu);
     bytes = process->last_view_tree;
   } else {
-    bytes = dexvm::bridge::CopyLastPresentedViewTree();
+    bytes = nestvm::bridge::CopyLastPresentedViewTree();
   }
   if (bytes.empty()) return nullptr;
   jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
@@ -96,97 +97,97 @@ Java_com_dexvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
 
 // 常驻会话点击入队（runtime_contract.cpp：活会话内由会话线程派发 guest
 // listener；返回 false = 无活会话）。
-extern "C" bool DexVmSessionEnqueueObjectClick(uint32_t object_id);
-extern "C" bool DexVmSessionEnqueueFocus(uint32_t object_id, int32_t focused);
-extern "C" bool DexVmSessionEnqueueAdapterClick(uint32_t object_id, int32_t position,
+extern "C" bool NestVmSessionEnqueueObjectClick(uint32_t object_id);
+extern "C" bool NestVmSessionEnqueueFocus(uint32_t object_id, int32_t focused);
+extern "C" bool NestVmSessionEnqueueAdapterClick(uint32_t object_id, int32_t position,
                                                 int64_t row_id);
-extern "C" bool DexVmSessionEnqueueAdapterSelection(uint32_t object_id, int32_t position);
+extern "C" bool NestVmSessionEnqueueAdapterSelection(uint32_t object_id, int32_t position);
 
 // 按快照 handle.object_id 的点击入队（宿主物化器推荐路径：guest View 身份
 // 稳定，mId==0 的视图不会误命中其它无 id View）。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewObjectClick(JNIEnv* env, jclass,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewObjectClick(JNIEnv* env, jclass,
                                                                jint object_id) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueObjectClick(id)) {
+  if (NestVmSessionEnqueueObjectClick(id)) {
     status = "queued objectId=" + std::to_string(id);
   } else {
-    status = dexvm::bridge::InjectGuestObjectClick(nullptr, id);
+    status = nestvm::bridge::InjectGuestObjectClick(nullptr, id);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewFocus(JNIEnv* env, jclass,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewFocus(JNIEnv* env, jclass,
                                                          jint object_id,
                                                          jboolean focused) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueFocus(id, focused == JNI_TRUE ? 1 : 0)) {
+  if (NestVmSessionEnqueueFocus(id, focused == JNI_TRUE ? 1 : 0)) {
     status = "queued objectId=" + std::to_string(id) +
              " focus=" + (focused == JNI_TRUE ? "1" : "0");
   } else {
-    status = dexvm::bridge::InjectGuestObjectFocus(nullptr, id, focused == JNI_TRUE);
+    status = nestvm::bridge::InjectGuestObjectFocus(nullptr, id, focused == JNI_TRUE);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewAdapter(JNIEnv* env, jclass,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewAdapter(JNIEnv* env, jclass,
                                                            jint object_id, jint position,
                                                            jlong row_id) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueAdapterClick(id, position, row_id)) {
+  if (NestVmSessionEnqueueAdapterClick(id, position, row_id)) {
     status = "queued objectId=" + std::to_string(id) + " adapter-position=" +
              std::to_string(position);
   } else {
-    status = dexvm::bridge::InjectGuestObjectAdapterClick(nullptr, id, position, row_id);
+    status = nestvm::bridge::InjectGuestObjectAdapterClick(nullptr, id, position, row_id);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewAdapterSelection(
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewAdapterSelection(
     JNIEnv* env, jclass, jint object_id, jint position) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueAdapterSelection(id, position)) {
+  if (NestVmSessionEnqueueAdapterSelection(id, position)) {
     status = "queued objectId=" + std::to_string(id) + " selection-position=" +
              std::to_string(position);
   } else {
-    status = dexvm::bridge::InjectGuestObjectAdapterSelection(nullptr, id, position);
+    status = nestvm::bridge::InjectGuestObjectAdapterSelection(nullptr, id, position);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
-extern "C" bool DexVmSessionEnqueueLongClick(uint32_t object_id);
-extern "C" bool DexVmSessionEnqueueText(uint32_t object_id, const char* text, size_t len);
-extern "C" bool DexVmSessionEnqueueSeek(uint32_t object_id, int32_t progress, int32_t phase);
-extern "C" bool DexVmSessionEnqueueRating(uint32_t object_id, int32_t milli_rating);
-extern "C" bool DexVmSessionEnqueueScroll(uint32_t object_id, int32_t x, int32_t y);
-extern "C" bool DexVmSessionEnqueueDrawer(uint32_t object_id, int32_t open);
-extern "C" bool DexVmSessionEnqueueMenuClick(uint32_t object_id, int32_t index);
-extern "C" bool DexVmSessionEnqueueFields(uint32_t object_id, int32_t a, int32_t b, int32_t c);
+extern "C" bool NestVmSessionEnqueueLongClick(uint32_t object_id);
+extern "C" bool NestVmSessionEnqueueText(uint32_t object_id, const char* text, size_t len);
+extern "C" bool NestVmSessionEnqueueSeek(uint32_t object_id, int32_t progress, int32_t phase);
+extern "C" bool NestVmSessionEnqueueRating(uint32_t object_id, int32_t milli_rating);
+extern "C" bool NestVmSessionEnqueueScroll(uint32_t object_id, int32_t x, int32_t y);
+extern "C" bool NestVmSessionEnqueueDrawer(uint32_t object_id, int32_t open);
+extern "C" bool NestVmSessionEnqueueMenuClick(uint32_t object_id, int32_t index);
+extern "C" bool NestVmSessionEnqueueFields(uint32_t object_id, int32_t a, int32_t b, int32_t c);
 
 // 长按回灌：host 长按 -> objectId -> guest performLongClick。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewLongClick(JNIEnv* env, jclass,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewLongClick(JNIEnv* env, jclass,
                                                              jint object_id) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueLongClick(id)) {
+  if (NestVmSessionEnqueueLongClick(id)) {
     status = "queued objectId=" + std::to_string(id);
   } else {
-    status = dexvm::bridge::InjectGuestObjectLongClick(nullptr, id);
+    status = nestvm::bridge::InjectGuestObjectLongClick(nullptr, id);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // 文本输入回灌：host EditText 键入 -> objectId + UTF-8 文本 -> guest setText。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewText(JNIEnv* env, jclass, jint object_id,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewText(JNIEnv* env, jclass, jint object_id,
                                                         jstring text) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string value;
@@ -198,127 +199,127 @@ Java_com_dexvm_host_NativeBridge_nativeDispatchViewText(JNIEnv* env, jclass, jin
     }
   }
   std::string status;
-  if (DexVmSessionEnqueueText(id, value.data(), value.size())) {
+  if (NestVmSessionEnqueueText(id, value.data(), value.size())) {
     status = "queued objectId=" + std::to_string(id) + " text-len=" +
              std::to_string(value.size());
   } else {
-    status = dexvm::bridge::InjectGuestObjectText(nullptr, id, value);
+    status = nestvm::bridge::InjectGuestObjectText(nullptr, id, value);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // SeekBar 拖拽回灌：host SeekBar -> objectId + progress/phase -> guest listener。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewSeek(JNIEnv* env, jclass, jint object_id,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewSeek(JNIEnv* env, jclass, jint object_id,
                                                         jint progress, jint phase) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueSeek(id, progress, phase)) {
+  if (NestVmSessionEnqueueSeek(id, progress, phase)) {
     status = "queued objectId=" + std::to_string(id) + " seek-phase=" +
              std::to_string(phase) + " value=" + std::to_string(progress);
   } else {
-    status = dexvm::bridge::InjectGuestObjectSeek(nullptr, id, progress, phase);
+    status = nestvm::bridge::InjectGuestObjectSeek(nullptr, id, progress, phase);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // RatingBar 拖星回灌：host RatingBar -> objectId + milliRating -> guest listener。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewRating(JNIEnv* env, jclass, jint object_id,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewRating(JNIEnv* env, jclass, jint object_id,
                                                           jint milli_rating) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueRating(id, milli_rating)) {
+  if (NestVmSessionEnqueueRating(id, milli_rating)) {
     status = "queued objectId=" + std::to_string(id) + " rating-milli=" +
              std::to_string(milli_rating);
   } else {
-    status = dexvm::bridge::InjectGuestObjectRating(nullptr, id, milli_rating);
+    status = nestvm::bridge::InjectGuestObjectRating(nullptr, id, milli_rating);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // Scrollable 回灌：host 本地 viewport -> objectId + 最终 scrollTo(x,y)。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewScroll(JNIEnv* env, jclass, jint object_id,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewScroll(JNIEnv* env, jclass, jint object_id,
                                                           jint x, jint y) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueScroll(id, x, y)) {
+  if (NestVmSessionEnqueueScroll(id, x, y)) {
     status = "queued objectId=" + std::to_string(id) + " scroll=" +
              std::to_string(x) + "," + std::to_string(y);
   } else {
-    status = dexvm::bridge::InjectGuestObjectScroll(nullptr, id, x, y);
+    status = nestvm::bridge::InjectGuestObjectScroll(nullptr, id, x, y);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // DrawerLayout 开合回灌：host 手势开合 -> objectId + open -> guest listener。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewDrawer(JNIEnv* env, jclass, jint object_id,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewDrawer(JNIEnv* env, jclass, jint object_id,
                                                           jboolean open) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueDrawer(id, open ? 1 : 0)) {
+  if (NestVmSessionEnqueueDrawer(id, open ? 1 : 0)) {
     status = "queued objectId=" + std::to_string(id) + " drawer-open=" +
              (open ? "1" : "0");
   } else {
-    status = dexvm::bridge::InjectGuestObjectDrawer(nullptr, id, open == JNI_TRUE);
+    status = nestvm::bridge::InjectGuestObjectDrawer(nullptr, id, open == JNI_TRUE);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // Toolbar 菜单项点击回灌：host 真 Toolbar 溢出菜单 -> objectId + index。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewMenuClick(JNIEnv* env, jclass,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewMenuClick(JNIEnv* env, jclass,
                                                              jint object_id, jint index) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueMenuClick(id, index)) {
+  if (NestVmSessionEnqueueMenuClick(id, index)) {
     status = "queued objectId=" + std::to_string(id) + " menu-index=" +
              std::to_string(index);
   } else {
-    status = dexvm::bridge::InjectGuestObjectMenuClick(nullptr, id, index);
+    status = nestvm::bridge::InjectGuestObjectMenuClick(nullptr, id, index);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // 选择器字段回灌：host 真 DatePicker/TimePicker -> objectId + (a,b,c)。
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchViewFields(JNIEnv* env, jclass, jint object_id,
+Java_com_nestvm_host_NativeBridge_nativeDispatchViewFields(JNIEnv* env, jclass, jint object_id,
                                                           jint a, jint b, jint c) {
   uint32_t id = static_cast<uint32_t>(object_id);
   std::string status;
-  if (DexVmSessionEnqueueFields(id, a, b, c)) {
+  if (NestVmSessionEnqueueFields(id, a, b, c)) {
     status = "queued objectId=" + std::to_string(id) + " fields=" + std::to_string(a) + "," +
              std::to_string(b) + "," + std::to_string(c);
   } else {
-    status = dexvm::bridge::InjectGuestObjectFields(nullptr, id, a, b, c);
+    status = nestvm::bridge::InjectGuestObjectFields(nullptr, id, a, b, c);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 // 弹层回灌（PopupMenu 菜单项点击 / PopupWindow 外点关闭）：token + kind + index。
-extern "C" bool DexVmSessionEnqueuePopupEvent(uint32_t token, int32_t kind, int32_t index);
+extern "C" bool NestVmSessionEnqueuePopupEvent(uint32_t token, int32_t kind, int32_t index);
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_dexvm_host_NativeBridge_nativeDispatchPopupEvent(JNIEnv* env, jclass, jint token,
+Java_com_nestvm_host_NativeBridge_nativeDispatchPopupEvent(JNIEnv* env, jclass, jint token,
                                                           jint kind, jint index) {
   uint32_t t = static_cast<uint32_t>(token);
   std::string status;
-  if (DexVmSessionEnqueuePopupEvent(t, kind, index)) {
+  if (NestVmSessionEnqueuePopupEvent(t, kind, index)) {
     status = "queued token=" + std::to_string(t) + " kind=" + std::to_string(kind) +
              " index=" + std::to_string(index);
   } else {
-    status = dexvm::bridge::InjectGuestObjectPopup(nullptr, t, kind, index);
+    status = nestvm::bridge::InjectGuestObjectPopup(nullptr, t, kind, index);
   }
   return env->functions->NewStringUTF(env, status.c_str());
 }
 
 #else  // !__ANDROID__（宿主测试构建不编本 TU 的 JNI 段）
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 // 占位锚（非 Android 构建只用协议面，无 JNI 消费者）。
-void UiBridgeJniHostAnchor() { RegisterUiBridgeProtocol(); }
-}  // namespace dexvm::bridge
+void UiBridgeJniHostAnchor() { nestvm::framework::RegisterUiBridgeProtocol(); }
+}  // namespace nestvm::bridge
 
 #endif

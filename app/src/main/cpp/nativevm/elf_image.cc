@@ -12,7 +12,7 @@
 #include <limits>
 #include <string_view>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 constexpr uint16_t kEtDyn = 3;
@@ -1297,7 +1297,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
   }
 
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmElf",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmElf",
                       "%s init=0x%llx init_array=0x%llx init_array_size=%llu",
                       guest_path.c_str(), static_cast<unsigned long long>(init),
                       static_cast<unsigned long long>(init_array),
@@ -1401,4 +1401,4 @@ GuestSymbol ElfImage::FindSymbol(const std::string &name) const {
   return it->second;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

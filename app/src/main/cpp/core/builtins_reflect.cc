@@ -60,9 +60,9 @@
 #include "core/builtins_api/system.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/builtins_reflect_internal.h"
-#include "model/object_access.h"
+#include "core/object_access.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- java.lang.Class 元方法（const-class 对象即 VClass）----
@@ -223,7 +223,7 @@ bool UnboxValue(VMState &state, ObjHeader *obj, char type, Value *out) {
   return true;
 }
 
-// ---- 反射镜像（布局契约 guest_jni/reflection.cc：artX @0、declaringClass
+// ---- 反射镜像（布局契约 vm_jni/reflection.cc：artX @0、declaringClass
 // @8、accessible @16）----
 namespace {
 constexpr uint32_t kMirrorArt = 0;
@@ -2158,7 +2158,7 @@ bool FieldSlotPtr(VMState &state, VObject *self, VObject *recv, uint8_t **out,
   if (!MemberAccessible(state, self, f->access_flags, f->declaring)) {
     if (f->name == "mActivityCallbacks" || f->name == "mIntent" ||
         f->name == "mInfo" || f->name == "mReferrer" || f->name == "mState") {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "Field.access denied %s.%s flags=%x acc=%d", f->declaring->descriptor.c_str(), f->name.c_str(), f->access_flags, (int)MirrorAccessible(self));
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "Field.access denied %s.%s flags=%x acc=%d", f->declaring->descriptor.c_str(), f->name.c_str(), f->access_flags, (int)MirrorAccessible(self));
     }
     state.ThrowNew("Ljava/lang/IllegalAccessException;",
                    f->declaring->descriptor + "." + f->name);
@@ -2206,13 +2206,13 @@ Value FieldGet(VMState &state, VObject *self, const Value *args, size_t n,
               dbg_f->name == "mState");
   if (!FieldSlotPtr(state, self, static_cast<VObject *>(recv), &p, &type, ok)) {
     if (dbg) {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "Field.get FAIL %s.%s ok=%d pending=%d", dbg_f->declaring->descriptor.c_str(), dbg_f->name.c_str(), (int)*ok, (int)state.HasPendingException());
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "Field.get FAIL %s.%s ok=%d pending=%d", dbg_f->declaring->descriptor.c_str(), dbg_f->name.c_str(), (int)*ok, (int)state.HasPendingException());
     }
     return Value{};
   }
   Value raw = FieldReadSlot(p, type);
   if (dbg) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "Field.get OK %s.%s type=%c ref=%p", dbg_f->declaring->descriptor.c_str(), dbg_f->name.c_str(), type, type == 'L' ? (void *)raw.ref : nullptr);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "Field.get OK %s.%s type=%c ref=%p", dbg_f->declaring->descriptor.c_str(), dbg_f->name.c_str(), type, type == 'L' ? (void *)raw.ref : nullptr);
   }
   ObjHeader *boxed = nullptr;
   if (!BoxValue(state, type, raw, &boxed)) {
@@ -2663,7 +2663,7 @@ Value ClsGetDeclaredFieldCommon(VMState &state, VObject *self,
   if (name == "mActivityCallbacks" || name == "mIntent" || name == "mInfo" ||
       name == "mReferrer" || name == "mState" || name == "mMessages" ||
       name == "next") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmDiag", "getDeclaredField %s.%s -> %s", ClassName(k).c_str(), name.c_str(), f ? "found" : "null");
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "getDeclaredField %s.%s -> %s", ClassName(k).c_str(), name.c_str(), f ? "found" : "null");
   }
   if (f == nullptr) {
     state.ThrowNew("Ljava/lang/NoSuchFieldException;",
@@ -3842,4 +3842,4 @@ Value ClsGetDeclaredConstructor(VMState &state, VObject *self,
 }
 
 // <clinit> 覆写空面（VarHandle 形态原子类：<clinit> findVarHandle 不可达，
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

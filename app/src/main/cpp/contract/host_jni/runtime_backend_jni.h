@@ -1,8 +1,8 @@
 #pragma once
 
-#include "guest_jni/jni_env.h"
+#include "vm_jni/jni_env.h"
 
-namespace dexvm::contract {
+namespace nestvm::contract {
 
 jlong NativeSkiaPathNextRequest(JNIEnv* env, jclass);
 jbyteArray NativeSkiaPathRequest(JNIEnv* env, jclass, jlong id);
@@ -34,4 +34,4 @@ jbyteArray NativeTlsTake(JNIEnv* env, jclass);
 void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
                     jbyteArray data);
 
-}  // namespace dexvm::contract
+}  // namespace nestvm::contract

@@ -6,7 +6,7 @@
 //   - 宿主探针：服务线程直接使用 TlsTakeRequest/TlsDeliverReply（OpenSSL 在
 //     探针 TU 内，core 不引入 TLS 库依赖）。
 #include "core/tls_bridge.h"
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 
 #include "core/boot_network.h"
 
@@ -36,11 +36,11 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <sys/system_properties.h>
-#define TLS_LOG(...) DEXVM_VERBOSE_LOGI("DexVmTlsBridge", __VA_ARGS__)
+#define TLS_LOG(...) NESTVM_VERBOSE_LOGI("NestVmTlsBridge", __VA_ARGS__)
 static bool TlsPayloadDumpEnabled() {
   static const bool enabled = [] {
     char v[PROP_VALUE_MAX] = {0};
-    return __system_property_get("debug.dexvm.tlsdump", v) > 0 && v[0] == '1';
+    return __system_property_get("debug.nestvm.tlsdump", v) > 0 && v[0] == '1';
   }();
   return enabled;
 }
@@ -70,12 +70,12 @@ static void TlsDumpPayload(const char* tag, const std::string& data, size_t cap 
     hex[i * 3 + 1] = kHex[static_cast<unsigned char>(data[i]) & 0xf];
     hex[i * 3 + 2] = (i + 1 == hn) ? '\0' : ' ';
   }
-  __android_log_print(ANDROID_LOG_INFO, "DexVmTlsDump", "%s len=%zu nonzero=%zu hex=%s", tag,
+  __android_log_print(ANDROID_LOG_INFO, "NestVmTlsDump", "%s len=%zu nonzero=%zu hex=%s", tag,
                       data.size(), nonzero, hex);
   const size_t kChunk = 700;
   for (size_t off = 0; off < out.size(); off += kChunk) {
     std::string chunk = out.substr(off, kChunk);
-    __android_log_print(ANDROID_LOG_INFO, "DexVmTlsDump", "%s text[%zu]=%s", tag, off,
+    __android_log_print(ANDROID_LOG_INFO, "NestVmTlsDump", "%s text[%zu]=%s", tag, off,
                         chunk.c_str());
   }
 }
@@ -86,17 +86,17 @@ static void TlsDumpPayload(const char* tag, const std::string& data, size_t cap 
 static void TlsDumpPayload(const char*, const std::string&, size_t = 3072) {}
 #endif
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 namespace {
 
 // 阻塞在宿主 TLS 回复等待期间：guest 线程不再执行字节码，登记为 GC 安全点阻塞，
 // 避免每轮 GC 的 STW 为等待这类线程白等 5 秒（否则整机出现 5s 卡顿）。
 struct GuestTlsBlockScope {
-  GuestTlsBlockScope() { DexVmGuestNativeBlockBegin(); }
-  ~GuestTlsBlockScope() { DexVmGuestNativeBlockEnd(); }
+  GuestTlsBlockScope() { NestVmGuestNativeBlockBegin(); }
+  ~GuestTlsBlockScope() { NestVmGuestNativeBlockEnd(); }
 };
 
 constexpr int kReplyPollSliceMs = 10;  // 协作等待切片（丢 wake 时兜底延迟）
@@ -533,9 +533,9 @@ Value TlsNativeClose(VMState& state, VObject* self, const Value* args, size_t n,
   return Value{};
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 // 宿主系统信任锚（X509TrustManager.getAcceptedIssuers 投影）：
 // guest TrustManagerFactory 默认信任管理器暴露真实系统根证书集合。
@@ -556,4 +556,4 @@ Value TlsNativeTrustAnchors(VMState& state, VObject* self, const Value* args, si
   return MakeStr(state, Utf8ToUtf16(reply.data), ok);
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

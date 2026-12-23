@@ -1,4 +1,4 @@
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 #include <cerrno>
 #include <chrono>
@@ -12,22 +12,22 @@
 #include "nativevm/thread_internal.h"
 
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
 namespace {
 struct GuestBlockSafeScope {
-  GuestBlockSafeScope() { DexVmGuestNativeBlockBegin(); }
-  ~GuestBlockSafeScope() { DexVmGuestNativeBlockEnd(); }
+  GuestBlockSafeScope() { NestVmGuestNativeBlockBegin(); }
+  ~GuestBlockSafeScope() { NestVmGuestNativeBlockEnd(); }
 };
 }
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 std::atomic<int> g_cond_dbg{0};
 void CondDbg(const char* op, uint64_t cond, uint64_t mutex, uint64_t gen) {
 #if defined(__ANDROID__)
   if (g_cond_dbg.fetch_add(1, std::memory_order_relaxed) < 600) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCond",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCond",
                         "%s cond=0x%llx mutex=0x%llx gen=%llu", op,
                         (unsigned long long)cond, (unsigned long long)mutex,
                         (unsigned long long)gen);
@@ -134,7 +134,7 @@ static void CondErr(const char* why, uint64_t cond, uint64_t mutex, uint32_t tid
 #if defined(__ANDROID__)
   static std::atomic<int> logs{0};
   if (logs.fetch_add(1) < 60) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmCondErr",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCondErr",
                         "%s cond=0x%llx mutex=0x%llx tid=%u owner=%u depth=%u",
                         why, (unsigned long long)cond, (unsigned long long)mutex,
                         tid, owner, depth);
@@ -269,4 +269,4 @@ int GuestThreadManager::CondBroadcast(uint64_t address) {
   return 0;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

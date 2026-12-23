@@ -1,4 +1,4 @@
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "nativevm/native_runtime.h"
 #include "nativevm/fork_mutex_reset.h"
 
@@ -47,24 +47,24 @@
 #include <utility>
 
 #include "nativevm/external_call.h"
-#include "nativevm/guest_math.h"
-#include "nativevm/guest_string.h"
+#include "nativevm/vm_math.h"
+#include "nativevm/vm_string.h"
 #include "nativevm/library_paths.h"
 #include "nativevm/syscall_internal.h"
 
-extern "C" __attribute__((weak)) void DexVmGuestSafepointPollIfNeeded();
+extern "C" __attribute__((weak)) void NestVmGuestSafepointPollIfNeeded();
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 bool NativeRuntime::CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
                                               std::string* error) {
   auto* self = static_cast<NativeRuntime*>(ctx);
   const bool ok =
       self->signals_ == nullptr || self->signals_->CheckPending(cpu, error);
-  if (ok && DexVmGuestSafepointPollIfNeeded != nullptr) {
+  if (ok && NestVmGuestSafepointPollIfNeeded != nullptr) {
     // 对齐 ART 的 suspend check：guest 原生 JIT 块边界响应 GC STW 请求，
     // 避免 GC 线程固定等满 5s 兜底超时（表现为整机间歇性卡顿）。
-    DexVmGuestSafepointPollIfNeeded();
+    NestVmGuestSafepointPollIfNeeded();
   }
   return ok;
 }
@@ -1382,7 +1382,7 @@ uint64_t self_ptr = 0;
     address_space_.ReadU32(self_ptr + i * 4, &ptr_words[i]);
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmJniOnLoad",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmJniOnLoad",
                       "addr=0x%llx words=%08x %08x %08x %08x %08x selfptr=0x%llx pwords=%08x %08x %08x %08x %08x",
                       static_cast<unsigned long long>(symbol.address), words[0],
                       words[1], words[2], words[3], words[4],
@@ -1609,7 +1609,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
 #if defined(__ANDROID__)
   static const bool ext_trace_enabled = [] {
     char value[PROP_VALUE_MAX] = {0};
-    return __system_property_get("debug.dexvm.exttrace", value) > 0 &&
+    return __system_property_get("debug.nestvm.exttrace", value) > 0 &&
            value[0] == '1';
   }();
   struct ExternalTraceGuard {
@@ -1620,7 +1620,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     ~ExternalTraceGuard() {
       if (!active) return;
       __android_log_print(
-          ANDROID_LOG_INFO, "DexVmExtTrace",
+          ANDROID_LOG_INFO, "NestVmExtTrace",
           "%s(0x%llx,0x%llx,0x%llx) -> 0x%llx", name.c_str(),
           static_cast<unsigned long long>(a0),
           static_cast<unsigned long long>(a1),
@@ -1687,7 +1687,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
 #if defined(__ANDROID__)
       static std::atomic<int> memcpy_fault_logs{0};
       if (memcpy_fault_logs.fetch_add(1) < 12) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmMemcpyFault",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmMemcpyFault",
                             "dst=0x%llx src=0x%llx count=%llu dst_ok=%d src_ok=%d dst_avail=%zu src_avail=%zu sp=0x%llx lr=0x%llx",
                             static_cast<unsigned long long>(destination),
                             static_cast<unsigned long long>(source),
@@ -1698,7 +1698,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                             address_space_.ReadableBytesFrom(source, count),
                             static_cast<unsigned long long>(cpu.ReadX(31 & 31)),
                             static_cast<unsigned long long>(cpu.ReadX(30)));
-        __android_log_print(ANDROID_LOG_INFO, "DexVmMemcpyFault",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmMemcpyFault",
                             "x0=0x%llx x1=0x%llx x2=0x%llx x8=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx x23=0x%llx x24=0x%llx",
                             (unsigned long long)cpu.ReadX(0), (unsigned long long)cpu.ReadX(1),
                             (unsigned long long)cpu.ReadX(2), (unsigned long long)cpu.ReadX(8),
@@ -1992,7 +1992,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   if (route >= kRouteSystem && route <= kRouteProcessFs) {
     if (!dispatch_route(route)) {
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmExtFail",
                           "symbol=%s route=%u token=0x%llx",
                           name.c_str(), static_cast<unsigned>(route),
                           static_cast<unsigned long long>(token));
@@ -2012,7 +2012,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       handled = false;
       if (!dispatch_route(candidate)) {
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmExtFail",
                             "symbol=%s route=%u token=0x%llx",
                             name.c_str(), static_cast<unsigned>(candidate),
                             static_cast<unsigned long long>(token));
@@ -2031,7 +2031,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       return true;
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmExtFail",
                         "symbol=%s fallback token=0x%llx err=%s",
                         name.c_str(),
                         static_cast<unsigned long long>(token),
@@ -2040,7 +2040,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     return false;
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_ERROR, "DexVmExtFail",
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmExtFail",
                       "symbol=%s unhandled token=0x%llx",
                       name.c_str(), static_cast<unsigned long long>(token));
 #endif
@@ -2130,12 +2130,12 @@ NativeRuntime::CallAddress(uint64_t address,
   result.last_pc = run.last_pc;
   result.error = std::move(run.error);
   result.termination = run.termination;
-  if (!result.ok && dexvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (!result.ok && nestvm::runtime::VerboseDiagnosticsEnabled()) {
     uint32_t instruction = 0;
     const bool read = address_space_.ReadU32(run.last_pc, &instruction);
 #if defined(__ANDROID__)
     __android_log_print(
-        ANDROID_LOG_INFO, "DexVmNative",
+        ANDROID_LOG_INFO, "NestVmNative",
         "guest call failed pc=%llx insn=%08x read=%d steps=%llu: %s",
         static_cast<unsigned long long>(run.last_pc), instruction, read ? 1 : 0,
         static_cast<unsigned long long>(run.steps), run.error.c_str());
@@ -2146,6 +2146,6 @@ NativeRuntime::CallAddress(uint64_t address,
   return result;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm
 
 

@@ -145,13 +145,13 @@ public final class MainActivity extends FragmentActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         RuntimeLifecycleApp.lifecycleLog += "activity.onCreate;";
-        Log.i("DexVmTargetLifecycle", "activity.onCreate");
+        Log.i("NestVmTargetLifecycle", "activity.onCreate");
         try {
             runDeviceDirectLine(savedInstanceState);
         } catch (Throwable vmGap) {
             // 生命周期 fixture 便携面：直跑线依赖的 framework 面（布局膨胀/媒体等）
             // VM 缺口时落便携首帧树（TextView，桥接出画输入），不终止生命周期链。
-            Log.i("DexVmTargetLifecycle", "direct line gap: " + vmGap);
+            Log.i("NestVmTargetLifecycle", "direct line gap: " + vmGap);
             TextView portable = new TextView(this);
             portable.setText("target ok\n" + RuntimeLifecycleApp.lifecycleLog);
             portable.setTextSize(16f);
@@ -413,7 +413,7 @@ public final class MainActivity extends FragmentActivity {
             toolbar.setSubtitle(getString(R.string.menu_basics));
             toolbar.setOnMenuItemClickListener(item -> {
                 String title = item.getTitle() != null ? item.getTitle().toString() : "";
-                Log.i("DexVmTarget", "toolbar menu click: " + title);
+                Log.i("NestVmTarget", "toolbar menu click: " + title);
                 if (capabilityStatus != null) {
                     capabilityStatus.setText("Toolbar menu: " + title);
                 }
@@ -433,7 +433,7 @@ public final class MainActivity extends FragmentActivity {
                     new androidx.drawerlayout.widget.DrawerLayout.SimpleDrawerListener() {
                         @Override
                         public void onDrawerOpened(View drawerView) {
-                            Log.i("DexVmTarget", "drawer opened");
+                            Log.i("NestVmTarget", "drawer opened");
                             if (capabilityStatus != null) {
                                 capabilityStatus.setText("Drawer opened (native)");
                             }
@@ -441,7 +441,7 @@ public final class MainActivity extends FragmentActivity {
 
                         @Override
                         public void onDrawerClosed(View drawerView) {
-                            Log.i("DexVmTarget", "drawer closed");
+                            Log.i("NestVmTarget", "drawer closed");
                             if (capabilityStatus != null) {
                                 capabilityStatus.setText("Drawer closed (native)");
                             }
@@ -562,7 +562,7 @@ public final class MainActivity extends FragmentActivity {
         else if (sectionId == R.id.runtime_section_network) sectionName = "network";
         else if (sectionId == R.id.runtime_section_media) sectionName = "media";
         else if (sectionId == R.id.runtime_section_status) sectionName = "status";
-        Log.i("DexVmTarget", "section selected " + sectionName);
+        Log.i("NestVmTarget", "section selected " + sectionName);
     }
 
     private void wireLoadingAnimation() {
@@ -932,7 +932,7 @@ public final class MainActivity extends FragmentActivity {
             TimeZone zone = TimeZone.getTimeZone("Asia/Shanghai");
             SimpleDateFormat formatter = new SimpleDateFormat("HH:mm");
             formatter.setTimeZone(zone);
-            Log.i("DexVmTargetLifecycle", "TextClock zone=" + zone.getID()
+            Log.i("NestVmTargetLifecycle", "TextClock zone=" + zone.getID()
                     + " rawOffset=" + zone.getRawOffset()
                     + " formatted=" + formatter.format(new Date()));
         }
@@ -1305,7 +1305,7 @@ public final class MainActivity extends FragmentActivity {
 
                 @Override
                 public void afterTextChanged(Editable s) {
-                    Log.i("DexVmTarget", "input afterTextChanged: " + s);
+                    Log.i("NestVmTarget", "input afterTextChanged: " + s);
                     capabilityStatus.setText("Input: " + s);
                 }
             });
@@ -1314,7 +1314,7 @@ public final class MainActivity extends FragmentActivity {
         TextView widgetHeader = (TextView) findViewById(R.id.runtime_widget_header);
         if (widgetHeader != null) {
             widgetHeader.setOnLongClickListener(view -> {
-                Log.i("DexVmTarget", "long click on widget header");
+                Log.i("NestVmTarget", "long click on widget header");
                 capabilityStatus.setText("Long click on widget header");
                 return true;
             });
@@ -1413,20 +1413,20 @@ public final class MainActivity extends FragmentActivity {
             seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                    Log.i("DexVmTarget", "SeekBar progress=" + progress + " fromUser=" + fromUser);
+                    Log.i("NestVmTarget", "SeekBar progress=" + progress + " fromUser=" + fromUser);
                     capabilityStatus.setText("SeekBar progress=" + progress
                             + " fromUser=" + fromUser);
                 }
 
                 @Override
                 public void onStartTrackingTouch(SeekBar bar) {
-                    Log.i("DexVmTarget", "SeekBar drag start");
+                    Log.i("NestVmTarget", "SeekBar drag start");
                     capabilityStatus.setText("SeekBar drag start");
                 }
 
                 @Override
                 public void onStopTrackingTouch(SeekBar bar) {
-                    Log.i("DexVmTarget", "SeekBar drag stop=" + bar.getProgress());
+                    Log.i("NestVmTarget", "SeekBar drag stop=" + bar.getProgress());
                     capabilityStatus.setText("SeekBar drag stop=" + bar.getProgress());
                 }
             });
@@ -1447,7 +1447,7 @@ public final class MainActivity extends FragmentActivity {
             ratingBar.setNumStars(5);
             ratingBar.setRating(3f);
             ratingBar.setOnRatingBarChangeListener((bar, rating, fromUser) -> {
-                Log.i("DexVmTarget", "RatingBar rating=" + rating + " fromUser=" + fromUser);
+                Log.i("NestVmTarget", "RatingBar rating=" + rating + " fromUser=" + fromUser);
                 capabilityStatus.setText("RatingBar rating=" + rating
                         + " fromUser=" + fromUser);
             });
@@ -1642,11 +1642,11 @@ public final class MainActivity extends FragmentActivity {
         popup.getMenu().add(0, 3, 2, "Delete");
         popup.setOnMenuItemClickListener(item -> {
             capabilityStatus.setText("PopupMenu click: " + item.getTitle());
-            Log.i("DexVmTarget", "popup menu click: " + item.getTitle());
+            Log.i("NestVmTarget", "popup menu click: " + item.getTitle());
             return true;
         });
         popup.setOnDismissListener(menu -> {
-            Log.i("DexVmTarget", "popup menu dismissed");
+            Log.i("NestVmTarget", "popup menu dismissed");
         });
         popup.show();
         capabilityStatus.setText("PopupMenu shown");
@@ -1673,7 +1673,7 @@ public final class MainActivity extends FragmentActivity {
         PopupWindow window = new PopupWindow(content, 420, -2);
         window.setOnDismissListener(() -> {
             capabilityStatus.setText("PopupWindow dismissed");
-            Log.i("DexVmTarget", "popup window dismissed");
+            Log.i("NestVmTarget", "popup window dismissed");
         });
         window.showAsDropDown(anchor, 0, 8);
         capabilityStatus.setText("PopupWindow shown");
@@ -1696,7 +1696,7 @@ public final class MainActivity extends FragmentActivity {
                         .build();
                 Request request = new Request.Builder()
                         .url("https://www.baidu.com/")
-                        .header("User-Agent", "DexVM-target/1.0")
+                        .header("User-Agent", "NestVM-target/1.0")
                         .build();
                 try (Response response = client.newCall(request).execute()) {
                     String body = response.body() != null ? response.body().string() : "";
@@ -1710,7 +1710,7 @@ public final class MainActivity extends FragmentActivity {
                 text = "OkHttp error: " + failure;
             }
             final String result = text;
-            Log.i("DexVmOkHttp", "result chars=" + result.length());
+            Log.i("NestVmOkHttp", "result chars=" + result.length());
             mainHandler.post(() -> {
                 output.setText(result);
                 capabilityStatus.setText("OkHttp done chars=" + result.length());
@@ -1867,7 +1867,7 @@ public final class MainActivity extends FragmentActivity {
     protected void onStart() {
         super.onStart();
         RuntimeLifecycleApp.lifecycleLog += "activity.onStart;";
-        Log.i("DexVmTargetLifecycle", "activity.onStart");
+        Log.i("NestVmTargetLifecycle", "activity.onStart");
         if (statusView != null) statusView.setText(R.string.status_started);
     }
 
@@ -1875,7 +1875,7 @@ public final class MainActivity extends FragmentActivity {
     protected void onResume() {
         super.onResume();
         RuntimeLifecycleApp.lifecycleLog += "activity.onResume;";
-        Log.i("DexVmTargetLifecycle", "activity.onResume");
+        Log.i("NestVmTargetLifecycle", "activity.onResume");
         if (statusView != null) statusView.setText(R.string.status_resumed);
         androidx.drawerlayout.widget.DrawerLayout drawer =
                 (androidx.drawerlayout.widget.DrawerLayout) findViewById(

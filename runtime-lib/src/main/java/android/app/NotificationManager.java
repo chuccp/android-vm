@@ -33,7 +33,7 @@ public class NotificationManager {
         String text = notification.contentText != null
                 ? notification.contentText.toString() : "";
         try {
-            android.util.Log.i("DexVmGuestNotify", "post id=" + id + " channel=" + channel
+            android.util.Log.i("NestVmGuestNotify", "post id=" + id + " channel=" + channel
                     + " title=" + title);
         } catch (Throwable ignored) {
         }

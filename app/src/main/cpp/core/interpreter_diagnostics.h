@@ -3,7 +3,7 @@
 #include <atomic>
 #include <string>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 extern std::atomic<bool> g_guest_trace_on;
 inline bool GuestTraceEnabled() {
@@ -11,4 +11,4 @@ inline bool GuestTraceEnabled() {
 }
 bool GuestTraceMatches(const std::string &descriptor);
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

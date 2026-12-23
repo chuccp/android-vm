@@ -244,7 +244,7 @@ public final class MediaCodec {
         boolean config = (flags & BUFFER_FLAG_CODEC_CONFIG) != 0;
         if (eos) inputEosQueued = true;
         if (config && !eos) {
-            android.util.Log.d("DexVmCodec", "skipconfig " + (codecInfo != null ? codecInfo.getName() : "?") + " idx=" + index + " size=" + size + " flags=" + flags);
+            android.util.Log.d("NestVmCodec", "skipconfig " + (codecInfo != null ? codecInfo.getName() : "?") + " idx=" + index + " size=" + size + " flags=" + flags);
             if (asyncMode) notifyFreeInputIfNeeded();
             return;
         }
@@ -252,7 +252,7 @@ public final class MediaCodec {
             notifyFreeInputIfNeeded();
             return;
         }
-        if (debugQ < 6) { debugQ++; android.util.Log.d("DexVmCodec", "queue " + (codecInfo != null ? codecInfo.getName() : "?") + " idx=" + index + " size=" + size + " pts=" + presentationTimeUs + " flags=" + flags); }
+        if (debugQ < 6) { debugQ++; android.util.Log.d("NestVmCodec", "queue " + (codecInfo != null ? codecInfo.getName() : "?") + " idx=" + index + " size=" + size + " pts=" + presentationTimeUs + " flags=" + flags); }
         pendingPts[pendingTail] = presentationTimeUs;
         pendingFlags[pendingTail] = flags;
         int outSize = size > 0 ? Math.min(size, BUFFER_SIZE) : 0;
@@ -459,7 +459,7 @@ public final class MediaCodec {
             final int outIndex = slot;
             final BufferInfo info = new BufferInfo();
             info.set(0, size, pts, flags);
-            if (debugO < 8 || flags != 0 || size <= 8) { debugO++; android.util.Log.d("DexVmCodec", "out " + (codecInfo != null ? codecInfo.getName() : "?") + " slot=" + slot + " size=" + size + " pts=" + pts + " flags=" + flags); }
+            if (debugO < 8 || flags != 0 || size <= 8) { debugO++; android.util.Log.d("NestVmCodec", "out " + (codecInfo != null ? codecInfo.getName() : "?") + " slot=" + slot + " size=" + size + " pts=" + pts + " flags=" + flags); }
             h.post(new Runnable() {
                 public void run() {
                     cb.onOutputBufferAvailable(MediaCodec.this, outIndex, info);

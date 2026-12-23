@@ -1,11 +1,11 @@
 # DexVM UI 架构规范（最终版）
 
-> 文档状态：最终架构规范（目标实现）  
-> 实现状态：核心目标已实现（SCN1 v11、宿主 Scene Runtime 模块化、Guest Choreographer 帧回调、GuestUiDispatcher 串行帧循环、Window Runtime/ViewRootRuntime、不可变 ViewSnapshot、NodeIdentity/ResourceIdentity 及宿主适配）；后续继续按兼容性矩阵补齐 API  
-> 基线日期：2026-12-14  
+> 文档状态：最终架构规范（目标实现）
+> 实现状态：核心目标已实现（SCN1 v12、宿主 Scene Runtime 模块化、Guest Choreographer 帧回调、GuestUiDispatcher 串行帧循环、Window Runtime/ViewRootRuntime、不可变 ViewSnapshot、NodeIdentity/ResourceIdentity 及宿主适配）；后续继续按兼容性矩阵补齐 API
+> 基线日期：2026-12-14
 > 兼容目标：直接运行未经修改的 Android APK，不排除应用或 API 类别
 >
-> 适用范围：Guest View、Scene 协议、宿主 Scene Runtime、输入回灌和平台控件适配  
+> 适用范围：Guest View、Scene 协议、宿主 Scene Runtime、输入回灌和平台控件适配
 > 文档效力：新增 UI 能力、协议字段和宿主组件时，以本规范为准
 
 ## 代码框架总览
@@ -23,15 +23,15 @@
 | 层 | 代码位置 | 权威状态 | 输出 |
 | --- | --- | --- | --- |
 | Guest Android API | `runtime-lib/src/main/java/android/**` | Guest View、Widget、Canvas、Looper 等公开状态 | APK 可调用的 Android API |
-| Framework Semantics | `app/src/main/cpp/core/framework_*`、`app/src/main/cpp/framework/**` | View/Window/Resource 的 Guest 行为 | 可执行 Guest 语义 |
+| Framework Semantics | `app/src/main/cpp/framework/intrinsics/framework_*`、`app/src/main/cpp/framework/**` | View/Window/Resource 的 Guest 行为 | 可执行 Guest 语义 |
 | Guest UI Execution | `runtime-lib/src/main/java/android/os/**`、`app/src/main/cpp/framework/ui_dispatcher.*`（目标） | 逻辑 UI 线程、message、dirty 和 traversal 顺序 | 串行 UI 执行 |
 | Window Runtime | `app/src/main/cpp/runtime_session/guest_window.*`（扩展）、`app/src/main/cpp/framework/view_root_runtime.*`（目标） | GuestWindow、ViewRoot、focus、Insets、Surface | 多窗口状态 |
 | ViewSnapshot | `app/src/main/cpp/bridge/ui_bridge_protocol.*`（扩展） | 某一 UI 一致状态点的不可变 Guest 树 | `ViewSnapshot` |
 | Scene Exporter | `app/src/main/cpp/bridge/scene_protocol.*`、`app/src/main/cpp/render_contract/**` | 无业务状态；只做映射和序列化 | `SCN1` |
-| Host Scene Runtime | `app/src/main/java/com/dexvm/host/scene/**` | 当前 Host revision、显示缓存和 Adapter binding | Canvas、Host View、Plugin |
-| Session Transport | `app/src/main/java/com/dexvm/host/runtime/{GuestSessionPump,GuestSurfaceHost}.java`、`app/src/main/java/com/dexvm/host/NativeBridge.java` | frame poll、窗口尺寸和 JNI contract | Guest/Host 帧与事件传输 |
-| MCP / Diagnostics | `app/src/main/java/com/dexvm/host/mcp/**`、`SceneDiagnostics`（目标） | 自动化查询和诊断索引 | UI dump、输入和日志 |
-| Platform Capabilities | `runtime-lib/src/main/java/android/{net,bluetooth,hardware,location,media}/**`（目标扩展）、`app/src/main/java/com/dexvm/host/platform/**` | 系统服务状态、权限和 opaque handles | Guest 平台 API |
+| Host Scene Runtime | `app/src/main/java/com/nestvm/host/scene/**` | 当前 Host revision、显示缓存和 Adapter binding | Canvas、Host View、Plugin |
+| Session Transport | `app/src/main/java/com/nestvm/host/runtime/{SessionPump,SurfaceHost}.java`、`app/src/main/java/com/nestvm/host/NativeBridge.java` | frame poll、窗口尺寸和 JNI contract | Guest/Host 帧与事件传输 |
+| MCP / Diagnostics | `app/src/main/java/com/nestvm/host/mcp/**`、`SceneDiagnostics`（目标） | 自动化查询和诊断索引 | UI dump、输入和日志 |
+| Platform Capabilities | `runtime-lib/src/main/java/android/{net,bluetooth,hardware,location,media}/**`（目标扩展）、`app/src/main/java/com/nestvm/host/platform/**` | 系统服务状态、权限和 opaque handles | Guest 平台 API |
 
 ### 依赖方向
 
@@ -63,7 +63,7 @@ Host Scene Runtime
 
 禁止反向依赖：
 
-- Guest View/Framework 不依赖 Host `GuestSceneView`。
+- Guest View/Framework 不依赖 Host `SceneView`。
 - `scene_protocol` 不根据 Guest 类名选择 Host Widget。
 - `ScenePainter` 不回写 Guest checked/selection/scroll/focus。
 - Host Adapter 不持有 Guest `VObject*`。
@@ -74,11 +74,11 @@ Host Scene Runtime
 | 阶段 | 当前入口 | 最终入口 |
 | --- | --- | --- |
 | 输入进入 Guest | `NativeBridge.nativeDispatchTouch()` | `InputRouter -> Guest UiDispatcher` |
-| Host Scene 拉取 | `GuestSessionPump` | 同一传输面，加入 frame token/vsync |
+| Host Scene 拉取 | `SessionPump` | 同一传输面，加入 frame token/vsync |
 | Guest 树捕获 | `BuildSnapshotFromGuest()` | 同一入口，输出不可变 ViewSnapshot |
 | Scene FULL/PATCH | `SubmitSceneFrame()` | `SCN1` 全量与 patch |
 | Host 解码 | `SceneDecoder` | `SceneCodec` |
-| Host 提交 | `GuestSceneView.setScene()` | transactional `SceneStore` |
+| Host 提交 | `SceneView.setScene()` | transactional `SceneStore` |
 | Canvas / Proxy | `SceneCanvasBand`、Host proxy | `ScenePainter + AdapterRegistry + Plugin` |
 
 ### 建议阅读顺序
@@ -244,7 +244,7 @@ GuestUiDispatcher
 约束：
 
 - View 树、Window、Drawable、focus 和 UI callback 必须进入同一逻辑 UI 队列。
-- GuestTask 可以在不同 Carrier 上迁移执行，但同一 Dispatcher 不得并发执行两个
+- Guest Java UI 线程运行在专属宿主 OS 线程上；同一 UI Dispatcher 不得并发执行两个
   UI 临界区。
 - `Handler.post`、`View.post`、`runOnUiThread` 和 Choreographer callback 进入
   同一 UI 队列。
@@ -324,7 +324,7 @@ Exporter 不执行宿主类解析，不用宿主 Android 类名模拟 UI 业务�
 ### 3.4 Host Scene Runtime
 
 ```text
-GuestSceneView
+SceneView
   SceneCodec
   SceneStore
   SceneGeometry
@@ -341,7 +341,7 @@ GuestSceneView
 
 ## 4. 宿主组件规范
 
-### 4.1 `GuestSceneView`
+### 4.1 `SceneView`
 
 只负责：
 
@@ -1215,13 +1215,13 @@ ImageAdapter 不负责：
 | 线程 | 工作 |
 | --- | --- |
 | Guest UI Dispatcher | View/Window/Drawable/focus/UI callback 的串行逻辑执行 |
-| Guest Carrier | 执行 UI Task 或其他 GuestTask；不得并发进入同一 UI Dispatcher |
+| Guest OS thread | 执行 Guest Java 线程（含 UI 线程/Looper）或 guest native；不得并发进入同一 UI Dispatcher |
 | Session worker | JNI 会话入口、frame production 和 Host 通信 |
 | Host main | SceneCodec/Store、View 创建、IME、Overlay 和绘制 |
 | Host bridge worker | 字体、TLS、反射、通知等非 UI 能力 |
 
 - 同一 AppProcess 的 UI Dispatcher 在任意时刻只允许一个临界 UI Task。
-- UI Task 更换 Carrier 时必须恢复 Guest logical thread identity。
+- 阻塞 native/IO 等待直接阻塞对应宿主 OS 线程，唤醒通过 Looper/MessageQueue 事件完成。
 - View 树、Window、focus 和 Drawable 状态只能从 UI Dispatcher 修改。
 - SceneStore 和 Android View 对象只在主线程访问。
 - Guest `VObject*` 不得跨线程或跨 Scene 边界传递。
@@ -1311,10 +1311,10 @@ app/src/main/cpp/render_contract/
 Host Scene：
 
 ```text
-app/src/main/java/com/dexvm/host/scene/
-  GuestSceneView.java
-  GuestEditorView.java
-  GuestSurfaceHostView.java
+app/src/main/java/com/nestvm/host/scene/
+  SceneView.java
+  EditorView.java
+  SurfaceHostView.java
   ApkDrawableLoader.java
   SceneMediaResolver.java
   codec/
@@ -1418,7 +1418,7 @@ app/src/main/java/com/dexvm/host/scene/
 - Surface 输入。
 - viewport owner 接管和 CANCEL。
 - 一次手势只产生一条 Guest 语义路径。
-- GuestUiDispatcher 串行执行，Carrier 切换不破坏逻辑 UI 线程身份。
+- GuestUiDispatcher 串行执行，每个 Guest Java 线程保持稳定逻辑线程身份。
 
 ### 14.5 无障碍
 
@@ -1451,7 +1451,7 @@ app/src/main/java/com/dexvm/host/scene/
 
 最终版 UI 架构完成必须同时满足：
 
-1. `GuestSceneView` 只负责组件组合和公共入口。
+1. `SceneView` 只负责组件组合和公共入口。
 2. Scene 只通过 role/trait 驱动宿主行为。
 3. GuestUiDispatcher 是同一 AppProcess UI 状态的唯一串行修改入口。
 4. GuestWindow/ViewRoot 管理 Activity、Dialog 和 Popup 的窗口生命周期。

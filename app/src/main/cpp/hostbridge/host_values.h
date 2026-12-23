@@ -4,7 +4,7 @@
 #include <mutex>
 #include <string>
 
-namespace dexvm::hostbridge {
+namespace nestvm::hostbridge {
 
 inline std::map<std::string, std::string>& HostValues() {
   static std::map<std::string, std::string> values;
@@ -34,4 +34,4 @@ inline void ClearHostValues() {
   HostValues().clear();
 }
 
-}  // namespace dexvm::hostbridge
+}  // namespace nestvm::hostbridge

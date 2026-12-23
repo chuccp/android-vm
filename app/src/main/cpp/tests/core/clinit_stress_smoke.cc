@@ -26,23 +26,23 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/gc.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VArray;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VArray;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 int g_failures = 0;
 
@@ -106,7 +106,7 @@ bool CallStatic(VMState& state, VClass* k, const char* name, Value* out) {
     return false;
   }
   Value r{};
-  if (!dexvm::runtime::InvokeMethod(state, m, nullptr, 0, &r)) {
+  if (!nestvm::runtime::InvokeMethod(state, m, nullptr, 0, &r)) {
     std::printf("FAIL: %s() threw\n", name);
     DumpDiag(state);
     state.ClearException();
@@ -135,7 +135,7 @@ bool CallStaticRef1(VMState& state, VClass* k, const char* name, ObjHeader* arg,
   Value a{};
   a.ref = arg;
   Value r{};
-  if (!dexvm::runtime::InvokeMethod(state, m, &a, 1, &r)) {
+  if (!nestvm::runtime::InvokeMethod(state, m, &a, 1, &r)) {
     std::printf("FAIL: %s(ref) threw\n", name);
     DumpDiag(state);
     state.ClearException();
@@ -677,11 +677,11 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
@@ -690,7 +690,7 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> bytes = ReadFile(argv[1]);
   CHECK(!bytes.empty(), "read clinit_stress.dex");
   std::string derr;
-  auto dex = dexvm::dex::DexFile::Open(bytes.data(), bytes.size(), &derr);
+  auto dex = nestvm::dex::DexFile::Open(bytes.data(), bytes.size(), &derr);
   CHECK(dex != nullptr, "DexFile::Open clinit_stress.dex");
   if (dex == nullptr) {
     std::printf("  dex error: %s\n", derr.c_str());
@@ -731,7 +731,7 @@ int main(int argc, char** argv) {
 
   // ---- 阶段 4：GC 后不变式（帧保守扫描 + 静态引用存活）----
   {
-    dexvm::gc::CollectGarbage(state);
+    nestvm::gc::CollectGarbage(state);
     Value r{};
     bool ok = CallStatic(state, entry, "verify", &r);
     CHECK(ok && r.i == 1, "verify() == true after GC");
@@ -798,12 +798,12 @@ int main(int argc, char** argv) {
   }
 
   // ---- 阶段 8：手工 DEX 堆叠（fixture.dex 模式 fallback；对抗形态）----
-  std::unique_ptr<dexvm::dex::DexFile> adv_dex;
+  std::unique_ptr<nestvm::dex::DexFile> adv_dex;
   {
     std::vector<uint8_t> adv = BuildAdversarialDex();
     CHECK(!adv.empty(), "build adversarial dex");
     std::string derr2;
-    adv_dex = dexvm::dex::DexFile::Open(adv.data(), adv.size(), &derr2);
+    adv_dex = nestvm::dex::DexFile::Open(adv.data(), adv.size(), &derr2);
     CHECK(adv_dex != nullptr, "open adversarial dex");
     if (adv_dex != nullptr) {
       linker.AddAppDexFile(adv_dex.get());
@@ -836,7 +836,7 @@ int main(int argc, char** argv) {
 
   // ---- 终态：GC + verify ----
   {
-    dexvm::gc::CollectGarbage(state);
+    nestvm::gc::CollectGarbage(state);
     Value r{};
     bool ok = CallStatic(state, entry, "verify", &r);
     CHECK(ok && r.i == 1, "verify() == true final");

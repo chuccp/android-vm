@@ -55,6 +55,25 @@ public class WebSettings {
 
     public void setDatabaseEnabled(boolean flag) {}
     public boolean getDatabaseEnabled() { return false; }
+    public void setDatabasePath(String databasePath) {}
+    public void setGeolocationDatabasePath(String databasePath) {}
+    public void setAppCacheEnabled(boolean flag) {}
+    public void setAppCachePath(String appCachePath) {}
+    public void setAppCacheMaxSize(long appCacheMaxSize) {}
+    public void setLayoutAlgorithm(LayoutAlgorithm algorithm) {}
+    public void setStandardFontFamily(String font) {}
+    public void setFixedFontFamily(String font) {}
+    public void setSansSerifFontFamily(String font) {}
+    public void setSerifFontFamily(String font) {}
+    public void setCursiveFontFamily(String font) {}
+    public void setFantasyFontFamily(String font) {}
+    public void setMinimumFontSize(int size) {}
+    public void setMinimumLogicalFontSize(int size) {}
+    public void setDefaultFontSize(int size) {}
+    public void setDefaultFixedFontSize(int size) {}
+    public void setForceUserScalable(boolean flag) {}
+    public void setEnableSmoothTransition(boolean enable) {}
+    public void setLightTouchEnabled(boolean enabled) {}
     public void setAllowFileAccess(boolean allow) {}
     public void setAllowContentAccess(boolean allow) {}
     public void setAllowFileAccessFromFileURLs(boolean allow) {}

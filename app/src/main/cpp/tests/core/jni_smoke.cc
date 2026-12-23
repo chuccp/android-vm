@@ -19,7 +19,7 @@
 #include "core/class_linker.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
-#include "guest_jni/jni_env.h"
+#include "vm_jni/jni_env.h"
 #include "memory/heap.h"
 
 namespace {
@@ -68,28 +68,28 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::string error;
-  auto dex = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
+  auto dex = nestvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
   if (dex == nullptr) {
     std::printf("FAIL: DexFile::Open: %s\n", error.c_str());
     return 1;
   }
 
-  dexvm::mem::Heap heap;
-  dexvm::runtime::InternTable intern;
-  dexvm::runtime::ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::mem::Heap heap;
+  nestvm::runtime::InternTable intern;
+  nestvm::runtime::ClassLinker linker(&heap, &intern);
+  nestvm::runtime::RegisterBuiltins(&linker);
   linker.AddAppDexFile(dex.get());
 
-  dexvm::runtime::VMState state;
+  nestvm::runtime::VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   // 一个 JavaVMExt + 一个 JNIEnvExt（M1：每 GuestTask 一个 Env）
-  dexvm::jni::JavaVMExt vm;
-  dexvm::jni::InitJavaVMExt(&vm);
-  dexvm::jni::JNIEnvExt env;
-  dexvm::jni::InitJNIEnvExt(&env, &vm, &state);
+  nestvm::jni::JavaVMExt vm;
+  nestvm::jni::InitJavaVMExt(&vm);
+  nestvm::jni::JNIEnvExt env;
+  nestvm::jni::InitJNIEnvExt(&env, &vm, &state);
   JNIEnv* e = &env;
 
   // ================= 类与对象 =================
@@ -158,14 +158,14 @@ int main(int argc, char** argv) {
 
   // native 调用帧自动释放（generic stub 语义）
   {
-    dexvm::jni::NativeCallScope scope(&env, 0);
+    nestvm::jni::NativeCallScope scope(&env, 0);
     jobject r5 = e->functions->NewLocalRef(e, calc);
     CHECK(e->functions->GetObjectRefType(e, r5) == JNILocalRefType, "native frame ref live");
   }
   {
     jobject r5 = nullptr;
     {
-      dexvm::jni::NativeCallScope scope(&env, 0);
+      nestvm::jni::NativeCallScope scope(&env, 0);
       r5 = e->functions->NewLocalRef(e, calc);
     }
     CHECK(e->functions->GetObjectRefType(e, r5) == JNIInvalidRefType,
@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
   jobject wlift = e->functions->NewLocalRef(e, w);
   CHECK(wlift != nullptr && e->functions->IsSameObject(e, wlift, g), "weak promote (live)");
   // 模拟 GC weak clear（docs 15.15 "GC may clear entry"）
-  vm.globals.ClearWeak((dexvm::jni::Handle)(uintptr_t) w);
+  vm.globals.ClearWeak((nestvm::jni::Handle)(uintptr_t) w);
   CHECK(e->functions->NewLocalRef(e, w) == nullptr, "cleared weak -> NewLocalRef null");
   CHECK(e->functions->IsSameObject(e, w, nullptr) == JNI_TRUE, "IsSameObject(cleared weak, null)");
   CHECK(e->functions->GetObjectRefType(e, w) == JNIWeakGlobalRefType, "cleared weak still weak entry");
@@ -203,9 +203,9 @@ int main(int argc, char** argv) {
 
   // Encode/Decode 直接往返（docs 15.3/15.4）
   {
-    dexvm::runtime::ObjHeader* raw = dexvm::jni::DecodeJObject(&env, promoted);
+    nestvm::runtime::ObjHeader* raw = nestvm::jni::DecodeJObject(&env, promoted);
     CHECK(raw != nullptr && raw->klass != nullptr, "DecodeJObject");
-    jobject enc = dexvm::jni::EncodeJObject(&env, raw);
+    jobject enc = nestvm::jni::EncodeJObject(&env, raw);
     CHECK(enc != nullptr && e->functions->IsSameObject(e, enc, promoted), "EncodeJObject roundtrip");
   }
 
@@ -457,23 +457,23 @@ int main(int argc, char** argv) {
   jobject mon = e->functions->AllocObject(e, objectCls);
   CHECK(mon != nullptr, "AllocObject java.lang.Object");
   {
-    auto* object = reinterpret_cast<dexvm::runtime::VObject*>(
-        dexvm::jni::DecodeJObject(&env, mon));
+    auto* object = reinterpret_cast<nestvm::runtime::VObject*>(
+        nestvm::jni::DecodeJObject(&env, mon));
     CHECK(object != nullptr &&
               object->field_data() ==
                   reinterpret_cast<uint8_t*>(object) +
-                      sizeof(dexvm::runtime::ObjHeader),
+                      sizeof(nestvm::runtime::ObjHeader),
           "first instance field starts at ART-compatible offset 8");
     CHECK(state.heap != nullptr && state.heap->ObjectIdentity(object) != 0,
           "object identity survives outside the ART header");
   }
   CHECK(e->functions->MonitorEnter(e, mon) == 0 && e->functions->MonitorEnter(e, mon) == 0,
         "MonitorEnter reentrant");
-  CHECK(dexvm::runtime::ObjectMonitorCount(dexvm::jni::DecodeJObject(&env, mon)) == 2,
+  CHECK(nestvm::runtime::ObjectMonitorCount(nestvm::jni::DecodeJObject(&env, mon)) == 2,
         "monitor count == 2");
   CHECK(e->functions->MonitorExit(e, mon) == 0 && e->functions->MonitorExit(e, mon) == 0,
         "MonitorExit unwinds");
-  CHECK(dexvm::runtime::ObjectMonitorCount(dexvm::jni::DecodeJObject(&env, mon)) == 0,
+  CHECK(nestvm::runtime::ObjectMonitorCount(nestvm::jni::DecodeJObject(&env, mon)) == 0,
         "monitor count == 0");
   e->functions->MonitorExit(e, mon);
   CHECK(e->functions->ExceptionCheck(e) == JNI_TRUE, "MonitorExit underflow -> IllegalMonitorState");

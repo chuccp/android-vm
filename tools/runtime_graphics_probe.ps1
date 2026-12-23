@@ -1,17 +1,20 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Package = "com.coke.target"
 )
 
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
 }
 & $adb -s $Serial forward "tcp:$Port" "tcp:$Port" | Out-Null
-& $adb -s $Serial shell run-as com.dexvm.host touch files/files/run_completion_probe
-& $adb -s $Serial shell run-as com.dexvm.host touch files/apps/files/run_completion_probe
+& $adb -s $Serial shell run-as com.nestvm.host touch files/files/run_completion_probe
+& $adb -s $Serial shell run-as com.nestvm.host touch files/apps/files/run_completion_probe
 & $adb -s $Serial logcat -b all -c
 
 $url = "http://127.0.0.1:$Port/mcp"

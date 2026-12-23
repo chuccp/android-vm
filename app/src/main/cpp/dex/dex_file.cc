@@ -22,7 +22,7 @@
 #include "dex/leb128.h"
 #include "dex/mutf8.h"
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 namespace {
 
 // header_item 字段偏移（standard dex，对照 dex_file_structs.h Header）。
@@ -796,4 +796,4 @@ const CodeItem* DexFile::GetCodeItem(uint32_t code_off,
   return impl_->GetCodeItemCached(code_off, error);
 }
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

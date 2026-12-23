@@ -59,13 +59,13 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  dexvm::nativevm::NativeRuntime runtime;
-  char process_root_template[] = "/tmp/dexvm-fixture-root-XXXXXX";
+  nestvm::nativevm::NativeRuntime runtime;
+  char process_root_template[] = "/tmp/nestvm-fixture-root-XXXXXX";
   char* process_root = ::mkdtemp(process_root_template);
   if (process_root == nullptr) return 1;
-  runtime.SetProcessIdentity("com.dexvm.host", process_root, 10001, 10000,
+  runtime.SetProcessIdentity("com.nestvm.host", process_root, 10001, 10000,
                              20001);
-  dexvm::nativevm::NativeLoadResult payload =
+  nestvm::nativevm::NativeLoadResult payload =
       runtime.Load(payload_elf, "/data/app/lib/arm64/libhardened_payload.so");
   if (!payload.ok) {
     std::cerr << "FAIL: payload load: " << payload.error << "\n";
@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
   bool pass = true;
   pass &= Check(runtime.image() != nullptr && runtime.image()->generation() == 1,
                 "first session module generation is 1");
-  dexvm::nativevm::NativeLoadResult fixture =
+  nestvm::nativevm::NativeLoadResult fixture =
       runtime.Load(fixture_elf, "/data/app/lib/arm64/libhardened_fixture.so",
                    true, true);
   pass &= Check(fixture.ok, fixture.ok ? "fixture loaded by guest ELF loader"
@@ -96,15 +96,15 @@ int main(int argc, char** argv) {
                 "payload+fixture have no executable guest mapping");
   bool module_metadata_ok = true;
   for (const auto& range : runtime.address_space().ranges()) {
-    if (range.kind != dexvm::nativevm::GuestMemoryKind::kModuleImage) continue;
+    if (range.kind != nestvm::nativevm::GuestMemoryKind::kModuleImage) continue;
     module_metadata_ok &= range.generation != 0 && range.page_size != 0;
   }
   pass &= Check(module_metadata_ok,
                 "module ranges carry page size and generation metadata");
 
-  dexvm::nativevm::GuestSymbol mix;
-  dexvm::nativevm::GuestSymbol on_load_symbol;
-  dexvm::nativevm::GuestSymbol pthread_symbol;
+  nestvm::nativevm::GuestSymbol mix;
+  nestvm::nativevm::GuestSymbol on_load_symbol;
+  nestvm::nativevm::GuestSymbol pthread_symbol;
   pass &= Check(runtime.FindExport("hp_mix_7f", &mix),
                 "payload export retained in guest module graph");
   pass &= Check(runtime.FindExport("JNI_OnLoad", &on_load_symbol),
@@ -121,12 +121,12 @@ int main(int argc, char** argv) {
   std::string jni_error;
   pass &= Check(runtime.PrepareJniShell(&jni_error),
                 jni_error.empty() ? "guest JavaVM/JNIEnv shell prepared" : jni_error);
-  dexvm::nativevm::NativeCallResult on_load = runtime.CallJniOnLoad();
+  nestvm::nativevm::NativeCallResult on_load = runtime.CallJniOnLoad();
   pass &= Check(on_load.ok && on_load.value == 0x00010006,
                 on_load.ok ? "JNI_OnLoad returned JNI_VERSION_1_6"
                            : on_load.error);
 
-  dexvm::nativevm::NativeCallResult mixed = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult mixed = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_a", {0, 0, 7});
   pass &= Check(mixed.ok && mixed.value == 722178,
                 "fixture a(7) executes through guest CPU and payload");
@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
           runtime.address_space().Write(dl_program, dl_code.data(),
                                         dl_code.size() * sizeof(uint32_t)),
       "Guest dlopen/dlsym program prepared");
-  dexvm::nativevm::NativeCallResult dl_result =
+  nestvm::nativevm::NativeCallResult dl_result =
       runtime.CallAddress(dl_program, {});
   uint64_t dl_handle = 0;
   uint64_t dl_function = 0;
@@ -216,25 +216,25 @@ int main(int argc, char** argv) {
                         callback_code.size() * sizeof(uint32_t)) &&
                     runtime.address_space().WriteU64(iterate_count, 0),
                 "Guest dl_iterate_phdr program prepared");
-  dexvm::nativevm::NativeCallResult iterate =
+  nestvm::nativevm::NativeCallResult iterate =
       runtime.CallAddress(iterate_program, {});
   uint64_t iterate_observed = 0;
   runtime.address_space().ReadU64(iterate_count, &iterate_observed);
   pass &= Check(iterate.ok && iterate.value == 2 &&
                     iterate_observed == 2,
                 "Guest dl_iterate_phdr exposes both Guest modules");
-  dexvm::nativevm::NativeCallResult pthread = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult pthread = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativePthreadProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(pthread.ok && pthread.value == 588,
                 pthread.ok ? "fixture pthread probe passed (result " +
                                  std::to_string(pthread.value) + ")"
                            : pthread.error);
-  dexvm::nativevm::NativeCallResult syscall = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult syscall = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeSyscallProbe",
       {runtime.guest_jni_env(), 0});
   if (!syscall.ok || syscall.value != 589) {
-    dexvm::nativevm::GuestSymbol stage_symbol;
+    nestvm::nativevm::GuestSymbol stage_symbol;
     if (runtime.FindExport("g_syscall_stage", &stage_symbol)) {
       uint32_t stage = 0;
       runtime.address_space().ReadU32(stage_symbol.address, &stage);
@@ -245,42 +245,42 @@ int main(int argc, char** argv) {
                 syscall.ok ? "fixture syscall probe passed (result " +
                                  std::to_string(syscall.value) + ")"
                            : syscall.error);
-  dexvm::nativevm::NativeCallResult format = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult format = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeFormatProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(format.ok && format.value == 596,
                 format.ok ? "fixture printf/varargs probe passed (result " +
                                 std::to_string(format.value) + ")"
                           : format.error);
-  dexvm::nativevm::NativeCallResult math = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult math = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeMathProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(math.ok && math.value == 597,
                 math.ok ? "fixture libm probe passed (result " +
                               std::to_string(math.value) + ")"
                         : math.error);
-  dexvm::nativevm::NativeCallResult system = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult system = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeSystemProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(system.ok && system.value == 598,
                 system.ok ? "fixture system observation probe passed (result " +
                                 std::to_string(system.value) + ")"
                           : system.error);
-  dexvm::nativevm::NativeCallResult libc = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult libc = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeLibcProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(libc.ok && libc.value == 599,
                 libc.ok ? "fixture string/ctype probe passed (result " +
                               std::to_string(libc.value) + ")"
                         : libc.error);
-  dexvm::nativevm::NativeCallResult socket = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult socket = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeSocketProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(socket.ok && socket.value == 600,
                 socket.ok ? "fixture native socket probe passed (result " +
                                 std::to_string(socket.value) + ")"
                           : socket.error);
-  dexvm::nativevm::NativeCallResult environment = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult environment = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_nativeEnvProbe",
       {runtime.guest_jni_env(), 0});
   pass &= Check(environment.ok && environment.value == 601,
@@ -288,7 +288,7 @@ int main(int argc, char** argv) {
                                       std::to_string(environment.value) + ")"
                                 : environment.error);
 
-  dexvm::nativevm::NativeCallResult identity = runtime.CallExport(
+  nestvm::nativevm::NativeCallResult identity = runtime.CallExport(
       "Java_com_coke_vm_HardenedNativeFixture_c", {0, 0});
   const uint32_t expected_identity =
       1u ^ 10001u;
@@ -304,8 +304,8 @@ int main(int argc, char** argv) {
                      static_cast<uint32_t>(identity.value) == (expected_identity ^ 1u)),
                 "fixture c() executes dladdr/getpid identity path");
 
-  dexvm::nativevm::NativeRuntime second_session;
-  dexvm::nativevm::NativeLoadResult second_payload =
+  nestvm::nativevm::NativeRuntime second_session;
+  nestvm::nativevm::NativeLoadResult second_payload =
       second_session.Load(payload_elf, "/data/app/lib/arm64/libhardened_payload.so");
   pass &= Check(second_payload.ok && second_session.image() != nullptr &&
                     second_session.image()->generation() == 1,

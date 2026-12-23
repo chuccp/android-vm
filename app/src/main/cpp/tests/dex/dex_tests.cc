@@ -17,11 +17,11 @@
 
 namespace {
 
-using dexvm::dex::ClassData;
-using dexvm::dex::CodeItem;
-using dexvm::dex::DexFile;
-using dexvm::dex::EncodedValue;
-using dexvm::dex::InsnWidth;
+using nestvm::dex::ClassData;
+using nestvm::dex::CodeItem;
+using nestvm::dex::DexFile;
+using nestvm::dex::EncodedValue;
+using nestvm::dex::InsnWidth;
 
 // ---- 简单断言宏 ----
 const char* g_test = "";
@@ -93,8 +93,8 @@ bool FindMethod(const DexFile& dex, int class_def_idx, const std::string& name,
   if (!dex.GetClassData(static_cast<uint32_t>(class_def_idx), &cd, error)) {
     return false;
   }
-  auto check = [&](const dexvm::dex::EncodedMethod& m) -> bool {
-    const dexvm::dex::MethodId& id = dex.GetMethodId(m.method_idx);
+  auto check = [&](const nestvm::dex::EncodedMethod& m) -> bool {
+    const nestvm::dex::MethodId& id = dex.GetMethodId(m.method_idx);
     if (dex.GetString(id.name_idx) != name) {
       return false;
     }
@@ -157,7 +157,7 @@ void Put32(std::vector<uint8_t>& v, uint32_t x) {
 }
 void PutUleb(std::vector<uint8_t>& v, uint32_t x) {
   uint8_t buf[5];
-  uint8_t* end = dexvm::dex::WriteUleb128(buf, x);
+  uint8_t* end = nestvm::dex::WriteUleb128(buf, x);
   v.insert(v.end(), buf, end);
 }
 
@@ -430,7 +430,7 @@ void TestProtoParams(const std::vector<uint8_t>& fx) {
   // mix(int, String, double, Calc) -> (I Ljava/lang/String; D Lfixture/Calc;)J
   uint32_t mi = 0, code_off = 0;
   EXPECT_TRUE(FindMethod(*dex, calc_idx, "mix", 4, &mi, &code_off, &error));
-  const dexvm::dex::MethodId& id = dex->GetMethodId(mi);
+  const nestvm::dex::MethodId& id = dex->GetMethodId(mi);
   uint32_t proto = id.proto_idx;
   EXPECT_EQ(dex->GetProtoParamCount(proto), 4);
   EXPECT_STR(std::string(dex->GetTypeDescriptor(dex->GetProtoParamTypeIdx(proto, 0))), "I");
@@ -471,7 +471,7 @@ void TestClassData(const std::vector<uint8_t>& fx) {
   EXPECT_EQ(cd.virtual_methods.size(), 2);
 
   // field_idx_diff/method_idx_diff 累积：绝对 idx 严格递增且在表内。
-  auto check_fields = [&](const std::vector<dexvm::dex::EncodedField>& v) {
+  auto check_fields = [&](const std::vector<nestvm::dex::EncodedField>& v) {
     uint32_t prev = 0;
     bool first = true;
     for (const auto& f : v) {
@@ -482,7 +482,7 @@ void TestClassData(const std::vector<uint8_t>& fx) {
       EXPECT_TRUE(f.access_flags != 0);
     }
   };
-  auto check_methods = [&](const std::vector<dexvm::dex::EncodedMethod>& v) {
+  auto check_methods = [&](const std::vector<nestvm::dex::EncodedMethod>& v) {
     uint32_t prev = 0;
     bool first = true;
     for (const auto& m : v) {

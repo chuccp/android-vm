@@ -178,7 +178,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
 
         String method = getRequestMethod();
         if (target.getProtocol().equals("http")) {
-            android.util.Log.i("DexVmHttp", "http " + method + " " + target
+            android.util.Log.i("NestVmHttp", "http " + method + " " + target
                     + " doOutput=" + doOutput);
         }
         boolean hasContentLength = firstHeaderValue("content-length") != null;
@@ -225,7 +225,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             head.append("Accept-Encoding: identity\r\n");
         }
         if (firstHeaderValue("user-agent") == null) {
-            head.append("User-Agent: dexvm/1.0\r\n");
+            head.append("User-Agent: nestvm/1.0\r\n");
         }
         if (doOutput && firstHeaderValue("content-type") == null
                 && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
@@ -266,7 +266,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             if (body.length > 0) socketOut.write(body);
             socketOut.flush();
             if (url.getProtocol().equals("http")) {
-                android.util.Log.i("DexVmHttp", "req " + url + " len=" + body.length
+                android.util.Log.i("NestVmHttp", "req " + url + " len=" + body.length
                         + " body=[" + new String(body, "UTF-8") + "]");
             }
             return;
@@ -275,7 +275,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             ChunkedOutputStream cos = (ChunkedOutputStream) out;
             cos.finish();
             if (url.getProtocol().equals("http")) {
-                android.util.Log.i("DexVmHttp", "req " + url + " hdrs=" + requestHeaders
+                android.util.Log.i("NestVmHttp", "req " + url + " hdrs=" + requestHeaders
                         + " body=[" + cos.dbg.toString("UTF-8") + "]");
             }
         } else if (out != null) {
@@ -389,7 +389,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                 } catch (Throwable ignored) {
                 }
             }
-            android.util.Log.i("DexVmHttp", "rsp " + url + " code=" + responseCode
+            android.util.Log.i("NestVmHttp", "rsp " + url + " code=" + responseCode
                     + " len=" + header("content-length") + " te=" + header("transfer-encoding")
                     + " ce=" + header("content-encoding") + " am=" + header("x-am-code")
                     + " signLen=" + (header("x-am-sign") == null ? -1 : header("x-am-sign").length())
@@ -551,7 +551,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         if (deferredRequest && requestOut != null) {
             StackTraceElement[] st = new Exception().getStackTrace();
             for (int i = 0; i < Math.min(18, st.length); i++) {
-                android.util.Log.i("DexVmHttpStack", "out#" + i + " " + st[i]);
+                android.util.Log.i("NestVmHttpStack", "out#" + i + " " + st[i]);
             }
         }
         return requestOut != null ? requestOut : socketOut;
@@ -711,7 +711,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         public synchronized void write(byte[] b, int off, int len) {
             int nz = 0;
             for (int i = 0; i < len; i++) if (b[off + i] != 0) nz++;
-            android.util.Log.i("DexVmHttp", "baos.write len=" + len + " nz=" + nz
+            android.util.Log.i("NestVmHttp", "baos.write len=" + len + " nz=" + nz
                     + " first=" + (len > 0 ? (b[off] & 0xff) : -1));
             super.write(b, off, len);
         }

@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_apk_run_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_apk_run_tests"
 
 RUNTIME_DEX="$ROOT/runtime-libs/build/runtime-dex/runtime.dex"
 TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
@@ -40,12 +40,12 @@ if [ ! -f "$TARGET_APK" ]; then
   exit 1
 fi
 
-# 1. 编译（DEXVM_SESSION_IO：apk_resources/*.cc + zlib，APK zip 解析；
+# 1. 编译（NESTVM_SESSION_IO：apk_resources/*.cc + zlib，APK zip 解析；
 #    coroutine：RunGuestMain main GuestTask 上下文——挂起式 clinit 探针需要）
 echo "==== compile apk_run_smoke ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
-  -DDEXVM_SESSION_IO \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -DNESTVM_SESSION_IO \
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \

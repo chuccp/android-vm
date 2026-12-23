@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 Value RefClear(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value RefFalse(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -12,4 +12,4 @@ Value RefInit2(VMState& state, VObject* self, const Value* args, size_t n, bool*
 Value RefNoop(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value RefQueuePoll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

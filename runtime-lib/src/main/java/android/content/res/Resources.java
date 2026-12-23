@@ -59,7 +59,7 @@ public class Resources {
         dm.heightPixels = VmContext.heightPixels();
         if (!sLoggedMetrics) {
             sLoggedMetrics = true;
-            android.util.Log.d("DexVmRes", "displayMetrics=" + dm);
+            android.util.Log.d("NestVmRes", "displayMetrics=" + dm);
         }
         return dm;
     }

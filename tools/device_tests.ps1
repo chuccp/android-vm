@@ -9,7 +9,7 @@
   macOS 都能跑。
 
   构建分两步：
-    1) CMake + NDK 工具链把 core/memory/dex/coroutine/bridge 等编成静态库；
+    1) CMake + NDK 工具链把 core/memory/dex/bridge 等编成静态库；
     2) 每个套件只编译 tests/core/<suite>.cc，再与静态库组链接。
   第 2 步不能像宿主脚本那样手列源文件：Android 下 __ANDROID__ 路径会额外引用
   bridge / hostbridge / timer_queue 符号，手列必然链接失败。
@@ -21,14 +21,14 @@
 #>
 [CmdletBinding()]
 param(
-  [string[]]$Suites = @('coroutine_smoke', 'gc_smoke', 'gc_auto_smoke', 'thread_wait_smoke'),
+  [string[]]$Suites = @('gc_smoke', 'gc_auto_smoke', 'thread_wait_smoke'),
   [string]$Abi = '',
   [int]$Api = 31,
   [string]$Ndk = '',
   [string]$Adb = '',
   [string]$SdkRoot = '',
   [string]$BuildDir = '',
-  [string]$DeviceDir = '/data/local/tmp/dexvm_tests',
+  [string]$DeviceDir = '/data/local/tmp/nestvm_tests',
   [switch]$SkipBuild,
   [switch]$ListSuites
 )
@@ -82,11 +82,6 @@ function Get-SuiteDefs {
   return @{
     'gc_smoke' = @{
       Test     = (Join-Path $Cpp 'tests/core/gc_smoke.cc')
-      Inputs   = @()
-      ArgNames = @()
-    }
-    'coroutine_smoke' = @{
-      Test     = (Join-Path $Cpp 'tests/core/coroutine_smoke.cc')
       Inputs   = @()
       ArgNames = @()
     }
@@ -156,7 +151,7 @@ $cmake = Resolve-Tool -Explicit '' -Name 'cmake' -Candidates @(
 $ninja = Resolve-Tool -Explicit '' -Name 'ninja' -Candidates @(
   (Join-Path $SdkRoot "cmake/3.22.1/bin/ninja$exe"))
 
-if (-not $BuildDir) { $BuildDir = Join-Path ([System.IO.Path]::GetTempPath()) 'dexvm-device-tests' }
+if (-not $BuildDir) { $BuildDir = Join-Path ([System.IO.Path]::GetTempPath()) 'nestvm-device-tests' }
 # 按 ABI/API 分目录：避免复用上一次失败配置留下的坏 CMakeCache.txt。
 $cmakeDir = Join-Path $BuildDir "cmake-$Abi-$Api"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
@@ -229,11 +224,11 @@ foreach ($suite in $Suites) {
   $remoteArgs = (($def.ArgNames | ForEach-Object { "$DeviceDir/$_" }) -join ' ')
   # 注意：$? 必须用单引号拼接——放在双引号串里会被 PowerShell 展开成 True/False，
   # 远端 shell 拿到的就不是退出码了。
-  $cmdline = "$DeviceDir/$suite $remoteArgs; echo __DEXVM_EXIT__=" + '$?'
+  $cmdline = "$DeviceDir/$suite $remoteArgs; echo __NESTVM_EXIT__=" + '$?'
   $out = Invoke-Adb shell $cmdline
   Write-Host $out
 
-  $m = [regex]::Match($out, '__DEXVM_EXIT__=(\d+)')
+  $m = [regex]::Match($out, '__NESTVM_EXIT__=(\d+)')
   $code = if ($m.Success) { [int]$m.Groups[1].Value } else { 1 }
   $ok = ($code -eq 0)
   if ($ok) { Write-Host "PASS $suite" } else { Write-Host "FAIL $suite (exit=$code)" }

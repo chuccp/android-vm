@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <type_traits>
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 enum class VmMemoryOrder : uint8_t {
   kRelaxed,
@@ -138,4 +138,4 @@ class VmAtomic {
   std::atomic<T> value_;
 };
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

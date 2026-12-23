@@ -14,7 +14,7 @@ public class RuntimeLifecycleProvider extends ContentProvider {
     @Override
     public boolean onCreate() {
         RuntimeLifecycleApp.lifecycleLog += "provider.onCreate;";
-        Log.i("DexVmTargetLifecycle", "Provider.onCreate");
+        Log.i("NestVmTargetLifecycle", "Provider.onCreate");
         return true;
     }
 

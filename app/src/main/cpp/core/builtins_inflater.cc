@@ -6,7 +6,7 @@
 
 #include <zlib.h>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 // ---- java.util.zip.Inflater native 面（zlib 直通；gzip 响应解码）----
 // OkHttp 透明 gzip / GZIPInputStream 依赖；此前 native 槽未绑定，响应体
@@ -435,4 +435,4 @@ Value DeflaterEnd(VMState &state, VObject *self, const Value *args, size_t n,
   return Value{};
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

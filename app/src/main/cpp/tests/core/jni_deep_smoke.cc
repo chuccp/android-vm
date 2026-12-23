@@ -26,8 +26,8 @@
 #include "core/interpreter.h"
 #include "core/thread_runtime.h"
 #include "dex/dex_file.h"
-#include "guest_jni/handle_table.h"
-#include "guest_jni/jni_env.h"
+#include "vm_jni/handle_table.h"
+#include "vm_jni/jni_env.h"
 #include "native_binding/native_manager.h"
 #include "memory/heap.h"
 
@@ -45,16 +45,16 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 std::vector<uint8_t> ReadFile(const char* path) {
   std::vector<uint8_t> out;
@@ -96,8 +96,8 @@ bool g_slot_mono_ok = true;
 bool NoteRetSlot(jobject h) {
   if (h == nullptr) return true;
   uint32_t idx = 0, gen = 0;
-  if (!dexvm::jni::DecodeHandle(
-          static_cast<dexvm::jni::Handle>(reinterpret_cast<uintptr_t>(h)), &idx, &gen)) {
+  if (!nestvm::jni::DecodeHandle(
+          static_cast<nestvm::jni::Handle>(reinterpret_cast<uintptr_t>(h)), &idx, &gen)) {
     g_slot_mono_ok = false;
     return false;
   }
@@ -426,17 +426,17 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::string error;
-  auto dex = dexvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
+  auto dex = nestvm::dex::DexFile::Open(dex_bytes.data(), dex_bytes.size(), &error);
   if (dex == nullptr) {
     std::printf("FAIL: DexFile::Open: %s\n", error.c_str());
     return 1;
   }
 
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   linker.AddAppDexFile(dex.get());
 
   VMState state;
@@ -445,10 +445,10 @@ int main(int argc, char** argv) {
   state.linker = &linker;
   g_state = &state;
 
-  dexvm::jni::JavaVMExt vm;
-  dexvm::jni::InitJavaVMExt(&vm);
-  dexvm::jni::JNIEnvExt env;
-  dexvm::jni::InitJNIEnvExt(&env, &vm, &state);
+  nestvm::jni::JavaVMExt vm;
+  nestvm::jni::InitJavaVMExt(&vm);
+  nestvm::jni::JNIEnvExt env;
+  nestvm::jni::InitJNIEnvExt(&env, &vm, &state);
   JNIEnv* e = &env;
   g_env = e;
 
@@ -472,7 +472,7 @@ int main(int argc, char** argv) {
   jint reg = e->functions->RegisterNatives(e, deepCls, kNatives, 9);
   CHECK(reg == 0, "RegisterNatives(9 SecNeo-shape callbacks)");
 
-  VClass* deepKlass = reinterpret_cast<VClass*>(dexvm::jni::DecodeJObject(&env, deepCls));
+  VClass* deepKlass = reinterpret_cast<VClass*>(nestvm::jni::DecodeJObject(&env, deepCls));
   VMethod* loop_m = FindMethod(deepKlass, "loopProbe", true);
   VMethod* iface_m = FindMethod(deepKlass, "ifaceProbe", true);
   VMethod* str_m = FindMethod(deepKlass, "strProbe", true);
@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
 
   // 全部语义面在 main GuestTask fiber 上执行（栈口径受测面）
   bool ran = false;
-  bool ok = dexvm::runtime::RunGuestMain(state, [&](VMState& st) -> bool {
+  bool ok = nestvm::runtime::RunGuestMain(state, [&](VMState& st) -> bool {
     ran = true;
     Value rv{};
 
@@ -606,7 +606,7 @@ int main(int argc, char** argv) {
       Value args[3]{};
       // local-ref 耗尽用例会故意打满当前表；递归守卫改用 GlobalRef 持有
       // receiver，避免把“测试持有的 local handle 已耗尽”误当成递归缺陷。
-      args[0].ref = dexvm::jni::DecodeJObject(&env, self_global);
+      args[0].ref = nestvm::jni::DecodeJObject(&env, self_global);
       args[1].l = 100;
       args[2] = sval;
       g_cycles = 0;
@@ -706,14 +706,14 @@ int main(int argc, char** argv) {
   // ============================================================
   std::printf("---- scheduler budget abort attribution ----\n");
   {
-    using dexvm::runtime::GuestRunFailureReason;
-    using dexvm::runtime::GuestRuntimeReset;
-    using dexvm::runtime::SetGuestRunBudgetMs;
+    using nestvm::runtime::GuestRunFailureReason;
+    using nestvm::runtime::GuestRuntimeReset;
+    using nestvm::runtime::SetGuestRunBudgetMs;
     SetGuestRunBudgetMs(1);
-    bool bok = dexvm::runtime::RunGuestMain(state, [&](VMState& s) -> bool {
+    bool bok = nestvm::runtime::RunGuestMain(state, [&](VMState& s) -> bool {
       for (int i = 0; i < 100000000; i++) {
-        if (dexvm::runtime::GuestExecutionCancelled()) break;
-        dexvm::runtime::GuestSafepointPoll();
+        if (nestvm::runtime::GuestExecutionCancelled()) break;
+        nestvm::runtime::GuestSafepointPoll();
         (void)s;
       }
       return true;

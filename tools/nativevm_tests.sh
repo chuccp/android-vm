@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
 TARGET_APK="$ROOT/target-app/build/outputs/apk/debug/target-app-debug.apk"
-OUT="${TMPDIR:-/tmp}/dexvm_nativevm_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_nativevm_tests"
 PAYLOAD="$OUT/libhardened_payload.so"
 SECTIONLESS="$OUT/libhardened_sectionless.so"
 FIXTURE="$OUT/libhardened_fixture.so"
@@ -94,11 +94,11 @@ echo "==== native ABI manifests ===="
 "$ROOT/tools/native_abi_audit.sh"
 
 echo "==== compile nativevm payload smoke ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -107,10 +107,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -121,14 +121,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -139,11 +139,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/a64_decode_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -152,10 +152,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -166,14 +166,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -184,19 +184,19 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/a64_extended_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/tests/nativevm/sectionless_elf_smoke.cc" \
   -o "$OUT/sectionless_elf_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -205,10 +205,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -219,14 +219,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -237,11 +237,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/a64_payload_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -250,10 +250,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -264,14 +264,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -282,11 +282,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/fixture_load_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
@@ -294,23 +294,23 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
   "$CPP/nativevm/thread_condition.cc" \
   "$CPP/nativevm/thread_mutex.cc" \
   "$CPP/nativevm/thread_rwlock.cc" \
-  "$CPP/tests/nativevm/guest_thread_smoke.cc" \
+  "$CPP/tests/nativevm/vm_thread_smoke.cc" \
   -lm \
-  -o "$OUT/guest_thread_smoke"
+  -o "$OUT/vm_thread_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -319,8 +319,8 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -337,10 +337,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
@@ -351,11 +351,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/runtime_pthread_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -364,10 +364,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -378,14 +378,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -396,19 +396,19 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/advanced_load_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/native_binding/guest_native_search.cc" \
-  "$CPP/tests/nativevm/guest_native_search_smoke.cc" \
-  -o "$OUT/guest_native_search_smoke"
+  "$CPP/native_binding/native_search.cc" \
+  "$CPP/tests/nativevm/vm_native_search_smoke.cc" \
+  -o "$OUT/vm_native_search_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -417,10 +417,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -431,14 +431,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -449,11 +449,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/android_packed_load_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -462,10 +462,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -476,14 +476,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -494,11 +494,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/tls_load_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -507,10 +507,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -521,14 +521,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -539,11 +539,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/smc_load_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -552,10 +552,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -566,14 +566,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -584,11 +584,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/signal_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -597,10 +597,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -611,14 +611,14 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -629,11 +629,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/signal_load_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -642,10 +642,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -656,29 +656,29 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
   "$CPP/nativevm/thread_condition.cc" \
   "$CPP/nativevm/thread_mutex.cc" \
   "$CPP/nativevm/thread_rwlock.cc" \
-  "$CPP/tests/nativevm/guest_format_smoke.cc" \
+  "$CPP/tests/nativevm/vm_format_smoke.cc" \
   -lm \
-  -o "$OUT/guest_format_smoke"
+  -o "$OUT/vm_format_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
@@ -686,8 +686,8 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -698,11 +698,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/pthread_sync_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
@@ -710,8 +710,8 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -722,11 +722,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/futex_queue_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
@@ -734,8 +734,8 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -746,11 +746,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/thread_identity_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
@@ -758,15 +758,15 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -777,11 +777,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/syscall_core_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
@@ -790,10 +790,10 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_format.cc" \
-  "$CPP/nativevm/guest_math.cc" \
-  "$CPP/nativevm/guest_string.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_format.cc" \
+  "$CPP/nativevm/vm_math.cc" \
+  "$CPP/nativevm/vm_string.cc" \
   "$CPP/nativevm/external_call_io.cc" \
   "$CPP/nativevm/external_call_memory_io.cc" \
   "$CPP/nativevm/external_call_platform.cc" \
@@ -804,29 +804,29 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/native_runtime.cc" \
   "$CPP/nativevm/module_loader.cc" \
   "$CPP/nativevm/process_fs.cc" \
-  "$CPP/nativevm/guest_signal.cc" \
+  "$CPP/nativevm/vm_signal.cc" \
   "$CPP/nativevm/syscall_dispatch.cc" \
   "$CPP/nativevm/syscall_event.cc" \
   "$CPP/nativevm/syscall_fd.cc" \
   "$CPP/nativevm/syscall_io.cc" \
   "$CPP/nativevm/syscall_net.cc" \
   "$CPP/nativevm/syscall_vfs.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
   "$CPP/nativevm/thread_condition.cc" \
   "$CPP/nativevm/thread_mutex.cc" \
   "$CPP/nativevm/thread_rwlock.cc" \
-  "$CPP/tests/nativevm/guest_libc_vfs_smoke.cc" \
+  "$CPP/tests/nativevm/vm_libc_vfs_smoke.cc" \
   -lm \
-  -o "$OUT/guest_libc_vfs_smoke"
+  -o "$OUT/vm_libc_vfs_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
@@ -834,8 +834,8 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/a64_cpu_vector.cc" \
   "$CPP/nativevm/a64_crypto.cc" \
   "$CPP/nativevm/a64_cpu_memory.cc" \
-  "$CPP/nativevm/guest_futex.cc" \
-  "$CPP/nativevm/guest_thread.cc" \
+  "$CPP/nativevm/vm_futex.cc" \
+  "$CPP/nativevm/vm_thread.cc" \
   "$CPP/nativevm/thread_attributes.cc" \
   "$CPP/nativevm/thread_barrier.cc" \
   "$CPP/nativevm/thread_cancel.cc" \
@@ -846,11 +846,11 @@ echo "==== compile nativevm payload smoke ===="
   -lm \
   -o "$OUT/carrier_stress_smoke"
 
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
   -pthread \
   -I "$CPP" \
-  "$CPP/nativevm/guest_address_space.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/tests/nativevm/address_space_thread_smoke.cc" \
   -lm \
   -o "$OUT/address_space_thread_smoke"
@@ -858,7 +858,7 @@ echo "==== compile nativevm payload smoke ===="
 echo "==== host loader symbol audit ===="
 if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" \
     "$OUT/a64_extended_smoke" "$OUT/fixture_load_smoke" \
-    "$OUT/guest_thread_smoke" "$OUT/runtime_pthread_smoke" \
+    "$OUT/vm_thread_smoke" "$OUT/runtime_pthread_smoke" \
     "$OUT/advanced_load_smoke" \
     "$OUT/android_packed_load_smoke" \
     "$OUT/tls_load_smoke" \
@@ -867,7 +867,7 @@ if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" \
     "$OUT/signal_load_smoke" \
     "$OUT/pthread_sync_smoke" "$OUT/futex_queue_smoke" \
     "$OUT/thread_identity_smoke" "$OUT/carrier_stress_smoke" \
-    "$OUT/syscall_core_smoke" "$OUT/guest_libc_vfs_smoke" \
+    "$OUT/syscall_core_smoke" "$OUT/vm_libc_vfs_smoke" \
     "$OUT/address_space_thread_smoke" |
     awk '{print $NF}' | sed 's/^_//' | rg -q '^(dlopen|dlsym)$'; then
   echo "FAIL: nativevm smoke has a direct host loader import" >&2
@@ -888,7 +888,7 @@ echo "==== execute sectionless ELF module ===="
 "$OUT/sectionless_elf_smoke" "$SECTIONLESS" hp_alive_7f
 
 echo "==== guest thread/TLS smoke ===="
-"$OUT/guest_thread_smoke"
+"$OUT/vm_thread_smoke"
 
 echo "==== guest pthread create/join through runtime ===="
 "$OUT/runtime_pthread_smoke" "$PAYLOAD"
@@ -900,7 +900,7 @@ echo "==== Guest RELR/IFUNC/dynamic symbols ===="
 "$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED" "$ANDROID_PACKED" \
   "$CYCLE_A" "$CYCLE_B"
 echo "==== Guest native namespace search ===="
-"$OUT/guest_native_search_smoke"
+"$OUT/vm_native_search_smoke"
 
 echo "==== Android packed RELA ===="
 "$OUT/android_packed_load_smoke" "$IFUNC_PROVIDER" "$ANDROID_PACKED"
@@ -918,7 +918,7 @@ echo "==== target Guest signal module ===="
 "$OUT/signal_load_smoke" "$SIGNAL_LIBRARY"
 
 echo "==== Guest printf/varargs/format ===="
-"$OUT/guest_format_smoke"
+"$OUT/vm_format_smoke"
 
 echo "==== guest futex queue/requeue/wake-op ===="
 "$OUT/futex_queue_smoke"
@@ -933,7 +933,7 @@ echo "==== Guest syscall/FD/mmap ===="
 "$OUT/syscall_core_smoke"
 
 echo "==== Guest libc VFS facade ===="
-"$OUT/guest_libc_vfs_smoke"
+"$OUT/vm_libc_vfs_smoke"
 
 echo "==== GuestAddressSpace concurrency ===="
 "$OUT/address_space_thread_smoke"

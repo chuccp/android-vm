@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <string>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 // op kind（与宿主桥接线程协议一致）
 enum TlsOpKind : uint8_t {
@@ -92,4 +92,4 @@ void TlsShutdown();
 // 复位 shutdown（下次 TlsTakeRequest 重新阻塞取请求）。
 void TlsResume();
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

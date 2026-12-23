@@ -1,10 +1,10 @@
 #include "framework/ui_dispatcher.h"
 
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/interpreter.h"
-#include "vm/runtime_state.h"
+#include "core/runtime_state.h"
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
 void UiTaskSerialGate::Enter() {
   mutex_.lock();
@@ -26,9 +26,9 @@ void GuestUiDispatcher::EnterUiTask() { serial_gate_.Enter(); }
 void GuestUiDispatcher::ExitUiTask() { serial_gate_.Exit(); }
 
 bool GuestUiDispatcher::BeginFrame(int64_t frame_time_nanos) {
-  state_.guest.frame_token++;
+  state_.guest.view.frame_token++;
   bool pending = false;
-  dexvm::runtime::DispatchGuestChoreographerFrame(
+  nestvm::runtime::DispatchGuestChoreographerFrame(
       state_, frame_time_nanos, &pending);
   frame_scheduler_.OnFrame(frame_time_nanos, pending);
   return pending;
@@ -37,8 +37,8 @@ bool GuestUiDispatcher::BeginFrame(int64_t frame_time_nanos) {
 bool GuestUiDispatcher::PumpMessages(std::string* error, size_t* dispatched) {
   // 实时 UI tick 公平预算：应用 Handler 自投递消息时，
   // 单个 tick 最多派发 8 条/16ms，保证输入与 traversal 不会被消息洪水饿死。
-  return dexvm::runtime::PumpLooperQueuesRealtimeBudget(
+  return nestvm::runtime::PumpLooperQueuesRealtimeBudget(
       state_, error, dispatched, /*max_messages=*/8, /*time_budget=*/true);
 }
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

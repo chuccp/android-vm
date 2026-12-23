@@ -2,12 +2,15 @@ plugins {
     id("com.android.application")
 }
 
+fun nestvmFlag(name: String): Boolean =
+    providers.gradleProperty(name).orNull?.toBoolean() == true
+
 android {
-    namespace = "com.dexvm.host"
+    namespace = "com.nestvm.host"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.dexvm.host"
+        applicationId = "com.nestvm.host"
         minSdk = 31
         targetSdk = 35
         versionCode = 1
@@ -18,15 +21,9 @@ android {
         }
         externalNativeBuild {
             cmake {
-                arguments += "-DDEXVM_VIEW_DIAG=" +
-                        (providers.gradleProperty("dexvmViewDiag")
-                            .orNull?.toBoolean() == true).toString().uppercase()
-                arguments += "-DDEXVM_CALL_DIAGNOSTICS=" +
-                        (providers.gradleProperty("dexvmCallDiagnostics")
-                            .orNull?.toBoolean() == true).toString().uppercase()
-                arguments += "-DDEXVM_ALLOW_HOST_ABI_GUEST=" +
-                        (providers.gradleProperty("dexvmAllowHostAbiGuest")
-                            .orNull?.toBoolean() == true).toString().uppercase()
+                arguments += "-DNESTVM_VIEW_DIAG=" + nestvmFlag("nestvmViewDiag").toString().uppercase()
+                arguments += "-DNESTVM_CALL_DIAGNOSTICS=" + nestvmFlag("nestvmCallDiagnostics").toString().uppercase()
+                arguments += "-DNESTVM_ALLOW_HOST_ABI_GUEST=" + nestvmFlag("nestvmAllowHostAbiGuest").toString().uppercase()
             }
         }
     }

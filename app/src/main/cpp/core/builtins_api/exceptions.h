@@ -2,7 +2,7 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 ObjHeader* GetRefSlot(VObject* o, VClass* k, const char* name);
 VObject* MakeStackTraceElement(VMState& state, VClass* ste_cls, const std::string& cls, const std::string& method, bool* ok);
@@ -30,4 +30,4 @@ bool ThrowablePrintTo(VMState& state, VObject* self, VObject* target, bool* ok);
 Value ThrowableSetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThrowableToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

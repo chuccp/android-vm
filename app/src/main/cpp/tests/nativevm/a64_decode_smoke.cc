@@ -26,7 +26,7 @@ bool Check(bool condition, const std::string &message) {
   return true;
 }
 
-bool WriteProgram(dexvm::nativevm::GuestAddressSpace *memory, uintptr_t base,
+bool WriteProgram(nestvm::nativevm::GuestAddressSpace *memory, uintptr_t base,
                   const std::vector<uint32_t> &instructions) {
   for (size_t index = 0; index < instructions.size(); ++index) {
     if (!memory->WriteU32(base + index * sizeof(uint32_t),
@@ -40,7 +40,7 @@ bool WriteProgram(dexvm::nativevm::GuestAddressSpace *memory, uintptr_t base,
 } // namespace
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   GuestAddressSpace memory;
   std::string error;
   void *code =

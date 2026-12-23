@@ -23,17 +23,17 @@
 #include <vector>
 
 #include "core/vm_types.h"
-#include "native_binding/guest_native_jni_runtime.h"
+#include "native_binding/native_jni_runtime.h"
 #include "nativevm/native_runtime.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VMState;
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-// RegisterNatives 三元组（定义见 guest_jni/jni_env.h，真实 jni.h 同型；此处仅前置声明）
+// RegisterNatives 三元组（定义见 vm_jni/jni_env.h，真实 jni.h 同型；此处仅前置声明）
 struct JNINativeMethod;
 
-namespace dexvm::jni {
+namespace nestvm::jni {
 
 struct JNIEnvExt;
 
@@ -209,7 +209,7 @@ void UnregisterEnvForState(runtime::VMState* state);
 // 按 VMState 取该会话的 JNIEnvExt（优先当前线程 env，再查登记表）。
 JNIEnvExt* FindEnvForState(runtime::VMState* state);
 
-// ---- 通用调用期诊断（-DDEXVM_CALL_DIAGNOSTICS=1 构建）----
+// ---- 通用调用期诊断（-DNESTVM_CALL_DIAGNOSTICS=1 构建）----
 // 记录「当前线程正在执行哪个 guest native 方法」以及该 native 经 JNIEnv 发起的
 // 回调面（FindClass/Get*ID/Call*/ThrowNew），用于通用 native 调用诊断。
 // 默认构建下全部为空实现，启用时覆盖所有 guest native，不按类名筛选。
@@ -226,4 +226,4 @@ void NativeDiagDumpRing(const char* why);
 bool NativeDiagActive();
 void NativeDiagLog(const char* fn, const std::string& detail);
 
-}  // namespace dexvm::jni
+}  // namespace nestvm::jni

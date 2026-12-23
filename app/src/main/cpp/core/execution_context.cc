@@ -10,7 +10,7 @@
 
 #include "core/interpreter.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 namespace {
 
@@ -152,4 +152,4 @@ void CaptureCalleeSavedRegisters(uint64_t* out) {
 
 // ---- 线程私有槽代理（interpreter.h）----
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

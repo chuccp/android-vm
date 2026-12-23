@@ -1,7 +1,7 @@
 #include "nativevm/syscall_runtime.h"
 #include "nativevm/syscall_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 std::vector<uint64_t> GuestSyscallDispatcher::GuestFdNumbers() const {
@@ -364,4 +364,4 @@ GuestSyscallResult GuestSyscallDispatcher::Pipe2(uint64_t output, int flags) {
   address_space_.WriteU32(output + 4, static_cast<uint32_t>(write_fd));
   return GuestSyscallResult::Ok();
 }
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

@@ -6,9 +6,9 @@
 // 会话 tick 里恢复正常网络重试。对齐“无网络也有基础界面”。
 #pragma once
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 void SetBootNetworkOffline(bool offline);
 bool BootNetworkOffline();
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

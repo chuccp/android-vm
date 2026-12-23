@@ -9,7 +9,7 @@
 
 #include "render_contract/render_output.h"
 
-namespace dexvm::render {
+namespace nestvm::render {
 
 enum class DrawOp : uint8_t {
   kSave = 1,
@@ -325,4 +325,4 @@ class DrawCommandRecorder final : public DrawSink {
   std::vector<DrawCommand> stream_;
 };
 
-}  // namespace dexvm::render
+}  // namespace nestvm::render

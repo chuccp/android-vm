@@ -28,7 +28,7 @@ guest Java (runtime-lib)
             │
             ▼
 guest C++ intrinsic (framework_content_storage / framework_sqlite)
-  路径映射 GuestPathToHost + 请求编解码 + 等待 condvar
+  路径映射 VmPathToHost + 请求编解码 + 等待 condvar
             │  请求队列（按 guest 线程分流）
             ▼
 宿主 Java worker 线程（SqliteBridge）
@@ -43,7 +43,7 @@ guest C++ intrinsic (framework_content_storage / framework_sqlite)
 关键约束：
 
 - **请求方向**：guest → native 队列（不涉及宿主 JNI）；宿主 Java worker → `NativeBridge` JNI 取请求/回结果（Java→native 方向，ART 安全）。
-- **宿主 Context 只做锚点**：数据库路径由 VM 的 `GuestPathToHost` 映射后传入宿主 worker，数据库实例和文件都在宿主沙箱内；不把宿主 Context 暴露给 guest。
+- **宿主 Context 只做锚点**：数据库路径由 VM 的 `VmPathToHost` 映射后传入宿主 worker，数据库实例和文件都在宿主沙箱内；不把宿主 Context 暴露给 guest。
 
 ## 路径与文件语义
 
@@ -53,7 +53,7 @@ guest C++ intrinsic (framework_content_storage / framework_sqlite)
 /data/user/0/<pkg>/databases/<name>
 ```
 
-实际文件由 `GuestPathToHost()` 映射到宿主 VM 数据根：
+实际文件由 `VmPathToHost()` 映射到宿主 VM 数据根：
 
 ```text
 <CtxDataRoot>/databases/<name>
@@ -63,7 +63,7 @@ guest C++ intrinsic (framework_content_storage / framework_sqlite)
 
 1. C++ 侧在发起 `OPEN` 前：
    - 对相对/绝对路径统一按 `getDatabasePath` 口径解析；
-   - 调用 `GuestPathToHost` 得到宿主绝对路径；
+   - 调用 `VmPathToHost` 得到宿主绝对路径；
    - 递归创建父目录（确保 `databases` 存在）；
    - 将 `guest_path`（用于 `SQLiteDatabase.getPath()` 返回值）和 `host_path`（宿主打开用）一并放入请求。
 2. 宿主 Java 侧拒绝非绝对路径，并验证父目录在宿主数据根下（可由 C++ 传入允许根或宿主自行校验）。数据库文件、`-journal`、`-wal`、`-shm` 都落在这里。
@@ -74,10 +74,10 @@ guest C++ intrinsic (framework_content_storage / framework_sqlite)
 
 | 层 | 新增/修改 | 职责 |
 | --- | --- | --- |
-| 宿主 Java | `app/src/main/java/com/dexvm/host/platform/SqliteBridge.java` | 启动 worker 线程；维护 db handle → `SQLiteDatabase` 映射；执行真实 SQL/CRUD/事务；序列化结果集；异常映射；空闲/线程结束清理 |
+| 宿主 Java | `app/src/main/java/com/nestvm/host/platform/SqliteBridge.java` | 启动 worker 线程；维护 db handle → `SQLiteDatabase` 映射；执行真实 SQL/CRUD/事务；序列化结果集；异常映射；空闲/线程结束清理 |
 | 宿主 JNI | `NativeBridge.java` + `contract/host_jni/runtime_contract.cpp` | 注册 `nativeSqliteNextRequest/...`、`nativeSqliteComplete(...)` 等入口；线程 id 路由 |
 | C++ worker 层 | `app/src/main/cpp/core/sqlite_worker.{h,cc}` | 请求队列、inflight 表、按 guest thread 分 lane 的等待/超时、请求编解码、结果集缓存 |
-| guest intrinsic | `core/framework_content_storage.cc` 或新 `core/framework_sqlite.cc` | 替换 runtime-lib `SQLiteDatabase` native 方法；`Context.openOrCreateDatabase`、`deleteDatabase` 接入桥 |
+| guest intrinsic | `framework/intrinsics/framework_content_storage.cc` 或新 `framework/intrinsics/framework_sqlite.cc` | 替换 runtime-lib `SQLiteDatabase` native 方法；`Context.openOrCreateDatabase`、`deleteDatabase` 接入桥 |
 | guest Java | `runtime-lib/src/main/java/android/database/sqlite/*.java`、`android/database/*.java` | 真实 API 语义 façade：SQLiteDatabase/Statement/Cursor/CursorWindow/SQLiteOpenHelper，调用 native 方法 |
 | 构建/启动 | `MainActivity.java`（或桥启动入口） | 幂等启动 `SqliteBridge.start()`，与 `FontBridge.start()`、`ToastBridge.start()` 同位置附近 |
 
@@ -234,7 +234,7 @@ guest C++ 根据类名抛对应异常：
 
 ## 与现有代码的衔接
 
-- `Context.getDatabasePath` / `databaseList` / `deleteDatabase` 已在 `app/src/main/cpp/core/framework_content_storage.cc` 有路径语义；保留路径解析，增加桥接 open/delete 入口。
+- `Context.getDatabasePath` / `databaseList` / `deleteDatabase` 已在 `app/src/main/cpp/framework/intrinsics/framework_content_storage.cc` 有路径语义；保留路径解析，增加桥接 open/delete 入口。
 - `runtime-lib/src/main/java/android/database/sqlite/SQLiteDatabase.java` 当前纯 Java 空实现：改为薄 façade + `private static native`（或在 `VmHostSqlite` 内建类上挂 intrinsic），把 SQL 请求转给桥。
 - `SQLiteOpenHelper.java` 的 `openOrCreateDatabase(String, Context, CursorFactory, DatabaseErrorHandler)` 是包内静态入口，改为调用真实桥打开流程，并把 `Context` 的数据库路径解析结果传给桥。
 - `NativeBridge.java` 增补 bridge take/op/complete 声明；`runtime_contract.cpp` 的 `JNINativeMethod` 表注册对应 JNI 函数；`MainActivity` 桥启动区域调用 `SqliteBridge.start()`。
@@ -286,5 +286,5 @@ guest C++ 根据类名抛对应异常：
 - 宿主 `SQLiteDatabase` 对线程亲和性敏感，必须保证同一 guest 线程的事务调用落在同一宿主 worker lane。
 - 长查询可能阻塞该 guest 线程（这是 SQLite 同步语义）；要加合理 busy timeout/可取消信号，避免 VM 会话停摆。
 - `SQLiteOpenHelper`/Room 回调运行在 guest 线程，不要在宿主 worker 里调用 guest 回调。
-- 宿主 SQLite 文件位于 host 私有目录，需保持 `GuestPathToHost` 与 `databaseList/deleteDatabase` 同一口径；不要把宿主沙箱路径暴露为 guest `getPath()` 返回值。
+- 宿主 SQLite 文件位于 host 私有目录，需保持 `VmPathToHost` 与 `databaseList/deleteDatabase` 同一口径；不要把宿主沙箱路径暴露为 guest `getPath()` 返回值。
 - 不同 Android 版本的 `SQLiteDatabase` 细节（WAL、conflict、`CursorWindow` 类型转换）以宿主平台行为为准，测试以当前模拟器 Android 直装结果为基线。

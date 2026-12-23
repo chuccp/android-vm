@@ -10,13 +10,15 @@
 //   - 保守 C++ 栈扫描：解释器 pending_result、builtins 中间对象、ThrowNew
 //     中转对象等仅存于 C++ 局部的引用（HandleScope 后置）——扫描本线程栈
 //     + 挂起 GuestTask fiber 栈/寄存器保存区（经 memory/heap.cc 栈区枚举接缝）。
-//   - 保守静态根扫描：仍存在的 dexvm 模块宿主/兼容全局。
+//   - 保守静态根扫描：仍存在的 nestvm 模块宿主/兼容全局。
 //   - 钉住根（Heap::Pin）：预分配 OutOfMemoryError 单例（ART pre-allocated OOM）。
 //   - framework 生命周期单例兜底：Looper/Queue 创建时显式 Pin；Looper->queue->
 //     消息链经传递闭包一并保活。
 //   - Thread.allThreads 静态数组经类静态根覆盖（挂起 task 的 Thread peer 保活）。
 // SoftReference 清除语义后置（无 ReferenceProcessor，docs 02 章 6.10）。
 #include "core/gc.h"
+
+#include <algorithm>
 #include <android/log.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -34,7 +36,6 @@
 #include <vector>
 
 #include "core/class_linker.h"
-#include "guest_jni/jni_env.h"
 #include "core/execution_context.h"
 #include "core/interpreter.h"
 #include "core/builtins_api/thread.h"
@@ -53,17 +54,17 @@
 // 无 ASan 构建（设备 / 常规宿主测试）启用保守扫描（C++ 局部引用防线）。
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#define DEXVM_GC_ASAN 1
+#define NESTVM_GC_ASAN 1
 #endif
 #endif
 #if defined(__SANITIZE_ADDRESS__)
-#define DEXVM_GC_ASAN 1
+#define NESTVM_GC_ASAN 1
 #endif
-#ifndef DEXVM_GC_ASAN
-#define DEXVM_GC_ASAN 0
+#ifndef NESTVM_GC_ASAN
+#define NESTVM_GC_ASAN 0
 #endif
 
-namespace dexvm::gc {
+namespace nestvm::gc {
 
 using runtime::ObjHeader;
 using runtime::VArray;
@@ -178,7 +179,7 @@ struct Marker {
     if (class_set.count(k) == 0) {
       uint64_t w[6] = {0};
       std::memcpy(w, obj, sizeof(w));
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmGcBadClass",
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmGcBadClass",
                           "obj=%p k=%p obj_size=%zu k_size=%zu kw0=%p kw1=%p "
                           "w0=%p w1=%p w2=%p w3=%p w4=%p w5=%p",
                           obj, k, heap->AllocationSizeLocked(obj),
@@ -253,7 +254,7 @@ void MarkExternalRoot(void* mark_ctx, void* obj) {
 }
 
 // ---- 保守栈扫描（ASan 构建关闭：红区不兼容，见上方宏）----
-#if !DEXVM_GC_ASAN
+#if !NESTVM_GC_ASAN
 
 struct StackBounds {
   uintptr_t base = 0;  // 低地址（含）
@@ -371,7 +372,7 @@ void AddStackRange(void* base, size_t bytes, void* arg) {
   if (base != nullptr && bytes > 0) out->emplace_back(base, bytes);
 }
 
-// ---- 静态根扫描（dexvm 模块 .data/.bss 全局；Boehm 静态根同款）----
+// ---- 静态根扫描（nestvm 模块 .data/.bss 全局；Boehm 静态根同款）----
 #if defined(__APPLE__)
 void ScanImageStaticRoots(void (*visit)(void*, size_t, void*), void* arg) {
   // 宿主测试：全 TU 链进主可执行；设备（bionic）走 dl_iterate 路径。
@@ -391,8 +392,8 @@ void ScanImageStaticRoots(void (*visit)(void*, size_t, void*), void* arg) {
 }
 #else
 int PhdrStaticRoots(dl_phdr_info* info, size_t, void* arg) {
-  // 仅 dexvm 模块（设备全局在 libdexvm.so；避免扫 ART/libc 数据面噪声）
-  if (info->dlpi_name == nullptr || std::strstr(info->dlpi_name, "dexvm") == nullptr) return 0;
+  // 仅 nestvm 模块（设备全局在 libnestvm.so；避免扫 ART/libc 数据面噪声）
+  if (info->dlpi_name == nullptr || std::strstr(info->dlpi_name, "nestvm") == nullptr) return 0;
   auto* v = static_cast<std::pair<void (*)(void*, size_t, void*), void*>*>(arg);
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr)& ph = info->dlpi_phdr[i];
@@ -413,7 +414,7 @@ void VisitAsRange(void* base, size_t bytes, void* arg) {
   if (base != nullptr && bytes > 0) out->emplace_back(base, bytes);
 }
 
-#endif  // !DEXVM_GC_ASAN
+#endif  // !NESTVM_GC_ASAN
 
 // 重入护栏：GC 过程中的分配失败不再触发新一轮（22.10「等待在跑 GC」的
 // 单流同步落法——无并发收集者，防递归）。
@@ -422,6 +423,8 @@ void VisitAsRange(void* base, size_t bytes, void* arg) {
 // epoch 与 owner 选举落地后（§9.4）由选举接管，本标志是其最小前身。
 std::mutex g_gc_done_mu;
 std::condition_variable g_gc_done_cv;
+std::mutex g_state_root_mu;
+std::vector<StateRootVisitorFn> g_state_root_visitors;
 
 struct GcInProgressGuard {
   std::atomic<bool>& flag;
@@ -435,13 +438,11 @@ struct GcInProgressGuard {
   }
 };
 
-void MarkJniStrongRoot(void* ctx, void* obj);
-
 void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
   auto* state = static_cast<runtime::VMState*>(ctx);
   if (state == nullptr) return;
   auto* guest = &state->guest;
-  for (const auto& [view, entry] : guest->click_entries) {
+  for (const auto& [view, entry] : guest->view.click_entries) {
     (void)view;
     if (entry.listener != nullptr) mark(mark_ctx, entry.listener);
     if (entry.long_listener != nullptr) mark(mark_ctx, entry.long_listener);
@@ -449,12 +450,14 @@ void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
       if (watcher != nullptr) mark(mark_ctx, watcher);
     }
   }
-  for (const runtime::PopupRef& popup : guest->popup_refs) {
+  for (const runtime::PopupRef& popup : guest->view.popup_refs) {
     if (popup.popup != nullptr) mark(mark_ctx, popup.popup);
     if (popup.anchor != nullptr) mark(mark_ctx, popup.anchor);
   }
-  if (guest->input_method_manager != nullptr) mark(mark_ctx, guest->input_method_manager);
-  for (const auto& [descriptor, service] : guest->service_records) {
+  if (guest->services.input_method_manager != nullptr) {
+    mark(mark_ctx, guest->services.input_method_manager);
+  }
+  for (const auto& [descriptor, service] : guest->services.service_records) {
     (void)descriptor;
     if (service.instance != nullptr) mark(mark_ctx, service.instance);
     if (service.foreground_notification != nullptr) {
@@ -468,11 +471,14 @@ void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
       if (binding.intent != nullptr) mark(mark_ctx, binding.intent);
     }
   }
-  dexvm::jni::VisitJniStrongRootsForState(state, &MarkJniStrongRoot, mark_ctx);
-}
-
-void MarkJniStrongRoot(void* ctx, void* obj) {
-  MarkExternalRoot(ctx, obj);
+  std::vector<StateRootVisitorFn> state_visitors;
+  {
+    std::lock_guard<std::mutex> lk(g_state_root_mu);
+    state_visitors = g_state_root_visitors;
+  }
+  for (StateRootVisitorFn fn : state_visitors) {
+    if (fn != nullptr) fn(*state, mark, mark_ctx);
+  }
 }
 
 }  // namespace
@@ -700,7 +706,7 @@ size_t CollectGarbage(VMState& state) {
         &fs);
   }
 
-#if !DEXVM_GC_ASAN
+#if !NESTVM_GC_ASAN
   // 可读 VMA 表重建（本轮保守扫描裁剪；见 LoadReadableVmas 注释）
   LoadReadableVmas();
   // 根：保守 C++ 栈扫描（builtins/解释器/异常中转的局部引用防线）。
@@ -742,7 +748,7 @@ size_t CollectGarbage(VMState& state) {
     ScanImageStaticRoots(&VisitAsRange, &statics);
     for (auto& [b, n] : statics) ScanRangeWords(b, n, m);
   }
-#endif  // !DEXVM_GC_ASAN
+#endif  // !NESTVM_GC_ASAN
 
   // 根：framework 生命周期单例兜底——Looper 实例全量保活。Looper/Queue 在
   // 创建时显式 Pin；queue 到在队消息链经传递闭包一并保活。
@@ -789,4 +795,20 @@ size_t CollectGarbage(VMState& state) {
   return freed;
 }
 
-}  // namespace dexvm::gc
+void AddStateRootVisitor(StateRootVisitorFn fn) {
+  if (fn == nullptr) return;
+  std::lock_guard<std::mutex> lk(g_state_root_mu);
+  if (std::find(g_state_root_visitors.begin(), g_state_root_visitors.end(), fn) ==
+      g_state_root_visitors.end()) {
+    g_state_root_visitors.push_back(fn);
+  }
+}
+
+void RemoveStateRootVisitor(StateRootVisitorFn fn) {
+  std::lock_guard<std::mutex> lk(g_state_root_mu);
+  g_state_root_visitors.erase(
+      std::remove(g_state_root_visitors.begin(), g_state_root_visitors.end(), fn),
+      g_state_root_visitors.end());
+}
+
+}  // namespace nestvm::gc

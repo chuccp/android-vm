@@ -5,7 +5,7 @@ The guest lib is intentionally partial. Missing Android framework methods can
 be supplied by the VM's existing intrinsic-stub mechanism, but the generated
 stub table currently only covers builtin classes. This tool takes the output of
 compat_target_member_scan.py, keeps only methods that exist in android.jar
-(public SDK API), and writes DEXVM_STUB entries for a dedicated include file.
+(public SDK API), and writes NESTVM_STUB entries for a dedicated include file.
 """
 import argparse
 import os
@@ -128,7 +128,7 @@ def main():
             params = params_pipe(desc)
             ret = desc[desc.index(")") + 1:]
             generated.append(
-                f'DEXVM_STUB("{owner}", "{name}", "{params}", "{ret}", '
+                f'NESTVM_STUB("{owner}", "{name}", "{params}", "{ret}", '
                 f'{"true" if static else "false"})')
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)

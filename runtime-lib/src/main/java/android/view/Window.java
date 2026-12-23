@@ -26,8 +26,11 @@ public class Window {
     private int mLayoutWidth = ViewGroup.LayoutParams.WRAP_CONTENT;
     private int mLayoutHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
     private int mLayoutGravity = -1;
-    private float mDimAmount = 0.32f;
+    private float mDimAmount = 0.6f;
     private Drawable mBackgroundDrawable;
+    // 框架 ActionBar（Activity.getActionBar 请求时创建；对齐 PhoneWindow.installDecor）。
+    private android.app.ActionBar mActionBar;
+    private View mActionBarRoot;
 
     /**
      * AOSP API 30：系统栏外观/行为控制器（VM 面 no-op 单例）。
@@ -212,6 +215,78 @@ public class Window {
      * 之前就会取 decorView（installWindowFactory / applyDayNight），返回 null 会
      * 直接 NPE。有内容树时仍返回内容树，保持既有桥接语义不变。
      */
+    /**
+     * AppCompat（androidx）自管 support ActionBar，其主题关闭了框架 ActionBar
+     * （windowActionBar=false / windowNoTitle=true）。此时 AOSP PhoneWindow.getActionBar()
+     * 返回 null；若 VM 仍安装框架 ActionBar，会把 AppCompat subDecor 再次包壳并通过
+     * Activity.setContentView 动态派发回 delegate，形成 view 树环。
+     */
+    private boolean hasAppCompatSubDecor() {
+        if (!(mCallback instanceof android.app.Activity)) return false;
+        View content = ((android.app.Activity) mCallback).mContentView;
+        if (content == null) return false;
+        String n = content.getClass().getName();
+        return n.startsWith("androidx.appcompat.widget.FitWindows")
+                || n.equals("androidx.appcompat.widget.ContentFrameLayout");
+    }
+
+    /** AOSP PhoneWindow.getActionBar：按需安装框架 ActionBar 并包裹 Activity 内容。 */
+    public android.app.ActionBar getActionBar() {
+        if (hasAppCompatSubDecor()) return null;
+        if (mActionBar == null) {
+            mActionBar = new android.app.ActionBar();
+            mActionBar.attach(this);
+            installActionBar();
+        }
+        return mActionBar;
+    }
+
+    /** Activity.setTitle 同步已存在的框架 ActionBar 标题。 */
+    public void updateActionBarTitle(CharSequence title) {
+        if (mActionBar != null) mActionBar.setTitle(title);
+    }
+
+    private void installActionBar() {
+        if (mActionBar == null || mActionBarRoot != null) return;
+        if (!(mCallback instanceof android.app.Activity)) return;
+        android.app.Activity activity = (android.app.Activity) mCallback;
+        View content = activity.mContentView;
+        int barH = mActionBar.getBarHeightPx();
+        android.widget.FrameLayout wrapper = new android.widget.FrameLayout(activity);
+        wrapper.addView(mActionBar.getBarView(), new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, barH));
+        if (content != null) {
+            ViewGroup parent = (ViewGroup) content.getParent();
+            if (parent != null) parent.removeView(content);
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            lp.topMargin = barH;
+            wrapper.addView(content, lp);
+        }
+        mActionBarRoot = wrapper;
+        // AOSP：框架 ActionBar 由 PhoneWindow Decor 安装，不回调 Activity.setContentView
+        // （AppCompat Activity 的 setContentView 是 delegate 动态覆盖，会重新挂载并成环）。
+        if (content != null) {
+            ViewGroup parent = (ViewGroup) content.getParent();
+            if (parent != null) {
+                int idx = parent.indexOfChild(content);
+                parent.removeView(content);
+                android.widget.FrameLayout.LayoutParams wlp = new android.widget.FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                if (idx >= 0) parent.addView(wrapper, idx, wlp); else parent.addView(wrapper, wlp);
+            }
+        }
+        activity.mContentView = wrapper;
+    }
+
+    /** ActionBar Home 点击：按 AOSP 走 onMenuItemSelected(OPTIONS_PANEL, home)。 */
+    public boolean dispatchActionBarHome() {
+        if (!(mCallback instanceof android.app.Activity)) return false;
+        android.app.Activity activity = (android.app.Activity) mCallback;
+        android.view.MenuItem item = new android.app.ActionBarHomeItem();
+        return activity.onMenuItemSelected(FEATURE_OPTIONS_PANEL, item);
+    }
+
     public View getDecorView() {
         if (mContentView != null) return mContentView;
         if (mDecor == null) mDecor = new android.widget.FrameLayout(mContext);

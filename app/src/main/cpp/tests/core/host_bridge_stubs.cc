@@ -6,11 +6,11 @@
 #include <cstdint>
 #include <string>
 
-#include "bridge/ui_bridge_input.h"
-#include "core/framework_builtins.h"
+#include "framework/input/ui_bridge_input.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/host_view_seams.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 Value HostIdentityPackageName(VMState&, VObject*, const Value*, size_t,
                               bool* ok) {
@@ -59,15 +59,15 @@ bool HostBridgeGetText(int64_t, std::string* value, std::string* error) {
 
 void HostBridgeReleaseView(int64_t) {}
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 void* FindExternalNativeWindow(uint32_t) { return nullptr; }
 
-uint32_t GuestStableObjectId(dexvm::runtime::VMState&,
-                             dexvm::runtime::VObject*) {
+uint32_t GuestStableObjectId(nestvm::runtime::VMState&,
+                             nestvm::runtime::VObject*) {
   return 0;
 }
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

@@ -1,9 +1,9 @@
 // External ABI dispatch: DispatchMemoryAndStdio.
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "nativevm/external_call.h"
 #include <sys/mman.h>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   *handled = false;
@@ -477,8 +477,8 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     } else {
       const int saved_errno = errno == 0 ? EIO : errno;
 #if defined(__ANDROID__)
-      if (dexvm::runtime::VerboseDiagnosticsEnabled())
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+      if (nestvm::runtime::VerboseDiagnosticsEnabled())
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmNative",
                           "fopen failed path=%s mode=%s errno=%d", path.c_str(),
                           mode.c_str(), saved_errno);
 #endif
@@ -582,7 +582,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
           uint8_t ch = 0; address_space_.ReadU8(buffer + i, &ch);
           line.push_back((char)ch);
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmLine",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmLine",
                             "fgets count=%d written=%zu line=[%s]",
                             count, written, line.c_str());
       }
@@ -1006,15 +1006,15 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
           else if (c == '\n') clean += "\\n";
           else clean.push_back(c);
         }
-        __android_log_print(ANDROID_LOG_INFO, "DexVmLine",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmLine",
                             "fread req=%zu read=%zu handle=%llu data=[%s]",
                             requested, read, (unsigned long long)cpu.ReadX(3),
                             clean.c_str());
       }
     }
     if (read == 0 && count != 0 && file->error &&
-        dexvm::runtime::VerboseDiagnosticsEnabled()) {
-      __android_log_print(ANDROID_LOG_ERROR, "DexVmNative",
+        nestvm::runtime::VerboseDiagnosticsEnabled()) {
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmNative",
                           "fread returned zero size=%llu count=%llu errno=%d",
                           static_cast<unsigned long long>(size),
                           static_cast<unsigned long long>(count), errno);
@@ -1333,4 +1333,4 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

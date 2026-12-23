@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_clinit_stress"
+OUT="${TMPDIR:-/tmp}/nestvm_clinit_stress"
 GEN="$OUT/gen-src"
 OUT_DEX_DIR="$CPP/tests/out"
 DEX="$OUT_DEX_DIR/clinit_stress.dex"
@@ -201,7 +201,7 @@ echo "wrote $DEX ($(wc -c < "$DEX" | tr -d ' ') bytes)"
 
 echo "==== compile clinit_stress_smoke (ASAN/UBSAN) ===="
 mkdir -p "$OUT/bin"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I "$CPP" \
   "$CPP"/core/*.cc \

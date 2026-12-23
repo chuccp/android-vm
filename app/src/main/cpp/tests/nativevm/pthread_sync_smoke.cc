@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
 namespace {
 
@@ -36,7 +36,7 @@ void AppendMovWide(std::vector<uint32_t>* code, int reg, uint64_t value) {
 }  // namespace
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   GuestAddressSpace memory;
   std::string error;
   void* code = memory.Reserve(0x1000, PROT_READ | PROT_WRITE, "sync-code", &error);

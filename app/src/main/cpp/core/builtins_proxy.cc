@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 using namespace object_access;
 
 // ---- java.lang.reflect.Proxy 分发接缝（§31.7：C 档 lib 本体 + VM 薄缝）----
@@ -435,4 +435,4 @@ Value ProxyIsProxy0(VMState &state, VObject *self, const Value *args, size_t n,
   return r;
 }
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

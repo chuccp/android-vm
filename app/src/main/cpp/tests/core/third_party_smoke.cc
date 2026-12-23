@@ -18,16 +18,16 @@
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 int g_failures = 0;
 
@@ -95,26 +95,26 @@ int main(int argc, char** argv) {
   const std::string runtime_dex = argv[1];
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse boot dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
     }
     std::fclose(f);
     std::string derr;
-    auto dex = dexvm::dex::DexFile::Open(bytes.data(), bytes.size(), &derr);
+    auto dex = nestvm::dex::DexFile::Open(bytes.data(), bytes.size(), &derr);
     if (dex == nullptr) {
       std::printf("FAIL: parse dex %s: %s\n", path.c_str(), derr.c_str());
       return 1;

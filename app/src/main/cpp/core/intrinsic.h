@@ -7,7 +7,7 @@
 
 #include "core/vm_types.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct VMState;
 
@@ -24,4 +24,4 @@ using BridgeMethodFn = Value (*)(VMState& state, VMethod* method, VObject* self,
 inline IntrinsicFn AsIntrinsic(void* slot) { return reinterpret_cast<IntrinsicFn>(slot); }
 inline void* ToIntrinsicSlot(IntrinsicFn fn) { return reinterpret_cast<void*>(fn); }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

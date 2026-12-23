@@ -1,10 +1,13 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Package = "com.coke.target"
 )
 
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
@@ -65,7 +68,7 @@ $mainRoot = $mainRoots[0]
 $mainWindow = [int]$mainRoot.window_id
 
 $toolbar = @($nodes | Where-Object {
-    $_.text -eq "DexVM Gallery" -and $_.clickable -eq $true
+    $_.text -eq "NestVM Gallery" -and $_.clickable -eq $true
 }) | Select-Object -First 1
 if ($null -eq $toolbar) { throw "Scene toolbar was not found" }
 $height = [Math]::Max(1, [int]$toolbar.bounds.bottom - [int]$toolbar.bounds.top)

@@ -7,7 +7,7 @@
 #   2) 多 GuestTask 并发推进（动态线程数：8 线程各跑循环，互相观察推进）
 #   3) Object.wait/notify/notifyAll（含超时/中断/IllegalMonitorState/重入恢复）
 #   4) Unsafe.park/unpark（permit/parkNanos 超时/安全 no-op）
-#   5) VmFence/VmTimerQueue/CarrierThreadHandle 的 Guest Java facade 与
+#   5) VmFence/VmTimerQueue 的 Guest Java facade 与
 #      native intrinsic
 # 普通 JDK/JUC 类由宿主反射加载，必须由 Android host integration 验证，
 # 不进入本 hostless harness。
@@ -19,7 +19,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_thread_wait_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_thread_wait_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
 
@@ -98,7 +98,7 @@ echo "wrote $FIXTURE_OUT/thread_wait.dex"
 # 2. 编译 harness（core VM 全量 + coroutine + session）
 echo "==== compile thread_wait_smoke ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \

@@ -34,7 +34,7 @@ int g_fail = 0;
     }                                             \
   } while (0)
 
-using namespace dexvm;
+using namespace nestvm;
 
 // 最小 VM 装置（每场景独立：堆小容量逼 GC 频发）
 struct Rig {

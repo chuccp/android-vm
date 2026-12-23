@@ -210,6 +210,21 @@ public abstract class ViewGroup extends View implements ViewParent {
     // 该覆写，否则会把自己的内部容器当成 TabItem 拒绝。
     private void addViewInternal(View child, int index, LayoutParams params) {
         if (child == null) return;
+        if (child == this) {
+            
+            return;
+        }
+        // AOSP addViewInner：child 已有父容器时不能静默再挂到新父（旧父仍保留引用
+        // 会形成环/共享子树）。AOSP 对公开 addView 抛 IllegalStateException；VM 侧
+        // 的窗口搬运/控件重挂路径依赖“先摘旧父再挂新父”，这里按 detach 语义处理。
+        if (child.mParent != null && child.mParent != this) {
+            
+            if (child.mParent instanceof ViewGroup) {
+                ((ViewGroup) child.mParent).removeView(child);
+            } else {
+                child.mParent = null;
+            }
+        }
         if (params != null) child.setLayoutParams(params);
         final int count = childCountInternal();
         if (index < 0 || index > count) index = count;
@@ -1430,8 +1445,45 @@ public abstract class ViewGroup extends View implements ViewParent {
             super(source);
         }
 
+        private static final int[] MARGIN_ATTRIBUTES = new int[] {
+            android.R.attr.layout_margin,
+            android.R.attr.layout_marginLeft,
+            android.R.attr.layout_marginTop,
+            android.R.attr.layout_marginRight,
+            android.R.attr.layout_marginBottom,
+            android.R.attr.layout_marginStart,
+            android.R.attr.layout_marginEnd,
+            android.R.attr.layout_marginHorizontal,
+            android.R.attr.layout_marginVertical
+        };
+
         public MarginLayoutParams(Context context, AttributeSet attrs) {
             super(context, attrs);
+            if (context == null || attrs == null) return;
+            android.content.res.TypedArray a =
+                    context.obtainStyledAttributes(attrs, MARGIN_ATTRIBUTES);
+            int base = a.getDimensionPixelSize(0, 0);
+            leftMargin = base;
+            rightMargin = base;
+            topMargin = base;
+            bottomMargin = base;
+            topMargin = a.getDimensionPixelSize(2, topMargin);
+            rightMargin = a.getDimensionPixelSize(3, rightMargin);
+            bottomMargin = a.getDimensionPixelSize(4, bottomMargin);
+            leftMargin = a.getDimensionPixelSize(1, leftMargin);
+            if (a.hasValue(7)) {
+                int h = a.getDimensionPixelSize(7, 0);
+                leftMargin = h;
+                rightMargin = h;
+            }
+            if (a.hasValue(8)) {
+                int v = a.getDimensionPixelSize(8, 0);
+                topMargin = v;
+                bottomMargin = v;
+            }
+            if (a.hasValue(5)) leftMargin = a.getDimensionPixelSize(5, leftMargin);
+            if (a.hasValue(6)) rightMargin = a.getDimensionPixelSize(6, rightMargin);
+            a.recycle();
         }
 
         public void setMargins(int left, int top, int right, int bottom) {

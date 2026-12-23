@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_third_party_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_third_party_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
 GRADLE_CACHE="$HOME/.gradle/caches/modules-2/files-2.1"
@@ -102,7 +102,7 @@ echo "wrote ${DEX_ARGS[*]}"
 # 2. 编译 harness（core VM + session）
 echo "==== compile third_party_smoke ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -I "$CPP" \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

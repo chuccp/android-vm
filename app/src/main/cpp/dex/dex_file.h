@@ -1,4 +1,4 @@
-// dexvm_dex 公共接口：DEX 文件解析（语义对照 third_party/art/libdexfile）
+// nestvm_dex 公共接口：DEX 文件解析（语义对照 third_party/art/libdexfile）
 #pragma once
 
 #include <cstddef>
@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 
 struct FieldId {
   uint32_t class_idx;
@@ -155,4 +155,4 @@ class DexFile {
 // opcode 表语义对照 third_party/art/libdexfile（instruction-list）。
 uint32_t InsnWidth(const uint16_t* insns);
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

@@ -13,7 +13,7 @@ import java.util.List;
  *
  * <p>此前 lib 里没有这个类：guest 调 {@code new PopupMenu(this, anchor)} 直接抛
  * {@code NoClassDefFoundError: android.widget.PopupMenu}（实测日志
- * {@code DexVmTouch: dispatch failed … ClassNotFoundException: android.widget.PopupMenu}），
+ * {@code NestVmTouch: dispatch failed … ClassNotFoundException: android.widget.PopupMenu}），
  * Dialogs 段的 SHOW POPUPMENU 点了没有任何反应。
  *
  * <p>菜单本体归宿主：这里只维护项集合，{@link #show()} 经 {@link VmHostPopupMenu}

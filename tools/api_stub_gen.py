@@ -7,7 +7,7 @@
   - app/src/main/cpp/core/builtin_classes.def：内建类清单
 
 输出：
-  - app/src/main/cpp/core/api_stubs.inc：DEXVM_STUB(...) 行（缺失方法 =
+  - app/src/main/cpp/core/api_stubs.inc：NESTVM_STUB(...) 行（缺失方法 =
     可调用面桩；返回值按类型给默认语义，V=NoOp / 数值=0 / 引用=null）。
 
 口径：
@@ -40,7 +40,7 @@ SKIP_METHOD = {"<init>", "<clinit>"}
 
 def parse_def() -> list[str]:
     out = []
-    pat = re.compile(r'^DEXVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)')
+    pat = re.compile(r'^NESTVM_(?:CORE|FRAMEWORK)_BUILTIN_CLASS\("([^"]+)"\)')
     for line in DEF.read_text().splitlines():
         m = pat.match(line.strip())
         if m:
@@ -137,7 +137,7 @@ def main() -> None:
             stub += 1
             ret = sig.rsplit(")", 1)[1]
             lines.append(
-                'DEXVM_STUB("%s", "%s", %s, "%s", %s)' %
+                'NESTVM_STUB("%s", "%s", %s, "%s", %s)' %
                 (cls, name, params_literal(sig.rsplit(")", 1)[0]),
                  ret, "true" if is_static else "false"))
             have.add((name, sig))
@@ -146,7 +146,7 @@ def main() -> None:
     seen = set()
     dedup = []
     for ln in lines:
-        if ln.startswith("DEXVM_STUB("):
+        if ln.startswith("NESTVM_STUB("):
             if ln in seen:
                 continue
             seen.add(ln)

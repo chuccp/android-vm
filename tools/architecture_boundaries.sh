@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mechanical include-boundary checks for the one-shot architecture refactor.
+# Mechanical include-boundary checks for the current module boundaries.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,20 +19,21 @@ check_forbidden() {
   fi
 }
 
-check_forbidden "model" '#include "(vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
-check_forbidden "render_contract" '#include "(model|vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
-check_forbidden "apk_resources" '#include "(vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
-check_forbidden "classpath" '#include "(vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
-check_forbidden "nativevm" '#include "(model|vm|builtins|framework|bridge|contract|guest_jni|native_binding)/'
-check_forbidden "guest_jni" '#include "(nativevm)/'
+check_forbidden "core" '#include "(framework|bridge|runtime_session|contract|vm_jni|native_binding|diagnostics)/'
+check_forbidden "bridge" '#include "(core|framework|runtime_session|contract|vm_jni|native_binding|diagnostics|nativevm|apk_resources|classpath|dex|hostbridge|memory)/'
+check_forbidden "model" '#include "(vm|builtins|framework|bridge|contract|vm_jni|native_binding|runtime_session|diagnostics|nativevm|core)/'
+check_forbidden "render_contract" '#include "(model|vm|builtins|framework|bridge|contract|vm_jni|native_binding)/'
+check_forbidden "apk_resources" '#include "(vm|builtins|framework|bridge|contract|vm_jni|native_binding)/'
+check_forbidden "classpath" '#include "(vm|builtins|framework|bridge|contract|vm_jni|native_binding)/'
+check_forbidden "nativevm" '#include "(model|vm|builtins|framework|bridge|contract|vm_jni|native_binding)/'
+check_forbidden "vm_jni" '#include "(nativevm)/'
 check_forbidden "framework" '#include "(bridge/ui_bridge_protocol|contract)/'
-check_forbidden "coroutine" '#include "core/'
 check_forbidden "diagnostics" '#include "contract/'
 check_forbidden "runtime_session" '#include "(contract|guest_jni|diagnostics)/'
 
 source_splicing="$(
   rg -n '#include ".*\.inc"' "$CPP" \
-    --glob '!**/tests/**' --glob '!**/core/framework_builtins.cc' || true
+    --glob '!**/tests/**' --glob '!**/framework/intrinsics/framework_builtins.cc' || true
 )"
 if [ -n "$source_splicing" ]; then
   printf 'boundary violation: cross-module source splicing\n%s\n' "$source_splicing" >&2
@@ -40,14 +41,14 @@ if [ -n "$source_splicing" ]; then
 fi
 
 if [ -e "$CPP/core/builtins_internal.h" ] ||
-   [ -e "$CPP/core/framework_builtins_internal.h" ]; then
+   [ -e "$CPP/framework/intrinsics/framework_builtins_internal.h" ]; then
   echo "boundary violation: include-all internal headers still exist" >&2
   status=1
 fi
 
 legacy_syscall_files="$(
   find "$CPP/nativevm" "$CPP/tests/nativevm" -maxdepth 1 \
-    -name 'guest_syscall*' -print
+    -name '*guest*' -o -name '*Guest*' -print
 )"
 if [ -n "$legacy_syscall_files" ]; then
   printf 'boundary violation: legacy Guest syscall files still exist\n%s\n' \
@@ -90,12 +91,20 @@ if [ "$(wc -l < "$CPP/nativevm/a64_cpu.cc")" -gt 1000 ]; then
 fi
 
 stale="$(
-  rg -n 'src/main/cpp/(jni|session)/|#include "(jni|session)/(session|class_loader|jni_env|native_manager)|dexvm::session::(Session::|LoaderState\b|LoaderRegistry\b|DescriptorToDot\b|DotToDescriptor\b|ReadResource|ReadZip|LookupResource|ParseResource|ReadAsset)' \
+  rg -n 'src/main/cpp/(jni|session)/|#include "(jni|session)/(session|class_loader|jni_env|native_manager)|nestvm::session::(Session::|LoaderState\b|LoaderRegistry\b|DescriptorToDot\b|DotToDescriptor\b|ReadResource|ReadZip|LookupResource|ParseResource|ReadAsset)' \
     "$CPP" "$ROOT/tools" "$ROOT/README.md" \
     --glob '!**/tests/out/**' --glob '!architecture_boundaries.sh' || true
 )"
 if [ -n "$stale" ]; then
   printf 'stale module path or namespace:\n%s\n' "$stale" >&2
+  status=1
+fi
+
+guest_paths="$(
+  git -C "$ROOT" ls-files | grep -i 'guest' || true
+)"
+if [ -n "$guest_paths" ]; then
+  printf 'boundary violation: tracked paths still contain guest:\n%s\n' "$guest_paths" >&2
   status=1
 fi
 

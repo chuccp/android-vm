@@ -4,7 +4,7 @@
 #include <limits>
 #include <string>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 constexpr int kRegSp = 31;
@@ -299,4 +299,4 @@ void A64Cpu::ClearExclusiveMonitor() {
   exclusive_pair_ = false;
 }
 
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

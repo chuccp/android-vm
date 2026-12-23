@@ -2,7 +2,12 @@
 #include "bridge/draw_image_registry.h"
 #include "render_contract/draw_model.h"
 
+#if defined(__ANDROID__)
 #include <android/log.h>
+#else
+#define ANDROID_LOG_INFO 0
+#define __android_log_print(level, tag, ...) ((void)0)
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 namespace {
 
 constexpr uint8_t kSceneFrameKindFull = 1;
@@ -1036,7 +1041,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
         node.bounds[2] - node.bounds[0] > 400) {
       static int card_diag = 0;
       if (card_diag < 8 || card_diag % 150 == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSceneDiagCard",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSceneDiagCard",
             "#%d alpha=%.2f vis=%d b=%d,%d,%d,%d",
             card_diag, (double)node.alpha, IntProp(view, kPropVisibility, 0),
             node.bounds[0], node.bounds[1], node.bounds[2], node.bounds[3]);
@@ -1079,7 +1084,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   node.progress_max = IntProp(view, kPropProgressMax, 0);
   node.rating = FloatProp(view, kPropRating, 0.0f);
   node.num_stars = IntProp(view, kPropNumStars, 0);
-  // SCN1 v11 has no dedicated date/time node fields. The generic control-state
+  // SCN1 v12 has no dedicated date/time node fields. The generic control-state
   // slot carries picker values for the host RangeAdapter:
   //   DatePicker -> yyyymmdd (month is the 0-based DatePicker month)
   //   TimePicker -> minutes since midnight + 1 (0 means "not provided")
@@ -1166,7 +1171,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
-    // SCN1 v11: presentation is chosen by semantic role (not by host class
+    // SCN1 v12: presentation is chosen by semantic role (not by host class
     // names). One node selects exactly one primary render path.
     node.semantic_role = SemanticRoleForView(view);
     node.render_path = RenderPathFor(node.semantic_role, view);
@@ -1254,7 +1259,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                                node.bounds[1] < 20 && node.bounds[3] > 20;
       if ((is_feed_text && feed_text_diag < 25) || (is_tab_text && tab_text_diag < 8)) {
         if (is_feed_text) ++feed_text_diag; else ++tab_text_diag;
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSceneDiag",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSceneDiag",
             "cls=%s text_len=%zu text_color=%08x ts=%.1f role=%d vis=%d alpha=%.2f b=%d,%d,%d,%d",
             view.class_name.c_str(), node.text.size(), node.text_color,
             (double)node.text_size, (int)node.semantic_role,
@@ -2818,4 +2823,4 @@ uint32_t LastSceneRevision() {
   return g_last_scene_revision;
 }
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

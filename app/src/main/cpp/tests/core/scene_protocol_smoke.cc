@@ -5,6 +5,12 @@
 #include <vector>
 
 #include "bridge/scene_protocol.h"
+#include "bridge/draw_image_registry.h"
+
+namespace nestvm::bridge {
+uint32_t RegisterDrawImageRaw(const uint32_t*, int32_t, int32_t) { return 0; }
+DrawImagePayload LookupDrawImagePayload(uint32_t) { return {}; }
+}  // namespace nestvm::bridge
 
 namespace {
 
@@ -14,27 +20,27 @@ void Check(bool condition, const char* message) {
   std::exit(1);
 }
 
-dexvm::bridge::Prop MakeIntProp(uint16_t key, int32_t value) {
-  dexvm::bridge::Prop prop;
+nestvm::bridge::Prop MakeIntProp(uint16_t key, int32_t value) {
+  nestvm::bridge::Prop prop;
   prop.key = key;
-  prop.value.type = dexvm::bridge::PropType::kInt;
+  prop.value.type = nestvm::bridge::PropType::kInt;
   prop.value.i = value;
   return prop;
 }
 
-dexvm::bridge::Prop MakeStringProp(uint16_t key, std::string value) {
-  dexvm::bridge::Prop prop;
+nestvm::bridge::Prop MakeStringProp(uint16_t key, std::string value) {
+  nestvm::bridge::Prop prop;
   prop.key = key;
-  prop.value.type = dexvm::bridge::PropType::kString;
+  prop.value.type = nestvm::bridge::PropType::kString;
   prop.value.s = std::move(value);
   return prop;
 }
 
-dexvm::bridge::Prop MakeRectProp(uint16_t key, int32_t left, int32_t top,
+nestvm::bridge::Prop MakeRectProp(uint16_t key, int32_t left, int32_t top,
                                  int32_t right, int32_t bottom) {
-  dexvm::bridge::Prop prop;
+  nestvm::bridge::Prop prop;
   prop.key = key;
-  prop.value.type = dexvm::bridge::PropType::kRect;
+  prop.value.type = nestvm::bridge::PropType::kRect;
   prop.value.rect[0] = left;
   prop.value.rect[1] = top;
   prop.value.rect[2] = right;
@@ -42,24 +48,24 @@ dexvm::bridge::Prop MakeRectProp(uint16_t key, int32_t left, int32_t top,
   return prop;
 }
 
-dexvm::bridge::Prop MakePointProp(uint16_t key, int32_t x, int32_t y) {
-  dexvm::bridge::Prop prop;
+nestvm::bridge::Prop MakePointProp(uint16_t key, int32_t x, int32_t y) {
+  nestvm::bridge::Prop prop;
   prop.key = key;
-  prop.value.type = dexvm::bridge::PropType::kPoint;
+  prop.value.type = nestvm::bridge::PropType::kPoint;
   prop.value.rect[0] = x;
   prop.value.rect[1] = y;
   return prop;
 }
 
-dexvm::bridge::Prop MakeBytesProp(uint16_t key, std::vector<uint8_t> value) {
-  dexvm::bridge::Prop prop;
+nestvm::bridge::Prop MakeBytesProp(uint16_t key, std::vector<uint8_t> value) {
+  nestvm::bridge::Prop prop;
   prop.key = key;
-  prop.value.type = dexvm::bridge::PropType::kBytes;
-  prop.value.bytes = std::move(value);
+  prop.value.type = nestvm::bridge::PropType::kBytes;
+  prop.value.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(value));
   return prop;
 }
 
-uint32_t PropertyU32(const dexvm::render::SceneNode& node, uint16_t key) {
+uint32_t PropertyU32(const nestvm::render::SceneNode& node, uint16_t key) {
   for (const auto& property : node.properties) {
     if (property.key != key || property.payload.size() < 4) continue;
     return static_cast<uint32_t>(property.payload[0]) |
@@ -78,7 +84,7 @@ bool ContainsBytes(const std::vector<uint8_t>& bytes, uint32_t offset,
 }  // namespace
 
 int main() {
-  using namespace dexvm;
+  using namespace nestvm;
   render::SceneFrame frame;
   frame.process_id = 9;
   frame.snapshot_id = 77;
@@ -116,7 +122,7 @@ int main() {
   draw.dimensions[1] = 20;
   draw.density = 2.5f;
   draw.color_space = 3;
-  draw.bytes = {1, 2, 3, 4};
+  draw.bytes = std::make_shared<const std::vector<uint8_t>>(std::initializer_list<uint8_t>{1, 2, 3, 4});
   frame.resources.push_back(draw);
 
   render::SceneNode root;
@@ -193,7 +199,7 @@ int main() {
   const std::vector<uint8_t> bytes =
       bridge::SerializeSceneFrame(frame);
   Check(!bytes.empty(), "serialized scene must not be empty");
-  Check(ContainsBytes(bytes, 0, 19), "envelope has v11 header");
+  Check(ContainsBytes(bytes, 0, 19), "envelope has v12 header");
   Check(bytes[0] == 'S' && bytes[1] == 'C' && bytes[2] == 'N' && bytes[3] == '1',
         "scene magic");
   Check(bytes[4] == bridge::kSceneProtocolVersion && bytes[5] == 0,
@@ -232,7 +238,9 @@ int main() {
         "resource identity roundtrip");
   Check(parsed.nodes[1].text == "hello scene", "text roundtrip");
   Check(parsed.nodes[1].draw_resource_id == 201, "draw resource reference");
-  Check(parsed.resources[0].bytes == draw.bytes, "resource bytes roundtrip");
+  Check(parsed.resources[0].bytes != nullptr && draw.bytes != nullptr &&
+            *parsed.resources[0].bytes == *draw.bytes,
+        "resource bytes roundtrip");
   Check(parsed.nodes[0].accessibility_collection_rows == 3,
         "collection metadata roundtrip");
   Check(parsed.nodes[0].guest_surface_id == 777,
@@ -282,7 +290,7 @@ int main() {
         "unchanged layer is omitted from patch");
   const std::vector<uint8_t> patch_bytes =
       bridge::SerializeScenePatch(semantic_patch);
-  Check(ContainsBytes(patch_bytes, 0, 19), "patch envelope has v11 header");
+  Check(ContainsBytes(patch_bytes, 0, 19), "patch envelope has v12 header");
   Check(patch_bytes[6] == 2, "patch frame kind");
   render::ScenePatch parsed_patch;
   Check(bridge::ParseScenePatch(

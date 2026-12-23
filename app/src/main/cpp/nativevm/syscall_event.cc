@@ -1,11 +1,11 @@
 #include "nativevm/syscall_runtime.h"
-#include "nativevm/guest_signal.h"
+#include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
 
 #include <poll.h>
 #include <android/log.h>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 GuestSyscallResult GuestSyscallDispatcher::Poll(uint64_t fds, uint64_t count,
@@ -184,7 +184,7 @@ GuestSyscallResult GuestSyscallDispatcher::PSelect(
   }
   // AOSP/Linux select 的 fd_set 位图只覆盖 guest fd（<= FD_SETSIZE），映射到的
   // 宿主 fd 编号却可以任意大。旧实现直接 FD_SET(host_fd)：host_fd >= 1024 时
-  // bionic FORTIFY 会 abort 整个宿主进程（实测 fd=1089 打死 com.dexvm.host）。
+  // bionic FORTIFY 会 abort 整个宿主进程（实测 fd=1089 打死 com.nestvm.host）。
   // 改用 poll/pollfd —— 没有编号上限，语义按 Linux select 的三类集合映射。
   std::vector<struct pollfd> poll_fds;
   std::vector<int64_t> poll_slot(static_cast<size_t>(nfds), -1);
@@ -878,4 +878,4 @@ GuestSyscallResult GuestSyscallDispatcher::SignalFd(int fd,
   files_[guest_fd].close_on_exec = (flags & kLinuxOCloexec) != 0;
   return GuestSyscallResult::Ok(guest_fd);
 }
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

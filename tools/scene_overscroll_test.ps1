@@ -1,6 +1,6 @@
 param(
     [string]$Serial = "127.0.0.1:16384",
-    [int]$Port = 18765,
+    [int]$Port = 0,
     [string]$Package = "com.coke.target"
 )
 
@@ -9,6 +9,9 @@ param(
 # offset back through the scroll semantic channel, so verify that current
 # owner/CANCEL/feedback path instead of the obsolete guest overscroll field.
 $ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "mcp_defaults.ps1")
+if (-not $Port) { $Port = $McpDefaultPort }
 $adb = Join-Path $HOME "AppData\Local\Android\Sdk\platform-tools\adb.exe"
 if (-not (Test-Path -LiteralPath $adb)) {
     $adb = (Get-Command adb -ErrorAction Stop).Source
@@ -41,7 +44,7 @@ function FindMenuRow([string]$Label) {
 
 function OpenDrawer {
     $toolbar = Mcp "find_ui" @{
-        text = "DexVM Gallery"
+        text = "NestVM Gallery"
         contains = $true
         limit = 1
     }

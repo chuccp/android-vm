@@ -6,7 +6,7 @@
      processName=包名、权限 null、metaData null）。声明序 Defaults/Perms/Multi，
      install 序 = initOrder 降序 Multi(10)/Perms(5)/Defaults(0)。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.dexvm.pitest"
+    package="com.nestvm.pitest"
     android:versionCode="77001"
     android:versionName="7.7.1">
 
@@ -21,15 +21,15 @@
 
         <provider
             android:name=".DefaultsProbe"
-            android:authorities="com.dexvm.pitest.gamma" />
+            android:authorities="com.nestvm.pitest.gamma" />
 
         <provider
-            android:name="com.dexvm.pitest.PermsProbe"
-            android:authorities="com.dexvm.pitest.delta"
+            android:name="com.nestvm.pitest.PermsProbe"
+            android:authorities="com.nestvm.pitest.delta"
             android:initOrder="5"
             android:enabled="false"
-            android:readPermission="com.dexvm.pitest.R"
-            android:writePermission="com.dexvm.pitest.W">
+            android:readPermission="com.nestvm.pitest.R"
+            android:writePermission="com.nestvm.pitest.W">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
             </intent-filter>
@@ -37,11 +37,11 @@
 
         <provider
             android:name=".MultiProbe"
-            android:authorities="com.dexvm.pitest.alpha;com.dexvm.pitest.beta"
+            android:authorities="com.nestvm.pitest.alpha;com.nestvm.pitest.beta"
             android:exported="true"
             android:initOrder="10"
             android:process=":remote"
-            android:permission="com.dexvm.pitest.PERM"
+            android:permission="com.nestvm.pitest.PERM"
             android:multiprocess="true">
             <meta-data android:name="p.key" android:value="pval" />
             <meta-data android:name="p.n" android:value="7" />

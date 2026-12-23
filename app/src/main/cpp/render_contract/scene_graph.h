@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-namespace dexvm::render {
+namespace nestvm::render {
 
 constexpr uint32_t kSceneNoId = 0xFFFFFFFFu;
 
@@ -341,7 +341,7 @@ struct SceneNode {
   // 和直装一致。0 表示 guest 侧没有可用强调色，宿主保持默认。
   uint32_t accent_color = 0;
 
-  // Scroll viewport semantics (SCN1 v11). Guest View or platform Plugin owns the
+  // Scroll viewport semantics (SCN1 v12). Guest View or platform Plugin owns the
   // semantic range; the host only renders and converts input.
   SceneScrollAxis scroll_axis = SceneScrollAxis::kNone;
   SceneScrollState scroll_state = SceneScrollState::kIdle;
@@ -351,7 +351,7 @@ struct SceneNode {
   int32_t scroll_offset[2] = {0, 0};
   int32_t scroll_range[2] = {0, 0};
 
-  // Drawer semantics (SCN1 v11).
+  // Drawer semantics (SCN1 v12).
   SceneDrawerSide drawer_side = SceneDrawerSide::kStart;
   bool drawer_open = false;
   float drawer_progress = 0.0f;
@@ -410,4 +410,4 @@ struct ScenePatch {
   std::vector<uint32_t> released_resource_ids;
 };
 
-}  // namespace dexvm::render
+}  // namespace nestvm::render

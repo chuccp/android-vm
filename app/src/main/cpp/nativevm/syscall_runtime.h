@@ -12,9 +12,9 @@
 #include <utility>
 
 #include "nativevm/fork_mutex_reset.h"
-#include "nativevm/guest_thread.h"
+#include "nativevm/vm_thread.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 class GuestSignalDispatcher;
 
@@ -493,4 +493,4 @@ private:
   }
 };
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

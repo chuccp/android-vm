@@ -8,7 +8,7 @@
 #include <poll.h>
 #include <thread>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 constexpr uint64_t kGuestTmSize = 56;
@@ -414,4 +414,4 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
   return true;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

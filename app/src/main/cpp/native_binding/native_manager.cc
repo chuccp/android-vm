@@ -33,41 +33,41 @@
 #endif
 
 #include "core/builtins_api/thread.h"
-#include "core/diag_log.h"
+#include "runtime_lib/diag_log.h"
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter.h"
 #include "core/thread_runtime.h"
-#include "native_binding/guest_native_jni_runtime.h"
-#include "native_binding/guest_native_search.h"
-#include "guest_jni/jni_env.h"
+#include "native_binding/native_jni_runtime.h"
+#include "native_binding/native_search.h"
+#include "vm_jni/jni_env.h"
 #include "nativevm/elf_image.h"
 #include "nativevm/library_paths.h"
 #include "nativevm/native_runtime.h"
 
-#ifndef DEXVM_CALL_DIAGNOSTICS
-#define DEXVM_CALL_DIAGNOSTICS 0
+#ifndef NESTVM_CALL_DIAGNOSTICS
+#define NESTVM_CALL_DIAGNOSTICS 0
 #endif
 
-#ifndef DEXVM_ALLOW_HOST_ABI_GUEST
-#define DEXVM_ALLOW_HOST_ABI_GUEST 0
+#ifndef NESTVM_ALLOW_HOST_ABI_GUEST
+#define NESTVM_ALLOW_HOST_ABI_GUEST 0
 #endif
 
 
-extern "C" void DexVmGuestNativeBlockBegin();
-extern "C" void DexVmGuestNativeBlockEnd();
-namespace dexvm::nativevm { std::string NativeExternalTraceDump(); }
-extern "C" void DexVmBlockTraceBegin();
-extern "C" void DexVmBlockTraceEnd();
-extern "C" void DexVmBlockTraceDump();
-extern "C" void DexVmWatchSetBase(uint64_t base);
+extern "C" void NestVmGuestNativeBlockBegin();
+extern "C" void NestVmGuestNativeBlockEnd();
+namespace nestvm::nativevm { std::string NativeExternalTraceDump(); }
+extern "C" void NestVmBlockTraceBegin();
+extern "C" void NestVmBlockTraceEnd();
+extern "C" void NestVmBlockTraceDump();
+extern "C" void NestVmWatchSetBase(uint64_t base);
 
-namespace dexvm::jni {
+namespace nestvm::jni {
 namespace {
 }  // namespace
 std::string DumpSecneoRing() { return std::string(); }
-}  // namespace dexvm::jni
-namespace dexvm::jni {
+}  // namespace nestvm::jni
+namespace nestvm::jni {
 
 NativeManager::~NativeManager() {
   // 先停止 NativeRuntime 的 guest 原生线程；活跃 carrier 的 JNI 回调还会
@@ -82,15 +82,15 @@ bool IsPlatformLibraryName(const std::string &path) {
   const size_t slash = path.find_last_of('/');
   const std::string name =
       slash == std::string::npos ? path : path.substr(slash + 1);
-  return dexvm::nativevm::IsPlatformLibraryDependency(name);
+  return nestvm::nativevm::IsPlatformLibraryDependency(name);
 }
 
 }  // namespace
 
 // ---- 通用 native 调用期诊断（默认构建空实现）----
-// 仅由 DEXVM_CALL_DIAGNOSTICS 编译开关控制，对所有 guest native 一视同仁，
+// 仅由 NESTVM_CALL_DIAGNOSTICS 编译开关控制，对所有 guest native 一视同仁，
 // 不按包名/类名筛选；预算上限兜底 logcat 体量。
-#if defined(__ANDROID__) && DEXVM_CALL_DIAGNOSTICS
+#if defined(__ANDROID__) && NESTVM_CALL_DIAGNOSTICS
 namespace {
 thread_local int g_native_diag_depth = 0;
 thread_local std::string g_native_diag_owner;
@@ -118,7 +118,7 @@ bool NativeDiagBegin(runtime::VMethod* m) {
             reinterpret_cast<uintptr_t>(m->jni_native_fn) -
             reinterpret_cast<uintptr_t>(di.dli_fbase));
       }
-      __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni",
                           "enter %s.%s fn=%p guest=0x%llx %s+0x%llx",
                           m->declaring->descriptor.c_str(), m->name.c_str(),
                           m->jni_native_fn,
@@ -158,11 +158,11 @@ void NativeDiagRecord(const std::string& entry) {
 void NativeDiagDumpRing(const char* why) {
   static std::atomic<int> dumps{0};
   if (dumps.fetch_add(1) >= 128) return;
-  __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "ring dump (%s) entries=%zu", why,
+  __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "ring dump (%s) entries=%zu", why,
                       g_native_ring.size());
   size_t i = 0;
   for (const auto& e : g_native_ring) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmRing", "%03zu %s", i++, e.c_str());
+    __android_log_print(ANDROID_LOG_INFO, "NestVmRing", "%03zu %s", i++, e.c_str());
   }
 }
 
@@ -187,13 +187,13 @@ void NativeDiagLog(const char*, const std::string&) {}
 
 namespace {
 
-using dexvm::runtime::ClassStatus;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VMState;
+using nestvm::runtime::ClassStatus;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VMState;
 
 std::string MethodSignature(const VMethod& m) {
   std::string s = "(";
@@ -234,11 +234,11 @@ bool IsSupportedJniVersion(jint version) {
 // 放栈（aarch64 asm 桩支持 8 个栈槽）；FPR 参数 ≤8（v0..v7，超出仍后置）。
 // 返回值按类取寄存器：int/long/引用 rax/x0、float s0/xmm0 低 32 位、double d0/xmm0。
 #if defined(__ANDROID__) && defined(__aarch64__)
-// ABI 硬墙（guest_jni/native_shield.S）：不可信 packer native 实测返回时改写调用者
+// ABI 硬墙（vm_jni/native_shield.S）：不可信 packer native 实测返回时改写调用者
 // 被调用者保存寄存器（-O2 帧指针/TLS 缓存 → stack canary 误报）。aarch64 上
 // native 一律经汇编桩调用：寄存器契约由桩保存/恢复，clobber_mask 记录违规项
 //（bit0..9 = x19..x28，bit10 = x29），供 trampoline 诊断行归因。
-struct DexvmJniShieldFrame {
+struct NestvmJniShieldFrame {
   void* fn;               // 0x00
   uint64_t gpr[8];        // 0x08 x0..x7
   uint64_t fpr[8];        // 0x48 d0..d7
@@ -253,13 +253,13 @@ struct DexvmJniShieldFrame {
   uint64_t stack_args[8]; // 0xb0
   uint64_t stack_count;   // 0xf0
 };
-static_assert(sizeof(DexvmJniShieldFrame) == 0xf8, "shield frame size");
-static_assert(offsetof(DexvmJniShieldFrame, fpr) == 0x48, "shield frame fpr offset");
-static_assert(offsetof(DexvmJniShieldFrame, clobber_mask) == 0x98, "shield frame mask offset");
-static_assert(offsetof(DexvmJniShieldFrame, tp_after) == 0xa8, "shield frame tp offset");
-static_assert(offsetof(DexvmJniShieldFrame, stack_args) == 0xb0, "shield frame stack offset");
-static_assert(offsetof(DexvmJniShieldFrame, stack_count) == 0xf0, "shield frame count offset");
-extern "C" void dexvm_jni_shield_call(DexvmJniShieldFrame* frame);
+static_assert(sizeof(NestvmJniShieldFrame) == 0xf8, "shield frame size");
+static_assert(offsetof(NestvmJniShieldFrame, fpr) == 0x48, "shield frame fpr offset");
+static_assert(offsetof(NestvmJniShieldFrame, clobber_mask) == 0x98, "shield frame mask offset");
+static_assert(offsetof(NestvmJniShieldFrame, tp_after) == 0xa8, "shield frame tp offset");
+static_assert(offsetof(NestvmJniShieldFrame, stack_args) == 0xb0, "shield frame stack offset");
+static_assert(offsetof(NestvmJniShieldFrame, stack_count) == 0xf0, "shield frame count offset");
+extern "C" void nestvm_jni_shield_call(NestvmJniShieldFrame* frame);
 
 struct ShieldReport {
   void* fn = nullptr;
@@ -275,7 +275,7 @@ Ret CallShaped(void* fn, JNIEnv* env, void* self, const int64_t* g, const double
                const uint64_t* stack, size_t nstack, std::index_sequence<Is...>,
                std::index_sequence<Js...>) {
 #if defined(__ANDROID__) && defined(__aarch64__)
-  DexvmJniShieldFrame frame{};
+  NestvmJniShieldFrame frame{};
   frame.fn = fn;
   frame.gpr[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env));
   frame.gpr[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self));
@@ -283,7 +283,7 @@ Ret CallShaped(void* fn, JNIEnv* env, void* self, const int64_t* g, const double
   ((std::memcpy(&frame.fpr[Js], &f[Js], sizeof(double))), ...);
   for (size_t i = 0; i < nstack && i < 8; i++) frame.stack_args[i] = stack[i];
   frame.stack_count = nstack;
-  dexvm_jni_shield_call(&frame);
+  nestvm_jni_shield_call(&frame);
   g_last_shield_report.fn = fn;
   g_last_shield_report.mask = frame.clobber_mask;
   g_last_shield_report.tp_before = frame.tp_before;
@@ -367,7 +367,7 @@ std::map<VMState*, JNIEnvExt*>& EnvRegistry() {
 
 }  // namespace
 
-JNIEnvExt* FindEnvForState(dexvm::runtime::VMState* state) {
+JNIEnvExt* FindEnvForState(nestvm::runtime::VMState* state) {
   if (JNIEnvExt* cur = CurrentThreadJNIEnv()) {
     if (state == nullptr || cur->vmstate == state) return cur;
   }
@@ -545,7 +545,7 @@ bool ResolveNativeBySymbol(NativeManager* natives, VMethod* method) {
 #if defined(__ANDROID__)
     if (!resolved) {
       __android_log_print(
-          ANDROID_LOG_ERROR, "DexVmNative",
+          ANDROID_LOG_ERROR, "NestVmNative",
           "Guest symbol lookup failed for %s.%s%s",
           method->declaring != nullptr
               ? method->declaring->descriptor.c_str()
@@ -608,7 +608,7 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     size_t filled = 0;
     if (!m->IsStatic()) full[filled++].ref = self;
     for (size_t i = 0; i < arg_count; ++i) full[filled++] = args[i];
-    return dexvm::runtime::InvokeMethod(*env->vmstate, m, full, total, result);
+    return nestvm::runtime::InvokeMethod(*env->vmstate, m, full, total, result);
   }
   if (m->jni_native_fn == nullptr && m->guest_native_pc == 0 &&
       env->vm != nullptr) {
@@ -639,7 +639,7 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
   if (m->jni_native_fn == nullptr) {
 #if defined(__ANDROID__)
     __android_log_print(
-        ANDROID_LOG_ERROR, "DexVmNative",
+        ANDROID_LOG_ERROR, "NestVmNative",
         "Unresolved native method %s.%s%s (intrinsic=%d flags=0x%x dex=%d)",
         m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
         m->name.c_str(), MethodSignature(*m).c_str(),
@@ -663,7 +663,7 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     self_ref = EncodeJObject(env, reinterpret_cast<ObjHeader*>(m->declaring));
   } else {
     if (self == nullptr) {
-      if (st != nullptr) dexvm::runtime::ThrowNullPointerException(*st, "JNI native call on null");
+      if (st != nullptr) nestvm::runtime::ThrowNullPointerException(*st, "JNI native call on null");
       return false;
     }
     self_ref = EncodeJObject(env, self);
@@ -817,7 +817,7 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
       foff = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fn) -
                                              reinterpret_cast<uintptr_t>(di.dli_fbase));
     }
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmJni",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmJni",
                         "ABIVIOL %s.%s fn=%p %s+0x%llx mask=0x%llx tp=%llx->%llx",
                         m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
                         m->name.c_str(), fn, fname, foff,
@@ -872,7 +872,7 @@ bool UnhexBytes(const std::string& s, std::string* out) {
   }
   return true;
 }
-const char* kHdCachePath = "/data/user/0/com.dexvm.host/files/hd_cache.tsv";
+const char* kHdCachePath = "/data/user/0/com.nestvm.host/files/hd_cache.tsv";
 
 void EnsureHdCacheLoadedLocked(HdCacheState& c) {
   if (c.loaded) return;
@@ -1011,7 +1011,7 @@ bool NativeManager::LoadGuestNativeLibrary(
   error_msg->clear();
   if (IsPlatformLibraryName(path)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DexVmLoadPath", "platform=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmLoadPath", "platform=%s",
                         path.c_str());
 #endif
     std::lock_guard<std::mutex> lock(library_mutex_);
@@ -1038,7 +1038,7 @@ bool NativeManager::LoadGuestNativeLibrary(
     return false;
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "DexVmLoadPath",
+  __android_log_print(ANDROID_LOG_INFO, "NestVmLoadPath",
                       "requested=%s resolved=%s", path.c_str(),
                       library_path.c_str());
 #endif
@@ -1062,7 +1062,7 @@ bool NativeManager::LoadGuestNativeLibrary(
       }
       if (SharedLibrary* library = FindLocked(library_path)) {
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "DexVmLoadPath",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmLoadPath",
                             "reuse path=%s guest=%d called=%d ver=%d",
                             library_path.c_str(), library->guest_native ? 1 : 0,
                             library->on_load_called ? 1 : 0,
@@ -1126,14 +1126,14 @@ bool NativeManager::LoadGuestNativeLibrary(
   constexpr uint16_t kMachineAarch64 = 183;
   if (machine == kMachineX86_64) {
 #if defined(__x86_64__)
-#if DEXVM_ALLOW_HOST_ABI_GUEST
+#if NESTVM_ALLOW_HOST_ABI_GUEST
     bool ok = LoadNativeLibrary(env, library_path, class_loader, nullptr,
                                 error_msg);
     return finish(ok);
 #else
     *error_msg =
         "nativevm: x86_64 Guest ELF rejected: host-ABI compatibility backend "
-        "is disabled (DEXVM_ALLOW_HOST_ABI_GUEST=OFF): " +
+        "is disabled (NESTVM_ALLOW_HOST_ABI_GUEST=OFF): " +
         library_path;
     return finish(false);
 #endif
@@ -1150,11 +1150,11 @@ bool NativeManager::LoadGuestNativeLibrary(
   }
   if (native_runtime_ == nullptr) {
     nativevm::SetGuestExecutionCancellationCheck(
-        &dexvm::runtime::GuestExecutionCancelled);
+        &nestvm::runtime::GuestExecutionCancelled);
     native_runtime_ = std::make_unique<nativevm::NativeRuntime>();
     native_runtime_->SetCurrentJavaThreadProvider(
         [](void*, uint64_t* peer, bool* is_main, const char** name) {
-          return dexvm::runtime::CurrentGuestJavaThreadNativeIdentity(
+          return nestvm::runtime::CurrentGuestJavaThreadNativeIdentity(
               peer, is_main, name);
         },
         nullptr);
@@ -1182,7 +1182,7 @@ bool NativeManager::LoadGuestNativeLibrary(
             nativevm::GuestMemoryKind::kGeneric, 0, kPage);
         if (map_base == nullptr) {
 #if defined(__ANDROID__)
-          __android_log_print(ANDROID_LOG_ERROR, "DexVmMemDexMap",
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmMemDexMap",
                               "deferred reserve %s size=%zu failed: %s",
                               item.first.c_str(), item.second.size(),
                               map_error.c_str());
@@ -1195,7 +1195,7 @@ bool NativeManager::LoadGuestNativeLibrary(
             reinterpret_cast<uintptr_t>(map_base), rounded, PROT_READ,
             &protect_error);
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "DexVmMemDexMap",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmMemDexMap",
                             "deferred map %s size=%zu base=%p",
                             item.first.c_str(), item.second.size(), map_base);
 #endif
@@ -1296,9 +1296,9 @@ bool NativeManager::LoadGuestNativeLibrary(
   const auto onload_started = std::chrono::steady_clock::now();
   std::string saved_diag_desc = g_cur_guest_native_desc;
   if (library_path.find("libsgmainso") != std::string::npos) {
-    DexVmWatchSetBase(loaded.module_base);
+    NestVmWatchSetBase(loaded.module_base);
   }
-  if (dexvm::runtime::VerboseDiagnosticsEnabled() ||
+  if (nestvm::runtime::VerboseDiagnosticsEnabled() ||
       library_path.find("libsgmainso") != std::string::npos) {
     const size_t slash_pos = guest_virtual_path.find_last_of('/');
     g_cur_guest_native_desc =
@@ -1318,10 +1318,10 @@ bool NativeManager::LoadGuestNativeLibrary(
         duration_cast<milliseconds>(load_finished - load_started).count();
     const auto onload_ms =
         duration_cast<milliseconds>(onload_finished - onload_started).count();
-    __android_log_print(ANDROID_LOG_INFO, "DexVmLoadRange",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmLoadRange",
                         "%s base=0x%llx", guest_virtual_path.c_str(),
                         static_cast<unsigned long long>(loaded.module_base));
-    __android_log_print(ANDROID_LOG_INFO, "DexVmLoad",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmLoad",
                         "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d ver=0x%x term=%d pending=%s",
                         guest_virtual_path.c_str(),
                         static_cast<long long>(load_ms),
@@ -1402,7 +1402,7 @@ void NativeWatchdogLoop() {
       if (slot.start_ms == 0 || slot.logged) continue;
       if (now - slot.start_ms >= 5000) {
         slot.logged = true;
-        __android_log_print(ANDROID_LOG_INFO, "DexVmNativeStuck",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmNativeStuck",
                             "tid=%d in %s for %lldms", slot.tid,
                             slot.name.c_str(), now - slot.start_ms);
       }
@@ -1512,9 +1512,9 @@ bool NativeManager::InvokeGuestNative(
   g_cur_guest_native_desc =
       (method->declaring != nullptr ? method->declaring->descriptor + "." : std::string()) +
       method->name;
-  const bool native_verbose = dexvm::runtime::VerboseDiagnosticsEnabled();
+  const bool native_verbose = nestvm::runtime::VerboseDiagnosticsEnabled();
 #if defined(__ANDROID__)
-  if (dexvm::runtime::ThrowProbeAllEnabled() && method->name == "cL" && arg_count > 0 &&
+  if (nestvm::runtime::ThrowProbeAllEnabled() && method->name == "cL" && arg_count > 0 &&
       args != nullptr && args[0].ref != nullptr) {
     runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[0].ref);
     int32_t handler_id = -1;
@@ -1537,27 +1537,27 @@ bool NativeManager::InvokeGuestNative(
         }
       }
     }
-    __android_log_print(ANDROID_LOG_INFO, "DexVmBangcle", "call cL len=%d handler=%d a0=%s a1=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmBangcle", "call cL len=%d handler=%d a0=%s a1=%s",
                         alen, handler_id, arg0cls.c_str(), arg1cls.c_str());
   }
 #endif
   if (native_verbose && method->name == "nativeSetOsmssFunctionBridge") {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative enter %s desc=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "InvokeGuestNative enter %s desc=%s",
                         g_cur_guest_native_desc.c_str(), (method->access_flags & 0x100) ? "native" : "nonnative");
   }
   if (native_verbose && (method->name == "doCommandNative" || method->name == "cL")) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative enter %s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "InvokeGuestNative enter %s",
                         g_cur_guest_native_desc.c_str());
     if (method->name == "doCommandNative") {
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "enter cmd=%d argc=%zu a1=%p",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "enter cmd=%d argc=%zu a1=%p",
                           arg_count > 0 ? args[0].i : -999, arg_count,
                           arg_count > 1 ? (void*)args[1].ref : nullptr);
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "native_pc=%p", (void*)method->guest_native_pc);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "native_pc=%p", (void*)method->guest_native_pc);
       if (arg_count > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr) {
         runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[1].ref);
         for (int32_t i = 0; i < arr->length && i < 8; ++i) {
           ObjHeader* e = reinterpret_cast<ObjHeader*>(arr->load_raw(i));
-          __android_log_print(ANDROID_LOG_INFO, "DexVmSecEntry", "  [%d]=%s", i,
+          __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "  [%d]=%s", i,
                               e && e->klass ? e->klass->descriptor.c_str() : "null");
         }
       }
@@ -1565,7 +1565,7 @@ bool NativeManager::InvokeGuestNative(
   }
 
   if (native_verbose && method->name == "nativeSetOsmssFunctionBridge" && arg_count > 0) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni",
                         "nativeSetOsmssFunctionBridge raw_l=%lld hex=0x%llx pc=%p jni_fn=%p arg_count=%zu",
                         (long long)args[0].l, (unsigned long long)args[0].l,
                         (void*)method->guest_native_pc, method->jni_native_fn, arg_count);
@@ -1573,36 +1573,36 @@ bool NativeManager::InvokeGuestNative(
   const bool sec_block_trace =
       native_verbose && method->name == "doCommandNative" && arg_count > 0 &&
       (args[0].i == 70101);
-  if (sec_block_trace) DexVmBlockTraceBegin();
-  DexVmGuestNativeBlockBegin();
+  if (sec_block_trace) NestVmBlockTraceBegin();
+  NestVmGuestNativeBlockBegin();
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
-  DexVmGuestNativeBlockEnd();
-  if (sec_block_trace && !guest.ok) DexVmBlockTraceDump();
+  NestVmGuestNativeBlockEnd();
+  if (sec_block_trace && !guest.ok) NestVmBlockTraceDump();
   if (native_verbose && method->name == "doCommandNative" && guest.ok &&
       arg_count > 0 && (args[0].i == 10101 || args[0].i == 10102 || args[0].i == 10103 || args[0].i == 10104 || args[0].i == 10107)) {
-    std::string ring = dexvm::jni::DumpJniCallRing();
+    std::string ring = nestvm::jni::DumpJniCallRing();
     size_t pos = 0;
     while (pos < ring.size()) {
       size_t nl = ring.find('\n', pos);
       if (nl == std::string::npos) nl = ring.size();
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSecJniOk",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSecJniOk",
                           "cmd=%d %s", args[0].i, ring.substr(pos, nl - pos).c_str());
       pos = nl + 1;
     }
-    ring = dexvm::jni::DumpJniOpRing();
+    ring = nestvm::jni::DumpJniOpRing();
     pos = 0;
     while (pos < ring.size()) {
       size_t nl = ring.find('\n', pos);
       if (nl == std::string::npos) nl = ring.size();
-      __android_log_print(ANDROID_LOG_INFO, "DexVmSecOpOk",
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSecOpOk",
                           "cmd=%d %s", args[0].i, ring.substr(pos, nl - pos).c_str());
       pos = nl + 1;
     }
   }
   if (native_verbose && (method->name == "doCommandNative" || method->name == "cL" ||
       method->name == "nativeSetOsmssFunctionBridge")) {
-    __android_log_print(ANDROID_LOG_INFO, "DexVmNativeJni", "InvokeGuestNative leave %s ok=%d err=%s",
+    __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "InvokeGuestNative leave %s ok=%d err=%s",
                         g_cur_guest_native_desc.c_str(), guest.ok ? 1 : 0, guest.error.c_str());
   }
 #if defined(__ANDROID__)
@@ -1622,7 +1622,7 @@ bool NativeManager::InvokeGuestNative(
       result->ref = DecodeJObject(
           env, returned_handle);
       if (native_verbose && method->name == "doCommandNative") {
-        __android_log_print(ANDROID_LOG_INFO, "DexVmSecRet",
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSecRet",
                             "cmd=%d handle=%p -> ref=%p cls=%s pending=%s",
                             arg_count > 0 ? args[0].i : -999, returned_handle,
                             (void*)result->ref,
@@ -1636,7 +1636,7 @@ bool NativeManager::InvokeGuestNative(
             if (f.name == "value") {
               int32_t iv = 0;
               std::memcpy(&iv, reinterpret_cast<runtime::VObject*>(result->ref)->field_data() + f.offset, 4);
-              __android_log_print(ANDROID_LOG_INFO, "DexVmSecRet", "  cmd=%d Integer value=%d",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmSecRet", "  cmd=%d Integer value=%d",
                                   arg_count > 0 ? args[0].i : -999, iv);
               break;
             }
@@ -1648,7 +1648,7 @@ bool NativeManager::InvokeGuestNative(
             if (f.name == "value") {
               int64_t lv = 0;
               std::memcpy(&lv, reinterpret_cast<runtime::VObject*>(result->ref)->field_data() + f.offset, 8);
-              __android_log_print(ANDROID_LOG_INFO, "DexVmSecRet", "  cmd=%d Long value=%lld",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmSecRet", "  cmd=%d Long value=%lld",
                                   arg_count > 0 ? args[0].i : -999, (long long)lv);
               break;
             }
@@ -1660,7 +1660,7 @@ bool NativeManager::InvokeGuestNative(
           env->vmstate->pending_exception != nullptr &&
           env->vmstate->pending_exception->klass != nullptr) {
         __android_log_print(
-            ANDROID_LOG_INFO, "DexVmNative",
+            ANDROID_LOG_INFO, "NestVmNative",
             "%s.%s returned null with pending %s",
             method->declaring != nullptr
                 ? method->declaring->descriptor.c_str()
@@ -1681,34 +1681,34 @@ bool NativeManager::InvokeGuestNative(
               }
             }
           }
-          __android_log_print(ANDROID_LOG_INFO, "DexVmSec",
+          __android_log_print(ANDROID_LOG_INFO, "NestVmSec",
                               "doCommandNative cmd=%d errorCode=%d argc=%zu", cmd, err_code,
                               arg_count);
           if (native_verbose && cmd == 70101) {
-            __android_log_print(ANDROID_LOG_INFO, "DexVmSecExt", "%s",
-                                dexvm::nativevm::NativeExternalTraceDump().c_str());
+            __android_log_print(ANDROID_LOG_INFO, "NestVmSecExt", "%s",
+                                nestvm::nativevm::NativeExternalTraceDump().c_str());
           }
           if (native_verbose && cmd == 70101) {
-            DexVmBlockTraceDump();
+            NestVmBlockTraceDump();
           }
           {
-            std::string ring = dexvm::jni::DumpJniCallRing();
+            std::string ring = nestvm::jni::DumpJniCallRing();
             size_t pos = 0;
             while (pos < ring.size()) {
               size_t nl = ring.find('\n', pos);
               if (nl == std::string::npos) nl = ring.size();
-              __android_log_print(ANDROID_LOG_INFO, "DexVmSecJni", "%s",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmSecJni", "%s",
                                   ring.substr(pos, nl - pos).c_str());
               pos = nl + 1;
             }
           }
           {
-            std::string ring = dexvm::jni::DumpJniOpRing();
+            std::string ring = nestvm::jni::DumpJniOpRing();
             size_t pos = 0;
             while (pos < ring.size()) {
               size_t nl = ring.find('\n', pos);
               if (nl == std::string::npos) nl = ring.size();
-              __android_log_print(ANDROID_LOG_INFO, "DexVmSecOp", "%s",
+              __android_log_print(ANDROID_LOG_INFO, "NestVmSecOp", "%s",
                                   ring.substr(pos, nl - pos).c_str());
               pos = nl + 1;
             }
@@ -1720,13 +1720,13 @@ bool NativeManager::InvokeGuestNative(
               runtime::ObjHeader* e =
                   reinterpret_cast<runtime::ObjHeader*>(arr->load_raw(i));
               if (e == nullptr) {
-                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=null", i);
+                __android_log_print(ANDROID_LOG_INFO, "NestVmSecArg", "[%d]=null", i);
                 continue;
               }
               if (e->klass->descriptor == "Ljava/lang/String;") {
                 std::string v = reinterpret_cast<runtime::VString*>(e)->ToModifiedUtf8();
                 if (v.size() > 160) v.resize(160);
-                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=String(%s)", i,
+                __android_log_print(ANDROID_LOG_INFO, "NestVmSecArg", "[%d]=String(%s)", i,
                                     v.c_str());
               } else if (e->klass->descriptor == "Ljava/lang/Integer;") {
                 int32_t iv = 0;
@@ -1737,9 +1737,9 @@ bool NativeManager::InvokeGuestNative(
                     break;
                   }
                 }
-                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=Integer(%d)", i, iv);
+                __android_log_print(ANDROID_LOG_INFO, "NestVmSecArg", "[%d]=Integer(%d)", i, iv);
               } else {
-                __android_log_print(ANDROID_LOG_INFO, "DexVmSecArg", "[%d]=%s", i,
+                __android_log_print(ANDROID_LOG_INFO, "NestVmSecArg", "[%d]=%s", i,
                                     e->klass->descriptor.c_str());
                 if (e->klass->descriptor == "Ljava/util/HashMap;") {
                   auto field_ref = [](runtime::ObjHeader* o, const char* nm) -> runtime::ObjHeader* {
@@ -1798,7 +1798,7 @@ bool NativeManager::InvokeGuestNative(
                     std::string ks = fmt_val(k), vs = fmt_val(v);
                     if (ks.size() > 100) ks.resize(100);
                     if (vs.size() > 160) vs.resize(160);
-                    __android_log_print(ANDROID_LOG_INFO, "DexVmSecMap", "  [%d].%s = %s",
+                    __android_log_print(ANDROID_LOG_INFO, "NestVmSecMap", "  [%d].%s = %s",
                                         i, ks.c_str(), vs.c_str());
                     node = field_ref(node, "next");
                     ++printed;
@@ -1859,7 +1859,7 @@ uint64_t NativeManager::MapGuestNamedMemory(const std::string& name,
       nativevm::GuestMemoryKind::kGeneric, 0, kPage);
   if (base == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_ERROR, "DexVmMemDexMap",
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmMemDexMap",
                         "reserve %s size=%zu failed: %s", name.c_str(), size,
                         error.c_str());
 #endif
@@ -2003,4 +2003,4 @@ bool NativeManager::UnloadNativeLibrary(JNIEnvExt* env, const std::string& path,
   return false;
 }
 
-}  // namespace dexvm::jni
+}  // namespace nestvm::jni

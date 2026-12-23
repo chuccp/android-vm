@@ -23,16 +23,16 @@
 
 namespace {
 
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::Value;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::Value;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
 
 int g_failures = 0;
 int g_gaps = 0;  // 已知 VM 缺口观测（不计 FAIL；修复后翻转为断言）
@@ -132,7 +132,7 @@ void RunCheckResult(VMState& state, ClassLinker& linker, const char* owner,
   }
   std::printf("-- %s --\n", method);
   ProbePayload payload{&state, m, nullptr, 0, Value{}, false};
-  bool invoked = dexvm::runtime::RunGuestMainImpl(state, ProbeMain, &payload);
+  bool invoked = nestvm::runtime::RunGuestMainImpl(state, ProbeMain, &payload);
   std::string got = payload.invoked && invoked ? ResultUtf8(payload.result) : "<not-run>";
   bool pass = invoked && payload.invoked && got == expect;
   if (pass) {
@@ -145,7 +145,7 @@ void RunCheckResult(VMState& state, ClassLinker& linker, const char* owner,
     if (got != expect) std::printf("  got %s (expect %s)\n", got.c_str(), expect);
     CHECK(false, (std::string(method) + " == " + expect).c_str());
   }
-  dexvm::runtime::GuestRuntimeReset(&state);
+  nestvm::runtime::GuestRuntimeReset(&state);
 }
 
 void RunCheck(VMState& state, ClassLinker& linker, const char* owner,
@@ -157,8 +157,8 @@ void RunCheck(VMState& state, ClassLinker& linker, const char* owner,
 Value CallRefMethod(VMState& state, VMethod* m, Value* args, size_t n,
                     bool* ok) {
   ProbePayload payload{&state, m, args, n, Value{}, false};
-  *ok = dexvm::runtime::RunGuestMainImpl(state, ProbeMain, &payload) && payload.invoked;
-  dexvm::runtime::GuestRuntimeReset(&state);
+  *ok = nestvm::runtime::RunGuestMainImpl(state, ProbeMain, &payload) && payload.invoked;
+  nestvm::runtime::GuestRuntimeReset(&state);
   return payload.result;
 }
 
@@ -174,26 +174,26 @@ int main(int argc, char** argv) {
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/api_matrix.dex";
 
 
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     if (boot == nullptr || boot->dex_blobs().empty()) {
       std::printf("FAIL: open runtime.dex: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse boot dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -203,14 +203,14 @@ int main(int argc, char** argv) {
     }
   }
   {
-    auto app = dexvm::apk::Session::Open(fixture_dex, &err);
+    auto app = nestvm::apk::Session::Open(fixture_dex, &err);
     if (app == nullptr || app->dex_blobs().empty()) {
       std::printf("FAIL: open fixture dex: %s\n", err.c_str());
       return 1;
     }
     for (const auto& blob : app->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       if (dex_file == nullptr) {
         std::printf("FAIL: parse app dex %s: %s\n", blob.name.c_str(), derr.c_str());
         return 1;
@@ -250,10 +250,10 @@ int main(int argc, char** argv) {
       CHECK(m != nullptr, "find greeting");
       if (m != nullptr) {
         ProbePayload payload{&state, m, nullptr, 0, Value{}, false};
-        bool invoked = dexvm::runtime::RunGuestMainImpl(state, ProbeMain, &payload);
+        bool invoked = nestvm::runtime::RunGuestMainImpl(state, ProbeMain, &payload);
         std::string got = invoked ? ResultUtf8(payload.result) : "<not-run>";
         CHECK(invoked && got == "hello-vm", "greeting == \"hello-vm\"");
-        dexvm::runtime::GuestRuntimeReset(&state);
+        nestvm::runtime::GuestRuntimeReset(&state);
       }
     }
   }
@@ -317,9 +317,9 @@ int main(int argc, char** argv) {
         Value ca[1] = {weak};
         ProbePayload clear_payload{&state, clear_ref, ca, 1, Value{}, false};
         bool cleared =
-            dexvm::runtime::RunGuestMainImpl(state, ProbeMain, &clear_payload) &&
+            nestvm::runtime::RunGuestMainImpl(state, ProbeMain, &clear_payload) &&
             clear_payload.invoked;
-        dexvm::runtime::GuestRuntimeReset(&state);
+        nestvm::runtime::GuestRuntimeReset(&state);
         CHECK(cleared, "clearRef runs");
         got = CallRefMethod(state, weak_get, wa2, 1, &ok);
         CHECK(ok && got.ref == nullptr, "weakGet after clear == null");
@@ -327,9 +327,9 @@ int main(int argc, char** argv) {
         // requestGc + 内存面
         ProbePayload gc_payload{&state, request_gc, nullptr, 0, Value{}, false};
         bool gc_ok =
-            dexvm::runtime::RunGuestMainImpl(state, ProbeMain, &gc_payload) &&
+            nestvm::runtime::RunGuestMainImpl(state, ProbeMain, &gc_payload) &&
             gc_payload.invoked;
-        dexvm::runtime::GuestRuntimeReset(&state);
+        nestvm::runtime::GuestRuntimeReset(&state);
         CHECK(gc_ok, "requestGc runs");
         Value free = CallRefMethod(state, free_mem, nullptr, 0, &ok);
         CHECK(ok && free.l > 0, "freeMemory > 0");

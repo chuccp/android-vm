@@ -6,11 +6,11 @@
 #include <mutex>
 #include <string>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct VMState;
 }
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
 // Serializes one AppProcess's UI critical sections. Guest UI work executes on
 // the session's main GuestTask; other GuestTasks must submit work through the
@@ -83,4 +83,4 @@ class GuestUiDispatcher {
   FrameScheduler frame_scheduler_;
 };
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

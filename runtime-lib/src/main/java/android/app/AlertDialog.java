@@ -13,7 +13,7 @@ import android.widget.TextView;
  * <p>此前 lib 里没有这个类及其 Builder：guest 调
  * {@code new AlertDialog.Builder(this)} 直接抛
  * {@code NoClassDefFoundError: android.app.AlertDialog$Builder}（实测日志
- * {@code DexVmFindMiss ... app=-1 boot=-1}，调用点
+ * {@code NestVmFindMiss ... app=-1 boot=-1}，调用点
  * {@code MainActivity.showGuestAlertDialog}），Dialogs 段的
  * SHOW ALERTDIALOG 按钮点了没有任何反应。
  *

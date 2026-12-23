@@ -8,15 +8,15 @@
 #include "core/sqlite_worker.h"
 #include "core/tls_bridge.h"
 
-namespace dexvm::contract {
+namespace nestvm::contract {
 
 jlong NativeSkiaPathNextRequest(JNIEnv*, jclass) {
-  return static_cast<jlong>(dexvm::runtime::HostSkiaPathNextRequest());
+  return static_cast<jlong>(nestvm::runtime::HostSkiaPathNextRequest());
 }
 
 jbyteArray NativeSkiaPathRequest(JNIEnv* env, jclass, jlong id) {
   std::vector<uint8_t> request =
-      dexvm::runtime::HostSkiaPathRequestBytes(static_cast<uint64_t>(id));
+      nestvm::runtime::HostSkiaPathRequestBytes(static_cast<uint64_t>(id));
   if (request.empty()) return nullptr;
   jbyteArray array =
       env->functions->NewByteArray(env, static_cast<jsize>(request.size()));
@@ -37,39 +37,39 @@ void NativeSkiaPathComplete(JNIEnv* env, jclass, jlong id, jbyteArray response) 
           env, response, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
     }
   }
-  dexvm::runtime::HostSkiaPathComplete(static_cast<uint64_t>(id), bytes);
+  nestvm::runtime::HostSkiaPathComplete(static_cast<uint64_t>(id), bytes);
 }
 
 jlong NativeFontNextRequest(JNIEnv*, jclass) {
-  return static_cast<jlong>(dexvm::runtime::HostFontNextRequest());
+  return static_cast<jlong>(nestvm::runtime::HostFontNextRequest());
 }
 
 jint NativeFontOp(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontOp(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontOp(static_cast<uint64_t>(id));
 }
 
 jint NativeFontStyle(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontStyle(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontStyle(static_cast<uint64_t>(id));
 }
 
 jfloat NativeFontSize(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontSize(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontSize(static_cast<uint64_t>(id));
 }
 
 jlong NativeFontBase(JNIEnv*, jclass, jlong id) {
   return static_cast<jlong>(
-      dexvm::runtime::HostFontBase(static_cast<uint64_t>(id)));
+      nestvm::runtime::HostFontBase(static_cast<uint64_t>(id)));
 }
 
 jstring NativeFontString(JNIEnv* env, jclass, jlong id) {
   std::string value =
-      dexvm::runtime::HostFontString(static_cast<uint64_t>(id));
+      nestvm::runtime::HostFontString(static_cast<uint64_t>(id));
   return env->functions->NewStringUTF(env, value.c_str());
 }
 
 jstring NativeFontText(JNIEnv* env, jclass, jlong id) {
   std::u16string value =
-      dexvm::runtime::HostFontText(static_cast<uint64_t>(id));
+      nestvm::runtime::HostFontText(static_cast<uint64_t>(id));
   return env->functions->NewString(
       env, reinterpret_cast<const jchar*>(value.data()),
       static_cast<jsize>(value.size()));
@@ -86,36 +86,36 @@ void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat widt
   } else {
     ok = false;
   }
-  dexvm::runtime::HostFontComplete(
+  nestvm::runtime::HostFontComplete(
       static_cast<uint64_t>(id), handle, width, out, ok);
 }
 
 jint NativeFontColor(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontColor(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontColor(static_cast<uint64_t>(id));
 }
 
 jint NativeFontAlign(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontAlign(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontAlign(static_cast<uint64_t>(id));
 }
 
 jfloat NativeFontX(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontX(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontX(static_cast<uint64_t>(id));
 }
 
 jfloat NativeFontY(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontY(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontY(static_cast<uint64_t>(id));
 }
 
 jint NativeFontWidth(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontWidth(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontWidth(static_cast<uint64_t>(id));
 }
 
 jint NativeFontHeight(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontHeight(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontHeight(static_cast<uint64_t>(id));
 }
 
 jfloat NativeFontScaleX(JNIEnv*, jclass, jlong id) {
-  return dexvm::runtime::HostFontScaleX(static_cast<uint64_t>(id));
+  return nestvm::runtime::HostFontScaleX(static_cast<uint64_t>(id));
 }
 
 void NativeFontCompletePixels(JNIEnv* env, jclass, jlong id, jintArray pixels,
@@ -129,14 +129,14 @@ void NativeFontCompletePixels(JNIEnv* env, jclass, jlong id, jintArray pixels,
                                         reinterpret_cast<jint*>(out.data()));
     }
   }
-  dexvm::runtime::HostFontCompletePixels(
+  nestvm::runtime::HostFontCompletePixels(
       static_cast<uint64_t>(id), out.empty() ? nullptr : out.data(), width, height);
 }
 
 
 jbyteArray NativeSqliteTake(JNIEnv* env, jclass) {
   std::string encoded;
-  if (!dexvm::runtime::TakeHostSqliteRequest(&encoded, 200)) return nullptr;
+  if (!nestvm::runtime::TakeHostSqliteRequest(&encoded, 200)) return nullptr;
   jbyteArray array =
       env->functions->NewByteArray(env, static_cast<jsize>(encoded.size()));
   if (array == nullptr) return nullptr;
@@ -156,14 +156,14 @@ void NativeSqliteComplete(JNIEnv* env, jclass, jlong id, jbyteArray response) {
           env, response, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
     }
   }
-  dexvm::runtime::CompleteHostSqliteRequest(static_cast<uint64_t>(id), bytes);
+  nestvm::runtime::CompleteHostSqliteRequest(static_cast<uint64_t>(id), bytes);
 }
 
 jbyteArray NativeTlsTake(JNIEnv* env, jclass) {
-  dexvm::runtime::TlsSetBridgeAvailable(true);
-  dexvm::runtime::TlsRequest request;
-  if (!dexvm::runtime::TlsTakeRequest(&request)) return nullptr;
-  std::string operation = dexvm::runtime::TlsEncodeRequest(request);
+  nestvm::runtime::TlsSetBridgeAvailable(true);
+  nestvm::runtime::TlsRequest request;
+  if (!nestvm::runtime::TlsTakeRequest(&request)) return nullptr;
+  std::string operation = nestvm::runtime::TlsEncodeRequest(request);
   jbyteArray array =
       env->functions->NewByteArray(env, static_cast<jsize>(operation.size()));
   if (array == nullptr) return nullptr;
@@ -184,9 +184,9 @@ void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
           env, data, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
     }
   }
-  dexvm::runtime::TlsDeliverReply(
+  nestvm::runtime::TlsDeliverReply(
       static_cast<int64_t>(id), static_cast<int32_t>(status),
       static_cast<int64_t>(handle), bytes);
 }
 
-}  // namespace dexvm::contract
+}  // namespace nestvm::contract

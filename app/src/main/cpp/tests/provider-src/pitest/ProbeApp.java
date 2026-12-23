@@ -1,4 +1,4 @@
-package com.dexvm.pitest;
+package com.nestvm.pitest;
 
 import android.app.Application;
 import android.content.Context;

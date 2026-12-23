@@ -6,11 +6,11 @@
 
 #include "core/builtins_api/common.h"
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 class DexFile;
 }
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 struct DexAnnoVal {
   enum class K {
@@ -47,4 +47,4 @@ VObject *MakeMethodMirror(VMState &state, VMethod *method);
 bool LoadClassAnnotations(VObject *self, std::vector<DexAnnoItem> *annotations,
                           dex::DexFile **dex_out);
 
-} // namespace dexvm::runtime
+} // namespace nestvm::runtime

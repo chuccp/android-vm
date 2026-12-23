@@ -5,7 +5,7 @@
      逐键分发断言）。CRUD 全形（query/insert/update/delete/getType）记录 + 简单
      返回值，断言在 uri_resolver_smoke.cc 侧。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.dexvm.uritest"
+    package="com.nestvm.uritest"
     android:versionCode="1"
     android:versionName="1.0">
 
@@ -14,12 +14,12 @@
     <application>
         <provider
             android:name="uritest.UriProbeProvider"
-            android:authorities="com.dexvm.uri.alpha"
+            android:authorities="com.nestvm.uri.alpha"
             android:exported="false" />
 
         <provider
             android:name="uritest.BetaProvider"
-            android:authorities="com.dexvm.uri.beta;com.dexvm.uri.gamma"
+            android:authorities="com.nestvm.uri.beta;com.nestvm.uri.gamma"
             android:exported="false" />
     </application>
 </manifest>

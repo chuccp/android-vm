@@ -9,7 +9,7 @@
 #include "core/exception.h"
 #include "core/interpreter.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 VObject* NewLibObject(VMState& state, const char* desc, std::vector<std::string> params,
                       const Value* args, size_t n, bool* ok) {
@@ -62,4 +62,4 @@ VObject* NewDirectByteBufferObject(VMState& state, int64_t address,
                       {"J", "I", "Ljava/lang/Object;"}, args, 3, ok);
 }
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

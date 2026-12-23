@@ -8,7 +8,7 @@
 
 #include "model/resource_types.h"
 
-namespace dexvm::apk {
+namespace nestvm::apk {
 
 // 从 APK（zip）或单 DEX 文件提取出的 DEX 字节块
 struct DexBlob {
@@ -206,7 +206,7 @@ bool ReadZipResources(const std::string& zip_path, const std::string& name,
 
 // ---- resources 面（docs 20 章；首个真实消费方 = FileProvider meta-data）----
 // resources.arsc/AXML = zip/字节解析（§31.7 VM native 缝档）：本层只做字节面，
-// guest API 面（Resources/XmlResourceParser）在 core/framework_builtins 薄钩。
+// guest API 面（Resources/XmlResourceParser）在 framework/intrinsics/framework_builtins 薄钩。
 // 表按 APK 路径进程内缓存（一次解析多查）；config 限定符匹配最小面 = 默认
 // config 优先、余取首个命中（设备 config 匹配后置）。
 
@@ -321,4 +321,4 @@ const StyleLookup* LookupResourceStyleCached(const std::string& apk_path, uint32
 bool LookupResourceStyle(const std::string& apk_path, uint32_t style_res_id, uint32_t* parent,
                          std::vector<StyleItem>* items, std::string* error);
 
-}  // namespace dexvm::apk
+}  // namespace nestvm::apk

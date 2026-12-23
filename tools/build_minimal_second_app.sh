@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/tests/minimal-second-app"
-OUT="${1:-/tmp/dexvm_second_app}"
+OUT="${1:-/tmp/nestvm_second_app}"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
 
 if [ ! -d "$SDK" ]; then

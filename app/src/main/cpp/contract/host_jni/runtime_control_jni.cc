@@ -8,18 +8,19 @@
 #include <utility>
 #include <vector>
 
-#include "bridge/ui_bridge_input.h"
+#include "framework/input/ui_bridge_input.h"
 #include "core/builtins.h"
 #include "core/interpreter.h"
 #include "diagnostics/progress_log.h"
 #include "diagnostics/device_exam/device_exam_api.h"
 #include "hostbridge/host_values.h"
 #include "runtime_session/app_process_manager.h"
-#include "runtime_session/guest_window.h"
+#include "model/app_window.h"
 #include "runtime_session/presentation_state.h"
+#include "runtime_session/window_runtime.h"
 #include "runtime_session/session_state.h"
 
-namespace dexvm::contract {
+namespace nestvm::contract {
 namespace {
 
 jbyteArray EncodeFrames(JNIEnv* env,
@@ -52,14 +53,14 @@ jbyteArray EncodeFrames(JNIEnv* env,
 }  // namespace
 
 jstring NativeVmVersion(JNIEnv* env, jclass) {
-  return env->functions->NewStringUTF(env, "dexvm-m1");
+  return env->functions->NewStringUTF(env, "nestvm-m1");
 }
 
 void NativeSetHostValues(JNIEnv* env, jclass, jstring encoded) {
   if (encoded == nullptr) return;
   const char* text = env->functions->GetStringUTFChars(env, encoded, nullptr);
   if (text == nullptr) return;
-  dexvm::hostbridge::ClearHostValues();
+  nestvm::hostbridge::ClearHostValues();
   std::string all(text);
   size_t start = 0;
   while (start <= all.size()) {
@@ -70,7 +71,7 @@ void NativeSetHostValues(JNIEnv* env, jclass, jstring encoded) {
                                 : newline - start);
     size_t equals = line.find('=');
     if (equals != std::string::npos) {
-      dexvm::hostbridge::SetHostValue(
+      nestvm::hostbridge::SetHostValue(
           line.substr(0, equals), line.substr(equals + 1));
     }
     if (newline == std::string::npos) break;
@@ -80,12 +81,12 @@ void NativeSetHostValues(JNIEnv* env, jclass, jstring encoded) {
 }
 
 jstring NativeGetRunProgress(JNIEnv* env, jclass) {
-  std::string snapshot = dexvm::diagnostics::SnapshotProgress();
+  std::string snapshot = nestvm::diagnostics::SnapshotProgress();
   return env->functions->NewStringUTF(env, snapshot.c_str());
 }
 
 void NativeClearRunProgress(JNIEnv*, jclass) {
-  dexvm::diagnostics::ClearProgress();
+  nestvm::diagnostics::ClearProgress();
 }
 
 void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
@@ -102,7 +103,7 @@ void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
       env->functions->GetArrayLength(env, pointer_ids) < count) {
     return;
   }
-  dexvm::session::TouchEvent event;
+  nestvm::session::TouchEvent event;
   event.action = action;
   event.pointer_count = count;
   event.down_time = down_time;
@@ -113,8 +114,8 @@ void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
   env->functions->GetFloatArrayRegion(env, xs, 0, count, event.xs);
   env->functions->GetFloatArrayRegion(env, ys, 0, count, event.ys);
   env->functions->GetIntArrayRegion(env, pointer_ids, 0, count, event.pointer_ids);
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   void* waiter = nullptr;
   {
     std::lock_guard<std::mutex> lock(session.mu);
@@ -124,7 +125,7 @@ void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
     waiter = session.waiting_task;
   }
   if (waiter != nullptr) {
-    dexvm::runtime::VmThreadWakeHandle(waiter);
+    nestvm::runtime::VmThreadWakeHandle(waiter);
   }
 }
 
@@ -132,7 +133,7 @@ jintArray NativeTakeOverscroll(JNIEnv* env, jclass) {
   uint32_t object_id = 0;
   int32_t x = 0;
   int32_t y = 0;
-  if (!dexvm::bridge::TakeGuestOverscroll(&object_id, &x, &y)) return nullptr;
+  if (!nestvm::bridge::TakeGuestOverscroll(&object_id, &x, &y)) return nullptr;
   jint values[3] = {
       static_cast<jint>(object_id), static_cast<jint>(x), static_cast<jint>(y)};
   jintArray result = env->functions->NewIntArray(env, 3);
@@ -146,13 +147,13 @@ void NativeDispatchKeyEvent(JNIEnv*, jclass, jint action, jint key_code,
                             jint repeat_count, jlong down_time, jlong event_time,
                             jint meta_state, jint device_id, jint scan_code,
                             jint source, jint flags) {
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   void* waiter = nullptr;
   {
     std::lock_guard<std::mutex> lock(session.mu);
     if (!session.active) return;
-    dexvm::session::GuestKeyEvent event;
+    nestvm::session::GuestKeyEvent event;
     event.action = action;
     event.key_code = key_code;
     event.repeat_count = repeat_count;
@@ -168,7 +169,7 @@ void NativeDispatchKeyEvent(JNIEnv*, jclass, jint action, jint key_code,
     waiter = session.waiting_task;
   }
   if (waiter != nullptr) {
-    dexvm::runtime::VmThreadWakeHandle(waiter);
+    nestvm::runtime::VmThreadWakeHandle(waiter);
   }
 }
 
@@ -176,13 +177,13 @@ void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_ti
                                  jlong event_time, jfloatArray axes,
                                  jint meta_state, jint source, jint flags) {
   if (axes == nullptr || env->functions->GetArrayLength(env, axes) < 64) return;
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   void* waiter = nullptr;
   {
     std::lock_guard<std::mutex> lock(session.mu);
     if (!session.active) return;
-    dexvm::session::GenericMotionEvent event;
+    nestvm::session::GenericMotionEvent event;
     event.action = action;
     event.down_time = down_time;
     event.event_time = event_time;
@@ -197,7 +198,7 @@ void NativeDispatchGenericMotion(JNIEnv* env, jclass, jint action, jlong down_ti
     waiter = session.waiting_task;
   }
   if (waiter != nullptr) {
-    dexvm::runtime::VmThreadWakeHandle(waiter);
+    nestvm::runtime::VmThreadWakeHandle(waiter);
   }
 }
 
@@ -213,15 +214,15 @@ void NativeDispatchWebViewEvent(JNIEnv* env, jclass, jint object_id, jint type,
     env->functions->ReleaseStringUTFChars(env, value, utf);
     return out;
   };
-  dexvm::session::WebViewEvent event;
+  nestvm::session::WebViewEvent event;
   event.object_id = static_cast<uint32_t>(object_id);
   event.type = type;
   event.url = read_string(url);
   event.extra = read_string(extra);
   event.extra2 = read_string(extra2);
   event.progress = progress;
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   void* waiter = nullptr;
   {
     std::lock_guard<std::mutex> lock(session.mu);
@@ -233,7 +234,7 @@ void NativeDispatchWebViewEvent(JNIEnv* env, jclass, jint object_id, jint type,
     waiter = session.waiting_task;
   }
   if (waiter != nullptr) {
-    dexvm::runtime::VmThreadWakeHandle(waiter);
+    nestvm::runtime::VmThreadWakeHandle(waiter);
   }
 }
 
@@ -245,8 +246,8 @@ void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
   if (utf == nullptr) return;
   std::string value(utf);
   env->functions->ReleaseStringUTFChars(env, text, utf);
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
   if (!session.active) return;
   session.pending_text_object = static_cast<uint32_t>(object_id);
@@ -258,8 +259,8 @@ void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
 
 void NativeDispatchImeAction(JNIEnv*, jclass, jint object_id, jint action_id) {
   if (object_id == 0) return;
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
   if (!session.active) return;
   session.pending_ime_action_object = static_cast<uint32_t>(object_id);
@@ -267,14 +268,14 @@ void NativeDispatchImeAction(JNIEnv*, jclass, jint object_id, jint action_id) {
 }
 
 void NativeRequestUiSnapshot(JNIEnv*, jclass) {
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
   if (session.active) session.reset_ui_requested = true;
 }
 
 jbyteArray NativePollAppProcessFrames(JNIEnv* env, jclass, jint id) {
-  auto process = dexvm::session::AppProcessManager::Instance().Find(id);
+  auto process = nestvm::session::AppProcessManager::Instance().Find(id);
   if (process == nullptr) return nullptr;
   std::deque<std::vector<uint8_t>> frames;
   {
@@ -286,8 +287,8 @@ jbyteArray NativePollAppProcessFrames(JNIEnv* env, jclass, jint id) {
 }
 
 jbyteArray NativeSessionPollFrames(JNIEnv* env, jclass) {
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::deque<std::vector<uint8_t>> frames;
   {
     std::lock_guard<std::mutex> lock(session.mu);
@@ -298,26 +299,40 @@ jbyteArray NativeSessionPollFrames(JNIEnv* env, jclass) {
 }
 
 jbyteArray NativeGetStartingWindow(JNIEnv* env, jclass) {
-  dexvm::session::StartingWindowState info =
-      dexvm::session::SnapshotStartingWindow();
+  nestvm::session::StartingWindowState info =
+      nestvm::session::SnapshotStartingWindow();
   if (!info.valid) return nullptr;
-  const size_t total = 12 + info.bitmap.size();
+  // v2: color|gravity|bitmapLen|bitmap|iconKind|iconSize|iconBitmapLen|iconBitmap
+  //     |iconBgLen|iconBg|iconFgLen|iconFg
+  const size_t total = 32 + info.bitmap.size() + info.icon_bitmap.size() +
+                       info.icon_background.size() + info.icon_foreground.size();
   jbyteArray array =
       env->functions->NewByteArray(env, static_cast<jsize>(total));
   if (array == nullptr) return nullptr;
   std::vector<uint8_t> blob(total);
-  auto put_u32 = [&](size_t offset, uint32_t value) {
-    blob[offset] = static_cast<uint8_t>(value);
-    blob[offset + 1] = static_cast<uint8_t>(value >> 8);
-    blob[offset + 2] = static_cast<uint8_t>(value >> 16);
-    blob[offset + 3] = static_cast<uint8_t>(value >> 24);
+  size_t off = 0;
+  auto put_u32 = [&](uint32_t value) {
+    blob[off] = static_cast<uint8_t>(value);
+    blob[off + 1] = static_cast<uint8_t>(value >> 8);
+    blob[off + 2] = static_cast<uint8_t>(value >> 16);
+    blob[off + 3] = static_cast<uint8_t>(value >> 24);
+    off += 4;
   };
-  put_u32(0, info.color);
-  put_u32(4, static_cast<uint32_t>(info.gravity));
-  put_u32(8, static_cast<uint32_t>(info.bitmap.size()));
-  if (!info.bitmap.empty()) {
-    std::memcpy(blob.data() + 12, info.bitmap.data(), info.bitmap.size());
-  }
+  auto put_bytes = [&](const std::vector<uint8_t>& bytes) {
+    put_u32(static_cast<uint32_t>(bytes.size()));
+    if (!bytes.empty()) {
+      std::memcpy(blob.data() + off, bytes.data(), bytes.size());
+      off += bytes.size();
+    }
+  };
+  put_u32(info.color);
+  put_u32(static_cast<uint32_t>(info.gravity));
+  put_bytes(info.bitmap);
+  put_u32(info.icon_kind);
+  put_u32(static_cast<uint32_t>(info.icon_size_px));
+  put_bytes(info.icon_bitmap);
+  put_bytes(info.icon_background);
+  put_bytes(info.icon_foreground);
   env->functions->SetByteArrayRegion(
       env, array, 0, static_cast<jsize>(blob.size()),
       reinterpret_cast<const jbyte*>(blob.data()));
@@ -325,26 +340,26 @@ jbyteArray NativeGetStartingWindow(JNIEnv* env, jclass) {
 }
 
 void NativeSessionStop(JNIEnv*, jclass) {
-  dexvm::runtime::RequestGuestExecutionCancel();
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::runtime::RequestGuestExecutionCancel();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
   session.stop_requested = true;
 }
 
 jboolean NativeSessionIsRunning(JNIEnv*, jclass) {
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
   return session.running ? JNI_TRUE : JNI_FALSE;
 }
 
 void NativeSetGuestWindowSize(JNIEnv*, jclass, jint width, jint height) {
-  int32_t w = width < 320 ? 320 : (width > 2048 ? 2048 : width);
-  int32_t h = height < 480 ? 480 : (height > 4096 ? 4096 : height);
-  dexvm::session::SetGuestWindowSize(w, h);
-  dexvm::session::SessionState& session =
-      dexvm::session::CurrentSessionState();
+  int32_t w = nestvm::session::ClampWindowWidth(width);
+  int32_t h = nestvm::session::ClampWindowHeight(height);
+  nestvm::session::SetAppWindowSize(w, h);
+  nestvm::session::SessionState& session =
+      nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
   if (session.active) {
     session.pending_window_width = w;
@@ -361,7 +376,7 @@ void NativeSetGuestTrace(JNIEnv* env, jclass, jstring patterns) {
       env->functions->ReleaseStringUTFChars(env, patterns, chars);
     }
   }
-  dexvm::runtime::SetGuestMethodTrace(std::move(csv));
+  nestvm::runtime::SetGuestMethodTrace(std::move(csv));
 }
 
 jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path,
@@ -382,10 +397,10 @@ jstring NativeRunExam(JNIEnv* env, jclass, jstring runtime_dex_path,
     }
     return env->functions->NewStringUTF(env, "FAIL null path argument");
   }
-  std::string report = dexvm::diagnostics::RunDeviceExam(runtime, apk);
+  std::string report = nestvm::diagnostics::RunDeviceExam(runtime, apk);
   env->functions->ReleaseStringUTFChars(env, runtime_dex_path, runtime);
   env->functions->ReleaseStringUTFChars(env, apk_path, apk);
   return env->functions->NewStringUTF(env, report.c_str());
 }
 
-}  // namespace dexvm::contract
+}  // namespace nestvm::contract

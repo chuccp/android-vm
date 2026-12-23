@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_concurrency_matrix_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_concurrency_matrix_tests"
 FIXTURE_OUT="$CPP/tests/out"
 
 
@@ -85,7 +85,7 @@ echo "wrote $FIXTURE_OUT/concurrency_matrix.dex"
 # 2. 编译 harness（core VM 全量 + coroutine + session）
 echo "==== compile concurrency_matrix_smoke ===="
 mkdir -p "$OUT"
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
   "$CPP"/core/*.cc \

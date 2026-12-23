@@ -11,7 +11,7 @@
 
 #include "nativevm/a64_cpu.h"
 
-namespace dexvm::nativevm::a64_internal {
+namespace nestvm::nativevm::a64_internal {
 
 constexpr int kRegSp = 31;
 
@@ -697,4 +697,4 @@ inline uint64_t SaturatingSub(uint64_t left, uint64_t right, unsigned bits,
   return lhs - rhs;
 }
 
-} // namespace dexvm::nativevm::a64_internal
+} // namespace nestvm::nativevm::a64_internal

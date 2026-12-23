@@ -4,7 +4,7 @@
 
 #include "nativevm/a64_thread_context.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 enum class A64CryptoResult {
   kNotHandled,
@@ -15,4 +15,4 @@ enum class A64CryptoResult {
 A64CryptoResult ExecuteA64CryptoInstruction(A64ThreadContext& context,
                                             uint32_t instruction);
 
-}  // namespace dexvm::nativevm
+}  // namespace nestvm::nativevm

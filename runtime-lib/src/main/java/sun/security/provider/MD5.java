@@ -10,7 +10,7 @@ import java.security.VmDigest;
  *
  * 计算面由 VM 原生摘要桥 java.security.VmDigest 承接（AOSP 口径：MessageDigest
  * 是 native 实现）。启动期 JarVerifier 对整个 APK 逐 entry 做 MD5 校验，
- * 纯 Java 解释执行曾是首帧前最大热点（见 core/framework_digest.cc）。
+ * 纯 Java 解释执行曾是首帧前最大热点（见 framework/intrinsics/framework_digest.cc）。
  */
 public final class MD5 extends java.security.MessageDigestSpi {
 

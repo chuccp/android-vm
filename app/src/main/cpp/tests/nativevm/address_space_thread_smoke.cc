@@ -7,10 +7,10 @@
 #include <thread>
 #include <vector>
 
-#include "nativevm/guest_address_space.h"
+#include "nativevm/vm_address_space.h"
 
 int main() {
-  using namespace dexvm::nativevm;
+  using namespace nestvm::nativevm;
   GuestAddressSpace space;
   std::atomic<bool> failed{false};
   std::vector<std::thread> threads;

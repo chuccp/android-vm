@@ -70,12 +70,12 @@ public final class RuntimePanel extends LinearLayout {
 
     public void updateFileStatus(String value) {
         fileLabel.setText(value);
-        Log.i("DexVmTargetStatus", value);
+        Log.i("NestVmTargetStatus", value);
     }
 
     public void updateSocketStatus(String value) {
         socketLabel.setText(value);
-        Log.i("DexVmTargetStatus", value);
+        Log.i("NestVmTargetStatus", value);
     }
 
     public void updateMonitorStatus(String value) {
@@ -84,7 +84,7 @@ public final class RuntimePanel extends LinearLayout {
 
     public void updateHttpStatus(String value) {
         httpLabel.setText(value);
-        Log.i("DexVmTargetStatus", value);
+        Log.i("NestVmTargetStatus", value);
     }
 
     public void updateNettyStatus(String value) {

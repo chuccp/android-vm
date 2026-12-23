@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 struct ExecutionContext;
 
 struct VMState;
@@ -105,4 +105,4 @@ void GuestThreadSetInGuest(bool in_guest);
 // 仅当当前 OS 线程是由 lazy 挂接建立的上下文时解除并释放（幂等）。
 void GuestThreadDetachLazyCurrentThread();
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

@@ -2,14 +2,18 @@
 # ART 源码 vendor 同步脚本（文档 §2 ART 基线 / §3 目录结构）
 #
 # 用法: tools/sync_art.sh [ART_SRC]
-#   ART_SRC  ART 源码 checkout 路径，默认 /Users/cao/Downloads/art
+#   ART_SRC  ART 源码 checkout 路径；必须通过参数或环境变量提供
 #
 # 按清单把 ART 基线源码同步到 app/src/main/cpp/third_party/art/，
 # 并写 UPSTREAM.lock 记录 commit 与同步范围。同步范围可随时在
 # SYNC_MANIFEST 里扩展（如 D7 需要 test/）。
 set -euo pipefail
 
-ART_SRC="${1:-/Users/cao/Downloads/art}"
+ART_SRC="${1:-${ART_SRC:-}}"
+if [[ -z "$ART_SRC" ]]; then
+  echo "用法: tools/sync_art.sh <ART_SRC>（或设置 ART_SRC 环境变量）" >&2
+  exit 2
+fi
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$REPO_ROOT/app/src/main/cpp/third_party/art"
 

@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-namespace dexvm::dex {
+namespace nestvm::dex {
 
 // opcode -> 格式 -> 宽度（code units）：
 //   10x/12x/11n/11x/10t -> 1
@@ -252,4 +252,4 @@ inline constexpr uint16_t kPackedSwitchPayload = 0x0100;
 inline constexpr uint16_t kSparseSwitchPayload = 0x0200;
 inline constexpr uint16_t kArrayDataPayload = 0x0300;
 
-}  // namespace dexvm::dex
+}  // namespace nestvm::dex

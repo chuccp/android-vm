@@ -49,7 +49,7 @@ import java.util.Map;
 
 /** Runtime probe for extended platform View and adapter semantics. */
 final class ExtendedViewProbe {
-    private static final String TAG = "DexVmViewSemantics";
+    private static final String TAG = "NestVmViewSemantics";
 
     private ExtendedViewProbe() { }
 

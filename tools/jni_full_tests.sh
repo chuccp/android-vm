@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # JNI 全面（M2）宿主测试：
-#   1. ABI 槽位对照：NDK <jni.h> vs guest_jni/jni_env.h 的 JNINativeInterface 同名字段
+#   1. ABI 槽位对照：NDK <jni.h> vs vm_jni/jni_env.h 的 JNINativeInterface 同名字段
 #      逐槽 offsetof 校验（真实 .so ABI 兼容的机械证明）
 #   2. tests/fixture-src/fixture_native.c -> 真实 <jni.h> C ABI 测试 .so
 #   3. tests/core/jni_full_smoke.cc 全量冒烟（RegisterNatives/loadLibrary/反射/
@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/host_env.sh"
 CPP="$ROOT/app/src/main/cpp"
-OUT="${TMPDIR:-/tmp}/dexvm_jni_full_tests"
+OUT="${TMPDIR:-/tmp}/nestvm_jni_full_tests"
 
 mkdir -p "$OUT"
 
@@ -44,7 +44,7 @@ mkdir -p "$JNI_STAGE"
 cp "$NDK_INCLUDE/jni.h" "$JNI_STAGE/jni.h"
 
 # 从 jni_env.h 提取 JNINativeInterface 成员名（reserved0-3 + (JNICALL* Name)）
-FIELDS=$(sed -n '/^struct JNINativeInterface {/,/^};/p' "$CPP/guest_jni/jni_env.h" \
+FIELDS=$(sed -n '/^struct JNINativeInterface {/,/^};/p' "$CPP/vm_jni/jni_env.h" \
   | grep -oE '(JNICALL\* [A-Za-z_][A-Za-z0-9_]*|void\* reserved[0-9])' \
   | sed -e 's/JNICALL\* //' -e 's/void\* //')
 if [ -z "$FIELDS" ]; then
@@ -74,10 +74,10 @@ EOF
 }
 
 gen_offsets '#include <jni.h>' "$OUT/offsets_sys.cc"
-gen_offsets '#include "guest_jni/jni_env.h"' "$OUT/offsets_ours.cc"
+gen_offsets '#include "vm_jni/jni_env.h"' "$OUT/offsets_ours.cc"
 
-"$DEXVM_CXX" -std=c++20 -I "$JNI_STAGE" "$OUT/offsets_sys.cc" -o "$OUT/offsets_sys"
-"$DEXVM_CXX" -std=c++20 -I "$CPP" "$OUT/offsets_ours.cc" -o "$OUT/offsets_ours"
+"$NESTVM_CXX" -std=c++20 -I "$JNI_STAGE" "$OUT/offsets_sys.cc" -o "$OUT/offsets_sys"
+"$NESTVM_CXX" -std=c++20 -I "$CPP" "$OUT/offsets_ours.cc" -o "$OUT/offsets_ours"
 "$OUT/offsets_sys" > "$OUT/offsets_sys.txt"
 "$OUT/offsets_ours" > "$OUT/offsets_ours.txt"
 if ! diff -u "$OUT/offsets_sys.txt" "$OUT/offsets_ours.txt"; then
@@ -88,7 +88,7 @@ echo "PASS: JNINativeInterface slots match NDK jni.h ($(wc -l < "$OUT/offsets_sy
 
 # ---------- 2. 测试 .so（真实 <jni.h> C ABI）----------
 echo "==== fixture native .so ===="
-"$DEXVM_CC" -shared -fPIC "$DEXVM_SO_LINK_FLAGS" \
+"$NESTVM_CC" -shared -fPIC "$NESTVM_SO_LINK_FLAGS" \
   -I "$JNI_STAGE" \
   "$CPP/tests/fixture-src/fixture_native.c" \
   -o "$OUT/libfixture_native.so"
@@ -96,15 +96,15 @@ echo "built $OUT/libfixture_native.so"
 
 # ---------- 3. jni_full_smoke ----------
 echo "==== jni full smoke ===="
-"$DEXVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -pthread \
   -I "$CPP" \
-  "$CPP/guest_jni/handle_table.cc" \
-  "$CPP/guest_jni/jni_env.cc" \
+  "$CPP/vm_jni/handle_table.cc" \
+  "$CPP/vm_jni/jni_env.cc" \
   "$CPP/native_binding/native_manager.cc" \
-  "$CPP/native_binding/guest_native_search.cc" \
-  "$CPP/native_binding/guest_native_jni_runtime.cc" \
-  "$CPP/guest_jni/reflection.cc" \
+  "$CPP/native_binding/native_search.cc" \
+  "$CPP/native_binding/native_jni_runtime.cc" \
+  "$CPP/vm_jni/reflection.cc" \
   "$CPP"/nativevm/*.cc \
   "$CPP"/core/*.cc \
   "$CPP/runtime_lib/timer_queue.cc" \

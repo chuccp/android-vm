@@ -24,7 +24,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
     Intent mIntent;
     ActivityThread mActivityThread;
     Instrumentation mInstrumentation;
-    View mContentView;
+    public View mContentView;
     Window mWindow;
     int mThemeResId;
     private CharSequence mTitle = "";
@@ -262,6 +262,17 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
 
     public void setTitle(CharSequence title) {
         mTitle = title;
+        Window window = mWindow != null ? mWindow : getWindow();
+        if (window != null) window.updateActionBarTitle(title);
+    }
+
+    public void setTitle(int titleId) {
+        setTitle(getText(titleId));
+    }
+
+    public ActionBar getActionBar() {
+        Window window = getWindow();
+        return window != null ? window.getActionBar() : null;
     }
 
     public final CharSequence getTitle() {

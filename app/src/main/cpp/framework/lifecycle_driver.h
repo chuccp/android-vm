@@ -15,7 +15,7 @@
 #include "core/interpreter.h"
 #include "apk_resources/session.h"
 
-namespace dexvm::framework {
+namespace nestvm::framework {
 
 // 一个 manifest 组件（provider 等）
 struct ProviderSpec {
@@ -41,23 +41,23 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest);
 // float/resource->int；AOSP parseMetaData 同口径）。空清单 / 无 Bundle 类 /
 // 构造失败 -> nullptr（AOSP：无 <meta-data> = metaData null）。
 // error（可选）给出可归因的失败原因（类缺失 / 分配失败 / 某个 key 的 put 失败）。
-dexvm::runtime::VObject* AssembleMetaBundle(dexvm::runtime::VMState& state,
+nestvm::runtime::VObject* AssembleMetaBundle(nestvm::runtime::VMState& state,
                                            const std::vector<apk::MetaEntry>& metas,
                                            std::string* error = nullptr);
 
 // PackageInfo.versionCode/versionName = manifest 真值（字段按名定位；
 // semface（contract/host_jni/runtime_contract.cpp）与宿主测试共用同一投影）。
-void ProjectPackageInfo(dexvm::runtime::VMState& state, dexvm::runtime::VObject* package_info,
+void ProjectPackageInfo(nestvm::runtime::VMState& state, nestvm::runtime::VObject* package_info,
                         const apk::ManifestInfo& manifest);
 
 // manifest ProviderEntry -> ProviderInfo 实例（AOSP ProviderInfo 公开字段面全
 // 装配：相对名已展开的 name 由调用方给；authority 原串保留；applicationInfo =
 // Context 服务桥单例；metaData = AssembleMetaBundle）。BuildProviderInfo 与
 // resolveContentProvider 注册表（RegisterProviderInfo）共用本装配。
-dexvm::runtime::VObject* AssembleProviderInfo(dexvm::runtime::VMState& state,
+nestvm::runtime::VObject* AssembleProviderInfo(nestvm::runtime::VMState& state,
                                               const std::string& package_name,
                                               const apk::ProviderEntry& entry,
-                                              dexvm::runtime::VObject** out,
+                                              nestvm::runtime::VObject** out,
                                               std::string* error = nullptr);
 
 // Resources 面字节缝挂载（session arsc/zip/AXML -> framework_builtins 钩子；
@@ -86,12 +86,12 @@ using PhaseRunner = std::function<bool(const std::string& name,
 // frame 补跑（activity.onCreate 的 setContentView 已存 mContentView）。
 // 实现落点 framework/render.cc RunFirstFramePipeline；未设置钩子时不产生
 // 任何额外 phase（M4.1 13 phase 行为不变）。
-using FirstFramePresenter = std::function<bool(dexvm::runtime::VObject* activity,
+using FirstFramePresenter = std::function<bool(nestvm::runtime::VObject* activity,
                                           const PhaseRunner& run_phase, std::string* error)>;
 
 class LifecycleDriver {
  public:
-  LifecycleDriver(dexvm::runtime::VMState& state, dexvm::runtime::VObject* app_class_loader);
+  LifecycleDriver(nestvm::runtime::VMState& state, nestvm::runtime::VObject* app_class_loader);
 
   void set_observer(PhaseObserver observer) { observer_ = std::move(observer); }
   void set_first_frame_presenter(FirstFramePresenter presenter) {
@@ -115,10 +115,10 @@ class LifecycleDriver {
   // ProviderInfo 预装配/注册诊断（authority 注册 ok/failed 逐条；exam 报告消费）
   const std::vector<std::string>& provider_registration() const { return provider_registration_; }
 
-  dexvm::runtime::VObject* application() const { return application_; }
-  dexvm::runtime::VObject* activity() const { return activity_; }
-  dexvm::runtime::VObject* activity_thread() const { return activity_thread_; }
-  dexvm::runtime::VObject* base_context() const { return base_context_; }
+  nestvm::runtime::VObject* application() const { return application_; }
+  nestvm::runtime::VObject* activity() const { return activity_; }
+  nestvm::runtime::VObject* activity_thread() const { return activity_thread_; }
+  nestvm::runtime::VObject* base_context() const { return base_context_; }
 
  private:
   bool Fail(const std::string& reason);  // 失败原因（phase 前缀由 Run 统一加）
@@ -128,21 +128,21 @@ class LifecycleDriver {
   bool WaitForActivityContent(int timeout_ms);
   // guest 异常 -> "descriptor: message"（detailMessage），并清 pending。
   std::string TakeExceptionDiagnosis();
-  bool CallVirtualOn(dexvm::runtime::VObject* obj, const char* name,
+  bool CallVirtualOn(nestvm::runtime::VObject* obj, const char* name,
                      std::vector<std::string> params, const char* ret,
-                     const dexvm::runtime::Value* args, size_t n,
-                     dexvm::runtime::Value* out);
-  bool Instantiate(const std::string& class_name, dexvm::runtime::VObject** out);
-  bool LaunchActivity(const std::string& class_name, dexvm::runtime::ObjHeader* intent,
-                      dexvm::runtime::VObject** out, bool auto_launched = false,
+                     const nestvm::runtime::Value* args, size_t n,
+                     nestvm::runtime::Value* out);
+  bool Instantiate(const std::string& class_name, nestvm::runtime::VObject** out);
+  bool LaunchActivity(const std::string& class_name, nestvm::runtime::ObjHeader* intent,
+                      nestvm::runtime::VObject** out, bool auto_launched = false,
                       int request_code = -1);
   // manifest ProviderEntry -> 真实 ProviderInfo 实例（AOSP ProviderInfo 公开
   // 字段面全装配；见 BuildProviderInfo 实现注释）。
   bool BuildProviderInfo(const LifecycleConfig& config, const ProviderSpec& spec,
-                         dexvm::runtime::VObject** out);
+                         nestvm::runtime::VObject** out);
 
-  dexvm::runtime::VMState& state_;
-  dexvm::runtime::VObject* app_loader_ = nullptr;
+  nestvm::runtime::VMState& state_;
+  nestvm::runtime::VObject* app_loader_ = nullptr;
   PhaseObserver observer_;
   FirstFramePresenter first_frame_presenter_;
   std::function<void(const std::string&)> diagnostic_sink_;
@@ -152,15 +152,15 @@ class LifecycleDriver {
   std::string error_;
   bool ok_ = true;
 
-  dexvm::runtime::VObject* activity_thread_ = nullptr;
-  dexvm::runtime::VObject* instrumentation_ = nullptr;
-  dexvm::runtime::VObject* base_context_ = nullptr;
-  dexvm::runtime::VObject* application_ = nullptr;
-  dexvm::runtime::VObject* activity_ = nullptr;
+  nestvm::runtime::VObject* activity_thread_ = nullptr;
+  nestvm::runtime::VObject* instrumentation_ = nullptr;
+  nestvm::runtime::VObject* base_context_ = nullptr;
+  nestvm::runtime::VObject* application_ = nullptr;
+  nestvm::runtime::VObject* activity_ = nullptr;
   // AOSP ActivityRecord 栈：startActivity 把旧 Activity 压栈（已 pause/stop），
   // finish 栈顶时出栈并 restart/start/resume 前一个。
-  std::vector<dexvm::runtime::VObject*> activity_stack_;
+  std::vector<nestvm::runtime::VObject*> activity_stack_;
   std::unordered_map<std::string, int> launch_modes_;
 };
 
-}  // namespace dexvm::framework
+}  // namespace nestvm::framework

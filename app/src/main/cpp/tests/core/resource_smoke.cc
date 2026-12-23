@@ -25,7 +25,7 @@
 
 #include "core/builtins.h"
 #include "core/class_linker.h"
-#include "core/framework_builtins.h"
+#include "framework/intrinsics/framework_builtins.h"
 #include "core/intrinsic.h"
 #include "core/interpreter.h"
 #include "dex/dex_file.h"
@@ -46,26 +46,26 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
-using dexvm::framework::ConfigFromManifest;
-using dexvm::framework::LifecycleConfig;
-using dexvm::framework::LifecycleDriver;
-using dexvm::runtime::ClassLinker;
-using dexvm::runtime::ClassStatus;
-using dexvm::runtime::InternTable;
-using dexvm::runtime::InvokeMethod;
-using dexvm::runtime::ObjHeader;
-using dexvm::runtime::ToIntrinsicSlot;
-using dexvm::runtime::Value;
-using dexvm::runtime::VArray;
-using dexvm::runtime::VClass;
-using dexvm::runtime::VField;
-using dexvm::runtime::VMethod;
-using dexvm::runtime::VMState;
-using dexvm::runtime::VObject;
-using dexvm::runtime::VString;
-using dexvm::apk::ManifestInfo;
-using dexvm::apk::ProviderEntry;
-using dexvm::apk::XmlResEvent;
+using nestvm::framework::ConfigFromManifest;
+using nestvm::framework::LifecycleConfig;
+using nestvm::framework::LifecycleDriver;
+using nestvm::runtime::ClassLinker;
+using nestvm::runtime::ClassStatus;
+using nestvm::runtime::InternTable;
+using nestvm::runtime::InvokeMethod;
+using nestvm::runtime::ObjHeader;
+using nestvm::runtime::ToIntrinsicSlot;
+using nestvm::runtime::Value;
+using nestvm::runtime::VArray;
+using nestvm::runtime::VClass;
+using nestvm::runtime::VField;
+using nestvm::runtime::VMethod;
+using nestvm::runtime::VMState;
+using nestvm::runtime::VObject;
+using nestvm::runtime::VString;
+using nestvm::apk::ManifestInfo;
+using nestvm::apk::ProviderEntry;
+using nestvm::apk::XmlResEvent;
 
 std::u16string ToU16(const std::string& s) { return std::u16string(s.begin(), s.end()); }
 
@@ -138,7 +138,7 @@ void AddStubField(VClass* k, const char* name, const char* type, uint32_t off) {
 
 // intrinsic 方法骨架（semface AddIntrinsic 同型）
 void AddStubIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
-                      const char* ret, uint32_t access, dexvm::runtime::IntrinsicFn fn) {
+                      const char* ret, uint32_t access, nestvm::runtime::IntrinsicFn fn) {
   VMethod m;
   m.declaring = k;
   m.name = name;
@@ -211,27 +211,27 @@ int main(int argc, char** argv) {
       argc > 2 ? argv[2] : "app/src/main/cpp/tests/out/resource.apk";
 
   // ---- 引导 VM（同 provider_info_smoke）----
-  dexvm::mem::Heap heap;
+  nestvm::mem::Heap heap;
   InternTable intern;
   ClassLinker linker(&heap, &intern);
-  dexvm::runtime::RegisterBuiltins(&linker);
-  dexvm::runtime::RegisterFrameworkBuiltins(&linker);
+  nestvm::runtime::RegisterBuiltins(&linker);
+  nestvm::runtime::RegisterFrameworkBuiltins(&linker);
   VMState state;
   state.heap = &heap;
   state.intern = &intern;
   state.linker = &linker;
 
   // Context 文件面数据根（getFilesDir/getCacheDir 基准；预期路径锚点）
-  const std::string data_dir = "/tmp/dexvm_resource_smoke_data";
-  dexvm::runtime::SetContextDataDir(data_dir);
+  const std::string data_dir = "/tmp/nestvm_resource_smoke_data";
+  nestvm::runtime::SetContextDataDir(data_dir);
   // 外部存储根（getExternal*Dirs + Environment 同源；设备 = /storage/emulated/0）
-  const std::string ext_root = "/tmp/dexvm_resource_smoke_ext";
-  dexvm::runtime::SetContextExternalRoot(ext_root);
+  const std::string ext_root = "/tmp/nestvm_resource_smoke_ext";
+  nestvm::runtime::SetContextExternalRoot(ext_root);
 
   std::string err;
-  std::vector<std::unique_ptr<dexvm::dex::DexFile>> owned_dex;
+  std::vector<std::unique_ptr<nestvm::dex::DexFile>> owned_dex;
 
-  auto app_session = dexvm::apk::Session::Open(fixture_apk, &err);
+  auto app_session = nestvm::apk::Session::Open(fixture_apk, &err);
   CHECK(app_session != nullptr && !app_session->dex_blobs().empty(), "open resource fixture APK");
   if (app_session == nullptr) {
     std::printf("  error: %s\n", err.c_str());
@@ -240,16 +240,16 @@ int main(int argc, char** argv) {
 
   // ---- 1) grantUri 投影（session 解析面）----
   const ManifestInfo& mi = app_session->manifest();
-  CHECK(mi.package_name == "com.dexvm.rtest", "manifest package_name");
+  CHECK(mi.package_name == "com.nestvm.rtest", "manifest package_name");
   CHECK(mi.requested_permissions.size() == 6 &&
             mi.requested_permissions[0] == "android.permission.INTERNET" &&
-            mi.requested_permissions[1] == "com.dexvm.rtest.TEST_PERMISSION" &&
+            mi.requested_permissions[1] == "com.nestvm.rtest.TEST_PERMISSION" &&
             mi.requested_permissions[2] == "android.permission.INSTALL_PACKAGES" &&
             mi.requested_permissions[3] == "android.permission.BLUETOOTH" &&
             mi.requested_permissions[4] ==
-                "com.dexvm.other.SIGNATURE_PERMISSION" &&
+                "com.nestvm.other.SIGNATURE_PERMISSION" &&
             mi.requested_permissions[5] ==
-                "com.dexvm.samecert.SIGNATURE_PERMISSION",
+                "com.nestvm.samecert.SIGNATURE_PERMISSION",
         "manifest uses-permission declaration order");
   CHECK(mi.requested_permission_entries.size() == 6 &&
             mi.requested_permission_entries[3].name ==
@@ -257,38 +257,38 @@ int main(int argc, char** argv) {
             mi.requested_permission_entries[3].max_sdk == 30,
         "manifest uses-permission maxSdkVersion metadata");
   CHECK(mi.permissions.size() == 1 &&
-            mi.permissions[0].name == "com.dexvm.rtest.TEST_PERMISSION" &&
+            mi.permissions[0].name == "com.nestvm.rtest.TEST_PERMISSION" &&
             mi.permissions[0].protection_level == "signature",
         "manifest custom permission protectionLevel");
-  dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
-  dexvm::runtime::SetContextPackageName(mi.package_name);
-  dexvm::runtime::SetContextSigningCertificate("cert-A");
+  nestvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
+  nestvm::runtime::SetContextPackageName(mi.package_name);
+  nestvm::runtime::SetContextSigningCertificate("cert-A");
   for (const auto& permission : mi.requested_permission_entries) {
-    dexvm::runtime::SetContextPermissionMaxSdk(permission.name,
+    nestvm::runtime::SetContextPermissionMaxSdk(permission.name,
                                                permission.max_sdk);
   }
-  dexvm::runtime::RegisterContextPermissionDefinition(
-      mi.package_name, "com.dexvm.rtest.TEST_PERMISSION", "signature",
+  nestvm::runtime::RegisterContextPermissionDefinition(
+      mi.package_name, "com.nestvm.rtest.TEST_PERMISSION", "signature",
       "cert-A");
-  dexvm::runtime::RegisterContextPermissionDefinition(
-      "com.dexvm.other", "com.dexvm.other.SIGNATURE_PERMISSION", "signature",
+  nestvm::runtime::RegisterContextPermissionDefinition(
+      "com.nestvm.other", "com.nestvm.other.SIGNATURE_PERMISSION", "signature",
       {});
-  dexvm::runtime::RegisterContextPermissionDefinition(
-      "com.dexvm.samecert", "com.dexvm.samecert.SIGNATURE_PERMISSION",
+  nestvm::runtime::RegisterContextPermissionDefinition(
+      "com.nestvm.samecert", "com.nestvm.samecert.SIGNATURE_PERMISSION",
       "signature", "cert-A");
-  dexvm::runtime::SetContextProcessIdentity(10001, 20001);
-  CHECK(dexvm::runtime::ContextHasPermission("android.permission.INTERNET") &&
-            dexvm::runtime::ContextHasPermission(
-                "com.dexvm.rtest.TEST_PERMISSION") &&
-            !dexvm::runtime::ContextHasPermission(
+  nestvm::runtime::SetContextProcessIdentity(10001, 20001);
+  CHECK(nestvm::runtime::ContextHasPermission("android.permission.INTERNET") &&
+            nestvm::runtime::ContextHasPermission(
+                "com.nestvm.rtest.TEST_PERMISSION") &&
+            !nestvm::runtime::ContextHasPermission(
                 "android.permission.INSTALL_PACKAGES") &&
-            !dexvm::runtime::ContextHasPermission(
+            !nestvm::runtime::ContextHasPermission(
                 "android.permission.BLUETOOTH") &&
-            !dexvm::runtime::ContextHasPermission(
-                "com.dexvm.other.SIGNATURE_PERMISSION") &&
-            dexvm::runtime::ContextHasPermission(
-                "com.dexvm.samecert.SIGNATURE_PERMISSION") &&
-            !dexvm::runtime::ContextHasPermission("android.permission.CAMERA"),
+            !nestvm::runtime::ContextHasPermission(
+                "com.nestvm.other.SIGNATURE_PERMISSION") &&
+            nestvm::runtime::ContextHasPermission(
+                "com.nestvm.samecert.SIGNATURE_PERMISSION") &&
+            !nestvm::runtime::ContextHasPermission("android.permission.CAMERA"),
         "Context permission snapshot applies manifest and signature policy");
   {
     VClass* context_cls = linker.FindClass("Landroid/content/Context;");
@@ -342,29 +342,29 @@ int main(int argc, char** argv) {
                       {"Ljava/lang/String;"}, "I", args, 1, &still_granted) &&
               still_granted.i == 0,
           "scheduled revocation remains granted before process exit");
-    dexvm::runtime::ApplyPendingContextPermissionRevocations();
+    nestvm::runtime::ApplyPendingContextPermissionRevocations();
     Value after_exit{};
     CHECK(CallVirtual(state, context, "checkSelfPermission",
                       {"Ljava/lang/String;"}, "I", args, 1, &after_exit) &&
               after_exit.i == -1,
           "scheduled revocation applies on process release");
-    dexvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
+    nestvm::runtime::SetContextGrantedPermissions(mi.requested_permissions);
     for (const auto& permission : mi.requested_permission_entries) {
-      dexvm::runtime::SetContextPermissionMaxSdk(permission.name,
+      nestvm::runtime::SetContextPermissionMaxSdk(permission.name,
                                                  permission.max_sdk);
     }
   }
   CHECK(mi.providers.size() == 2, "manifest provider count == 2");
   if (mi.providers.size() == 2) {
     const ProviderEntry& pp = mi.providers[0];  // 声明序：Paths/Plain
-    CHECK(pp.name == ".PathsProbeProvider" && pp.authorities == "com.dexvm.rtest.files",
+    CHECK(pp.name == ".PathsProbeProvider" && pp.authorities == "com.nestvm.rtest.files",
           "entry PathsProbe name/authorities");
     CHECK(pp.grant_uri_permissions, "entry PathsProbe grant_uri_permissions == true (0x0101001b)");
     CHECK(!pp.exported && pp.init_order == 10, "entry PathsProbe exported=false initOrder=10");
     CHECK(pp.meta_data.size() == 1 && pp.meta_data[0].name == "android.support.FILE_PROVIDER_PATHS",
           "entry PathsProbe meta FILE_PROVIDER_PATHS");
     if (!pp.meta_data.empty()) {
-      CHECK(pp.meta_data[0].type == dexvm::apk::MetaEntry::Type::kResource &&
+      CHECK(pp.meta_data[0].type == nestvm::apk::MetaEntry::Type::kResource &&
                 pp.meta_data[0].num != 0,
             "meta resource id != 0（android:resource 投影）");
     }
@@ -373,19 +373,19 @@ int main(int argc, char** argv) {
   }
 
   // ---- 2) resources.arsc 缝（C++ 直断言）----
-  int32_t rid = dexvm::apk::LookupResourceId(fixture_apk, "com.dexvm.rtest", "xml",
+  int32_t rid = nestvm::apk::LookupResourceId(fixture_apk, "com.nestvm.rtest", "xml",
                                                  "file_paths");
   CHECK(rid != 0, "LookupResourceId(xml/file_paths) != 0");
   {
     std::string entry;
     std::vector<uint8_t> bytes;
     std::string rerr;
-    CHECK(dexvm::apk::ReadResourceFile(fixture_apk, static_cast<uint32_t>(rid), &entry, &bytes,
+    CHECK(nestvm::apk::ReadResourceFile(fixture_apk, static_cast<uint32_t>(rid), &entry, &bytes,
                                            &rerr),
           "ReadResourceFile(resId)");
     CHECK(entry == "res/xml/file_paths.xml", "entry path = res/xml/file_paths.xml");
     std::vector<XmlResEvent> events;
-    CHECK(dexvm::apk::ParseResourceXml(bytes, &events, &rerr), "ParseResourceXml(AXML)");
+    CHECK(nestvm::apk::ParseResourceXml(bytes, &events, &rerr), "ParseResourceXml(AXML)");
     size_t starts = 0;
     for (const auto& e : events) {
       if (e.type == XmlResEvent::kStartTag) starts++;
@@ -402,20 +402,20 @@ int main(int argc, char** argv) {
     }
     CHECK(attrs_ok, "cache-path name/path 属性解析");
     // getIdentifier 语义源对账（package/type/entry -> resId）
-    CHECK(dexvm::apk::LookupResourceId(fixture_apk, "", "xml", "file_paths") == rid,
+    CHECK(nestvm::apk::LookupResourceId(fixture_apk, "", "xml", "file_paths") == rid,
           "LookupResourceId 空包名回落同 resId");
-    CHECK(dexvm::apk::LookupResourceId(fixture_apk, "com.dexvm.rtest", "xml", "nope") == 0,
+    CHECK(nestvm::apk::LookupResourceId(fixture_apk, "com.nestvm.rtest", "xml", "nope") == 0,
           "LookupResourceId 未命中 == 0");
   }
 
   // ---- boot + app dex 装载 ----
   {
-    auto boot = dexvm::apk::Session::Open(runtime_dex, &err);
+    auto boot = nestvm::apk::Session::Open(runtime_dex, &err);
     CHECK(boot != nullptr && !boot->dex_blobs().empty(), "open runtime.dex");
     if (boot == nullptr) return 1;
     for (const auto& blob : boot->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse boot dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddBootDexFile(dex_file.get());
@@ -426,7 +426,7 @@ int main(int argc, char** argv) {
   {
     for (const auto& blob : app_session->dex_blobs()) {
       std::string derr;
-      auto dex_file = dexvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
+      auto dex_file = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &derr);
       CHECK(dex_file != nullptr, ("parse app dex: " + blob.name).c_str());
       if (dex_file == nullptr) return 1;
       linker.AddAppDexFile(dex_file.get());
@@ -448,19 +448,19 @@ int main(int argc, char** argv) {
     AddStubField(ai, "sourceDir", "Ljava/lang/String;", 8);
     VObject* ai_stub = linker.AllocObject(ai);
     SetRef(ai_stub, 0,
-           reinterpret_cast<ObjHeader*>(linker.AllocString(ToU16("com.dexvm.rtest"))));
+           reinterpret_cast<ObjHeader*>(linker.AllocString(ToU16("com.nestvm.rtest"))));
     SetRef(ai_stub, 8, reinterpret_cast<ObjHeader*>(linker.AllocString(ToU16(fixture_apk))));
-    dexvm::runtime::SetContextApplicationInfo(ai_stub);
+    nestvm::runtime::SetContextApplicationInfo(ai_stub);
 
     VClass* pm_cls = linker.FindClass("Landroid/content/pm/PackageManager;");
     CHECK(pm_cls != nullptr, "FindClass PackageManager（framework 内建）");
     VObject* pm = pm_cls != nullptr ? linker.AllocObject(pm_cls) : nullptr;
     CHECK(pm != nullptr, "PackageManager instance");
-    dexvm::runtime::SetContextPackageManager(pm);
+    nestvm::runtime::SetContextPackageManager(pm);
 
-    VObject* res = dexvm::runtime::AllocResources(state, fixture_apk, "com.dexvm.rtest");
+    VObject* res = nestvm::runtime::AllocResources(state, fixture_apk, "com.nestvm.rtest");
     CHECK(res != nullptr, "AllocResources(fixture APK)");
-    dexvm::runtime::SetContextResources(res);
+    nestvm::runtime::SetContextResources(res);
 
     VClass* env = MakeStubClass(&linker, "Landroid/os/Environment;", 0);
     if (env != nullptr) {
@@ -473,8 +473,8 @@ int main(int argc, char** argv) {
 
   // ---- openXmlResourceParser 别名（任务口径；getXml 同实现）----
   {
-    dexvm::framework::InstallResourceSeam();  // Run 入口亦自挂（幂等）；此处显式先挂
-    VObject* res = dexvm::runtime::AllocResources(state, fixture_apk, "com.dexvm.rtest");
+    nestvm::framework::InstallResourceSeam();  // Run 入口亦自挂（幂等）；此处显式先挂
+    VObject* res = nestvm::runtime::AllocResources(state, fixture_apk, "com.nestvm.rtest");
     Value arg{};
     arg.l = rid;
     Value out{};
@@ -538,20 +538,20 @@ int main(int argc, char** argv) {
   }
   CHECK(phases_ok, "phase 序列 = AOSP 序，全 ok（provider 链 + application.onCreate）");
 
-  CHECK(ReadStaticString(linker.FindClass("Lcom/dexvm/rtest/RTestApp;"), "lifecycleLog") ==
+  CHECK(ReadStaticString(linker.FindClass("Lcom/nestvm/rtest/RTestApp;"), "lifecycleLog") ==
             "attachBaseContext;onCreate;",
         "RTestApp.lifecycleLog");
 
   // fixture 探针观测（FileProvider 消费链全断言）
   {
     std::string obs =
-        ReadStaticString(linker.FindClass("Lcom/dexvm/rtest/PathsProbeProvider;"), "observations");
+        ReadStaticString(linker.FindClass("Lcom/nestvm/rtest/PathsProbeProvider;"), "observations");
     std::printf("observations:\n%s", obs.c_str());
     char rid_hex[16];
     std::snprintf(rid_hex, sizeof(rid_hex), "%x", static_cast<unsigned>(rid));
     const std::string kTags[2] = {"metaParse:\n", "idParse:\n"};
     std::string kExpected = std::string("grant=true|exported=false;\n") +
-                            "resolved=com.dexvm.rtest.files;\n";
+                            "resolved=com.nestvm.rtest.files;\n";
     for (int pass = 0; pass < 2; pass++) {
       if (pass == 1) {
         kExpected += std::string("idmatch=true|id=0x") + rid_hex + ";\n";
@@ -562,18 +562,18 @@ int main(int argc, char** argv) {
       kExpected += "external-path|ext|" + ext_root + "/e1;\n";
       kExpected += "root-path|root|/r1;\n";
       kExpected += "external-files-path|efiles|" + ext_root +
-                   "/Android/data/com.dexvm.rtest/files/ef1;\n";
+                   "/Android/data/com.nestvm.rtest/files/ef1;\n";
       kExpected += "external-cache-path|ecache|" + ext_root +
-                   "/Android/data/com.dexvm.rtest/cache/ec1;\n";
+                   "/Android/data/com.nestvm.rtest/cache/ec1;\n";
       kExpected += "external-media-path|emedia|" + ext_root +
-                   "/Android/media/com.dexvm.rtest/em1;\n";
+                   "/Android/media/com.nestvm.rtest/em1;\n";
     }
     CHECK(obs == kExpected, "FileProvider 消费链观测全对（meta 链 + getIdentifier/getXml 链）");
   }
   {
     std::string obs =
-        ReadStaticString(linker.FindClass("Lcom/dexvm/rtest/PlainProbeProvider;"), "observations");
-    CHECK(obs == "grant=false|exported=false|auth=com.dexvm.rtest.plain;\n",
+        ReadStaticString(linker.FindClass("Lcom/nestvm/rtest/PlainProbeProvider;"), "observations");
+    CHECK(obs == "grant=false|exported=false|auth=com.nestvm.rtest.plain;\n",
           "PlainProbe grantUriPermissions 缺省 false 投影");
   }
 

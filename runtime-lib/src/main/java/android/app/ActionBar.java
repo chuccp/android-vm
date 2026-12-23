@@ -1,5 +1,15 @@
 package android.app;
 
+import android.content.Context;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MenuItem;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
 /**
  * Guest 侧 android.app.ActionBar（AOSP 公开面补齐）。
  *
@@ -17,7 +27,100 @@ public class ActionBar {
     public static final int NAVIGATION_MODE_STANDARD = 0;
     public static final int NAVIGATION_MODE_TABS = 2;
 
+    // ---- VM 通用框架 ActionBar 状态与视图（主题/代码请求时才实例化）----
+    private Window mWindow;
+    private Activity mActivity;
+    private Context mContext;
+    private LinearLayout mBar;
+    private TextView mTitleView;
+    private TextView mHomeView;
+    private int mHeightPx;
+    private CharSequence mTitle = "";
+    private CharSequence mSubtitle = "";
+    private int mDisplayOptions = DISPLAY_SHOW_HOME | DISPLAY_SHOW_TITLE;
+    private boolean mShowing = true;
+
     public ActionBar() {
+    }
+
+    /** Window.getActionBar() 首次创建时调用：按 Activity 当前 title/主题构建栏视图。 */
+    public void attach(Window window) {
+        mWindow = window;
+        mContext = window.getContext();
+        if (window.getCallback() instanceof Activity) {
+            mActivity = (Activity) window.getCallback();
+            mTitle = mActivity.getTitle();
+            if (mTitle == null) mTitle = "";
+        }
+        float density = 1.0f;
+        if (mContext != null && mContext.getResources() != null
+                && mContext.getResources().getDisplayMetrics() != null) {
+            density = mContext.getResources().getDisplayMetrics().density;
+        }
+        mHeightPx = (int) (56 * density + 0.5f);
+
+        mBar = new LinearLayout(mContext);
+        mBar.setOrientation(LinearLayout.HORIZONTAL);
+        mBar.setBackgroundColor(0xFF1A1B20);
+        mBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        mHomeView = new TextView(mContext);
+        mHomeView.setText("\u2190");
+        mHomeView.setTextColor(0xFFFFFFFF);
+        mHomeView.setTextSize(27f);
+        mHomeView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        mHomeView.setGravity(Gravity.CENTER);
+        mHomeView.setContentDescription("Navigate up");
+        mHomeView.setClickable(true);
+        mHomeView.setLayoutParams(new LinearLayout.LayoutParams(mHeightPx, mHeightPx));
+        mHomeView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dispatchHome();
+            }
+        });
+        mBar.addView(mHomeView);
+
+        mTitleView = new TextView(mContext);
+        mTitleView.setTextColor(0xFFFFFFFF);
+        mTitleView.setTextSize(20f);
+        mTitleView.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
+        mTitleView.setSingleLine(true);
+        mTitleView.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = (int) (16 * density + 0.5f);
+        mTitleView.setPadding(pad, 0, pad, 0);
+        mBar.addView(mTitleView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        syncViews();
+    }
+
+    public View getBarView() {
+        return mBar;
+    }
+
+    public int getBarHeightPx() {
+        return mHeightPx;
+    }
+
+    private void syncViews() {
+        if (mTitleView != null) mTitleView.setText(mTitle);
+        updateHome();
+    }
+
+    private void updateHome() {
+        if (mHomeView == null) return;
+        boolean show = (mDisplayOptions & (DISPLAY_HOME_AS_UP | DISPLAY_SHOW_HOME)) != 0;
+        mHomeView.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private void dispatchHome() {
+        if (mWindow != null && mWindow.dispatchActionBarHome()) return;
+        if (mActivity != null) mActivity.onBackPressed();
+    }
+
+    private void setTitleInternal(CharSequence title) {
+        mTitle = title == null ? "" : title;
+        if (mTitleView != null) mTitleView.setText(mTitle);
     }
 
     public void setCustomView(android.view.View a0) {
@@ -56,36 +159,49 @@ public class ActionBar {
     }
 
     public void setTitle(java.lang.CharSequence a0) {
+        setTitleInternal(a0);
     }
 
     public void setTitle(int a0) {
+        if (mContext != null) setTitleInternal(mContext.getText(a0));
     }
 
     public void setSubtitle(java.lang.CharSequence a0) {
+        mSubtitle = a0 == null ? "" : a0;
     }
 
     public void setSubtitle(int a0) {
     }
 
     public void setDisplayOptions(int a0) {
+        mDisplayOptions = a0;
+        updateHome();
     }
 
     public void setDisplayOptions(int a0, int a1) {
+        mDisplayOptions = (mDisplayOptions & ~a1) | (a0 & a1);
+        updateHome();
     }
 
     public void setDisplayUseLogoEnabled(boolean a0) {
+        setDisplayOptions(a0 ? DISPLAY_USE_LOGO : 0, DISPLAY_USE_LOGO);
     }
 
     public void setDisplayShowHomeEnabled(boolean a0) {
+        setDisplayOptions(a0 ? DISPLAY_SHOW_HOME : 0, DISPLAY_SHOW_HOME);
     }
 
     public void setDisplayHomeAsUpEnabled(boolean a0) {
+        setDisplayOptions(a0 ? DISPLAY_HOME_AS_UP : 0, DISPLAY_HOME_AS_UP);
     }
 
     public void setDisplayShowTitleEnabled(boolean a0) {
+        setDisplayOptions(a0 ? DISPLAY_SHOW_TITLE : 0, DISPLAY_SHOW_TITLE);
+        if (mTitleView != null) mTitleView.setVisibility(a0 ? View.VISIBLE : View.GONE);
     }
 
     public void setDisplayShowCustomEnabled(boolean a0) {
+        setDisplayOptions(a0 ? DISPLAY_SHOW_CUSTOM : 0, DISPLAY_SHOW_CUSTOM);
     }
 
     public void setBackgroundDrawable(android.graphics.drawable.Drawable a0) {
@@ -102,11 +218,11 @@ public class ActionBar {
     }
 
     public java.lang.CharSequence getTitle() {
-        return null;
+        return mTitle;
     }
 
     public java.lang.CharSequence getSubtitle() {
-        return null;
+        return mSubtitle;
     }
 
     public int getNavigationMode() {
@@ -117,7 +233,7 @@ public class ActionBar {
     }
 
     public int getDisplayOptions() {
-        return 0;
+        return mDisplayOptions;
     }
 
     public android.app.ActionBar.Tab newTab() {
@@ -161,17 +277,21 @@ public class ActionBar {
     }
 
     public int getHeight() {
-        return 0;
+        return mHeightPx;
     }
 
     public void show() {
+        mShowing = true;
+        if (mBar != null) mBar.setVisibility(View.VISIBLE);
     }
 
     public void hide() {
+        mShowing = false;
+        if (mBar != null) mBar.setVisibility(View.GONE);
     }
 
     public boolean isShowing() {
-        return false;
+        return mShowing;
     }
 
     public void addOnMenuVisibilityListener(android.app.ActionBar.OnMenuVisibilityListener a0) {
@@ -184,7 +304,7 @@ public class ActionBar {
     }
 
     public android.content.Context getThemedContext() {
-        return null;
+        return mContext;
     }
 
     public void setHomeAsUpIndicator(android.graphics.drawable.Drawable a0) {

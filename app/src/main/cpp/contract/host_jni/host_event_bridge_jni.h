@@ -1,8 +1,8 @@
 #pragma once
 
-#include "guest_jni/jni_env.h"
+#include "vm_jni/jni_env.h"
 
-namespace dexvm::contract {
+namespace nestvm::contract {
 
 void NativeSensorSetList(JNIEnv* env, jclass, jstring encoded);
 void NativeSensorPush(JNIEnv* env, jclass, jint type, jfloatArray values,
@@ -13,4 +13,4 @@ jbyteArray NativeUiTake(JNIEnv* env, jclass);
 void NativeUiApplied(JNIEnv* env, jclass, jint kind, jboolean applied);
 jbyteArray NativePopupTake(JNIEnv* env, jclass);
 
-}  // namespace dexvm::contract
+}  // namespace nestvm::contract

@@ -7,12 +7,9 @@
 #include <mutex>
 #include <utility>
 
-namespace dexvm::bridge {
+namespace nestvm::bridge {
 
 namespace {
-
-// 缝B 导出器钩子（协议 TU 登记；未登记 = 自绘轨零行为）。
-ViewTreeExporterFn g_view_tree_exporter = nullptr;
 
 // 桥轨 present 全局留存（JNI nativeGetViewSnapshot 取走；本 TU 之外只读）。
 std::vector<uint8_t> g_last_view_tree;
@@ -20,22 +17,9 @@ std::mutex g_last_view_tree_mu;
 
 }  // namespace
 
-void SetViewTreeExporter(ViewTreeExporterFn fn) { g_view_tree_exporter = fn; }
-ViewTreeExporterFn GetViewTreeExporter() { return g_view_tree_exporter; }
-
-const std::vector<uint8_t>* LastPresentedViewTree() {
-  std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
-  return g_last_view_tree.empty() ? nullptr : &g_last_view_tree;
-}
-
 std::vector<uint8_t> CopyLastPresentedViewTree() {
   std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
   return g_last_view_tree;
-}
-
-void ClearLastPresentedViewTree() {
-  std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
-  g_last_view_tree.clear();
 }
 
 void UIBridge::MarkCondition(uint32_t conditions) {
@@ -48,10 +32,6 @@ void UIBridge::MarkCondition(uint32_t conditions) {
 bool UIBridge::PresentViewTree(std::vector<uint8_t> envelope) {
   // 空 envelope 拒绝（空产出无画可出）。
   if (envelope.empty()) return false;
-  // 首个全量快照留存（envelope kind@6：1=full 2=patch；作 patch 基线/断言面）
-  if (first_full_tree_.empty() && envelope.size() > 7 && envelope[6] == 1) {
-    first_full_tree_ = envelope;
-  }
   last_view_tree_ = std::move(envelope);
   view_tree_present_count_++;
   {
@@ -63,4 +43,4 @@ bool UIBridge::PresentViewTree(std::vector<uint8_t> envelope) {
   return true;
 }
 
-}  // namespace dexvm::bridge
+}  // namespace nestvm::bridge

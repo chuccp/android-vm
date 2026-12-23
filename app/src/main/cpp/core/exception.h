@@ -6,7 +6,7 @@
 
 #include "core/interpreter.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 void EnableThrowProbeAll();
 bool ThrowProbeAllEnabled();
@@ -29,4 +29,4 @@ void ThrowSecurityException(VMState& state, std::string_view msg);
 // pending（NoClassDefFoundError 等）按对照语义清掉并跳过该 handler。
 bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_t* handler_pc);
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime

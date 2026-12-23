@@ -56,7 +56,7 @@ import java.util.function.IntConsumer;
 public final class VmContext {
     private static final Resources RESOURCES = new Resources();
     private static final String DATA_ROOT =
-            "/data/user/0/com.dexvm.host/files/apps";
+            "/data/user/0/com.nestvm.host/files/apps";
 
     private VmContext() {
     }

@@ -9,7 +9,7 @@
 
 #include "runtime_lib/mutex.h"
 
-namespace dexvm::runtime_lib {
+namespace nestvm::runtime_lib {
 
 using VmTimerTimePoint = std::chrono::steady_clock::time_point;
 
@@ -87,4 +87,4 @@ class VmTimerQueue {
   uint64_t next_sequence_ = 0;
 };
 
-}  // namespace dexvm::runtime_lib
+}  // namespace nestvm::runtime_lib

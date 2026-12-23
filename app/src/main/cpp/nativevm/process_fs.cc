@@ -9,7 +9,7 @@
 
 #include "nativevm/syscall_internal.h"
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 namespace {
 
 bool ReadHostFile(const std::string &path, std::string *bytes) {
@@ -306,4 +306,4 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
   return false;
 }
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

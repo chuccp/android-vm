@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace dexvm::nativevm {
+namespace nestvm::nativevm {
 
 inline constexpr auto kCancellationPollInterval = std::chrono::milliseconds(10);
 
@@ -69,4 +69,4 @@ struct GuestOnceState {
   bool done = false;
 };
 
-} // namespace dexvm::nativevm
+} // namespace nestvm::nativevm

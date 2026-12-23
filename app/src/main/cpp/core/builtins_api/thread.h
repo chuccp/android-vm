@@ -4,7 +4,7 @@
 
 #include "core/vm_types.h"
 
-namespace dexvm::runtime {
+namespace nestvm::runtime {
 
 // guest 线程栈尺寸：一个 guest Java 线程对应一个宿主 OS 线程（4MB 栈）。
 inline constexpr unsigned kGuestStackBytes = 4u * 1024 * 1024;
@@ -83,4 +83,4 @@ bool VmTakeCurrentInterrupted();
 // 对齐 ART 只扫描活跃栈帧而非整条 4MB OS 栈）。仅在进入安全点/阻塞前调用。
 void RecordCurrentGuestStackTopForGc();
 
-}  // namespace dexvm::runtime
+}  // namespace nestvm::runtime
