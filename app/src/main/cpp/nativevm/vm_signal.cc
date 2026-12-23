@@ -390,6 +390,39 @@ bool GuestSignalDispatcher::HandleFault(A64FaultKind kind, A64Cpu& cpu,
             (unsigned long long)c.x[30], (const void*)c.active_jit_meta);
       }
 #endif
+      if (kind == A64FaultKind::kTrap) {
+        const A64ThreadContext& c = cpu.context();
+        uint64_t guard = 0, saved = 0, got = 0, got2 = 0;
+        address_space_.ReadU64(c.tpidr_el0 + 0x28, &guard);
+        if (c.x[29] >= 8) address_space_.ReadU64(c.x[29] - 8, &saved);
+        const uint64_t base = c.pc - 0x3a9034;
+        address_space_.ReadU64(base + 0x53a430, &got);
+        address_space_.ReadU64(base + 0x53a438, &got2);
+        uint64_t x23guard = 0;
+        if (c.x[23] != 0) address_space_.ReadU64(c.x[23] + 0x28, &x23guard);
+        uint64_t elfbase = 0;
+        const uint64_t page = c.pc & ~uint64_t{0xfff};
+        for (uint64_t d = 0; d < 0x4000000; d += 0x1000) {
+          uint32_t magic = 0;
+          if (d > page) break;
+          if (address_space_.ReadU32(page - d, &magic) && magic == 0x464c457f) {
+            elfbase = page - d;
+            break;
+          }
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmTrapDiag",
+                            "thread=%s pc=0x%llx elfbase=0x%llx off=0x%llx x8=0x%llx x9=0x%llx x10=0x%llx x16=0x%llx x17=0x%llx x29=0x%llx guard=0x%llx saved=0x%llx x23=0x%llx x23guard=0x%llx got430=0x%llx got438=0x%llx tpidr=0x%llx",
+                            current != nullptr ? current->name().c_str() : "?",
+                            (unsigned long long)c.pc, (unsigned long long)elfbase,
+                            (unsigned long long)(c.pc - elfbase),
+                            (unsigned long long)c.x[8], (unsigned long long)c.x[9],
+                            (unsigned long long)c.x[10], (unsigned long long)c.x[16],
+                            (unsigned long long)c.x[17], (unsigned long long)c.x[29],
+                            (unsigned long long)guard, (unsigned long long)saved,
+                            (unsigned long long)c.x[23], (unsigned long long)x23guard,
+                            (unsigned long long)got, (unsigned long long)got2,
+                            (unsigned long long)c.tpidr_el0);
+      }
       if (error != nullptr) {
         *error = std::string("nativevm: unhandled Guest ") +
                  SignalNameForFault(kind) + " action=" +

@@ -1,6 +1,7 @@
 // External ABI dispatch: DispatchPlatformRuntime.
 #include "nativevm/external_call.h"
 #include "apk_resources/session.h"
+#include "runtime_lib/diag_log.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -20,12 +21,21 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <sys/socket.h>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #include <android/log.h>
+#include <android/native_window.h>
+#include <EGL/egl.h>
 #include <dlfcn.h>
-#define NESTVM_ZLOG(...) __android_log_print(ANDROID_LOG_INFO, "NestVmZlib", __VA_ARGS__)
+#include "core/object_access.h"
+#include "core/runtime_state.h"
+#include "core/scope_state.h"
+#include "framework/input/ui_bridge_input.h"
+#include "memory/heap.h"
+#include "vm_jni/jni_env.h"
+#define NESTVM_ZLOG(...) NESTVM_VERBOSE_LOGI("NestVmZlib", __VA_ARGS__)
 #else
 #define NESTVM_ZLOG(...) ((void)0)
 #endif
@@ -230,6 +240,147 @@ uint64_t &NextMediaHandle() {
   static uint64_t next = 0x4d45444130000001ull;
   return next;
 }
+
+#if defined(__ANDROID__)
+// 与 framework/view_snapshot.cc 的 StableViewId 保持一致：Surface/SurfaceTexture
+// 的稳定 id 是 Guest 快照与宿主 SurfaceHostView 注册 ANativeWindow 的键。
+uint32_t StableGuestObjectId(nestvm::runtime::VMState *state,
+                             nestvm::runtime::VObject *object) {
+  if (object == nullptr) return 0;
+  if (state != nullptr && state->heap != nullptr) {
+    uint32_t identity = state->heap->ObjectIdentity(object);
+    if (identity != 0u) return identity;
+  }
+  uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(object)) >> 4;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33;
+  uint32_t id = static_cast<uint32_t>(h);
+  if (id == 0u || id == 0xFFFFFFFFu) id ^= 0xa5a5a5a5u;
+  return id;
+}
+
+nestvm::jni::JNIEnvExt *HostJniEnv() {
+  nestvm::jni::JNIEnvExt *env = nestvm::jni::CurrentThreadJNIEnv();
+  if (env == nullptr) env = nestvm::jni::CurrentJNIEnv();
+  return env;
+}
+
+nestvm::runtime::VObject *GuestFieldObject(
+    nestvm::runtime::VObject *object, const char *name) {
+  if (object == nullptr || object->klass == nullptr) return nullptr;
+  nestvm::runtime::VField *field =
+      nestvm::runtime::object_access::FindInstanceField(object->klass, name);
+  if (field == nullptr) return nullptr;
+  return reinterpret_cast<nestvm::runtime::VObject *>(
+      nestvm::runtime::object_access::GetRefField(object, field->offset));
+}
+
+// ANativeWindow_fromSurface 桥接：guest Surface/SurfaceTexture 稳定 id 对齐
+// 宿主 SurfaceHostView 注册的真实 ANativeWindow；成功后标记 external active，
+// 让快照把宿主 TextureView 的内容 alpha 从 0 切到 1。
+ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
+  nestvm::jni::JNIEnvExt *env = HostJniEnv();
+  if (env == nullptr || surface_ref == nullptr) return nullptr;
+  nestvm::runtime::VMState *state = env->vmstate;
+  if (state == nullptr && env->vm != nullptr) state = env->vm->vmstate;
+  if (state == nullptr) state = nestvm::runtime::scope::CurrentVMState();
+  if (state == nullptr) return nullptr;
+  nestvm::runtime::ObjHeader *header =
+      nestvm::jni::DecodeJObject(env, surface_ref);
+  if (header == nullptr || header->klass == nullptr) return nullptr;
+  nestvm::runtime::VObject *object =
+      reinterpret_cast<nestvm::runtime::VObject *>(header);
+  const std::string &desc = header->klass->descriptor;
+  ANativeWindow *window = nullptr;
+  nestvm::runtime::VObject *texture = nullptr;
+  if (desc == "Landroid/view/Surface;") {
+    window = static_cast<ANativeWindow *>(
+        nestvm::bridge::FindExternalNativeWindow(
+            StableGuestObjectId(state, object)));
+    texture = GuestFieldObject(object, "mSurfaceTexture");
+    if (window == nullptr && texture != nullptr) {
+      window = static_cast<ANativeWindow *>(
+          nestvm::bridge::FindExternalNativeWindow(
+              StableGuestObjectId(state, texture)));
+    }
+  } else if (desc == "Landroid/graphics/SurfaceTexture;") {
+    window = static_cast<ANativeWindow *>(
+        nestvm::bridge::FindExternalNativeWindow(
+            StableGuestObjectId(state, object)));
+  }
+  if (window == nullptr) return nullptr;
+  state->guest.render.egl_external_surface_objects.insert(object);
+  if (texture != nullptr) {
+    state->guest.render.egl_external_surface_objects.insert(texture);
+  }
+  return window;
+}
+
+void *ResolveHostGraphicsSymbol(const std::string &name) {
+  static std::mutex mutex;
+  static std::unordered_map<std::string, void *> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto found = cache.find(name);
+  if (found != cache.end()) return found->second;
+  static void *const gles3 =
+      ::dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+  static void *const gles2 =
+      ::dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+  static void *const egl =
+      ::dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+  void *fn = ::dlsym(RTLD_DEFAULT, name.c_str());
+  if (fn == nullptr && gles3 != nullptr) fn = ::dlsym(gles3, name.c_str());
+  if (fn == nullptr && gles2 != nullptr) fn = ::dlsym(gles2, name.c_str());
+  if (fn == nullptr && egl != nullptr) fn = ::dlsym(egl, name.c_str());
+  if (fn == nullptr) {
+    fn = reinterpret_cast<void *>(
+        reinterpret_cast<uintptr_t>(::eglGetProcAddress(name.c_str())));
+  }
+  cache.emplace(name, fn);
+  return fn;
+}
+
+float ReadVectorFloat(nestvm::nativevm::A64Cpu &cpu, int reg) {
+  float value = 0.0f;
+  std::memcpy(&value, cpu.context().vector[reg], sizeof(value));
+  return value;
+}
+
+// 宿主 GL/EGL 返回的字符串指针位于宿主地址空间，guest 代码（经 A64 地址空间
+// 访问内存）无法直接解引用；把字符串镜像到 guest 可读的常驻页中再返回 guest
+// 地址。每页按调用顺序分配槽位，地址空间耗尽时回绕复用。
+uint64_t CopyHostStringToGuest(nestvm::nativevm::GuestAddressSpace &space,
+                               const char *text) {
+  if (text == nullptr) return 0;
+  const size_t len = std::strlen(text) + 1;
+  if (len > 16384) return 0;
+  struct Scratch {
+    uintptr_t base = 0;
+    size_t used = 0;
+  };
+  static std::mutex mutex;
+  static std::unordered_map<void *, Scratch> scratches;
+  std::lock_guard<std::mutex> lock(mutex);
+  Scratch &scratch = scratches[&space];
+  if (scratch.base == 0) {
+    std::string error;
+    void *page = space.Reserve(65536, PROT_READ | PROT_WRITE,
+                               "gl-string-scratch", &error);
+    if (page == nullptr) return 0;
+    scratch.base = reinterpret_cast<uintptr_t>(page);
+    scratch.used = 0;
+  }
+  const size_t aligned = (len + 15u) & ~static_cast<size_t>(15u);
+  if (scratch.used + aligned > 65536) scratch.used = 0;
+  const uintptr_t address = scratch.base + scratch.used;
+  if (!space.Write(address, text, len)) return 0;
+  scratch.used += aligned;
+  return address;
+}
+#endif
 
 } // namespace
 
@@ -763,15 +914,129 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     }
     return finish(set_result(0));
   }
-  // 图形/Windowing 平台符号：当前 nativevm 未桥接 GPU 上下文，统一
-  // 以失败/空结果返回，让上层（例如 PAG 的 EGL 初始化）走无 GPU 降级路径。
-  if (name == "eglGetConfigAttrib") {
-    if (cpu.ReadX(3) != 0) address_space_.WriteU32(cpu.ReadX(3), 0);
-    return finish(set_result(1));
+  // 图形/Windowing 平台符号：把 guest 原生库（libpag / EGL / GLES）的调用
+  // 转发到宿主真实 EGL/GLES/ANativeWindow。guest 地址空间与宿主同进程，
+  // 传入的缓冲指针可直接作为宿主地址使用。
+  const bool graphics_symbol =
+      name.rfind("gl", 0) == 0 || name.rfind("egl", 0) == 0 ||
+      name.rfind("ANativeWindow_", 0) == 0;
+  if (graphics_symbol) {
+#if defined(__ANDROID__)
+    if (name == "eglGetProcAddress") {
+      const std::string symbol = read_string(cpu.ReadX(0));
+      uint64_t token = 0;
+      if (!symbol.empty() && owner.FindExternalSymbol(symbol, &token)) {
+        return finish(set_result(token));
+      }
+      if (!symbol.empty() && ResolveHostGraphicsSymbol(symbol) != nullptr &&
+          owner.RegisterExternalSymbolIfMissing(symbol, &token)) {
+        return finish(set_result(token));
+      }
+      return finish(set_result(0));
+    }
+    if (name == "ANativeWindow_fromSurface") {
+      jobject surface = reinterpret_cast<jobject>(
+          static_cast<uintptr_t>(cpu.ReadX(1)));
+      ANativeWindow *window = ResolveHostWindowFromGuestSurface(surface);
+      if (window == nullptr) return finish(set_result(0));
+      ANativeWindow_acquire(window);
+      return finish(set_result(reinterpret_cast<uint64_t>(window)));
+    }
+    const std::string &symbol = name;
+    auto is = [&](const char *candidate) { return symbol == candidate; };
+    if (is("glClearColor") || is("glBlendColor")) {
+      auto fn = reinterpret_cast<void (*)(float, float, float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1),
+           ReadVectorFloat(cpu, 2), ReadVectorFloat(cpu, 3));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glClearDepthf") || is("glLineWidth")) {
+      auto fn = reinterpret_cast<void (*)(float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) fn(ReadVectorFloat(cpu, 0));
+      return finish(set_result(0));
+    }
+    if (is("glUniform1f")) {
+      auto fn = reinterpret_cast<void (*)(int32_t, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<int32_t>(cpu.ReadX(0)), ReadVectorFloat(cpu, 0));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glUniform2f")) {
+      auto fn = reinterpret_cast<void (*)(int32_t, float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<int32_t>(cpu.ReadX(0)), ReadVectorFloat(cpu, 0),
+           ReadVectorFloat(cpu, 1));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glUniform3f")) {
+      auto fn =
+          reinterpret_cast<void (*)(int32_t, float, float, float)>(
+              ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<int32_t>(cpu.ReadX(0)), ReadVectorFloat(cpu, 0),
+           ReadVectorFloat(cpu, 1), ReadVectorFloat(cpu, 2));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glUniform4f")) {
+      auto fn = reinterpret_cast<void (*)(int32_t, float, float, float,
+                                          float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<int32_t>(cpu.ReadX(0)), ReadVectorFloat(cpu, 0),
+           ReadVectorFloat(cpu, 1), ReadVectorFloat(cpu, 2),
+           ReadVectorFloat(cpu, 3));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glVertexAttrib1f")) {
+      auto fn = reinterpret_cast<void (*)(uint32_t, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<uint32_t>(cpu.ReadX(0)), ReadVectorFloat(cpu, 0));
+      }
+      return finish(set_result(0));
+    }
+    void *host_fn = ResolveHostGraphicsSymbol(symbol);
+    if (host_fn == nullptr) return finish(set_result(0));
+    uint64_t args[10] = {};
+    for (int i = 0; i < 8; ++i) args[i] = cpu.ReadX(i);
+    const uint64_t sp = cpu.context().sp;
+    if (sp != 0) {
+      address_space_.ReadU64(sp, &args[8]);
+      address_space_.ReadU64(sp + 8, &args[9]);
+    }
+    using GenericGraphicsFn = uint64_t (*)(
+        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+        uint64_t, uint64_t, uint64_t, uint64_t);
+    const uint64_t result = reinterpret_cast<GenericGraphicsFn>(host_fn)(
+        args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+        args[7], args[8], args[9]);
+    if ((name == "glGetString" || name == "glGetStringi" ||
+         name == "eglQueryString") &&
+        result != 0) {
+      const uint64_t guest_text = CopyHostStringToGuest(
+          address_space_, reinterpret_cast<const char *>(result));
+      return finish(set_result(guest_text));
+    }
+    return finish(set_result(result));
+#else
+    if (name == "eglGetConfigAttrib") {
+      if (cpu.ReadX(3) != 0) address_space_.WriteU32(cpu.ReadX(3), 0);
+      return finish(set_result(1));
+    }
+    return finish(set_result(0));
+#endif
   }
-  if (name.rfind("gl", 0) == 0 || name.rfind("egl", 0) == 0 ||
-      name.rfind("AAsset", 0) == 0 || name.rfind("ANativeWindow_", 0) == 0 ||
-      name == "srand") {
+  if (name.rfind("AAsset", 0) == 0 || name == "srand") {
     return finish(set_result(0));
   }
   if (name == "__cxa_thread_atexit_impl") {

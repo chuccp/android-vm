@@ -115,6 +115,15 @@ public class Canvas {
 
     public native void drawCircle(float cx, float cy, float radius, Paint paint);
 
+    /** AOSP Canvas.drawArc(RectF, startAngle, sweepAngle, useCenter, Paint)。 */
+    public native void drawArc(RectF oval, float startAngle, float sweepAngle,
+                               boolean useCenter, Paint paint);
+
+    /** AOSP Canvas.drawArc(float,float,float,float,float,float,boolean,Paint)。 */
+    public native void drawArc(float left, float top, float right, float bottom,
+                               float startAngle, float sweepAngle, boolean useCenter,
+                               Paint paint);
+
     /** AOSP drawPoint：按 paint 的 strokeWidth/cap 画点；投影面用圆点等价绘制。 */
     public void drawPoint(float x, float y, Paint paint) {
         if (paint == null) return;

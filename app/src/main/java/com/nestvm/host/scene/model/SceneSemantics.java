@@ -145,6 +145,10 @@ public final class SceneSemantics {
     public static final int PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ = 10;
     /** kStringUtf8 — 最近一次待执行 JS 脚本。 */
     public static final int PROPERTY_KEY_WEBVIEW_SCRIPT = 11;
+    /** kResourceRef — View.onDrawForeground 自绘命令流资源 id。 */
+    public static final int PROPERTY_KEY_FOREGROUND_DRAW = 12;
+    /** kResourceRef — View.mForeground Drawable 规格资源 id。 */
+    public static final int PROPERTY_KEY_FOREGROUND_SPEC = 13;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

@@ -24,7 +24,7 @@ public final class TargetEntry {
     }
 
     public static String screenMessage() {
-        return "Running in a self-hosted DEX VM";
+        return "Running in the guest runtime";
     }
 
     public static int nativeCallFlow(int value) {

@@ -19,6 +19,8 @@
 #include "framework/intrinsics/framework_api/view.h"
 #include "framework/intrinsics/framework_builtins.h"
 #include "framework/intrinsics/framework_dialog.h"
+#include "framework/input/ui_bridge_input.h"
+#include "framework/view_snapshot.h"
 #include "hostbridge/display_metrics.h"
 #include "core/host_view_seams.h"
 #include "hostbridge/host_values.h"
@@ -73,6 +75,23 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
   if (name == "heightPixels") {
     Value value{};
     value.i = GuestWindowHeight();
+    return value;
+  }
+  // 宿主 Configuration 公开字段面（screenLayout/uiMode/touchscreen/...）：
+  // 宿主系统算好的值经 HostServiceSnapshot 下发，guest 与直装同口径。
+  if (name == "hostScreenLayout" || name == "hostUiMode" ||
+      name == "hostTouchscreen" || name == "hostKeyboard" ||
+      name == "hostKeyboardHidden" || name == "hostNavigation" ||
+      name == "hostNavigationHidden") {
+    const char* key = "config.screenLayout";
+    if (name == "hostUiMode") key = "config.uiMode";
+    else if (name == "hostTouchscreen") key = "config.touchscreen";
+    else if (name == "hostKeyboard") key = "config.keyboard";
+    else if (name == "hostKeyboardHidden") key = "config.keyboardHidden";
+    else if (name == "hostNavigation") key = "config.navigation";
+    else if (name == "hostNavigationHidden") key = "config.navigationHidden";
+    Value value{};
+    value.i = HostMetricInt(key, 0);
     return value;
   }
   if (name == "localeLanguage" || name == "localeCountry") {
@@ -376,6 +395,16 @@ Value VmHostViewDispatch(VMState& state, VMethod* method, VObject*,
                          const Value* args, size_t n, bool* ok) {
   *ok = true;
   const std::string& name = method->name;
+  if (name == "isExternalSurfaceReady") {
+    Value value{};
+    if (args != nullptr && n >= 1 && args[0].ref != nullptr) {
+      VObject* texture =
+          reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+      const uint32_t id = nestvm::framework::GuestStableObjectId(state, texture);
+      value.i = nestvm::bridge::FindExternalNativeWindow(id) != nullptr ? 1 : 0;
+    }
+    return value;
+  }
   VObject* view = ViewArg(name.c_str(), args, n, ok);
   if (view == nullptr) {
     *ok = false;

@@ -155,10 +155,6 @@ public final class SurfaceHost {
             view.setPivotX(0f);
             view.setPivotY(0f);
             float scale = Math.min(width / (float) windowWidth, height / (float) windowHeight);
-            Log.i("NestVmViewDiag", "surface viewport=" + width + "x" + height
-                    + " guestWindow=" + windowWidth + "x" + windowHeight
-                    + " scale=" + scale
-                    + " hostDensity=" + activity.getResources().getDisplayMetrics().density);
             view.setScaleX(scale);
             view.setScaleY(scale);
             view.setTranslationX((width - windowWidth * scale) * 0.5f);
@@ -257,9 +253,6 @@ public final class SurfaceHost {
         int nextWidth = clampGuestWidth(width);
         int nextHeight = clampGuestHeight(height);
         if (nextWidth == windowWidth && nextHeight == windowHeight) return;
-        Log.i("NestVmViewDiag", "resize viewport=" + width + "x" + height
-                + " guestWindow " + windowWidth + "x" + windowHeight
-                + " -> " + nextWidth + "x" + nextHeight);
         windowWidth = nextWidth;
         windowHeight = nextHeight;
         try {

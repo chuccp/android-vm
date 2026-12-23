@@ -67,6 +67,13 @@ final class SceneCanvasRenderer {
             };
     private final LinkedHashMap<Long, Drawable> drawStreamCache =
             new LinkedHashMap<>(64, 0.75f, true);
+    private final LinkedHashMap<Long, Drawable> foregroundDrawCache =
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Drawable> eldest) {
+                    return size() > MAX_DRAW_STREAM_CACHE;
+                }
+            };
     private final LinkedHashMap<Long, Bitmap> guestBitmapCache =
             new LinkedHashMap<>(32, 0.75f, true);
     private final LinkedHashMap<Long, TextLayoutCacheEntry> textLayoutCache =
@@ -96,6 +103,7 @@ final class SceneCanvasRenderer {
         drawableCache.clear();
         drawStreamCache.clear();
         overlayDrawCache.clear();
+        foregroundDrawCache.clear();
         guestBitmapCache.clear();
         textLayoutCache.clear();
     }
@@ -151,6 +159,17 @@ final class SceneCanvasRenderer {
         if (width == 0 || height == 0) return;
         int save = canvas.save();
         float[] origin = geometry.absoluteOrigin(node);
+        if (origin[0] < 230 && origin[0] + width > 70 && origin[1] < 80 && origin[1] + height > 22) {
+            int cd0 = node.compoundDrawableSide != null && node.compoundDrawableSide.length > 0 ? node.compoundDrawableSide[0] : -1;
+            android.util.Log.i("NestVmDbg", "node=" + node.objectId + " cls=" + node.className
+                    + " orig=" + origin[0] + "," + origin[1] + " w=" + width + " h=" + height
+                    + " vis=" + node.isVisible() + " text=" + node.text
+                    + " draw=" + node.drawResourceId + " img=" + node.imageResourceId
+                    + " gimg=" + node.guestImageResource + " bg=" + node.backgroundResourceId
+                    + " gbg=" + node.guestBackgroundResource + " cd0=" + cd0
+                    + " fgD=" + node.foregroundDrawResourceId() + " fgS=" + node.foregroundSpecResourceId()
+                    + " path=" + node.renderPath + " kind=" + node.kind);
+        }
         canvas.translate(origin[0], origin[1]);
         float scaleX = geometry.scaleX(node) * geometry.stretchScaleX(node);
         float scaleY = geometry.scaleY(node) * geometry.stretchScaleY(node);
@@ -231,6 +250,81 @@ final class SceneCanvasRenderer {
         drawable.setBounds(0, 0, width, height);
         drawable.draw(canvas);
         canvas.restoreToCount(save);
+    }
+
+    boolean hasForeground(SceneNode node) {
+        if (node == null) return false;
+        int drawId = node.foregroundDrawResourceId();
+        if (drawId != 0 && resource(drawId) != null) return true;
+        int specId = node.foregroundSpecResourceId();
+        return specId != 0 && resource(specId) != null;
+    }
+
+    /** AOSP View.onDrawForeground 的 mForeground Drawable（子树之后绘制）。 */
+    void drawForeground(Canvas canvas, SceneNode node) {
+        if (node == null || geometry.effectiveAlpha(node) <= 0f) return;
+        int width = Math.max(0, node.bounds[2] - node.bounds[0]);
+        int height = Math.max(0, node.bounds[3] - node.bounds[1]);
+        if (width == 0 || height == 0) return;
+        Drawable spec = foregroundSpecDrawable(node);
+        Drawable stream = foregroundDrawable(node);
+        if (spec == null && stream == null) return;
+        int save = canvas.save();
+        float[] origin = geometry.absoluteOrigin(node);
+        canvas.translate(origin[0], origin[1]);
+        float scaleX = geometry.scaleX(node);
+        float scaleY = geometry.scaleY(node);
+        float rotation = geometry.rotationDegrees(node);
+        if (rotation != 0f) canvas.rotate(rotation);
+        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
+            canvas.clipRect(0, 0, width, height);
+        }
+        if (spec != null) {
+            applyGuestDrawableState(spec, node);
+            spec.setBounds(0, 0, width, height);
+            spec.draw(canvas);
+        }
+        if (stream != null) {
+            stream.setBounds(0, 0, width, height);
+            stream.draw(canvas);
+        }
+        canvas.restoreToCount(save);
+    }
+
+    private Drawable foregroundSpecDrawable(SceneNode node) {
+        int resourceId = node.foregroundSpecResourceId();
+        if (resourceId == 0) return null;
+        SceneResource encoded = resource(resourceId);
+        if (encoded == null) return null;
+        long cacheKey = resourceCacheKey(resourceId, node.generation);
+        Drawable drawable = drawableCache.get(cacheKey);
+        if (drawable != null) return drawable;
+        drawable = SceneDrawableDecoder.decode(encoded.bytes);
+        if (drawable == null) {
+            markError(node, "foreground drawable decode failed");
+            return null;
+        }
+        drawableCache.put(cacheKey, drawable);
+        trimMap(drawableCache, MAX_DRAWABLE_CACHE);
+        return drawable;
+    }
+
+    private Drawable foregroundDrawable(SceneNode node) {
+        int resourceId = node.foregroundDrawResourceId();
+        if (resourceId == 0) return null;
+        SceneResource fg = resource(resourceId);
+        if (fg == null) return null;
+        long cacheKey = resourceCacheKey(resourceId, node.generation);
+        Drawable drawable = foregroundDrawCache.get(cacheKey);
+        if (drawable != null) return drawable;
+        drawable = SceneDrawCommandDrawable.decode(fg.bytes, this::resource);
+        if (drawable == null) {
+            markError(node, "foreground draw command decode failed");
+            return null;
+        }
+        foregroundDrawCache.put(cacheKey, drawable);
+        return drawable;
     }
 
     private Drawable overlayDrawable(SceneNode node) {
@@ -330,6 +424,7 @@ final class SceneCanvasRenderer {
         drawableCache.keySet().removeIf(key -> !liveKeys.contains(key));
         drawStreamCache.keySet().removeIf(key -> !liveKeys.contains(key));
         overlayDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
+        foregroundDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
         if (changed) textLayoutCache.clear();
     }
 
@@ -350,6 +445,7 @@ final class SceneCanvasRenderer {
         drawableCache.clear();
         drawStreamCache.clear();
         overlayDrawCache.clear();
+        foregroundDrawCache.clear();
         guestBitmapCache.clear();
         textLayoutCache.clear();
     }
@@ -359,6 +455,7 @@ final class SceneCanvasRenderer {
         drawableCache.remove(key);
         drawStreamCache.remove(key);
         overlayDrawCache.remove(key);
+        foregroundDrawCache.remove(key);
     }
 
     private void drawBackground(Canvas canvas, SceneNode node,

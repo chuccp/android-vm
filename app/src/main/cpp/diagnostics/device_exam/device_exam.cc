@@ -106,14 +106,14 @@ void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
   if (ctx->interpreter_depth.load(std::memory_order_relaxed) <= 0) return;
   const bool blocked = false;
   uint32_t raw_depth = ctx->sample_depth.load(std::memory_order_acquire);
-  if (raw_depth < 20) return;
+  if (raw_depth < 8) return;
   uint32_t sd = raw_depth;
   if (sd > nestvm::runtime::ExecutionContext::kSampleStackMax) {
     sd = nestvm::runtime::ExecutionContext::kSampleStackMax;
   }
   if (sd == 0) return;
   int* printed = static_cast<int*>(arg);
-  if (*printed >= 16) return;
+  if (*printed >= 400) return;
   ++*printed;
   std::string line;
   const int kShow = 26;
@@ -133,8 +133,16 @@ void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
                       line.c_str());
 }
 void GuestStackSamplerLoop() {
+  int interval_ms = 600;
+#if defined(__ANDROID__)
+  char value[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.nestvm.stacksample_ms", value) > 0) {
+    int parsed = std::atoi(value);
+    if (parsed >= 5 && parsed <= 5000) interval_ms = parsed;
+  }
+#endif
   for (;;) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
     int printed = 0;
     nestvm::runtime::ForEachExecutionContext(GuestStackSampleOne, &printed);
   }
@@ -459,16 +467,10 @@ uint64_t DeviceNamedMemoryMapper(nestvm::runtime::VMState& state,
 // AOSP ART 语义：APK 中的每个 classes*.dex 在 guest 地址空间以其入口名
 // 建立可读映射（apk@classes.dex / apk@classes2.dex …），使进程 /proc/self/maps
 // 与 ART 实际映射一致；加载器按名称/oat 定位已装载 dex 时可见。
-void MapAppDexRegions(nestvm::runtime::VMState& state,
-                      const std::string& apk_path) {
+void MapAppDexBlobs(nestvm::runtime::VMState& state,
+                    const std::vector<nestvm::apk::DexBlob>& blobs) {
   if (nestvm::runtime::GetNamedMemoryMapper() == nullptr) return;
-  std::string open_err;
-  auto session = nestvm::apk::Session::Open(apk_path, &open_err);
-  if (session == nullptr) {
-    ProgressAppend("dex mem map: open fail " + open_err);
-    return;
-  }
-  for (const auto& blob : session->dex_blobs()) {
+  for (const auto& blob : blobs) {
     std::string map_name = "apk@" + blob.name;
     uint64_t guest = DeviceNamedMemoryMapper(state, map_name.c_str(),
                                              blob.bytes.data(), blob.bytes.size());
@@ -478,6 +480,18 @@ void MapAppDexRegions(nestvm::runtime::VMState& state,
                   static_cast<unsigned long long>(guest));
     ProgressAppend(buf);
   }
+}
+
+void MapAppDexRegions(nestvm::runtime::VMState& state,
+                      const std::string& apk_path) {
+  if (nestvm::runtime::GetNamedMemoryMapper() == nullptr) return;
+  std::string open_err;
+  auto session = nestvm::apk::Session::Open(apk_path, &open_err);
+  if (session == nullptr) {
+    ProgressAppend("dex mem map: open fail " + open_err);
+    return;
+  }
+  MapAppDexBlobs(state, session->dex_blobs());
 }
 
 void ActivateExamContext(ExamDeviceContext* ctx) {
@@ -891,7 +905,7 @@ class CrashGuard {
       if (NestVmOwnsSignalHandler(s) != 0) {
         // nativevm 的 JIT 故障处理器在位：护栏不能覆盖它。nativevm 自己会把 JIT 故障
         // 还原成 guest fault 并给出错误，护栏「不丢报告」的目的已由它满足。
-        __android_log_print(ANDROID_LOG_INFO, "NestVmSigGuard",
+        NESTVM_VERBOSE_LOGI("NestVmSigGuard",
                             "skip install sig=%d (owned by nativevm JIT handler)",
                             s);
         continue;
@@ -903,7 +917,7 @@ class CrashGuard {
       ::sigaction(s, nullptr, &current);
       installed_[count_] = current;
       installed_signals_[count_] = s;
-      __android_log_print(ANDROID_LOG_INFO, "NestVmSigGuard",
+      NESTVM_VERBOSE_LOGI("NestVmSigGuard",
                           "install sig=%d prev=%p prev_flags=0x%x effective=%p", s,
                           reinterpret_cast<void*>(old_[count_].sa_sigaction),
                           old_[count_].sa_flags,
@@ -921,7 +935,7 @@ class CrashGuard {
       struct sigaction current = {};
       if (::sigaction(signal_number, nullptr, &current) != 0) continue;
       if (current.sa_sigaction != installed_[i].sa_sigaction) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmSigGuard",
+        NESTVM_VERBOSE_LOGI("NestVmSigGuard",
                             "skip restore sig=%d current=%p installed=%p",
                             signal_number,
                             reinterpret_cast<void*>(current.sa_sigaction),
@@ -2541,9 +2555,22 @@ Value I_StatFsInit(VMState& state, VObject* self, const Value* args, size_t n, b
     return r;
   }
   std::string path = reinterpret_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  std::string host_path = nestvm::runtime::VmPathToHost(path);
   struct statvfs st{};
   uint64_t bc = 0, bs = 0, ab = 0, fb = 0;
-  if (::statvfs(path.c_str(), &st) == 0) {
+  bool ok_stat = ::statvfs(host_path.c_str(), &st) == 0;
+  if (!ok_stat) {
+    // 虚拟存储目录可能尚未创建：回溯到最近存在的父目录。
+    std::string probe = host_path;
+    while (!probe.empty()) {
+      size_t slash = probe.find_last_of('/');
+      if (slash == std::string::npos) break;
+      probe.resize(slash == 0 ? 1 : slash);
+      if (::statvfs(probe.c_str(), &st) == 0) { ok_stat = true; break; }
+      if (probe == "/") break;
+    }
+  }
+  if (ok_stat) {
     bs = st.f_frsize != 0 ? static_cast<uint64_t>(st.f_frsize)
                           : static_cast<uint64_t>(st.f_bsize);
     bc = static_cast<uint64_t>(st.f_blocks);
@@ -4053,11 +4080,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   nestvm::runtime::SetNamedMemoryMapper(DeviceNamedMemoryMapper);
   ExamDeviceContext* prev_exam = g_exam;
   ActivateExamContext(&ctx);
-  if (run->state != nullptr) MapAppDexRegions(*run->state, run->target_apk);
+  if (run->state != nullptr) {
+    if (run->app_dex_blobs != nullptr) {
+      MapAppDexBlobs(*run->state, *run->app_dex_blobs);
+    } else {
+      MapAppDexRegions(*run->state, run->target_apk);
+    }
+  }
   // Interactive sessions are long-lived. Keep a multi-day safety budget
   // instead of the one-shot exam budget, otherwise an untouched VM exits
   // mid-flight after 30 minutes and all subsequent input is rejected.
   nestvm::runtime::SetGuestRunBudgetMs(7ll * 24 * 60 * 60 * 1000);
+  StartGuestStackSampler();
   bool ok = nestvm::runtime::RunGuestMain(*run->state, [&](nestvm::runtime::VMState& s) -> bool {
     // RunGuestMain 已在新会话起点清空 SessionData；窗口度量必须在那之后、任何
     // Application/Activity 初始化之前写入本会话 DialogState，否则 guest 会先

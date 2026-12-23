@@ -140,15 +140,15 @@ public final class File implements Serializable, Comparable<File> {
     }
 
     public long getFreeSpace() {
-        return VmFile.space(path, 0);
+        return VmFile.space(path, 2);
     }
 
     public long getUsableSpace() {
-        return VmFile.space(path, 1);
+        return VmFile.space(path, 0);
     }
 
     public long getTotalSpace() {
-        return VmFile.space(path, 2);
+        return VmFile.space(path, 1);
     }
 
     public static File createTempFile(String prefix, String suffix)

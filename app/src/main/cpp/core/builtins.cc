@@ -963,7 +963,7 @@ void BindWellKnownNatives(VClass* klass) {
        ArraySetRaw},
       {"Ljava/lang/reflect/Array;", "setDouble", {"Ljava/lang/Object;", "I", "D"}, "V",
        ArraySetRaw},
-      {"Ljavax/net/ssl/VmTls;", "open", {"Ljava/lang/String;", "I", "I"},
+      {"Ljavax/net/ssl/VmTls;", "open", {"Ljava/lang/String;", "I", "I", "Ljava/lang/String;"},
        "Ljava/lang/String;", TlsNativeOpen},
       {"Ljavax/net/ssl/VmTls;", "write", {"J", "[B", "I", "I"}, "V", TlsNativeWrite},
       {"Ljavax/net/ssl/VmTls;", "read", {"J", "I", "I"}, "[B", TlsNativeRead},

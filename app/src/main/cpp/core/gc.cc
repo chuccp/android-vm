@@ -576,6 +576,7 @@ void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
 size_t CollectGarbage(VMState& state) {
   mem::Heap* heap = state.heap;
   if (heap == nullptr || state.linker == nullptr) return 0;
+  const auto gc_started = std::chrono::steady_clock::now();
   // 当前(GC owner)线程的 callee-saved 寄存器快照：保守栈扫描看不到寄存器里的
   // 引用，而 CollectGarbage 的序言也可能把调用方寄存器保存到 &marker 以下。
   uint64_t self_saved_regs[runtime::ExecutionContext::kGcSavedRegWords] = {};
@@ -791,7 +792,10 @@ size_t CollectGarbage(VMState& state) {
   // 差额即本轮回收字节；仍加下溢护栏，避免观测值被污染。
   size_t used_after = heap->bytes_allocated_locked();
   size_t freed = used_before > used_after ? used_before - used_after : 0;
-  heap->NoteGcRunLocked(freed);
+  const uint64_t elapsed_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - gc_started).count());
+  heap->NoteGcRunLocked(freed, elapsed_us);
   return freed;
 }
 

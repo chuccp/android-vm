@@ -183,87 +183,9 @@ public class TabHost extends android.widget.FrameLayout
         int old = mCurrentTab;
         mCurrentTab = index;
         mCurrentTabTag = mTabSpecs.get(index).mTag;
-        android.util.Log.d("NestVmTab", "setCurrentTab old=" + old + " new=" + index
-                + " tag=" + mCurrentTabTag + " listener=" + (mOnTabChangedListener == null ? "null" : mOnTabChangedListener.getClass().getName())
-                + " content=" + (mTabSpecs.get(index).mContent == null ? "null" : mTabSpecs.get(index).mContent.getClass().getName()));
         updateIndicatorVisibility();
         if (old != index && mOnTabChangedListener != null) {
             mOnTabChangedListener.onTabChanged(mCurrentTabTag);
-        }
-        if (old != index) {
-            postDelayed(new Runnable() {
-                public void run() {
-                    android.view.View rootV = TabHost.this.getRootView();
-                    android.view.View c = rootV == null ? null : rootV.findViewById(0x7f0a1504);
-                    android.util.Log.d("NestVmTree", "afterTab idx=" + mCurrentTab
-                            + " rootKids=" + ((rootV instanceof android.view.ViewGroup) ? ((android.view.ViewGroup) rootV).getChildCount() : -1)
-                            + " container=" + (c == null ? "null" : c.getClass().getName())
-                            + " cls=" + TabHost.this.getClass().getName());
-                    try {
-                        for (java.lang.reflect.Field f : TabHost.this.getClass().getDeclaredFields()) {
-                            if (f.getName().equals("mLastTab") || f.getName().equals("mAttached") || f.getName().equals("mPreTab") || f.getName().equals("mCurrentTab") || f.getName().equals("mContainerId")) {
-                                f.setAccessible(true);
-                                Object v = f.get(TabHost.this);
-                                StringBuilder fs = new StringBuilder("tabField " + f.getName() + "=" + v);
-                                if (v != null && !(v instanceof Number) && !(v instanceof Boolean)) {
-                                    for (java.lang.reflect.Field g : v.getClass().getDeclaredFields()) {
-                                        try { g.setAccessible(true); fs.append(" ").append(g.getName()).append("=").append(g.get(v)); } catch (Throwable ignore) {}
-                                    }
-                                }
-                                android.util.Log.d("NestVmTree", fs.toString());
-                            }
-                        }
-                    } catch (Throwable t) {
-                        android.util.Log.d("NestVmTree", "reflect err=" + t);
-                    }
-                    if (c instanceof android.view.ViewGroup) {
-                        android.view.ViewGroup cg = (android.view.ViewGroup) c;
-                        for (int i = 0; i < cg.getChildCount(); i++) {
-                            android.view.View ch = cg.getChildAt(i);
-                            android.util.Log.d("NestVmTree", "child[" + i + "]=" + ch.getClass().getName()
-                                    + " id=0x" + Integer.toHexString(ch.getId()) + " vis=" + ch.getVisibility()
-                                    + " rect=" + ch.getLeft() + "," + ch.getTop() + " " + ch.getWidth() + "x" + ch.getHeight());
-                        }
-                        for (int ci = 0; ci < cg.getChildCount(); ci++) {
-                            android.util.Log.d("NestVmTree", "=== subtree of child[" + ci + "]");
-                            dumpViewTree(cg.getChildAt(ci), 0, new int[]{ci == cg.getChildCount() - 1 ? 40 : 18});
-                        }
-                        android.widget.TabWidget tw = getTabWidget();
-                        if (tw != null) {
-                            android.util.Log.d("NestVmTree", "=== TabWidget subtree");
-                            dumpViewTree(tw, 0, new int[]{24});
-                        }
-                    }
-                }
-            }, 1200);
-        }
-    }
-
-    private static void dumpViewTree(android.view.View v, int depth, int[] budget) {
-        if (v == null || budget[0] <= 0 || depth > 14) return;
-        budget[0]--;
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < depth; i++) sb.append('.');
-        sb.append(v.getClass().getName());
-        sb.append(" id=0x").append(Integer.toHexString(v.getId()));
-        sb.append(" vis=").append(v.getVisibility()).append(' ')
-          .append(v.getLeft()).append(',').append(v.getTop()).append(' ')
-          .append(v.getWidth()).append('x').append(v.getHeight());
-        if (v instanceof TextView) {
-            CharSequence t = ((TextView) v).getText();
-            if (t != null && t.length() > 0) sb.append(" text=").append(t.length() > 24 ? t.subSequence(0, 24) : t);
-            sb.append(" ts=").append(((TextView) v).getTextSize()).append(" tc=0x").append(Integer.toHexString(((TextView) v).getCurrentTextColor()));
-        }
-
-        if (v instanceof android.view.ViewGroup) {
-            android.view.ViewGroup g = (android.view.ViewGroup) v;
-            sb.append(" kids=").append(g.getChildCount());
-            android.util.Log.d("NestVmTree", sb.toString());
-            for (int i = 0; i < g.getChildCount(); i++) {
-                dumpViewTree(g.getChildAt(i), depth + 1, budget);
-            }
-        } else {
-            android.util.Log.d("NestVmTree", sb.toString());
         }
     }
 

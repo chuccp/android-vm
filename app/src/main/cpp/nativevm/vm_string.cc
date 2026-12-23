@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "nativevm/vm_format.h"
+#include "runtime_lib/diag_log.h"
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -222,7 +223,8 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
 #if defined(__ANDROID__)
     {
       static std::atomic<int> strstr_needle_logs{0};
-      if (needle.size() <= 96 &&
+      if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
+          needle.size() <= 96 &&
           strstr_needle_logs.fetch_add(1, std::memory_order_relaxed) < 120) {
         std::string printable;
         for (char c : needle) {
@@ -237,9 +239,10 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
 #endif
     const size_t found = haystack.find(needle);
 #if defined(__ANDROID__)
-    if (needle.find(".odex") != std::string::npos ||
-        needle.find("apk@") != std::string::npos ||
-        needle.find("dalvik-classes") != std::string::npos) {
+    if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
+        (needle.find(".odex") != std::string::npos ||
+         needle.find("apk@") != std::string::npos ||
+         needle.find("dalvik-classes") != std::string::npos)) {
       static std::atomic<int> dex_map_scan_logs{0};
       if (dex_map_scan_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
         std::string hs = haystack.substr(0, 180);

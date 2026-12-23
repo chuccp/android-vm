@@ -110,6 +110,25 @@ class DrawSink {
                                float bottom, float rx, float ry, bool fill,
                                float stroke, uint32_t argb,
                                int32_t style) = 0;
+  // AOSP Canvas.drawArc(RectF, startAngle, sweepAngle, useCenter, Paint)。
+  // 颜色/描边/样式/cap 随命令下发，宿主直接按 Canvas.drawArc 语义绘制。
+  virtual void OnDrawArc(float left, float top, float right, float bottom,
+                         float start_angle, float sweep_angle, bool use_center,
+                         bool fill, float stroke, uint32_t argb, int32_t style,
+                         int32_t cap) {
+    (void)left;
+    (void)top;
+    (void)right;
+    (void)bottom;
+    (void)start_angle;
+    (void)sweep_angle;
+    (void)use_center;
+    (void)fill;
+    (void)stroke;
+    (void)argb;
+    (void)style;
+    (void)cap;
+  }
 };
 
 inline DrawSink*& GlobalDrawSink() {

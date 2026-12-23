@@ -3,10 +3,10 @@
     <string name="xml_title">XML Runtime Layout</string>
     <string name="xml_gallery_title">NestVM UI Gallery</string>
     <string name="toolbar_title">NestVM Gallery</string>
-    <string name="xml_gallery_subtitle">UI showcase on the guest DEX VM</string>
+    <string name="xml_gallery_subtitle">UI showcase in the guest runtime</string>
     <string name="menu_open">☰ Menu</string>
     <string name="menu_sections">Sections</string>
-    <string name="menu_app_subtitle">DEX VM UI showcase</string>
+    <string name="menu_app_subtitle">Guest UI showcase</string>
     <string name="menu_basics">Basics</string>
     <string name="menu_selection">Selection</string>
     <string name="menu_layouts">Layouts</string>
@@ -46,7 +46,7 @@
     <string name="loading_search_library">Searching the library…</string>
     <string name="loading_weather">Checking the weather…</string>
     <string name="component_chip_hint">Tap a topology chip</string>
-    <string name="component_chip_vm">DEX VM</string>
+    <string name="component_chip_vm">VM</string>
     <string name="component_chip_native">Native host</string>
     <string name="component_chip_bridge">Bridge</string>
     <string name="component_card_guest">Guest tree</string>

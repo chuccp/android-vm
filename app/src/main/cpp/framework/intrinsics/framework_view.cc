@@ -129,7 +129,7 @@ void RequestGuestLayout(VMState &state) {
         chain += std::to_string(f->dex_pc);
       }
     }
-    __android_log_print(ANDROID_LOG_INFO, "NestVmLayoutReq", "seq=%llu chain=%s",
+    NESTVM_VERBOSE_LOGI("NestVmLayoutReq", "seq=%llu chain=%s",
                         (unsigned long long)seq, chain.c_str());
   }
 }
@@ -179,9 +179,17 @@ static bool HasViewCallback(VObject *view, const char *name,
   return view->klass->FindInterfaceImpl(&probe) != nullptr;
 }
 
-// AOSP View.dispatchAttachedToWindow/onWindowVisibilityChanged 近似面：
-// 父先子后，递归整树；缺省实现（内建 View NoOp）失败不中断。
+static bool DispatchViewAttachedInner(VMState &state, VObject *view,
+                                      bool attached, int parent_visibility);
+
+// AOSP View.dispatchAttachedToWindow/onWindowVisibilityChanged/onVisibilityChanged
+// 近似面：父先子后，递归整树；缺省实现（内建 View NoOp）失败不中断。
 bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
+  return DispatchViewAttachedInner(state, view, attached, 0);
+}
+
+static bool DispatchViewAttachedInner(VMState &state, VObject *view,
+                                      bool attached, int parent_visibility) {
   if (view == nullptr)
     return true;
   // Keep the Java-side View.mAttachedToWindow flag in sync with the native
@@ -199,6 +207,25 @@ bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
   }
   if (attached_field != nullptr && !attached) {
     SetIField(view, attached_field->offset, 0);
+  }
+  // AOSP combineVisibility：父不可见则整体不可见，否则取自身 visibility。
+  // dispatchAttachedToWindow 会向新挂载子树派发初始 onVisibilityChanged，
+  // 组件（如自定义 View 记录 mVisible 后驱动业务）依赖这次初始回调。
+  int my_visibility = 0;
+  if (VField *vis_f = FindInstanceField(view->klass, "mVisibility")) {
+    my_visibility = GetIField(view, vis_f->offset);
+  }
+  const int combined_visibility =
+      parent_visibility != 0 ? parent_visibility : my_visibility;
+  if (attached && HasViewCallback(view, "onVisibilityChanged",
+                                  {"Landroid/view/View;", "I"})) {
+    Value va[2] = {};
+    va[0].ref = reinterpret_cast<ObjHeader *>(view);
+    va[1].i = combined_visibility;
+    if (!CallVirtual(state, view, "onVisibilityChanged",
+                     {"Landroid/view/View;", "I"}, "V", va, 2, &out)) {
+      state.ClearException();
+    }
   }
   Value vis[1] = {};
   vis[0].i = attached ? 0 : 8; // VISIBLE / GONE（窗口不可见）
@@ -229,7 +256,8 @@ bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
                 sizeof(ref));
     if (ref == nullptr)
       continue;
-    DispatchViewAttached(state, reinterpret_cast<VObject *>(ref), attached);
+    DispatchViewAttachedInner(state, reinterpret_cast<VObject *>(ref), attached,
+                              combined_visibility);
   }
   return true;
 }

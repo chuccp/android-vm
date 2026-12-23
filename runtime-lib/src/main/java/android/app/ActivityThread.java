@@ -108,7 +108,6 @@ public final class ActivityThread {
             guard++;
             if (cur != null) sb.append("->");
         }
-        android.util.Log.i("NestVmPending", sb.toString());
     }
 
     /** ActivityThread 处理待定 LAUNCH_ACTIVITY 消息（摘出队列并派发给 mH）。 */

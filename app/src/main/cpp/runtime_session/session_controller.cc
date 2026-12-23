@@ -1,4 +1,5 @@
 #include "runtime_session/session_controller.h"
+#include "runtime_lib/diag_log.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -98,6 +99,9 @@ void AttachSessionProgressObserver(nestvm::framework::LifecycleDriver& driver,
       }
       return out;
     };
+    if (!nestvm::runtime::PerfDiagnosticsEnabled()) {
+      return;
+    }
     const int64_t delta_us = rec->elapsed_us > 0 ? rec->elapsed_us : rec->elapsed_ms * 1000;
     std::string json = "perf_snapshot {\"phase\":\"" + escape(phase) +
                        "\",\"ok\":" + (rec->ok ? "true" : "false") +
@@ -109,7 +113,8 @@ void AttachSessionProgressObserver(nestvm::framework::LifecycleDriver& driver,
       json += ",\"heap_bytes\":" + std::to_string(heap->bytes_allocated()) +
               ",\"heap_live\":" + std::to_string(heap->live_count()) +
               ",\"gc_runs\":" + std::to_string(heap->gc_runs()) +
-              ",\"gc_freed_bytes\":" + std::to_string(heap->gc_freed_bytes());
+              ",\"gc_freed_bytes\":" + std::to_string(heap->gc_freed_bytes()) +
+              ",\"gc_time_us\":" + std::to_string(heap->gc_time_us());
     }
     if (linker != nullptr) {
       json += ",\"clinit_wait_count\":" + std::to_string(linker->clinit_wait_count()) +
@@ -536,6 +541,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
       run.driver = &driver;
       run.target_apk = app_path;
       run.files_dir = DirName(app_path);
+      run.app_dex_blobs = &sessions.back()->dex_blobs();
       run.app_loader = app_loader;
       run.keep_alive = true;
       run.ui = &ui;

@@ -1082,7 +1082,8 @@ jclass JniFindClass(JNIEnv* env, const char* name) {
   VClass* k = e->vmstate->linker->FindClass(GetEffectiveClassLoader(e), desc);
 #if defined(__ANDROID__)
   static std::atomic<int> fc_logs{0};
-  if (fc_logs.fetch_add(1) < 160) {
+  if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      fc_logs.fetch_add(1) < 160) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmFindClassCall", "%s -> %s",
                         name != nullptr ? name : "(null)",
                         k != nullptr ? "ok" : "FAIL");
@@ -2621,7 +2622,8 @@ jint JniMonitorExit(JNIEnv* env, jobject obj) {
 jint JniRegisterNatives(JNIEnv* env, jclass clazz, const JNINativeMethod* methods,
                         jint nMethods) {
   JNIEnvExt* e = Ext(env);
-  return RegisterNativesImpl(e, DecodeClass(e, clazz), methods, nMethods);
+  VClass* k = DecodeClass(e, clazz);
+  return RegisterNativesImpl(e, k, methods, nMethods);
 }
 
 jint JniUnregisterNatives(JNIEnv* env, jclass clazz) {

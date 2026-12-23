@@ -582,7 +582,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
           uint8_t ch = 0; address_space_.ReadU8(buffer + i, &ch);
           line.push_back((char)ch);
         }
-        __android_log_print(ANDROID_LOG_INFO, "NestVmLine",
+        NESTVM_VERBOSE_LOGI("NestVmLine",
                             "fgets count=%d written=%zu line=[%s]",
                             count, written, line.c_str());
       }
@@ -1006,7 +1006,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
           else if (c == '\n') clean += "\\n";
           else clean.push_back(c);
         }
-        __android_log_print(ANDROID_LOG_INFO, "NestVmLine",
+        NESTVM_VERBOSE_LOGI("NestVmLine",
                             "fread req=%zu read=%zu handle=%llu data=[%s]",
                             requested, read, (unsigned long long)cpu.ReadX(3),
                             clean.c_str());

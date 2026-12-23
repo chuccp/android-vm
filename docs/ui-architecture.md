@@ -1,4 +1,4 @@
-# DexVM UI 架构规范（最终版）
+# nestVM UI 架构规范（最终版）
 
 > 文档状态：最终架构规范（目标实现）
 > 实现状态：核心目标已实现（SCN1 v12、宿主 Scene Runtime 模块化、Guest Choreographer 帧回调、GuestUiDispatcher 串行帧循环、Window Runtime/ViewRootRuntime、不可变 ViewSnapshot、NodeIdentity/ResourceIdentity 及宿主适配）；后续继续按兼容性矩阵补齐 API
@@ -92,7 +92,7 @@ Host Scene Runtime
 
 ## 1. 架构定义
 
-DexVM UI 采用“Guest 语义 + VM 场景导出 + 宿主混合呈现”的统一模型。
+nestVM UI 采用“Guest 语义 + VM 场景导出 + 宿主混合呈现”的统一模型。
 
 ```text
 Guest Java
@@ -1492,4 +1492,4 @@ app/src/main/java/com/nestvm/host/scene/
 | 应用特判 | 禁止 |
 | 蓝牙/网络/传感器/GPS | Platform Capability，不使用 UI Role |
 
-本规范是 DexVM UI 的唯一正式实现口径。实现与本规范冲突时，以本规范为准。
+本规范是 nestVM UI 的唯一正式实现口径。实现与本规范冲突时，以本规范为准。

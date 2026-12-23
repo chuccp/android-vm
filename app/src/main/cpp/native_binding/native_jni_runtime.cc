@@ -1246,7 +1246,7 @@ bool GuestNativeJniRuntime::DispatchJavaVm(size_t offset,
         return false;
       }
       const bool attached = runtime_->CurrentGuestThreadAttached();
-      __android_log_print(ANDROID_LOG_INFO, "NestVmJniGetEnv",
+      NESTVM_VERBOSE_LOGI("NestVmJniGetEnv",
                           "attached=%d env=0x%llx ver=0x%x", attached ? 1 : 0,
                           static_cast<unsigned long long>(
                               runtime_->CurrentGuestJniEnv()),

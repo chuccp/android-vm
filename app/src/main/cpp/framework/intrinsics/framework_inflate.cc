@@ -2619,7 +2619,7 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
                    std::chrono::steady_clock::time_point b) {
         return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
       };
-      __android_log_print(ANDROID_LOG_INFO, "NestVmInflateSlow",
+      NESTVM_VERBOSE_LOGI("NestVmInflateSlow",
           "res=0x%x total=%lldms open=%lld parse=%lld build=%lld events=%zu bytes=%zu",
           layout_res_id, total_ms, ms(t_inf0, t_inf1), ms(t_inf1, t_inf2),
           ms(t_inf2, t_inf3), events.size(), bytes.size());
@@ -2634,7 +2634,7 @@ bool InflateLayout(InflateContext& ctx, uint32_t layout_res_id, VObject* parent,
     }
     int32_t rid = -1;
     if (VField* idf = FindFieldInChain(r0->klass, "mId")) rid = GetIField(r0, idf->offset);
-    __android_log_print(ANDROID_LOG_INFO, "NestVmInflateRoot",
+    NESTVM_VERBOSE_LOGI("NestVmInflateRoot",
                         "res=0x%x root=%s id=0x%x children=%d parent=%s",
                         layout_res_id,
                         r0->klass != nullptr ? r0->klass->descriptor.c_str() : "?", rid, ch,

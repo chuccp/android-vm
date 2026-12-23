@@ -109,6 +109,8 @@ public:
   NativeCallResult CallJniOnLoadForModule(uint32_t module_generation);
   uint64_t RegisterExternalThunk(const std::string &logical_name);
   bool FindExternalSymbol(const std::string &name, uint64_t *token) const;
+  bool RegisterExternalSymbolIfMissing(const std::string &name,
+                                       uint64_t *token);
   bool ExternalNameForToken(uint64_t token, std::string *name) const;
   void SetExternalFallback(A64Cpu::ExternalCall fallback) {
     external_fallback_ = std::move(fallback);
@@ -182,10 +184,9 @@ private:
   // Android/bionic 动态链接语义：解析新模块重定位时先查自身（由 ElfImage
   // 处理），再按 BFS 顺序查自身 DT_NEEDED 本地依赖组，最后查全局已加载
   // 模块（按加载先后，先加载者优先）与平台兼容符号。
-  void BuildModuleExternalSymbols(
+  void CollectLocalDependencyModules(
       const std::vector<uint8_t> &elf,
-      std::map<std::string, uint64_t, std::less<>> *external,
-      std::set<std::string> *external_ifuncs) const;
+      std::vector<const ElfImage *> *local_modules) const;
   uint64_t AllocateGuest(size_t size, size_t alignment, std::string *error);
   void ReleaseGuestAllocation(uint64_t address);
   uint64_t AllocateGuestString(const std::string &value, std::string *error);
@@ -210,7 +211,7 @@ private:
   // 更新必须串行；recursive 以允许 JNI_OnLoad/构造函数/回调内重入 dlopen。
   mutable std::recursive_mutex module_mutex_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
-  std::map<std::string, GuestSymbol, std::less<>> exports_;
+  GuestSymbolMap exports_;
   std::unique_ptr<GuestThreadManager> threads_;
   std::unique_ptr<GuestSignalDispatcher> signals_;
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;

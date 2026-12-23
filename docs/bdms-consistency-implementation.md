@@ -8,7 +8,7 @@
 
 ## 0. 目标与验收口径
 
-让 DexVM 中的 guest App 在 BDMS / IntegrityProbe 可观测参数上与直装 Android 一致：
+让 nestVM 中的 guest App 在 BDMS / IntegrityProbe 可观测参数上与直装 Android 一致：
 
 - 直装 PASS 的检测项 VM 也必须 PASS；检测键集合、顺序外的缺失/额外/重复键均为 0。
 - 同一语义参数在 Java / native / `/proc` / PackageManager / ClassLoader / Binder 入口给出一致值。
@@ -41,7 +41,7 @@ $ADB shell cat \
 
 ### 1.2 结果数字
 
-| 指标 | 直装 Android | DexVM 当前 | 说明 |
+| 指标 | 直装 Android | nestVM 当前 | 说明 |
 | --- | ---: | ---: | --- |
 | 检测键（不含 overall） | 180 | 180 | 键集合完全一致 |
 | PASS | 180 | 180 | 直装全 PASS，VM 全 PASS |

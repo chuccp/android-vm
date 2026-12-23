@@ -107,11 +107,6 @@ final class HostViewportController {
         // 宿主不再对 guest 像素面做二次缩放。视口在 applyOrientation 之后测量，已含朝向。
         surfaceHost.setWindowSize(SurfaceHost.clampGuestWidth(viewportWidth),
                 SurfaceHost.clampGuestHeight(viewportHeight));
-        android.util.Log.i("NestVmViewDiag", "viewport " + viewportWidth + "x" + viewportHeight
-                + " hostDensity=" + activity.getResources().getDisplayMetrics().density
-                + " hostDpi=" + activity.getResources().getDisplayMetrics().densityDpi
-                + " guestWindow=" + surfaceHost.windowWidth() + "x" + surfaceHost.windowHeight()
-                + " landscape=" + landscape);
         listener.showSplash(entry);
         listener.startSession(apkPath, label);
     }

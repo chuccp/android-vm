@@ -76,6 +76,22 @@ public final class HostServiceSnapshot {
         } catch (Throwable ignored) {
         }
         try {
+            android.content.res.Configuration cfg =
+                    context.getResources().getConfiguration();
+            values.append("config.screenLayout=").append(cfg.screenLayout).append('\n');
+            values.append("config.uiMode=").append(cfg.uiMode).append('\n');
+            values.append("config.touchscreen=").append(cfg.touchscreen).append('\n');
+            values.append("config.keyboard=").append(cfg.keyboard).append('\n');
+            values.append("config.keyboardHidden=").append(cfg.keyboardHidden).append('\n');
+            values.append("config.navigation=").append(cfg.navigation).append('\n');
+            values.append("config.navigationHidden=").append(cfg.navigationHidden).append('\n');
+            android.util.Log.i("NestVmHostCfgDiag", "screenLayout=0x" + Integer.toHexString(cfg.screenLayout)
+                    + " uiMode=" + cfg.uiMode + " touch=" + cfg.touchscreen
+                    + " keyboard=" + cfg.keyboard + "/" + cfg.keyboardHidden
+                    + " nav=" + cfg.navigation + "/" + cfg.navigationHidden);
+        } catch (Throwable ignored) {
+        }
+        try {
             android.content.res.Resources res = context.getResources();
             int statusBarId = res.getIdentifier(
                     "status_bar_height", "dimen", "android");

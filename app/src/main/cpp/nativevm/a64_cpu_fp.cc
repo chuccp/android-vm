@@ -1976,6 +1976,81 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true;
     return true;
   }
+  // Advanced SIMD 浮点比较立即数 #0.0：FCMGT/FCMGE/FCMEQ/FCMLE/FCMLT。
+  {
+    const uint32_t compare_zero_key = instruction & 0xBFE0FC00u;
+    const bool vector_fp_cmpgt_zero = compare_zero_key == 0x0EA0C800u;
+    const bool vector_fp_cmpge_zero = compare_zero_key == 0x2EA0C800u;
+    const bool vector_fp_cmpeq_zero = compare_zero_key == 0x0EA0D800u;
+    const bool vector_fp_cmple_zero = compare_zero_key == 0x2EA0D800u;
+    const bool vector_fp_cmplt_zero = compare_zero_key == 0x0EA0E800u;
+    if (vector_fp_cmpgt_zero || vector_fp_cmpge_zero ||
+        vector_fp_cmpeq_zero || vector_fp_cmple_zero ||
+        vector_fp_cmplt_zero) {
+      const unsigned size = (instruction >> 22) & 0x3u;
+      if (size != 2u && size != 3u) {
+        *handled = true;
+        return Fault(A64FaultKind::kIll, current_pc,
+                     "vector FP compare-zero", error);
+      }
+      const unsigned scalar_type = size == 3u ? 1u : 0u;
+      const size_t lane_size = size == 3u ? 8u : 4u;
+      const size_t vector_size =
+          (instruction & 0x40000000u) != 0 ? 16u : 8u;
+      const int destination = static_cast<int>(instruction & 0x1Fu);
+      const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+      uint8_t output[16] = {};
+      for (size_t offset = 0; offset < vector_size; offset += lane_size) {
+        const long double value =
+            ReadVectorFp(context_, source, offset, scalar_type);
+        bool match = false;
+        if (vector_fp_cmpgt_zero) {
+          match = value > 0.0L;
+        } else if (vector_fp_cmpge_zero) {
+          match = value >= 0.0L;
+        } else if (vector_fp_cmpeq_zero) {
+          match = value == 0.0L;
+        } else if (vector_fp_cmple_zero) {
+          match = value <= 0.0L;
+        } else {
+          match = value < 0.0L;
+        }
+        if (match) {
+          std::memset(output + offset, 0xFF, lane_size);
+        }
+      }
+      std::memcpy(context_.vector[destination], output, vector_size);
+      if (vector_size < 16) {
+        std::memset(context_.vector[destination] + vector_size, 0,
+                    16 - vector_size);
+      }
+      context_.pc += 4;
+      *handled = true;
+      return true;
+    }
+  }
+  // 标量成对浮点加法：FADDP Sd/Dd, Vn.2S/.2D。
+  if ((instruction & 0xFF3FFC00u) == 0x7E30D800u) {
+    const unsigned size = (instruction >> 22) & 0x3u;
+    if (size > 1u) {
+      *handled = true;
+      return Fault(A64FaultKind::kIll, current_pc,
+                   "scalar FP pairwise add", error);
+    }
+    const unsigned scalar_type = size == 1u ? 1u : 0u;
+    const size_t lane_size = size == 1u ? 8u : 4u;
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    const long double left = ReadVectorFp(context_, source, 0, scalar_type);
+    const long double right =
+        ReadVectorFp(context_, source, lane_size, scalar_type);
+    const long double result = left + right;
+    std::memset(context_.vector[destination], 0, 16);
+    WriteVectorFp(context_, destination, 0, scalar_type, result);
+    context_.pc += 4;
+    *handled = true;
+    return true;
+  }
   const uint32_t vector_fp_reduce = instruction & 0xBFFFFC00u;
   const bool fp_reduce_max = vector_fp_reduce == 0x2E30F800u;
   const bool fp_reduce_min = vector_fp_reduce == 0x2EB0F800u;
@@ -2026,7 +2101,9 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
                              vector_fp_binary == 0x2E60FC00u;
   const bool vector_fp_max = vector_fp_binary == 0x0E20F400u ||
                              vector_fp_binary == 0x0E60F400u;
-  const bool vector_fp_min = vector_fp_binary == 0x2EA0F400u ||
+  const bool vector_fp_min = vector_fp_binary == 0x0EA0F400u ||
+                             vector_fp_binary == 0x0EE0F400u ||
+                             vector_fp_binary == 0x2EA0F400u ||
                              vector_fp_binary == 0x2EE0F400u;
   const bool vector_fp_maxnm = vector_fp_binary == 0x0E20C400u ||
                                vector_fp_binary == 0x0E60C400u;

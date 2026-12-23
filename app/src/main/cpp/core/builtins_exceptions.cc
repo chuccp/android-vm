@@ -2,6 +2,7 @@
 // 纯移动自 core/builtins.cc（零行为变更；注册/绑定仍在 registrar）。
 
 #include "core/builtins.h"
+#include "runtime_lib/diag_log.h"
 
 #include <algorithm>
 #include <array>
@@ -89,12 +90,12 @@ void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
         break;
       }
     }
-    __android_log_print(ANDROID_LOG_WARN, "NestVmThrowable", "%s msg=%s err=%d", desc,
+    NESTVM_VERBOSE_LOGI("NestVmThrowable", "%s msg=%s err=%d", desc,
                         message.c_str(), sec_code);
     DumpJavaStackForDiag("secexception");
     return;
   }
-  __android_log_print(ANDROID_LOG_WARN, "NestVmThrowable", "%s msg=%s", desc, message.c_str());
+  NESTVM_VERBOSE_LOGI("NestVmThrowable", "%s msg=%s", desc, message.c_str());
   if (std::string(desc).find("DiagnosticCoroutineContextException") != std::string::npos) {
     DumpJavaStackForDiag("coroex");
   }

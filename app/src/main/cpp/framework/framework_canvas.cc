@@ -432,6 +432,16 @@ void Canvas::DrawRoundRectF(float l, float t, float r, float b, float rx,
   }
 }
 
+void Canvas::DrawArcF(float l, float t, float r, float b, float start_angle,
+                      float sweep_angle, bool use_center, bool fill,
+                      float stroke_w, uint32_t argb, int32_t style,
+                      int32_t cap) {
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnDrawArc(l, t, r, b, start_angle, sweep_angle, use_center, fill,
+                     stroke_w, argb, style, cap);
+  }
+}
+
 void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
                              int32_t sl, int32_t st, int32_t sr, int32_t sb,
                              float dl, float dt, float dr, float db,

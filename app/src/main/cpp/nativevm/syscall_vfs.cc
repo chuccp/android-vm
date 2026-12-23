@@ -1,5 +1,6 @@
 #include "nativevm/syscall_runtime.h"
 #include "nativevm/syscall_internal.h"
+#include "runtime_lib/diag_log.h"
 
 #include <cstdio>
 #if defined(__ANDROID__)
@@ -79,13 +80,13 @@ template <typename ResolvedT>
 void LogResolve(const ResolvedT &result,
                 bool follow_final, bool write_access) {
   if (result.error != 0) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmVfs",
+    NESTVM_VERBOSE_LOGI("NestVmVfs",
                         "FAIL guest=%s host=%s errno=%d follow=%d write=%d",
                         result.guest_path.c_str(), result.host_path.c_str(),
                         result.error, follow_final ? 1 : 0, write_access ? 1 : 0);
   } else if (result.guest_path.find("SGLib") != std::string::npos ||
              result.guest_path.find("sgmain") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmVfs", "OK guest=%s host=%s",
+    NESTVM_VERBOSE_LOGI("NestVmVfs", "OK guest=%s host=%s",
                         result.guest_path.c_str(), result.host_path.c_str());
   }
 }

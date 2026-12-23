@@ -57,10 +57,6 @@ public class Resources {
         dm.ydpi = VmContext.ydpi();
         dm.widthPixels = VmContext.widthPixels();
         dm.heightPixels = VmContext.heightPixels();
-        if (!sLoggedMetrics) {
-            sLoggedMetrics = true;
-            android.util.Log.d("NestVmRes", "displayMetrics=" + dm);
-        }
         return dm;
     }
 
@@ -80,7 +76,70 @@ public class Resources {
                 > mDisplayMetrics.heightPixels
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
+        // AOSP Configuration 公开字段面随窗口配置计算（宿主同口径）。此前
+        // screenLayout/uiMode 等恒为 0，业务码按 screenLayout&SCREENLAYOUT_SIZE_MASK
+        // 判定设备形态时全部走错分支，这里按 AOSP reduceScreenLayout 补齐。
+        int hostScreenLayout = VmContext.hostScreenLayout();
+        if (hostScreenLayout != 0) {
+            configuration.screenLayout = hostScreenLayout;
+        } else {
+            int longDp = Math.max(configuration.screenWidthDp, configuration.screenHeightDp);
+            int shortDp = Math.min(configuration.screenWidthDp, configuration.screenHeightDp);
+            configuration.screenLayout = computeScreenLayout(longDp, shortDp);
+        }
+        int hostUiMode = VmContext.hostUiMode();
+        configuration.uiMode = hostUiMode != 0
+                ? hostUiMode : Configuration.UI_MODE_TYPE_NORMAL;
+        int touchscreen = VmContext.hostTouchscreen();
+        configuration.touchscreen = touchscreen != 0
+                ? touchscreen : Configuration.TOUCHSCREEN_FINGER;
+        int keyboard = VmContext.hostKeyboard();
+        configuration.keyboard = keyboard != 0 ? keyboard : Configuration.KEYBOARD_NOKEYS;
+        int keyboardHidden = VmContext.hostKeyboardHidden();
+        configuration.keyboardHidden = keyboardHidden != 0
+                ? keyboardHidden : Configuration.KEYBOARDHIDDEN_YES;
+        int navigation = VmContext.hostNavigation();
+        configuration.navigation = navigation != 0 ? navigation : Configuration.NAVIGATION_NONAV;
+        int navigationHidden = VmContext.hostNavigationHidden();
+        configuration.navigationHidden = navigationHidden != 0
+                ? navigationHidden : Configuration.NAVIGATIONHIDDEN_YES;
+        if (!sLoggedConfigDiag) {
+            sLoggedConfigDiag = true;
+            android.util.Log.i("NestVmConfigDiag", "screenLayout=0x"
+                    + Integer.toHexString(configuration.screenLayout) + " uiMode=" + configuration.uiMode
+                    + " dp=" + configuration.screenWidthDp + "x" + configuration.screenHeightDp
+                    + " hostSL=0x" + Integer.toHexString(hostScreenLayout)
+                    + " hostUI=" + hostUiMode + " touch=" + configuration.touchscreen);
+        }
         return configuration;
+    }
+
+    private static boolean sLoggedConfigDiag;
+    /** AOSP Configuration.reduceScreenLayout（long/short dp 口径）。 */
+    private static int computeScreenLayout(int longDp, int shortDp) {
+        int size;
+        boolean longLayout;
+        boolean compatNeeded;
+        if (longDp < 470) {
+            size = Configuration.SCREENLAYOUT_SIZE_SMALL;
+            longLayout = false;
+            compatNeeded = false;
+        } else {
+            if (longDp >= 960 && shortDp >= 720) {
+                size = Configuration.SCREENLAYOUT_SIZE_XLARGE;
+            } else if (longDp >= 640 && shortDp >= 480) {
+                size = Configuration.SCREENLAYOUT_SIZE_LARGE;
+            } else {
+                size = Configuration.SCREENLAYOUT_SIZE_NORMAL;
+            }
+            compatNeeded = shortDp > 321 || longDp > 570;
+            longLayout = ((longDp * 3) / 5) >= (shortDp - 1);
+        }
+        int layout = size;
+        layout |= longLayout ? Configuration.SCREENLAYOUT_LONG_YES
+                : Configuration.SCREENLAYOUT_LONG_NO;
+        if (compatNeeded) layout |= Configuration.SCREENLAYOUT_COMPAT_NEEDED;
+        return layout;
     }
 
     public Drawable getDrawable(int id) {

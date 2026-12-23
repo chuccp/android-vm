@@ -202,6 +202,9 @@ struct GuestRenderState {
   // app-owned ViewGroup 覆写 dispatchDraw 的自绘命令流（AOSP dispatchDraw 语义：
   // 在子树之后/之前绘制），宿主在子树之后按层合成。
   std::map<VObject*, std::vector<render::DrawCommand>> view_overlay_draws;
+  // View.onDrawForeground 绘制的 mForeground Drawable（含应用自定义 Drawable）
+  // 命令流：AOSP 语义在子树之后绘制，录制与缓存策略同 onDraw。
+  std::map<VObject*, std::vector<render::DrawCommand>> view_foreground_draws;
   // 显示列表缓存（AOSP RenderNode/display-list 语义）：被 invalidate 过的
   // app-owned 自绘视图才需要在下一帧重新录制 onDraw/dispatchDraw 命令流。
   // invalidate()/invalidateDisplayList() 可在任意 guest 线程调用（AOSP 的

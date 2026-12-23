@@ -289,6 +289,10 @@ bool IsScrollableView(const ViewNode& node) {
          ClassNameEndsWith(node, "ViewPager2");
 }
 
+bool IsSearchViewWidget(const ViewNode& node) {
+  return IntProp(node, kPropIsSearchView, 0) != 0;
+}
+
 bool IsButtonView(const ViewNode& node) {
   // Custom ViewGroups often end with "Button" (e.g. PassProButton extends
   // LinearLayout); they are containers even if clickable, not leaf Buttons.
@@ -298,13 +302,18 @@ bool IsButtonView(const ViewNode& node) {
 
 render::SceneSemanticRole SemanticRoleForView(const ViewNode& node) {
   using Role = render::SceneSemanticRole;
-  if (IsEditableView(node) || ClassNameEndsWith(node, "SearchView")) {
+  if (IsEditableView(node) || IsSearchViewWidget(node)) {
     return Role::kTextEditable;
   }
   if (IsPluginView(node)) return Role::kWebContent;
   if (ClassNameEndsWith(node, "VideoView")) return Role::kMedia;
   if (ClassNameEndsWith(node, "SurfaceView") ||
       ClassNameEndsWith(node, "TextureView")) {
+    return Role::kSurface;
+  }
+  // TextureView/SurfaceView 的应用自定义子类（如 PAGView）类名不以框架类结尾，
+  // 但快照已经导出了真实 Surface/SurfaceTexture 稳定 id，同样走 surface 通道。
+  if (IntProp(node, kPropGuestSurfaceObjectId, 0) != 0) {
     return Role::kSurface;
   }
   if (ClassNameEndsWith(node, "Toolbar")) return Role::kToolbar;
@@ -374,7 +383,7 @@ render::SceneRenderPath RenderPathFor(render::SceneSemanticRole role,
 
 render::ScenePlatformWidget PlatformWidgetForView(const ViewNode& node) {
   using Widget = render::ScenePlatformWidget;
-  if (ClassNameEndsWith(node, "SearchView")) return Widget::kSearchView;
+  if (IsSearchViewWidget(node)) return Widget::kSearchView;
   if (ClassNameEndsWith(node, "AutoCompleteTextView")) {
     return Widget::kAutoCompleteTextView;
   }
@@ -1383,6 +1392,37 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.background_resource_id = resource.resource_id;
       frame.resources.push_back(std::move(resource));
     }
+    const PropValue* foreground_spec = FindProp(view, kPropForegroundDrawable);
+    if (foreground_spec != nullptr && foreground_spec->bytes != nullptr &&
+        !foreground_spec->bytes->empty() && next_resource_id < kSceneMaxResources) {
+      SceneResource resource;
+      resource.resource_id = next_resource_id++;
+      resource.generation = node.node_generation;
+      resource.kind = SceneResourceKind::kDrawableSpec;
+      resource.bytes = foreground_spec->bytes;
+      FinalizeResource(&resource, frame.process_id);
+      AddResourceRefProperty(&node, render::ScenePropertyKey::kForegroundSpecResource,
+                             resource.resource_id);
+      frame.resources.push_back(std::move(resource));
+    }
+    const PropValue* foreground_draw = FindProp(view, kPropForegroundDraw);
+    if (foreground_draw != nullptr && foreground_draw->bytes != nullptr &&
+        !foreground_draw->bytes->empty() && next_resource_id < kSceneMaxResources) {
+      auto tmpl = DrawStreamTemplateFor(foreground_draw->bytes);
+      auto compact = ResolveDrawStreamTemplate(
+          tmpl, &frame, &next_resource_id, &draw_token_to_rid,
+          &image_resource_cache, node.node_generation);
+      SceneResource resource;
+      resource.resource_id = next_resource_id++;
+      resource.generation = node.node_generation;
+      resource.kind = SceneResourceKind::kDrawStream;
+      resource.bytes = compact != nullptr ? std::move(compact)
+                                          : foreground_draw->bytes;
+      FinalizeResource(&resource, frame.process_id);
+      AddResourceRefProperty(&node, render::ScenePropertyKey::kForegroundDrawResource,
+                             resource.resource_id);
+      frame.resources.push_back(std::move(resource));
+    }
     const PropValue* spans = FindProp(view, kPropTextSpans);
     if (spans != nullptr && spans->bytes != nullptr &&
         !spans->bytes->empty() && next_resource_id < kSceneMaxResources) {
@@ -1435,12 +1475,14 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       }
     }
     // A SurfaceView/TextureView whose guest side only produced a CPU bitmap
-    // (no live external Surface) has no plugin window to own the picture.
-    // Export it as a Canvas image instead of an empty PLUGIN shell.
+    // (no live guest Surface/SurfaceTexture and no external Surface) has no
+    // plugin window to own the picture. Export it as a Canvas image instead of
+    // an empty PLUGIN shell. 有真实 guest Surface/SurfaceTexture 的节点必须保留
+    // PLUGIN 路径，宿主才有机会注册 ANativeWindow 并让 native EGL 生效。
     if ((node.semantic_role == SceneSemanticRole::kSurface ||
          node.semantic_role == SceneSemanticRole::kMedia) &&
         node.image_resource_id != 0 && node.text.empty() &&
-        !node.surface_external_active) {
+        node.guest_surface_id == 0 && !node.surface_external_active) {
       node.render_path = SceneRenderPath::kCanvas;
       node.kind = SceneNodeKind::kImage;
     }
@@ -1645,7 +1687,9 @@ bool IsKnownPropertyKey(uint16_t key) {
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewTextZoom)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewUserAgent)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScriptSeq)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScript);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScript)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundDrawResource)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundSpecResource);
 }
 
 bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
@@ -1665,7 +1709,9 @@ bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
       key == static_cast<uint16_t>(Key::kWebViewScript)) {
     return type == Type::kStringUtf8;
   }
-  if (key == static_cast<uint16_t>(Key::kOverlayDrawResource)) {
+  if (key == static_cast<uint16_t>(Key::kOverlayDrawResource) ||
+      key == static_cast<uint16_t>(Key::kForegroundDrawResource) ||
+      key == static_cast<uint16_t>(Key::kForegroundSpecResource)) {
     return type == Type::kResourceRef;
   }
   return true;

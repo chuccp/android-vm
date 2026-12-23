@@ -12,7 +12,7 @@ ABI 和 UI 行为统一作为兼容性缺口持续补齐。
 Guest APK
   -> DEX / Manifest / Resources 解析
   -> Application / Provider / Activity 生命周期
-  -> DEX VM 与 Guest Native 执行
+  -> DEX 执行与 Guest Native 执行
   -> SceneFrame / ScenePatch
   -> 宿主 Canvas 与平台 View 代理
   <- 触摸 / 键盘 / IME / 控件事件
@@ -55,7 +55,7 @@ com.nestvm.host
 libnestvm.so
   AppProcessManager / SessionState
     |
-    +-- DEX VM
+    +-- DEX 运行时
     |     DexFile / ClassLinker / Interpreter
     |     Object Model / Heap / GC
     |     Guest OS thread / Looper

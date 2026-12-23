@@ -130,6 +130,24 @@ public final class ScenePainter {
                     geometry.effectiveZ(node),
                     store.index().treeOrder(node.objectId)));
         }
+        for (SceneNode dbgNode : nodes) {
+            float[] o = geometry.absoluteOrigin(dbgNode);
+            int bw = Math.max(0, dbgNode.bounds[2] - dbgNode.bounds[0]);
+            int bh = Math.max(0, dbgNode.bounds[3] - dbgNode.bounds[1]);
+            if (o[0] < 230 && o[0] + bw > 70 && o[1] < 80 && o[1] + bh > 22) {
+                View dbgProxy = dbgNode.isHostViewPath() ? hostViews.rootViews().get(dbgNode.objectId)
+                        : dbgNode.isPluginPath() ? surfaces.views().get(dbgNode.objectId) : null;
+                android.util.Log.i("NestVmDbg", "all node=" + dbgNode.objectId + " cls=" + dbgNode.className
+                        + " path=" + dbgNode.renderPath + " o=" + o[0] + "," + o[1]
+                        + " w=" + bw + " h=" + bh + " vis=" + dbgNode.isVisible()
+                        + " text=" + dbgNode.text + " draw=" + dbgNode.drawResourceId
+                        + " img=" + dbgNode.imageResourceId + " gimg=" + dbgNode.guestImageResource
+                        + " fgD=" + dbgNode.foregroundDrawResourceId()
+                        + (dbgProxy != null ? " proxyVis=" + dbgProxy.getVisibility()
+                            + " px=" + dbgProxy.getX() + "," + dbgProxy.getY()
+                            + " pw=" + dbgProxy.getWidth() + " ph=" + dbgProxy.getHeight() : ""));
+            }
+        }
         items.sort((left, right) -> {
             int byZ = Long.compare(left.z, right.z);
             if (byZ != 0) return byZ;
@@ -143,7 +161,8 @@ public final class ScenePainter {
         List<RenderItem> orderedItems = items;
         java.util.Set<Integer> overlayNodeIds = new java.util.HashSet<>();
         for (SceneNode node : nodes) {
-            if (node.isCanvasPath() && renderer.hasOverlayDraw(node)) {
+            if (node.isCanvasPath() && (renderer.hasOverlayDraw(node)
+                    || renderer.hasForeground(node))) {
                 overlayNodeIds.add(node.objectId);
             }
         }

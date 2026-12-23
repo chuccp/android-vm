@@ -1,6 +1,6 @@
 // 宿主字体 worker 通道（guest fiber -> 宿主 nestvm-font 线程）。
 //
-// 约束：guest 解释器运行在自研 fiber 栈上，ART 的 JNI 入口按 Java 线程栈
+// 约束：guest 解释器运行在 fiber 栈上，ART 的 JNI 入口按 Java 线程栈
 // 边界判定栈溢出——从 fiber 直接调宿主 JNI 会以 pending StackOverflowError
 // abort（实测）。因此 guest 侧只用 native 队列同步，宿主 JNI 全部发生在
 // 普通 Java 线程（FontBridge.workerLoop，Java->native 方向，ART 安全）。

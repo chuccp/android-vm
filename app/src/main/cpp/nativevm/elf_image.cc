@@ -1,4 +1,5 @@
 #include <functional>
+#include "runtime_lib/diag_log.h"
 #include "nativevm/elf_image.h"
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -560,6 +561,31 @@ bool ElfImage::ReadDependencies(const std::vector<uint8_t> &bytes,
   return false;
 }
 
+const std::map<std::string, std::string>& ElfImage::versioned_symbols() const {
+  if (!versioned_symbols_ready_) {
+    versioned_symbols_.clear();
+    size_t pos = 0;
+    while (pos < versioned_symbols_blob_.size()) {
+      const unsigned char kind =
+          static_cast<unsigned char>(versioned_symbols_blob_[pos++]);
+      const size_t sep = versioned_symbols_blob_.find('\x1f', pos);
+      if (sep == std::string::npos) break;
+      const size_t end = versioned_symbols_blob_.find('\x1e', sep + 1);
+      if (end == std::string::npos) break;
+      std::string name = versioned_symbols_blob_.substr(pos, sep - pos);
+      std::string version =
+          versioned_symbols_blob_.substr(sep + 1, end - sep - 1);
+      std::string key = std::move(name);
+      key += kind == 1 ? "@" : "@@";
+      key += version;
+      versioned_symbols_[std::move(key)] = std::move(version);
+      pos = end + 1;
+    }
+    versioned_symbols_ready_ = true;
+  }
+  return versioned_symbols_;
+}
+
 std::unique_ptr<ElfImage>
 ElfImage::Load(GuestAddressSpace &address_space,
                const std::vector<uint8_t> &bytes, const std::string &guest_path,
@@ -568,6 +594,34 @@ ElfImage::Load(GuestAddressSpace &address_space,
                const std::set<std::string> &external_ifunc_symbols,
                TlsOffsetAllocator tls_offset_allocator,
                bool allow_unresolved_symbols) {
+  ExternalSymbolResolver resolver =
+      [&external_symbols, &external_ifunc_symbols](
+          std::string_view name, uint64_t *address, bool *is_ifunc) {
+        auto it = external_symbols.find(name);
+        if (it == external_symbols.end()) return false;
+        *address = it->second;
+        if (is_ifunc != nullptr) {
+          *is_ifunc =
+              !external_ifunc_symbols.empty() &&
+              external_ifunc_symbols.find(std::string(name)) !=
+                  external_ifunc_symbols.end();
+        }
+        return true;
+      };
+  return LoadWithResolver(address_space, bytes, guest_path,
+                          std::move(resolver), generation, error,
+                          std::move(tls_offset_allocator),
+                          allow_unresolved_symbols);
+}
+
+std::unique_ptr<ElfImage>
+ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
+                           const std::vector<uint8_t> &bytes,
+                           const std::string &guest_path,
+                           ExternalSymbolResolver resolver,
+                           uint32_t generation, std::string *error,
+                           TlsOffsetAllocator tls_offset_allocator,
+                           bool allow_unresolved_symbols) {
   if (generation == 0) {
     if (error != nullptr)
       *error = "nativevm: module generation is zero";
@@ -673,6 +727,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
           bytes, string_start + name_offset,
           static_cast<size_t>(string_section.offset + string_section.size));
     };
+    image->symbols_.reserve(symbols.size());
     for (size_t i = 0; i < symbols.size(); ++i) {
       std::string name = resolve_symbol_name(symbols[i].name_offset);
       if (name.empty() || symbols[i].section_index == 0 ||
@@ -683,9 +738,9 @@ ElfImage::Load(GuestAddressSpace &address_space,
       guest_symbol.address =
           image->load_bias_ + static_cast<uintptr_t>(symbols[i].value);
       guest_symbol.size = symbols[i].size;
-      guest_symbol.name = std::move(name);
+      guest_symbol.name = name;
       guest_symbol.is_ifunc = (symbols[i].info & 0xFu) == kSttGnuIfunc;
-      image->symbols_[guest_symbol.name] = std::move(guest_symbol);
+      image->symbols_.emplace(std::move(name), std::move(guest_symbol));
     }
     break;
   }
@@ -806,19 +861,21 @@ ElfImage::Load(GuestAddressSpace &address_space,
       continue;
     const std::string_view name_view = symbol_name_view(index);
     if (!name_view.empty()) {
-      std::string versioned_name(name_view);
-      versioned_name += hidden ? "@" : "@@";
-      versioned_name += version;
-      image->versioned_symbols_[versioned_name] = std::string(version);
+      image->versioned_symbols_blob_.push_back(hidden ? 1 : 2);
+      image->versioned_symbols_blob_.append(name_view);
+      image->versioned_symbols_blob_.push_back('\x1f');
+      image->versioned_symbols_blob_.append(version);
+      image->versioned_symbols_blob_.push_back('\x1e');
     }
     auto symbol = image->symbols_.find(name_view);
     if (symbol == image->symbols_.end())
       continue;
     GuestSymbol aliased = symbol->second;
-    aliased.name.assign(name_view);
-    aliased.name += hidden ? "@" : "@@";
-    aliased.name += version;
-    image->symbols_[aliased.name] = std::move(aliased);
+    std::string alias_name(name_view);
+    alias_name += hidden ? "@" : "@@";
+    alias_name += version;
+    aliased.name = alias_name;
+    image->symbols_.emplace(std::move(alias_name), std::move(aliased));
   }
 
   uint64_t rela = 0;
@@ -956,6 +1013,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
     return nullptr;
   }
 
+  std::string versioned_lookup_scratch;
   auto apply_one_relocation = [&](uint64_t relocation_offset, uint64_t info,
                                   int64_t addend, bool implicit_addend) {
     const uintptr_t target = image->load_bias_ + relocation_offset;
@@ -1026,10 +1084,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
       }
       const std::string_view name = symbol_name_view(symbol_index);
       const bool symbol_is_ifunc =
-          (symbols[symbol_index].info & 0xFu) == kSttGnuIfunc ||
-          (!external_ifunc_symbols.empty() &&
-           external_ifunc_symbols.find(std::string(name)) !=
-               external_ifunc_symbols.end());
+          (symbols[symbol_index].info & 0xFu) == kSttGnuIfunc;
       const auto [version, hidden] = symbol_version(symbol_index);
       auto defined = image->symbols_.find(name);
       if (defined != image->symbols_.end()) {
@@ -1040,17 +1095,20 @@ ElfImage::Load(GuestAddressSpace &address_space,
         }
         value = defined->second.address + static_cast<uint64_t>(addend);
       } else {
-        auto external = external_symbols.find(name);
-        if (!version.empty()) {
-          std::string versioned_name(name);
-          versioned_name += hidden ? "@" : "@@";
-          versioned_name += version;
-          external = external_symbols.find(versioned_name);
+        uint64_t resolved_address = 0;
+        bool resolved_ifunc = false;
+        bool found = false;
+        if (!version.empty() && resolver) {
+          versioned_lookup_scratch.assign(name);
+          versioned_lookup_scratch += hidden ? "@" : "@@";
+          versioned_lookup_scratch += version;
+          found = resolver(versioned_lookup_scratch, &resolved_address,
+                           &resolved_ifunc);
         }
-        if (external == external_symbols.end()) {
-          external = external_symbols.find(name);
+        if (!found && resolver) {
+          found = resolver(name, &resolved_address, &resolved_ifunc);
         }
-        if (external == external_symbols.end()) {
+        if (!found) {
           const bool weak_undefined =
               ((symbols[symbol_index].info >> 4) & 0xFu) == 2 &&
               symbols[symbol_index].section_index == 0;
@@ -1074,13 +1132,13 @@ ElfImage::Load(GuestAddressSpace &address_space,
           }
           value = static_cast<uint64_t>(addend);
         } else {
-          if (symbol_is_ifunc) {
+          if (symbol_is_ifunc || resolved_ifunc) {
             image->ifunc_relocations_.push_back(GuestIfuncRelocation{
-                target, external->second + static_cast<uint64_t>(addend)});
+                target, resolved_address + static_cast<uint64_t>(addend)});
             image->external_symbol_count_++;
             return true;
           }
-          value = external->second + static_cast<uint64_t>(addend);
+          value = resolved_address + static_cast<uint64_t>(addend);
           image->external_symbol_count_++;
         }
       }
@@ -1297,7 +1355,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
   }
 
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmElf",
+  NESTVM_VERBOSE_LOGI("NestVmElf",
                       "%s init=0x%llx init_array=0x%llx init_array_size=%llu",
                       guest_path.c_str(), static_cast<unsigned long long>(init),
                       static_cast<unsigned long long>(init_array),

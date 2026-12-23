@@ -162,6 +162,8 @@ enum class ScenePropertyKey : uint16_t {
   kWebViewUserAgent = 9,     // kStringUtf8 — WebSettings.getUserAgentString()
   kWebViewScriptSeq = 10,    // kU32 — 待执行 JS 序号
   kWebViewScript = 11,       // kStringUtf8 — 最近一次待执行 JS 脚本
+  kForegroundDrawResource = 12, // kResourceRef — View.onDrawForeground 绘制流
+  kForegroundSpecResource = 13, // kResourceRef — View.mForeground Drawable 规格
 };
 
 struct SceneProperty {

@@ -184,6 +184,9 @@ enum PropKey : uint16_t {
   kPropWebViewScriptSeq = 111,  // kInt    — 待执行 JS 序号（loadUrl("javascript:")/evaluateJavascript）
   kPropWebViewScript = 112,     // kString — 最近一次待执行 JS 脚本
   kPropButtonDrawableResource = 113, // kInt — CompoundButton button drawable 资源 id（android:button）
+  kPropForegroundDrawable = 114, // kBytes — View.mForeground Drawable 规格
+  kPropForegroundDraw = 115,     // kBytes — View.mForeground 自绘命令流
+  kPropIsSearchView = 116,       // kBool — guest 类继承自 android.widget.SearchView
 };
 
 struct PropValue {

@@ -4,6 +4,7 @@
 #include "runtime_lib/diag_log.h"
 #include "core/builtins_api/classloader.h"
 #include "core/exception.h"
+#include "hostbridge/host_values.h"
 
 namespace nestvm::runtime {
 using namespace object_access;
@@ -966,8 +967,34 @@ Value ResGetConfiguration(VMState& state, VObject* self, const Value* args, size
   Value r{};
   VField* cfg_f = FindInstanceField(self->klass, "mConfiguration");
   if (cfg_f == nullptr) return r;
+  // 宿主 Configuration 公开字段面（screenLayout/uiMode/touchscreen/...）同步到
+  // guest：此前 intrinsic 直接返回裸 mConfiguration，screenLayout 恒 0，业务
+  // 码按 SCREENLAYOUT_SIZE_MASK 判设备形态全部走错分支（如平板/展开框策略）。
+  auto sync_host_config = [](VObject* cfg) {
+    if (cfg == nullptr) return;
+    const char* pairs[][2] = {
+        {"screenLayout", "config.screenLayout"},
+        {"uiMode", "config.uiMode"},
+        {"touchscreen", "config.touchscreen"},
+        {"keyboard", "config.keyboard"},
+        {"keyboardHidden", "config.keyboardHidden"},
+        {"navigation", "config.navigation"},
+        {"navigationHidden", "config.navigationHidden"},
+    };
+    for (const auto& pair : pairs) {
+      std::string raw;
+      if (!nestvm::hostbridge::GetHostValue(pair[1], &raw) || raw.empty()) continue;
+      char* end = nullptr;
+      const long value = std::strtol(raw.c_str(), &end, 10);
+      if (end == raw.c_str()) continue;
+      if (VField* f = FindInstanceField(cfg->klass, pair[0])) {
+        SetIField(cfg, f->offset, static_cast<int32_t>(value));
+      }
+    }
+  };
   VObject* existing = reinterpret_cast<VObject*>(GetRefField(self, cfg_f->offset));
   if (existing != nullptr) {
+    sync_host_config(existing);
     r.ref = existing;
     return r;
   }
@@ -1002,6 +1029,7 @@ Value ResGetConfiguration(VMState& state, VObject* self, const Value* args, size
       return Value{};
     }
   }
+  sync_host_config(cfg);
   SetRefField(self, cfg_f->offset, reinterpret_cast<ObjHeader*>(cfg));
   r.ref = cfg;
   return r;

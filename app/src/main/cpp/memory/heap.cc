@@ -502,9 +502,10 @@ std::vector<void*> Heap::PinnedLocked() const { return pinned_; }
 
 size_t Heap::bytes_allocated_locked() const { return used_; }
 
-void Heap::NoteGcRunLocked(size_t freed_bytes) {
+void Heap::NoteGcRunLocked(size_t freed_bytes, uint64_t elapsed_us) {
   gc_runs_++;
   gc_freed_bytes_ += freed_bytes;
+  gc_time_us_ += elapsed_us;
   // 以本轮清扫后的 used_ 重算下一水位（GC 期间 used_ 只减不增）。
   gc_watermark_ = NextGcWatermarkLocked(used_);
 }
@@ -602,10 +603,10 @@ std::vector<void*> Heap::pinned() const {
   return pinned_;
 }
 
-void Heap::NoteGcRun(size_t freed_bytes) {
+void Heap::NoteGcRun(size_t freed_bytes, uint64_t elapsed_us) {
   AssertNoGcLock("NoteGcRun");
   runtime_lib::VmSharedMutexUniqueLock lock(mu_);
-  NoteGcRunLocked(freed_bytes);
+  NoteGcRunLocked(freed_bytes, elapsed_us);
 }
 
 size_t Heap::gc_runs() const {
@@ -618,6 +619,12 @@ size_t Heap::gc_freed_bytes() const {
   AssertNoGcLock("gc_freed_bytes");
   runtime_lib::VmSharedLock lock(mu_);
   return gc_freed_bytes_;
+}
+
+size_t Heap::gc_time_us() const {
+  AssertNoGcLock("gc_time_us");
+  runtime_lib::VmSharedLock lock(mu_);
+  return gc_time_us_;
 }
 
 size_t Heap::alloc_recovered() const {

@@ -1,4 +1,5 @@
 #include "nativevm/native_runtime.h"
+#include "runtime_lib/diag_log.h"
 #include "nativevm/a64_cpu.h"
 
 #if defined(__ANDROID__)
@@ -538,27 +539,14 @@ int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
   return static_cast<int64_t>(modules_.size());
 }
 
-void NativeRuntime::BuildModuleExternalSymbols(
+void NativeRuntime::CollectLocalDependencyModules(
     const std::vector<uint8_t> &elf,
-    std::map<std::string, uint64_t, std::less<>> *external,
-    std::set<std::string> *external_ifuncs) const {
-  // 平台/兼容符号作为兜底。
-  *external = external_symbols_;
-  external_ifuncs->clear();
-  // 全局组按加载顺序先到先得（libmsaoaidsec 等私有打包的 libc++abi 导出
-  // 不能覆盖更早加载的 libc++_shared）。
-  for (const auto &entry : exports_) {
-    (*external)[entry.first] = entry.second.address;
-    if (entry.second.is_ifunc)
-      external_ifuncs->insert(entry.first);
-  }
-  // 本地依赖组（DT_NEEDED 的 BFS 闭包）优先于无关全局模块。
+    std::vector<const ElfImage *> *local_modules) const {
+  local_modules->clear();
   std::vector<std::string> needed;
   std::string ignored;
   if (!ElfImage::ReadDependencies(elf, &needed, &ignored))
     return;
-  std::map<std::string, uint64_t, std::less<>> local_symbols;
-  std::set<std::string> local_ifuncs;
   std::set<uint64_t> visited;
   std::deque<std::string> pending;
   for (const std::string &name : needed) {
@@ -580,24 +568,14 @@ void NativeRuntime::BuildModuleExternalSymbols(
       continue;
     if (!visited.insert((*module)->base()).second)
       continue;
-    for (const auto &symbol : (*module)->symbols()) {
-      // BFS 先到先得；版本化别名由 ElfImage 内部按版本查找。
-      if (local_symbols.find(symbol.first) == local_symbols.end()) {
-        local_symbols.emplace(symbol.first, symbol.second.address);
-        if (symbol.second.is_ifunc)
-          local_ifuncs.insert(symbol.first);
-      }
-    }
+    // BFS 先到先得；重定位时直接按顺序查找各依赖模块的符号表，
+    // 不再把它们的全部导出符号复制进临时 map。
+    local_modules->push_back(module->get());
     for (const std::string &child : (*module)->needed()) {
       if (!IsPlatformLibraryDependency(child))
         pending.push_back(child);
     }
   }
-  for (const auto &entry : local_symbols) {
-    (*external)[entry.first] = entry.second;
-  }
-  for (const auto &name : local_ifuncs)
-    external_ifuncs->insert(name);
 }
 
 NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
@@ -735,12 +713,46 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     }
     external_symbols_["__stack_chk_guard"] = guard_address;
   }
-  std::map<std::string, uint64_t, std::less<>> external;
-  std::set<std::string> external_ifuncs;
-  BuildModuleExternalSymbols(elf, &external, &external_ifuncs);
-  std::unique_ptr<ElfImage> image = ElfImage::Load(
-      address_space_, elf, guest_path, external, generation, &error,
-      external_ifuncs,
+  std::vector<const ElfImage *> local_modules;
+  CollectLocalDependencyModules(elf, &local_modules);
+  ElfImage::ExternalSymbolResolver resolver =
+      [this, &local_modules](std::string_view name, uint64_t *address,
+                             bool *is_ifunc) {
+        for (const ElfImage *module : local_modules) {
+          auto local = module->symbols().find(name);
+          if (local != module->symbols().end()) {
+            *address = local->second.address;
+            if (is_ifunc != nullptr) *is_ifunc = local->second.is_ifunc;
+            return true;
+          }
+        }
+        auto exported = exports_.find(name);
+        if (exported != exports_.end()) {
+          *address = exported->second.address;
+          if (is_ifunc != nullptr) *is_ifunc = exported->second.is_ifunc;
+          return true;
+        }
+        auto platform = external_symbols_.find(name);
+        if (platform != external_symbols_.end()) {
+          *address = platform->second;
+          if (is_ifunc != nullptr) *is_ifunc = false;
+          if (name.find("stack_chk") != std::string_view::npos) {
+            __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
+                                "resolve-platform name=%.*s addr=0x%llx",
+                                (int)name.size(), name.data(),
+                                (unsigned long long)*address);
+          }
+          return true;
+        }
+        if (name.find("stack_chk") != std::string_view::npos) {
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
+                              "resolve-FAIL name=%.*s",
+                              (int)name.size(), name.data());
+        }
+        return false;
+      };
+  std::unique_ptr<ElfImage> image = ElfImage::LoadWithResolver(
+      address_space_, elf, guest_path, std::move(resolver), generation, &error,
       [this](uint64_t size, uint64_t alignment) {
         return threads_->ReserveTlsOffset(size, alignment);
       },
@@ -778,7 +790,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   modules_.push_back(std::move(image));
   ElfImage *loaded = modules_.back().get();
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmInit",
+  NESTVM_VERBOSE_LOGI("NestVmInit",
                       "%s run_initializers=%d exported=%d allow=%d inits=%zu",
                       guest_path.c_str(), run_initializers ? 1 : 0,
                       exported_initializers_only ? 1 : 0,
@@ -799,7 +811,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         continue;
       }
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_ERROR, "NestVmRunInit",
+      NESTVM_VERBOSE_LOGI("NestVmRunInit",
                           "%s initializer=0x%llx count=%zu",
                           guest_path.c_str(),
                           static_cast<unsigned long long>(initializer),
@@ -995,7 +1007,7 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
       existing->SetJniAttached(true);
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmAttach",
+    NESTVM_VERBOSE_LOGI("NestVmAttach",
                         "existing host=%d g_tid=%u main=%d name=%s",
                         static_cast<int>(::gettid()), existing->tid(),
                         existing->is_main() ? 1 : 0, name.c_str());
@@ -1018,7 +1030,7 @@ bool NativeRuntime::AttachJavaThread(uint64_t peer, bool is_main,
     }
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmAttach",
+  NESTVM_VERBOSE_LOGI("NestVmAttach",
                       "new host=%d g_tid=%u main=%d name=%s",
                       static_cast<int>(::gettid()), thread->tid(),
                       thread->is_main() ? 1 : 0, name.c_str());
@@ -1067,7 +1079,7 @@ void NativeRuntime::DetachJavaThread() {
   GuestThread *thread = threads_->Current();
 #if defined(__ANDROID__)
   if (thread != nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmAttach",
+    NESTVM_VERBOSE_LOGI("NestVmAttach",
                         "detach host=%d g_tid=%u main=%d",
                         static_cast<int>(::gettid()), thread->tid(),
                         thread->is_main() ? 1 : 0);

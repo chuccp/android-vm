@@ -1400,21 +1400,34 @@ uint64_t NativeRuntime::RegisterExternalThunk(const std::string &logical_name) {
 
 bool NativeRuntime::FindExternalSymbol(const std::string &name,
                                        uint64_t *token) const {
-  if (token == nullptr)
-    return false;
-  for (const auto &entry : external_symbols_) {
-    if (entry.first == name) {
-      *token = entry.second;
-      return true;
-    }
+  if (token == nullptr) return false;
+  auto entry = external_symbols_.find(name);
+  if (entry != external_symbols_.end()) {
+    *token = entry->second;
+    return true;
   }
-  for (const auto &entry : external_names_) {
-    if (entry.second.name == name) {
-      *token = entry.first;
+  for (const auto &candidate : external_names_) {
+    if (candidate.second.name == name) {
+      *token = candidate.first;
       return true;
     }
   }
   return false;
+}
+
+bool NativeRuntime::RegisterExternalSymbolIfMissing(const std::string &name,
+                                                    uint64_t *token) {
+  if (token == nullptr) return false;
+  auto entry = external_symbols_.find(name);
+  if (entry != external_symbols_.end()) {
+    *token = entry->second;
+    return true;
+  }
+  const uint64_t new_token = next_external_token_++;
+  SetExternalName(new_token, name);
+  external_symbols_.emplace(name, new_token);
+  *token = new_token;
+  return true;
 }
 
 bool NativeRuntime::ExternalNameForToken(uint64_t token,
@@ -1605,6 +1618,11 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     entry = &it->second;
   }
   const std::string& name = entry->name;
+  if (name.find("stack_chk") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
+                        "external name=%s token=0x%llx", name.c_str(),
+                        (unsigned long long)token);
+  }
   NativeExternalTraceRecord(name);
 #if defined(__ANDROID__)
   static const bool ext_trace_enabled = [] {

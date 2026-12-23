@@ -1090,15 +1090,20 @@ void GuestThreadEnterInterpreter() {
   GuestThreadEnterInterpreter(CurrentExecutionContext());
 }
 
+void NotifyGuestSafepointAfterInterpreterExit(ExecutionContext* ctx) {
+  if (ctx == nullptr) return;
+  ctx->interpreter_depth.store(0, std::memory_order_release);
+  // 仅 GC 正在等待离开解释器时才需要唤醒，避免每次栈顶返回都进 condvar。
+  if (g_stw_requested.load(std::memory_order_acquire)) {
+    g_stw_cv.notify_all();
+  }
+}
+
 void GuestThreadLeaveInterpreter(ExecutionContext* ctx) {
   if (ctx != nullptr) {
     int prev = ctx->interpreter_depth.fetch_sub(1, std::memory_order_acq_rel);
     if (prev <= 1) {
-      ctx->interpreter_depth.store(0, std::memory_order_release);
-      // 仅 GC 正在等待离开解释器时才需要唤醒，避免每次栈顶返回都进 condvar。
-      if (g_stw_requested.load(std::memory_order_acquire)) {
-        g_stw_cv.notify_all();
-      }
+      NotifyGuestSafepointAfterInterpreterExit(ctx);
     }
   }
 }

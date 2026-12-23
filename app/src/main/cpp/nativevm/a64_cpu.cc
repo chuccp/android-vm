@@ -565,15 +565,34 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     return true;
   }
   if ((instruction & 0x3B200C00u) == 0x38200800u) {
+    const bool vector = (instruction & 0x04000000u) != 0;
     const unsigned size = instruction >> 30;
     const unsigned opc = (instruction >> 22) & 0x3u;
-    const ScalarMemoryOperation operation =
-        DecodeScalarMemoryOperation(size, opc);
     const int rm = static_cast<int>((instruction >> 16) & 0x1Fu);
     const unsigned option = (instruction >> 13) & 0x7u;
     const unsigned shift = (instruction >> 12) & 0x1u;
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rt = static_cast<int>(instruction & 0x1Fu);
+    if (vector) {
+      const bool quad = size == 0 && opc >= 2;
+      if (!quad && opc > 1) {
+        if (error != nullptr) {
+          *error = "nativevm: unsupported SIMD register-offset load/store";
+        }
+        return false;
+      }
+      const unsigned access_size = quad ? 16u : (1u << size);
+      const unsigned shift_amount = quad ? 4u : (shift != 0 ? size : 0u);
+      const uint64_t index =
+          ExtendRegisterOffset(ReadZ(rm), option, shift_amount);
+      const uint64_t address = (rn == kRegSp ? ReadSp() : ReadZ(rn)) + index;
+      const bool load = quad ? opc == 3 : opc == 1;
+      if (!AccessVector(address, rt, access_size, load, error)) return false;
+      context_.pc += 4;
+      return true;
+    }
+    const ScalarMemoryOperation operation =
+        DecodeScalarMemoryOperation(size, opc);
     if (operation.prefetch) {
       context_.pc += 4;
       return true;

@@ -132,6 +132,7 @@ public final class SurfaceHostView extends FrameLayout {
             content = video;
         } else {
             TextureView texture = new TextureView(getContext());
+            texture.setOpaque(false);
             texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
                 @Override
                 public void onSurfaceTextureAvailable(

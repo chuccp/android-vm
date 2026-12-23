@@ -585,7 +585,8 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
       static std::atomic<uint64_t> seen{0};
       const uint64_t bit = number < 64 ? (uint64_t{1} << number) : 0;
       const uint64_t prev = bit ? seen.fetch_or(bit) : 0;
-      if (bit == 0 || (prev & bit) == 0) {
+      if ((bit == 0 || (prev & bit) == 0) &&
+          ::nestvm::runtime::VerboseDiagnosticsEnabled()) {
         __android_log_print(ANDROID_LOG_INFO, "NestVmSem",
             "syscall ENOSYS num=%llu args=%llx,%llx,%llx,%llx,%llx,%llx",
             (unsigned long long)number,

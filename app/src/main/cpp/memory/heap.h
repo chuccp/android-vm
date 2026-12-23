@@ -75,7 +75,7 @@ class Heap {
   // 维护水位：分配成功且 used_ 越过水位时，在不持 mu_ 处主动跑一轮 GC。
   //
   // 刚分配出的块尚未交给调用方，本轮清扫看不到它，触发前必须先 Pin。
-  static constexpr size_t kMinProactiveGcBytes = 8u << 20;  // 8MB 以下不主动 GC
+  static constexpr size_t kMinProactiveGcBytes = 64u << 20;  // 64MB 以下不主动 GC（对齐 ART 大堆增长阈值）
   static constexpr size_t kProactiveGcGrowthPercent = 100;  // 允许上次 GC 后再涨 100%（STW 标记清扫下批量回收）
 
   // GC 钉住根（ART pre-allocated OOM 等）：Sweep 恒保留；gc.cc 标记传递闭包入口。
@@ -86,9 +86,10 @@ class Heap {
 
   // GC 观测（runtime_contract 堆水位行扩展）：轮数/累计回收字节/
   // 重试链救回（分配失败→GC→重试成功）次数。
-  void NoteGcRun(size_t freed_bytes);
+  void NoteGcRun(size_t freed_bytes, uint64_t elapsed_us = 0);
   size_t gc_runs() const;
   size_t gc_freed_bytes() const;
+  size_t gc_time_us() const;
   size_t alloc_recovered() const;
 
   // 是否为在堆对象起始地址（存活对象）
@@ -156,7 +157,7 @@ class Heap {
   size_t bytes_allocated_locked() const;
   size_t live_count_locked() const { return alloc_count_; }
   size_t AllocationSizeLocked(const void* p) const;
-  void NoteGcRunLocked(size_t freed_bytes);
+  void NoteGcRunLocked(size_t freed_bytes, uint64_t elapsed_us);
 
  private:
   // 固定槽位而非 vector：IsHeapStart/IsHeapPointer 的无锁快路径直接读取
@@ -233,6 +234,7 @@ class Heap {
   std::vector<void*> pinned_;    // 钉住根（Sweep 恒保留）
   size_t gc_runs_ = 0;
   size_t gc_freed_bytes_ = 0;
+  uint64_t gc_time_us_ = 0;
   size_t alloc_recovered_ = 0;
   // 下一次主动 GC 的 used_ 阈值；0 = 未装 GC 触发器（不主动 GC）。调用方持锁。
   size_t gc_watermark_ = 0;

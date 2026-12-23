@@ -19,6 +19,8 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <string>
@@ -32,6 +34,7 @@ struct JniAnchor {
 } g_jni_anchor;
 
 std::mutex g_external_window_mu;
+std::condition_variable g_external_window_cv;
 std::map<uint32_t, ANativeWindow*> g_external_windows;
 
 }  // namespace
@@ -39,8 +42,11 @@ std::map<uint32_t, ANativeWindow*> g_external_windows;
 namespace nestvm::bridge {
 
 void RegisterExternalNativeWindow(uint32_t guest_surface_id, void* native_window) {
-  std::lock_guard<std::mutex> lock(g_external_window_mu);
-  g_external_windows[guest_surface_id] = static_cast<ANativeWindow*>(native_window);
+  {
+    std::lock_guard<std::mutex> lock(g_external_window_mu);
+    g_external_windows[guest_surface_id] = static_cast<ANativeWindow*>(native_window);
+  }
+  g_external_window_cv.notify_all();
 }
 
 void UnregisterExternalNativeWindow(uint32_t guest_surface_id) {
@@ -50,6 +56,17 @@ void UnregisterExternalNativeWindow(uint32_t guest_surface_id) {
 
 void* FindExternalNativeWindow(uint32_t guest_surface_id) {
   std::lock_guard<std::mutex> lock(g_external_window_mu);
+  auto found = g_external_windows.find(guest_surface_id);
+  return found == g_external_windows.end() ? nullptr : found->second;
+}
+
+void* WaitExternalNativeWindow(uint32_t guest_surface_id, int timeout_ms) {
+  std::unique_lock<std::mutex> lock(g_external_window_mu);
+  g_external_window_cv.wait_for(
+      lock, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0), [&] {
+        return g_external_windows.find(guest_surface_id) !=
+               g_external_windows.end();
+      });
   auto found = g_external_windows.find(guest_surface_id);
   return found == g_external_windows.end() ? nullptr : found->second;
 }

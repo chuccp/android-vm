@@ -9,14 +9,14 @@ package javax.net.ssl;
  * 协作切片等待，不占用 carrier。
  *
  * open 返回文本元数据（首行 {@code handle=<id>}，其余 key=value）：
- * protocol/cipher/subject/issuer/san=type|value/spki=alg|hex/addr=ip。
+ * protocol/cipher/alpn/subject/issuer/san=type|value/spki=alg|hex/addr=ip。
  */
 final class VmTls {
     private VmTls() {
     }
 
     /** 建立宿主 TLS 连接；返回元数据串（connectTimeoutMs &lt;= 0 = 宿主默认）。 */
-    static native String open(String host, int port, int connectTimeoutMs);
+    static native String open(String host, int port, int connectTimeoutMs, String alpnProtocols);
 
     /** 写入 data[off, off+len)；IO 异常经 native 上抛。 */
     static native void write(long handle, byte[] data, int off, int len);

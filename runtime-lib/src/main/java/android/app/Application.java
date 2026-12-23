@@ -97,8 +97,6 @@ public class Application extends ContextWrapper {
         synchronized (mActivityLifecycleCallbacks) {
             mActivityLifecycleCallbacks.add(callback);
         }
-        android.util.Log.d("NestVmAppLife", "register app=" + this.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(this)) + " callback=" + callback.getClass().getName()
-                + " total=" + mActivityLifecycleCallbacks.size());
     }
 
     public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks callback) {
@@ -143,7 +141,6 @@ public class Application extends ContextWrapper {
 
     public void dispatchActivityCreated(Activity activity, android.os.Bundle savedInstanceState) {
         ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
-        android.util.Log.d("NestVmAppLife", "created app=" + this.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(this)) + " " + activity.getClass().getName() + " cbs=" + (callbacks == null ? 0 : callbacks.length));
         if (callbacks != null) {
             for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityCreated(activity, savedInstanceState);
         }
@@ -186,7 +183,6 @@ public class Application extends ContextWrapper {
 
     public void dispatchActivityResumed(Activity activity) {
         ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
-        android.util.Log.d("NestVmAppLife", "resumed app=" + this.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(this)) + " " + activity.getClass().getName() + " cbs=" + (callbacks == null ? 0 : callbacks.length));
         if (callbacks != null) {
             for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityResumed(activity);
         }
@@ -208,7 +204,6 @@ public class Application extends ContextWrapper {
 
     public void dispatchActivityPaused(Activity activity) {
         ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
-        android.util.Log.d("NestVmAppLife", "paused " + activity.getClass().getName() + " cbs=" + (callbacks == null ? 0 : callbacks.length));
         if (callbacks != null) {
             for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityPaused(activity);
         }
@@ -272,7 +267,6 @@ public class Application extends ContextWrapper {
 
     public void dispatchActivityDestroyed(Activity activity) {
         ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
-        android.util.Log.d("NestVmAppLife", "destroyed " + activity.getClass().getName() + " cbs=" + (callbacks == null ? 0 : callbacks.length));
         if (callbacks != null) {
             for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityDestroyed(activity);
         }

@@ -167,14 +167,6 @@ public class TextUtils {
     }
 
     public static boolean equals(CharSequence left, CharSequence right) {
-        if (left != null && right != null) {
-            String ls = left.toString();
-            String rs = right.toString();
-            if (ls.contains("BB_VideoView") || rs.contains("BB_VideoView")
-                    || ls.contains("StartupManager") || rs.contains("StartupManager")) {
-                android.util.Log.i("NestVmTxt", "equals(" + ls + "," + rs + ")");
-            }
-        }
         if (left == right) return true;
         if (left == null || right == null || left.length() != right.length())
             return false;

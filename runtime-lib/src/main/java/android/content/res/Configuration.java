@@ -31,16 +31,52 @@ public class Configuration implements Parcelable, Comparable<Configuration> {
     public static final int NAVIGATION_TRACKBALL = 3;
     public static final int NAVIGATION_WHEEL = 4;
 
+    public static final int SCREENLAYOUT_SIZE_MASK = 0x0f;
     public static final int SCREENLAYOUT_SIZE_UNDEFINED = 0;
     public static final int SCREENLAYOUT_SIZE_SMALL = 1;
     public static final int SCREENLAYOUT_SIZE_NORMAL = 2;
     public static final int SCREENLAYOUT_SIZE_LARGE = 3;
     public static final int SCREENLAYOUT_SIZE_XLARGE = 4;
 
+    public static final int SCREENLAYOUT_LONG_MASK = 0x30;
+    public static final int SCREENLAYOUT_LONG_UNDEFINED = 0x00;
+    public static final int SCREENLAYOUT_LONG_NO = 0x10;
+    public static final int SCREENLAYOUT_LONG_YES = 0x20;
+
+    public static final int SCREENLAYOUT_LAYOUTDIR_MASK = 0xC0;
+    public static final int SCREENLAYOUT_LAYOUTDIR_SHIFT = 6;
+    public static final int SCREENLAYOUT_LAYOUTDIR_UNDEFINED = 0x00;
+    public static final int SCREENLAYOUT_LAYOUTDIR_LTR = 0x01 << SCREENLAYOUT_LAYOUTDIR_SHIFT;
+    public static final int SCREENLAYOUT_LAYOUTDIR_RTL = 0x02 << SCREENLAYOUT_LAYOUTDIR_SHIFT;
+
+    public static final int SCREENLAYOUT_COMPAT_NEEDED = 0x10000000;
+
+    public static final int KEYBOARDHIDDEN_UNDEFINED = 0;
+    public static final int KEYBOARDHIDDEN_NO = 1;
+    public static final int KEYBOARDHIDDEN_YES = 2;
+    public static final int KEYBOARDHIDDEN_SOFT = 3;
+
+    public static final int HARDKEYBOARDHIDDEN_UNDEFINED = 0;
+    public static final int HARDKEYBOARDHIDDEN_NO = 1;
+    public static final int HARDKEYBOARDHIDDEN_YES = 2;
+
+    public static final int NAVIGATIONHIDDEN_UNDEFINED = 0;
+    public static final int NAVIGATIONHIDDEN_NO = 1;
+    public static final int NAVIGATIONHIDDEN_YES = 2;
+
+    public static final int UI_MODE_TYPE_MASK = 0x0f;
+    public static final int UI_MODE_TYPE_UNDEFINED = 0;
     public static final int UI_MODE_TYPE_NORMAL = 1;
+    public static final int UI_MODE_TYPE_DESK = 2;
+    public static final int UI_MODE_TYPE_CAR = 3;
+    public static final int UI_MODE_TYPE_TELEVISION = 4;
+    public static final int UI_MODE_TYPE_APPLIANCE = 5;
+    public static final int UI_MODE_TYPE_WATCH = 6;
+    public static final int UI_MODE_TYPE_VR_HEADSET = 7;
+    public static final int UI_MODE_NIGHT_MASK = 0x30;
     public static final int UI_MODE_NIGHT_UNDEFINED = 0;
-    public static final int UI_MODE_NIGHT_NO = 1;
-    public static final int UI_MODE_NIGHT_YES = 2;
+    public static final int UI_MODE_NIGHT_NO = 0x10;
+    public static final int UI_MODE_NIGHT_YES = 0x20;
 
     public static final int FONT_SCALE_UNDEFINED = 0;
 

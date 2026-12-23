@@ -15,7 +15,7 @@ import android.graphics.SurfaceTexture;
  */
 public class Surface {
 
-    private final SurfaceTexture surfaceTexture;
+    private final SurfaceTexture mSurfaceTexture;
     private boolean valid = true;
     private int width;
     private int height;
@@ -26,24 +26,24 @@ public class Surface {
     private Bitmap mBitmap;
 
     /** AOSP 同形：由 SurfaceTexture 生产端构造。 */
-    public Surface(SurfaceTexture surfaceTexture) {
-        this.surfaceTexture = surfaceTexture;
+    public Surface(SurfaceTexture mSurfaceTexture) {
+        this.mSurfaceTexture = mSurfaceTexture;
         ensureFrameBitmap();
     }
 
     /** 按生产端缓冲尺寸建立回灌位图，并交给 SurfaceTexture 作为当前帧。 */
     private void ensureFrameBitmap() {
         int bufferWidth = width > 0 ? width
-                : (surfaceTexture != null ? surfaceTexture.getBufferWidth() : 0);
+                : (mSurfaceTexture != null ? mSurfaceTexture.getBufferWidth() : 0);
         int bufferHeight = height > 0 ? height
-                : (surfaceTexture != null ? surfaceTexture.getBufferHeight() : 0);
+                : (mSurfaceTexture != null ? mSurfaceTexture.getBufferHeight() : 0);
         if (bufferWidth <= 0 || bufferHeight <= 0) return;
         if (mBitmap != null && mBitmap.getWidth() == bufferWidth
                 && mBitmap.getHeight() == bufferHeight) {
             return;
         }
         mBitmap = Bitmap.createBitmap(bufferWidth, bufferHeight, Bitmap.Config.ARGB_8888);
-        if (surfaceTexture != null) surfaceTexture.attachBitmap(mBitmap);
+        if (mSurfaceTexture != null) mSurfaceTexture.attachBitmap(mBitmap);
     }
 
     public boolean isValid() {
@@ -66,8 +66,8 @@ public class Surface {
     public void setDefaultBufferSize(int width, int height) {
         this.width = width;
         this.height = height;
-        if (surfaceTexture != null) {
-            surfaceTexture.setDefaultBufferSize(width, height);
+        if (mSurfaceTexture != null) {
+            mSurfaceTexture.setDefaultBufferSize(width, height);
         }
         ensureFrameBitmap();
     }
@@ -79,9 +79,9 @@ public class Surface {
     public Canvas lockCanvas(Rect dirty) {
         if (!valid) return null;
         int bufferWidth = width > 0 ? width
-                : (surfaceTexture != null ? surfaceTexture.getBufferWidth() : 0);
+                : (mSurfaceTexture != null ? mSurfaceTexture.getBufferWidth() : 0);
         int bufferHeight = height > 0 ? height
-                : (surfaceTexture != null ? surfaceTexture.getBufferHeight() : 0);
+                : (mSurfaceTexture != null ? mSurfaceTexture.getBufferHeight() : 0);
         if (bufferWidth <= 0) bufferWidth = 1;
         if (bufferHeight <= 0) bufferHeight = 1;
         if (pendingBitmap == null || pendingBitmap.getWidth() != bufferWidth
@@ -106,7 +106,7 @@ public class Surface {
     /** AOSP 同形：把锁定的画布内容作为一帧提交，并通知帧可用。 */
     public void unlockCanvasAndPost(Canvas canvas) {
         if (!valid || pendingBitmap == null) return;
-        if (surfaceTexture != null) surfaceTexture.postBitmap(pendingBitmap);
+        if (mSurfaceTexture != null) mSurfaceTexture.postBitmap(pendingBitmap);
     }
 
     @Override

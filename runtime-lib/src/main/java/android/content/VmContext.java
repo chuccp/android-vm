@@ -119,6 +119,15 @@ public final class VmContext {
     public static native int widthPixels();
     public static native int heightPixels();
 
+    /** 宿主当前 Configuration 的公开字段面（宿主系统计算，guest 同口径）。 */
+    public static native int hostScreenLayout();
+    public static native int hostUiMode();
+    public static native int hostTouchscreen();
+    public static native int hostKeyboard();
+    public static native int hostKeyboardHidden();
+    public static native int hostNavigation();
+    public static native int hostNavigationHidden();
+
     /** 虚拟环境当前语言（宿主设置经 hostbridge locale.* 下发；空串表示未提供）。 */
     public static native String localeLanguage();
     public static native String localeCountry();

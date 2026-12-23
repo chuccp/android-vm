@@ -1744,7 +1744,7 @@ public final class MainActivity extends FragmentActivity {
     private void showGuestAlertDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("VM AlertDialog")
-                .setMessage("AlertDialog bridged from the guest DEX VM.")
+                .setMessage("AlertDialog bridged from the guest runtime.")
                 .setPositiveButton("OK", (dialog, which) ->
                         capabilityStatus.setText("AlertDialog OK"))
                 .setNegativeButton("Cancel", (dialog, which) ->

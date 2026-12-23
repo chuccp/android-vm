@@ -3098,9 +3098,13 @@ inline bool GraphWalkVisited(ObjHeader* o, uint32_t generation) {
   return true;  // 极端探测溢出按已访问处理（遍历本身有 512 节点上限）
 }
 
-// 引用字段偏移表（每类一次性预计算）：语义与逐字段扫描一致——本类
-// instance_fields 中类型为对象/对象数组的字段，但跳过 Drawable.mCallback
-// （回指 View，会把整棵 View 树拉进搜索）。偏移为相对对象首地址。
+// 引用字段偏移表（每类一次性预计算）：语义与逐字段扫描一致——沿
+// super_class 链收集实例字段中类型为对象/对象数组的字段，跳过
+// Drawable.mCallback（回指 View，会把整棵 View 树拉进搜索）。
+// 偏移为相对对象首地址。注意 instance_fields 只含本类声明字段，
+// 必须像 GC 一样沿继承链补齐：Fresco Drawable 包装器（RootDrawable →
+// ForwardingDrawable → ScaleTypeDrawable → BitmapDrawable）的实际子
+// Drawable 都声明在父类字段里。
 const std::vector<uint32_t>* GraphRefFieldOffsets(VClass* klass) {
   if (klass == nullptr) return nullptr;
   if (!klass->graph_ref_offsets_ready.load(std::memory_order_acquire)) {
@@ -3109,19 +3113,21 @@ const std::vector<uint32_t>* GraphRefFieldOffsets(VClass* klass) {
     if (!klass->graph_ref_offsets_ready.load(std::memory_order_relaxed)) {
       auto& offs = klass->graph_ref_field_offsets;
       offs.clear();
-      for (const VField& f : klass->instance_fields) {
-        if (f.name == "mCallback") continue;
-        if (f.type_descriptor.empty()) continue;
-        const char c = f.type_descriptor[0];
-        if (c == '[') {
-          if (f.type_descriptor.size() < 2 ||
-              (f.type_descriptor[1] != 'L' && f.type_descriptor[1] != '[')) {
+      for (VClass* c = klass; c != nullptr; c = c->super_class) {
+        for (const VField& f : c->instance_fields) {
+          if (f.is_static || f.name == "mCallback") continue;
+          if (f.type_descriptor.empty()) continue;
+          const char t = f.type_descriptor[0];
+          if (t == '[') {
+            if (f.type_descriptor.size() < 2 ||
+                (f.type_descriptor[1] != 'L' && f.type_descriptor[1] != '[')) {
+              continue;
+            }
+          } else if (t != 'L') {
             continue;
           }
-        } else if (c != 'L') {
-          continue;
+          offs.push_back(static_cast<uint32_t>(sizeof(ObjHeader) + f.offset));
         }
-        offs.push_back(static_cast<uint32_t>(sizeof(ObjHeader) + f.offset));
       }
       klass->graph_ref_offsets_ready.store(true, std::memory_order_release);
     }
@@ -3159,6 +3165,21 @@ void CollectGuestObjectRefs(ObjHeader* o, std::vector<ObjHeader*>* out) {
 bool IsBitmapDrawableClass(VClass* k) {
   for (VClass* p = k; p != nullptr; p = p->super_class) {
     if (p->descriptor == "Landroid/graphics/drawable/BitmapDrawable;") return true;
+  }
+  return false;
+}
+
+bool IsDrawableGraphNodeClass(VClass* k) {
+  if (k == nullptr) return false;
+  if (k->is_array) {
+    // Drawable[] / Drawable[][]（Android ContainerState 与 Fresco 层数组均为此形态）
+    return k->descriptor.find("Landroid/graphics/drawable/Drawable;") != std::string::npos;
+  }
+  for (VClass* p = k; p != nullptr; p = p->super_class) {
+    if (p->descriptor == "Landroid/graphics/drawable/Drawable;" ||
+        p->descriptor == "Landroid/graphics/drawable/Drawable$ConstantState;") {
+      return true;
+    }
   }
   return false;
 }
@@ -3246,7 +3267,7 @@ VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
   int visited = 0;
   size_t level_begin = 0;
   size_t level_end = 1;
-  for (int depth = 0; depth < 8 && level_begin < level_end; ++depth) {
+  for (int depth = 0; depth < 12 && level_begin < level_end; ++depth) {
     for (size_t qi = level_begin; qi < level_end; ++qi) {
       ObjHeader* o = queue[qi];
       if (o == nullptr) continue;
@@ -3269,8 +3290,16 @@ VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
     }
     size_t write = level_end;
     for (size_t i = level_end; i < queue.size(); ++i) {
-      if (GraphWalkVisited(queue[i], generation)) continue;
-      queue[write++] = queue[i];
+      ObjHeader* cand = queue[i];
+      if (GraphWalkVisited(cand, generation)) continue;
+      // 只沿 Drawable 对象图（Drawable / Drawable[] / ConstantState）下钻，
+      // 避免 RootDrawable 的 overlay/callback 反向把 DraweeController 与
+      // 整棵 View 树拉进 BFS。实际绘制的 BitmapDrawable 必在 Drawable 图内。
+      if (cand == nullptr || cand->klass == nullptr ||
+          !IsDrawableGraphNodeClass(cand->klass)) {
+        continue;
+      }
+      queue[write++] = cand;
       if (write > 512) break;
     }
     queue.resize(write);

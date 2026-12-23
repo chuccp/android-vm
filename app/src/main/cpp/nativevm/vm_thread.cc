@@ -1,6 +1,7 @@
 #include "nativevm/vm_thread.h"
 
 #include "nativevm/thread_internal.h"
+#include "runtime_lib/diag_log.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -456,15 +457,15 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     UnblockCrashSignalsForCarrier();
     NestVmEnsureThreadSignalStack();
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmSem",
+    NESTVM_VERBOSE_LOGI("NestVmSem",
                         "guest-thread start tid=%u host_tid=%d pc=0x%llx",
                         thread->tid(), static_cast<int>(::gettid()),
                         static_cast<unsigned long long>(pc));
 #endif
     GuestThreadResult result = Run(thread, pc, arguments);
 #if defined(__ANDROID__)
-    __android_log_print(
-        ANDROID_LOG_INFO, "NestVmSem",
+    NESTVM_VERBOSE_LOGI(
+        "NestVmSem",
         "guest-thread exit tid=%u host_tid=%d ok=%d term=%d steps=%llu err=%s ext=%s",
         thread->tid(), static_cast<int>(::gettid()), result.ok ? 1 : 0,
         static_cast<int>(result.termination),

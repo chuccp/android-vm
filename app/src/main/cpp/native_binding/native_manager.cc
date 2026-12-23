@@ -1011,7 +1011,7 @@ bool NativeManager::LoadGuestNativeLibrary(
   error_msg->clear();
   if (IsPlatformLibraryName(path)) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmLoadPath", "platform=%s",
+    NESTVM_VERBOSE_LOGI("NestVmLoadPath", "platform=%s",
                         path.c_str());
 #endif
     std::lock_guard<std::mutex> lock(library_mutex_);
@@ -1038,7 +1038,7 @@ bool NativeManager::LoadGuestNativeLibrary(
     return false;
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmLoadPath",
+  NESTVM_VERBOSE_LOGI("NestVmLoadPath",
                       "requested=%s resolved=%s", path.c_str(),
                       library_path.c_str());
 #endif
@@ -1062,7 +1062,7 @@ bool NativeManager::LoadGuestNativeLibrary(
       }
       if (SharedLibrary* library = FindLocked(library_path)) {
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "NestVmLoadPath",
+        NESTVM_VERBOSE_LOGI("NestVmLoadPath",
                             "reuse path=%s guest=%d called=%d ver=%d",
                             library_path.c_str(), library->guest_native ? 1 : 0,
                             library->on_load_called ? 1 : 0,
@@ -1318,10 +1318,10 @@ bool NativeManager::LoadGuestNativeLibrary(
         duration_cast<milliseconds>(load_finished - load_started).count();
     const auto onload_ms =
         duration_cast<milliseconds>(onload_finished - onload_started).count();
-    __android_log_print(ANDROID_LOG_INFO, "NestVmLoadRange",
+    NESTVM_VERBOSE_LOGI("NestVmLoadRange",
                         "%s base=0x%llx", guest_virtual_path.c_str(),
                         static_cast<unsigned long long>(loaded.module_base));
-    __android_log_print(ANDROID_LOG_INFO, "NestVmLoad",
+    NESTVM_VERBOSE_LOGI("NestVmLoad",
                         "%s load_map=%lldms jni_onload=%lldms steps=%llu ok=%d ver=0x%x term=%d pending=%s",
                         guest_virtual_path.c_str(),
                         static_cast<long long>(load_ms),
@@ -1343,6 +1343,16 @@ bool NativeManager::LoadGuestNativeLibrary(
     return finish(false);
   }
   const jint version = static_cast<jint>(on_load.value);
+#if defined(__ANDROID__)
+  if (library_path.find("sscronet") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmJniOnLoad",
+                        "result ok=%d value=0x%x term=%d steps=%llu err=%s",
+                        on_load.ok ? 1 : 0, static_cast<unsigned>(on_load.value),
+                        static_cast<int>(on_load.termination),
+                        static_cast<unsigned long long>(on_load.steps),
+                        on_load.error.c_str());
+  }
+#endif
   if (version != 0 && !IsSupportedJniVersion(version)) {
     *error_msg = "nativevm JNI_OnLoad returned bad version " +
                  std::to_string(version);

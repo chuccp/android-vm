@@ -11,7 +11,7 @@ namespace {
 // 判断是「没人 init」「没人 post」还是「post 了但唤醒丢了」。
 void SemTrace(const char* op, uint64_t address, uint64_t a, uint64_t b) {
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmSem", "%s addr=0x%llx a=%llu b=%llu",
+  NESTVM_VERBOSE_LOGI("NestVmSem", "%s addr=0x%llx a=%llu b=%llu",
                       op, static_cast<unsigned long long>(address),
                       static_cast<unsigned long long>(a),
                       static_cast<unsigned long long>(b));

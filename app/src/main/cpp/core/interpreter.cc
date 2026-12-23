@@ -1401,18 +1401,6 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
             }
           }
         }
-        if (resolved->name == "draw" && target != nullptr &&
-            resolved->declaring != nullptr &&
-            resolved->declaring->descriptor == "Landroidx/compose/ui/node/DrawModifierNode;") {
-          static std::atomic<int> dbg_draw{0};
-          if (dbg_draw.fetch_add(1) < 80) {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmDrawDbg",
-                "rk=%s target=%s.%s impl=%d",
-                rk->descriptor.c_str(),
-                target->declaring ? target->declaring->descriptor.c_str() : "?",
-                target->name.c_str(), target->HasImplementation() ? 1 : 0);
-          }
-        }
         if (target != nullptr && cache_way0 != nullptr) {
           // 未命中时把新条目放入 way0，原 way0 降到 way1（近似 LRU）。
           bool hit_way0 = cache_way0->linker == linker_id &&
@@ -2295,7 +2283,8 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
       if (--(*depth) == 0) GuestThreadSetInGuest(false);
     }
   } guest_call_presence(t_guest_call_depth);
-  if (*t_guest_call_depth >= 400 && *t_guest_call_depth < 430 && method != nullptr) {
+  if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      *t_guest_call_depth >= 400 && *t_guest_call_depth < 430 && method != nullptr) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmRecur", "depth=%d decl=%s name=%s sig=%s",
                         *t_guest_call_depth,
                         method->declaring ? method->declaring->descriptor.c_str() : "(null)",
@@ -2860,26 +2849,41 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
 
   struct InterpreterDepthGuard {
     ExecutionContext* context;
-    ~InterpreterDepthGuard() { GuestThreadLeaveInterpreter(context); }
+    ~InterpreterDepthGuard() {
+      if (context == nullptr) return;
+      const int prev =
+          context->interpreter_depth.fetch_sub(1, std::memory_order_release);
+      if (__builtin_expect(prev <= 1, 0)) {
+        context->interpreter_depth.store(0, std::memory_order_release);
+        NotifyGuestSafepointAfterInterpreterExit(context);
+      }
+    }
   } depth_guard{context};
-  GuestThreadEnterInterpreter(context);
+  if (context != nullptr) {
+    // 嵌套 Java 帧只要让 GC 观察到 depth>0 即可；退出路径用 release 保证
+    // 线程离开解释器对 STW 握手可见。只有 depth 归零才进入通知慢路径。
+    context->interpreter_depth.fetch_add(1, std::memory_order_relaxed);
+  }
   // 从 JNI/原生回调重入解释器：本线程重新开始执行 guest 字节码，必须让 GC
   // STW 等待本线程到达安全点；返回 native 时恢复进入前的 blocked 状态。
+  // 常规 Java→Java 调用 prev=false，只做一次 relaxed load，避免每个 Java
+  // 方法调用都执行原子 exchange/store。
   struct BlockedStateGuard {
     ExecutionContext* context;
     bool prev;
-    explicit BlockedStateGuard(ExecutionContext* c)
-        : context(c),
-          prev(c != nullptr
-                   ? c->blocked_at_safepoint.exchange(false, std::memory_order_acq_rel)
-                   : false) {
-      if (context != nullptr) ClearGcRegisters(context);
+    explicit BlockedStateGuard(ExecutionContext* c) : context(c), prev(false) {
+      if (context != nullptr) {
+        prev = context->blocked_at_safepoint.load(std::memory_order_relaxed);
+        if (__builtin_expect(prev, 0)) {
+          context->blocked_at_safepoint.store(false, std::memory_order_release);
+          ClearGcRegisters(context);
+        }
+      }
     }
     ~BlockedStateGuard() {
-      if (context != nullptr) {
-        if (prev) SaveGcRegisters(context);
-        context->blocked_at_safepoint.store(prev, std::memory_order_release);
-        if (!prev) ClearGcRegisters(context);
+      if (context != nullptr && __builtin_expect(prev, 0)) {
+        SaveGcRegisters(context);
+        context->blocked_at_safepoint.store(true, std::memory_order_release);
       }
     }
   } blocked_guard{context};

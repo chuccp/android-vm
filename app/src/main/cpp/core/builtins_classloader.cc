@@ -134,7 +134,6 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
   classpath::LoaderState* st = reg.Lookup(self);
   classpath::LoaderState* parent =
       st != nullptr ? (st->parent != nullptr ? st->parent : reg.boot()) : reg.boot();
-
   // 1. 双亲委派：parent.loadClass 虚拟调用（ART Java 模板）；boot 无对象走原生链
   if (parent->loader_object != nullptr && parent->loader_object != self) {
     std::u16string udot = DecodeModifiedUtf8(name);

@@ -31,6 +31,8 @@ public class TextView extends View {
     private CharSequence mOriginalText = "";
     /** AOSP TextView 的 textAllCaps 标志（api21+ Material 按钮默认 true）。 */
     private boolean mAllCaps;
+    private boolean mTextSelectable;
+    private boolean mHorizontallyScrolling;
     /**
      * 默认字号：AOSP Theme 的 TextView 默认 textSize 为 14sp。
      * 构造器会按当前 Context 的 DisplayMetrics 折算成像素，避免程序化 new TextView
@@ -327,6 +329,34 @@ public class TextView extends View {
         dispatchTextChanged(previous, mOriginalText);
         requestLayout();
         invalidate();
+    }
+
+    /** AOSP 同形：BufferType 重载。当前游标/可编辑缓冲模型统一按原文保存。 */
+    public void setText(CharSequence text, BufferType type) {
+        setText(text);
+    }
+
+    /** AOSP 同形：是否允许长按选择文本。 */
+    public boolean isTextSelectable() {
+        return mTextSelectable;
+    }
+
+    public void setTextIsSelectable(boolean selectable) {
+        if (mTextSelectable == selectable) return;
+        mTextSelectable = selectable;
+        invalidate();
+    }
+
+    /** AOSP 同形：单行横向滚动/不换行布局开关。 */
+    public void setHorizontallyScrolling(boolean whether) {
+        if (mHorizontallyScrolling == whether) return;
+        mHorizontallyScrolling = whether;
+        requestLayout();
+        invalidate();
+    }
+
+    public boolean getHorizontallyScrolling() {
+        return mHorizontallyScrolling;
     }
 
     /**

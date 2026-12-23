@@ -710,6 +710,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     private native void endViewDraw(Canvas canvas, boolean capture, boolean ok);
     private native boolean beginViewOverlayDraw(Canvas canvas);
     private native void endViewOverlayDraw(Canvas canvas, boolean capture, boolean ok);
+    private native boolean beginViewForegroundDraw(Canvas canvas);
+    private native void endViewForegroundDraw(Canvas canvas, boolean capture, boolean ok);
     private native void nativePushViewport(Canvas canvas, int width, int height);
     private native void nativePopViewport(Canvas canvas);
 
@@ -758,7 +760,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (vertical == Gravity.CENTER_VERTICAL) top = (height - fh) / 2;
         else if (vertical == Gravity.BOTTOM) top = height - fh;
         mForeground.setBounds(left, top, left + fw, top + fh);
-        mForeground.draw(canvas);
+        boolean capture = beginViewForegroundDraw(canvas);
+        boolean ok = false;
+        try {
+            mForeground.draw(canvas);
+            ok = true;
+        } finally {
+            endViewForegroundDraw(canvas, capture, ok);
+        }
     }
 
     public void invalidate() {
@@ -1243,8 +1252,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     public boolean performClick() {
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
-        android.util.Log.d("NestVmClick", "performClick cls=" + getClass().getName() + " id=" + getId()
-                + " listener=" + (mOnClickListener == null ? "null" : mOnClickListener.getClass().getName()));
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
         return true;
@@ -1392,11 +1399,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             return false;
         }
         final int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
-            android.util.Log.d("NestVmTchV", action + " " + getClass().getName()
-                    + " @" + ((int) event.getX()) + "," + ((int) event.getY())
-                    + " click=" + clickable + " enabled=" + mEnabled + " pressed=" + mPressed);
-        }
         if (!mEnabled) {
             // AOSP：禁用视图吞掉事件但不产生点击。
             return clickable || longClickable || contextClickable;
@@ -2726,6 +2728,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean onSetAlpha(int alpha) { return false; }
     protected void onAnimationStart() { }
     protected void onAnimationEnd() { }
+    /** @hide Internal bridge for legacy View animations hosted in android.view.animation. */
+    public void dispatchLegacyAnimationStart() { onAnimationStart(); }
+    /** @hide Internal bridge for legacy View animations hosted in android.view.animation. */
+    public void dispatchLegacyAnimationEnd() { onAnimationEnd(); }
     public boolean hasOverlappingRendering() { return mOverlappingRendering; }
     public final boolean getHasOverlappingRendering() { return hasOverlappingRendering(); }
     public void forceHasOverlappingRendering(boolean hasOverlappingRendering) {

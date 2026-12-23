@@ -1,63 +1,83 @@
 package android.os;
 
+import java.io.File;
+
 /**
- * Guest 侧 android.os.StatFs（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
+ * Guest 侧 android.os.StatFs；容量查询转发到宿主文件系统 statvfs。
  */
 public class StatFs {
+    private static final long BLOCK_SIZE = 4096L;
+
+    private File file;
 
     public StatFs() {
     }
 
-    public StatFs(java.lang.String a0) {
+    public StatFs(String path) {
+        this.file = path == null ? null : new File(path);
     }
 
-    public void restat(java.lang.String a0) {
+    public void restat(String path) {
+        this.file = path == null ? null : new File(path);
+    }
+
+    private long usableBytes() {
+        return file == null ? 0L : Math.max(0L, file.getUsableSpace());
     }
 
     public int getBlockSize() {
-        return 0;
+        return (int) BLOCK_SIZE;
     }
 
     public long getBlockSizeLong() {
-        return 0L;
+        return BLOCK_SIZE;
     }
 
     public int getBlockCount() {
-        return 0;
+        return clampInt(getBlockCountLong());
     }
 
     public long getBlockCountLong() {
-        return 0L;
+        return totalBytes() / BLOCK_SIZE;
     }
 
     public int getFreeBlocks() {
-        return 0;
+        return clampInt(getFreeBlocksLong());
     }
 
     public long getFreeBlocksLong() {
-        return 0L;
+        return freeBytes() / BLOCK_SIZE;
     }
 
     public long getFreeBytes() {
-        return 0L;
+        return freeBytes();
     }
 
     public int getAvailableBlocks() {
-        return 0;
+        return clampInt(getAvailableBlocksLong());
     }
 
     public long getAvailableBlocksLong() {
-        return 0L;
+        return usableBytes() / BLOCK_SIZE;
     }
 
     public long getAvailableBytes() {
-        return 0L;
+        return usableBytes();
     }
 
     public long getTotalBytes() {
-        return 0L;
+        return totalBytes();
+    }
+
+    private long totalBytes() {
+        return file == null ? 0L : Math.max(0L, file.getTotalSpace());
+    }
+
+    private long freeBytes() {
+        return file == null ? 0L : Math.max(0L, file.getFreeSpace());
+    }
+
+    private static int clampInt(long value) {
+        return value > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) Math.max(0L, value);
     }
 }

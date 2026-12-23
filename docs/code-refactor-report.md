@@ -17,7 +17,7 @@
 | Android 环境 | 宿主 `minSdk=31`、`compileSdk/targetSdk=35`；`target-app` 为 `minSdk=26`、`compileSdk/targetSdk=37`；宿主要由 Android Framework/NDK 提供能力 |
 | 构建系统 | Gradle 9.6.0、Android Gradle Plugin 9.3.0、CMake 3.22.1；ABI 为 `arm64-v8a`、`x86_64`；配置见 [build.gradle.kts](../build.gradle.kts#L1-L3)、[app/build.gradle.kts](../app/build.gradle.kts#L7-L17) 和 [CMakeLists.txt](../app/src/main/cpp/CMakeLists.txt#L6-L18) |
 | 工程模块 | `:app`、`:runtime-lib`、`:target-app`，见 [settings.gradle.kts](../settings.gradle.kts#L20-L22)；C++ 端拆成静态库目标并由最终 `dexvm` 共享库组合 |
-| 系统形态 | Android 宿主 UI/MCP/平台桥 + JNI contract + 自研 DEX VM/AArch64 Guest Native VM；Guest API 由 `runtime-lib` 与 C++ intrinsic 共同提供 |
+| 系统形态 | Android 宿主 UI/MCP/平台桥 + JNI contract + DEX 运行时/AArch64 Guest Native 运行时；Guest API 由 `runtime-lib` 与 C++ intrinsic 共同提供 |
 | 配置与数据 | Gradle 属性、CMake 选项、C++/Java 常量、`SharedPreferences`、`files/apps` APK 目录、宿主蓝牙/网络/传感器/位置快照，以及 guest SQLite/SQLite Bridge |
 
 技术栈识别依据包括 [runtime-lib/build.gradle.kts](../runtime-lib/build.gradle.kts#L22-L37)、[target-app/build.gradle.kts](../target-app/build.gradle.kts#L9-L29)、[VmSettings.java](../app/src/main/java/com/dexvm/host/settings/VmSettings.java#L9-L34) 和上述 CMake 配置。

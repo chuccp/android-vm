@@ -25,4 +25,7 @@ public final class VmHostView {
 
     /** 释放宿主控件。 */
     public static native void release(View view);
+
+    /** 宿主侧是否已为该 SurfaceTexture 注册 ANativeWindow。 */
+    public static native boolean isExternalSurfaceReady(android.graphics.SurfaceTexture texture);
 }

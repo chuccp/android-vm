@@ -976,6 +976,8 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
   }
   // P0 翻转：接口类由 runtime.dex 提供——定义即补挂内建 owner 的接口向量
   AttachPendingBuiltinInterfaces(klass);
+  // ART 口径：CRC32/BigInteger/AES 等按 intrinsic 执行，仅替换执行载体。
+  BindRuntimeDexIntrinsicsForClass(klass);
   return klass;
 }
 

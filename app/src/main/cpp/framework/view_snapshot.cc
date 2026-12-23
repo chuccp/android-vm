@@ -153,6 +153,7 @@ struct QuickClassInfo {
   bool is_view_group = false;
   bool is_image_view = false;
   bool is_web_view = false;
+  bool is_search_view = false;
   bool is_text_clock = false;
   bool is_text_view = false;
   bool is_toolbar = false;
@@ -206,6 +207,7 @@ QuickClassInfo& ClassInfoFor(VClass* klass) {
       if (d == "Landroid/view/ViewGroup;") fresh.is_view_group = true;
       if (d == "Landroid/widget/ImageView;") fresh.is_image_view = true;
       if (d == "Landroid/webkit/WebView;") fresh.is_web_view = true;
+      if (d == "Landroid/widget/SearchView;") fresh.is_search_view = true;
       if (d == "Landroid/widget/TextClock;") fresh.is_text_clock = true;
       if (d == "Landroid/widget/TextView;") fresh.is_text_view = true;
       if (d == "Landroid/widget/Toolbar;" ||
@@ -342,6 +344,11 @@ bool IsImageViewInstance(VObject* view) {
 bool IsWebViewInstance(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
   return ClassInfoFor(view->klass).is_web_view;
+}
+
+bool IsSearchViewInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  return ClassInfoFor(view->klass).is_search_view;
 }
 
 int32_t ViewI(VObject* v, const char* name) {
@@ -990,6 +997,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
         add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
         add(kPropIsWebView, PropValue::Bool(IsWebViewInstance(view)));
+        add(kPropIsSearchView, PropValue::Bool(IsSearchViewInstance(view)));
         if (IsWebViewInstance(view)) {
           VObject* web_settings =
               reinterpret_cast<VObject*>(ViewRef(view, "mSettings"));
@@ -1036,6 +1044,51 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               ResolveCurrentDrawableResource(bg_drawable));
         }
         add(kPropBackgroundResource, PropValue::Int(background_res));
+        if (nd.guest_view_id == 0x7f0a2943 || nd.class_name.find("SearchTextSwitcher") != std::string::npos) {
+          ObjHeader* cd1 = ViewRef(view, "mCompoundDrawablesRelative");
+          ObjHeader* cd2 = ViewRef(view, "mCompoundDrawables");
+          ObjHeader* fgq = ViewRef(view, "mForeground");
+          int cd_ids[4] = {0,0,0,0};
+          for (ObjHeader* cdarr : {cd1, cd2}) {
+            if (cdarr != nullptr && cdarr->klass != nullptr && cdarr->klass->is_array) {
+              VArray* arr = reinterpret_cast<VArray*>(cdarr);
+              for (int32_t i = 0; i < arr->length && i < 4; ++i) {
+                uint64_t raw = arr->load_raw(i);
+                ObjHeader* elem = nullptr;
+                std::memcpy(&elem, &raw, sizeof(elem));
+                if (elem != nullptr) {
+                  cd_ids[i] = static_cast<int32_t>(nestvm::runtime::ResolveGuestDrawableResource(
+                      reinterpret_cast<VObject*>(elem)));
+                }
+              }
+              break;
+            }
+          }
+          __android_log_print(ANDROID_LOG_INFO, "NestVmTopDiag",
+              "EXTRA cls=%s id=0x%x vis=%d LTRB=[%d,%d,%d,%d] rel=%p abs=%p fg=%p hscroll=%d cd=[%d,%d,%d,%d]",
+              nd.class_name.c_str(), nd.guest_view_id, ViewI(view, "mVisibility"),
+              ViewI(view, "mLeft"), ViewI(view, "mTop"), ViewI(view, "mRight"), ViewI(view, "mBottom"),
+              (void*)cd1, (void*)cd2, (void*)fgq, ViewI(view, "mHorizontallyScrolling"),
+              cd_ids[0], cd_ids[1], cd_ids[2], cd_ids[3]);
+        }
+        {
+          const int dl = ViewI(view, "mLeft"), dt = ViewI(view, "mTop");
+          const int dr = ViewI(view, "mRight"), db = ViewI(view, "mBottom");
+          if (dt < 95 && db > 12 && db - dt < 100 && dr - dl > 8) {
+            std::string dtext;
+            if (cinfo.is_text_view) dtext = TextToString(state, ViewRef(view, "mText"));
+            if (dtext.empty() && FindField(view->klass, "mHint") != nullptr) {
+              dtext = TextToString(state, ViewRef(view, "mHint"));
+            }
+            __android_log_print(ANDROID_LOG_INFO, "NestVmTopDiag",
+                                "cls=%s id=0x%x [%d,%d,%d,%d] vis=%d bgRes=0x%x bg=%s text=%s",
+                                nd.class_name.c_str(), nd.guest_view_id, dl, dt, dr, db,
+                                ViewI(view, "mVisibility"), background_res,
+                                bg_drawable != nullptr && bg_drawable->klass != nullptr
+                                    ? bg_drawable->klass->descriptor.c_str() : "(none)",
+                                dtext.c_str());
+          }
+        }
         if (bg_drawable != nullptr) {
           sx_begin();
           nestvm::runtime::RefreshViewDrawableState(state, view);
@@ -1047,6 +1100,28 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           const bool has_spec =
               !encoded.empty() && !(encoded.size() == 1 && encoded[0] == 0);
           if (has_spec) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
+        }
+        // View.mForeground：AOSP 在子树之后绘制；已知形状走 DrawableSpec，
+        // 应用自定义 Drawable 走 onDrawForeground 录制的命令流。
+        ObjHeader* fg_drawable = ViewRef(view, "mForeground");
+        if (fg_drawable != nullptr) {
+          sx_begin();
+          nestvm::runtime::RefreshViewDrawableState(state, view);
+          std::vector<uint8_t> encoded;
+          EncodeDrawableSpec(fg_drawable, &encoded, 0);
+          sx_end(sx_bg);
+          const bool has_spec =
+              !encoded.empty() && !(encoded.size() == 1 && encoded[0] == 0);
+          if (has_spec) add(kPropForegroundDrawable, PropValue::Bytes(std::move(encoded)));
+        }
+        auto fg_stream = state.guest.render.view_foreground_draws.find(view);
+        if (fg_stream != state.guest.render.view_foreground_draws.end()) {
+          auto encoded = EncodeDrawStreamCached(
+              reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(view) + 2),
+              fg_stream->second, true);
+          if (encoded != nullptr && !encoded->empty()) {
+            add(kPropForegroundDraw, PropValue::SharedBytes(encoded));
+          }
         }
         sx_begin();
         auto custom_draw = state.guest.render.view_draws.find(view);
@@ -1239,36 +1314,50 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             cinfo.is_surface_view || FindField(view->klass, "mSurface") != nullptr;
         if (surface_view) {
           ObjHeader* surface_ref = ViewRef(view, "mSurface");
+          if (surface_ref == nullptr) {
+            surface_ref = ViewRef(view, "mSurfaceTexture");
+          }
           ObjHeader* surface_bitmap = nullptr;
           bool external_active = false;
+          uint32_t guest_surface_id = 0;
           if (surface_ref != nullptr && surface_ref->klass != nullptr) {
             VObject* guest_surface = reinterpret_cast<VObject*>(surface_ref);
-            add(kPropGuestSurfaceObjectId,
-                PropValue::Int(static_cast<int32_t>(StableViewId(
-                    state.heap, guest_surface))));
-            external_active =
-                state.guest.render.egl_external_surface_objects.count(guest_surface) != 0;
             if (surface_ref->klass->descriptor == "Landroid/view/Surface;") {
-              surface_bitmap = ViewRef(reinterpret_cast<VObject*>(surface_ref),
-                                       "mBitmap");
-              if (surface_bitmap == nullptr) {
-                ObjHeader* texture =
-                    ViewRef(reinterpret_cast<VObject*>(surface_ref),
-                            "mSurfaceTexture");
-                if (texture != nullptr) {
-                  external_active =
-                      external_active ||
-                      state.guest.render.egl_external_surface_objects.count(
-                          reinterpret_cast<VObject*>(texture)) != 0;
-                  surface_bitmap =
-                      ViewRef(reinterpret_cast<VObject*>(texture), "mBitmap");
+              surface_bitmap = ViewRef(guest_surface, "mBitmap");
+              ObjHeader* texture = ViewRef(guest_surface, "mSurfaceTexture");
+              if (texture != nullptr && texture->klass != nullptr) {
+                VObject* guest_texture = reinterpret_cast<VObject*>(texture);
+                // 宿主 SurfaceHostView 按 SurfaceTexture 的稳定 id 注册
+                // ANativeWindow；guest 侧（libpag 等）从 SurfaceTexture 构造
+                // 临时 Surface 再调 ANativeWindow_fromSurface，两边都按
+                // SurfaceTexture id 对齐。
+                guest_surface_id = StableViewId(state.heap, guest_texture);
+                external_active =
+                    state.guest.render.egl_external_surface_objects.count(
+                        guest_surface) != 0 ||
+                    state.guest.render.egl_external_surface_objects.count(
+                        guest_texture) != 0;
+                if (surface_bitmap == nullptr) {
+                  surface_bitmap = ViewRef(guest_texture, "mBitmap");
                 }
+              } else {
+                guest_surface_id = StableViewId(state.heap, guest_surface);
+                external_active =
+                    state.guest.render.egl_external_surface_objects.count(
+                        guest_surface) != 0;
               }
             } else if (surface_ref->klass->descriptor ==
                        "Landroid/graphics/SurfaceTexture;") {
-              surface_bitmap =
-                  ViewRef(reinterpret_cast<VObject*>(surface_ref), "mBitmap");
+              guest_surface_id = StableViewId(state.heap, guest_surface);
+              external_active =
+                  state.guest.render.egl_external_surface_objects.count(
+                      guest_surface) != 0;
+              surface_bitmap = ViewRef(guest_surface, "mBitmap");
             }
+          }
+          if (guest_surface_id != 0) {
+            add(kPropGuestSurfaceObjectId,
+                PropValue::Int(static_cast<int32_t>(guest_surface_id)));
           }
           add(kPropGuestSurfaceExternalActive, PropValue::Bool(external_active));
           if (surface_bitmap != nullptr) {

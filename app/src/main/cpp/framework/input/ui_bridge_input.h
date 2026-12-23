@@ -86,6 +86,7 @@ bool TakeGuestOverscroll(uint32_t* object_id, int32_t* x, int32_t* y);
 void RegisterExternalNativeWindow(uint32_t guest_surface_id, void* native_window);
 void UnregisterExternalNativeWindow(uint32_t guest_surface_id);
 void* FindExternalNativeWindow(uint32_t guest_surface_id);
+void* WaitExternalNativeWindow(uint32_t guest_surface_id, int timeout_ms);
 bool AdvanceGuestFlings(nestvm::runtime::VMState* vm_state, int64_t elapsed_ms);
 std::string DispatchGuestKeyEvent(nestvm::runtime::VMState* vm_state,
                                   nestvm::runtime::VObject* content,

@@ -184,6 +184,20 @@ public final class SceneNode {
         return property == null ? 0 : property.uint32Value();
     }
 
+    /** View.onDrawForeground 自绘命令流资源 id；0 = 无前景自绘。 */
+    public int foregroundDrawResourceId() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_FOREGROUND_DRAW);
+        return property == null ? 0 : property.uint32Value();
+    }
+
+    /** View.mForeground Drawable 规格资源 id；0 = 无前景 Drawable 规格。 */
+    public int foregroundSpecResourceId() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_FOREGROUND_SPEC);
+        return property == null ? 0 : property.uint32Value();
+    }
+
     /** guest WebSettings 语义位图（JS/DOM/wide/overview/zoom/images/gesture）。 */
     public int webViewSettings() {
         SceneTypedProperty property =

@@ -198,7 +198,6 @@ public class AudioTrack implements android.media.AudioRouting {
     public void setState(int state) { this.state = state; }
 
     public void play() {
-        android.util.Log.d("NestVmAudio", "play state=" + state + " playState=" + playState + " buf=" + bufferSizeInBytes + " sr=" + sampleRate + " ch=" + channelCount);
         if (state != STATE_INITIALIZED) return;
         if (playState != PLAYSTATE_PLAYING) {
             syncClock();
@@ -209,21 +208,18 @@ public class AudioTrack implements android.media.AudioRouting {
     }
 
     public void stop() {
-        android.util.Log.d("NestVmAudio", "stop");
         syncClock();
         playingClock = false;
         playState = PLAYSTATE_STOPPED;
     }
 
     public void pause() {
-        android.util.Log.d("NestVmAudio", "pause");
         syncClock();
         playingClock = false;
         playState = PLAYSTATE_PAUSED;
     }
 
     public void flush() {
-        android.util.Log.d("NestVmAudio", "flush");
         playingClock = false;
         writtenFrames = 0;
         consumedAtPlayStart = 0;
@@ -262,7 +258,6 @@ public class AudioTrack implements android.media.AudioRouting {
             if (free <= 0) {
                 if (writeMode == WRITE_NON_BLOCKING) break;
                 if ((blockedIters++ % 500) == 0) {
-                    android.util.Log.d("NestVmAudio", "block state=" + state + " playState=" + playState + " clock=" + playingClock + " written=" + writtenFrames + " consumed=" + consumed + " cap=" + capacityFrames + " size=" + sizeInBytes + " rem=" + remaining);
                 }
                 try { Thread.sleep(2); } catch (InterruptedException e) {}
                 continue;

@@ -1,6 +1,6 @@
 // Intrinsic 派发约定（M2，docs 14 章 28.1/28.2）：
 // VMethod::native_fn 非空时，解释器 InvokeMethod 走 IntrinsicFn 直调
-// （自研等价面：ART quick entrypoint / JNI stub 里 VM 内建方法的直落路径）。
+// （等价面：ART quick entrypoint / JNI stub 里 VM 内建方法的直落路径）。
 #pragma once
 
 #include <cstddef>

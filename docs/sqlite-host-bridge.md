@@ -1,6 +1,6 @@
 # SQLite 宿主能力桥接方案
 
-本文回答“DexVM 的 SQLite 能否桥接、借用宿主的能力”，并给出可落地的架构、协议、API 映射、并发语义和分阶段实施计划。本文为设计文档，尚未实施。
+本文回答“nestVM 的 SQLite 能否桥接、借用宿主的能力”，并给出可落地的架构、协议、API 映射、并发语义和分阶段实施计划。本文为设计文档，尚未实施。
 
 ## 结论
 
@@ -8,8 +8,8 @@
 
 理由：
 
-1. DexVM 宿主运行在真实 Android 进程中，宿主自带与模拟器 Android 版本一致的 SQLite 实现；桥接后 guest 获得真实 SQL 解析、索引、事务、持久化、WAL 和类型语义，而不是当前 runtime-lib 里的空实现兼容桩。
-2. DexVM 已有成熟的“宿主 worker 线程 + native 请求队列”桥接模式（`FontBridge`、`TlsBridge`、`SkiaPathBridge`、`ToastBridge` 等）。guest fiber 不能直接调用宿主 JNI，因为 ART 的 JNI 入口会按 Java 线程栈边界判定栈溢出；必须由普通宿主 Java 线程执行宿主调用。
+1. nestVM 宿主运行在真实 Android 进程中，宿主自带与模拟器 Android 版本一致的 SQLite 实现；桥接后 guest 获得真实 SQL 解析、索引、事务、持久化、WAL 和类型语义，而不是当前 runtime-lib 里的空实现兼容桩。
+2. nestVM 已有成熟的“宿主 worker 线程 + native 请求队列”桥接模式（`FontBridge`、`TlsBridge`、`SkiaPathBridge`、`ToastBridge` 等）。guest fiber 不能直接调用宿主 JNI，因为 ART 的 JNI 入口会按 Java 线程栈边界判定栈溢出；必须由普通宿主 Java 线程执行宿主调用。
 3. 当前 runtime-lib 的 `android.database.sqlite.*` 只是启动兼容层：`SQLiteDatabase.execSQL/CRUD` 基本为空操作，`rawQuery/query` 返回空游标。继续只补 Java 桩无法满足 Room/ContentProvider/业务查询语义，必须接入真实引擎。
 
 不建议的路线：
@@ -260,7 +260,7 @@ guest C++ 根据类名抛对应异常：
 5. `SQLiteOpenHelper` 生命周期：version 0→1 调 `onCreate`，1→2 调 `onUpgrade`，2→1 调 `onDowngrade`，`onConfigure`/`onOpen` 顺序。
 6. 异常：唯一约束冲突抛 `SQLiteConstraintException`、非法 SQL 抛 `SQLiteException`、只读库写入异常，且 guest 可 catch。
 7. Room/知乎真实链路：加载知乎到 `LauncherActivity` 之后，观察 ContentProvider 数据库读写是否从空结果变为真实数据，检查无 `cannot write/read host path`。
-8. 对比测试：同一 SQL fixture 在直装 Android app 与 DexVM guest 中执行，逐行/逐类型比对结果。
+8. 对比测试：同一 SQL fixture 在直装 Android app 与 nestVM guest 中执行，逐行/逐类型比对结果。
 
 ### 验收标准
 

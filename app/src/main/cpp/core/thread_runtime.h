@@ -29,6 +29,8 @@ void GuestThreadEnterInterpreter();
 void GuestThreadLeaveInterpreter();
 void GuestThreadEnterInterpreter(ExecutionContext* ctx);
 void GuestThreadLeaveInterpreter(ExecutionContext* ctx);
+// 解释器帧退出后 depth 已归零时的慢路径：发布 0 并在 GC 请求 STW 时唤醒。
+void NotifyGuestSafepointAfterInterpreterExit(ExecutionContext* ctx);
 // GC STW 轮询点（解释器每 N 条指令调用；仅在 STW 请求时阻塞）。
 void GuestSafepointPoll();
 // 全局取消/退出唤醒：把全部阻塞中的 guest 线程从等待里叫醒复查谓词。

@@ -873,7 +873,6 @@ public abstract class Context {
     }
 
     public void startActivity(Intent intent) {
-        android.util.Log.i("NestVmCtxDbg", "Context.startActivity cls=" + getClass().getName());
         VmContext.startActivity(this, intent);
     }
 

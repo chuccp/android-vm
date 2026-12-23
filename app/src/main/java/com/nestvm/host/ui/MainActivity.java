@@ -46,7 +46,7 @@ import java.util.List;
  * 宿主入口（Android 原生 View；v1 桌面信息架构）。
  *
  * 桌面：已导入应用（files/apps/*.apk）网格 + "+" 导入瓦片；无应用时只有 "+"。
- * 打开：guest 应用经自研 VM 启动——启动/考卷过程实时显示进度日志（轮询
+ * 打开：guest 应用经 VM 启动——启动/考卷过程实时显示进度日志（轮询
  *       nativeGetRunProgress），有首帧时桥接物化为宿主真 View 树。
  * 导入：SAF 仅选择文件；APK 必须经设备内 MCP HTTP 服务安装到应用目录。
  *
@@ -332,16 +332,19 @@ public class MainActivity extends Activity {
         recentsSwitcher.show(preview, active != null ? active.apkPath() : null);
     }
 
-    /** 常驻会话退出：置停止标志，会话线程返回后回桌面。 */
+    /**
+     * 常驻会话退出：置停止标志后立即收回前台会话 UI 并回桌面。
+     *
+     * <p>大型 guest（如知乎）停止时，后台线程/IO 可能让 native 会话线程迟迟不返回，
+     * 不能等 finishRun 回调再切桌面，否则最后一帧画面会一直留在屏幕上。</p>
+     */
     void requestSessionExit() {
-        sessionExitRequested = true;
-        runStatusView.setText("正在退出…");
-        Toast.makeText(this, "正在退出应用…", Toast.LENGTH_SHORT).show();
+        AppTask task = taskManager.getActiveTask();
         try {
-            AppTask task = taskManager.getActiveTask();
             if (task != null) {
                 task.stopRequested = true;
                 task.state = TaskState.STOPPING;
+                taskManager.setActiveTask(null);
                 if (task.processId > 0) {
                     NativeBridge.nativeStopAppProcess(task.processId);
                 }
@@ -351,6 +354,12 @@ public class MainActivity extends Activity {
         } catch (Throwable error) {
             presentation.appendError("停止会话失败: " + error);
         }
+        sessionExitRequested = false;
+        running = false;
+        sessionMode = false;
+        stopProgressPoll();
+        stopSessionPoll();
+        showDesktop();
     }
 
     // =====================================================================
@@ -561,7 +570,7 @@ public class MainActivity extends Activity {
     }
 
     // =====================================================================
-    // 打开 guest 应用（自研 VM 启动；实时日志）
+    // 打开 guest 应用（VM 启动；实时日志）
     // =====================================================================
 
     void openGuestApp(final ApkEntry app) {

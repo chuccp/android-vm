@@ -1,4 +1,4 @@
-# libnestvm.so —— 全自研 DEX VM（无 ART/AOSP 编译依赖）
+# libnestvm.so —— DEX 运行时（无 ART/AOSP 编译依赖）
 # Targets follow dependency direction; directories are source organization.
 cmake_minimum_required(VERSION 3.22.1)
 project(nestvm CXX ASM)
@@ -117,6 +117,7 @@ add_library(nestvm_runtime STATIC
   core/exception.cc
   core/builtins.cc
   core/builtins_string.cc
+  core/builtins_hot.cc
   core/builtins_system.cc
   core/builtins_thread.cc
   core/builtins_runtime_primitives.cc

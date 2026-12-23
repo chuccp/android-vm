@@ -1,4 +1,4 @@
-# DexVM 当前框架说明
+# nestVM 当前框架说明
 
 > 基线日期：2026-12-14  
 > 适用范围：当前工作区中的宿主、`runtime-lib`、`libdexvm.so` 与测试代码  
@@ -6,7 +6,7 @@
 
 ## 1. 系统定位
 
-DexVM 是一个运行在 Android 宿主应用进程内的 Guest APK 运行时。它不把 Guest
+nestVM 是一个运行在 Android 宿主应用进程内的 Guest APK 运行时。它不把 Guest
 APK 交给宿主 ART 直接执行，而是自行完成 DEX 解析、类链接、字节码解释、对象
 与 GC、JNI、AArch64 Guest Native 执行、Android Framework 语义仿真以及 UI
 场景导出。
@@ -254,7 +254,7 @@ sequenceDiagram
 - 约 16 ms 一次的 frame poll。
 - 400 ms 一次的运行进度日志刷新。
 
-## 6. DEX VM 核心
+## 6. DEX 运行时核心
 
 ### 6.1 输入与类加载
 

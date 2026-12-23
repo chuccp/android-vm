@@ -198,7 +198,10 @@ public final class SurfaceController {
             ((SurfaceHostView) view).applyEffectiveAlpha(
                     node, geometry.effectiveAlpha(node));
         }
-        if (!geometry.isEffectivelyVisible(node)) {
+        // SurfaceHostView 的 TextureView 壳需要常驻 VISIBLE 才能拿到 SurfaceTexture
+        // 并注册 ANativeWindow；隐藏语义由壳内 content 的 alpha 控制，这里不再
+        // 按场景可见性把它置为 INVISIBLE（否则 native PAG/EGL 永远拿不到窗口）。
+        if (!geometry.isEffectivelyVisible(node) && !(view instanceof SurfaceHostView)) {
             if (view.getVisibility() != View.INVISIBLE) {
                 view.setVisibility(View.INVISIBLE);
             }

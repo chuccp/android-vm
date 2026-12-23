@@ -62,6 +62,7 @@ final class SceneCanvasBand extends View {
                 SceneNode overlayNode = store.node(nodeId);
                 if (overlayNode != null && overlayNode.isCanvasPath()) {
                     renderer.drawOverlay(canvas, overlayNode);
+                    renderer.drawForeground(canvas, overlayNode);
                 }
                 Integer restoreTo = overlaySaves.remove(nodeId);
                 if (restoreTo != null) canvas.restoreToCount(restoreTo);

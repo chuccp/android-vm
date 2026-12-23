@@ -10,6 +10,7 @@
 #endif
 
 #include "nativevm/thread_internal.h"
+#include "runtime_lib/diag_log.h"
 
 
 extern "C" void NestVmGuestNativeBlockBegin();
@@ -26,7 +27,8 @@ namespace {
 std::atomic<int> g_cond_dbg{0};
 void CondDbg(const char* op, uint64_t cond, uint64_t mutex, uint64_t gen) {
 #if defined(__ANDROID__)
-  if (g_cond_dbg.fetch_add(1, std::memory_order_relaxed) < 600) {
+  if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      g_cond_dbg.fetch_add(1, std::memory_order_relaxed) < 600) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmCond",
                         "%s cond=0x%llx mutex=0x%llx gen=%llu", op,
                         (unsigned long long)cond, (unsigned long long)mutex,

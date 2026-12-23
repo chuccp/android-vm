@@ -86,7 +86,6 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
     public ByteBuffer put(byte[] src, int offset, int length) {
         checkBounds(offset, length, src.length);
         if (length > remaining()) {
-            android.util.Log.d("NestVmBuf", "put[] overflow cls=" + getClass().getName() + " len=" + length + " off=" + offset + " pos=" + position() + " lim=" + limit() + " rem=" + remaining() + " cap=" + capacity());
             throw new BufferOverflowException();
         }
         int end = offset + length;
@@ -96,10 +95,6 @@ public abstract class ByteBuffer extends Buffer implements Comparable<ByteBuffer
             for (int i = offset; i < end; i++)
                 put(src[i]);
         } catch (BufferOverflowException __e) {
-            android.util.Log.d("NestVmBuf", "put[] mid overflow cls=" + getClass().getName()
-                    + " len=" + length + " startPos=" + __sp + " startLim=" + __sl
-                    + " nowPos=" + position() + " nowLim=" + limit() + " cap=" + capacity()
-                    + " thread=" + Thread.currentThread().getName());
             throw __e;
         }
         return this;

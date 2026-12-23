@@ -5,7 +5,7 @@
 //   - guest fiber 侧：intrinsic 只把请求放入 native 队列并等 condvar 结果；
 //   - 宿主 nestvm-font 线程（com.nestvm.host.FontBridge.workerLoop）：
 //     执行真 Typeface/Paint（Java->native 方向，ART 安全）。
-// 为什么不能直接调：解释器跑在自研 fiber 栈，ART 用 Java 线程栈边界做 JNI
+// 为什么不能直接调：解释器跑在 fiber 栈，ART 用 Java 线程栈边界做 JNI
 // 栈溢出判定，从 fiber 直接 JNI 会 pending StackOverflowError 后 abort。
 //
 // 【GMP 多 Carrier】本文件读会话上下文（Resources 单例、数据根）——这些

@@ -625,6 +625,18 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
     if (outer_ != nullptr) outer_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
     if (local_ != nullptr && !muted_) local_->OnDrawRoundRect(l, t, r, b, rx, ry, fill, stroke, argb, style);
   }
+  void OnDrawArc(float l, float t, float r, float b, float start_angle,
+                 float sweep_angle, bool use_center, bool fill, float stroke,
+                 uint32_t argb, int32_t style, int32_t cap) override {
+    if (outer_ != nullptr) {
+      outer_->OnDrawArc(l, t, r, b, start_angle, sweep_angle, use_center, fill,
+                        stroke, argb, style, cap);
+    }
+    if (local_ != nullptr && !muted_) {
+      local_->OnDrawArc(l, t, r, b, start_angle, sweep_angle, use_center, fill,
+                        stroke, argb, style, cap);
+    }
+  }
 
  private:
   nestvm::render::DrawSink* outer_;
@@ -825,6 +837,12 @@ Value ViewPopViewport(VMState& state, VObject* self, const Value* args, size_t n
   return Value{};
 }
 
+bool GuestViewHasForegroundDrawable(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  VField* field = FindInstanceField(view->klass, "mForeground");
+  return field != nullptr && GetRefField(view, field->offset) != nullptr;
+}
+
 // ProgressBar.onMeasure：横向进度条固有高度 16dp（AOSP 主题样式近似面；
 // 宿主物化 ProgressBar 用真实控件自绘）。
 // Guest View.draw (Java path) calls these two entry points around onDraw.
@@ -863,9 +881,23 @@ struct ViewOverlayDrawCapture {
         tee(previous, &recorder) {}
 };
 
+struct ViewForegroundDrawCapture {
+  VMState& state;
+  VObject* view;
+  Canvas* canvas;
+  nestvm::render::DrawSink* previous;
+  nestvm::render::DrawCommandRecorder recorder;
+  ViewDrawTeeSink tee;
+
+  ViewForegroundDrawCapture(VMState& s, VObject* v, Canvas* c)
+      : state(s), view(v), canvas(c), previous(c->draw_sink()),
+        tee(previous, &recorder) {}
+};
+
 struct ViewDrawTlsState {
   std::vector<ViewDrawCapture*> draw_captures;
   std::vector<ViewOverlayDrawCapture*> overlay_captures;
+  std::vector<ViewForegroundDrawCapture*> foreground_captures;
   std::vector<bool> overlay_suppress_pushed;
 };
 thread_local ViewDrawTlsState g_view_draw_tls;
@@ -883,6 +915,11 @@ void ResetViewDrawCaptures() {
     delete frame;
   }
   tls.overlay_captures.clear();
+  for (ViewForegroundDrawCapture* frame : tls.foreground_captures) {
+    if (frame->canvas != nullptr) frame->canvas->SetDrawSink(frame->previous);
+    delete frame;
+  }
+  tls.foreground_captures.clear();
   tls.overlay_suppress_pushed.clear();
 }
 
@@ -957,6 +994,44 @@ Value ViewEndViewOverlayDraw(VMState& state, VObject* self, const Value* args,
     state.guest.render.view_overlay_draws[self] = frame->recorder.stream();
   } else {
     state.guest.render.view_overlay_draws.erase(self);
+  }
+  delete frame;
+  return Value{};
+}
+
+Value ViewBeginViewForegroundDraw(VMState& state, VObject* self,
+                                   const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
+  if (!GuestViewHasForegroundDrawable(self)) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  if (cx == nullptr) return Value{};
+  ViewForegroundDrawCapture* frame =
+      new ViewForegroundDrawCapture(state, self, cx);
+  frame->canvas->SetDrawSink(&frame->tee);
+  ViewDrawTls().foreground_captures.push_back(frame);
+  Value result{};
+  result.i = 1;
+  return result;
+}
+
+Value ViewEndViewForegroundDraw(VMState& state, VObject* self,
+                                 const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 3) return Value{};
+  if (args[1].i == 0) return Value{};
+  if (args[0].ref == nullptr) return Value{};
+  Canvas* cx = UnwrapCanvas(state, args[0].ref);
+  ViewDrawTlsState& tls = ViewDrawTls();
+  if (cx == nullptr || tls.foreground_captures.empty()) return Value{};
+  ViewForegroundDrawCapture* frame = tls.foreground_captures.back();
+  if (frame->view != self || frame->canvas != cx) return Value{};
+  tls.foreground_captures.pop_back();
+  frame->canvas->SetDrawSink(frame->previous);
+  if (args[2].i != 0) {
+    state.guest.render.view_foreground_draws[self] = frame->recorder.stream();
+  } else {
+    state.guest.render.view_foreground_draws.erase(self);
   }
   delete frame;
   return Value{};
@@ -2065,6 +2140,71 @@ std::vector<float> CirclePathCommands(float cx, float cy, float radius) {
                                  cy + radius, radius, radius);
 }
 
+// AOSP Canvas.drawArc 几何近似：每段 <= 90° 的三次 Bezier，误差与平台
+// Path.addArc 同量级。0° 在 3 点钟方向，正 sweep 顺时针（屏幕坐标 y 向下）。
+std::vector<float> ArcPathCommands(float l, float t, float r, float b,
+                                   float start_angle, float sweep_angle,
+                                   bool use_center) {
+  std::vector<float> commands;
+  const float left = std::min(l, r);
+  const float right = std::max(l, r);
+  const float top = std::min(t, b);
+  const float bottom = std::max(t, b);
+  const float cx = (left + right) * 0.5f;
+  const float cy = (top + bottom) * 0.5f;
+  const float rx = (right - left) * 0.5f;
+  const float ry = (bottom - top) * 0.5f;
+  if (rx <= 0.0f || ry <= 0.0f || sweep_angle == 0.0f) return commands;
+  if (sweep_angle > 360.0f) sweep_angle = 360.0f;
+  if (sweep_angle < -360.0f) sweep_angle = -360.0f;
+  constexpr float kPi = 3.14159265358979323846f;
+  auto point = [&](float rad, float* x, float* y) {
+    *x = cx + rx * std::cos(rad);
+    *y = cy + ry * std::sin(rad);
+  };
+  const float start_rad = start_angle * kPi / 180.0f;
+  const float sweep_rad = sweep_angle * kPi / 180.0f;
+  const int32_t segments = std::max(
+      1, static_cast<int32_t>(std::ceil(std::fabs(sweep_angle) / 90.0f)));
+  const float delta = sweep_rad / static_cast<float>(segments);
+  const float k = 4.0f / 3.0f * std::tan(delta * 0.25f);
+  float start_x = 0.0f;
+  float start_y = 0.0f;
+  point(start_rad, &start_x, &start_y);
+  if (use_center) {
+    commands.push_back(0);
+    commands.push_back(cx);
+    commands.push_back(cy);
+    commands.push_back(1);
+    commands.push_back(start_x);
+    commands.push_back(start_y);
+  } else {
+    commands.push_back(0);
+    commands.push_back(start_x);
+    commands.push_back(start_y);
+  }
+  for (int32_t i = 0; i < segments; ++i) {
+    const float a0 = start_rad + delta * static_cast<float>(i);
+    const float a1 = a0 + delta;
+    float x0, y0, x1, y1;
+    point(a0, &x0, &y0);
+    point(a1, &x1, &y1);
+    const float dx0 = -rx * std::sin(a0);
+    const float dy0 = ry * std::cos(a0);
+    const float dx1 = -rx * std::sin(a1);
+    const float dy1 = ry * std::cos(a1);
+    commands.push_back(3);
+    commands.push_back(x0 + k * dx0);
+    commands.push_back(y0 + k * dy0);
+    commands.push_back(x1 - k * dx1);
+    commands.push_back(y1 - k * dy1);
+    commands.push_back(x1);
+    commands.push_back(y1);
+  }
+  if (use_center || std::fabs(sweep_angle) >= 360.0f) commands.push_back(4);
+  return commands;
+}
+
 bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
                            int32_t fill_type, VObject* paint,
                            const nestvm::runtime::SkiaShaderSpec& shader) {
@@ -2667,6 +2807,19 @@ void ReplayRenderNodeCommands(const std::vector<nestvm::render::DrawCommand>& st
                               static_cast<float>(cmd.i[3]) / 4096.0f, cmd.color,
                               cmd.i[4]);
         break;
+      case DrawOp::kDrawArc: {
+        uint32_t start_bits = static_cast<uint32_t>(cmd.i[0]);
+        uint32_t sweep_bits = static_cast<uint32_t>(cmd.i[1]);
+        float start_angle = 0.0f;
+        float sweep_angle = 0.0f;
+        std::memcpy(&start_angle, &start_bits, sizeof(start_angle));
+        std::memcpy(&sweep_angle, &sweep_bits, sizeof(sweep_angle));
+        sink->OnDrawArc(cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3], start_angle,
+                        sweep_angle, cmd.i[2] != 0, cmd.i[3] != 0,
+                        static_cast<float>(cmd.i[4]) / 4096.0f, cmd.color,
+                        cmd.i[5], cmd.i[6]);
+        break;
+      }
     }
   }
 }
@@ -3341,6 +3494,17 @@ Value CanvasDrawLine(VMState& state, VObject* self, const Value* args, size_t n,
   }
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
+  nestvm::runtime::SkiaShaderSpec shader;
+  if (ReadPaintShader(paint, &shader)) {
+    std::vector<float> commands;
+    commands.push_back(0);
+    commands.push_back(args[0].f);
+    commands.push_back(args[1].f);
+    commands.push_back(1);
+    commands.push_back(args[2].f);
+    commands.push_back(args[3].f);
+    if (RasterizePathCommands(cx, commands, 0, paint, shader)) return Value{};
+  }
   cx->DrawLineF(args[0].f, args[1].f, args[2].f, args[3].f, PaintStrokeWidth(paint),
                 PaintColor(paint), PaintStrokeCapOrdinal(paint));
   return Value{};
@@ -3494,6 +3658,71 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
   bool fill = style != 1;  // FILL / FILL_AND_STROKE
   cx->DrawCircleF(args[0].f, args[1].f, args[2].f, fill, PaintStrokeWidth(paint),
                   PaintColor(paint), style);
+  return Value{};
+}
+
+Value CanvasDrawArcObj(VMState& state, VObject* self, const Value* args, size_t n,
+                       bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 5 || args[0].ref == nullptr) return Value{};
+  float rect[4];
+  if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect))
+    return Value{};
+  VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
+  const float start_angle = args[1].f;
+  const float sweep_angle = args[2].f;
+  const bool use_center = args[3].i != 0;
+  if (paint == nullptr || sweep_angle == 0.0f) return Value{};
+  nestvm::runtime::SkiaShaderSpec shader;
+  const bool has_shader = ReadPaintShader(paint, &shader);
+  if (has_shader || cx->has_external_pixels()) {
+    RasterizePathCommands(
+        cx, ArcPathCommands(rect[0], rect[1], rect[2], rect[3], start_angle,
+                            sweep_angle, use_center),
+        0, paint, shader);
+    return Value{};
+  }
+  int style = PaintStyleOrdinal(paint);
+  bool fill = style != 1;  // FILL / FILL_AND_STROKE
+  cx->DrawArcF(rect[0], rect[1], rect[2], rect[3], start_angle, sweep_angle,
+               use_center, fill, PaintStrokeWidth(paint), PaintColor(paint),
+               style, PaintStrokeCapOrdinal(paint));
+  return Value{};
+}
+
+Value CanvasDrawArc8(VMState& state, VObject* self, const Value* args, size_t n,
+                     bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 8) return Value{};
+  VObject* paint = reinterpret_cast<VObject*>(args[7].ref);
+  const float start_angle = args[4].f;
+  const float sweep_angle = args[5].f;
+  const bool use_center = args[6].i != 0;
+  if (paint == nullptr || sweep_angle == 0.0f) return Value{};
+  nestvm::runtime::SkiaShaderSpec shader;
+  const bool has_shader = ReadPaintShader(paint, &shader);
+  if (has_shader || cx->has_external_pixels()) {
+    RasterizePathCommands(
+        cx, ArcPathCommands(args[0].f, args[1].f, args[2].f, args[3].f,
+                            start_angle, sweep_angle, use_center),
+        0, paint, shader);
+    return Value{};
+  }
+  int style = PaintStyleOrdinal(paint);
+  bool fill = style != 1;
+  cx->DrawArcF(args[0].f, args[1].f, args[2].f, args[3].f, start_angle,
+               sweep_angle, use_center, fill, PaintStrokeWidth(paint),
+               PaintColor(paint), style, PaintStrokeCapOrdinal(paint));
   return Value{};
 }
 
@@ -3985,6 +4214,12 @@ void BindCanvasClass(VClass* k) {
                CanvasDrawRectObj);
   AddIntrinsic(k, "drawCircle",
                {"F", "F", "F", "Landroid/graphics/Paint;"}, "V", kAccPublic, CanvasDrawCircle);
+  AddIntrinsic(k, "drawArc",
+               {"Landroid/graphics/RectF;", "F", "F", "Z",
+                "Landroid/graphics/Paint;"}, "V", kAccPublic, CanvasDrawArcObj);
+  AddIntrinsic(k, "drawArc",
+               {"F", "F", "F", "F", "F", "F", "Z",
+                "Landroid/graphics/Paint;"}, "V", kAccPublic, CanvasDrawArc8);
   AddIntrinsic(k, "drawRoundRect",
                {"F", "F", "F", "F", "F", "F", "Landroid/graphics/Paint;"}, "V",
                kAccPublic, CanvasDrawRoundRect6);
@@ -4135,6 +4370,11 @@ void RegisterRenderPipeline(ClassLinker* linker) {
   AddIntrinsic(view, "endViewOverlayDraw",
                {"Landroid/graphics/Canvas;", "Z", "Z"}, "V", kAccPrivate,
                ViewEndViewOverlayDraw);
+  AddIntrinsic(view, "beginViewForegroundDraw", {"Landroid/graphics/Canvas;"},
+               "Z", kAccPrivate, ViewBeginViewForegroundDraw);
+  AddIntrinsic(view, "endViewForegroundDraw",
+               {"Landroid/graphics/Canvas;", "Z", "Z"}, "V", kAccPrivate,
+               ViewEndViewForegroundDraw);
   AddIntrinsic(view, "nativePushViewport",
                {"Landroid/graphics/Canvas;", "I", "I"}, "V", kAccPrivate,
                ViewPushViewport);
@@ -4409,6 +4649,34 @@ void DumpViewSubtree(VObject* v, int depth, int* budget) {
   }
 }
 
+void DumpTreeFullDiag(VObject* v, int depth, int* budget) {
+  if (v == nullptr || depth > 30 || *budget <= 0) return;
+  --*budget;
+  int32_t w = ViewI(v, "mRight") - ViewI(v, "mLeft");
+  int32_t h = ViewI(v, "mBottom") - ViewI(v, "mTop");
+  int32_t mw = ViewI(v, "mMeasuredWidth");
+  int32_t mh = ViewI(v, "mMeasuredHeight");
+  ChildLp lp = ReadChildLp(v);
+  VObject* lpo = reinterpret_cast<VObject*>(ViewRef(v, "mLayoutParams"));
+  const char* lpc = lpo != nullptr && lpo->klass != nullptr ? lpo->klass->descriptor.c_str() : "?";
+  int32_t grav = 0;
+  if (lpo != nullptr) {
+    if (VField* gf = FindInstanceField(lpo->klass, "gravity")) grav = GetIField(lpo, gf->offset);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmTree",
+                      "T%*s%s id=%d vis=%d b=%d,%d %dx%d m=%dx%d lp=%s %dx%d mg=%d,%d,%d,%d wt=%.2f grav=%d", depth * 2, "",
+                      v->klass != nullptr ? v->klass->descriptor.c_str() : "?",
+                      ViewI(v, "mID"), ViewI(v, "mVisibility"),
+                      ViewI(v, "mLeft"), ViewI(v, "mTop"), w, h, mw, mh,
+                      lpc, lp.width, lp.height, lp.ml, lp.mt, lp.mr, lp.mb,
+                      static_cast<double>(lp.weight), grav);
+  VArray* children = ViewChildren(v);
+  if (children == nullptr) return;
+  for (int32_t i = 0; i < children->length; i++) {
+    DumpTreeFullDiag(reinterpret_cast<VObject*>(GetArrRef(children, i)), depth + 1, budget);
+  }
+}
+
 void DumpGuestViewTreeForDiag(VObject* v, const char* tag, int32_t budget) {
   __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "diag tree %s budget=%d", tag, budget);
   int b = budget;
@@ -4504,6 +4772,12 @@ struct GuestDrawCaptureSite {
   int32_t origin_y = 0;
 };
 
+struct GuestForegroundCaptureSite {
+  VObject* view = nullptr;
+  int32_t origin_x = 0;
+  int32_t origin_y = 0;
+};
+
 // AOSP 显示列表（RenderNode / RecordingCanvas）语义的通用绘制路径：
 // 每个 View 的 onDraw / dispatchDraw 只在自身 invalidate、布局变化或新进入
 // 可视树时重新录制；未失效的子树复用上一次录制的命令流（view_draws /
@@ -4511,7 +4785,8 @@ struct GuestDrawCaptureSite {
 // 坐标系与 ViewGroup.drawChild 一致：child 原点 = 父原点 - 父滚动 + child.mLeft/mTop。
 void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
                            std::vector<GuestDrawCaptureSite>* sites,
-                           std::set<VObject*>* visible_views) {
+                           std::set<VObject*>* visible_views,
+                           std::vector<GuestForegroundCaptureSite>* foreground_sites) {
   if (view == nullptr || view->klass == nullptr) return;
   if (ViewI(view, "mVisibility") != 0) return;  // INVISIBLE / GONE 不绘制
   // 防御 mChildren 异常环（历史脏状态/复用池残留）：已访问视图不再递归，
@@ -4519,6 +4794,9 @@ void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
   if (!visible_views->insert(view).second) return;
   if (GuestViewOwnsCanvasDraw(view) || GuestViewOwnsCanvasDispatchDraw(view)) {
     sites->push_back(GuestDrawCaptureSite{view, ox, oy});
+  }
+  if (foreground_sites != nullptr && GuestViewHasForegroundDrawable(view)) {
+    foreground_sites->push_back(GuestForegroundCaptureSite{view, ox, oy});
   }
   VField* children_field = FindInstanceField(view->klass, "mChildren");
   if (children_field == nullptr) return;
@@ -4533,17 +4811,19 @@ void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
     VObject* child = reinterpret_cast<VObject*>(ref);
     const int32_t cx = ox - scroll_x + ViewI(child, "mLeft");
     const int32_t cy = oy - scroll_y + ViewI(child, "mTop");
-    CollectGuestDrawSites(child, cx, cy, sites, visible_views);
+    CollectGuestDrawSites(child, cx, cy, sites, visible_views, foreground_sites);
   }
 }
 
 bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
                         Canvas* canvas, bool force_all) {
   std::vector<GuestDrawCaptureSite> sites;
+  std::vector<GuestForegroundCaptureSite> foreground_sites;
   std::set<VObject*> visible_views;
   for (VObject* root : roots) {
     if (root != nullptr) {
-      CollectGuestDrawSites(root, 0, 0, &sites, &visible_views);
+      CollectGuestDrawSites(root, 0, 0, &sites, &visible_views,
+                            &foreground_sites);
     }
   }
   // 已不在可视树上的视图：丢弃陈旧录制（detach 的 View 不再持有显示列表）。
@@ -4555,6 +4835,14 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
        it != state.guest.render.view_overlay_draws.end();) {
     if (visible_views.count(it->first) == 0) it = state.guest.render.view_overlay_draws.erase(it);
     else ++it;
+  }
+  for (auto it = state.guest.render.view_foreground_draws.begin();
+       it != state.guest.render.view_foreground_draws.end();) {
+    if (visible_views.count(it->first) == 0) {
+      it = state.guest.render.view_foreground_draws.erase(it);
+    } else {
+      ++it;
+    }
   }
   // 脏表可能被其它 guest 线程的 invalidate()/invalidateDisplayList() 并发写入：
   // 锁内清理陈旧项并取走本帧要重录的脏标记（录制期间的新 invalidate 会重新
@@ -4614,6 +4902,40 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
     }
     captured_count++;
   }
+  // foreground 命中显示列表缓存：仅对没有 onDraw/dispatchDraw 捕获点的
+  // View 单独录制 onDrawForeground（有捕获点的 View 在 View.draw 内已调用）。
+  if (!foreground_sites.empty()) {
+    std::set<VObject*> drawn_sites;
+    for (const GuestDrawCaptureSite& site : sites) drawn_sites.insert(site.view);
+    for (const GuestForegroundCaptureSite& site : foreground_sites) {
+      if (drawn_sites.count(site.view) != 0) continue;
+      bool dirty = false;
+      {
+        std::lock_guard<std::mutex> lock(state.guest.render.draw_capture_mu);
+        const bool recorded =
+            state.guest.render.view_foreground_draws.count(site.view) != 0;
+        if (force_all || !recorded ||
+            state.guest.render.draw_capture_dirty.count(site.view) != 0) {
+          dirty = true;
+          state.guest.render.draw_capture_dirty.erase(site.view);
+        }
+      }
+      if (!dirty) continue;
+      const int32_t save = canvas->Save();
+      if (site.origin_x != 0 || site.origin_y != 0) {
+        canvas->Translate(site.origin_x, site.origin_y);
+      }
+      Value farg{};
+      farg.ref = cx;
+      const bool ok = CallVirtual(state, site.view, "onDrawForeground",
+                                  {"Landroid/graphics/Canvas;"}, "V", &farg, 1,
+                                  nullptr);
+      canvas->RestoreToCount(save);
+      if (!ok) {
+        if (state.pending_exception != nullptr) state.ClearException();
+      }
+    }
+  }
   const long long cap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - cap_t0)
                                .count();
@@ -4625,6 +4947,26 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
   return true;
 }
 
+}  // namespace
+
+namespace {
+// AOSP View.getRootView 语义：窗口实际根是 DecorView（ViewRootImpl 进行
+// measure/layout 的对象）。Activity.mContentView 可能只是 Decor 内部的
+// AppCompat subDecor，其 mParent 链上还有 content 容器与 Decor；只 layout
+// mContentView 会让 Decor/content 保持 0 尺寸，破坏 getRootView().getWidth()、
+// window token 等依赖根视图几何的通用语义。
+VObject* ResolveTraversalRoot(VObject* view) {
+  if (view == nullptr) return nullptr;
+  for (int depth = 0; depth < 64 && view != nullptr && view->klass != nullptr; ++depth) {
+    VField* pf = FindInstanceField(view->klass, "mParent");
+    if (pf == nullptr) break;
+    VObject* parent = reinterpret_cast<VObject*>(GetRefField(view, pf->offset));
+    if (parent == nullptr || parent->klass == nullptr) break;
+    if (FindInstanceField(parent->klass, "mLeft") == nullptr) break;
+    view = parent;
+  }
+  return view;
+}
 }  // namespace
 
 bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int32_t height,
@@ -4648,10 +4990,11 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
   auto trav_t1 = trav_t0;
   auto trav_t2 = trav_t0;
   if (do_layout && content_view != nullptr) {
+    VObject* layout_root = ResolveTraversalRoot(content_view);
     Value margs[2] = {};
     margs[0].i = MakeMeasureSpec(width, kExactly);
     margs[1].i = MakeMeasureSpec(height, kExactly);
-    if (!CallVirtual(state, content_view, "measure", {"I", "I"}, "V", margs, 2, nullptr)) {
+    if (!CallVirtual(state, layout_root, "measure", {"I", "I"}, "V", margs, 2, nullptr)) {
       LogTraversalFailure(state, "measure");
       state.ClearException();
       return false;
@@ -4660,13 +5003,26 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     Value largs[4] = {};
     largs[2].i = width;
     largs[3].i = height;
-    if (!CallVirtual(state, content_view, "layout", {"I", "I", "I", "I"}, "V", largs, 4, nullptr)) {
+    if (!CallVirtual(state, layout_root, "layout", {"I", "I", "I", "I"}, "V", largs, 4, nullptr)) {
       LogTraversalFailure(state, "layout");
       state.ClearException();
       return false;
     }
-    DispatchViewComputeScroll(state, content_view);
+    DispatchViewComputeScroll(state, layout_root);
     trav_t2 = std::chrono::steady_clock::now();
+#if defined(__ANDROID__)
+    {
+      char tv[PROP_VALUE_MAX] = {0};
+      if (__system_property_get("debug.nestvm.tree", tv) > 0 && tv[0] == '1') {
+        static std::atomic<int> tree_dumps{0};
+        if (tree_dumps.fetch_add(1) < 3) {
+          int budget = 3000;
+          __android_log_print(ANDROID_LOG_INFO, "NestVmTree", "dump %d", tree_dumps.load());
+          DumpTreeFullDiag(layout_root, 0, &budget);
+        }
+      }
+    }
+#endif
   }
   ResetViewDrawCaptures();
   Canvas canvas(width, height);

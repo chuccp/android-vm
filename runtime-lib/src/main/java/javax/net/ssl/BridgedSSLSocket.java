@@ -82,6 +82,10 @@ final class BridgedSSLSocket extends SSLSocket {
     // startHandshake/IO 时再连接宿主 TLS 栈。
     private boolean deferredConnect;
     private int deferredTimeoutMs = 15000;
+    // ALPN（JSSE 9+ / OkHttp Jdk9Platform 语义）：guest 在握手前通过
+    // SSLParameters.setApplicationProtocols 传入，宿主 TLS 栈协商并回传结果。
+    private String[] applicationProtocols = new String[0];
+    private String applicationProtocol;
 
     BridgedSSLSocket() {
         super();
@@ -96,7 +100,15 @@ final class BridgedSSLSocket extends SSLSocket {
         if (connected) throw new SocketException("already connected");
         deferredConnect = false;
         String target = host == null ? "localhost" : host;
-        String metadata = VmTls.open(target, port, connectTimeoutMs);
+        StringBuilder alpn = new StringBuilder();
+        if (applicationProtocols != null) {
+            for (String p : applicationProtocols) {
+                if (p == null || p.isEmpty()) continue;
+                if (alpn.length() > 0) alpn.append(',');
+                alpn.append(p);
+            }
+        }
+        String metadata = VmTls.open(target, port, connectTimeoutMs, alpn.toString());
         parseMetadata(metadata, target, port);
         this.connected = true;
     }
@@ -107,6 +119,20 @@ final class BridgedSSLSocket extends SSLSocket {
         this.peerAddress = address;
         this.host = address != null ? address.getHostAddress() : null;
         this.port = port;
+    }
+
+    /**
+     * createSocket(Socket, host, port, autoClose) 的延迟握手语义：OkHttp 会先
+     * 创建 SSLSocket，再调用 configureTlsExtensions 写入 ALPN，随后 startHandshake。
+     * 延迟到首次握手/IO 再发 OPEN，保证 ALPN 优先级进入宿主握手。
+     */
+    void prepareDeferredConnect(String host, int port, int timeoutMs, Socket raw,
+            boolean autoClose) {
+        this.deferredConnect = true;
+        this.deferredTimeoutMs = timeoutMs > 0 ? timeoutMs : 15000;
+        this.host = (host == null || host.isEmpty()) ? "localhost" : host;
+        this.port = port;
+        attachWrappedSocket(raw, autoClose);
     }
 
     void setDeferredHostname(String hostname) {
@@ -216,6 +242,9 @@ final class BridgedSSLSocket extends SSLSocket {
                 ? parsedChain : new Certificate[] {leaf};
         String protocol = first(lines, "protocol");
         String cipher = first(lines, "cipher");
+        String selectedAlpn = first(lines, "alpn");
+        this.applicationProtocol = (selectedAlpn == null || selectedAlpn.isEmpty())
+                ? null : selectedAlpn;
         this.session = new BridgedSSLSession(protocol, cipher, target, targetPort,
                 peerChain);
     }
@@ -338,7 +367,7 @@ final class BridgedSSLSocket extends SSLSocket {
     }
 
     private final class BridgedInputStream extends InputStream {
-        private static final int BUFFER_SIZE = 8192;
+        private static final int BUFFER_SIZE = 32768;
         private final byte[] buffer = new byte[BUFFER_SIZE];
         private int pos;
         private int limit;
@@ -687,6 +716,24 @@ final class BridgedSSLSocket extends SSLSocket {
     }
 
     @Override
+    public SSLParameters getSSLParameters() {
+        SSLParameters params = super.getSSLParameters();
+        if (applicationProtocols != null && applicationProtocols.length > 0) {
+            params.setApplicationProtocols(applicationProtocols);
+        }
+        return params;
+    }
+
+    @Override
+    public void setSSLParameters(SSLParameters params) {
+        super.setSSLParameters(params);
+        if (params != null) {
+            String[] app = params.getApplicationProtocols();
+            applicationProtocols = app == null ? new String[0] : app.clone();
+        }
+    }
+
+    @Override
     public SSLSession getSession() {
         if (session == null) {
             session = new BridgedSSLSession("TLSv1.2", "TLS_AES_128_GCM_SHA256", host, port,
@@ -760,12 +807,13 @@ final class BridgedSSLSocket extends SSLSocket {
 
     @Override
     public String getApplicationProtocol() {
-        return null;  // 宿主未启用 ALPN（HTTP/1.1 语义）
+        if (!connected) return "";
+        return applicationProtocol == null ? "" : applicationProtocol;
     }
 
     @Override
     public String getHandshakeApplicationProtocol() {
-        return null;
+        return connected ? getApplicationProtocol() : null;
     }
 
     static String[] defaultCipherSuites() {

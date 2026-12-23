@@ -177,10 +177,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         requestFinished = false;
 
         String method = getRequestMethod();
-        if (target.getProtocol().equals("http")) {
-            android.util.Log.i("NestVmHttp", "http " + method + " " + target
-                    + " doOutput=" + doOutput);
-        }
         boolean hasContentLength = firstHeaderValue("content-length") != null;
         boolean hasTransferEncoding = firstHeaderValue("transfer-encoding") != null;
         pendingHead = buildRequestHead(method, target, host);
@@ -265,19 +261,11 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             socketOut.write(head.toString().getBytes("ISO-8859-1"));
             if (body.length > 0) socketOut.write(body);
             socketOut.flush();
-            if (url.getProtocol().equals("http")) {
-                android.util.Log.i("NestVmHttp", "req " + url + " len=" + body.length
-                        + " body=[" + new String(body, "UTF-8") + "]");
-            }
             return;
         }
         if (out instanceof ChunkedOutputStream) {
             ChunkedOutputStream cos = (ChunkedOutputStream) out;
             cos.finish();
-            if (url.getProtocol().equals("http")) {
-                android.util.Log.i("NestVmHttp", "req " + url + " hdrs=" + requestHeaders
-                        + " body=[" + cos.dbg.toString("UTF-8") + "]");
-            }
         } else if (out != null) {
             out.flush();
         }
@@ -376,25 +364,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             } catch (IOException ignored) {
                 // 非合法 gzip 体保持原始字节。
             }
-        }
-        if (url.getProtocol().equals("http")) {
-            String preview = "";
-            if (bodyStream instanceof java.io.ByteArrayInputStream) {
-                java.io.ByteArrayInputStream bin = (java.io.ByteArrayInputStream) bodyStream;
-                byte[] all = new byte[bin.available()];
-                int got = bin.read(all, 0, all.length);
-                bin.reset();
-                try {
-                    preview = new String(all, 0, Math.min(Math.max(got, 0), 900), "UTF-8");
-                } catch (Throwable ignored) {
-                }
-            }
-            android.util.Log.i("NestVmHttp", "rsp " + url + " code=" + responseCode
-                    + " len=" + header("content-length") + " te=" + header("transfer-encoding")
-                    + " ce=" + header("content-encoding") + " am=" + header("x-am-code")
-                    + " signLen=" + (header("x-am-sign") == null ? -1 : header("x-am-sign").length())
-                    + " hdrs=" + responseHeaders
-                    + " body=[" + preview + "]");
         }
     }
 
@@ -548,12 +517,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                     "cannot write to a URLConnection if doOutput=false - call setDoOutput(true)");
         }
         if (!connected) connect();
-        if (deferredRequest && requestOut != null) {
-            StackTraceElement[] st = new Exception().getStackTrace();
-            for (int i = 0; i < Math.min(18, st.length); i++) {
-                android.util.Log.i("NestVmHttpStack", "out#" + i + " " + st[i]);
-            }
-        }
         return requestOut != null ? requestOut : socketOut;
     }
 
@@ -709,10 +672,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
 
         @Override
         public synchronized void write(byte[] b, int off, int len) {
-            int nz = 0;
-            for (int i = 0; i < len; i++) if (b[off + i] != 0) nz++;
-            android.util.Log.i("NestVmHttp", "baos.write len=" + len + " nz=" + nz
-                    + " first=" + (len > 0 ? (b[off] & 0xff) : -1));
             super.write(b, off, len);
         }
 
@@ -763,7 +722,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     private static final class ChunkedOutputStream extends OutputStream {
         private final OutputStream out;
         private boolean finished;
-        final java.io.ByteArrayOutputStream dbg = new java.io.ByteArrayOutputStream();
 
         ChunkedOutputStream(OutputStream out) {
             this.out = out;
@@ -787,7 +745,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
             if (finished) throw new IOException("stream closed");
-            dbg.write(b, off, len);
             writeChunk(b, off, len);
         }
 

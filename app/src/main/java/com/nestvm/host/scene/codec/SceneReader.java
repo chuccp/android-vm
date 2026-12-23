@@ -376,7 +376,9 @@ final class SceneReader {
                 }
                 node.typedProperties.put(key,
                         new SceneTypedProperty(key, type, payload));
-            } else if (key == SceneSemantics.PROPERTY_KEY_OVERLAY_DRAW) {
+            } else if (key == SceneSemantics.PROPERTY_KEY_OVERLAY_DRAW
+                    || key == SceneSemantics.PROPERTY_KEY_FOREGROUND_DRAW
+                    || key == SceneSemantics.PROPERTY_KEY_FOREGROUND_SPEC) {
                 if (type != SceneSemantics.PROPERTY_TYPE_RESOURCE_REF) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }

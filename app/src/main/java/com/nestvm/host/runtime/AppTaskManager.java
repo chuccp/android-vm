@@ -59,6 +59,12 @@ public final class AppTaskManager {
     public AppTask findOrCreate(ApkEntry entry) {
         String key = entry.apk.getAbsolutePath();
         AppTask task = tasks.get(key);
+        // 正在退出/已结束的任务不复用：guest 线程可能还没退干净，不能把它当后台会话恢复；
+        // 新建任务对象覆盖映射，旧任务的 finish 回调按对象身份不会影响新会话。
+        if (task != null && (task.state == TaskState.STOPPING
+                || task.state == TaskState.STOPPED || task.state == TaskState.FAILED)) {
+            task = null;
+        }
         if (task == null) {
             task = new AppTask(entry);
             tasks.put(key, task);

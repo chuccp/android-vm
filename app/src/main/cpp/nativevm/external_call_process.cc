@@ -1074,6 +1074,26 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(set_result(0));
   }
   if (name == "__stack_chk_fail") {
+    {
+      const uint64_t cpc = cpu.context().pc;
+      const uint64_t clr = cpu.ReadX(30);
+      const uint64_t cx29 = cpu.ReadX(29);
+      const uint64_t ctpidr = cpu.context().tpidr_el0;
+      uint64_t cguard = 0, csaved = 0, cslot2 = 0;
+      address_space_.ReadU64(ctpidr + 0x28, &cguard);
+      address_space_.ReadU64(cx29 - 8, &csaved);
+      address_space_.ReadU64(cx29 - 0x58, &cslot2);
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmCanary",
+                          "tid=%u pc=0x%llx[%s] lr=0x%llx[%s] x29=0x%llx tpidr=0x%llx guard=0x%llx saved=0x%llx slot58=0x%llx",
+                          static_cast<unsigned>(::gettid()),
+                          (unsigned long long)cpc,
+                          owner.FindModulePathAt(cpc).c_str(),
+                          (unsigned long long)clr,
+                          owner.FindModulePathAt(clr).c_str(),
+                          (unsigned long long)cx29, (unsigned long long)ctpidr,
+                          (unsigned long long)cguard, (unsigned long long)csaved,
+                          (unsigned long long)cslot2);
+    }
     // 诊断：区分「真实栈破坏」与「守卫值前后不一致」。
     // NDK/Bionic 代码的 canary 走 TPIDR_EL0+0x28（mrs + ldr），不是 __stack_chk_guard
     // 全局符号，所以两个来源都要打印：当前 TLS 守卫值、失败帧里保存的 canary 槽。

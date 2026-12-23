@@ -268,12 +268,14 @@ bool TlsBridgeAvailable() {
   return s.bridge_available;
 }
 
-int64_t TlsQueueOpen(const std::string& host, int port, int connect_timeout_ms) {
+int64_t TlsQueueOpen(const std::string& host, int port, int connect_timeout_ms,
+                     const std::string& alpn_protocols) {
   TlsRequest req;
   req.kind = kTlsOpOpen;
   req.host = host;
   req.port = port;
   req.timeout_ms = connect_timeout_ms;
+  req.data = alpn_protocols;
   return Enqueue(std::move(req));
 }
 
@@ -421,7 +423,9 @@ Value TlsNativeOpen(VMState& state, VObject* self, const Value* args, size_t n, 
   const std::string host = Mutf8Arg(args[0]);
   const int port = args[1].i;
   const int connect_timeout_ms = args[2].i;
-  TLS_LOG("guest open %s:%d timeout=%d", host.c_str(), port, connect_timeout_ms);
+  const std::string alpn = n >= 4 && args[3].ref != nullptr ? Mutf8Arg(args[3]) : std::string();
+  TLS_LOG("guest open %s:%d timeout=%d alpn=%s", host.c_str(), port, connect_timeout_ms,
+          alpn.c_str());
   if (!TlsBridgeAvailable()) {
     TLS_LOG("guest open %s:%d UNAVAILABLE (host bridge not started)", host.c_str(), port);
     state.ThrowNew("Ljava/io/IOException;",
@@ -429,7 +433,7 @@ Value TlsNativeOpen(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  const int64_t id = TlsQueueOpen(host, port, connect_timeout_ms);
+  const int64_t id = TlsQueueOpen(host, port, connect_timeout_ms, alpn);
   TlsReply reply;
   if (!AwaitOk(state, id, WaitBudget(connect_timeout_ms, 60000), &reply, ok)) {
     TLS_LOG("guest open %s:%d reply timeout", host.c_str(), port);

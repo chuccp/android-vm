@@ -132,6 +132,9 @@ void ThrowOOM(VMState& state, std::string_view msg);
 // 解释器 unwind 入口（core/interpreter.cc）调用；幂等。
 void UpgradeBareOomIfExhausted(VMState& state);
 
+// 类定义时按需绑定运行库热路径 intrinsic（CRC32/BigInteger/AES 等）。
+void BindRuntimeDexIntrinsicsForClass(VClass* klass);
+
 // guest 线程运行时复位（vm-crash 后 guest task 句柄失效，防再入踩悬挂指针；
 // state 非空时同清其残留活跃帧/异常——被终止 task 的帧是悬挂指针）。
 void GuestRuntimeReset(VMState* state = nullptr);

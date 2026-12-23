@@ -40,6 +40,7 @@ enum class DrawOp : uint8_t {
   // 位图引用绘制：像素数据提升到 SceneFrame 资源表（kImagePixels）去重，
   // 命令本身只携带 resource_id（i[6]），避免每帧/每条重放流重复搬运整张位图。
   kDrawImageResource = 19,
+  kDrawArc = 20,
 };
 
 struct DrawCommand {
@@ -314,6 +315,31 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[2] = fill ? 1 : 0;
     command.i[3] = static_cast<int32_t>(stroke * 4096.0f);
     command.i[4] = style;
+    command.color = argb;
+    stream_.push_back(command);
+  }
+
+  void OnDrawArc(float left, float top, float right, float bottom,
+                 float start_angle, float sweep_angle, bool use_center,
+                 bool fill, float stroke, uint32_t argb, int32_t style,
+                 int32_t cap) override {
+    DrawCommand command;
+    command.op = DrawOp::kDrawArc;
+    command.f[0] = left;
+    command.f[1] = top;
+    command.f[2] = right;
+    command.f[3] = bottom;
+    uint32_t start_bits = 0;
+    uint32_t sweep_bits = 0;
+    std::memcpy(&start_bits, &start_angle, sizeof(start_bits));
+    std::memcpy(&sweep_bits, &sweep_angle, sizeof(sweep_bits));
+    command.i[0] = static_cast<int32_t>(start_bits);
+    command.i[1] = static_cast<int32_t>(sweep_bits);
+    command.i[2] = use_center ? 1 : 0;
+    command.i[3] = fill ? 1 : 0;
+    command.i[4] = static_cast<int32_t>(stroke * 4096.0f);
+    command.i[5] = style;
+    command.i[6] = cap;
     command.color = argb;
     stream_.push_back(command);
   }

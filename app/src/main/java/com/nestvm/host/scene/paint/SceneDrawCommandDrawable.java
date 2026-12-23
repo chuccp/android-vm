@@ -44,6 +44,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_CLIP_PATH = 16;
     private static final int OP_FILL_RECT_GRADIENT = 17;
     private static final int OP_DRAW_IMAGE_RESOURCE = 19;
+    private static final int OP_DRAW_ARC = 20;
     private static final PorterDuff.Mode[] PORTER_MODES = PorterDuff.Mode.values();
 
 
@@ -241,6 +242,9 @@ public final class SceneDrawCommandDrawable extends Drawable {
                 case OP_DRAW_ROUND_RECT:
                     drawRoundRect(canvas, state, command);
                     break;
+                case OP_DRAW_ARC:
+                    drawArc(canvas, state, command);
+                    break;
                 default:
                     break;
             }
@@ -386,6 +390,23 @@ public final class SceneDrawCommandDrawable extends Drawable {
         float rx = command.i[0] / 4096f;
         float ry = command.i[1] / 4096f;
         canvas.drawRoundRect(rect, rx, ry, paint);
+        canvas.restore();
+    }
+
+    private void drawArc(Canvas canvas, State state, Command command) {
+        begin(canvas, state);
+        int style = command.i[5];
+        paint.setStyle(style == 1 ? Paint.Style.STROKE
+                : style == 2 ? Paint.Style.FILL_AND_STROKE : Paint.Style.FILL);
+        if (style != 0) paint.setStrokeWidth(command.i[4] / 4096f);
+        int cap = command.i[6];
+        paint.setStrokeCap(cap == 1 ? Paint.Cap.ROUND
+                : cap == 2 ? Paint.Cap.SQUARE : Paint.Cap.BUTT);
+        applyColor(command.color);
+        RectF oval = new RectF(command.f[0], command.f[1], command.f[2], command.f[3]);
+        float startAngle = Float.intBitsToFloat(command.i[0]);
+        float sweepAngle = Float.intBitsToFloat(command.i[1]);
+        canvas.drawArc(oval, startAngle, sweepAngle, command.i[2] != 0, paint);
         canvas.restore();
     }
 

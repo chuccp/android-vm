@@ -120,6 +120,9 @@ class Canvas {
                    int32_t style);
   void DrawRoundRectF(float l, float t, float r, float b, float rx, float ry, bool fill,
                       float stroke_w, uint32_t argb, int32_t style);
+  void DrawArcF(float l, float t, float r, float b, float start_angle,
+                float sweep_angle, bool use_center, bool fill, float stroke_w,
+                uint32_t argb, int32_t style, int32_t cap);
   // 位图块（src int[] ARGB 行优先）→ 目的矩形（最近邻；仅外置像素面）。
   void DrawBitmapBlock(const int32_t* src, int32_t sw, int32_t sh, int32_t sl, int32_t st,
                        int32_t sr, int32_t sb, float dl, float dt, float dr, float db,

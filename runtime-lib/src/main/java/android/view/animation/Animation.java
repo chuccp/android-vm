@@ -49,6 +49,7 @@ public abstract class Animation {
     private long mStartTime = -1L;
     private boolean mStarted;
     private boolean mEnded;
+    private boolean mViewStartDispatched;
     private int mLastRepeat = -1;
 
     public Animation() {
@@ -62,6 +63,7 @@ public abstract class Animation {
         mStartTime = -1L;
         mStarted = false;
         mEnded = false;
+        mViewStartDispatched = false;
         mLastRepeat = -1;
     }
 
@@ -211,6 +213,10 @@ public abstract class Animation {
             mChoreographer.postFrameCallback(mFrameCallback);
             return;
         }
+        if (!mViewStartDispatched) {
+            mViewStartDispatched = true;
+            mView.dispatchLegacyAnimationStart();
+        }
         long elapsed = now - mStartTime;
         long duration = Math.max(1L, mDuration);
         int repeat = (int) (elapsed / duration);
@@ -218,6 +224,8 @@ public abstract class Animation {
             applyToView(mView, mRepeatMode == REVERSE && (repeat & 1) == 1 ? 0f : 1f);
             mStarted = false;
             mEnded = true;
+            View view = mView;
+            if (view != null) view.dispatchLegacyAnimationEnd();
             if (mListener != null) mListener.onAnimationEnd(this);
             return;
         }

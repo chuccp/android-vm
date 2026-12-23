@@ -1059,7 +1059,21 @@ Value FileNativeSpace(VMState& state, VObject* self, const Value* args, size_t n
   Value r{};
   if (n < 2 || args[0].ref == nullptr) return r;
   struct statvfs vfs;
-  if (::statvfs(FileArg(args[0]).c_str(), &vfs) != 0) return r;
+  std::string path = FileArg(args[0]);
+  bool ok_stat = ::statvfs(path.c_str(), &vfs) == 0;
+  if (!ok_stat) {
+    // 虚拟外部存储目录可能尚未创建：回溯到最近存在的父目录查询容量，
+    // 与直装在目录存在时的容量语义一致，避免调用方误判 0 可用空间。
+    std::string probe = path;
+    while (!probe.empty()) {
+      size_t slash = probe.find_last_of('/');
+      if (slash == std::string::npos) break;
+      probe.resize(slash == 0 ? 1 : slash);
+      if (::statvfs(probe.c_str(), &vfs) == 0) { ok_stat = true; break; }
+      if (probe == "/") break;
+    }
+  }
+  if (!ok_stat) return r;
   uint64_t blocks = vfs.f_blocks;
   uint64_t bsize = vfs.f_frsize;
   switch (args[1].i) {
@@ -2070,6 +2084,35 @@ Value NetGetLocalHostName(VMState& state, VObject* self, const Value* args, size
   return r;
 }
 
+// 设备是否具备可路由的全局 IPv6 地址。Android 解析器在无 IPv6 连通性时
+// 会滤掉 AAAA（AI_ADDRCONFIG 口径）；缺这层过滤会让 guest 先连不可达 IPv6，
+// 出现 EHOSTUNREACH 重试/长时间卡在离线缓存。
+bool HostHasGlobalIPv6() {
+  struct ifaddrs* ifs = nullptr;
+  if (::getifaddrs(&ifs) != 0) return true;
+  bool has = false;
+  for (struct ifaddrs* it = ifs; it != nullptr; it = it->ifa_next) {
+    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET6) continue;
+    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(it->ifa_addr);
+    const in6_addr& a = sin6->sin6_addr;
+    const uint8_t b0 = a.s6_addr[0];
+    const uint8_t b1 = a.s6_addr[1];
+    if (b0 == 0xff) continue;                          // multicast ff00::/8
+    if (b0 == 0xfe && (b1 & 0xc0) == 0x80) continue;   // link-local fe80::/10
+    if (b0 == 0xfe && (b1 & 0xc0) == 0xc0) continue;   // site-local fec0::/10
+    if ((b0 & 0xfe) == 0xfc) continue;                 // ULA fc00::/7
+    bool all_zero = true;
+    for (int i = 0; i < 15; i++) {
+      if (a.s6_addr[i] != 0) { all_zero = false; break; }
+    }
+    if (all_zero && a.s6_addr[15] <= 1) continue;      // :: / ::1
+    has = true;
+    break;
+  }
+  if (ifs != nullptr) ::freeifaddrs(ifs);
+  return has;
+}
+
 Value NetLookupAllHostAddr(VMState& state, VObject* self, const Value* args, size_t n,
                            bool* ok) {
   (void)self;
@@ -2101,6 +2144,9 @@ Value NetLookupAllHostAddr(VMState& state, VObject* self, const Value* args, siz
   }
   std::vector<std::vector<uint8_t>> addrs;
   std::vector<int32_t> scopes;
+  const bool hasGlobalV6 = HostHasGlobalIPv6();
+  std::vector<std::vector<uint8_t>> v6Fallback;
+  std::vector<int32_t> v6FallbackScopes;
   for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
     if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(sockaddr_in)) {
       sockaddr_in sin{};
@@ -2115,13 +2161,20 @@ Value NetLookupAllHostAddr(VMState& state, VObject* self, const Value* args, siz
       if (IsV4MappedV6(sin6)) {  // 归一化 v4-mapped（与 socketAccept 同口径）
         addrs.emplace_back(p6 + 12, p6 + 16);
         scopes.push_back(0);
-      } else {
+      } else if (hasGlobalV6) {
         addrs.emplace_back(p6, p6 + 16);
         scopes.push_back(static_cast<int32_t>(sin6.sin6_scope_id));
+      } else {
+        v6Fallback.emplace_back(p6, p6 + 16);
+        v6FallbackScopes.push_back(static_cast<int32_t>(sin6.sin6_scope_id));
       }
     }
   }
   ::freeaddrinfo(res);
+  if (addrs.empty() && !v6Fallback.empty()) {
+    addrs.swap(v6Fallback);
+    scopes.swap(v6FallbackScopes);
+  }
   if (addrs.empty()) {
     state.ThrowNew("Ljava/net/UnknownHostException;", host);
     *ok = false;

@@ -6,12 +6,32 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "nativevm/vm_address_space.h"
 #include "nativevm/native_types.h"
 
 namespace nestvm::nativevm {
+
+// 透明哈希：允许用 std::string_view 直接查 std::string 键，无需在重定位
+// 热路径上为每个符号名构造临时 std::string。
+struct TransparentStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view value) const noexcept {
+    return std::hash<std::string_view>{}(value);
+  }
+  size_t operator()(const std::string& value) const noexcept {
+    return std::hash<std::string_view>{}(value);
+  }
+  size_t operator()(const char* value) const noexcept {
+    return std::hash<std::string_view>{}(value);
+  }
+};
+using GuestSymbolMap = std::unordered_map<std::string, GuestSymbol,
+                                         TransparentStringHash,
+                                         std::equal_to<>>;
 
 struct GuestProgramHeader {
   uint32_t type = 0;
@@ -46,6 +66,11 @@ class ElfImage {
  public:
   using TlsOffsetAllocator =
       std::function<uint64_t(uint64_t size, uint64_t alignment)>;
+  // 外部符号解析回调：按 ELF 符号名（可能带 @/@@ 版本后缀）查询地址与
+  // STT_GNU_IFUNC 标记。避免 NativeRuntime 每次 load 都复制全量符号表。
+  using ExternalSymbolResolver =
+      std::function<bool(std::string_view name, uint64_t* address,
+                         bool* is_ifunc)>;
 
   static std::unique_ptr<ElfImage> Load(
       GuestAddressSpace& address_space,
@@ -55,6 +80,16 @@ class ElfImage {
       uint32_t generation,
       std::string* error,
       const std::set<std::string>& external_ifunc_symbols = {},
+      TlsOffsetAllocator tls_offset_allocator = {},
+      bool allow_unresolved_symbols = false);
+
+  static std::unique_ptr<ElfImage> LoadWithResolver(
+      GuestAddressSpace& address_space,
+      const std::vector<uint8_t>& bytes,
+      const std::string& guest_path,
+      ExternalSymbolResolver resolver,
+      uint32_t generation,
+      std::string* error,
       TlsOffsetAllocator tls_offset_allocator = {},
       bool allow_unresolved_symbols = false);
 
@@ -69,7 +104,7 @@ class ElfImage {
 
   bool has_symbol(const std::string& name) const;
   GuestSymbol FindSymbol(const std::string& name) const;
-  const std::map<std::string, GuestSymbol, std::less<>>& symbols() const { return symbols_; }
+  const GuestSymbolMap& symbols() const { return symbols_; }
 
   const std::string& guest_path() const { return guest_path_; }
   const std::string& soname() const { return soname_; }
@@ -87,9 +122,7 @@ class ElfImage {
   const std::vector<GuestIfuncRelocation>& ifunc_relocations() const {
     return ifunc_relocations_;
   }
-  const std::map<std::string, std::string>& versioned_symbols() const {
-    return versioned_symbols_;
-  }
+  const std::map<std::string, std::string>& versioned_symbols() const;
   uintptr_t base() const { return base_; }
   uintptr_t load_bias() const { return load_bias_; }
   size_t mapped_size() const { return mapped_size_; }
@@ -117,8 +150,12 @@ class ElfImage {
   uint64_t tls_offset_ = 0;
   std::vector<GuestProgramHeader> program_headers_;
   std::vector<GuestIfuncRelocation> ifunc_relocations_;
-  std::map<std::string, std::string> versioned_symbols_;
-  std::map<std::string, GuestSymbol, std::less<>> symbols_;
+  // versioned_symbols_ 仅在诊断/测试读取时按紧凑 blob 懒解析，避免每个动态
+  // 库加载时都构建一棵 std::map<string,string>。
+  mutable std::map<std::string, std::string> versioned_symbols_;
+  mutable bool versioned_symbols_ready_ = false;
+  std::string versioned_symbols_blob_;
+  GuestSymbolMap symbols_;
   uintptr_t base_ = 0;
   uintptr_t load_bias_ = 0;
   size_t mapped_size_ = 0;

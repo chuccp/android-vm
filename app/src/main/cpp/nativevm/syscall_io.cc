@@ -1358,7 +1358,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
           has_virtual = !f->second.virtual_data.empty();
         }
       }
-      __android_log_print(ANDROID_LOG_ERROR, "NestVmMapDiag",
+      NESTVM_VERBOSE_LOGI("NestVmMapDiag",
                           "fd=%llu host_fd=%d path=%s virtual=%d len=%llu prot=%d flags=0x%x off=%llu",
                           (unsigned long long)arguments[4], hfd, p.c_str(),
                           has_virtual ? 1 : 0,

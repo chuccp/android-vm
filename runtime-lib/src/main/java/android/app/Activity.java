@@ -315,6 +315,16 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         return 1;
     }
 
+    /** AOSP Activity.isInMultiWindowMode：VM 会话窗口始终全屏，非多窗口。 */
+    public boolean isInMultiWindowMode() {
+        return false;
+    }
+
+    /** AOSP Activity.isInPictureInPictureMode：VM 无 PiP。 */
+    public boolean isInPictureInPictureMode() {
+        return false;
+    }
+
     public boolean isDestroyed() {
         return false;
     }

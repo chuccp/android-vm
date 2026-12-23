@@ -49,17 +49,12 @@ public class BridgedSSLSocketFactory extends SSLSocketFactory {
     public Socket createSocket(Socket s, String host, int port, boolean autoClose)
             throws IOException {
         BridgedSSLSocket socket = new BridgedSSLSocket();
-        try {
-            socket.connectTls(host, port, 0);
-        } catch (IOException e) {
-            if (autoClose) closeQuietly(s);
-            throw e;
-        }
-        // 原始 guest 明文连接不承载 TLS 字节流（宿主已对目标 host:port 新建
+        // 原始 guest 明文连接不承载 TLS 字节流（宿主对目标 host:port 新建
         // TLS），但必须保持打开：OkHttp RealConnection.isHealthy() 读取
-        // rawSocket.isClosed 判定健康度，提前关闭会让新连接被丢弃并逐个重试
-        // 后续路由。autoClose 语义延后到 SSLSocket.close()。
-        socket.attachWrappedSocket(s, autoClose);
+        // rawSocket.isClosed 判定健康度。autoClose 语义延后到 SSLSocket.close()。
+        // 延迟到 startHandshake/IO 再 OPEN，让 configureTlsExtensions 写入的
+        // ALPN 协议列表参与真实握手。
+        socket.prepareDeferredConnect(host, port, 0, s, autoClose);
         return socket;
     }
 

@@ -55,6 +55,7 @@ import javax.net.ssl.SSLSocketFactory;
  */
 public final class TlsBridge {
     private static final String TAG = "NestVmTls";
+    private static final boolean DEBUG_IO = Log.isLoggable(TAG, Log.DEBUG);
 
     // 与 core/tls_bridge.h 对齐
     private static final int OP_OPEN = 1;
@@ -74,8 +75,8 @@ public final class TlsBridge {
     private static final int MAX_REPLY_BYTES = 64 * 1024;
 
     // 桥接层连接上限与空闲回收（见 reapLoop 注释）。
-    private static final int MAX_LIVE_CONNS = 48;
-    private static final long IDLE_REAP_NANOS = 15L * 1000 * 1000 * 1000;
+    private static final int MAX_LIVE_CONNS = 128;
+    private static final long IDLE_REAP_NANOS = 60L * 1000 * 1000 * 1000;
     private static final long REAP_INTERVAL_MS = 2000L;
 
     private static final Object START_LOCK = new Object();
@@ -222,7 +223,8 @@ public final class TlsBridge {
                 final String target = host;
                 final int targetPort = port;
                 final int connectTimeout = timeoutMs;
-                IO_POOL.execute(() -> doOpen(id, target, targetPort, connectTimeout));
+                final String alpn = new String(data, StandardCharsets.UTF_8);
+                IO_POOL.execute(() -> doOpen(id, target, targetPort, connectTimeout, alpn));
                 break;
             }
             case OP_WRITE: {
@@ -290,7 +292,8 @@ public final class TlsBridge {
         }
     }
 
-    private static void doOpen(long id, String host, int port, int connectTimeoutMs) {
+    private static void doOpen(long id, String host, int port, int connectTimeoutMs,
+            String alpnProtocols) {
         SSLSocket socket = null;
         Socket raw = null;
         try {
@@ -308,6 +311,12 @@ public final class TlsBridge {
             // 宿主栈做真证书链 + HTTPS 主机名校验（与平台 HTTPS 客户端同口径）
             SSLParameters parameters = socket.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            // 按 guest 请求的协议优先级向服务端做 ALPN 协商（h2 可多路复用同一
+            // TLS 连接；未设置时与服务端默认回落 http/1.1 一致）。
+            String[] alpn = parseAlpnProtocols(alpnProtocols);
+            if (alpn.length > 0) {
+                parameters.setApplicationProtocols(alpn);
+            }
             socket.setSSLParameters(parameters);
             socket.setSoTimeout(0);
             socket.startHandshake();
@@ -428,11 +437,29 @@ public final class TlsBridge {
     }
 
     /** 宿主握手结果 -> guest 会话/证书身份投影（行编码）。 */
+    private static String[] parseAlpnProtocols(String csv) {
+        if (csv == null || csv.isEmpty()) return new String[0];
+        String[] raw = csv.split(",");
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        for (String item : raw) {
+            if (item == null) continue;
+            String p = item.trim();
+            if (p.isEmpty() || p.getBytes(StandardCharsets.US_ASCII).length > 255) continue;
+            if (!out.contains(p)) out.add(p);
+        }
+        return out.toArray(new String[0]);
+    }
+
     private static String describeSession(Conn conn) {
         StringBuilder out = new StringBuilder();
         SSLSession session = conn.session;
         appendLine(out, "protocol", session.getProtocol());
         appendLine(out, "cipher", session.getCipherSuite());
+        try {
+            String alpn = conn.socket.getApplicationProtocol();
+            if (alpn != null && !alpn.isEmpty()) appendLine(out, "alpn", alpn);
+        } catch (Throwable ignored) {
+        }
         try {
             if (conn.socket.getInetAddress() != null) {
                 appendLine(out, "addr", conn.socket.getInetAddress().getHostAddress());
@@ -666,7 +693,7 @@ public final class TlsBridge {
         }
 
         void write(byte[] data) throws IOException {
-            if (data != null && data.length > 0) {
+            if (DEBUG_IO && data != null && data.length > 0) {
                 int n = Math.min(data.length, 512);
                 String head = new String(data, 0, n, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
@@ -686,7 +713,31 @@ public final class TlsBridge {
             int n = input.read(buffer);
             if (n < 0) return null;
             if (n == 0) return new byte[0];
-            if (n >= 5 && buffer[0] == 'H' && buffer[1] == 'T' && buffer[2] == 'T' && buffer[3] == 'P') {
+            // 合并宿主 TLS 栈已解出的相邻小片（HTTP chunk 头/CRLF 与同一批到达
+            // 的数据），减少一次 guest-native 往返与跨线程唤醒。
+            for (int guard = 0; guard < 8 && n < size; guard++) {
+                int avail;
+                try {
+                    avail = input.available();
+                } catch (Throwable t) {
+                    break;
+                }
+                if (avail <= 0) break;
+                int cap = Math.min(size - n, avail);
+                if (cap <= 0) break;
+                int prevTimeout = socket.getSoTimeout();
+                try {
+                    socket.setSoTimeout(1);
+                    int more = input.read(buffer, n, cap);
+                    if (more <= 0) break;
+                    n += more;
+                } catch (java.net.SocketTimeoutException e) {
+                    break;
+                } finally {
+                    try { socket.setSoTimeout(prevTimeout); } catch (Throwable ignored) {}
+                }
+            }
+            if (DEBUG_IO && n >= 5 && buffer[0] == 'H' && buffer[1] == 'T' && buffer[2] == 'T' && buffer[3] == 'P') {
                 int lim = Math.min(n, 512);
                 String head = new String(buffer, 0, lim, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
