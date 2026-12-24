@@ -1,10 +1,18 @@
 package java.util.concurrent;
 
 public final class Executors {
+    private static final java.util.concurrent.atomic.AtomicInteger POOL_NUMBER =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+    private static final java.util.concurrent.atomic.AtomicInteger THREAD_NUMBER =
+            new java.util.concurrent.atomic.AtomicInteger(1);
     private static final ThreadFactory DEFAULT_FACTORY = new ThreadFactory() {
         @Override
         public Thread newThread(Runnable task) {
-            Thread thread = new Thread(task);
+            Thread thread = new Thread(
+                    task,
+                    "pool-" + POOL_NUMBER.getAndIncrement()
+                            + "-thread-" + THREAD_NUMBER.getAndIncrement());
+            // VM 会话切换依赖 daemon 线程不阻塞退出；其余命名/优先级对齐 Android。
             thread.setDaemon(true);
             return thread;
         }

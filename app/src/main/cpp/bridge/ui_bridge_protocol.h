@@ -297,9 +297,19 @@ class ViewSnapshotBuilder {
     // 属性按键稳定排序：FindProp 在快照/scene 构建的热路径上按 key 二分
     // 查找（每节点 30~60 个属性、每帧十余次查询），取代线性扫描；stable
     // 保证同 key 重复项的相对次序与插入序一致（FindProp 仍取首个）。
+    // 原地稳定插入排序：节点属性通常 20~60 项且近乎有序，避免每帧每节点
+    // 为 stable_sort 分配临时缓冲（每帧数百次堆分配）。
     for (ViewNode& node : nodes) {
-      std::stable_sort(node.props.begin(), node.props.end(),
-                       [](const Prop& a, const Prop& b) { return a.key < b.key; });
+      auto& props = node.props;
+      for (size_t i = 1; i < props.size(); ++i) {
+        Prop item = std::move(props[i]);
+        size_t j = i;
+        while (j > 0 && props[j - 1].key > item.key) {
+          props[j] = std::move(props[j - 1]);
+          --j;
+        }
+        props[j] = std::move(item);
+      }
     }
     snapshot.nodes_ = std::move(nodes);
     snapshot.windows_ = std::move(windows);

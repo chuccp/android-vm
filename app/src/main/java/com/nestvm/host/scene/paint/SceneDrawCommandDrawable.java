@@ -1,6 +1,7 @@
 package com.nestvm.host.scene.paint;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -45,28 +46,58 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_FILL_RECT_GRADIENT = 17;
     private static final int OP_DRAW_IMAGE_RESOURCE = 19;
     private static final int OP_DRAW_ARC = 20;
+    private static final int OP_DRAW_PATH = 21;
+    private static final int OP_DRAW_PATH_SHADER = 22;
     private static final PorterDuff.Mode[] PORTER_MODES = PorterDuff.Mode.values();
-
+    private static final Paint.Align[] ALIGNS = Paint.Align.values();
+    private static final PorterDuffXfermode[] XFERMODES = new PorterDuffXfermode[PORTER_MODES.length];
+    static {
+        for (int i = 0; i < PORTER_MODES.length; i++) {
+            XFERMODES[i] = new PorterDuffXfermode(PORTER_MODES[i]);
+        }
+    }
 
     private final List<Command> commands;
+    private final IntFunction<Bitmap> bitmapLookup;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int alpha = 255;
     private ColorFilter colorFilter;
+    // 绘制期复用状态栈/临时矩形：避免每帧每个 drawable 反复分配 State/ArrayList/RectF。
+    private final List<State> stateStack = new ArrayList<>();
+    private final List<State> statePool = new ArrayList<>();
+    private final RectF layerBounds = new RectF();
 
-    private SceneDrawCommandDrawable(List<Command> commands) {
+    private SceneDrawCommandDrawable(List<Command> commands,
+                                     IntFunction<Bitmap> bitmapLookup) {
         this.commands = commands;
+        this.bitmapLookup = bitmapLookup;
         paint.setFilterBitmap(true);
     }
 
     public static SceneDrawCommandDrawable decode(byte[] encoded) {
-        return decode(encoded, null);
+        return decode(encoded, null, null);
     }
 
     public static SceneDrawCommandDrawable decode(byte[] encoded,
                                                   IntFunction<SceneResource> resourceLookup) {
-        if (encoded == null || encoded.length < 4) return null;
+        return decode(encoded, resourceLookup, null);
+    }
+
+    public static SceneDrawCommandDrawable decode(
+            byte[] encoded, IntFunction<SceneResource> resourceLookup,
+            IntFunction<Bitmap> bitmapLookup) {
+        return decode(encoded, 0, encoded == null ? 0 : encoded.length,
+                resourceLookup, bitmapLookup);
+    }
+
+    public static SceneDrawCommandDrawable decode(
+            byte[] encoded, int offset, int length,
+            IntFunction<SceneResource> resourceLookup,
+            IntFunction<Bitmap> bitmapLookup) {
+        if (encoded == null || length < 4) return null;
         try {
-            ByteBuffer in = ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer in = ByteBuffer.wrap(encoded, offset, length).slice()
+                    .order(ByteOrder.LITTLE_ENDIAN);
             List<Command> commands = new ArrayList<>();
             while (in.remaining() >= 56) {
                 Command command = new Command();
@@ -100,7 +131,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     long ignored = Integer.toUnsignedLong(in.getInt());
                     if (ignored > in.remaining()) return null;
                     in.position(in.position() + (int) ignored);
-                    if (resourceLookup != null) {
+                    if (bitmapLookup == null && resourceLookup != null) {
                         command.bitmap = SceneCanvasRenderer.decodeBitmap(
                                 resourceLookup.apply(command.i[6]));
                     }
@@ -129,7 +160,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
                         command.gradientPositions[i] =
                                 Float.intBitsToFloat(words[10 + stopCount + i]);
                     }
-                } else if (command.op == OP_CLIP_PATH) {
+                } else if (command.op == OP_CLIP_PATH || command.op == OP_DRAW_PATH) {
                     long count = Integer.toUnsignedLong(in.getInt());
                     if (count <= 0 || count > 8_000_000L
                             || in.remaining() < count * 4L) {
@@ -139,15 +170,36 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     for (int i = 0; i < command.pathCommands.length; i++) {
                         command.pathCommands[i] = Float.intBitsToFloat(in.getInt());
                     }
+                } else if (command.op == OP_DRAW_PATH_SHADER) {
+                    long count = Integer.toUnsignedLong(in.getInt());
+                    int pathCount = command.i[7];
+                    if (pathCount <= 0 || count != (long) pathCount + 6L
+                            || in.remaining() < count * 4L) {
+                        return null;
+                    }
+                    float[] words = new float[(int) count];
+                    for (int i = 0; i < words.length; i++) {
+                        words[i] = Float.intBitsToFloat(in.getInt());
+                    }
+                    command.pathCommands = new float[pathCount];
+                    System.arraycopy(words, 0, command.pathCommands, 0, pathCount);
+                    command.shaderMatrix = new float[6];
+                    System.arraycopy(words, pathCount, command.shaderMatrix, 0, 6);
+                    if (bitmapLookup == null && resourceLookup != null) {
+                        command.bitmap = SceneCanvasRenderer.decodeBitmap(
+                                resourceLookup.apply(command.i[6]));
+                    }
                 } else {
                     long ignored = Integer.toUnsignedLong(in.getInt());
                     if (ignored > in.remaining()) return null;
                     in.position(in.position() + (int) ignored);
                 }
+                command.pathFillType = command.op == OP_CLIP_PATH
+                        ? command.i[0] : command.i[5];
                 commands.add(command);
             }
             if (in.hasRemaining() || commands.isEmpty()) return null;
-            return new SceneDrawCommandDrawable(commands);
+            return new SceneDrawCommandDrawable(commands, bitmapLookup);
         } catch (Throwable t) {
             return null;
         }
@@ -175,26 +227,47 @@ public final class SceneDrawCommandDrawable extends Drawable {
         return "n=" + commands.size() + " hist=" + hist + " sample=" + sample;
     }
 
+    private State acquireState() {
+        if (!statePool.isEmpty()) {
+            State value = statePool.remove(statePool.size() - 1);
+            value.reset();
+            return value;
+        }
+        return new State();
+    }
+
+    private void releaseState(State value) {
+        if (statePool.size() < 256) statePool.add(value);
+    }
+
     @Override
     public void draw(Canvas canvas) {
         if (commands.isEmpty() || getBounds().isEmpty()) return;
         int base = canvas.save();
-        State state = new State();
-        List<State> stack = new ArrayList<>();
+        State state = acquireState();
+        final List<State> stack = stateStack;
+        stack.clear();
         for (Command command : commands) {
             switch (command.op) {
                 case OP_SAVE:
-                case OP_SAVE_LAYER_ALPHA:
-                    stack.add(state.copy());
+                case OP_SAVE_LAYER_ALPHA: {
+                    State saved = acquireState();
+                    saved.copyFrom(state);
+                    stack.add(saved);
                     if (command.op == OP_SAVE_LAYER_ALPHA) {
                         state.layerAlpha = Math.max(0, Math.min(255, command.i[0]));
                     }
                     break;
+                }
                 case OP_RESTORE:
-                    if (!stack.isEmpty()) state = stack.remove(stack.size() - 1);
+                    if (!stack.isEmpty()) {
+                        releaseState(state);
+                        state = stack.remove(stack.size() - 1);
+                    }
                     break;
                 case OP_RESTORE_TO_COUNT:
                     while (stack.size() > Math.max(0, command.i[0])) {
+                        releaseState(state);
                         state = stack.remove(stack.size() - 1);
                     }
                     break;
@@ -210,15 +283,19 @@ public final class SceneDrawCommandDrawable extends Drawable {
                 case OP_CLIP_RECT: {
                     // clipRect 在命令发生时按当前矩阵映射到节点局部（设备）坐标，
                     // 后续 concat 缩放不会再缩小剪裁区。
-                    RectF clip = new RectF(command.f[0], command.f[1],
-                            command.f[2], command.f[3]);
+                    RectF clip = state.clipTmp;
+                    clip.set(command.f[0], command.f[1], command.f[2], command.f[3]);
                     state.matrix.mapRect(clip);
-                    if (state.clip == null) state.clip = clip;
-                    else if (!state.clip.intersect(clip)) state.clip.setEmpty();
+                    if (state.clip == null) {
+                        state.ownClip.set(clip);
+                        state.clip = state.ownClip;
+                    } else if (!state.clip.intersect(clip)) {
+                        state.clip.setEmpty();
+                    }
                     break;
                 }
                 case OP_CLIP_PATH:
-                    state.clipPath = path(command.pathCommands, command.i[0]);
+                    state.clipPath = command.path();
                     break;
                 case OP_FILL_RECT:
                     drawRect(canvas, state, command);
@@ -245,11 +322,20 @@ public final class SceneDrawCommandDrawable extends Drawable {
                 case OP_DRAW_ARC:
                     drawArc(canvas, state, command);
                     break;
+                case OP_DRAW_PATH:
+                    drawPath(canvas, state, command);
+                    break;
+                case OP_DRAW_PATH_SHADER:
+                    drawPathShader(canvas, state, command);
+                    break;
                 default:
                     break;
             }
         }
         canvas.restoreToCount(base);
+        releaseState(state);
+        for (int i = stack.size() - 1; i >= 0; i--) releaseState(stack.get(i));
+        stack.clear();
     }
 
     private void drawRect(Canvas canvas, State state, Command command) {
@@ -266,28 +352,10 @@ public final class SceneDrawCommandDrawable extends Drawable {
         int gradientType = command.i[0];
         int tileMode = command.i[1];
         int blendMode = command.i[2];
-        Shader.TileMode tile = tileMode == 1 ? Shader.TileMode.REPEAT
-                : tileMode == 2 ? Shader.TileMode.MIRROR : Shader.TileMode.CLAMP;
-        Shader shader = null;
-        if (gradientType == 1) {
-            shader = new LinearGradient(command.shaderParams[0], command.shaderParams[1],
-                    command.shaderParams[2], command.shaderParams[3],
-                    command.gradientColors, command.gradientPositions, tile);
-        } else if (gradientType == 2) {
-            shader = new RadialGradient(command.shaderParams[0], command.shaderParams[1],
-                    command.shaderParams[2], command.gradientColors,
-                    command.gradientPositions, tile);
-        }
+        Shader shader = command.gradientShader(gradientType, tileMode);
         if (shader == null) return;
         if (command.i[4] != 0 && command.shaderMatrix != null) {
-            float[] v = command.shaderMatrix;
-            Matrix local = new Matrix();
-            local.setValues(new float[] {
-                    v[0], v[2], v[4],
-                    v[1], v[3], v[5],
-                    0f, 0f, 1f
-            });
-            shader.setLocalMatrix(local);
+            shader.setLocalMatrix(command.shaderLocalMatrix());
         }
         begin(canvas, state);
         paint.setStyle(Paint.Style.FILL);
@@ -295,8 +363,8 @@ public final class SceneDrawCommandDrawable extends Drawable {
         paint.setColorFilter(colorFilter);
         paint.setColor(Color.BLACK);
         paint.setShader(shader);
-        paint.setXfermode(blendMode >= 0 && blendMode < PORTER_MODES.length
-                ? new PorterDuffXfermode(PORTER_MODES[blendMode]) : null);
+        paint.setXfermode(blendMode >= 0 && blendMode < XFERMODES.length
+                ? XFERMODES[blendMode] : null);
         canvas.drawRect(command.f[0], command.f[1], command.f[2], command.f[3], paint);
         paint.setShader(null);
         paint.setXfermode(null);
@@ -336,24 +404,27 @@ public final class SceneDrawCommandDrawable extends Drawable {
         begin(canvas, state);
         paint.setStyle(Paint.Style.FILL);
         paint.setTextSize(command.f[0]);
-        Paint.Align[] aligns = Paint.Align.values();
-        paint.setTextAlign(aligns[Math.max(0,
-                Math.min(command.i[2], aligns.length - 1))]);
+        paint.setTextAlign(ALIGNS[Math.max(0,
+                Math.min(command.i[2], ALIGNS.length - 1))]);
         paint.setLetterSpacing(command.i[3] / 4096f);
         applyColor(command.color);
         canvas.drawText(command.text, command.i[0], command.i[1], paint);
         canvas.restore();
     }
 
+    private Bitmap bitmapFor(Command command) {
+        return bitmapLookup != null ? bitmapLookup.apply(command.i[6]) : command.bitmap;
+    }
+
     private void drawBitmap(Canvas canvas, State state, Command command) {
-        if (command.bitmap == null) return;
+        Bitmap bitmap = command.op == OP_DRAW_IMAGE_RESOURCE
+                ? bitmapFor(command) : command.bitmap;
+        if (bitmap == null) return;
         begin(canvas, state);
         paint.setStyle(Paint.Style.FILL);
         paint.setAlpha(alpha);
         paint.setColorFilter(colorFilter);
-        Rect src = new Rect(command.i[2], command.i[3], command.i[4], command.i[5]);
-        RectF dst = new RectF(command.f[0], command.f[1], command.f[2], command.f[3]);
-        canvas.drawBitmap(command.bitmap, src, dst, paint);
+        canvas.drawBitmap(bitmap, command.srcRect(), command.dstRect(), paint);
         canvas.restore();
     }
 
@@ -386,7 +457,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
                 : style == 2 ? Paint.Style.FILL_AND_STROKE : Paint.Style.FILL);
         if (style != 0) paint.setStrokeWidth(command.i[3] / 4096f);
         applyColor(command.color);
-        RectF rect = new RectF(command.f[0], command.f[1], command.f[2], command.f[3]);
+        RectF rect = command.rectF();
         float rx = command.i[0] / 4096f;
         float ry = command.i[1] / 4096f;
         canvas.drawRoundRect(rect, rx, ry, paint);
@@ -403,16 +474,68 @@ public final class SceneDrawCommandDrawable extends Drawable {
         paint.setStrokeCap(cap == 1 ? Paint.Cap.ROUND
                 : cap == 2 ? Paint.Cap.SQUARE : Paint.Cap.BUTT);
         applyColor(command.color);
-        RectF oval = new RectF(command.f[0], command.f[1], command.f[2], command.f[3]);
+        RectF oval = command.rectF();
         float startAngle = Float.intBitsToFloat(command.i[0]);
         float sweepAngle = Float.intBitsToFloat(command.i[1]);
         canvas.drawArc(oval, startAngle, sweepAngle, command.i[2] != 0, paint);
         canvas.restore();
     }
 
+    /** AOSP Canvas.drawPath(Path, paint)：矢量路径由宿主 Canvas 直接描绘。 */
+    private void drawPath(Canvas canvas, State state, Command command) {
+        Path shape = command.path();
+        if (shape == null) return;
+        begin(canvas, state);
+        int style = command.i[0];
+        paint.setStyle(style == 1 ? Paint.Style.STROKE
+                : style == 2 ? Paint.Style.FILL_AND_STROKE : Paint.Style.FILL);
+        if (style != 0) paint.setStrokeWidth(command.i[1] / 4096f);
+        paint.setStrokeCap(command.i[2] == 1 ? Paint.Cap.ROUND
+                : command.i[2] == 2 ? Paint.Cap.SQUARE : Paint.Cap.BUTT);
+        paint.setStrokeJoin(command.i[3] == 1 ? Paint.Join.ROUND
+                : command.i[3] == 2 ? Paint.Join.BEVEL : Paint.Join.MITER);
+        paint.setAntiAlias(command.i[4] != 0);
+        applyColor(command.color);
+        canvas.drawPath(shape, paint);
+        canvas.restore();
+    }
+
+    /** AOSP Canvas.drawPath(Path, paint) + Paint BitmapShader（圆角图片）。 */
+    private void drawPathShader(Canvas canvas, State state, Command command) {
+        Path shape = command.path();
+        Bitmap bitmap = bitmapFor(command);
+        if (shape == null || bitmap == null || command.shaderMatrix == null) {
+            return;
+        }
+        begin(canvas, state);
+        int style = command.i[0];
+        paint.setStyle(style == 1 ? Paint.Style.STROKE
+                : style == 2 ? Paint.Style.FILL_AND_STROKE : Paint.Style.FILL);
+        if (style != 0) paint.setStrokeWidth(command.i[1] / 4096f);
+        paint.setStrokeCap(command.i[2] == 1 ? Paint.Cap.ROUND
+                : command.i[2] == 2 ? Paint.Cap.SQUARE : Paint.Cap.BUTT);
+        paint.setStrokeJoin(command.i[3] == 1 ? Paint.Join.ROUND
+                : command.i[3] == 2 ? Paint.Join.BEVEL : Paint.Join.MITER);
+        paint.setAntiAlias(command.i[4] != 0);
+        BitmapShader shader = command.bitmapShader(bitmap);
+        shader.setLocalMatrix(command.shaderLocalMatrix());
+        applyColor(command.color);
+        paint.setShader(shader);
+        paint.setFilterBitmap(true);
+        canvas.drawPath(shape, paint);
+        paint.setShader(null);
+        paint.setFilterBitmap(false);
+        canvas.restore();
+    }
+
+    private static Shader.TileMode tileMode(int mode) {
+        return mode == 1 ? Shader.TileMode.REPEAT
+                : mode == 2 ? Shader.TileMode.MIRROR : Shader.TileMode.CLAMP;
+    }
+
     private void begin(Canvas canvas, State state) {
         if (state.layerAlpha < 255) {
-            canvas.saveLayerAlpha(new RectF(getBounds()), state.layerAlpha);
+            canvas.saveLayerAlpha(layerBounds, state.layerAlpha);
         } else {
             canvas.save();
         }
@@ -429,6 +552,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
 
     @Override
     protected void onBoundsChange(Rect bounds) {
+        if (bounds != null) layerBounds.set(bounds);
         invalidateSelf();
     }
 
@@ -451,6 +575,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
 
     private static final class Command {
         int op;
+        int pathFillType;
         final float[] f = new float[4];
         final int[] i = new int[8];
         int color;
@@ -461,31 +586,153 @@ public final class SceneDrawCommandDrawable extends Drawable {
         float[] shaderMatrix;
         int[] gradientColors;
         float[] gradientPositions;
+        // 解析后按需构建并跨帧复用：命令内容解码后不可变。
+        private Path cachedPath;
+        private boolean pathBuilt;
+        private Matrix cachedMatrix;
+        private float[] localValues;
+        private Matrix cachedShaderLocal;
+        private BitmapShader cachedShader;
+        private Bitmap cachedShaderBitmap;
+        private int cachedShaderTileX = -1, cachedShaderTileY = -1;
+        private Shader cachedGradient;
+        private int cachedGradientType = -1, cachedGradientTile = -1;
+        private Rect cachedSrc;
+        private RectF cachedDst;
+        private RectF cachedRectF;
 
         Matrix matrix() {
-            Matrix value = new Matrix();
-            value.setValues(new float[] {
-                    f[0], f[1], i[0] / 4096f,
-                    f[2], f[3], i[1] / 4096f,
-                    0f, 0f, 1f
-            });
-            return value;
+            if (cachedMatrix == null) {
+                cachedMatrix = new Matrix();
+                cachedMatrix.setValues(matrixValues());
+            }
+            return cachedMatrix;
+        }
+
+        private float[] matrixValues() {
+            if (localValues == null) {
+                localValues = new float[9];
+            }
+            localValues[0] = f[0];
+            localValues[1] = f[1];
+            localValues[2] = i[0] / 4096f;
+            localValues[3] = f[2];
+            localValues[4] = f[3];
+            localValues[5] = i[1] / 4096f;
+            localValues[6] = 0f;
+            localValues[7] = 0f;
+            localValues[8] = 1f;
+            return localValues;
+        }
+
+        Path path() {
+            if (!pathBuilt) {
+                cachedPath = SceneDrawCommandDrawable.path(pathCommands, pathFillType);
+                pathBuilt = true;
+            }
+            return cachedPath;
+        }
+
+        Matrix shaderLocalMatrix() {
+            if (cachedShaderLocal == null) {
+                float[] v = shaderMatrix;
+                cachedShaderLocal = new Matrix();
+                cachedShaderLocal.setValues(new float[] {
+                        v[0], v[2], v[4],
+                        v[1], v[3], v[5],
+                        0f, 0f, 1f
+                });
+            }
+            return cachedShaderLocal;
+        }
+
+        BitmapShader bitmapShader(Bitmap bitmap) {
+            int tx = Math.round(f[2]);
+            int ty = Math.round(f[3]);
+            if (cachedShader == null || cachedShaderBitmap != bitmap) {
+                cachedShaderBitmap = bitmap;
+                cachedShaderTileX = tx;
+                cachedShaderTileY = ty;
+                cachedShader = new BitmapShader(bitmap, tileMode(tx), tileMode(ty));
+            } else if (cachedShaderTileX != tx || cachedShaderTileY != ty) {
+                cachedShaderTileX = tx;
+                cachedShaderTileY = ty;
+                cachedShader = new BitmapShader(bitmap, tileMode(tx), tileMode(ty));
+            }
+            return cachedShader;
+        }
+
+        Shader gradientShader(int gradientType, int tileMode) {
+            if (cachedGradient != null && cachedGradientType == gradientType
+                    && cachedGradientTile == tileMode) {
+                return cachedGradient;
+            }
+            Shader.TileMode tile = tileMode == 1 ? Shader.TileMode.REPEAT
+                    : tileMode == 2 ? Shader.TileMode.MIRROR : Shader.TileMode.CLAMP;
+            Shader shader = null;
+            if (gradientType == 1) {
+                shader = new LinearGradient(shaderParams[0], shaderParams[1],
+                        shaderParams[2], shaderParams[3],
+                        gradientColors, gradientPositions, tile);
+            } else if (gradientType == 2) {
+                shader = new RadialGradient(shaderParams[0], shaderParams[1],
+                        shaderParams[2], gradientColors,
+                        gradientPositions, tile);
+            }
+            cachedGradient = shader;
+            cachedGradientType = gradientType;
+            cachedGradientTile = tileMode;
+            return shader;
+        }
+
+        Rect srcRect() {
+            if (cachedSrc == null) {
+                cachedSrc = new Rect(i[2], i[3], i[4], i[5]);
+            }
+            return cachedSrc;
+        }
+
+        RectF dstRect() {
+            if (cachedDst == null) {
+                cachedDst = new RectF(f[0], f[1], f[2], f[3]);
+            }
+            return cachedDst;
+        }
+
+        RectF rectF() {
+            if (cachedRectF == null) {
+                cachedRectF = new RectF();
+            }
+            cachedRectF.set(f[0], f[1], f[2], f[3]);
+            return cachedRectF;
         }
     }
 
     private static final class State {
         final Matrix matrix = new Matrix();
+        final RectF ownClip = new RectF();
+        final RectF clipTmp = new RectF();
         RectF clip;
         Path clipPath;
         int layerAlpha = 255;
 
-        State copy() {
-            State value = new State();
-            value.matrix.set(matrix);
-            value.clip = clip == null ? null : new RectF(clip);
-            value.clipPath = clipPath == null ? null : new Path(clipPath);
-            value.layerAlpha = layerAlpha;
-            return value;
+        void reset() {
+            matrix.reset();
+            clip = null;
+            clipPath = null;
+            layerAlpha = 255;
+        }
+
+        void copyFrom(State source) {
+            matrix.set(source.matrix);
+            if (source.clip == null) {
+                clip = null;
+            } else {
+                ownClip.set(source.clip);
+                clip = ownClip;
+            }
+            clipPath = source.clipPath;
+            layerAlpha = source.layerAlpha;
         }
     }
 }

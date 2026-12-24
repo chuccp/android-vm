@@ -593,8 +593,12 @@ Value RuntimeLoad(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value RuntimeAvailableProcessors(VMState& state, VObject* self, const Value* args, size_t n,
                                  bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
+  // Android 语义：availableProcessors() = 当前进程可见的在线 CPU 数。
+  // 模拟器 guest 为 1 vCPU 时必须返回 1，否则 RxJava/线程池等会按 4 核
+  // 创建并行度并在单核上互相抢占（与同设备直装行为不一致）。
+  long cpus = ::sysconf(_SC_NPROCESSORS_ONLN);
   Value r{};
-  r.i = 4;  // VM 容器默认核数（宿主核数对 guest 不可见语义后置）
+  r.i = cpus > 0 ? static_cast<int32_t>(cpus) : 1;
   return r;
 }
 Value RuntimeTotalMemory(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

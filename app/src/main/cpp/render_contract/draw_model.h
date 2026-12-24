@@ -41,6 +41,14 @@ enum class DrawOp : uint8_t {
   // 命令本身只携带 resource_id（i[6]），避免每帧/每条重放流重复搬运整张位图。
   kDrawImageResource = 19,
   kDrawArc = 20,
+  // 矢量路径绘制：i[0]=style i[1]=stroke*4096 i[2]=cap i[3]=join i[4]=antialias
+  // i[5]=fill_type，bits 为路径动词流（float 位形）。
+  kDrawPath = 21,
+  // 矢量路径 + Paint BitmapShader（圆角图片等）：
+  // f[0]=位图宽 f[1]=位图高 f[2]=tileModeX f[3]=tileModeY，
+  // i[0..5] 同 kDrawPath，i[6]=位图资源（image_bits token -> resource_id），
+  // i[7]=路径动词流字数；bits = 路径动词流 + 6 个 shader 局部矩阵 float 位形。
+  kDrawPathShader = 22,
 };
 
 struct DrawCommand {
@@ -317,6 +325,66 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[4] = style;
     command.color = argb;
     stream_.push_back(command);
+  }
+
+  void OnDrawPath(const float* commands, int32_t count, int32_t fill_type,
+                  int32_t style, float stroke, uint32_t argb, int32_t cap,
+                  int32_t join, bool antialias) override {
+    if (commands == nullptr || count <= 0) return;
+    DrawCommand command;
+    command.op = DrawOp::kDrawPath;
+    command.i[0] = style;
+    command.i[1] = static_cast<int32_t>(stroke * 4096.0f);
+    command.i[2] = cap;
+    command.i[3] = join;
+    command.i[4] = antialias ? 1 : 0;
+    command.i[5] = fill_type;
+    command.color = argb;
+    command.bits.resize(static_cast<size_t>(count));
+    std::memcpy(command.bits.data(), commands,
+                sizeof(float) * static_cast<size_t>(count));
+    stream_.push_back(std::move(command));
+  }
+
+  void OnDrawPathShader(
+      const float* commands, int32_t count, int32_t fill_type, int32_t style,
+      float stroke, uint32_t argb, int32_t cap, int32_t join, bool antialias,
+      const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
+      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      int32_t bitmap_width, int32_t bitmap_height) override {
+    if (commands == nullptr || count <= 0 || bitmap == nullptr ||
+        bitmap_width <= 0 || bitmap_height <= 0) {
+      OnDrawPath(commands, count, fill_type, style, stroke, argb, cap, join,
+                 antialias);
+      return;
+    }
+    DrawCommand command;
+    command.op = DrawOp::kDrawPathShader;
+    command.f[0] = static_cast<float>(bitmap_width);
+    command.f[1] = static_cast<float>(bitmap_height);
+    command.f[2] = static_cast<float>(tile_mode_x);
+    command.f[3] = static_cast<float>(tile_mode_y);
+    command.i[0] = style;
+    command.i[1] = static_cast<int32_t>(stroke * 4096.0f);
+    command.i[2] = cap;
+    command.i[3] = join;
+    command.i[4] = antialias ? 1 : 0;
+    command.i[5] = fill_type;
+    command.i[6] = 0;
+    command.i[7] = count;
+    command.color = argb;
+    command.bits.resize(static_cast<size_t>(count) + 6);
+    std::memcpy(command.bits.data(), commands,
+                sizeof(float) * static_cast<size_t>(count));
+    for (int i = 0; i < 6; ++i) {
+      float value = shader_matrix == nullptr ? (i % 3 == 2 ? 0.0f : 1.0f)
+                                             : shader_matrix[i];
+      uint32_t bits = 0;
+      std::memcpy(&bits, &value, sizeof(bits));
+      command.bits[static_cast<size_t>(count) + static_cast<size_t>(i)] = bits;
+    }
+    command.image_bits = bitmap;
+    stream_.push_back(std::move(command));
   }
 
   void OnDrawArc(float left, float top, float right, float bottom,

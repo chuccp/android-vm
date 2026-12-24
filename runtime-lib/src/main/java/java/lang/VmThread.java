@@ -21,6 +21,8 @@ public final class VmThread {
 
     static native void setDaemon(Thread thread, boolean daemon);
 
+    static native void setPriority(Thread thread, int priority);
+
     static native boolean isAlive(Thread thread);
 
     static native void join(Thread thread, long millis, int nanos)

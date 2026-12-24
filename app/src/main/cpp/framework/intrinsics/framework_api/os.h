@@ -64,4 +64,10 @@ Value ProcessMyTid(VMState& state, VObject* self, const Value* args, size_t n, b
 Value ProcessMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ProcessMyUserHandle(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 
+// android.os.Process.setThreadPriority / getThreadPriority：把 guest 的
+// THREAD_PRIORITY_*（Linux nice 值）落到承载当前 guest 线程的宿主线程上。
+Value ProcessSetThreadPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ProcessSetThreadPriorityForTid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ProcessGetThreadPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+
 }  // namespace nestvm::runtime

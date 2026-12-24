@@ -189,4 +189,20 @@ void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
       static_cast<int64_t>(handle), bytes);
 }
 
+void NativeTlsReplySlice(JNIEnv* env, jclass, jlong id, jint status,
+                         jlong handle, jbyteArray data, jint offset, jint length) {
+  std::string bytes;
+  if (data != nullptr && length > 0) {
+    const jsize array_length = env->functions->GetArrayLength(env, data);
+    if (offset >= 0 && offset <= array_length && length <= array_length - offset) {
+      bytes.resize(static_cast<size_t>(length));
+      env->functions->GetByteArrayRegion(
+          env, data, offset, length, reinterpret_cast<jbyte*>(bytes.data()));
+    }
+  }
+  nestvm::runtime::TlsDeliverReply(
+      static_cast<int64_t>(id), static_cast<int32_t>(status),
+      static_cast<int64_t>(handle), bytes);
+}
+
 }  // namespace nestvm::contract

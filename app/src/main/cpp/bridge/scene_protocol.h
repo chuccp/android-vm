@@ -22,7 +22,8 @@ constexpr uint32_t kSceneMaxPropertyBytes = 1024u * 1024u;
 // reach the wire as rendering instructions.
 render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                                    int32_t viewport_width,
-                                   int32_t viewport_height);
+                                   int32_t viewport_height,
+                                   const render::SceneFrame* previous = nullptr);
 
 std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame);
 bool ParseSceneFrame(const uint8_t* data, size_t size,
@@ -40,7 +41,9 @@ bool ApplyScenePatch(const render::SceneFrame& base,
 
 // The live session uses one Scene mirror: the first submit is full, following
 // submits are patches against the prior successful revision.
-std::vector<uint8_t> SubmitSceneFrame(const render::SceneFrame& frame);
+std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame frame);
+// 上一帧已提交的 Scene 模型（跨帧稳定资源身份用；无基线时返回空）。
+std::shared_ptr<const render::SceneFrame> CopyLastSceneModel();
 
 void CacheSceneFrame(const render::SceneFrame& frame);
 std::vector<uint8_t> CopyLastSceneFrame();

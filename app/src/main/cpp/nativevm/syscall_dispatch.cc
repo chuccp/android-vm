@@ -7,6 +7,7 @@ namespace nestvm::jni { const std::string& NativeCurrentGuestMethod(); }
 #endif
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 #include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
@@ -669,6 +670,16 @@ GuestSyscallResult GuestSyscallDispatcher::ClockGettime(int clock_id,
   }
   int64_t seconds = 0;
   int64_t nanoseconds = 0;
+#if defined(__ANDROID__)
+  {
+    char pag_prop[8] = {0};
+    static int dbg_n = 0;
+    if (__system_property_get("debug.nestvm.paglog", pag_prop) > 0 && pag_prop[0] == '1' &&
+        dbg_n++ < 200) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmClockDbg", "clock_gettime id=%d", clock_id);
+    }
+  }
+#endif
   if (clock_id == 0) {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
@@ -686,6 +697,15 @@ GuestSyscallResult GuestSyscallDispatcher::ClockGettime(int clock_id,
   }
   address_space_.WriteU64(output, static_cast<uint64_t>(seconds));
   address_space_.WriteU64(output + 8, static_cast<uint64_t>(nanoseconds));
+#if defined(__ANDROID__)
+  {
+    char pag_prop[8] = {0};
+    if (__system_property_get("debug.nestvm.paglog", pag_prop) > 0 && pag_prop[0] == '1') {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmClockDbg", "clock_gettime ret id=%d sec=%lld ns=%lld",
+                          clock_id, (long long)seconds, (long long)nanoseconds);
+    }
+  }
+#endif
   return GuestSyscallResult::Ok();
 }
 

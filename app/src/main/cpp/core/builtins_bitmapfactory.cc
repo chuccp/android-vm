@@ -1,10 +1,12 @@
 #include "core/builtins_api/bitmapfactory.h"
 
+#include "core/bitmap_pixels.h"
 #include "core/class_linker.h"
 #include "core/skia_path_worker.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -35,23 +37,11 @@ void SetIntArray(VArray* arr, int32_t index, int32_t value) {
   arr->store_raw(index, static_cast<uint32_t>(value));
 }
 
-VArray* BuildPixelArray(VMState& state, const std::vector<int32_t>& argb) {
-  if (state.linker == nullptr || argb.empty()) return nullptr;
-  VClass* int_array_class = state.linker->FindClass("[I");
-  if (int_array_class == nullptr) return nullptr;
-  VArray* pixels = state.linker->AllocArray(int_array_class, static_cast<int32_t>(argb.size()));
-  if (pixels == nullptr) return nullptr;
-  for (size_t i = 0; i < argb.size(); ++i) {
-    pixels->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(argb[i]));
-  }
-  return pixels;
-}
-
 // 主机平台编解码回落：NDK AImageDecoder 不支持的格式（如 HEIF/HEIC）交给
 // 宿主 android.graphics.BitmapFactory（与直装 Android 的 BitmapFactory 同源）。
-bool DecodeWithHostPlatform(VMState& state, const std::vector<uint8_t>& bytes,
-                            int sample, bool just_bounds, VArray* out_info,
-                            Value* out, bool* ok) {
+bool DecodeWithHostPlatform(const std::vector<uint8_t>& bytes, int sample,
+                            bool just_bounds, VArray* out_info, int64_t* out_pixels,
+                            bool* out_ok) {
   int host_w = 0;
   int host_h = 0;
   std::vector<int32_t> host_pixels;
@@ -63,19 +53,22 @@ bool DecodeWithHostPlatform(VMState& state, const std::vector<uint8_t>& bytes,
   SetIntArray(out_info, 0, host_w);
   SetIntArray(out_info, 1, host_h);
   if (just_bounds) {
-    *out = Value{};
-    *ok = true;
+    *out_pixels = 0;
+    *out_ok = true;
     return true;
   }
   if (host_pixels.empty()) return false;
-  VArray* pixels = BuildPixelArray(state, host_pixels);
+  const size_t bytes_count = host_pixels.size() * sizeof(int32_t);
+  void* pixels = std::malloc(bytes_count);
   if (pixels == nullptr) return false;
-  out->ref = reinterpret_cast<ObjHeader*>(pixels);
-  *ok = true;
+  std::memcpy(pixels, host_pixels.data(), bytes_count);
+  *out_pixels = static_cast<int64_t>(static_cast<uint64_t>(
+      reinterpret_cast<uintptr_t>(pixels)));
+  *out_ok = true;
   return true;
 }
 
-} // namespace
+}  // namespace
 
 Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok) {
@@ -104,7 +97,7 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   bool a_decoder_ok = AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) == 0 &&
                       decoder != nullptr;
   if (a_decoder_ok) {
-    // Bitmap.mBuffer 在 VM 内按 AOSP Java Bitmap 公开语义保存非预乘 ARGB；
+    // 像素在 VM 内按 AOSP Java Bitmap 公开语义保存非预乘 ARGB；
     // AImageDecoder 默认输出预乘 RGBA，这里统一要求非预乘，避免白底 alpha 渐变图
     // 的 RGB 被压缩成 alpha 值后再被宿主 setPixels/draw 当成深灰绘制。
     AImageDecoder_setUnpremultipliedRequired(decoder, true);
@@ -145,31 +138,59 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
           AImageDecoder_delete(decoder);
           a_decoder_ok = false;
         } else {
+          const size_t pixel_count = static_cast<size_t>(out_width) * out_height;
           const size_t bytes_in_pixels = stride * static_cast<size_t>(out_height);
-          std::vector<uint8_t> rgba(bytes_in_pixels);
-          if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) == 0) {
-            AImageDecoder_delete(decoder);
-            std::vector<int32_t> argb(static_cast<size_t>(out_width) * out_height);
-            for (int32_t y = 0; y < out_height; ++y) {
-              const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
-              for (int32_t x = 0; x < out_width; ++x) {
-                const uint8_t* pixel = row + static_cast<size_t>(x) * 4;
-                argb[static_cast<size_t>(y) * out_width + x] =
-                    (static_cast<int32_t>(pixel[3]) << 24) |
-                    (static_cast<int32_t>(pixel[0]) << 16) |
-                    (static_cast<int32_t>(pixel[1]) << 8) |
-                    static_cast<int32_t>(pixel[2]);
+          bool decoded = false;
+          void* pixel_buffer = nullptr;
+          if (stride == static_cast<size_t>(out_width) * 4) {
+            // 直接解码进堆外像素缓冲区，再原地 RGBA→ARGB 字节交换，避免额外
+            // 10MB 级中转缓冲与 Guest int[] 拷贝。
+            pixel_buffer = std::malloc(pixel_count * sizeof(uint32_t));
+            if (pixel_buffer != nullptr &&
+                AImageDecoder_decodeImage(decoder, pixel_buffer, stride,
+                                          bytes_in_pixels) == 0) {
+              uint8_t* raw = static_cast<uint8_t*>(pixel_buffer);
+              for (size_t i = 0; i < pixel_count; ++i) {
+                const uint8_t r = raw[i * 4];
+                raw[i * 4] = raw[i * 4 + 2];
+                raw[i * 4 + 2] = r;
+              }
+              decoded = true;
+            }
+          } else {
+            std::vector<uint8_t> rgba(bytes_in_pixels);
+            if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) == 0) {
+              pixel_buffer = std::malloc(pixel_count * sizeof(uint32_t));
+              if (pixel_buffer != nullptr) {
+                int32_t* argb = static_cast<int32_t*>(pixel_buffer);
+                for (int32_t y = 0; y < out_height; ++y) {
+                  const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
+                  for (int32_t x = 0; x < out_width; ++x) {
+                    const uint8_t* pixel = row + static_cast<size_t>(x) * 4;
+                    argb[static_cast<size_t>(y) * out_width + x] =
+                        (static_cast<int32_t>(pixel[3]) << 24) |
+                        (static_cast<int32_t>(pixel[0]) << 16) |
+                        (static_cast<int32_t>(pixel[1]) << 8) |
+                        static_cast<int32_t>(pixel[2]);
+                  }
+                }
+                decoded = true;
               }
             }
+          }
+          AImageDecoder_delete(decoder);
+          if (decoded) {
             SetIntArray(out_info, 0, out_width);
             SetIntArray(out_info, 1, out_height);
             Value result{};
-            result.ref = reinterpret_cast<ObjHeader*>(BuildPixelArray(state, argb));
+            result.l = static_cast<int64_t>(static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(pixel_buffer)));
             return result;
           }
+          if (pixel_buffer != nullptr) std::free(pixel_buffer);
           __android_log_print(ANDROID_LOG_WARN, "NestVmImage",
-                              "image decode failed size=%zu stride=%zu", rgba.size(), stride);
-          AImageDecoder_delete(decoder);
+                              "image decode failed size=%dx%d stride=%zu", out_width,
+                              out_height, stride);
           a_decoder_ok = false;
         }
       }
@@ -177,10 +198,12 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   }
   if (!a_decoder_ok) {
     // AImageDecoder 无法识别（例如 image/heic）：桥接宿主平台 BitmapFactory。
-    Value fallback{};
-    if (DecodeWithHostPlatform(state, bytes, std::max(1, requested_sample),
-                               just_bounds, out_info, &fallback, ok)) {
-      return fallback;
+    int64_t host_pixels = 0;
+    if (DecodeWithHostPlatform(bytes, std::max(1, requested_sample),
+                               just_bounds, out_info, &host_pixels, ok)) {
+      Value result{};
+      result.l = host_pixels;
+      return result;
     }
   }
 #else
@@ -189,4 +212,4 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   return none;
 }
 
-} // namespace nestvm::runtime
+}  // namespace nestvm::runtime

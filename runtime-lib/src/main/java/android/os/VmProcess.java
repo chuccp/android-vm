@@ -18,4 +18,10 @@ public final class VmProcess {
     public static native String currentProcessName();
 
     public static native UserHandle myUserHandle();
+
+    public static native void setThreadPriority(int priority);
+
+    public static native void setThreadPriority(int tid, int priority);
+
+    public static native int getThreadPriority(int tid);
 }

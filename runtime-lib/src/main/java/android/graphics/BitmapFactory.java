@@ -11,9 +11,9 @@ import android.util.TypedValue;
 /**
  * Bitmap decoder backed by Android's NDK AImageDecoder.
  *
- * <p>The guest VM stores image pixels in {@link Bitmap#mBuffer}; Java owns the
- * stream/options plumbing and the native side performs PNG/JPEG/WebP/GIF
- * decoding into ARGB_8888 pixels.
+ * <p>Java owns the stream/options plumbing and the native side performs
+ * PNG/JPEG/WebP/GIF decoding into an off-heap ARGB_8888 pixel buffer that is
+ * adopted by {@link Bitmap} (aligned with ART native pixel storage).
  */
 public class BitmapFactory {
 
@@ -44,7 +44,7 @@ public class BitmapFactory {
     public BitmapFactory() {
     }
 
-    private static native int[] nativeDecodePixels(byte[] data, int offset, int length,
+    private static native long nativeDecodePixels(byte[] data, int offset, int length,
             int sampleSize, boolean justBounds, int[] outInfo);
 
     public static Bitmap decodeByteArray(byte[] data, int offset, int length) {
@@ -58,14 +58,15 @@ public class BitmapFactory {
         final int sample = opts == null || opts.inSampleSize <= 0 ? 1 : opts.inSampleSize;
         final boolean justBounds = opts != null && opts.inJustDecodeBounds;
         final int[] outInfo = new int[2];
-        int[] pixels = nativeDecodePixels(data, offset, length, sample, justBounds, outInfo);
+        long pixels = nativeDecodePixels(data, offset, length, sample, justBounds, outInfo);
         if (opts != null) {
             opts.outWidth = outInfo[0];
             opts.outHeight = outInfo[1];
             opts.outMimeType = mimeOf(data, offset, length);
-            if (pixels != null) opts.outConfig = Bitmap.Config.ARGB_8888;
+            if (pixels != 0) opts.outConfig = Bitmap.Config.ARGB_8888;
         }
-        if (justBounds || pixels == null || outInfo[0] <= 0 || outInfo[1] <= 0) {
+        if (justBounds || pixels == 0 || outInfo[0] <= 0 || outInfo[1] <= 0) {
+            if (pixels != 0) Bitmap.nativeFreeRaw(pixels);
             return null;
         }
         if (opts != null && opts.inBitmap != null) {
@@ -73,23 +74,20 @@ public class BitmapFactory {
             if (!reuse.mRecycled) {
                 int nw = outInfo[0];
                 int nh = outInfo[1];
-                int[] dst = reuse.mBuffer;
-                if (dst != null && dst.length >= nw * nh) {
-                    System.arraycopy(pixels, 0, dst, 0, nw * nh);
-                } else {
-                    reuse.mBuffer = pixels;
-                }
+                reuse.nativeAdoptOrCopy(pixels, nw * nh);
                 reuse.mWidth = nw;
                 reuse.mHeight = nh;
                 reuse.mConfig = opts.inPreferredConfig != null ? opts.inPreferredConfig : reuse.mConfig;
                 reuse.mHasAlpha = (reuse.mConfig != Bitmap.Config.RGB_565);
                 reuse.mImmutable = false;
+                reuse.mGeneration++;
                 return reuse;
             }
         }
-        Bitmap bitmap = Bitmap.createBitmap(outInfo[0], outInfo[1], Bitmap.Config.ARGB_8888);
-        bitmap.mBuffer = pixels;
+        Bitmap bitmap = Bitmap.createFromNative(outInfo[0], outInfo[1],
+                Bitmap.Config.ARGB_8888, pixels);
         bitmap.mHasAlpha = true;
+        bitmap.mGeneration++;
         return bitmap;
     }
 

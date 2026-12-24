@@ -42,6 +42,7 @@ int32_t GetSpecMode(int32_t spec);
 // 光栅化已退役——本类不再向 FrameBuffer 产像素（FrameBuffer 类型下线）；
 // Canvas(Bitmap) 外置像素面（VM 堆 int[] 直写，guest Bitmap 绘制语义）保留。
 void MarkGuestBitmapVolatile(runtime::VObject* bitmap);
+bool IsGuestBitmapVolatile(runtime::VObject* bitmap);
 
 class Canvas {
  public:
@@ -120,6 +121,15 @@ class Canvas {
                    int32_t style);
   void DrawRoundRectF(float l, float t, float r, float b, float rx, float ry, bool fill,
                       float stroke_w, uint32_t argb, int32_t style);
+  void DrawPathCommands(const float* commands, int32_t count, int32_t fill_type,
+                        int32_t style, float stroke_w, uint32_t argb, int32_t cap,
+                        int32_t join, bool antialias);
+  void DrawPathCommandsShader(
+      const float* commands, int32_t count, int32_t fill_type, int32_t style,
+      float stroke_w, uint32_t argb, int32_t cap, int32_t join, bool antialias,
+      const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
+      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      int32_t bitmap_width, int32_t bitmap_height);
   void DrawArcF(float l, float t, float r, float b, float start_angle,
                 float sweep_angle, bool use_center, bool fill, float stroke_w,
                 uint32_t argb, int32_t style, int32_t cap);

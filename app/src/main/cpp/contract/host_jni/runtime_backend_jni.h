@@ -33,5 +33,7 @@ void NativeSqliteComplete(JNIEnv* env, jclass, jlong id, jbyteArray response);
 jbyteArray NativeTlsTake(JNIEnv* env, jclass);
 void NativeTlsReply(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
                     jbyteArray data);
+void NativeTlsReplySlice(JNIEnv* env, jclass, jlong id, jint status, jlong handle,
+                         jbyteArray data, jint offset, jint length);
 
 }  // namespace nestvm::contract

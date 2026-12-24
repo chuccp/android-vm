@@ -3,6 +3,10 @@
 
 #include <condition_variable>
 #include <mutex>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
 
 namespace nestvm::nativevm {
 
@@ -44,6 +48,19 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
         return guard_in_progress.find(guard) == guard_in_progress.end();
       });
       uint8_t initialized = 0;
+#if defined(__ANDROID__)
+      {
+        char pag_prop[8] = {0};
+        if (__system_property_get("debug.nestvm.paglog", pag_prop) > 0 && pag_prop[0] == '1') {
+          uint8_t dbg_byte = 0;
+          address_space_.ReadU8(guard, &dbg_byte);
+          static int dbg_ga = 0;
+          if (dbg_ga++ < 200)
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGuardDbg", "acquire guard=0x%llx byte=%u",
+                                (unsigned long long)guard, (unsigned)dbg_byte);
+        }
+      }
+#endif
       if (!address_space_.ReadU8(guard, &initialized)) {
         if (error != nullptr) *error = "nativevm: __cxa_guard memory fault";
         return finish(false);
@@ -53,6 +70,17 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
       return finish(set_result(1));
     }
     if (name == "__cxa_guard_release") {
+#if defined(__ANDROID__)
+      {
+        char pag_prop[8] = {0};
+        if (__system_property_get("debug.nestvm.paglog", pag_prop) > 0 && pag_prop[0] == '1') {
+          static int dbg_gr = 0;
+          if (dbg_gr++ < 200)
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGuardDbg", "release guard=0x%llx",
+                                (unsigned long long)guard);
+        }
+      }
+#endif
       if (!address_space_.WriteU8(guard, 1)) {
         if (error != nullptr) *error = "nativevm: __cxa_guard memory fault";
         return finish(false);

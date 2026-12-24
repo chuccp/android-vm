@@ -26,7 +26,7 @@ constexpr uint8_t kSceneFrameKindPatch = 2;
 constexpr size_t kSceneHeaderBytes = 19;
 std::mutex g_scene_cache_mu;
 std::vector<uint8_t> g_last_scene_frame;
-render::SceneFrame g_last_scene_model;
+std::shared_ptr<const render::SceneFrame> g_last_scene_model;
 bool g_has_scene_baseline = false;
 uint32_t g_last_scene_revision = 0;
 
@@ -798,20 +798,131 @@ std::shared_ptr<const std::vector<uint8_t>> DrawStreamTemplateFor(
   return compact;
 }
 
+// 跨帧稳定的场景资源分配器：
+// 资源身份只取决于内容（kind/generation/像素尺寸/内容哈希），与节点遍历顺序
+// 无关。未变化的资源沿用上一帧的 resource_id 并共享字节，ScenePatch 才能
+// 跳过它们，避免滚动时视图顺序变化导致整帧大位图反复重发与宿主 GC 抖动。
+struct SceneResourceAllocator {
+  const render::SceneFrame* previous = nullptr;
+  render::SceneFrame* frame = nullptr;
+  uint32_t process_id = 0;
+  uint32_t next_resource_id = 1;
+  std::unordered_map<uint64_t, uint32_t> prev_by_key;
+  std::unordered_map<uint32_t, const render::SceneResource*> prev_by_id;
+  std::unordered_set<uint32_t> used_rids;
+  std::unordered_map<uint64_t, uint32_t> content_to_rid;
+
+  void Init(render::SceneFrame* target, const render::SceneFrame* prev) {
+    frame = target;
+    process_id = target->process_id;
+    previous = prev;
+    if (prev == nullptr) return;
+    prev_by_id.reserve(prev->resources.size());
+    prev_by_key.reserve(prev->resources.size());
+    for (const render::SceneResource& resource : prev->resources) {
+      if (!resource.bytes) continue;
+      prev_by_id.emplace(resource.resource_id, &resource);
+      prev_by_key.emplace(Key(resource), resource.resource_id);
+    }
+  }
+
+  static uint64_t Key(const render::SceneResource& r) {
+    uint64_t h = r.content_hash;
+    h ^= static_cast<uint64_t>(r.kind) * 0x9e3779b97f4a7c15ull;
+    h = (h << 13) | (h >> 51);
+    h ^= static_cast<uint64_t>(r.generation) * 0xc4ceb9fe1a85ec53ull;
+    h ^= (static_cast<uint64_t>(static_cast<uint32_t>(r.dimensions[0])) << 32) |
+         static_cast<uint32_t>(r.dimensions[1]);
+    h ^= static_cast<uint64_t>(r.color_space) * 0xbf58476d1ce4e5b9ull;
+    uint32_t density_bits = 0;
+    std::memcpy(&density_bits, &r.density, sizeof(density_bits));
+    h ^= static_cast<uint64_t>(density_bits) * 0x94d049bb133111ebull;
+    h ^= r.bytes ? static_cast<uint64_t>(r.bytes->size()) * 0xff51afd7ed558ccdull : 0;
+    return h;
+  }
+
+  static bool SameContent(const render::SceneResource& a,
+                          const render::SceneResource& b) {
+    if (a.process_id != b.process_id || a.generation != b.generation ||
+        a.content_hash != b.content_hash || a.kind != b.kind ||
+        a.dimensions[0] != b.dimensions[0] || a.dimensions[1] != b.dimensions[1] ||
+        a.density != b.density || a.color_space != b.color_space) {
+      return false;
+    }
+    if (a.bytes == b.bytes) return true;
+    if (!a.bytes || !b.bytes) return false;
+    if (a.bytes->size() != b.bytes->size()) return false;
+    return *a.bytes == *b.bytes;
+  }
+
+  uint32_t Allocate(render::SceneResource resource) {
+    if (!resource.bytes) return 0;
+    FinalizeResource(&resource, process_id);
+    const uint64_t key = Key(resource);
+    auto same = content_to_rid.find(key);
+    if (same != content_to_rid.end()) return same->second;
+    if (previous != nullptr) {
+      auto found = prev_by_key.find(key);
+      if (found != prev_by_key.end()) {
+        auto old = prev_by_id.find(found->second);
+        if (old != prev_by_id.end() && old->second->bytes &&
+            SameContent(*old->second, resource) &&
+            used_rids.find(old->second->resource_id) == used_rids.end()) {
+          const render::SceneResource& prior = *old->second;
+          const uint32_t rid = prior.resource_id;
+          resource.resource_id = rid;
+          resource.process_id = prior.process_id;
+          resource.bytes = prior.bytes;
+          resource.content_hash = prior.content_hash;
+          frame->resources.push_back(std::move(resource));
+          used_rids.insert(rid);
+          content_to_rid.emplace(key, rid);
+          return rid;
+        }
+      }
+    }
+    uint32_t rid = next_resource_id;
+    while (rid < kSceneMaxResources &&
+           (used_rids.find(rid) != used_rids.end() ||
+            prev_by_id.find(rid) != prev_by_id.end())) {
+      ++rid;
+    }
+    if (rid >= kSceneMaxResources) return 0;
+    next_resource_id = rid + 1;
+    resource.resource_id = rid;
+    resource.process_id = process_id;
+    frame->resources.push_back(std::move(resource));
+    used_rids.insert(rid);
+    content_to_rid.emplace(key, rid);
+    return rid;
+  }
+};
+
 // 把模板中的稳定 token 映射为本帧 SceneFrame 的 resource_id；shared payload
 // 直接挂到 SceneResource 上（零拷贝、哈希已预计算）。
+// 解析后的 draw stream 缓存：同一模板在资源映射不变时直接复用上一帧的
+// 已解析字节（shared_ptr 身份也保持一致，跨帧资源比对走指针快路径）。
+struct ResolvedDrawStreamEntry {
+  std::weak_ptr<const std::vector<uint8_t>> tmpl;
+  std::vector<uint32_t> tokens;
+  std::vector<uint32_t> rids;
+  std::shared_ptr<const std::vector<uint8_t>> resolved;
+};
+std::mutex g_resolved_stream_mu;
+std::unordered_map<const void*, ResolvedDrawStreamEntry> g_resolved_stream_cache;
+
 std::shared_ptr<const std::vector<uint8_t>> ResolveDrawStreamTemplate(
     const std::shared_ptr<const std::vector<uint8_t>>& tmpl,
-    render::SceneFrame* frame, uint32_t* next_resource_id,
+    SceneResourceAllocator* allocator,
     std::unordered_map<uint32_t, uint32_t>* token_to_rid,
-    std::unordered_map<uint64_t, uint32_t>* image_cache,
     uint32_t node_generation) {
   using render::DrawOp;
   using render::SceneResource;
   using render::SceneResourceKind;
   if (!tmpl || tmpl->empty()) return tmpl;
   const std::vector<uint8_t>& bytes = *tmpl;
-  auto out = std::make_shared<std::vector<uint8_t>>(bytes);
+  std::vector<uint32_t> tokens;
+  std::vector<uint32_t> rids;
   size_t off = 0;
   while (off + 60 <= bytes.size()) {
     const uint8_t op = bytes[off];
@@ -829,7 +940,8 @@ std::shared_ptr<const std::vector<uint8_t>> ResolveDrawStreamTemplate(
     if (payload_bytes > static_cast<uint64_t>(bytes.size() - off - 60)) break;
     const size_t payload_len = 4 + static_cast<size_t>(payload_bytes);
     if (off + 56 + payload_len > bytes.size()) break;
-    if (op == static_cast<uint8_t>(DrawOp::kDrawImageResource)) {
+    if (op == static_cast<uint8_t>(DrawOp::kDrawImageResource) ||
+        op == static_cast<uint8_t>(DrawOp::kDrawPathShader)) {
       const uint32_t token = ReadLe32(bytes, off + 44);
       uint32_t rid = 0;
       auto mapped = token_to_rid->find(token);
@@ -837,37 +949,84 @@ std::shared_ptr<const std::vector<uint8_t>> ResolveDrawStreamTemplate(
         rid = mapped->second;
       } else {
         const DrawImagePayload payload = LookupDrawImagePayload(token);
-        if (payload.bytes != nullptr) {
-          const uint64_t key = ImageResourceKey(payload.hash, payload.bytes->size());
-          auto cached = image_cache->find(key);
-          if (cached != image_cache->end()) {
-            rid = cached->second;
-          } else if (next_resource_id != nullptr &&
-                     *next_resource_id < kSceneMaxResources) {
-            SceneResource resource;
-            resource.resource_id = (*next_resource_id)++;
-            resource.generation = node_generation;
-            resource.kind = SceneResourceKind::kImagePixels;
-            resource.bytes = payload.bytes;
-            resource.content_hash = payload.hash;
-            FinalizeResource(&resource, frame->process_id);
-            rid = resource.resource_id;
-            frame->resources.push_back(std::move(resource));
-            (*image_cache)[key] = rid;
-          }
+        if (payload.bytes != nullptr && allocator != nullptr) {
+          SceneResource resource;
+          resource.generation = node_generation;
+          resource.kind = SceneResourceKind::kImagePixels;
+          resource.bytes = payload.bytes;
+          resource.content_hash = payload.hash;
+          rid = allocator->Allocate(std::move(resource));
         }
         (*token_to_rid)[token] = rid;
       }
-      if (rid != 0) {
-        (*out)[off + 44] = static_cast<uint8_t>(rid);
-        (*out)[off + 45] = static_cast<uint8_t>(rid >> 8);
-        (*out)[off + 46] = static_cast<uint8_t>(rid >> 16);
-        (*out)[off + 47] = static_cast<uint8_t>(rid >> 24);
-      }
+      tokens.push_back(token);
+      rids.push_back(rid);
     }
     off += 56 + payload_len;
   }
-  return out;
+  {
+    std::lock_guard<std::mutex> lock(g_resolved_stream_mu);
+    auto found = g_resolved_stream_cache.find(tmpl.get());
+    if (found != g_resolved_stream_cache.end()) {
+      auto owner = found->second.tmpl.lock();
+      if (owner && owner.get() == tmpl.get() &&
+          found->second.tokens == tokens && found->second.rids == rids) {
+        return found->second.resolved;
+      }
+    }
+  }
+  auto out = std::make_shared<std::vector<uint8_t>>(bytes);
+  // 按顺序把每个 token 对应的 rid 写回副本中所有引用位置。
+  {
+    size_t pos = 0, off2 = 0;
+    while (off2 + 60 <= bytes.size()) {
+      const uint8_t op = bytes[off2];
+      if (op == static_cast<uint8_t>(DrawOp::kDrawText)) {
+        if (off2 + 58 > bytes.size()) break;
+        const uint16_t text_bytes = static_cast<uint16_t>(
+            bytes[off2 + 56] | (static_cast<uint16_t>(bytes[off2 + 57]) << 8));
+        const size_t payload_len = 2 + static_cast<size_t>(text_bytes);
+        if (off2 + 56 + payload_len > bytes.size()) break;
+        off2 += 56 + payload_len;
+        continue;
+      }
+      const uint32_t count = ReadLe32(bytes, off2 + 56);
+      const uint64_t payload_bytes = static_cast<uint64_t>(count) * 4ull;
+      if (payload_bytes > static_cast<uint64_t>(bytes.size() - off2 - 60)) break;
+      const size_t payload_len = 4 + static_cast<size_t>(payload_bytes);
+      if (off2 + 56 + payload_len > bytes.size()) break;
+      if (op == static_cast<uint8_t>(DrawOp::kDrawImageResource) ||
+          op == static_cast<uint8_t>(DrawOp::kDrawPathShader)) {
+        if (pos < rids.size() && rids[pos] != 0) {
+          const uint32_t rid = rids[pos];
+          (*out)[off2 + 44] = static_cast<uint8_t>(rid);
+          (*out)[off2 + 45] = static_cast<uint8_t>(rid >> 8);
+          (*out)[off2 + 46] = static_cast<uint8_t>(rid >> 16);
+          (*out)[off2 + 47] = static_cast<uint8_t>(rid >> 24);
+        }
+        ++pos;
+      }
+      off2 += 56 + payload_len;
+    }
+  }
+  std::shared_ptr<const std::vector<uint8_t>> result = out;
+  {
+    std::lock_guard<std::mutex> lock(g_resolved_stream_mu);
+    if (g_resolved_stream_cache.size() > 1024) {
+      for (auto it = g_resolved_stream_cache.begin();
+           it != g_resolved_stream_cache.end();) {
+        if (it->second.tmpl.expired()) it = g_resolved_stream_cache.erase(it);
+        else ++it;
+      }
+    }
+    ResolvedDrawStreamEntry entry;
+    entry.tmpl = tmpl;
+    entry.tokens = std::move(tokens);
+    entry.rids = std::move(rids);
+    entry.resolved = result;
+    g_resolved_stream_cache[tmpl.get()] = std::move(entry);
+  }
+  return result;
 }
 
 render::SceneContentKind ContentKindFor(render::SceneNodeKind kind) {
@@ -921,7 +1080,8 @@ uint32_t FindLayerRoot(
 
 render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                                    int32_t viewport_width,
-                                   int32_t viewport_height) {
+                                   int32_t viewport_height,
+                                   const render::SceneFrame* previous) {
   using render::SceneFrame;
   using render::SceneLayer;
   using render::SceneLayerKind;
@@ -1015,8 +1175,8 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     window_id_by_layer[layer.layer_id] = layer.window_id;
   }
 
-  uint32_t next_resource_id = 1;
-  std::unordered_map<uint64_t, uint32_t> image_resource_cache;
+  SceneResourceAllocator allocator;
+  allocator.Init(&frame, previous);
   for (const ViewNode& view : snapshot.nodes()) {
     if (frame.nodes.size() >= kSceneMaxNodes) break;
     SceneNode node;
@@ -1046,17 +1206,6 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     node.alpha = FloatProp(view, kPropAlpha, 1.0f);
     node.elevation = FloatProp(view, kPropElevation, 0.0f);
-    if (view.class_name.find("ZUILinearLayout2") != std::string::npos &&
-        node.bounds[2] - node.bounds[0] > 400) {
-      static int card_diag = 0;
-      if (card_diag < 8 || card_diag % 150 == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmSceneDiagCard",
-            "#%d alpha=%.2f vis=%d b=%d,%d,%d,%d",
-            card_diag, (double)node.alpha, IntProp(view, kPropVisibility, 0),
-            node.bounds[0], node.bounds[1], node.bounds[2], node.bounds[3]);
-      }
-      ++card_diag;
-    }
     node.background_color = ColorProp(view, kPropBackgroundColor);
     node.background_tint = ColorProp(view, kPropBackgroundTint);
     node.text_gravity = IntProp(view, kPropGravity, 0);
@@ -1260,21 +1409,6 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.text = text->s;
       node.text_size = FloatProp(view, kPropTextSize, 0.0f);
       node.text_color = ColorProp(view, kPropTextColor);
-      static int feed_text_diag = 0;
-      static int tab_text_diag = 0;
-      const bool is_feed_text = view.class_name.find("FeedTextView") != std::string::npos;
-      const bool is_tab_text = view.class_name.find("ZHTextView") != std::string::npos &&
-                               node.bounds[2] - node.bounds[0] <= 60 &&
-                               node.bounds[1] < 20 && node.bounds[3] > 20;
-      if ((is_feed_text && feed_text_diag < 25) || (is_tab_text && tab_text_diag < 8)) {
-        if (is_feed_text) ++feed_text_diag; else ++tab_text_diag;
-        __android_log_print(ANDROID_LOG_INFO, "NestVmSceneDiag",
-            "cls=%s text_len=%zu text_color=%08x ts=%.1f role=%d vis=%d alpha=%.2f b=%d,%d,%d,%d",
-            view.class_name.c_str(), node.text.size(), node.text_color,
-            (double)node.text_size, (int)node.semantic_role,
-            IntProp(view, kPropVisibility, 0), (double)node.alpha,
-            node.bounds[0], node.bounds[1], node.bounds[2], node.bounds[3]);
-      }
     }
     // AOSP TextView.onDraw：正文为空时绘制 hint 文案（hintTextColor 优先，
     // 否则沿用正文色）；仅叶子 TextView，不作用于 ViewGroup。
@@ -1348,92 +1482,79 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
 
     std::unordered_map<uint32_t, uint32_t> draw_token_to_rid;
-    if (draw != nullptr && draw->bytes != nullptr && !draw->bytes->empty() &&
-        next_resource_id < kSceneMaxResources) {
+    if (draw != nullptr && draw->bytes != nullptr && !draw->bytes->empty()) {
       auto tmpl = DrawStreamTemplateFor(draw->bytes);
       auto compact = ResolveDrawStreamTemplate(
-          tmpl, &frame, &next_resource_id, &draw_token_to_rid,
-          &image_resource_cache, node.node_generation);
+          tmpl, &allocator, &draw_token_to_rid, node.node_generation);
       SceneResource resource;
-      resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawStream;
       resource.bytes = compact != nullptr ? std::move(compact) : draw->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      node.draw_resource_id = resource.resource_id;
-      frame.resources.push_back(std::move(resource));
+      node.draw_resource_id = allocator.Allocate(std::move(resource));
     }
     const PropValue* overlay_draw = FindProp(view, kPropOverlayDraw);
     if (overlay_draw != nullptr && overlay_draw->bytes != nullptr &&
-        !overlay_draw->bytes->empty() && next_resource_id < kSceneMaxResources) {
+        !overlay_draw->bytes->empty()) {
       auto tmpl = DrawStreamTemplateFor(overlay_draw->bytes);
       auto compact = ResolveDrawStreamTemplate(
-          tmpl, &frame, &next_resource_id, &draw_token_to_rid,
-          &image_resource_cache, node.node_generation);
+          tmpl, &allocator, &draw_token_to_rid, node.node_generation);
       SceneResource resource;
-      resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawStream;
       resource.bytes = compact != nullptr ? std::move(compact) : overlay_draw->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      AddResourceRefProperty(&node, render::ScenePropertyKey::kOverlayDrawResource,
-                             resource.resource_id);
-      frame.resources.push_back(std::move(resource));
+      const uint32_t rid = allocator.Allocate(std::move(resource));
+      if (rid != 0) {
+        AddResourceRefProperty(&node, render::ScenePropertyKey::kOverlayDrawResource,
+                               rid);
+      }
     }
     const PropValue* background = FindProp(view, kPropBackgroundDrawable);
     if (background != nullptr && background->bytes != nullptr &&
-        !background->bytes->empty() && next_resource_id < kSceneMaxResources) {
+        !background->bytes->empty()) {
       SceneResource resource;
-      resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawableSpec;
       resource.bytes = background->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      node.background_resource_id = resource.resource_id;
-      frame.resources.push_back(std::move(resource));
+      node.background_resource_id = allocator.Allocate(std::move(resource));
     }
     const PropValue* foreground_spec = FindProp(view, kPropForegroundDrawable);
     if (foreground_spec != nullptr && foreground_spec->bytes != nullptr &&
-        !foreground_spec->bytes->empty() && next_resource_id < kSceneMaxResources) {
+        !foreground_spec->bytes->empty()) {
       SceneResource resource;
-      resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawableSpec;
       resource.bytes = foreground_spec->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      AddResourceRefProperty(&node, render::ScenePropertyKey::kForegroundSpecResource,
-                             resource.resource_id);
-      frame.resources.push_back(std::move(resource));
+      const uint32_t rid = allocator.Allocate(std::move(resource));
+      if (rid != 0) {
+        AddResourceRefProperty(&node, render::ScenePropertyKey::kForegroundSpecResource,
+                               rid);
+      }
     }
     const PropValue* foreground_draw = FindProp(view, kPropForegroundDraw);
     if (foreground_draw != nullptr && foreground_draw->bytes != nullptr &&
-        !foreground_draw->bytes->empty() && next_resource_id < kSceneMaxResources) {
+        !foreground_draw->bytes->empty()) {
       auto tmpl = DrawStreamTemplateFor(foreground_draw->bytes);
       auto compact = ResolveDrawStreamTemplate(
-          tmpl, &frame, &next_resource_id, &draw_token_to_rid,
-          &image_resource_cache, node.node_generation);
+          tmpl, &allocator, &draw_token_to_rid, node.node_generation);
       SceneResource resource;
-      resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kDrawStream;
       resource.bytes = compact != nullptr ? std::move(compact)
                                           : foreground_draw->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      AddResourceRefProperty(&node, render::ScenePropertyKey::kForegroundDrawResource,
-                             resource.resource_id);
-      frame.resources.push_back(std::move(resource));
+      const uint32_t rid = allocator.Allocate(std::move(resource));
+      if (rid != 0) {
+        AddResourceRefProperty(&node, render::ScenePropertyKey::kForegroundDrawResource,
+                               rid);
+      }
     }
     const PropValue* spans = FindProp(view, kPropTextSpans);
     if (spans != nullptr && spans->bytes != nullptr &&
-        !spans->bytes->empty() && next_resource_id < kSceneMaxResources) {
+        !spans->bytes->empty()) {
       SceneResource resource;
-      resource.resource_id = next_resource_id++;
       resource.generation = node.node_generation;
       resource.kind = SceneResourceKind::kTextSpans;
       resource.bytes = spans->bytes;
-      FinalizeResource(&resource, frame.process_id);
-      node.text_span_resource_id = resource.resource_id;
-      frame.resources.push_back(std::move(resource));
+      node.text_span_resource_id = allocator.Allocate(std::move(resource));
     }
     const PropValue* image_bytes =
         image != nullptr && image->bytes != nullptr && !image->bytes->empty() ? image
@@ -1445,33 +1566,19 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     if (image_bytes != nullptr) {
       const bool raw_pixels = image != nullptr || surface_pixels != nullptr;
       if (raw_pixels) {
-        const uint64_t content_hash = CachedContentHash(image_bytes->bytes);
-        const uint64_t key = ImageResourceKey(content_hash, image_bytes->bytes->size());
-        uint32_t rid = 0;
-        auto found = image_resource_cache.find(key);
-        if (found != image_resource_cache.end()) rid = found->second;
-        if (rid == 0 && next_resource_id < kSceneMaxResources) {
-          SceneResource resource;
-          resource.resource_id = next_resource_id++;
-          resource.generation = node.node_generation;
-          resource.kind = SceneResourceKind::kImagePixels;
-          resource.bytes = image_bytes->bytes;
-          resource.content_hash = content_hash;
-          FinalizeResource(&resource, frame.process_id);
-          rid = resource.resource_id;
-          frame.resources.push_back(std::move(resource));
-          image_resource_cache[key] = rid;
-        }
-        if (rid != 0) node.image_resource_id = rid;
-      } else if (next_resource_id < kSceneMaxResources) {
         SceneResource resource;
-        resource.resource_id = next_resource_id++;
+        resource.generation = node.node_generation;
+        resource.kind = SceneResourceKind::kImagePixels;
+        resource.bytes = image_bytes->bytes;
+        const uint32_t rid = allocator.Allocate(std::move(resource));
+        if (rid != 0) node.image_resource_id = rid;
+      } else {
+        SceneResource resource;
         resource.generation = node.node_generation;
         resource.kind = SceneResourceKind::kEncodedImage;
         resource.bytes = image_bytes->bytes;
-        FinalizeResource(&resource, frame.process_id);
-        node.image_resource_id = resource.resource_id;
-        frame.resources.push_back(std::move(resource));
+        const uint32_t rid = allocator.Allocate(std::move(resource));
+        if (rid != 0) node.image_resource_id = rid;
       }
     }
     // A SurfaceView/TextureView whose guest side only produced a CPU bitmap
@@ -2812,9 +2919,8 @@ bool ApplyScenePatch(const render::SceneFrame& base,
   return true;
 }
 
-std::vector<uint8_t> SubmitSceneFrame(const render::SceneFrame& input) {
+std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame next) {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
-  render::SceneFrame next = input;
   next.revision = g_has_scene_baseline ? g_last_scene_revision + 1 : 1;
   std::vector<uint8_t> bytes;
   bool layers_removed = false;
@@ -2823,7 +2929,7 @@ std::vector<uint8_t> SubmitSceneFrame(const render::SceneFrame& input) {
     for (const render::SceneLayer& layer : next.layers) {
       next_layers.insert(layer.layer_id);
     }
-    for (const render::SceneLayer& layer : g_last_scene_model.layers) {
+    for (const render::SceneLayer& layer : g_last_scene_model->layers) {
       if (next_layers.find(layer.layer_id) == next_layers.end()) {
         layers_removed = true;
         break;
@@ -2833,11 +2939,12 @@ std::vector<uint8_t> SubmitSceneFrame(const render::SceneFrame& input) {
   if (!g_has_scene_baseline || layers_removed) {
     bytes = SerializeSceneFrame(next);
   } else {
-    bytes = SerializeScenePatch(BuildScenePatch(g_last_scene_model, next));
+    render::ScenePatch patch = BuildScenePatch(*g_last_scene_model, next);
+    bytes = SerializeScenePatch(patch);
   }
   g_last_scene_frame = bytes;
-  g_last_scene_model = std::move(next);
-  g_last_scene_revision = g_last_scene_model.revision;
+  g_last_scene_revision = next.revision;
+  g_last_scene_model = std::make_shared<const render::SceneFrame>(std::move(next));
   g_has_scene_baseline = true;
   return bytes;
 }
@@ -2846,9 +2953,15 @@ void CacheSceneFrame(const render::SceneFrame& frame) {
   std::vector<uint8_t> bytes = SerializeSceneFrame(frame);
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
   g_last_scene_frame = std::move(bytes);
-  g_last_scene_model = frame;
+  g_last_scene_model = std::make_shared<const render::SceneFrame>(frame);
   g_last_scene_revision = frame.revision;
   g_has_scene_baseline = true;
+}
+
+std::shared_ptr<const render::SceneFrame> CopyLastSceneModel() {
+  std::lock_guard<std::mutex> lock(g_scene_cache_mu);
+  if (!g_has_scene_baseline) return nullptr;
+  return g_last_scene_model;
 }
 
 std::vector<uint8_t> CopyLastSceneFrame() {
@@ -2859,7 +2972,7 @@ std::vector<uint8_t> CopyLastSceneFrame() {
 void ResetSceneFrameCache() {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
   g_last_scene_frame.clear();
-  g_last_scene_model = render::SceneFrame();
+  g_last_scene_model.reset();
   g_has_scene_baseline = false;
   g_last_scene_revision = 0;
 }

@@ -29,7 +29,11 @@ final class SceneReader {
     private int headerRevision;
 
     SceneFrame readFrame(byte[] bytes) {
-        ByteBuffer in = open(bytes, 1);
+        return readFrame(bytes, 0, bytes == null ? 0 : bytes.length);
+    }
+
+    SceneFrame readFrame(byte[] bytes, int offset, int length) {
+        ByteBuffer in = open(bytes, offset, length, 1);
         SceneFrame frame = new SceneFrame();
         frame.revision = headerRevision;
         frame.processId = in.getInt();
@@ -74,7 +78,11 @@ final class SceneReader {
     }
 
     ScenePatch readPatch(byte[] bytes) {
-        ByteBuffer in = open(bytes, 2);
+        return readPatch(bytes, 0, bytes == null ? 0 : bytes.length);
+    }
+
+    ScenePatch readPatch(byte[] bytes, int offset, int length) {
+        ByteBuffer in = open(bytes, offset, length, 2);
         ScenePatch patch = new ScenePatch();
         patch.revision = headerRevision;
         patch.processId = in.getInt();
@@ -126,13 +134,15 @@ final class SceneReader {
         return patch;
     }
 
-    private ByteBuffer open(byte[] bytes, int expectedKind) {
+    private ByteBuffer open(byte[] bytes, int offset, int length, int expectedKind) {
         pendingNodeRefs.clear();
         pendingResourceRefs.clear();
-        if (bytes == null || bytes.length < HEADER_BYTES) {
+        if (bytes == null || offset < 0 || length < HEADER_BYTES
+                || offset > bytes.length - length) {
             throw new IllegalArgumentException("short scene header");
         }
-        ByteBuffer in = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer in = ByteBuffer.wrap(bytes, offset, length).slice()
+                .order(ByteOrder.LITTLE_ENDIAN);
         if (in.getInt() != 0x314E4353) {
             throw new IllegalArgumentException("bad scene magic");
         }
@@ -429,8 +439,10 @@ final class SceneReader {
                         + " dims=" + resource.dimensions[0] + "x" + resource.dimensions[1]
                         + " size=" + size);
             }
-            resource.bytes = new byte[size];
-            in.get(resource.bytes);
+            resource.bytes = in.array();
+            resource.bytesOffset = in.arrayOffset() + in.position();
+            resource.bytesLength = size;
+            in.position(in.position() + size);
             if (resources.put(resource.resourceId, resource) != null) {
                 throw new IllegalArgumentException("duplicate scene resource id");
             }

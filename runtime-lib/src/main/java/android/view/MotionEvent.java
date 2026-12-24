@@ -55,6 +55,14 @@ public final class MotionEvent extends InputEvent {
     public static final int FLAG_TAINTED = 0x80000000;
 
     private static final int MAX_POINTERS = 16;
+    // 历史采样（输入批量合并时由 VM 填充，对齐 AOSP InputDispatcher
+    // motion batching: 目标消费落后时多个 MOVE 合并为一个 MotionEvent）。
+    private static final int MAX_HISTORY = 8;
+
+    private int mHistorySize;
+    private final float[] mHistoricalX = new float[MAX_HISTORY * MAX_POINTERS];
+    private final float[] mHistoricalY = new float[MAX_HISTORY * MAX_POINTERS];
+    private final long[] mHistoricalEventTime = new long[MAX_HISTORY];
 
     private final float[] mX = new float[MAX_POINTERS];
     private final float[] mY = new float[MAX_POINTERS];
@@ -563,27 +571,38 @@ public final class MotionEvent extends InputEvent {
     }
 
     public final int getHistorySize() {
-        return 0;
+        return this.mHistorySize;
     }
 
     public final long getHistoricalEventTime(int pos) {
-        return this.mEventTime;
+        if (this.mHistoricalEventTime == null || pos < 0 || pos >= this.mHistorySize) {
+            return this.mEventTime;
+        }
+        return this.mHistoricalEventTime[pos];
     }
 
     public final float getHistoricalX(int pos) {
-        return getX();
+        return getHistoricalX(0, pos);
     }
 
     public final float getHistoricalY(int pos) {
-        return getY();
+        return getHistoricalY(0, pos);
     }
 
     public final float getHistoricalX(int pointerIndex, int pos) {
-        return getX(pointerIndex);
+        if (this.mHistoricalX == null || pos < 0 || pos >= this.mHistorySize ||
+                pointerIndex < 0 || pointerIndex >= MAX_POINTERS) {
+            return getX(pointerIndex);
+        }
+        return this.mHistoricalX[pos * MAX_POINTERS + pointerIndex];
     }
 
     public final float getHistoricalY(int pointerIndex, int pos) {
-        return getY(pointerIndex);
+        if (this.mHistoricalY == null || pos < 0 || pos >= this.mHistorySize ||
+                pointerIndex < 0 || pointerIndex >= MAX_POINTERS) {
+            return getY(pointerIndex);
+        }
+        return this.mHistoricalY[pos * MAX_POINTERS + pointerIndex];
     }
 
     public final boolean isTainted() {

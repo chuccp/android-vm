@@ -451,7 +451,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setLayoutParams(ViewGroup.LayoutParams params) {
         if (params == null) throw new NullPointerException("Layout parameters cannot be null");
         mLayoutParams = params;
+        resolveLayoutParams();
+        if (mParent instanceof ViewGroup) {
+            ((ViewGroup) mParent).onSetLayoutParams(this, params);
+        }
         requestLayout();
+    }
+
+    /** AOSP View.resolveLayoutParams：把 START/END 锚点按当前布局方向解析到 LP。 */
+    public void resolveLayoutParams() {
+        if (mLayoutParams != null) {
+            mLayoutParams.resolveLayoutDirection(getLayoutDirection());
+        }
     }
 
     public int getLeft() { return mLeft; }
@@ -889,6 +900,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (mLayoutDirection != layoutDirection) {
             mLayoutDirection = layoutDirection;
             onRtlPropertiesChanged(layoutDirection);
+            resolveLayoutParams();
             requestLayout();
             invalidate();
         }

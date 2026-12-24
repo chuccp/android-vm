@@ -38,10 +38,12 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #endif
 
 #include "core/builtins.h"
+#include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
 #include "core/exception.h"
 #include "core/interpreter_diagnostics.h"
@@ -1230,6 +1232,26 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
         return false;
       }
       if (!CheckRef(state, frame, receiver, WordReg(cs, 0), "invoke receiver")) return false;
+      const uintptr_t recv_ptr_bits = reinterpret_cast<uintptr_t>(receiver);
+      // VClass 类镜像对象是宿主指针（非 guest 堆起点），因此不能要求 IsHeapStart；
+      // 这里只拦截明显不可能映射的低地址/未对齐接收者（如 0x8_00000000）。
+      if (__builtin_expect(recv_ptr_bits < 0x1000000000ULL ||
+                               (recv_ptr_bits & 7u) != 0, 0)) {
+        // 宿主绘图/生命周期驱动把损坏的引用当接收者传入（例如 0x8_00000000），
+        // 按 JVM 语义抛异常而不是解引用导致宿主进程 SIGSEGV。
+        char buf[640];
+        const std::string where = frame.method != nullptr
+            ? (frame.method->declaring != nullptr ? frame.method->declaring->descriptor : "?")
+                  + ("." + frame.method->name)
+            : "?";
+        std::snprintf(buf, sizeof(buf),
+            "invalid invoke receiver 0x%llx at %s@%u callee=%s",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(receiver)),
+            where.c_str(), frame.dex_pc, MethodSigStr(resolved).c_str());
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmBadReceiver", "%s", buf);
+        ThrowNullPointerException(state, buf);
+        return false;
+      }
       const uintptr_t recv_bits = reinterpret_cast<uintptr_t>(receiver);
       if (__builtin_expect(recv_bits != 0 && (recv_bits < 0x10000 || (recv_bits & 3) != 0), 0)) {
         // 诊断面：非法接收者引用（如整型值被当作对象）直接触发宿主 SIGSEGV。
@@ -1640,21 +1662,354 @@ bool MarshalFromWords(VMState& state, Frame& frame, const CallSite& cs, uint32_t
   return true;
 }
 
+
+// ---- VarHandle 实例字段 accessor 快速路径（通用 jdk.internal.misc.Unsafe 语义）----
+// VarHandle accessor 走 invoke-polymorphic；默认路径每次构造 AccessDescriptor/
+// MethodType 描述符字符串并解释执行 guard_*（坐标装箱 + Object[] varargs）。
+// 对“实例字段 + int/long/引用类型 + 常用 access mode”直接按 VarHandle.java
+// accessInstanceInt/Long/Object 的同一 Unsafe 原语语义在 C++ 内执行，避免描述符/
+// 装箱/guard 解释开销；任何形状/类型不匹配（static/array/float/double/boolean 等）
+// 一律回落到原 guard 路径，行为保持等价。
+namespace {
+
+struct VarHandleFastCache {
+  uint64_t linker_id = 0;
+  VClass* cls = nullptr;
+  uint32_t kind_off = 0;
+  uint32_t type_off = 0;
+  uint32_t offset_off = 0;
+  bool ok = false;
+};
+thread_local VarHandleFastCache g_vh_fast_cache;
+
+int VarHandleAccessModeFromName(std::string_view n) {
+  if (n == "get") return 0;
+  if (n == "set") return 1;
+  if (n == "getVolatile") return 2;
+  if (n == "setVolatile") return 3;
+  if (n == "getAcquire") return 4;
+  if (n == "setRelease") return 5;
+  if (n == "getOpaque") return 6;
+  if (n == "setOpaque") return 7;
+  if (n == "compareAndSet") return 8;
+  if (n == "compareAndExchange") return 9;
+  if (n == "compareAndExchangeAcquire") return 10;
+  if (n == "compareAndExchangeRelease") return 11;
+  if (n == "weakCompareAndSetPlain") return 12;
+  if (n == "weakCompareAndSet") return 13;
+  if (n == "weakCompareAndSetAcquire") return 14;
+  if (n == "weakCompareAndSetRelease") return 15;
+  if (n == "getAndSet") return 16;
+  if (n == "getAndSetAcquire") return 17;
+  if (n == "getAndSetRelease") return 18;
+  if (n == "getAndAdd") return 19;
+  if (n == "getAndAddAcquire") return 20;
+  if (n == "getAndAddRelease") return 21;
+  if (n == "getAndBitwiseOr") return 22;
+  if (n == "getAndBitwiseOrRelease") return 23;
+  if (n == "getAndBitwiseOrAcquire") return 24;
+  if (n == "getAndBitwiseAnd") return 25;
+  if (n == "getAndBitwiseAndRelease") return 26;
+  if (n == "getAndBitwiseAndAcquire") return 27;
+  if (n == "getAndBitwiseXor") return 28;
+  if (n == "getAndBitwiseXorRelease") return 29;
+  if (n == "getAndBitwiseXorAcquire") return 30;
+  return -1;
+}
+
+bool VarHandleCacheOffsets(const VMState& state, VClass* cls, VarHandleFastCache* out) {
+  uint64_t id = state.linker != nullptr ? state.linker->InstanceId() : 0;
+  if (out->cls == cls && out->linker_id == id) return out->ok;
+  out->linker_id = id;
+  out->cls = cls;
+  out->ok = false;
+  bool have_kind = false, have_type = false, have_off = false;
+  for (const auto& f : cls->instance_fields) {
+    if (f.name == "kind") {
+      out->kind_off = f.offset;
+      have_kind = true;
+    } else if (f.name == "type") {
+      out->type_off = f.offset;
+      have_type = true;
+    } else if (f.name == "fieldOffset") {
+      out->offset_off = f.offset;
+      have_off = true;
+    }
+  }
+  out->ok = have_kind && have_type && have_off;
+  return out->ok;
+}
+
+bool VarHandleShapeMatchesField(std::string_view desc, char field_kind) {
+  if (field_kind == 'I') return desc == "I";
+  if (field_kind == 'J') return desc == "J";
+  return !desc.empty() && (desc[0] == 'L' || desc[0] == '[');
+}
+
+// 返回：0=不适用（回落 guard 路径），1=已执行，-1=已抛异常。
+int TryVarHandleInstanceFieldFast(VMState& state, Frame& frame, const CallSite& cs,
+                                  uint16_t proto_idx, const std::string& name,
+                                  ObjHeader* handle, Value* result) {
+  const int mode = VarHandleAccessModeFromName(name);
+  if (mode < 0 || mode > 30) return 0;
+
+  VClass* hcls = reinterpret_cast<VObject*>(handle)->klass;
+  if (hcls == nullptr || hcls->vclass_magic != VClass::kMagic) return 0;
+  VarHandleFastCache* cache = &g_vh_fast_cache;
+  if (!VarHandleCacheOffsets(state, hcls, cache)) return 0;
+
+  const uint8_t* hbase = reinterpret_cast<VObject*>(handle)->field_data();
+  int32_t kind = 0;
+  int64_t field_off = -1;
+  ObjHeader* type_obj = nullptr;
+  std::memcpy(&kind, hbase + cache->kind_off, sizeof(kind));
+  std::memcpy(&type_obj, hbase + cache->type_off, sizeof(type_obj));
+  std::memcpy(&field_off, hbase + cache->offset_off, sizeof(field_off));
+  if (kind != 0 || field_off < 0 || type_obj == nullptr) return 0;
+  VClass* tcls = reinterpret_cast<VClass*>(type_obj);
+  if (tcls->vclass_magic != VClass::kMagic) return 0;
+  char field_kind = 0;
+  if (tcls->is_primitive) {
+    if (tcls->primitive_type == 'I') field_kind = 'I';
+    else if (tcls->primitive_type == 'J') field_kind = 'J';
+    else return 0;
+  } else {
+    field_kind = 'L';
+  }
+
+  const dex::DexFile* dex = frame.method->dex_file;
+  const uint32_t np = dex->GetProtoParamCount(proto_idx);
+  if (np == 0 || np > 4) return 0;
+  auto ptype = [&](uint32_t i) -> std::string_view {
+    return dex->GetTypeDescriptor(dex->GetProtoParamTypeIdx(proto_idx, i));
+  };
+  std::string_view ret = dex->GetTypeDescriptor(dex->GetProto(proto_idx).return_type_idx);
+
+  // 按 access mode 校验调用点形状（与 VarHandle.accessModeType 对应）
+  bool is_get = false, is_set = false, is_cas = false, is_cae = false;
+  bool is_get_set = false, is_get_add = false, is_bitwise = false;
+  switch (mode) {
+    case 0: case 2: case 4: case 6: is_get = true; break;
+    case 1: case 3: case 5: case 7: is_set = true; break;
+    case 8: case 12: case 13: case 14: case 15: is_cas = true; break;
+    case 9: case 10: case 11: is_cae = true; break;
+    case 16: case 17: case 18: is_get_set = true; break;
+    case 19: case 20: case 21: is_get_add = true; break;
+    case 22: case 23: case 24: case 25: case 26: case 27:
+    case 28: case 29: case 30: is_bitwise = true; break;
+    default: return 0;
+  }
+  if (field_kind == 'L' && (is_get_add || is_bitwise)) return 0;
+
+  std::string_view p0 = ptype(0);
+  if (p0.empty() || (p0[0] != 'L' && p0[0] != '[')) return 0;
+  if (is_get) {
+    if (np != 1 || !VarHandleShapeMatchesField(ret, field_kind)) return 0;
+  } else if (is_set) {
+    if (np != 2 || ret != "V" || !VarHandleShapeMatchesField(ptype(1), field_kind)) return 0;
+  } else if (is_cas) {
+    if (np != 3 || ret != "Z" || !VarHandleShapeMatchesField(ptype(1), field_kind) ||
+        !VarHandleShapeMatchesField(ptype(2), field_kind)) return 0;
+  } else if (is_cae) {
+    if (np != 3 || !VarHandleShapeMatchesField(ret, field_kind) ||
+        !VarHandleShapeMatchesField(ptype(1), field_kind) ||
+        !VarHandleShapeMatchesField(ptype(2), field_kind)) return 0;
+  } else {  // get_set / get_add / bitwise
+    if (np != 2 || !VarHandleShapeMatchesField(ret, field_kind) ||
+        !VarHandleShapeMatchesField(ptype(1), field_kind)) return 0;
+  }
+
+  // 坐标读取（word 0 = VarHandle receiver；坐标从 word 1 起）；先校验槽范围，
+  // 参数/寄存器布局异常时回落原路径处理，避免半途失败。
+  {
+    uint32_t cursor = 1;
+    for (uint32_t i = 0; i < np; i++) {
+      std::string_view p = ptype(i);
+      const uint32_t need = (p == "J" || p == "D") ? 2 : 1;
+      if (cursor + need > cs.count) return 0;
+      if (WordReg(cs, cursor) + need * 2 > frame.regs.size()) return 0;
+      cursor += need;
+    }
+  }
+  uint32_t word = 1;
+  const uint32_t recv_word = WordReg(cs, word);
+  ObjHeader* recv = GetRef(frame, recv_word);
+  if (recv == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "VarHandle receiver");
+    return -1;
+  }
+  if (!CheckRef(state, frame, recv, recv_word, "poly coord")) return -1;
+  word += 1;
+  bool check_failed = false;
+  auto fetch_coord = [&](std::string_view p, Value* out) -> void {
+    const bool wide = (p == "J" || p == "D");
+    const uint32_t src = WordReg(cs, word);
+    *out = Value{};
+    if (wide) {
+      out->l = GetL(frame, src);
+    } else if (!p.empty() && (p[0] == 'L' || p[0] == '[')) {
+      out->ref = GetRef(frame, src);
+      if (out->ref != nullptr && !CheckRef(state, frame, out->ref, src, "poly coord")) {
+        check_failed = true;
+      }
+    } else {
+      out->i = GetI(frame, src);
+    }
+    word += wide ? 2 : 1;
+  };
+  Value v1{}, v2{};
+  if (np >= 2) fetch_coord(ptype(1), &v1);
+  if (!check_failed && np >= 3) fetch_coord(ptype(2), &v2);
+  if (check_failed) return -1;
+
+  Value uargs[4] = {};
+  uargs[0].ref = recv;
+  uargs[1].l = field_off;
+  bool ok = true;
+  Value r{};
+  auto finish = [&]() -> int {
+    if (!ok || state.HasPendingException()) return -1;
+    *result = r;
+    return 1;
+  };
+
+  if (field_kind == 'I') {
+    if (is_get) {
+      r = UnsafeGetInt(state, nullptr, uargs, 2, &ok);
+    } else if (is_set) {
+      uargs[2].i = v1.i;
+      UnsafePutInt(state, nullptr, uargs, 3, &ok);
+      r = Value{};
+    } else if (is_cas) {
+      uargs[2].i = v1.i;
+      uargs[3].i = v2.i;
+      r = UnsafeCompareAndSetInt(state, nullptr, uargs, 4, &ok);
+    } else if (is_cae) {
+      uargs[2].i = v1.i;
+      uargs[3].i = v2.i;
+      r = UnsafeCompareAndExchangeInt(state, nullptr, uargs, 4, &ok);
+    } else if (is_get_set) {
+      uargs[2].i = v1.i;
+      r = UnsafeGetAndSetInt(state, nullptr, uargs, 3, &ok);
+    } else if (is_get_add) {
+      uargs[2].i = v1.i;
+      r = UnsafeGetAndAddInt(state, nullptr, uargs, 3, &ok);
+    } else {
+      const int32_t arg = v1.i;
+      for (;;) {
+        Value old = UnsafeGetInt(state, nullptr, uargs, 2, &ok);
+        if (!ok) return -1;
+        int32_t next = (mode <= 24) ? (old.i | arg)
+                                      : (mode <= 27 ? (old.i & arg) : (old.i ^ arg));
+        Value c[4] = {};
+        c[0] = uargs[0];
+        c[1] = uargs[1];
+        c[2].i = old.i;
+        c[3].i = next;
+        Value cas = UnsafeCompareAndSetInt(state, nullptr, c, 4, &ok);
+        if (!ok) return -1;
+        if (cas.i != 0) {
+          r = old;
+          break;
+        }
+      }
+    }
+    return finish();
+  }
+
+  if (field_kind == 'J') {
+    if (is_get) {
+      r = UnsafeGetLong(state, nullptr, uargs, 2, &ok);
+    } else if (is_set) {
+      uargs[2].l = v1.l;
+      UnsafePutLong(state, nullptr, uargs, 3, &ok);
+      r = Value{};
+    } else if (is_cas) {
+      uargs[2].l = v1.l;
+      uargs[3].l = v2.l;
+      r = UnsafeCompareAndSetLong(state, nullptr, uargs, 4, &ok);
+    } else if (is_cae) {
+      uargs[2].l = v1.l;
+      uargs[3].l = v2.l;
+      r = UnsafeCompareAndExchangeLong(state, nullptr, uargs, 4, &ok);
+    } else if (is_get_set) {
+      uargs[2].l = v1.l;
+      r = UnsafeGetAndSetLong(state, nullptr, uargs, 3, &ok);
+    } else if (is_get_add) {
+      uargs[2].l = v1.l;
+      r = UnsafeGetAndAddLong(state, nullptr, uargs, 3, &ok);
+    } else {
+      const int64_t arg = v1.l;
+      for (;;) {
+        Value old = UnsafeGetLong(state, nullptr, uargs, 2, &ok);
+        if (!ok) return -1;
+        int64_t next = (mode <= 24) ? (old.l | arg)
+                                     : (mode <= 27 ? (old.l & arg) : (old.l ^ arg));
+        Value c[4] = {};
+        c[0] = uargs[0];
+        c[1] = uargs[1];
+        c[2].l = old.l;
+        c[3].l = next;
+        Value cas = UnsafeCompareAndSetLong(state, nullptr, c, 4, &ok);
+        if (!ok) return -1;
+        if (cas.i != 0) {
+          r = old;
+          break;
+        }
+      }
+    }
+    return finish();
+  }
+
+  // 引用字段（含对象数组类型字段）
+  if (is_get) {
+    r = UnsafeGetObject(state, nullptr, uargs, 2, &ok);
+  } else if (is_set) {
+    uargs[2].ref = v1.ref;
+    UnsafePutObject(state, nullptr, uargs, 3, &ok);
+    r = Value{};
+  } else if (is_cas) {
+    uargs[2].ref = v1.ref;
+    uargs[3].ref = v2.ref;
+    r = UnsafeCompareAndSetObject(state, nullptr, uargs, 4, &ok);
+  } else if (is_cae) {
+    uargs[2].ref = v1.ref;
+    uargs[3].ref = v2.ref;
+    r = UnsafeCompareAndExchangeObject(state, nullptr, uargs, 4, &ok);
+  } else if (is_get_set) {
+    uargs[2].ref = v1.ref;
+    r = UnsafeGetAndSetObject(state, nullptr, uargs, 3, &ok);
+  } else {
+    return 0;
+  }
+  return finish();
+}
+
+}  // namespace
+
+
 bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_t proto_idx,
                        Value* result) {
   const dex::DexFile* dex = frame.method->dex_file;
   const dex::MethodId& mid = dex->GetMethodId(cs.idx);
-  std::string name = dex->GetString(mid.name_idx);
-  std::string decl(dex->GetTypeDescriptor(mid.class_idx));
+  const std::string& name = dex->GetString(mid.name_idx);
+  const std::string_view decl = dex->GetTypeDescriptor(mid.class_idx);
 
-  // 调用点 proto：坐标形 + 返回（不含 handle/MemberName 所在的 receiver 槽）
+  // 调用点 proto：坐标形 + 返回（不含 handle/MemberName 所在的 receiver 槽）。
+  // 延迟构建：VarHandle 快速路径命中时无需构造 ptypes/ret 字符串。
   const uint32_t np = dex->GetProtoParamCount(proto_idx);
   std::vector<std::string> ptypes;
-  ptypes.reserve(np);
-  for (uint32_t i = 0; i < np; i++) {
-    ptypes.emplace_back(dex->GetTypeDescriptor(dex->GetProtoParamTypeIdx(proto_idx, i)));
-  }
-  std::string ret(dex->GetTypeDescriptor(dex->GetProto(proto_idx).return_type_idx));
+  std::string ret;
+  bool proto_loaded = false;
+  auto load_proto = [&]() {
+    if (proto_loaded) return;
+    proto_loaded = true;
+    ptypes.reserve(np);
+    for (uint32_t i = 0; i < np; i++) {
+      ptypes.emplace_back(dex->GetTypeDescriptor(dex->GetProtoParamTypeIdx(proto_idx, i)));
+    }
+    ret.assign(dex->GetTypeDescriptor(dex->GetProto(proto_idx).return_type_idx));
+  };
 
   // ---- 形状 1：VarHandle accessor → VarHandleGuards.guard_* ----
   if (decl == "Ljava/lang/invoke/VarHandle;") {
@@ -1664,6 +2019,9 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
       return false;
     }
     if (!CheckRef(state, frame, handle, WordReg(cs, 0), "VarHandle")) return false;
+    const int fast = TryVarHandleInstanceFieldFast(state, frame, cs, proto_idx, name, handle, result);
+    if (fast != 0) return fast > 0;
+    load_proto();
     std::string shape;
     for (const auto& p : ptypes) shape.push_back(EraseShapeChar(p));
     std::string guard_name = "guard_" + shape + "_" + std::string(1, EraseShapeChar(ret));
@@ -1762,6 +2120,7 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
   // ---- 形状 2：MethodHandle marker → MemberName 目标基础派发 ----
   if (decl == "Ljava/lang/invoke/MethodHandle;" ||
       decl == "Ljava/lang/invoke/MethodHandleNatives;") {
+    load_proto();
     const bool is_link =
         name == "linkToStatic" || name == "linkToVirtual" || name == "linkToSpecial" ||
         name == "linkToInterface";
@@ -1790,7 +2149,7 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
     }
     if (mn_obj == nullptr) {
       state.ThrowNew("Ljava/lang/IllegalStateException;",
-                     "MethodHandle marker without MemberName: " + name);
+                     "MethodHandle marker without MemberName: " + std::string(name));
       return false;
     }
     VObject* mno = reinterpret_cast<VObject*>(mn_obj);
@@ -1959,7 +2318,7 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
     return InvokeMethod(state, target, args.data(), args.size(), result);
   }
 
-  ThrowUnsupportedOperationException(state, "invoke-polymorphic on " + decl + "." + name);
+  ThrowUnsupportedOperationException(state, "invoke-polymorphic on " + std::string(decl) + "." + name);
   return false;
 }
 
@@ -2831,6 +3190,99 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                            Frame& frame, std::vector<Frame*>& frame_stack,
                            ObjHeader*& pending_exception) {
   const VMethod* method = frame.method;
+  // TEMP DIAG: 单次 guest 方法调用 wall/cpu 耗时（debug.nestvm.tpeslow=1）。
+  struct SlowCallDiagGuard {
+    bool on = false;
+    int64_t t0 = 0;
+    int64_t c0 = 0;
+    const VMethod* method = nullptr;
+    SlowCallDiagGuard(const VMethod* m) {
+      static const bool enabled = [] {
+#if defined(__ANDROID__)
+        char value[PROP_VALUE_MAX] = {};
+        __system_property_get("debug.nestvm.tpeslow", value);
+        return value[0] == '1';
+#else
+        return false;
+#endif
+      }();
+      if (!enabled || m == nullptr) return;
+      on = true;
+      method = m;
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      t0 = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      c0 = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+    }
+    ~SlowCallDiagGuard() {
+      if (!on) return;
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      int64_t cnow = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+      int64_t wall = now - t0;
+      int64_t cpu = cnow - c0;
+      if (wall < 80000) return;
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmCallSlow",
+          "wall_us=%lld cpu_us=%lld depth=%zu %s.%s",
+          static_cast<long long>(wall), static_cast<long long>(cpu),
+          CurrentExecutionContext() != nullptr
+              ? CurrentExecutionContext()->frame_stack.size()
+              : 0,
+          method->declaring != nullptr ? method->declaring->descriptor.c_str() : "?",
+          method->name.c_str());
+    }
+  } slow_diag{method};
+  // TEMP DIAG: measure ThreadPoolExecutor.execute call count/duration
+  struct TpeDiagGuard {
+    bool on = false;
+    int64_t t0 = 0;
+    int64_t c0 = 0;
+    static int64_t CpuUs() {
+      struct timespec ts;
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+      return static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+    }
+    TpeDiagGuard(const VMethod* m) {
+      if (m != nullptr && m->declaring != nullptr && m->name == "execute" &&
+          m->declaring->descriptor.find("Ljava/util/concurrent/ThreadPoolExecutor;") !=
+              std::string::npos) {
+        on = true;
+        t0 = std::chrono::duration_cast<std::chrono::microseconds>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+                 .count();
+        c0 = CpuUs();
+      }
+    }
+    ~TpeDiagGuard() {
+      if (!on) return;
+      int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+      int64_t dt = now - t0;
+      int64_t dc = CpuUs() - c0;
+      static std::atomic<uint64_t> cnt{0}, total{0}, maxv{0}, over1ms{0}, cpu_total{0};
+      uint64_t c = cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+      total.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
+      cpu_total.fetch_add(static_cast<uint64_t>(dc < 0 ? 0 : dc), std::memory_order_relaxed);
+      if (dt > 1000) over1ms.fetch_add(1, std::memory_order_relaxed);
+      uint64_t old = maxv.load(std::memory_order_relaxed);
+      while (static_cast<uint64_t>(dt) > old &&
+             !maxv.compare_exchange_weak(old, static_cast<uint64_t>(dt))) {}
+      if ((c & 1023u) == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmTpeDiag",
+                            "cnt=%llu total_us=%llu cpu_us=%llu max_us=%llu over1ms=%llu",
+                            static_cast<unsigned long long>(c),
+                            static_cast<unsigned long long>(total.load() / 1),
+                            static_cast<unsigned long long>(cpu_total.load()),
+                            static_cast<unsigned long long>(maxv.load()),
+                            static_cast<unsigned long long>(over1ms.load()));
+      }
+    }
+  } tpe_diag{method};
   const dex::CodeItem* code = method->code;
   const uint32_t nregs = code->registers_size;
   if (frame.regs.size() < 2u * (nregs + 1u)) frame.regs.resize(2u * (nregs + 1u), 0u);

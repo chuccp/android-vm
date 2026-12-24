@@ -962,7 +962,7 @@ public final class SceneStore {
         }
         long totalBytes = 0;
         for (SceneResource resource : resources.values()) {
-            if (resource.bytes != null) totalBytes += resource.bytes.length;
+            if (resource.bytes != null) totalBytes += resource.bytesLength;
         }
         if (totalBytes > SceneSemantics.MAX_RESOURCE_BYTES) {
             lastError = "scene resources overflow";
@@ -1090,7 +1090,7 @@ public final class SceneStore {
         }
         long totalResourceBytes = 0;
         for (SceneResource resource : candidate.resources.values()) {
-            if (resource.bytes != null) totalResourceBytes += resource.bytes.length;
+            if (resource.bytes != null) totalResourceBytes += resource.bytesLength;
             if (candidate.processId != 0 && resource.processId != 0
                     && resource.processId != candidate.processId) {
                 return "scene resource process mismatch";

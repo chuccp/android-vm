@@ -248,20 +248,24 @@ public final class SceneView extends FrameLayout implements PressFeedbackHost {
     }
 
     public boolean setScene(byte[] envelope) {
-        if (envelope == null || envelope.length < 19) return false;
+        return setScene(envelope, 0, envelope == null ? 0 : envelope.length);
+    }
+
+    public boolean setScene(byte[] data, int offset, int length) {
+        if (data == null || length < 19) return false;
         long decodeStart = System.nanoTime();
-        int kind = SceneCodec.frameKind(envelope);
+        int kind = SceneCodec.frameKind(data, offset, length);
         SceneFrame decodedFrame = null;
         ScenePatch decodedPatch = null;
         if (kind == SceneCodec.KIND_FULL) {
-            decodedFrame = SceneCodec.decodeFrame(envelope);
+            decodedFrame = SceneCodec.decodeFrame(data, offset, length);
         } else if (kind == SceneCodec.KIND_PATCH) {
-            decodedPatch = SceneCodec.decodePatch(envelope);
+            decodedPatch = SceneCodec.decodePatch(data, offset, length);
         } else {
             diagnostics.recordProtocolError("unknown scene kind " + kind);
             return false;
         }
-        diagnostics.recordDecoded(envelope, System.nanoTime() - decodeStart);
+        diagnostics.recordDecoded(data, System.nanoTime() - decodeStart);
         if ((kind == SceneCodec.KIND_FULL && decodedFrame == null)
                 || (kind == SceneCodec.KIND_PATCH && decodedPatch == null)) {
             diagnostics.recordProtocolError(SceneCodec.lastError());

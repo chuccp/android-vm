@@ -162,6 +162,16 @@ public:
     return std::string();
   }
 
+  uint64_t FindModuleBaseAt(uint64_t address) const {
+    for (const auto &module : modules_) {
+      if (module == nullptr) continue;
+      if (address >= module->base() &&
+          address < module->base() + module->mapped_size()) {
+        return module->base();
+      }
+    }
+    return 0;
+  }
   bool has_executable_guest_range() const {
     return address_space_.HasExecutableRange();
   }

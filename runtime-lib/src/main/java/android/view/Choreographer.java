@@ -101,11 +101,15 @@ public final class Choreographer {
             if (choreographer == null) return false;
             if (sLastMainDispatchNanos != 0L &&
                     frameTimeNanos - sLastMainDispatchNanos < 15_000_000L) {
-                return choreographer.hasPendingSoon();
+                boolean hp = choreographer.hasPendingSoon();
+                android.util.Log.i("NestVmChoreoDbg", "skip frame=" + frameTimeNanos + " last=" + sLastMainDispatchNanos + " cb=" + choreographer.mCallbacks.size() + " hp=" + hp);
+                return hp;
             }
             sLastMainDispatchNanos = frameTimeNanos;
         }
-        return choreographer.dispatchFrame(frameTimeNanos);
+        boolean r = choreographer.dispatchFrame(frameTimeNanos);
+        android.util.Log.i("NestVmChoreoDbg", "dispatch frame=" + frameTimeNanos + " r=" + r + " left=" + choreographer.mCallbacks.size());
+        return r;
     }
 
     private boolean hasPendingSoon() {
@@ -180,6 +184,7 @@ public final class Choreographer {
             }
         }
         if (due != null) {
+            android.util.Log.i("NestVmChoreoDbg", "due=" + due.size() + " cb=" + due.get(0).callback.getClass().getName());
             for (int i = 0; i < due.size(); i++) {
                 FrameCallback cb = due.get(i).callback;
                 try {

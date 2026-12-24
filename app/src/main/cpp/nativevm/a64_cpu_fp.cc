@@ -2525,52 +2525,82 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true; return true;
   }
   const uint32_t vector_fp_widen_narrow = instruction & 0xBF3FFC00u;
-  const bool vector_fp_narrow =
-      vector_fp_widen_narrow == 0x0E216800u ||
-      vector_fp_widen_narrow == 0x0E616800u;
+  const bool vector_fp_narrow = vector_fp_widen_narrow == 0x0E216800u;
   const bool vector_fp_narrow_round_odd =
       vector_fp_widen_narrow == 0x2E616800u;
-  const bool vector_fp_widen =
-      vector_fp_widen_narrow == 0x0E217800u ||
-      vector_fp_widen_narrow == 0x0E617800u;
+  const bool vector_fp_widen = vector_fp_widen_narrow == 0x0E217800u;
   if (vector_fp_narrow || vector_fp_narrow_round_odd || vector_fp_widen) {
-    const bool half_pair = vector_fp_widen_narrow == 0x0E216800u ||
-                           vector_fp_widen_narrow == 0x0E217800u;
+    // bits[22]（sz）决定元素宽度对：0 = 16↔32（4H↔4S），1 = 32↔64（2S↔2D）；
+    // bits[30]（Q）选择 FCVT{L,N}2 取源/写目标的上半区。先前把 sz 掩掉，
+    // 导致 FCVTL Vd.2D, Vn.2S 被当作 4H→4S 执行。
+    const bool half_pair = (instruction & 0x00400000u) == 0;
     const size_t narrow_size = half_pair ? 2u : 4u;
     const size_t wide_size = half_pair ? 4u : 8u;
-    const unsigned source_type = half_pair ? 0u : 1u;
-    const unsigned destination_type = half_pair ? 2u : 0u;
+    const unsigned narrow_type = half_pair ? 2u : 0u;
+    const unsigned wide_type = half_pair ? 0u : 1u;
     const bool upper_half = (instruction & 0x40000000u) != 0;
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint8_t src_bytes[16];
+    uint8_t out_bytes[16];
+    std::memcpy(src_bytes, context_.vector[source], 16);
+    std::memcpy(out_bytes, context_.vector[destination], 16);
+    auto read_lane = [](const uint8_t* base, size_t offset,
+                        unsigned type) -> long double {
+      if (type == 1u) {
+        double d = 0;
+        std::memcpy(&d, base + offset, sizeof(d));
+        return d;
+      }
+      if (type == 2u) {
+        uint16_t h = 0;
+        std::memcpy(&h, base + offset, sizeof(h));
+        return HalfToFloat(h);
+      }
+      float f = 0;
+      std::memcpy(&f, base + offset, sizeof(f));
+      return f;
+    };
+    auto write_lane = [](uint8_t* base, size_t offset, unsigned type,
+                         long double value) {
+      if (type == 1u) {
+        const double d = static_cast<double>(value);
+        std::memcpy(base + offset, &d, sizeof(d));
+      } else if (type == 2u) {
+        const uint16_t h = FloatToHalf(static_cast<float>(value));
+        std::memcpy(base + offset, &h, sizeof(h));
+      } else {
+        const float f = static_cast<float>(value);
+        std::memcpy(base + offset, &f, sizeof(f));
+      }
+    };
     if (vector_fp_widen) {
       const size_t source_offset = upper_half ? 8u : 0;
       const size_t lane_count = half_pair ? 4u : 2u;
       for (size_t lane = 0; lane < lane_count; ++lane) {
         const long double value =
-            ReadVectorFp(context_, source, source_offset + lane * narrow_size,
-                         destination_type);
-        WriteVectorFp(context_, destination, lane * wide_size,
-                      source_type, value);
+            read_lane(src_bytes, source_offset + lane * narrow_size,
+                      narrow_type);
+        write_lane(out_bytes, lane * wide_size, wide_type, value);
       }
     } else {
       const size_t destination_offset = upper_half ? 8u : 0;
       const size_t lane_count = half_pair ? 4u : 2u;
+      if (!upper_half) {
+        std::memset(out_bytes + 8, 0, 8);
+      }
       for (size_t lane = 0; lane < lane_count; ++lane) {
         const long double value =
-            ReadVectorFp(context_, source, lane * wide_size, source_type);
+            read_lane(src_bytes, lane * wide_size, wide_type);
+        long double result = value;
         if (vector_fp_narrow_round_odd) {
-          WriteVectorFp(context_, destination,
-                        destination_offset + lane * narrow_size,
-                        destination_type,
-                        RoundToOddFloat(static_cast<double>(value)));
-        } else {
-          WriteVectorFp(context_, destination,
-                        destination_offset + lane * narrow_size,
-                        destination_type, value);
+          result = RoundToOddFloat(static_cast<double>(value));
         }
+        write_lane(out_bytes, destination_offset + lane * narrow_size,
+                   narrow_type, result);
       }
     }
+    std::memcpy(context_.vector[destination], out_bytes, 16);
     context_.pc += 4;
     *handled = true; return true;
   }

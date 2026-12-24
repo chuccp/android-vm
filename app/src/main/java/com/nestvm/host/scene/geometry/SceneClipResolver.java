@@ -20,8 +20,16 @@ public final class SceneClipResolver {
         return geometry.ancestorClip(node);
     }
 
+    public boolean ancestorClip(SceneNode node, Rect out) {
+        return geometry.ancestorClip(node, out);
+    }
+
     public Rect viewportClip(SceneNode node) {
         return geometry.scrollViewportClip(node);
+    }
+
+    public boolean viewportClip(SceneNode node, Rect out) {
+        return geometry.scrollViewportClip(node, out);
     }
 
     public RectF overlayHole(SceneNode node) {

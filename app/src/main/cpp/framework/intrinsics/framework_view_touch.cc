@@ -150,6 +150,33 @@ std::string DispatchTouchTo(VMState& state, VObject* view, const session::TouchE
   SetMotionFloats(event, "mRawX", xs, source.pointer_count);
   SetMotionFloats(event, "mRawY", ys, source.pointer_count);
   SetMotionInts(event, "mPointerIds", ids, source.pointer_count);
+  // AOSP motion batching：填入合并前被跳过的历史采样（坐标同当前样本做窗口->视图变换）。
+  const int32_t hist = source.history_size;
+  if (hist > 0 && hist <= session::TouchEvent::kMaxHistory) {
+    SetMotionInt(event, "mHistorySize", hist);
+    float hist_x[session::TouchEvent::kMaxHistory * 16] = {};
+    float hist_y[session::TouchEvent::kMaxHistory * 16] = {};
+    long long hist_t[session::TouchEvent::kMaxHistory] = {};
+    const int32_t data_count = hist * 16;
+    for (int32_t pos = 0; pos < hist; ++pos) {
+      const session::TouchHistorySample& sample = source.history[pos];
+      hist_t[pos] = static_cast<long long>(sample.event_time);
+      for (int i = 0; i < source.pointer_count && i < 16; ++i) {
+        hist_x[pos * 16 + i] = sample.xs[i] - (source.xs[0] - local_x);
+        hist_y[pos * 16 + i] = sample.ys[i] - (source.ys[0] - local_y);
+      }
+    }
+    SetMotionFloats(event, "mHistoricalX", hist_x, data_count);
+    SetMotionFloats(event, "mHistoricalY", hist_y, data_count);
+    if (VField* time_field = FindInstanceField(event->klass, "mHistoricalEventTime")) {
+      VArray* array = reinterpret_cast<VArray*>(GetRefField(event, time_field->offset));
+      if (array != nullptr && array->length >= hist) {
+        for (int32_t pos = 0; pos < hist; ++pos) {
+          array->store_raw(pos, static_cast<uint64_t>(hist_t[pos]));
+        }
+      }
+    }
+  }
 
   Value event_arg{};
   event_arg.ref = reinterpret_cast<ObjHeader*>(event);
@@ -227,16 +254,6 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
                        static_cast<float>(TouchViewInt(content, "mTop")) -
                        TouchViewFloat(content, "mTranslationY");
   const std::string status = DispatchTouchTo(state, content, event, root_x, root_y);
-#if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_DEBUG, "NestVmTchN",
-                      "root=%s @%.0f,%.0f content=%s %dx%d status=%s",
-                      content->klass ? content->klass->descriptor.c_str() : "?",
-                      root_x, root_y,
-                      content->klass ? content->klass->descriptor.c_str() : "?",
-                      TouchViewInt(content, "mRight") - TouchViewInt(content, "mLeft"),
-                      TouchViewInt(content, "mBottom") - TouchViewInt(content, "mTop"),
-                      status.c_str());
-#endif
   if (action == 0) {
     state.guest.input.pointer_down_time = event.down_time;
     state.guest.input.pointer_handled = status == "handled";

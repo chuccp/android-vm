@@ -12,6 +12,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -103,20 +104,22 @@ namespace nestvm = ::nestvm;
 namespace {
 void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
   if (ctx == nullptr) return;
+  if (ctx->blocked_at_safepoint.load(std::memory_order_relaxed)) return;
+  // TEMP ALL-THREAD SAMPLE (diagnostic)
   if (ctx->interpreter_depth.load(std::memory_order_relaxed) <= 0) return;
   const bool blocked = false;
   uint32_t raw_depth = ctx->sample_depth.load(std::memory_order_acquire);
-  if (raw_depth < 8) return;
+  if (raw_depth < 1) return;
   uint32_t sd = raw_depth;
   if (sd > nestvm::runtime::ExecutionContext::kSampleStackMax) {
     sd = nestvm::runtime::ExecutionContext::kSampleStackMax;
   }
   if (sd == 0) return;
   int* printed = static_cast<int*>(arg);
-  if (*printed >= 400) return;
+  if (*printed >= 4000) return;
   ++*printed;
   std::string line;
-  const int kShow = 26;
+  const int kShow = 22;
   for (int i = 0; i < kShow && i < static_cast<int>(sd); ++i) {
     const nestvm::runtime::VMethod* m =
         ctx->sample_methods[sd - 1 - i].load(std::memory_order_relaxed);
@@ -131,6 +134,42 @@ void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
                       ctx->host_tid.load(std::memory_order_relaxed),
                       static_cast<void*>(ctx), raw_depth, blocked ? " BLOCKED" : "",
                       line.c_str());
+}
+
+struct AllocProfSlot { uint64_t bytes = 0; uint64_t count = 0; };
+thread_local std::unordered_map<nestvm::runtime::VMethod*, AllocProfSlot> g_alloc_prof;
+thread_local size_t g_alloc_prof_bytes = 0;
+void GuestAllocProfObserver(size_t size) {
+  nestvm::runtime::ExecutionContext* ec = nestvm::runtime::CurrentExecutionContext();
+  nestvm::runtime::VMethod* m = nullptr;
+  if (ec != nullptr && !ec->frame_stack.empty() && ec->frame_stack.back() != nullptr) {
+    m = ec->frame_stack.back()->method;
+  }
+  AllocProfSlot& slot = g_alloc_prof[m];
+  slot.bytes += size;
+  slot.count++;
+  g_alloc_prof_bytes += size;
+  if (g_alloc_prof_bytes < (16u << 20)) return;
+  std::vector<std::pair<uint64_t, nestvm::runtime::VMethod*>> top;
+  top.reserve(g_alloc_prof.size());
+  for (auto& kv : g_alloc_prof) top.push_back({kv.second.bytes, kv.first});
+  std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+  std::string out;
+  for (size_t i = 0; i < top.size() && i < 8; ++i) {
+    auto* vm = top[i].second;
+    const std::string cls = vm != nullptr && vm->declaring != nullptr ? vm->declaring->descriptor : "?";
+    const std::string name = vm != nullptr ? vm->name : "?";
+    const uint64_t cnt = vm != nullptr ? g_alloc_prof[vm].count : 0;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), " | %s.%s %lluKB x%llu", cls.c_str(), name.c_str(),
+                  static_cast<unsigned long long>(top[i].first / 1024),
+                  static_cast<unsigned long long>(cnt));
+    out += buf;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmAllocProf", "tid=%d bytes=%zu%s",
+                      static_cast<int>(::gettid()), g_alloc_prof_bytes, out.c_str());
+  g_alloc_prof.clear();
+  g_alloc_prof_bytes = 0;
 }
 void GuestStackSamplerLoop() {
   int interval_ms = 600;
@@ -151,6 +190,11 @@ void StartGuestStackSampler() {
   static std::once_flag once;
   std::call_once(once, [] {
 #if defined(__ANDROID__)
+    char allocprof[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.allocprof", allocprof) > 0 &&
+        std::strcmp(allocprof, "1") == 0) {
+      nestvm::mem::Heap::SetAllocObserver(&GuestAllocProfObserver);
+    }
     char value[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.nestvm.stacksample", value) <= 0 ||
         std::strcmp(value, "1") != 0) {
@@ -4232,6 +4276,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         auto fast_poll_until = previous_tick;
         // 自适应窗口的硬上限：避免"树一直有一处在变"时无限期停在 60fps。
         auto poll_deadline = previous_tick;
+        // 最近一次可见 UI 活动（输入/遍历/快照变化）时刻：主动 GC 只在
+        // 静止窗口执行，避免在列表滚动或动画帧中打断 UI 线程。
+        auto last_ui_activity = previous_tick;
         // 抽屉开合回灌注入后，强制在下一个「非触摸帧」补一次 measure/layout。
         // 不能当帧强跑：抽屉开合本身伴随触摸事件，同帧 traversal 会重入并 abort。
         bool drawer_traversal_pending = false;
@@ -4331,6 +4378,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             ime_action_object = g_session_state.pending_ime_action_object;
             ime_action = g_session_state.pending_ime_action;
             touch_events.swap(g_session_state.touch_events);
+            // AOSP 语义：宿主投递的连续 ACTION_MOVE 在队列里积压（目标
+            // 处理落后）时合并为一个 MotionEvent，早期采样进 historical。
+            // 未积压（每帧只有 1 个 MOVE）时不做任何合并。
+            nestvm::session::CoalesceBatchedTouchMoves(touch_events);
             key_events.swap(g_session_state.key_events);
             generic_motion_events.swap(g_session_state.generic_motion_events);
             webview_events.swap(g_session_state.webview_events);
@@ -4498,20 +4549,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   nestvm::framework::WindowManagerFor(s).FocusedRoot()) {
             touch_target = focused;
           }
-          {
-            std::string wdbg = "action=" + std::to_string((int)(touch.action & 0xff)) +
-                               " target=" +
-                               std::to_string(reinterpret_cast<uintptr_t>(touch_target)) +
-                               " content=" +
-                               std::to_string(reinterpret_cast<uintptr_t>(content));
-            for (const auto& w : nestvm::framework::WindowManagerFor(s).Snapshot()) {
-              wdbg += " [id=" + std::to_string(w.window_id) +
-                      " type=" + std::to_string((int)w.window_type) +
-                      " focus=" + (w.focus ? "1" : "0") +
-                      " vis=" + (w.visibility ? "1" : "0") + "]";
-            }
-            __android_log_print(ANDROID_LOG_INFO, "NestVmInDbg", "touchwin %s", wdbg.c_str());
-          }
           std::string status =
               nestvm::bridge::DispatchGuestTouchEvent(&s, touch_target, touch);
             {
@@ -4549,13 +4586,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             if ((touch.action & 0xff) == 0 || (touch.action & 0xff) == 1 ||
                 (touch.action & 0xff) == 3) {
               ProgressAppend("session " + status);
-            } else if ((touch.action & 0xff) == 2) {
-              // TEMP DIAG（抽屉拖不动归因；定位后移除）：MOVE 也要看到目标与状态。
-              static int move_logs = 0;
-              if (move_logs < 24) {
-                move_logs++;
-                ProgressAppend("session move " + status);
-              }
             }
           }
           const auto diag_touch_ms =
@@ -4936,6 +4966,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               }
             }
             last_idle_probe = tick_now;
+            if (had_input || performed_traversal || !patch.ops.empty()) {
+              last_ui_activity = tick_now;
+            }
             const long long diag_total = diag_probe_snap_ms + diag_trav_ms + diag_listener_ms +
                 diag_trav2_ms + diag_final_snap_ms + diag_export_ms + diag_diff_ms;
             if (diag_total >= 120) {
@@ -4992,7 +5025,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 std::chrono::duration_cast<std::chrono::milliseconds>(diag_wait_t0 -
                                                                       tick_now)
                     .count();
-            if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+            if (nestvm::runtime::VerboseDiagnosticsEnabled() ||
+                nestvm::runtime::PerfDiagnosticsEnabled()) {
               __android_log_print(ANDROID_LOG_INFO, "NestVmTick",
                   "in=%d trav=%d begin=%lld touch=%lld[%s] loop=%lld probe=%lld travms=%lld "
                   "lis=%lld trav2=%lld snap=%lld diff=%lld exp=%lld pump=%lld(%zu) total=%lld",
@@ -5007,6 +5041,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
           }
           ui_dispatcher.ExitUiTask();
+          // 主动 GC 空闲窗口：无待处理输入/遍历/绘制请求，且界面自最近一次
+          // 可见变化起静止 >=200ms 时，在阻塞等待前执行挂起的标记清扫，
+          // 避免在列表滚动、惯性滑动或布局帧中打断 UI 线程。
+          if (!need_immediate && !traversal_pending && !layout_requested_now &&
+              wait_now - last_ui_activity >= std::chrono::milliseconds(200) &&
+              s.heap != nullptr && s.heap->TakePendingProactiveGc()) {
+            nestvm::gc::CollectGarbage(s);
+          }
           {
             void* self = nestvm::runtime::VmThreadCurrentHandle();
             {

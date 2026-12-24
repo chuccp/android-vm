@@ -63,7 +63,7 @@ final class HostViewSupport {
             com.nestvm.host.scene.model.SceneResource encoded =
                     environment.resource(node.backgroundResourceId);
             if (encoded != null) {
-                chosen = com.nestvm.host.scene.paint.SceneDrawableDecoder.decode(encoded.bytes);
+                chosen = com.nestvm.host.scene.paint.SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
             }
         }
         if (chosen != null) {

@@ -14,9 +14,14 @@ import java.nio.ByteOrder;
 /** Decodes Guest Drawable specs without materializing a host widget. */
 public final class SceneDrawableDecoder {
     public static Drawable decode(byte[] encoded) {
-        if (encoded == null || encoded.length == 0) return null;
+        return decode(encoded, 0, encoded == null ? 0 : encoded.length);
+    }
+
+    public static Drawable decode(byte[] encoded, int offset, int length) {
+        if (encoded == null || length <= 0) return null;
         try {
-            return decode(ByteBuffer.wrap(encoded).order(ByteOrder.LITTLE_ENDIAN));
+            return decode(ByteBuffer.wrap(encoded, offset, length).slice()
+                    .order(ByteOrder.LITTLE_ENDIAN));
         } catch (Throwable ignored) {
             return null;
         }

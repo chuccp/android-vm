@@ -78,6 +78,12 @@ public class Handler {
     }
 
     public final boolean post(Runnable callback) {
+        if (callback != null) {
+            String cn = callback.getClass().getName();
+            if (cn.contains("DisplayLink") || cn.contains("libpag")) {
+                android.util.Log.i("NestVmAnimDbg", "post " + cn + " uptime=" + SystemClock.uptimeMillis());
+            }
+        }
         return enqueueMessage(Message.obtain(this, callback), SystemClock.uptimeMillis(), false);
     }
 

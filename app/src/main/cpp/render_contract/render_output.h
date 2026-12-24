@@ -110,6 +110,43 @@ class DrawSink {
                                float bottom, float rx, float ry, bool fill,
                                float stroke, uint32_t argb,
                                int32_t style) = 0;
+  // AOSP Canvas.drawPath(Path, Paint)：矢量路径进显示列表（宿主用
+  // android.graphics.Path 按命令流重放），不再在快照期 CPU 光栅化成位图。
+  // commands 为路径动词流（verb 0 moveTo/1 lineTo/2 quadTo/3 cubicTo/4 close
+  // 后跟 float 坐标，同 Paint/Path.getCommandData 编码）；style/fill_type
+  // 与 Canvas 其它绘制命令同 ordinal；cap/join 为 Paint 枚举 ordinal。
+  virtual void OnDrawPath(const float* commands, int32_t count,
+                          int32_t fill_type, int32_t style, float stroke,
+                          uint32_t argb, int32_t cap, int32_t join,
+                          bool antialias) {
+    (void)commands;
+    (void)count;
+    (void)fill_type;
+    (void)style;
+    (void)stroke;
+    (void)argb;
+    (void)cap;
+    (void)join;
+    (void)antialias;
+  }
+  // AOSP Canvas.drawPath + Paint.shader(BitmapShader)（圆角图片等）：
+  // 与 OnDrawPath 同参，附带 BitmapShader 的位图引用/平铺/局部矩阵。
+  // 默认退化为不带 shader 的 OnDrawPath（子类未实现时保持旧行为）。
+  virtual void OnDrawPathShader(
+      const float* commands, int32_t count, int32_t fill_type, int32_t style,
+      float stroke, uint32_t argb, int32_t cap, int32_t join, bool antialias,
+      const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
+      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      int32_t bitmap_width, int32_t bitmap_height) {
+    (void)shader_matrix;
+    (void)tile_mode_x;
+    (void)tile_mode_y;
+    (void)bitmap;
+    (void)bitmap_width;
+    (void)bitmap_height;
+    OnDrawPath(commands, count, fill_type, style, stroke, argb, cap, join,
+               antialias);
+  }
   // AOSP Canvas.drawArc(RectF, startAngle, sweepAngle, useCenter, Paint)。
   // 颜色/描边/样式/cap 随命令下发，宿主直接按 Canvas.drawArc 语义绘制。
   virtual void OnDrawArc(float left, float top, float right, float bottom,

@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -41,6 +42,10 @@
 #include "core/builtins_api/thread.h"
 #include "core/vm_types.h"
 #include "memory/heap.h"
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -75,71 +80,38 @@ using runtime::VMState;
 
 namespace {
 
+uint64_t g_gc_scan_bytes = 0;
+
 // 标记器只在 CollectGarbage 内使用，全程持有 Heap 独占锁（GcExclusiveLock）：
 // 一律走 *Locked 接口，不得调用取锁的公共接口（§8.1）。
 struct Marker {
   mem::Heap* heap;
   std::unordered_set<void*> class_set;  // VClass 对象集合（判别类对象；null klass 兜底）
   ObjHeader* class_class = nullptr;     // Ljava/lang/Class; 镜像类（O(1) 判别）
-  // 标记集合使用开放寻址线性探测（与 ART mark bitmap 同量级：每对象 O(1)
-  // 位图/槽访问，零逐节点 malloc）。旧实现用 std::unordered_set<void*>：
-  // 每轮 GC 为几十万对象逐个分配/释放哈希节点（scudo 热点），启动 26 轮 GC
-  // 额外产生数百万次小分配。
-  std::vector<void*> mark_slots;
-  size_t mark_count = 0;
+  // 标记位直接落在 Heap Region 的 mark_bits 位图上（与 ART mark bitmap
+  // 同量级：每槽 O(1) 位读写，无哈希探测、无每轮大数组清零/重建）。
   std::vector<ObjHeader*> worklist;  // 同时保存全部已标对象，传递闭包后即 live 列表
-
-  static inline size_t HashPtr(const void* p) {
-    uint64_t x = reinterpret_cast<uintptr_t>(p) >> 4;
-    x *= 0x9E3779B97F4A7C15ull;
-    return static_cast<size_t>(x ^ (x >> 32));
-  }
+  // 类引用布局缓存：Process 对每个存活对象都要取 klass 的引用字段偏移表，
+  // 直接映射缓存避免每个对象重复做 IsHeapStartLockedFast / 标志位检查与
+  // vector 间接访问。VClass 不卸载，指针与布局在 GC 期间稳定。
+  struct ClassInfo {
+    VClass* klass = nullptr;
+    const uint32_t* offsets = nullptr;
+    uint32_t count = 0;
+    uint8_t kind = 0;  // 0=未命中 1=普通对象引用槽 2=引用数组 3=无引用/跳过
+  };
+  static constexpr size_t kClassCacheSize = 1024;
+  ClassInfo class_cache[kClassCacheSize];
 
   void InitTables(size_t expected) {
-    size_t cap = 1024;
-    while (cap < expected * 2 + 16) cap <<= 1;
-    mark_slots.assign(cap, nullptr);
-    mark_count = 0;
     worklist.clear();
     worklist.reserve(expected + 1024);
     class_set.reserve(expected / 16 + 1024);
   }
 
-  void GrowMarkSlots() {
-    const size_t cap = mark_slots.size() * 2;
-    std::vector<void*> next(cap, nullptr);
-    const size_t mask = cap - 1;
-    for (void* p : mark_slots) {
-      if (p == nullptr) continue;
-      size_t i = HashPtr(p) & mask;
-      while (next[i] != nullptr) i = (i + 1) & mask;
-      next[i] = p;
-    }
-    mark_slots.swap(next);
-  }
-
-  bool MarkSetInsert(void* p) {
-    if ((mark_count + 1) * 10 >= mark_slots.size() * 7) GrowMarkSlots();
-    const size_t mask = mark_slots.size() - 1;
-    size_t i = HashPtr(p) & mask;
-    for (;;) {
-      void* cur = mark_slots[i];
-      if (cur == nullptr) {
-        mark_slots[i] = p;
-        mark_count++;
-        return true;
-      }
-      if (cur == p) return false;
-      i = (i + 1) & mask;
-    }
-  }
-
-  void Mark(ObjHeader* obj) {
+  __attribute__((always_inline)) inline void Mark(ObjHeader* obj) {
     if (obj == nullptr) return;
-    // 廉价位图判别在前：保守栈扫描的绝大多数 word 不是堆对象起点，
-    // 避免对每个字做哈希与 alloc_table_ 探测。
-    if (!heap->IsHeapStartLockedFast(obj)) return;
-    if (!MarkSetInsert(obj)) return;
+    if (!heap->MarkBitTestAndSetLocked(obj)) return;
     worklist.push_back(obj);
   }
 
@@ -169,67 +141,81 @@ struct Marker {
   }
 
   void Process(ObjHeader* obj) {
-    if (IsClass(obj)) {
-      MarkClass(reinterpret_cast<VClass*>(obj));
-      return;
-    }
+    if (obj == nullptr) return;
     VClass* k = obj->klass;
-    Mark(reinterpret_cast<ObjHeader*>(k));
-    if (k == nullptr) return;
-    if (class_set.count(k) == 0) {
-      uint64_t w[6] = {0};
-      std::memcpy(w, obj, sizeof(w));
-      __android_log_print(ANDROID_LOG_ERROR, "NestVmGcBadClass",
-                          "obj=%p k=%p obj_size=%zu k_size=%zu kw0=%p kw1=%p "
-                          "w0=%p w1=%p w2=%p w3=%p w4=%p w5=%p",
-                          obj, k, heap->AllocationSizeLocked(obj),
-                          heap->AllocationSizeLocked(k),
-                          k ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(k)) : nullptr,
-                          k ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(reinterpret_cast<uint8_t*>(k) + 8)) : nullptr,
-                          reinterpret_cast<void*>(w[0]), reinterpret_cast<void*>(w[1]),
-                          reinterpret_cast<void*>(w[2]), reinterpret_cast<void*>(w[3]),
-                          reinterpret_cast<void*>(w[4]), reinterpret_cast<void*>(w[5]));
+    // 所有类对象已在根阶段 MarkClass 标记并扫描其静态引用/父类/接口/loader，
+    // worklist 中的 VClass 无需再次处理（省去每个类一次重复 MarkClass）。
+    if (__builtin_expect(class_class != nullptr && k == class_class, 0)) return;
+    if (__builtin_expect(k == nullptr, 0)) {
+      if (class_set.count(obj) != 0) return;  // 早期无 class_class 的类对象
       return;
     }
-    if (k->is_array) {
-      if (k->component_type != nullptr &&
-          (k->component_type->descriptor[0] == 'L' || k->component_type->descriptor[0] == '[')) {
-        VArray* arr = reinterpret_cast<VArray*>(obj);
-        auto** refs = reinterpret_cast<ObjHeader**>(arr->data());
-        for (int32_t i = 0; i < arr->length; i++) Mark(refs[i]);
+    const size_t cache_idx =
+        ((reinterpret_cast<uintptr_t>(k) >> 4) * 2654435761u >> 12) & (kClassCacheSize - 1);
+    ClassInfo& ci = class_cache[cache_idx];
+    if (__builtin_expect(ci.klass != k, 0)) {
+      // 冷路径：校验 klass 形态（伪 VClass 指针防护）并准备/读取布局。
+      const bool klass_ok = class_class != nullptr && heap->IsHeapStartLockedFast(k) &&
+                            k->klass == class_class;
+      if (__builtin_expect(!klass_ok, 0) && class_set.count(k) == 0) {
+        uint64_t w[6] = {0};
+        std::memcpy(w, obj, sizeof(w));
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmGcBadClass",
+                            "obj=%p k=%p obj_size=%zu k_size=%zu kw0=%p kw1=%p "
+                            "w0=%p w1=%p w2=%p w3=%p w4=%p w5=%p",
+                            obj, k, heap->AllocationSizeLocked(obj),
+                            heap->AllocationSizeLocked(k),
+                            k ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(k)) : nullptr,
+                            k ? reinterpret_cast<void*>(*reinterpret_cast<uintptr_t*>(
+                                    reinterpret_cast<uint8_t*>(k) + 8)) : nullptr,
+                            reinterpret_cast<void*>(w[0]), reinterpret_cast<void*>(w[1]),
+                            reinterpret_cast<void*>(w[2]), reinterpret_cast<void*>(w[3]),
+                            reinterpret_cast<void*>(w[4]), reinterpret_cast<void*>(w[5]));
+        return;
       }
-      return;
-    }
-    if (k->is_primitive) return;
-    // 普通对象：实例引用字段（8 字节槽，按字段类型）——【含继承链全量】。
-    // 根因修复（死对象槽）：klass->instance_fields 仅【自家声明字段】
-    // （class_linker LinkClass 口径），超类字段必须沿 super_class 链补扫——
-    // 此前只扫精确类自家字段，子类实例的全部继承引用槽（juc ThreadPoolExecutor
-    // workQueue / ReentrantLock.sync / Reference.referent 等）漏标，其目标被
-    // 清扫回收入空闲链而容器对象存活，后续 iget-object 读到悬挂指针
-    // （CheckRef "dirty reference"，位型=reclaimed-block 死对象槽形态）。
-    // Referent 语义不变：docs 口径「referent 视为强引用（GC 不清扫）」，
-    // Reference.referent 随继承链一并强标（与 RefGet/RefClear intrinsic 一致）。
-    // 引用槽偏移按类缓存一次：首次标记沿 super_class 链预计算，
-    // 后续对象直接按偏移表扫描（对齐 ART 每类引用映射，避免每次
-    // 遍历字段表并做字段类型字符串判别）。
-    if (!k->gc_ref_offsets_ready) {
-      k->gc_ref_offsets_ready = true;
-      k->gc_ref_field_offsets.clear();
-      for (VClass* c = k; c != nullptr; c = c->super_class) {
-        for (auto& f : c->instance_fields) {
-          if (f.is_static) continue;
-          const std::string& t = f.type_descriptor;
-          if (!t.empty() && (t[0] == 'L' || t[0] == '[')) {
-            k->gc_ref_field_offsets.push_back(
-                static_cast<uint32_t>(sizeof(ObjHeader) + f.offset));
+      ci.klass = k;
+      ci.offsets = nullptr;
+      ci.count = 0;
+      if (k->is_array) {
+        ci.kind = (k->component_type != nullptr &&
+                   (k->component_type->descriptor[0] == 'L' ||
+                    k->component_type->descriptor[0] == '['))
+                      ? 2
+                      : 3;
+      } else if (k->is_primitive) {
+        ci.kind = 3;
+      } else {
+        if (!k->gc_ref_offsets_ready) {
+          k->gc_ref_offsets_ready = true;
+          k->gc_ref_field_offsets.clear();
+          for (VClass* c = k; c != nullptr; c = c->super_class) {
+            for (auto& f : c->instance_fields) {
+              if (f.is_static) continue;
+              const std::string& t = f.type_descriptor;
+              if (!t.empty() && (t[0] == 'L' || t[0] == '[')) {
+                k->gc_ref_field_offsets.push_back(
+                    static_cast<uint32_t>(sizeof(ObjHeader) + f.offset));
+              }
+            }
           }
         }
+        ci.offsets = k->gc_ref_field_offsets.data();
+        ci.count = static_cast<uint32_t>(k->gc_ref_field_offsets.size());
+        ci.kind = ci.count != 0 ? 1 : 3;
       }
     }
+    if (ci.kind == 3) return;
+    if (ci.kind == 2) {
+      VArray* arr = reinterpret_cast<VArray*>(obj);
+      auto** refs = reinterpret_cast<ObjHeader**>(arr->data());
+      for (int32_t i = 0; i < arr->length; i++) Mark(refs[i]);
+      return;
+    }
     uint8_t* base = reinterpret_cast<uint8_t*>(obj);
-    for (uint32_t off : k->gc_ref_field_offsets) {
-      Mark(*reinterpret_cast<ObjHeader**>(base + off));
+    const uint32_t* offsets = ci.offsets;
+    const uint32_t n = ci.count;
+    for (uint32_t i = 0; i < n; ++i) {
+      Mark(*reinterpret_cast<ObjHeader**>(base + offsets[i]));
     }
   }
 };
@@ -306,21 +292,27 @@ void LoadReadableVmas() {
   int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
   std::string data;
-  char buf[8192];
+  data.reserve(64 * 1024);
+  char buf[16384];
   ssize_t n = 0;
   while ((n = ::read(fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
   ::close(fd);
-  size_t pos = 0;
-  while (pos < data.size()) {
-    size_t eol = data.find('\n', pos);
-    if (eol == std::string::npos) eol = data.size();
-    unsigned long long lo = 0, hi = 0;
-    char perm[8] = {};
-    if (std::sscanf(data.c_str() + pos, "%llx-%llx %7s", &lo, &hi, perm) == 3 &&
-        perm[0] == 'r') {
-      g_readable_vmas.push_back({static_cast<uintptr_t>(lo), static_cast<uintptr_t>(hi)});
-    }
-    pos = eol + 1;
+  // 手写十六进制解析：/proc/self/maps 每行 "lo-hi perms ..."。
+  // 之前每行 sscanf+find 在 TCG 模拟下 ~35-40ms/GC，这里避免格式化解析与二次扫描。
+  auto hex_digit = [](char c) -> unsigned {
+    return static_cast<unsigned>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+  };
+  const char* p = data.c_str();
+  const char* end = p + data.size();
+  while (p < end) {
+    uintptr_t lo = 0, hi = 0;
+    while (p < end && *p != '-') lo = (lo << 4) | hex_digit(*p++);
+    if (p < end) ++p;
+    while (p < end && *p != ' ') hi = (hi << 4) | hex_digit(*p++);
+    while (p < end && *p == ' ') ++p;
+    if (p < end && *p == 'r' && hi > lo) g_readable_vmas.push_back({lo, hi});
+    while (p < end && *p != '\n') ++p;
+    if (p < end) ++p;
   }
 #endif
 }
@@ -342,8 +334,10 @@ void ScanWordsIn(const void* base, const void* end_ptr, Marker& m) {
   uintptr_t p = (reinterpret_cast<uintptr_t>(base) + 7u) & ~static_cast<uintptr_t>(7u);
   uintptr_t end = reinterpret_cast<uintptr_t>(end_ptr);
   for (; p + sizeof(void*) <= end; p += sizeof(void*)) {
-    void* w = *reinterpret_cast<void**>(p);
-    if (w != nullptr) m.Mark(reinterpret_cast<ObjHeader*>(w));
+    const uintptr_t w = *reinterpret_cast<const uintptr_t*>(p);
+    if (w == 0 || (w & 15u) != 0) continue;
+    if (!m.heap->MaybeHeapAddressLocked(w)) continue;
+    m.Mark(reinterpret_cast<ObjHeader*>(w));
   }
 }
 
@@ -363,7 +357,10 @@ void ScanRangeWords(const void* base, size_t bytes, Marker& m) {
     if (v.hi <= lo || v.lo >= hi) continue;
     uintptr_t s = v.lo > lo ? v.lo : lo;
     uintptr_t e = v.hi < hi ? v.hi : hi;
-    if (s < e) ScanWordsIn(reinterpret_cast<const void*>(s), reinterpret_cast<const void*>(e), m);
+    if (s < e) {
+      g_gc_scan_bytes += static_cast<uint64_t>(e - s);
+      ScanWordsIn(reinterpret_cast<const void*>(s), reinterpret_cast<const void*>(e), m);
+    }
   }
 }
 
@@ -628,13 +625,12 @@ size_t CollectGarbage(VMState& state) {
   // 分配路径触发 GC 前已释放 mu_；本线程持锁期间再进公共 API 会被 DEBUG 断言
   // 识别为自锁，嵌套分配直接返回 nullptr。
   mem::Heap::GcExclusiveLock gc_lock(*heap);
+  const auto t_after_lock = std::chrono::steady_clock::now();
   size_t used_before = heap->bytes_allocated_locked();
 
-  Marker m{heap, {}, nullptr, {}, 0, {}};
-  {
-    const size_t live = heap->live_count_locked();
-    m.InitTables(live + m.class_set.size());
-  }
+  Marker m{heap, {}, nullptr, {}};
+  heap->ClearMarkBitsLocked();
+  const size_t live_before_gc = heap->live_count_locked();
 
   // 类对象集合（用于判别 VClass）。先取快照：并发 DefineClass 的
   // all_classes_.push_back 可能重分配底层数组。
@@ -647,8 +643,14 @@ size_t CollectGarbage(VMState& state) {
     }
   }
 
+  const auto gct0 = std::chrono::steady_clock::now();
+  // 类快照就绪后再预留 worklist 容量：此时 class_set 已含全部类对象，
+  // 预留 = 上次存活数 + 本轮类对象数 + 余量，避免标记期 vector 扩容拷贝。
+  m.InitTables(live_before_gc + m.class_set.size() + 4096);
+
   // 根：全部类（含其静态引用 + class_loader）
   for (VClass* k : all_classes_snapshot) m.MarkClass(k);
+  const auto gct_classes = std::chrono::steady_clock::now();
 
   // 根：驻留字符串
   for (auto& [key, str] : state.intern->entries()) {
@@ -671,6 +673,7 @@ size_t CollectGarbage(VMState& state) {
     }
   }
 
+  const auto gct_after_class_roots = std::chrono::steady_clock::now();
   // 根：解释器帧（保守扫描 64 位槽对）。多 Carrier 下帧集按 GuestTask 分槽
   // （docs §7.1/§7.2）：必须枚举 VM 级注册表的全部存活任务上下文 + 宿主后备槽，
   // 只看当前上下文会漏掉 safepoint 上挂起 task 的整条帧链（fiber 冻结）。
@@ -707,9 +710,12 @@ size_t CollectGarbage(VMState& state) {
         &fs);
   }
 
+  const auto gct_frames = std::chrono::steady_clock::now();
 #if !NESTVM_GC_ASAN
   // 可读 VMA 表重建（本轮保守扫描裁剪；见 LoadReadableVmas 注释）
   LoadReadableVmas();
+  const auto gct_vma_ready = std::chrono::steady_clock::now();
+  g_gc_scan_bytes = 0;
   // 根：保守 C++ 栈扫描（builtins/解释器/异常中转的局部引用防线）。
   // 本上下文：&marker 向上至栈顶（栈向下增长，调用方帧全在其上）；
   // 在 fiber 上时宿主栈整体补扫（调度器/RunGuestMain 帧冻结在宿主栈）；
@@ -742,6 +748,8 @@ size_t CollectGarbage(VMState& state) {
     ScanWordsIn(self_saved_regs, self_saved_regs + runtime::ExecutionContext::kGcSavedRegWords, m);
   }
 
+  const auto gct_stacks = std::chrono::steady_clock::now();
+  const uint64_t stack_scan_bytes = g_gc_scan_bytes;
   // 根：保守静态根扫描（仍存在的纯宿主/兼容全局；Guest 侧表由
   // GuestVmState 拥有，池对象在回收入池时显式 Pin）。
   {
@@ -750,43 +758,64 @@ size_t CollectGarbage(VMState& state) {
     for (auto& [b, n] : statics) ScanRangeWords(b, n, m);
   }
 #endif  // !NESTVM_GC_ASAN
+  const auto gct_statics = std::chrono::steady_clock::now();
 
-  // 根：framework 生命周期单例兜底——Looper 实例全量保活。Looper/Queue 在
-  // 创建时显式 Pin；queue 到在队消息链经传递闭包一并保活。
-  {
-    VClass* looper_cls = nullptr;
-    for (VClass* k : all_classes_snapshot) {
-      if (k->descriptor == "Landroid/os/Looper;") {
-        looper_cls = k;
-        break;
-      }
-    }
-    if (looper_cls != nullptr) {
-      struct LooperScan {
-        Marker* m;
-        VClass* klass;
-      } ls{&m, looper_cls};
-      heap->ForEachAllocatedLocked(
-          [](void* obj, void* arg) {
-            auto* s = static_cast<LooperScan*>(arg);
-            ObjHeader* o = reinterpret_cast<ObjHeader*>(obj);
-            if (o->klass == s->klass) s->m->Mark(o);  // 仅比对 klass 指针，不解引用深字段
-          },
-          &ls);
-    }
-  }
+  // Looper/MessageQueue 在 AllocLooper 创建时显式 Pin（见 framework_os.cc），
+  // 已由上面的钉住根统一标记；不再每轮全堆扫描 40 万对象只为找 Looper。
 
+  const auto gct_roots_done = std::chrono::steady_clock::now();
   // 传递闭包（按下标遍历：Process 新 Mark 的对象追加到 worklist 尾部；
   // 结束后 worklist 本身即全部存活对象列表，无需再复制）
   for (size_t i = 0; i < m.worklist.size(); ++i) {
     m.Process(m.worklist[i]);
   }
 
+  const auto t_after_mark = std::chrono::steady_clock::now();
+#if defined(__ANDROID__)
+  {
+    char hv[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.gchist", hv) > 0 && hv[0] == '1') {
+      std::unordered_map<VClass*, uint32_t> counts;
+      counts.reserve(512);
+      for (ObjHeader* o : m.worklist) {
+        if (o == nullptr) continue;
+        counts[o->klass]++;
+      }
+      std::vector<std::pair<uint32_t, VClass*>> top;
+      top.reserve(counts.size());
+      for (auto& kv : counts) top.push_back({kv.second, kv.first});
+      std::sort(top.begin(), top.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first; });
+      std::string hist;
+      for (size_t i = 0; i < top.size() && i < 18; ++i) {
+        VClass* k = top[i].second;
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), " %s=%u",
+                      k != nullptr ? k->descriptor.c_str() : "?",
+                      static_cast<unsigned>(top[i].first));
+        hist += buf;
+      }
+      auto us = [](auto a, auto b) {
+        return (long long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+      };
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGcHist",
+                          "live=%zu classes=%zu cls=%lld roots=%lld frames=%lld vma=%lld stacks=%lld "
+                          "stacks_kb=%llu statics=%lld rest=%lld process=%lld%s",
+                          m.worklist.size(), counts.size(),
+                          us(gct0, gct_classes), us(gct_classes, gct_after_class_roots),
+                          us(gct_after_class_roots, gct_frames), us(gct_frames, gct_vma_ready),
+                          us(gct_vma_ready, gct_stacks),
+                          static_cast<unsigned long long>(stack_scan_bytes >> 10),
+                          us(gct_stacks, gct_statics), us(gct_statics, gct_roots_done),
+                          us(gct_roots_done, t_after_mark), hist.c_str());
+    }
+  }
+#endif
+  // 先释放未被标记的 Bitmap 等堆外原生资源，再清扫 Guest 堆槽位。
+  heap->SweepExternalResourcesLocked();
   // 清扫
-  std::vector<void*> live;
-  live.reserve(m.worklist.size());
-  for (ObjHeader* p : m.worklist) live.push_back(p);
-  heap->SweepLocked(live);
+  heap->SweepLocked();
+  const auto t_after_sweep = std::chrono::steady_clock::now();
 
   // 持独占锁期间 used_ 只减不增（嵌套分配直接失败、其他线程阻塞在 mu_），
   // 差额即本轮回收字节；仍加下溢护栏，避免观测值被污染。
@@ -796,6 +825,16 @@ size_t CollectGarbage(VMState& state) {
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - gc_started).count());
   heap->NoteGcRunLocked(freed, elapsed_us);
+  {
+    auto us = [](auto a, auto b) {
+      return (long long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    };
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGcTime",
+                        "total_us=%lld lock_us=%lld mark_us=%lld sweep_us=%lld live=%zu used_before=%zu used_after=%zu freed=%zu",
+                        (long long)elapsed_us, us(gc_started, t_after_lock),
+                        us(t_after_lock, t_after_mark), us(t_after_mark, t_after_sweep),
+                        m.worklist.size(), used_before, used_after, freed);
+  }
   return freed;
 }
 

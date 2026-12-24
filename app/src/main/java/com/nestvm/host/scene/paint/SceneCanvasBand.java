@@ -16,7 +16,9 @@ import java.util.List;
 import java.util.Map;
 
 /** One generic Canvas band between host-view proxies in RenderItem order. */
-final class SceneCanvasBand extends View {
+public final class SceneCanvasBand extends View {
+    private final Rect clipScratchA = new Rect();
+    private final Rect clipScratchB = new Rect();
     private final SceneStore store;
     private final SceneClipResolver clips;
     private final SceneCanvasRenderer renderer;
@@ -56,6 +58,9 @@ final class SceneCanvasBand extends View {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         overlaySaves.clear();
+        // 复用裁剪矩形：每个节点每次绘制不再分配 Rect。
+        final Rect ancestorRect = clipScratchA;
+        final Rect viewportRect = clipScratchB;
         for (Integer rawId : nodeIds) {
             if (rawId != null && rawId <= -2) {
                 int nodeId = overlayNodeId(rawId);
@@ -72,13 +77,13 @@ final class SceneCanvasBand extends View {
             int id = rawId;
             SceneNode node = store.node(id);
             if (node == null || !node.isCanvasPath()) continue;
-            Rect ancestor = clips.ancestorClip(node);
-            Rect viewport = clips.viewportClip(node);
+            boolean hasAncestor = clips.ancestorClip(node, ancestorRect);
+            boolean hasViewport = clips.viewportClip(node, viewportRect);
             int drawerEdge = clips.drawerClipEdge(node);
             boolean drawerClip = drawerEdge > 0;
             clipped.set(0, 0, getWidth(), getHeight());
-            boolean empty = ancestor != null && !clipped.intersect(ancestor)
-                    || viewport != null && !clipped.intersect(viewport);
+            boolean empty = hasAncestor && !clipped.intersect(ancestorRect)
+                    || hasViewport && !clipped.intersect(viewportRect);
             if (!empty && drawerClip) {
                 if (clips.drawerIsEnd()) {
                     drawerRect.set(0, 0, drawerEdge, getHeight());
@@ -92,11 +97,11 @@ final class SceneCanvasBand extends View {
             if (!renderer.intersectsClip(node, clippedF)) {
                 continue;
             }
-            boolean clipped = ancestor != null || viewport != null || drawerClip;
+            boolean clipped = hasAncestor || hasViewport || drawerClip;
             int save = clipped ? canvas.save() : -1;
             if (clipped) {
-                if (ancestor != null) canvas.clipRect(ancestor);
-                if (viewport != null) canvas.clipRect(viewport);
+                if (hasAncestor) canvas.clipRect(ancestorRect);
+                if (hasViewport) canvas.clipRect(viewportRect);
                 if (drawerClip) {
                     if (clips.drawerIsEnd()) {
                         canvas.clipRect(0, 0, drawerEdge, getHeight());

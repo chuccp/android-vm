@@ -205,7 +205,7 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
                 }
             });
         }
-        thread.setName("guest-scheduled-dispatcher");
+        // JDK 语义：调度线程由线程工厂创建并命名（pool-N-thread-M）；此处不覆盖名字。
         schedulerThread = thread;
         thread.start();
     }
@@ -248,7 +248,15 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
             if (due != null
                     && !due.isCancelled()
                     && !schedulerShutdown) {
-                super.execute(due);
+                // JDK ScheduledThreadPoolExecutor 默认 corePoolSize=1 时所有到期任务
+                // 都在同一个 worker 线程顺序执行。此前把 due 再投给 super.execute，
+                // 会为每个调度器多创建一个 TPE worker 线程（RxJava 的每个
+                // NewThreadWorker 对应一个调度器 → 线程数直接翻倍并增加唤醒竞争）。
+                if (getCorePoolSize() <= 1) {
+                    due.run();
+                } else {
+                    super.execute(due);
+                }
             }
         }
     }

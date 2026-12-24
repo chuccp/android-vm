@@ -272,11 +272,21 @@ public class ValueAnimator extends Animator {
         return new ArrayList<AnimatorListener>(mListeners);
     }
 
+    private boolean dbgPag() {
+        for (int i = 0; i < mUpdateListeners.size(); i++) {
+            Object l = mUpdateListeners.get(i);
+            if (l != null && l.getClass().getName().contains("libpag")) return true;
+        }
+        return false;
+    }
+
     @Override
     public void start() {
         if (mRunning) {
+            if (dbgPag()) android.util.Log.i("NestVmAnimDbg", "start ignored running");
             return;
         }
+        if (dbgPag()) android.util.Log.i("NestVmAnimDbg", "start dur=" + mDuration + " rep=" + mRepeatCount + " delay=" + mStartDelay);
         mRunning = true;
         mStarted = true;
         mLastRepeatCycle = -1;
@@ -284,6 +294,7 @@ public class ValueAnimator extends Animator {
         notifyStart();
         mChoreographer = Choreographer.getMainInstance();
         mChoreographer.postFrameCallback(mFrameCallback);
+        if (dbgPag()) android.util.Log.i("NestVmAnimDbg", "posted cb now=" + System.nanoTime());
     }
 
     @Override
@@ -291,6 +302,7 @@ public class ValueAnimator extends Animator {
         if (!mRunning && !mStarted) {
             return;
         }
+        if (dbgPag()) android.util.Log.i("NestVmAnimDbg", "cancel");
         boolean wasRunning = mRunning;
         mRunning = false;
         mStarted = false;
@@ -330,6 +342,10 @@ public class ValueAnimator extends Animator {
     private void pulse() {
         if (!mRunning) {
             return;
+        }
+        if (dbgPag() && mDebugPulse < 8) {
+            mDebugPulse++;
+            android.util.Log.i("NestVmAnimDbg", "pulse " + mDebugPulse + " now=" + SystemClock.uptimeMillis() + " start=" + mStartTime);
         }
         long now = SystemClock.uptimeMillis();
         if (now < mStartTime) {

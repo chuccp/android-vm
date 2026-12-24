@@ -34,6 +34,7 @@
 
 #include "framework/input/ui_bridge_input.h"
 #include "core/class_linker.h"
+#include "core/bitmap_pixels.h"
 #include "framework/intrinsics/framework_api/misc.h"
 #include "framework/intrinsics/framework_builtins.h"
 #include "framework/intrinsics/framework_dialog.h"
@@ -635,6 +636,35 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
     if (local_ != nullptr && !muted_) {
       local_->OnDrawArc(l, t, r, b, start_angle, sweep_angle, use_center, fill,
                         stroke, argb, style, cap);
+    }
+  }
+  void OnDrawPath(const float* commands, int32_t count, int32_t fill_type,
+                  int32_t style, float stroke, uint32_t argb, int32_t cap,
+                  int32_t join, bool antialias) override {
+    if (outer_ != nullptr) {
+      outer_->OnDrawPath(commands, count, fill_type, style, stroke, argb, cap,
+                         join, antialias);
+    }
+    if (local_ != nullptr && !muted_) {
+      local_->OnDrawPath(commands, count, fill_type, style, stroke, argb, cap,
+                         join, antialias);
+    }
+  }
+  void OnDrawPathShader(
+      const float* commands, int32_t count, int32_t fill_type, int32_t style,
+      float stroke, uint32_t argb, int32_t cap, int32_t join, bool antialias,
+      const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
+      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      int32_t bitmap_width, int32_t bitmap_height) override {
+    if (outer_ != nullptr) {
+      outer_->OnDrawPathShader(commands, count, fill_type, style, stroke, argb,
+                               cap, join, antialias, shader_matrix, tile_mode_x,
+                               tile_mode_y, bitmap, bitmap_width, bitmap_height);
+    }
+    if (local_ != nullptr && !muted_) {
+      local_->OnDrawPathShader(commands, count, fill_type, style, stroke, argb,
+                               cap, join, antialias, shader_matrix, tile_mode_x,
+                               tile_mode_y, bitmap, bitmap_width, bitmap_height);
     }
   }
 
@@ -2352,6 +2382,7 @@ void MarkGuestBitmapVolatile(runtime::VObject* bitmap) {
 
 namespace {
 bool DrawCacheIsBitmapVolatile(VObject* bitmap) {
+  if (bitmap == nullptr) return false;
   std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
   return g_draw_bitmap_volatile.count(bitmap) != 0;
 }
@@ -2392,18 +2423,15 @@ std::shared_ptr<const std::vector<uint32_t>> ShareGuestBitmapPixels(
 }
 }  // namespace
 
-// Bitmap：mWidth/mHeight/mBuffer（int[] ARGB）。
+// Bitmap：mWidth/mHeight/mPixels（堆外 ARGB 像素指针，见 core/bitmap_pixels）。
 bool BitmapRead(VObject* bmp, int32_t* w, int32_t* h, const int32_t** buf) {
   if (bmp == nullptr) return false;
   VField* wf = FindInstanceField(bmp->klass, "mWidth");
   VField* hf = FindInstanceField(bmp->klass, "mHeight");
-  VField* pf = FindInstanceField(bmp->klass, "mBuffer");
-  if (wf == nullptr || hf == nullptr || pf == nullptr) return false;
+  if (wf == nullptr || hf == nullptr) return false;
   *w = GetIField(bmp, wf->offset);
   *h = GetIField(bmp, hf->offset);
-  ObjHeader* ref = GetRefField(bmp, pf->offset);
-  *buf = ref != nullptr ? reinterpret_cast<const int32_t*>(reinterpret_cast<VArray*>(ref)->data())
-                        : nullptr;
+  *buf = static_cast<const int32_t*>(runtime::bitmap_pixels::Data(bmp));
   return true;
 }
 
@@ -2427,16 +2455,14 @@ void CopyBitmapEncodedBytes(VObject* target, VObject* source) {
 
 // 资源侧位图（Resources.getDrawable / 头解）在 VM 内只挂 mEncodedBytes，
 // 一旦被 Canvas 像素级消费（drawBitmap / Canvas(Bitmap) / setBitmap），按 AOSP
-// 语义此刻位图必须可绘制：惰性解码并回填 mBuffer（ARGB int[]）。
+// 语义此刻位图必须可绘制：惰性解码到堆外像素缓冲区并回填 mPixels/mWidth/mHeight。
 bool EnsureBitmapPixels(VMState& state, VObject* bmp) {
   if (bmp == nullptr || bmp->klass == nullptr) return false;
-  VField* pf = FindInstanceField(bmp->klass, "mBuffer");
-  if (pf == nullptr) return false;
-  if (GetRefField(bmp, pf->offset) != nullptr) return true;
+  if (runtime::bitmap_pixels::Data(bmp) != nullptr) return true;
   VArray* enc = BitmapEncodedBytes(bmp);
   if (enc == nullptr || enc->length <= 0 || enc->length > (64 << 20)) return false;
   if (state.linker == nullptr) return false;
-  std::vector<int32_t> argb;
+  void* pixels = nullptr;
   int32_t decoded_w = 0;
   int32_t decoded_h = 0;
   const uint8_t* data = reinterpret_cast<const uint8_t*>(enc->data());
@@ -2452,53 +2478,80 @@ bool EnsureBitmapPixels(VMState& state, VObject* bmp) {
         static_cast<int64_t>(width) * height <= 16'777'216 &&
         AImageDecoder_setAndroidBitmapFormat(decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) == 0) {
       const size_t stride = AImageDecoder_getMinimumStride(decoder);
-      if (stride >= static_cast<size_t>(width) * 4) {
-        std::vector<uint8_t> rgba(stride * static_cast<size_t>(height));
-        if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) == 0) {
-          argb.resize(static_cast<size_t>(width) * height);
-          for (int32_t y = 0; y < height; ++y) {
-            const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
-            for (int32_t x = 0; x < width; ++x) {
-              const uint8_t* px = row + static_cast<size_t>(x) * 4;
-              argb[static_cast<size_t>(y) * width + x] =
-                  (static_cast<int32_t>(px[3]) << 24) |
-                  (static_cast<int32_t>(px[0]) << 16) |
-                  (static_cast<int32_t>(px[1]) << 8) |
-                  static_cast<int32_t>(px[2]);
-            }
+      const size_t pixel_count = static_cast<size_t>(width) * height;
+      if (stride == static_cast<size_t>(width) * 4) {
+        void* direct = std::malloc(pixel_count * sizeof(uint32_t));
+        if (direct != nullptr &&
+            AImageDecoder_decodeImage(decoder, direct, stride,
+                                      stride * static_cast<size_t>(height)) == 0) {
+          uint8_t* raw = static_cast<uint8_t*>(direct);
+          for (size_t i = 0; i < pixel_count; ++i) {
+            const uint8_t r = raw[i * 4];
+            raw[i * 4] = raw[i * 4 + 2];
+            raw[i * 4 + 2] = r;
           }
+          pixels = direct;
           decoded_w = width;
           decoded_h = height;
+        } else if (direct != nullptr) {
+          std::free(direct);
+        }
+      } else if (stride >= static_cast<size_t>(width) * 4) {
+        std::vector<uint8_t> rgba(stride * static_cast<size_t>(height));
+        if (AImageDecoder_decodeImage(decoder, rgba.data(), stride, rgba.size()) == 0) {
+          int32_t* argb = static_cast<int32_t*>(std::malloc(pixel_count * sizeof(int32_t)));
+          if (argb != nullptr) {
+            for (int32_t y = 0; y < height; ++y) {
+              const uint8_t* row = rgba.data() + static_cast<size_t>(y) * stride;
+              for (int32_t x = 0; x < width; ++x) {
+                const uint8_t* px = row + static_cast<size_t>(x) * 4;
+                argb[static_cast<size_t>(y) * width + x] =
+                    (static_cast<int32_t>(px[3]) << 24) |
+                    (static_cast<int32_t>(px[0]) << 16) |
+                    (static_cast<int32_t>(px[1]) << 8) |
+                    static_cast<int32_t>(px[2]);
+              }
+            }
+            pixels = argb;
+            decoded_w = width;
+            decoded_h = height;
+          }
         }
       }
     }
     AImageDecoder_delete(decoder);
   }
 #endif
-  if (argb.empty()) {
+  if (pixels == nullptr) {
     int hw = 0;
     int hh = 0;
     std::vector<int32_t> host;
-    if (!nestvm::runtime::RequestHostImageDecode(std::vector<uint8_t>(data, data + size), 1, false,
-                                &hw, &hh, &host) || host.empty() || hw <= 0 || hh <= 0) {
+    if (!nestvm::runtime::RequestHostImageDecode(std::vector<uint8_t>(data, data + size), 1,
+                                                 false, &hw, &hh, &host) ||
+        host.empty() || hw <= 0 || hh <= 0) {
       return false;
     }
-    argb.swap(host);
+    const size_t count = host.size();
+    void* copy = std::malloc(count * sizeof(int32_t));
+    if (copy == nullptr) return false;
+    std::memcpy(copy, host.data(), count * sizeof(int32_t));
+    pixels = copy;
     decoded_w = hw;
     decoded_h = hh;
   }
-  if (argb.empty() || decoded_w <= 0 || decoded_h <= 0) return false;
-  VClass* int_arr = state.linker->FindClass("[I");
-  if (int_arr == nullptr) { state.ClearException(); return false; }
-  VArray* pixels = state.linker->AllocArray(int_arr, static_cast<int32_t>(argb.size()));
-  if (pixels == nullptr) { state.ClearException(); return false; }
-  for (size_t i = 0; i < argb.size(); ++i) {
-    pixels->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(argb[i]));
+  if (pixels == nullptr || decoded_w <= 0 || decoded_h <= 0) {
+    std::free(pixels);
+    return false;
   }
-  ObjHeader* ref = reinterpret_cast<ObjHeader*>(pixels);
-  std::memcpy(bmp->field_data() + pf->offset, &ref, sizeof(ref));
-  if (VField* wf = FindInstanceField(bmp->klass, "mWidth")) SetIField(bmp, wf->offset, decoded_w);
-  if (VField* hf = FindInstanceField(bmp->klass, "mHeight")) SetIField(bmp, hf->offset, decoded_h);
+  runtime::bitmap_pixels::Adopt(state, bmp, pixels,
+                                static_cast<size_t>(decoded_w) *
+                                    static_cast<size_t>(decoded_h));
+  if (VField* wf = FindInstanceField(bmp->klass, "mWidth")) {
+    SetIField(bmp, wf->offset, decoded_w);
+  }
+  if (VField* hf = FindInstanceField(bmp->klass, "mHeight")) {
+    SetIField(bmp, hf->offset, decoded_h);
+  }
   return true;
 }
 
@@ -2807,6 +2860,42 @@ void ReplayRenderNodeCommands(const std::vector<nestvm::render::DrawCommand>& st
                               static_cast<float>(cmd.i[3]) / 4096.0f, cmd.color,
                               cmd.i[4]);
         break;
+      case DrawOp::kDrawPath: {
+        if (!cmd.bits.empty()) {
+          std::vector<float> path_cmds(cmd.bits.size());
+          std::memcpy(path_cmds.data(), cmd.bits.data(),
+                      cmd.bits.size() * sizeof(float));
+          sink->OnDrawPath(path_cmds.data(), static_cast<int32_t>(path_cmds.size()),
+                           cmd.i[5], cmd.i[0], static_cast<float>(cmd.i[1]) / 4096.0f,
+                           cmd.color, cmd.i[2], cmd.i[3], cmd.i[4] != 0);
+        }
+        break;
+      }
+      case DrawOp::kDrawPathShader: {
+        const int32_t path_count = cmd.i[7];
+        if (path_count <= 0 ||
+            cmd.bits.size() < static_cast<size_t>(path_count) + 6u ||
+            cmd.image_bits == nullptr) {
+          break;
+        }
+        std::vector<float> path_cmds(static_cast<size_t>(path_count));
+        std::memcpy(path_cmds.data(), cmd.bits.data(),
+                    static_cast<size_t>(path_count) * sizeof(float));
+        float shader_matrix[6] = {1, 0, 0, 1, 0, 0};
+        for (int k = 0; k < 6; ++k) {
+          uint32_t bits = cmd.bits[static_cast<size_t>(path_count) +
+                                   static_cast<size_t>(k)];
+          std::memcpy(&shader_matrix[k], &bits, sizeof(float));
+        }
+        sink->OnDrawPathShader(
+            path_cmds.data(), path_count, cmd.i[5], cmd.i[0],
+            static_cast<float>(cmd.i[1]) / 4096.0f, cmd.color, cmd.i[2],
+            cmd.i[3], cmd.i[4] != 0, shader_matrix,
+            static_cast<int32_t>(cmd.f[2]), static_cast<int32_t>(cmd.f[3]),
+            cmd.image_bits, static_cast<int32_t>(cmd.f[0]),
+            static_cast<int32_t>(cmd.f[1]));
+        break;
+      }
       case DrawOp::kDrawArc: {
         uint32_t start_bits = static_cast<uint32_t>(cmd.i[0]);
         uint32_t sweep_bits = static_cast<uint32_t>(cmd.i[1]);
@@ -3778,6 +3867,55 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   return Value{};
 }
 
+// Paint.shader 为 BitmapShader 时读取位图引用/平铺模式/局部矩阵（AOSP
+// Canvas.drawPath + BitmapShader 语义，如 Fresco 圆角图片）。位图引用走
+// ShareGuestBitmapPixels 与 Canvas.drawBitmap 同一共享缓存，不复制像素。
+struct PaintBitmapShaderInfo {
+  std::shared_ptr<const std::vector<uint32_t>> pixels;
+  int32_t width = 0;
+  int32_t height = 0;
+  float matrix[6] = {1, 0, 0, 1, 0, 0};
+  int32_t tile_x = 0;
+  int32_t tile_y = 0;
+};
+
+bool ReadPaintBitmapShader(VMState& state, VObject* paint,
+                           PaintBitmapShaderInfo* out) {
+  if (paint == nullptr || out == nullptr) return false;
+  VField* sf = FindInstanceField(paint->klass, "mShader");
+  if (sf == nullptr) return false;
+  VObject* shader = reinterpret_cast<VObject*>(GetRefField(paint, sf->offset));
+  if (shader == nullptr || shader->klass == nullptr ||
+      shader->klass->descriptor != "Landroid/graphics/BitmapShader;") {
+    return false;
+  }
+  VField* bf = FindInstanceField(shader->klass, "mBitmap");
+  VObject* bitmap =
+      bf == nullptr ? nullptr
+                    : reinterpret_cast<VObject*>(GetRefField(shader, bf->offset));
+  if (bitmap == nullptr) return false;
+  EnsureBitmapPixels(state, bitmap);
+  int32_t w = 0;
+  int32_t h = 0;
+  const int32_t* buf = nullptr;
+  if (!BitmapRead(bitmap, &w, &h, &buf) || buf == nullptr) return false;
+  auto shared = ShareGuestBitmapPixels(bitmap, buf, w, h);
+  if (shared == nullptr) return false;
+  out->pixels = std::move(shared);
+  out->width = w;
+  out->height = h;
+  VField* tx = FindInstanceField(shader->klass, "tileModeX");
+  VField* ty = FindInstanceField(shader->klass, "tileModeY");
+  out->tile_x = tx == nullptr ? 0 : GetIField(shader, tx->offset);
+  out->tile_y = ty == nullptr ? 0 : GetIField(shader, ty->offset);
+  VField* lm = FindInstanceField(shader->klass, "mLocalMatrix");
+  if (lm != nullptr) {
+    VObject* matrix = reinterpret_cast<VObject*>(GetRefField(shader, lm->offset));
+    if (matrix != nullptr) MatrixRead6(matrix, out->matrix);
+  }
+  return true;
+}
+
 Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Canvas* cx = UnwrapCanvas(state, self);
@@ -3788,6 +3926,58 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   if (n < 2 || args[0].ref == nullptr) return Value{};
   VObject* path = reinterpret_cast<VObject*>(args[0].ref);
   VObject* paint = reinterpret_cast<VObject*>(args[1].ref);
+  const int32_t style = PaintStyleOrdinal(paint);
+  const uint32_t color = PaintColor(paint);
+  const float stroke = std::max(0.0f, PaintStrokeWidth(paint));
+  const int32_t cap = PaintStrokeCapOrdinal(paint);
+  Value command_value;
+  std::vector<float> command_data;
+  if (CallVirtual(state, path, "getCommandData", {}, "[F", nullptr, 0,
+                  &command_value) &&
+      command_value.ref != nullptr) {
+    VArray* commands = reinterpret_cast<VArray*>(command_value.ref);
+    command_data.resize(static_cast<size_t>(std::max(0, commands->length)));
+    for (int32_t i = 0; i < commands->length; i++) {
+      uint32_t bits = static_cast<uint32_t>(commands->load_raw(i));
+      float value = 0.0f;
+      std::memcpy(&value, &bits, sizeof(value));
+      command_data[static_cast<size_t>(i)] = value;
+    }
+  }
+  int fill_type = 0;
+  Value fill_value;
+  if (CallVirtual(state, path, "getFillTypeOrdinal", {}, "I", nullptr, 0,
+                  &fill_value)) {
+    fill_type = fill_value.i;
+  }
+  nestvm::runtime::SkiaShaderSpec shader;
+  const bool has_shader = ReadPaintShader(paint, &shader);
+  // AOSP HWUI 语义：Canvas.drawPath 只把矢量 Path 记进显示列表（RenderNode），
+  // 栅格化由宿主 GPU 完成。VM 之前在这里用 Skia 软件光栅化整条路径，再把
+  // 位图块拷进命令流 —— 圆角图片（Fresco RoundedBitmapDrawable）这类 drawPath
+  // 单次就要几百毫秒。只有 Paint 带 shader（需要 Skia 取样）或外置像素面
+  // （Canvas(Bitmap)）时才保留 CPU 光栅化回退。
+  if (!command_data.empty() && !cx->has_external_pixels()) {
+    if (!has_shader) {
+      cx->DrawPathCommands(command_data.data(),
+                           static_cast<int32_t>(command_data.size()),
+                           fill_type, style, stroke, color, cap,
+                           PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint));
+      return Value{};
+    }
+    PaintBitmapShaderInfo bitmap_shader;
+    if (shader.type == nestvm::runtime::SkiaShaderSpec::Type::kBitmap &&
+        ReadPaintBitmapShader(state, paint, &bitmap_shader)) {
+      cx->DrawPathCommandsShader(
+          command_data.data(), static_cast<int32_t>(command_data.size()),
+          fill_type, style, stroke, color, cap, PaintStrokeJoinOrdinal(paint),
+          PaintAntiAlias(paint), bitmap_shader.matrix, bitmap_shader.tile_x,
+          bitmap_shader.tile_y, bitmap_shader.pixels, bitmap_shader.width,
+          bitmap_shader.height);
+      return Value{};
+    }
+  }
+  // CPU 回退路径：先取轮廓点（光栅化边界与扫描线回退都用它）。
   Value encoded;
   if (!CallVirtual(state, path, "getRenderPathData", {}, "[F", nullptr, 0, &encoded) ||
       encoded.ref == nullptr) {
@@ -3818,10 +4008,6 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
     if (points.size() >= 2) contours.push_back(std::move(points));
   }
   if (contours.empty()) return Value{};
-  const int32_t style = PaintStyleOrdinal(paint);
-  const uint32_t color = PaintColor(paint);
-  const float stroke = std::max(0.0f, PaintStrokeWidth(paint));
-  const int32_t cap = PaintStrokeCapOrdinal(paint);
   float min_x = contours[0][0].first;
   float min_y = contours[0][0].second;
   float max_x = min_x;
@@ -3834,26 +4020,6 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
       max_y = std::max(max_y, point.second);
     }
   }
-  Value command_value;
-  std::vector<float> command_data;
-  if (CallVirtual(state, path, "getCommandData", {}, "[F", nullptr, 0,
-                  &command_value) &&
-      command_value.ref != nullptr) {
-    VArray* commands = reinterpret_cast<VArray*>(command_value.ref);
-    command_data.resize(static_cast<size_t>(std::max(0, commands->length)));
-    for (int32_t i = 0; i < commands->length; i++) {
-      uint32_t bits = static_cast<uint32_t>(commands->load_raw(i));
-      float value = 0.0f;
-      std::memcpy(&value, &bits, sizeof(value));
-      command_data[static_cast<size_t>(i)] = value;
-    }
-  }
-  int fill_type = 0;
-  Value fill_value;
-  if (CallVirtual(state, path, "getFillTypeOrdinal", {}, "I", nullptr, 0,
-                  &fill_value)) {
-    fill_type = fill_value.i;
-  }
   float padding = std::max(2.0f, stroke + 2.0f);
   int raster_left = static_cast<int32_t>(std::floor(min_x - padding));
   int raster_top = static_cast<int32_t>(std::floor(min_y - padding));
@@ -3864,8 +4030,6 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   if (!command_data.empty() && raster_width > 0 && raster_height > 0 &&
       static_cast<int64_t>(raster_width) * raster_height <= 16 * 1024 * 1024) {
     std::vector<int32_t> pixels;
-    nestvm::runtime::SkiaShaderSpec shader;
-    ReadPaintShader(paint, &shader);
     if (nestvm::runtime::RequestSkiaPathRaster(
             command_data, fill_type, raster_left, raster_top,
             raster_width, raster_height, static_cast<int32_t>(color), stroke,
@@ -4270,6 +4434,12 @@ void BindRenderNodeClass(VClass* k) {
 
 }  // namespace
 
+bool IsGuestBitmapVolatile(runtime::VObject* bitmap) {
+  if (bitmap == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
+  return g_draw_bitmap_volatile.count(bitmap) != 0;
+}
+
 void DispatchViewComputeScroll(VMState& state, VObject* root) {
   DispatchViewComputeScrollInternal(state, root);
 }
@@ -4649,34 +4819,6 @@ void DumpViewSubtree(VObject* v, int depth, int* budget) {
   }
 }
 
-void DumpTreeFullDiag(VObject* v, int depth, int* budget) {
-  if (v == nullptr || depth > 30 || *budget <= 0) return;
-  --*budget;
-  int32_t w = ViewI(v, "mRight") - ViewI(v, "mLeft");
-  int32_t h = ViewI(v, "mBottom") - ViewI(v, "mTop");
-  int32_t mw = ViewI(v, "mMeasuredWidth");
-  int32_t mh = ViewI(v, "mMeasuredHeight");
-  ChildLp lp = ReadChildLp(v);
-  VObject* lpo = reinterpret_cast<VObject*>(ViewRef(v, "mLayoutParams"));
-  const char* lpc = lpo != nullptr && lpo->klass != nullptr ? lpo->klass->descriptor.c_str() : "?";
-  int32_t grav = 0;
-  if (lpo != nullptr) {
-    if (VField* gf = FindInstanceField(lpo->klass, "gravity")) grav = GetIField(lpo, gf->offset);
-  }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmTree",
-                      "T%*s%s id=%d vis=%d b=%d,%d %dx%d m=%dx%d lp=%s %dx%d mg=%d,%d,%d,%d wt=%.2f grav=%d", depth * 2, "",
-                      v->klass != nullptr ? v->klass->descriptor.c_str() : "?",
-                      ViewI(v, "mID"), ViewI(v, "mVisibility"),
-                      ViewI(v, "mLeft"), ViewI(v, "mTop"), w, h, mw, mh,
-                      lpc, lp.width, lp.height, lp.ml, lp.mt, lp.mr, lp.mb,
-                      static_cast<double>(lp.weight), grav);
-  VArray* children = ViewChildren(v);
-  if (children == nullptr) return;
-  for (int32_t i = 0; i < children->length; i++) {
-    DumpTreeFullDiag(reinterpret_cast<VObject*>(GetArrRef(children, i)), depth + 1, budget);
-  }
-}
-
 void DumpGuestViewTreeForDiag(VObject* v, const char* tag, int32_t budget) {
   __android_log_print(ANDROID_LOG_INFO, "NestVmRender", "diag tree %s budget=%d", tag, budget);
   int b = budget;
@@ -5010,19 +5152,6 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     }
     DispatchViewComputeScroll(state, layout_root);
     trav_t2 = std::chrono::steady_clock::now();
-#if defined(__ANDROID__)
-    {
-      char tv[PROP_VALUE_MAX] = {0};
-      if (__system_property_get("debug.nestvm.tree", tv) > 0 && tv[0] == '1') {
-        static std::atomic<int> tree_dumps{0};
-        if (tree_dumps.fetch_add(1) < 3) {
-          int budget = 3000;
-          __android_log_print(ANDROID_LOG_INFO, "NestVmTree", "dump %d", tree_dumps.load());
-          DumpTreeFullDiag(layout_root, 0, &budget);
-        }
-      }
-    }
-#endif
   }
   ResetViewDrawCaptures();
   Canvas canvas(width, height);

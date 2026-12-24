@@ -73,6 +73,9 @@ public final class TlsBridge {
     private static final int STATUS_CLOSED = 6;
 
     private static final int MAX_REPLY_BYTES = 64 * 1024;
+    private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final ThreadLocal<byte[]> READ_BUFFERS =
+            ThreadLocal.withInitial(() -> new byte[MAX_REPLY_BYTES]);
 
     // 桥接层连接上限与空闲回收（见 reapLoop 注释）。
     private static final int MAX_LIVE_CONNS = 128;
@@ -212,18 +215,20 @@ public final class TlsBridge {
             reply(id, STATUS_IO_ERROR, 0, "malformed TLS op lengths");
             return;
         }
-        byte[] hostBytes = new byte[hostLen];
-        buf.get(hostBytes);
-        byte[] data = new byte[dataLen];
-        buf.get(data);
-        String host = new String(hostBytes, StandardCharsets.UTF_8);
+        // 请求体直接引用 op 数组切片，避免每次 TLS op 都复制 host/data 两份数组
+        //（读/写热路径按 16-64KB 分配会持续制造 LOS 垃圾与 GC 停顿）。
+        final int bodyOffset = buf.position();
+        final int dataOffset = bodyOffset + hostLen;
+        String host = hostLen <= 0 ? ""
+                : new String(op, bodyOffset, hostLen, StandardCharsets.UTF_8);
 
         switch (kind) {
             case OP_OPEN: {
                 final String target = host;
                 final int targetPort = port;
                 final int connectTimeout = timeoutMs;
-                final String alpn = new String(data, StandardCharsets.UTF_8);
+                final String alpn = dataLen <= 0 ? ""
+                        : new String(op, dataOffset, dataLen, StandardCharsets.UTF_8);
                 IO_POOL.execute(() -> doOpen(id, target, targetPort, connectTimeout, alpn));
                 break;
             }
@@ -234,9 +239,12 @@ public final class TlsBridge {
                     reply(id, STATUS_CLOSED, handle, "TLS handle is closed");
                     break;
                 }
+                final byte[] writeBuf = op;
+                final int writeOff = dataOffset;
+                final int writeLen = dataLen;
                 IO_POOL.execute(() -> {
                     try {
-                        conn.write(data);
+                        conn.write(writeBuf, writeOff, writeLen);
                         reply(id, STATUS_OK, 0, (byte[]) null);
                     } catch (Throwable t) {
                         Log.w(TAG, "write failed handle=" + handle + " " + describeError(t));
@@ -256,11 +264,19 @@ public final class TlsBridge {
                 final int want = maxBytes <= 0 ? 8192 : Math.min(maxBytes, MAX_REPLY_BYTES);
                 IO_POOL.execute(() -> {
                     try {
-                        byte[] part = conn.read(want, readTimeout);
-                        if (part == null) {
+                        byte[] buffer = READ_BUFFERS.get();
+                        int n = conn.readInto(buffer, want, readTimeout);
+                        if (n < 0) {
                             reply(id, STATUS_EOF, 0, (byte[]) null);
+                        } else if (n == 0) {
+                            reply(id, STATUS_OK, 0, EMPTY_BYTES);
                         } else {
-                            reply(id, STATUS_OK, 0, part);
+                            try {
+                                NativeBridge.nativeTlsReplySlice(
+                                        id, STATUS_OK, 0, buffer, 0, n);
+                            } catch (Throwable t) {
+                                Log.e(TAG, "nativeTlsReply failed id=" + id, t);
+                            }
                         }
                     } catch (Throwable t) {
                         Log.w(TAG, "read failed handle=" + handle + " timeout=" + readTimeout + " " + describeError(t));
@@ -692,27 +708,26 @@ public final class TlsBridge {
             this.session = socket.getSession();
         }
 
-        void write(byte[] data) throws IOException {
-            if (DEBUG_IO && data != null && data.length > 0) {
-                int n = Math.min(data.length, 512);
-                String head = new String(data, 0, n, StandardCharsets.ISO_8859_1);
+        void write(byte[] data, int offset, int length) throws IOException {
+            if (DEBUG_IO && data != null && length > 0) {
+                int n = Math.min(length, 512);
+                String head = new String(data, offset, n, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
                 Log.d(TAG, "REQ h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
             }
-            output.write(data);
+            output.write(data, offset, length);
             output.flush();
             lastActivityNanos = System.nanoTime();
         }
 
-        /** null = EOF。 */
-        byte[] read(int maxBytes, int soTimeoutMs) throws IOException {
+        /** 读取到调用方提供的复用缓冲；返回读取字节数，-1 = EOF。 */
+        int readInto(byte[] buffer, int maxBytes, int soTimeoutMs) throws IOException {
             socket.setSoTimeout(soTimeoutMs <= 0 ? 0 : soTimeoutMs);
             lastActivityNanos = System.nanoTime();
             int size = Math.max(1, Math.min(maxBytes, MAX_REPLY_BYTES));
-            byte[] buffer = new byte[size];
-            int n = input.read(buffer);
-            if (n < 0) return null;
-            if (n == 0) return new byte[0];
+            int n = input.read(buffer, 0, size);
+            if (n < 0) return -1;
+            if (n == 0) return 0;
             // 合并宿主 TLS 栈已解出的相邻小片（HTTP chunk 头/CRLF 与同一批到达
             // 的数据），减少一次 guest-native 往返与跨线程唤醒。
             for (int guard = 0; guard < 8 && n < size; guard++) {
@@ -743,9 +758,7 @@ public final class TlsBridge {
                 int nl = head.indexOf('\n');
                 Log.d(TAG, "RSP h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
             }
-            byte[] part = new byte[n];
-            System.arraycopy(buffer, 0, part, 0, n);
-            return part;
+            return n;
         }
 
         void closeQuietly() {

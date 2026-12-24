@@ -70,14 +70,14 @@ inline VField* FindInstanceFieldLit(VClass* klass, const char* name) {
     const char* name_ptr;
     VField* field;
   };
-  constexpr size_t kSets = 1024;
+  constexpr size_t kSets = 8192;
   static thread_local LitEntry cache[kSets * 2] = {};
   uintptr_t bits = (reinterpret_cast<uintptr_t>(klass) >> 4) ^
                    (reinterpret_cast<uintptr_t>(name) * 0x9e3779b97f4a7c15ull >> 40);
   bits ^= bits >> 13;
   size_t set = static_cast<size_t>(bits) & (kSets - 1);
   LitEntry* way = &cache[set * 2];
-  if (way[0].klass == klass && way[0].name_ptr == name) return way[0].field;
+  if (way[0].klass == klass && way[0].name_ptr == name) { return way[0].field; }
   if (way[1].klass == klass && way[1].name_ptr == name) {
     VField* f = way[1].field;
     way[1] = way[0];

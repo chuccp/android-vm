@@ -5,12 +5,12 @@ import android.hardware.HardwareBuffer;
 import java.io.OutputStream;
 
 /**
- * 位图（AOSP android.graphics.Bitmap 公开面；§31.7 C 档 lib——「lib Java + native
- * 缝」形态：像素缓冲存 Java int[]（ARGB_8888），Canvas.drawBitmap 经字段缝读取）。
+ * 位图（AOSP android.graphics.Bitmap 公开面）。
  *
- * <p>布局契约：mBuffer = width×height ARGB int（行优先）；native 渲染缝
- * （framework/render.cc）经 FindInstanceField("mBuffer"/"mWidth"/"mHeight") 消费。
- * 编解码（BitmapFactory 真解码）后置。
+ * <p>像素存储对齐 ART：ARGB_8888 像素由 native 堆持有（mPixels 为原始指针，
+ * mPixelCount 为分配容量），Guest 堆中不保存大块像素 int[]，避免每次解码/
+ * 重建都产生数 MB Java 堆垃圾与 STW GC；像素缓冲区按 Bitmap 登记到 Heap 的
+ * 外部资源表，Bitmap 不可达时随 GC 自动释放，recycle() 显式立即释放。
  */
 public final class Bitmap {
     public enum Config {
@@ -31,7 +31,9 @@ public final class Bitmap {
     int mWidth;
     int mHeight;
     Config mConfig = Config.ARGB_8888;
-    int[] mBuffer;
+    long mPixels;
+    int mPixelCount;
+    public int mGeneration;
     boolean mRecycled;
     boolean mImmutable;
     boolean mHasAlpha = true;
@@ -43,7 +45,22 @@ public final class Bitmap {
         this.mWidth = Math.max(0, width);
         this.mHeight = Math.max(0, height);
         this.mConfig = config != null ? config : Config.ARGB_8888;
-        this.mBuffer = new int[this.mWidth * this.mHeight];
+        this.mPixelCount = this.mWidth * this.mHeight;
+        nativeAllocPixels(this.mPixelCount);
+    }
+
+    /** 原始构造：不分配像素，由 native 侧接管已解码缓冲区。 */
+    private Bitmap(int width, int height, Config config, boolean raw) {
+        this.mWidth = Math.max(0, width);
+        this.mHeight = Math.max(0, height);
+        this.mConfig = config != null ? config : Config.ARGB_8888;
+        this.mPixelCount = this.mWidth * this.mHeight;
+    }
+
+    static Bitmap createFromNative(int width, int height, Config config, long pixels) {
+        Bitmap b = new Bitmap(width, height, config, true);
+        b.nativeAdopt(pixels, b.mPixelCount);
+        return b;
     }
 
     public static Bitmap createBitmap(int width, int height, Config config) {
@@ -68,16 +85,7 @@ public final class Bitmap {
     public static Bitmap createBitmap(Bitmap source, int x, int y, int width, int height) {
         if (source == null) throw new NullPointerException("source == null");
         Bitmap b = new Bitmap(width, height, source.mConfig);
-        for (int row = 0; row < height; row++) {
-            for (int col = 0; col < width; col++) {
-                int sx = x + col;
-                int sy = y + row;
-                if (sx >= 0 && sx < source.mWidth && sy >= 0 && sy < source.mHeight
-                        && !source.mRecycled) {
-                    b.mBuffer[row * width + col] = source.mBuffer[sy * source.mWidth + sx];
-                }
-            }
-        }
+        b.nativeCropFrom(source, x, y, width, height);
         return b;
     }
 
@@ -89,8 +97,7 @@ public final class Bitmap {
     public static Bitmap createBitmap(int[] colors, int width, int height, Config config) {
         Bitmap b = new Bitmap(width, height, config);
         if (colors != null) {
-            int n = Math.min(colors.length, b.mBuffer.length);
-            System.arraycopy(colors, 0, b.mBuffer, 0, n);
+            b.nativeWriteLinear(colors, colors.length);
         }
         return b;
     }
@@ -99,15 +106,7 @@ public final class Bitmap {
                                             boolean filter) {
         if (src == null) throw new NullPointerException("src == null");
         Bitmap b = new Bitmap(dstWidth, dstHeight, src.mConfig);
-        for (int y = 0; y < dstHeight; y++) {
-            int sy = src.mHeight == 0 ? 0 : y * src.mHeight / dstHeight;
-            for (int x = 0; x < dstWidth; x++) {
-                int sx = src.mWidth == 0 ? 0 : x * src.mWidth / dstWidth;
-                if (!src.mRecycled && sy < src.mHeight && sx < src.mWidth) {
-                    b.mBuffer[y * dstWidth + x] = src.mBuffer[sy * src.mWidth + sx];
-                }
-            }
-        }
+        b.nativeScaledFrom(src, dstWidth, dstHeight);
         return b;
     }
 
@@ -117,6 +116,7 @@ public final class Bitmap {
 
     void setEncodedBytes(byte[] bytes) {
         mEncodedBytes = bytes;
+        mGeneration++;
     }
 
     byte[] getEncodedBytes() {
@@ -136,7 +136,7 @@ public final class Bitmap {
     }
 
     public int getByteCount() {
-        return this.mBuffer != null ? this.mBuffer.length * bytesPerPixel() : 0;
+        return this.mPixels != 0 ? this.mPixelCount * bytesPerPixel() : 0;
     }
 
     public int getAllocationByteCount() {
@@ -164,7 +164,7 @@ public final class Bitmap {
         if (x < 0 || y < 0 || x >= this.mWidth || y >= this.mHeight) {
             throw new IllegalArgumentException("x/y out of bounds");
         }
-        return this.mBuffer[y * this.mWidth + x];
+        return nativeGetPixelValue(y * this.mWidth + x);
     }
 
     public void setPixel(int x, int y, int color) {
@@ -172,40 +172,29 @@ public final class Bitmap {
         if (x < 0 || y < 0 || x >= this.mWidth || y >= this.mHeight) {
             throw new IllegalArgumentException("x/y out of bounds");
         }
-        this.mBuffer[y * this.mWidth + x] = color;
+        nativeSetPixelValue(y * this.mWidth + x, color);
+        mGeneration++;
     }
 
     public void getPixels(int[] pixels, int offset, int stride, int x, int y,
                           int width, int height) {
         checkRecycled();
         if (pixels == null) throw new NullPointerException("pixels == null");
-        for (int row = 0; row < height; row++) {
-            int srcBase = (y + row) * this.mWidth + x;
-            int dstBase = offset + row * stride;
-            for (int col = 0; col < width; col++) {
-                pixels[dstBase + col] = this.mBuffer[srcBase + col];
-            }
-        }
+        nativeReadPixels(pixels, offset, stride, x, y, width, height);
     }
 
     public void setPixels(int[] pixels, int offset, int stride, int x, int y,
                           int width, int height) {
         checkRecycled();
         if (pixels == null) throw new NullPointerException("pixels == null");
-        for (int row = 0; row < height; row++) {
-            int dstBase = (y + row) * this.mWidth + x;
-            int srcBase = offset + row * stride;
-            for (int col = 0; col < width; col++) {
-                this.mBuffer[dstBase + col] = pixels[srcBase + col];
-            }
-        }
+        nativeWritePixels(pixels, offset, stride, x, y, width, height);
+        mGeneration++;
     }
 
     public void eraseColor(int color) {
         checkRecycled();
-        for (int i = 0; i < this.mBuffer.length; i++) {
-            this.mBuffer[i] = color;
-        }
+        nativeFillColor(color, this.mPixelCount);
+        mGeneration++;
     }
 
     public Bitmap copy(Config config, boolean isMutable) {
@@ -213,7 +202,7 @@ public final class Bitmap {
         Bitmap b = new Bitmap(this.mWidth, this.mHeight, config != null ? config : this.mConfig);
         b.mHasAlpha = this.mHasAlpha;
         b.mImmutable = !isMutable;
-        System.arraycopy(this.mBuffer, 0, b.mBuffer, 0, this.mBuffer.length);
+        b.nativeCopyFrom(this, this.mWidth * this.mHeight);
         return b;
     }
 
@@ -245,8 +234,9 @@ public final class Bitmap {
         if (bb.remaining() < required) {
             throw new RuntimeException("Buffer not large enough for pixels");
         }
+        int count = mPixelCount;
         if (mConfig == Config.RGB_565) {
-            for (int i = 0; i < mBuffer.length; i++) {
+            for (int i = 0; i < count; i++) {
                 int lo = bb.get() & 0xff;
                 int hi = bb.get() & 0xff;
                 int v = lo | (hi << 8);
@@ -256,10 +246,10 @@ public final class Bitmap {
                 r = (r << 3) | (r >> 2);
                 g = (g << 2) | (g >> 4);
                 b = (b << 3) | (b >> 2);
-                mBuffer[i] = 0xff000000 | (r << 16) | (g << 8) | b;
+                nativeSetPixelValue(i, 0xff000000 | (r << 16) | (g << 8) | b);
             }
         } else if (mConfig == Config.ARGB_4444) {
-            for (int i = 0; i < mBuffer.length; i++) {
+            for (int i = 0; i < count; i++) {
                 int lo = bb.get() & 0xff;
                 int hi = bb.get() & 0xff;
                 int v = lo | (hi << 8);
@@ -271,22 +261,23 @@ public final class Bitmap {
                 r = (r << 4) | r;
                 g = (g << 4) | g;
                 b = (b << 4) | b;
-                mBuffer[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                nativeSetPixelValue(i, (a << 24) | (r << 16) | (g << 8) | b);
             }
         } else if (mConfig == Config.ALPHA_8) {
-            for (int i = 0; i < mBuffer.length; i++) {
+            for (int i = 0; i < count; i++) {
                 int a = bb.get() & 0xff;
-                mBuffer[i] = a << 24;
+                nativeSetPixelValue(i, a << 24);
             }
         } else {
-            for (int i = 0; i < mBuffer.length; i++) {
+            for (int i = 0; i < count; i++) {
                 int r = bb.get() & 0xff;
                 int g = bb.get() & 0xff;
                 int b = bb.get() & 0xff;
                 int a = bb.get() & 0xff;
-                mBuffer[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                nativeSetPixelValue(i, (a << 24) | (r << 16) | (g << 8) | b);
             }
         }
+        mGeneration++;
     }
 
     public void copyPixelsToBuffer(java.nio.Buffer dst) {
@@ -300,9 +291,10 @@ public final class Bitmap {
         if (bb.remaining() < required) {
             throw new RuntimeException("Buffer not large enough for pixels");
         }
+        int count = mPixelCount;
         if (mConfig == Config.RGB_565) {
-            for (int i = 0; i < mBuffer.length; i++) {
-                int c = mBuffer[i];
+            for (int i = 0; i < count; i++) {
+                int c = nativeGetPixelValue(i);
                 int r = (c >> 19) & 0x1f;
                 int g = (c >> 10) & 0x3f;
                 int b = (c >> 3) & 0x1f;
@@ -311,12 +303,12 @@ public final class Bitmap {
                 bb.put((byte) ((v >> 8) & 0xff));
             }
         } else if (mConfig == Config.ALPHA_8) {
-            for (int i = 0; i < mBuffer.length; i++) {
-                bb.put((byte) ((mBuffer[i] >>> 24) & 0xff));
+            for (int i = 0; i < count; i++) {
+                bb.put((byte) ((nativeGetPixelValue(i) >>> 24) & 0xff));
             }
         } else {
-            for (int i = 0; i < mBuffer.length; i++) {
-                int c = mBuffer[i];
+            for (int i = 0; i < count; i++) {
+                int c = nativeGetPixelValue(i);
                 bb.put((byte) ((c >> 16) & 0xff));
                 bb.put((byte) ((c >> 8) & 0xff));
                 bb.put((byte) (c & 0xff));
@@ -335,7 +327,8 @@ public final class Bitmap {
 
     public void recycle() {
         this.mRecycled = true;
-        this.mBuffer = null;
+        nativeReleasePixels();
+        mGeneration++;
     }
 
     public boolean isRecycled() {
@@ -378,6 +371,24 @@ public final class Bitmap {
             throw new IllegalStateException("Bitmap is recycled");
         }
     }
+
+    // ---- native 像素存储缝（core/bitmap_pixels + builtins Bitmap 绑定）----
+    private native void nativeAllocPixels(int count);
+    private native void nativeAdopt(long pixels, int count);
+    private native void nativeReleasePixels();
+    private native void nativeCopyFrom(Bitmap src, int count);
+    private native void nativeCropFrom(Bitmap src, int x, int y, int width, int height);
+    private native void nativeScaledFrom(Bitmap src, int dstWidth, int dstHeight);
+    private native void nativeFillColor(int color, int count);
+    private native void nativeWriteLinear(int[] colors, int count);
+    private native int nativeGetPixelValue(int index);
+    private native void nativeSetPixelValue(int index, int color);
+    private native void nativeReadPixels(int[] pixels, int offset, int stride,
+                                         int x, int y, int width, int height);
+    private native void nativeWritePixels(int[] pixels, int offset, int stride,
+                                          int x, int y, int width, int height);
+    native void nativeAdoptOrCopy(long pixels, int count);
+    static native void nativeFreeRaw(long pixels);
 
     @Override
     public String toString() {

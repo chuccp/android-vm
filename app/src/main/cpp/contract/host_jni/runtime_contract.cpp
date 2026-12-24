@@ -1248,6 +1248,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(nestvm::contract::NativeTlsTake)},
     {"nativeTlsReply", "(JIJ[B)V",
      reinterpret_cast<void*>(nestvm::contract::NativeTlsReply)},
+    {"nativeTlsReplySlice", "(JIJ[BII)V",
+     reinterpret_cast<void*>(nestvm::contract::NativeTlsReplySlice)},
     {"nativeSensorSetList", "(Ljava/lang/String;)V",
      reinterpret_cast<void*>(nestvm::contract::NativeSensorSetList)},
     {"nativeSensorPush", "(I[FJ)V",

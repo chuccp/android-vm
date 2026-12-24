@@ -11,6 +11,7 @@ union jvalue;
 
 namespace nestvm::runtime {
 struct ObjHeader;
+struct VObject;
 struct VClass;
 struct VMethod;
 struct VArray;
@@ -69,7 +70,7 @@ class GuestNativeJniRuntime {
   };
 
   struct BitmapLock {
-    runtime::VArray* buffer = nullptr;
+    runtime::VObject* bitmap = nullptr;
     uint64_t guest_pixels = 0;
     size_t size = 0;
   };

@@ -129,6 +129,8 @@ add_library(nestvm_runtime STATIC
   core/builtins_io_support.cc
   core/builtins_inflater.cc
   core/builtins_bitmapfactory.cc
+  core/builtins_bitmap.cc
+  core/bitmap_pixels.cc
   core/builtins_network_interface.cc
   core/builtins_nio_channels.cc
   core/builtins_print_stream.cc

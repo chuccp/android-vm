@@ -61,6 +61,20 @@ class Heap {
   // all_classes_ 的半成品对象（否则并发 GC 会把它当垃圾回收）。
   void* Alloc(size_t size, bool keep_pinned = false);
 
+  // 临时诊断：分配采样观察者（仅在 debug.nestvm.allocprof=1 时安装）。
+  using AllocObserverFn = void (*)(size_t size);
+  static void SetAllocObserver(AllocObserverFn fn);
+
+  // ---- 堆外原生资源登记（对齐 ART 外部内存语义）----
+  // Bitmap 像素等由 native malloc 持有的资源不属于 Guest 堆对象，登记到其
+  // owner（VObject 起始地址）名下：GC 标记后、清扫前检查 owner 标记位，未
+  // 标记即调用 release 释放，避免 Java 对象被回收后原生内存泄漏。owner 存续
+  // 期间由 Java/native 显式释放时走 ReleaseExternalResource 反登记。
+  using ExternalReleaseFn = void (*)(void* resource);
+  void RegisterExternalResource(void* owner, void* resource, ExternalReleaseFn release);
+  void ReleaseExternalResource(void* owner);
+  void SweepExternalResourcesLocked();
+
   // 分配失败 GC 接线：trigger(ctx) = 一轮 mark-sweep（core/gc.cc CollectGarbage）。
   // 单流同步模型下无「在跑 GC」可等待——重试链即刻触发即刻完成；
   // GC 持独占锁期间的嵌套分配直接返回 nullptr（防自锁）。
@@ -78,6 +92,16 @@ class Heap {
   static constexpr size_t kMinProactiveGcBytes = 64u << 20;  // 64MB 以下不主动 GC（对齐 ART 大堆增长阈值）
   static constexpr size_t kProactiveGcGrowthPercent = 100;  // 允许上次 GC 后再涨 100%（STW 标记清扫下批量回收）
 
+  // 主动 GC 延迟执行（对齐 ART 并发/空闲 GC）：越过水位只登记 pending，
+  // 由会话事件循环在无输入/无动画的空闲窗口调用 CollectGarbage 回收；
+  // 仅当 used_ 逼近容量上限时回落到分配点同步 GC，防止堆涨破容量。
+  bool HasPendingProactiveGc() const {
+    return proactive_gc_pending_.load(std::memory_order_relaxed);
+  }
+  bool TakePendingProactiveGc() {
+    return proactive_gc_pending_.exchange(false, std::memory_order_acq_rel);
+  }
+
   // GC 钉住根（ART pre-allocated OOM 等）：Sweep 恒保留；gc.cc 标记传递闭包入口。
   void Pin(void* obj);
   void Unpin(void* obj);
@@ -94,6 +118,11 @@ class Heap {
 
   // 是否为在堆对象起始地址（存活对象）
   bool IsHeapStart(const void* p) const;
+  // 粗地址区间过滤（持堆锁/GC 期间调用）：非该区间的字面量直接跳过，
+  // 保守栈扫描/静态根扫描无需逐个进入 1MB 桶查找。
+  bool MaybeHeapAddressLocked(uintptr_t addr) const {
+    return addr >= region_span_lo_ && addr < region_span_hi_;
+  }
   uint32_t ObjectIdentity(const void* p) const;
 
   // 是否为堆分配区地址（快速范围判别：O(#regions)，无哈希查找）。
@@ -152,11 +181,14 @@ class Heap {
   uint32_t ObjectIdentityLocked(const void* p) const;
   PtrShape ClassifyPtrLocked(const void* p, const void** owner, size_t* owner_off) const;
   void ForEachAllocatedLocked(void (*fn)(void* obj, void* arg), void* arg) const;
-  void SweepLocked(const std::vector<void*>& live);
+  void SweepLocked();
   std::vector<void*> PinnedLocked() const;
   size_t bytes_allocated_locked() const;
   size_t live_count_locked() const { return alloc_count_; }
   size_t AllocationSizeLocked(const void* p) const;
+  // GC 标记位：非堆起点/已标记返回 false；首次标记返回 true。
+  inline bool MarkBitTestAndSetLocked(const void* p);
+  void ClearMarkBitsLocked();
   void NoteGcRunLocked(size_t freed_bytes, uint64_t elapsed_us);
 
  private:
@@ -175,6 +207,9 @@ class Heap {
     // 最高位 kMetaMark 仅 Sweep 标记阶段使用。顺序分配时与对象写入同一缓存行
     // 推进（替代原开放寻址哈希表：每次分配不再随机探测 64~128MB 表）。
     uint16_t* meta = nullptr;
+    // GC 标记位图（每槽 1 bit，GC 持独占锁期间使用）：与 starts 同布局，
+    // 使标记/清扫直接按槽位 O(1) 读写，替代开放寻址哈希表。
+    uint64_t* mark_bits = nullptr;
   };
   static constexpr uint16_t kMetaMark = 0x8000;
   static constexpr uint16_t kMetaLarge = 0x7FFF;
@@ -216,12 +251,21 @@ class Heap {
   std::array<std::atomic<Region*>, kRegionBucketCount> region_buckets_{};
   void IndexRegionLocked(Region* region, uint8_t* base, size_t size);
   size_t region_count_ = 0;
+  // 全部堆 region 地址的最小/最大边界（持锁更新/读取）：保守栈扫描先做一次
+  // 区间粗过滤，绝大多数非堆字面量无需进入 1MB 桶查找。
+  uintptr_t region_span_lo_ = ~static_cast<uintptr_t>(0);
+  uintptr_t region_span_hi_ = 0;
   size_t bump_hint_ = 0;  // 下次 bump 优先尝试的 region（持 mu_）
   std::atomic<size_t> published_region_count_{0};
   // 惰性身份表（仅调用过 ObjectIdentity 的对象有记录）；调用方持独占锁。
   mutable std::unordered_map<const void*, uint32_t> identities_;
   // 大对象（> (kMetaLarge-1)*16 字节）尺寸表：极小比例，普通对象不触碰。
   std::unordered_map<const void*, size_t> large_allocs_;
+  struct ExternalResource {
+    void* resource = nullptr;
+    ExternalReleaseFn release = nullptr;
+  };
+  std::unordered_map<const void*, ExternalResource> external_resources_;
   size_t alloc_count_ = 0;
   std::unordered_map<size_t, std::vector<void*>> free_lists_;
   size_t free_block_total_ = 0;
@@ -238,6 +282,8 @@ class Heap {
   size_t alloc_recovered_ = 0;
   // 下一次主动 GC 的 used_ 阈值；0 = 未装 GC 触发器（不主动 GC）。调用方持锁。
   size_t gc_watermark_ = 0;
+  // 越水位后待执行的主动 GC（由会话事件循环空闲窗口消费）。
+  std::atomic<bool> proactive_gc_pending_{false};
   // 由当前 used_ 推出下一水位：clamp(used + used*50%, kMinProactiveGcBytes, capacity_)。
   size_t NextGcWatermarkLocked(size_t used) const;
 };
@@ -272,6 +318,33 @@ inline __attribute__((always_inline)) bool Heap::IsHeapStartLockedFast(const voi
     return (word & (1ull << (idx & 63))) != 0;
   }
   return false;
+}
+
+inline __attribute__((always_inline)) bool Heap::MarkBitTestAndSetLocked(const void* p) {
+  if (p == nullptr) return false;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if ((addr & (16u - 1)) != 0) return false;
+  if (__builtin_expect(addr < region_span_lo_ || addr >= region_span_hi_, 0)) return false;
+  const Region* r =
+      region_buckets_[(addr >> 20) & (kRegionBucketCount - 1)].load(std::memory_order_relaxed);
+  if (__builtin_expect(r != nullptr, 1)) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r->base);
+    if (__builtin_expect(addr < base || addr - base >= r->size, 0)) r = nullptr;
+  }
+  if (__builtin_expect(r == nullptr, 0)) r = RegionContainingLocked(addr);
+  if (__builtin_expect(r == nullptr || r->starts == nullptr || r->mark_bits == nullptr, 0)) {
+    return false;
+  }
+  const size_t slot = (addr - reinterpret_cast<uintptr_t>(r->base)) / 16u;
+  const uint64_t start_mask = 1ull << (slot & 63);
+  const uint64_t start_word =
+      reinterpret_cast<const std::atomic<uint64_t>*>(r->starts)[slot >> 6].load(
+          std::memory_order_relaxed);
+  if (__builtin_expect((start_word & start_mask) == 0, 0)) return false;
+  uint64_t& word = r->mark_bits[slot >> 6];
+  if (word & start_mask) return false;
+  word |= start_mask;
+  return true;
 }
 
 inline __attribute__((always_inline)) bool Heap::IsHeapStart(const void* p) const {

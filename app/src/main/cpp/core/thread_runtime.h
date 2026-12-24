@@ -107,4 +107,11 @@ void GuestThreadSetInGuest(bool in_guest);
 // 仅当当前 OS 线程是由 lazy 挂接建立的上下文时解除并释放（幂等）。
 void GuestThreadDetachLazyCurrentThread();
 
+// 多会话前台调度语义：SetActive 切换前台 AppProcess 时同步更新前台会话主线程
+// 的内核 nice（前台对齐 Android top-app 主线程 -10，后台恢复请求值）。
+void SetForegroundGuestState(VMState* state);
+bool CurrentThreadIsGuestMain(VMState& state);
+void SetGuestMainThreadNice(VMState& state, int logical_nice);
+bool GetGuestMainThreadRequestedNice(VMState& state, int* logical_nice);
+
 }  // namespace nestvm::runtime

@@ -442,6 +442,31 @@ void Canvas::DrawArcF(float l, float t, float r, float b, float start_angle,
   }
 }
 
+void Canvas::DrawPathCommands(const float* commands, int32_t count,
+                              int32_t fill_type, int32_t style,
+                              float stroke_w, uint32_t argb, int32_t cap,
+                              int32_t join, bool antialias) {
+  if (commands == nullptr || count <= 0) return;
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnDrawPath(commands, count, fill_type, style, stroke_w, argb, cap,
+                      join, antialias);
+  }
+}
+
+void Canvas::DrawPathCommandsShader(
+    const float* commands, int32_t count, int32_t fill_type, int32_t style,
+    float stroke_w, uint32_t argb, int32_t cap, int32_t join, bool antialias,
+    const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
+    const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+    int32_t bitmap_width, int32_t bitmap_height) {
+  if (commands == nullptr || count <= 0) return;
+  if (sink_ != nullptr && !record_suppress_) {
+    sink_->OnDrawPathShader(commands, count, fill_type, style, stroke_w, argb,
+                            cap, join, antialias, shader_matrix, tile_mode_x,
+                            tile_mode_y, bitmap, bitmap_width, bitmap_height);
+  }
+}
+
 void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
                              int32_t sl, int32_t st, int32_t sr, int32_t sb,
                              float dl, float dt, float dr, float db,

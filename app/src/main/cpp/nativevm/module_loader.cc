@@ -22,6 +22,15 @@
 
 #include "nativevm/library_paths.h"
 
+namespace nestvm::nativevm {
+extern uint64_t g_debug_nojit_begin;
+extern uint64_t g_debug_nojit_end;
+extern uint64_t g_probe_gray_raster;
+extern uint64_t g_probe_map_scale;
+extern uint64_t g_probe_map_affine;
+extern uint64_t g_probe_map_trans;
+}
+
 #include <sys/mman.h>
 
 namespace nestvm::nativevm {
@@ -789,6 +798,24 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   dl_global_modules_.insert(loaded_base);
   modules_.push_back(std::move(image));
   ElfImage *loaded = modules_.back().get();
+  if (guest_path.find("libpag.so") != std::string::npos) {
+#if defined(__ANDROID__)
+    char nj[8] = {0};
+    if (__system_property_get("debug.nestvm.nojitpag", nj) > 0 && nj[0] == '1') {
+      g_debug_nojit_begin = loaded->base();
+      g_debug_nojit_end = loaded->base() + loaded->mapped_size();
+    }
+    char gp[8] = {0};
+    if (__system_property_get("debug.nestvm.grayprobe", gp) > 0 && gp[0] == '1') {
+      g_probe_gray_raster = loaded->base() + 0x1a904c;
+      g_probe_map_scale = loaded->base() + 0x150d14;
+      g_probe_map_affine = loaded->base() + 0x150f58;
+      g_probe_map_trans = loaded->base() + 0x150c98;
+      NESTVM_VERBOSE_LOGI("NestVmGray", "probe=0x%llx",
+                          (unsigned long long)g_probe_gray_raster);
+    }
+#endif
+  }
 #if defined(__ANDROID__)
   NESTVM_VERBOSE_LOGI("NestVmInit",
                       "%s run_initializers=%d exported=%d allow=%d inits=%zu",
@@ -1137,8 +1164,8 @@ NativeRuntime::CallInternal(uint64_t address,
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;
-  result.float_value = current->cpu().ReadFloat(0);
-  result.double_value = current->cpu().ReadDouble(0);
+  result.float_value = run.float_value;
+  result.double_value = run.double_value;
   result.steps = run.steps;
   result.first_pc = run.first_pc;
   result.last_pc = run.last_pc;
@@ -1185,8 +1212,8 @@ NativeRuntime::CallInternalAbi(uint64_t address,
   NativeCallResult result;
   result.ok = run.ok;
   result.value = run.value;
-  result.float_value = current->cpu().ReadFloat(0);
-  result.double_value = current->cpu().ReadDouble(0);
+  result.float_value = run.float_value;
+  result.double_value = run.double_value;
   result.steps = run.steps;
   result.first_pc = run.first_pc;
   result.last_pc = run.last_pc;

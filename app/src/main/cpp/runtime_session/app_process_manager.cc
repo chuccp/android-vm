@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 #include "core/scope_state.h"
 #include "memory/heap.h"
 
@@ -120,6 +121,8 @@ bool AppProcessManager::SetActive(int32_t id) {
     state = found->second->vm_state;
   }
   nestvm::runtime::scope::SetActiveVMState(static_cast<nestvm::runtime::VMState*>(state));
+  nestvm::runtime::SetForegroundGuestState(
+      static_cast<nestvm::runtime::VMState*>(state));
   return true;
 }
 
@@ -133,7 +136,10 @@ void AppProcessManager::Release(int32_t id) {
       was_active = true;
     }
   }
-  if (was_active) nestvm::runtime::scope::SetActiveVMState(nullptr);
+  if (was_active) {
+    nestvm::runtime::scope::SetActiveVMState(nullptr);
+    nestvm::runtime::SetForegroundGuestState(nullptr);
+  }
 }
 
 void AppProcessManager::SetWindowSize(int32_t id, int32_t width, int32_t height) {
@@ -154,6 +160,8 @@ void AppProcessManager::SetVmState(int32_t id, void* state) {
   }
   if (was_active) {
     nestvm::runtime::scope::SetActiveVMState(static_cast<nestvm::runtime::VMState*>(state));
+    nestvm::runtime::SetForegroundGuestState(
+        static_cast<nestvm::runtime::VMState*>(state));
   }
 }
 

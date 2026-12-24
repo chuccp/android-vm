@@ -344,6 +344,7 @@ public class Thread implements Runnable {
             newPriority = min(newPriority, group.getMaxPriority());
         }
         priority = newPriority;
+        VmThread.setPriority(this, newPriority);
     }
 
     public final boolean isDaemon() {

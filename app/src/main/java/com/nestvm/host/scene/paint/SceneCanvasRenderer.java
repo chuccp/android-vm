@@ -41,12 +41,12 @@ import java.util.Map;
 import java.util.Set;
 
 /** Draws one Scene node and owns the bounded resources needed to do so. */
-final class SceneCanvasRenderer {
-    private static final int MAX_BITMAP_CACHE = 96;
+public final class SceneCanvasRenderer {
+    private static final int MAX_BITMAP_CACHE = 128;
     private static final long MAX_BITMAP_CACHE_BYTES = 32L * 1024L * 1024L;
-    private static final int MAX_DRAWABLE_CACHE = 128;
-    private static final int MAX_DRAW_STREAM_CACHE = 96;
-    private static final int MAX_TEXT_LAYOUT_CACHE = 256;
+    private static final int MAX_DRAWABLE_CACHE = 512;
+    private static final int MAX_DRAW_STREAM_CACHE = 512;
+    private static final int MAX_TEXT_LAYOUT_CACHE = 512;
 
     private final android.content.Context context;
     private final SceneStore store;
@@ -114,7 +114,8 @@ final class SceneCanvasRenderer {
         int width = Math.max(0, node.bounds[2] - node.bounds[0]);
         int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return false;
-        float[] origin = geometry.absoluteOrigin(node);
+        float origin0 = geometry.originX(node);
+        float origin1 = geometry.originY(node);
         float sx = geometry.scaleX(node) * geometry.stretchScaleX(node);
         float sy = geometry.scaleY(node) * geometry.stretchScaleY(node);
         float rotation = geometry.rotationDegrees(node);
@@ -123,16 +124,16 @@ final class SceneCanvasRenderer {
         float right;
         float bottom;
         if (rotation != 0f) {
-            float cx = origin[0] + width * sx * 0.5f;
-            float cy = origin[1] + height * sy * 0.5f;
+            float cx = origin0 + width * sx * 0.5f;
+            float cy = origin1 + height * sy * 0.5f;
             float radius = (float) Math.hypot(width * sx, height * sy) * 0.5f;
             left = cx - radius;
             top = cy - radius;
             right = cx + radius;
             bottom = cy + radius;
         } else {
-            left = origin[0];
-            top = origin[1];
+            left = origin0;
+            top = origin1;
             right = left + width * sx;
             bottom = top + height * sy;
             if (right < left) {
@@ -158,19 +159,9 @@ final class SceneCanvasRenderer {
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float[] origin = geometry.absoluteOrigin(node);
-        if (origin[0] < 230 && origin[0] + width > 70 && origin[1] < 80 && origin[1] + height > 22) {
-            int cd0 = node.compoundDrawableSide != null && node.compoundDrawableSide.length > 0 ? node.compoundDrawableSide[0] : -1;
-            android.util.Log.i("NestVmDbg", "node=" + node.objectId + " cls=" + node.className
-                    + " orig=" + origin[0] + "," + origin[1] + " w=" + width + " h=" + height
-                    + " vis=" + node.isVisible() + " text=" + node.text
-                    + " draw=" + node.drawResourceId + " img=" + node.imageResourceId
-                    + " gimg=" + node.guestImageResource + " bg=" + node.backgroundResourceId
-                    + " gbg=" + node.guestBackgroundResource + " cd0=" + cd0
-                    + " fgD=" + node.foregroundDrawResourceId() + " fgS=" + node.foregroundSpecResourceId()
-                    + " path=" + node.renderPath + " kind=" + node.kind);
-        }
-        canvas.translate(origin[0], origin[1]);
+        float origin0 = geometry.originX(node);
+        float origin1 = geometry.originY(node);
+        canvas.translate(origin0, origin1);
         float scaleX = geometry.scaleX(node) * geometry.stretchScaleX(node);
         float scaleY = geometry.scaleY(node) * geometry.stretchScaleY(node);
         float rotation = geometry.rotationDegrees(node);
@@ -215,7 +206,8 @@ final class SceneCanvasRenderer {
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return -1;
         if (geometry.effectiveAlpha(node) <= 0f) return -1;
-        float[] origin = geometry.absoluteOrigin(node);
+        float origin0 = geometry.originX(node);
+        float origin1 = geometry.originY(node);
         float scaleX = geometry.scaleX(node);
         float scaleY = geometry.scaleY(node);
         float rotation = geometry.rotationDegrees(node);
@@ -225,7 +217,7 @@ final class SceneCanvasRenderer {
             matrix.setRotate(rotation);
             matrix.mapRect(bounds);
         }
-        bounds.offset(origin[0], origin[1]);
+        bounds.offset(origin0, origin1);
         return canvas.saveLayer(bounds, null);
     }
 
@@ -237,8 +229,9 @@ final class SceneCanvasRenderer {
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float[] origin = geometry.absoluteOrigin(node);
-        canvas.translate(origin[0], origin[1]);
+        float origin0 = geometry.originX(node);
+        float origin1 = geometry.originY(node);
+        canvas.translate(origin0, origin1);
         float scaleX = geometry.scaleX(node);
         float scaleY = geometry.scaleY(node);
         float rotation = geometry.rotationDegrees(node);
@@ -270,8 +263,9 @@ final class SceneCanvasRenderer {
         Drawable stream = foregroundDrawable(node);
         if (spec == null && stream == null) return;
         int save = canvas.save();
-        float[] origin = geometry.absoluteOrigin(node);
-        canvas.translate(origin[0], origin[1]);
+        float origin0 = geometry.originX(node);
+        float origin1 = geometry.originY(node);
+        canvas.translate(origin0, origin1);
         float scaleX = geometry.scaleX(node);
         float scaleY = geometry.scaleY(node);
         float rotation = geometry.rotationDegrees(node);
@@ -297,10 +291,10 @@ final class SceneCanvasRenderer {
         if (resourceId == 0) return null;
         SceneResource encoded = resource(resourceId);
         if (encoded == null) return null;
-        long cacheKey = resourceCacheKey(resourceId, node.generation);
+        long cacheKey = resourceCacheKey(resourceId, encoded.generation);
         Drawable drawable = drawableCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawableDecoder.decode(encoded.bytes);
+        drawable = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
         if (drawable == null) {
             markError(node, "foreground drawable decode failed");
             return null;
@@ -315,10 +309,11 @@ final class SceneCanvasRenderer {
         if (resourceId == 0) return null;
         SceneResource fg = resource(resourceId);
         if (fg == null) return null;
-        long cacheKey = resourceCacheKey(resourceId, node.generation);
+        long cacheKey = resourceCacheKey(resourceId, fg.generation);
         Drawable drawable = foregroundDrawCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawCommandDrawable.decode(fg.bytes, this::resource);
+        drawable = SceneDrawCommandDrawable.decode(fg.bytes, fg.bytesOffset, fg.bytesLength,
+                this::resource, this::bitmapForResource);
         if (drawable == null) {
             markError(node, "foreground draw command decode failed");
             return null;
@@ -333,10 +328,11 @@ final class SceneCanvasRenderer {
         if (resourceId == 0) return null;
         SceneResource overlay = resource(resourceId);
         if (overlay == null) return null;
-        long cacheKey = resourceCacheKey(resourceId, node.generation);
+        long cacheKey = resourceCacheKey(resourceId, overlay.generation);
         Drawable drawable = overlayDrawCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawCommandDrawable.decode(overlay.bytes, this::resource);
+        drawable = SceneDrawCommandDrawable.decode(overlay.bytes, overlay.bytesOffset,
+                overlay.bytesLength, this::resource, this::bitmapForResource);
         if (drawable == null) {
             markError(node, "overlay draw command decode failed");
             return null;
@@ -354,8 +350,9 @@ final class SceneCanvasRenderer {
         int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float[] origin = geometry.absoluteOrigin(node);
-        canvas.translate(origin[0], origin[1]);
+        float origin0 = geometry.originX(node);
+        float origin1 = geometry.originY(node);
+        canvas.translate(origin0, origin1);
         float scaleX = geometry.scaleX(node) * geometry.stretchScaleX(node);
         float scaleY = geometry.scaleY(node) * geometry.stretchScaleY(node);
         float rotation = geometry.rotationDegrees(node);
@@ -404,28 +401,39 @@ final class SceneCanvasRenderer {
     void syncResources(Map<Integer, SceneResource> previous,
                        Map<Integer, SceneResource> current) {
         Set<Long> liveKeys = new java.util.HashSet<>();
-        boolean changed = previous.size() != current.size();
+        Set<Long> liveBitmapKeys = new java.util.HashSet<>();
         for (SceneResource resource : current.values()) {
             liveKeys.add(resourceCacheKey(resource.resourceId, resource.generation));
+            if (resource.contentHash != 0) liveBitmapKeys.add(resource.contentHash);
         }
         for (SceneResource old : previous.values()) {
             SceneResource next = current.get(old.resourceId);
             if (next != null && old.generation == next.generation
-                    && Arrays.equals(old.bytes, next.bytes)) {
+                    && sameResourceBytes(old, next)) {
                 continue;
             }
-            changed = true;
             removeResource(resourceCacheKey(old.resourceId, old.generation));
             if (next != null) {
                 removeResource(resourceCacheKey(next.resourceId, next.generation));
             }
         }
-        bitmapCache.keySet().removeIf(key -> !liveKeys.contains(key));
+        bitmapCache.keySet().removeIf(key -> !liveBitmapKeys.contains(key));
         drawableCache.keySet().removeIf(key -> !liveKeys.contains(key));
         drawStreamCache.keySet().removeIf(key -> !liveKeys.contains(key));
         overlayDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
         foregroundDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
-        if (changed) textLayoutCache.clear();
+    }
+
+    private static boolean sameResourceBytes(SceneResource a, SceneResource b) {
+        if (a.bytes == b.bytes && a.bytesOffset == b.bytesOffset
+                && a.bytesLength == b.bytesLength) {
+            return true;
+        }
+        if (a.bytesLength != b.bytesLength) return false;
+        for (int i = 0; i < a.bytesLength; i++) {
+            if (a.bytes[a.bytesOffset + i] != b.bytes[b.bytesOffset + i]) return false;
+        }
+        return true;
     }
 
     SceneResource resource(int resourceId) {
@@ -471,16 +479,17 @@ final class SceneCanvasRenderer {
         }
         if (background == null && node.backgroundResourceId != 0) {
             backgroundAttempted = true;
-            long cacheKey =
-                    resourceCacheKey(node.backgroundResourceId, node.generation);
-            background = drawableCache.get(cacheKey);
-            if (background == null) {
-                SceneResource encoded = resource(node.backgroundResourceId);
-                background = encoded == null ? null
-                        : SceneDrawableDecoder.decode(encoded.bytes);
-                if (background != null) {
-                    drawableCache.put(cacheKey, background);
-                    trimMap(drawableCache, MAX_DRAWABLE_CACHE);
+            SceneResource encoded = resource(node.backgroundResourceId);
+            if (encoded != null) {
+                long cacheKey = resourceCacheKey(
+                        node.backgroundResourceId, encoded.generation);
+                background = drawableCache.get(cacheKey);
+                if (background == null) {
+                    background = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
+                    if (background != null) {
+                        drawableCache.put(cacheKey, background);
+                        trimMap(drawableCache, MAX_DRAWABLE_CACHE);
+                    }
                 }
             }
         }
@@ -515,10 +524,11 @@ final class SceneCanvasRenderer {
         if (!node.isCanvasPath()) return;
         SceneResource draw = resource(node.drawResourceId);
         if (draw != null) {
-            long cacheKey = resourceCacheKey(node.drawResourceId, node.generation);
+            long cacheKey = resourceCacheKey(node.drawResourceId, draw.generation);
             Drawable drawable = drawStreamCache.get(cacheKey);
             if (drawable == null) {
-                drawable = SceneDrawCommandDrawable.decode(draw.bytes, this::resource);
+                drawable = SceneDrawCommandDrawable.decode(draw.bytes, draw.bytesOffset,
+                        draw.bytesLength, this::resource, this::bitmapForResource);
                 if (drawable == null) {
                     markError(node, "canvas draw command decode failed");
                 }
@@ -659,7 +669,7 @@ final class SceneCanvasRenderer {
         final int textWidth = Math.max(1, width - padLeft - padRight - cdLeft - cdRight);
         final int textHeight = Math.max(1, height - padTop - padBottom - cdTop - cdBottom);
         final int signature = textLayoutSignature(node, textWidth, textHeight);
-        final long cacheKey = resourceCacheKey(node.objectId, node.generation);
+        final long cacheKey = node.objectId;
         TextLayoutCacheEntry cached = textLayoutCache.get(cacheKey);
         StaticLayout layout;
         if (cached != null && cached.signature == signature) {
@@ -833,12 +843,13 @@ final class SceneCanvasRenderer {
     private CharSequence spannedText(SceneNode node) {
         if (node.textSpanResourceId == 0) return node.text;
         SceneResource resource = resource(node.textSpanResourceId);
-        if (resource == null || resource.bytes == null || resource.bytes.length < 4) {
+        if (resource == null || !resource.hasBytes() || resource.bytesLength < 4) {
             return node.text;
         }
         SpannableString styled = new SpannableString(node.text);
-        ByteBuffer in =
-                ByteBuffer.wrap(resource.bytes).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer in = ByteBuffer.wrap(resource.bytes, resource.bytesOffset,
+                        resource.bytesLength).slice()
+                .order(ByteOrder.LITTLE_ENDIAN);
         in.getInt();
         while (in.remaining() >= 16) {
             int type = in.getInt();
@@ -887,19 +898,31 @@ final class SceneCanvasRenderer {
         }
     }
 
+    /** 按资源内容哈希共享解码后的 Bitmap：图片流、draw 命令、节点图片统一命中。 */
+    Bitmap bitmapForResource(int resourceId) {
+        if (resourceId == 0) return null;
+        SceneResource res = resource(resourceId);
+        if (res == null || !res.hasBytes()) return null;
+        long key = res.contentHash != 0
+                ? res.contentHash
+                : resourceCacheKey(res.resourceId, res.generation);
+        Bitmap bitmap = bitmapCache.get(key);
+        if (bitmap != null && !bitmap.isRecycled()) return bitmap;
+        bitmap = decodeBitmap(res);
+        if (bitmap != null) {
+            bitmapCache.put(key, bitmap);
+            trimBitmapCache();
+        }
+        return bitmap;
+    }
+
     private Bitmap imageBitmap(SceneNode node) {
-        long cacheKey = resourceCacheKey(node.imageResourceId, node.generation);
-        Bitmap bitmap = bitmapCache.get(cacheKey);
-        if (bitmap != null) return bitmap;
+        Bitmap bitmap = null;
         boolean imageAttempted = false;
         if (node.imageResourceId != 0) {
             imageAttempted = true;
-            bitmap = decodeBitmap(resource(node.imageResourceId));
-            if (bitmap != null) {
-                bitmapCache.put(cacheKey, bitmap);
-                trimBitmapCache();
-                return bitmap;
-            }
+            bitmap = bitmapForResource(node.imageResourceId);
+            if (bitmap != null) return bitmap;
         }
         if (node.guestImageResource != 0 && drawableLoader != null) {
             imageAttempted = true;
@@ -1001,27 +1024,33 @@ final class SceneCanvasRenderer {
     }
 
     static Bitmap decodeBitmap(SceneResource resource) {
-        if (resource == null || resource.bytes == null) return null;
+        if (resource == null || !resource.hasBytes()) return null;
+        final byte[] bytes = resource.bytes;
+        final int offset = resource.bytesOffset;
+        final int length = resource.bytesLength;
         if (resource.kind == 3) {
-            return BitmapFactory.decodeByteArray(
-                    resource.bytes, 0, resource.bytes.length);
+            return BitmapFactory.decodeByteArray(bytes, offset, length);
         }
-        if (resource.kind != 2 || resource.bytes.length < 8) return null;
-        ByteBuffer in =
-                ByteBuffer.wrap(resource.bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (resource.kind != 2 || length < 8) return null;
+        ByteBuffer in = ByteBuffer.wrap(bytes, offset, length).slice()
+                .order(ByteOrder.LITTLE_ENDIAN);
         int width = in.getInt();
         int height = in.getInt();
         if (width <= 0 || height <= 0
                 || (long) width * height > 16_777_216L) {
             return null;
         }
-        int count = width * height;
+        long count = (long) width * height;
         if (in.remaining() < count * 4L) return null;
-        int[] pixels = new int[count];
-        for (int i = 0; i < count; i++) pixels[i] = in.getInt();
         Bitmap bitmap = Bitmap.createBitmap(
                 width, height, Bitmap.Config.ARGB_8888);
-        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+        // 原始像素在传输层是按 ARGB int 小端逐像素编码，内存字节序与
+        // Android ARGB_8888 原生 RGBA 布局一致；直接拷入 Bitmap，避免
+        // 在主线程分配 width*height 的 int[] 触发 GC 风暴。
+        java.nio.ByteBuffer pixels = java.nio.ByteBuffer.wrap(
+                bytes, offset + 8, (int) (count * 4L))
+                .order(ByteOrder.LITTLE_ENDIAN);
+        bitmap.copyPixelsFromBuffer(pixels);
         return bitmap;
     }
 

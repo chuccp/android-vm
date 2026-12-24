@@ -1,6 +1,7 @@
 // Resources, themes, XML/assets and drawable registration.
 
 #include "framework/intrinsics/framework_app_common.h"
+#include "core/bitmap_pixels.h"
 #include "core/lib_object_factory.h"
 #include "runtime_lib/diag_log.h"
 #include "framework/intrinsics/framework_dialog.h"
@@ -1868,6 +1869,23 @@ bool ResolveWindowBackgroundTheme(const std::string& apk, int32_t theme_res_id,
 bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
                            uint32_t attr_id, uint32_t* out_color) {
   if (out_color == nullptr || theme_res_id == 0) return false;
+  // 资源表在进程内不可变：按 (apk, theme, attr) 缓存解析结果，避免每帧
+  // 快照重复走 style 链/资源表查询（冷解析在快照中曾达数十 ms）。
+  struct ThemeColorCacheEntry {
+    std::string apk;
+    int32_t theme;
+    uint32_t attr;
+    bool ok;
+    uint32_t color;
+  };
+  static thread_local ThemeColorCacheEntry tc_cache[64] = {};
+  static thread_local uint32_t tc_next = 0;
+  for (const auto& e : tc_cache) {
+    if (e.theme == theme_res_id && e.attr == attr_id && e.apk == apk) {
+      if (e.ok && out_color != nullptr) *out_color = e.color;
+      return e.ok;
+    }
+  }
   std::vector<uint32_t> chain = ThemeChain(theme_res_id);
   uint8_t type = 0;
   uint32_t data = 0;
@@ -1886,9 +1904,17 @@ bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
       data = resolved_data;
     }
   }
-  if (type < 0x1c || type > 0x1f) return false;
-  *out_color = data;
-  return true;
+  const bool ok = (type >= 0x1c && type <= 0x1f);
+  if (ok) *out_color = data;
+  {
+    ThemeColorCacheEntry& slot = tc_cache[tc_next++ & 63u];
+    slot.apk = apk;
+    slot.theme = theme_res_id;
+    slot.attr = attr_id;
+    slot.ok = ok;
+    slot.color = ok ? data : 0;
+  }
+  return ok;
 }
 
 bool ResolveThemeBoolAttr(const std::string& apk, int32_t theme_res_id,
@@ -3200,15 +3226,10 @@ bool BitmapHasContent(VObject* bmp, int* pixels_out) {
       }
     }
   }
-  if (VField* f = FindInstanceFieldLit(bmp->klass, "mBuffer")) {
-    ObjHeader* buf = GetRefField(bmp, f->offset);
-    if (buf != nullptr) {
-      VArray* arr = reinterpret_cast<VArray*>(buf);
-      if (arr->length > 0) {
-        if (pixels_out != nullptr) *pixels_out = w * h;
-        return true;
-      }
-    }
+  if (nestvm::runtime::bitmap_pixels::Data(bmp) != nullptr &&
+      nestvm::runtime::bitmap_pixels::Capacity(bmp) > 0) {
+    if (pixels_out != nullptr) *pixels_out = w * h;
+    return true;
   }
   return false;
 }

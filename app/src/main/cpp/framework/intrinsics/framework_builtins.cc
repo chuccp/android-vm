@@ -1828,6 +1828,12 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        });
     AddIntrinsicMethod(process, "myUserHandle", {}, "Landroid/os/UserHandle;", stat,
                        ProcessMyUserHandle);
+    AddIntrinsicMethod(process, "setThreadPriority", {"I"}, "V", stat,
+                       ProcessSetThreadPriority);
+    AddIntrinsicMethod(process, "setThreadPriority", {"I", "I"}, "V", stat,
+                       ProcessSetThreadPriorityForTid);
+    AddIntrinsicMethod(process, "getThreadPriority", {"I"}, "I", stat,
+                       ProcessGetThreadPriority);
     (void)process;
   }
   VClass* debug = MakeClass(linker, &all, "Landroid/os/VmDebug;", object, 0,
@@ -3933,6 +3939,12 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
                        });
     AddIntrinsicMethod(vm_process, "myUserHandle", {}, "Landroid/os/UserHandle;",
                        stat, ProcessMyUserHandle);
+    AddIntrinsicMethod(vm_process, "setThreadPriority", {"I"}, "V", stat,
+                       ProcessSetThreadPriority);
+    AddIntrinsicMethod(vm_process, "setThreadPriority", {"I", "I"}, "V", stat,
+                       ProcessSetThreadPriorityForTid);
+    AddIntrinsicMethod(vm_process, "getThreadPriority", {"I"}, "I", stat,
+                       ProcessGetThreadPriority);
   }
 
   VClass* vm_identity = MakeClass(

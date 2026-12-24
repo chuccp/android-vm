@@ -99,7 +99,7 @@ public final class ImageAdapter implements HostWidgetAdapter {
             if (resource == null) return "missing:" + node.imageResourceId;
             long hash = resource.contentHash != 0
                     ? resource.contentHash
-                    : java.util.Arrays.hashCode(resource.bytes);
+                    : resource.bytesHash();
             return "resource:" + node.processId + ":" + node.windowId + ":"
                     + resource.processId + ":" + node.imageResourceId + ":"
                     + resource.generation + ":" + hash;

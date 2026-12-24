@@ -50,13 +50,15 @@ public class Process {
     }
 
     public static void setThreadPriority(int priority) {
+        VmProcess.setThreadPriority(priority);
     }
 
     public static void setThreadPriority(int tid, int priority) {
+        VmProcess.setThreadPriority(tid, priority);
     }
 
     public static int getThreadPriority(int tid) {
-        return THREAD_PRIORITY_DEFAULT;
+        return VmProcess.getThreadPriority(tid);
     }
 
     public static void setThreadScheduler(int tid, int policy, int priority) {

@@ -239,7 +239,9 @@ public final class SceneWriter {
         out.i32(resource.dimensions[1]);
         out.f32(resource.density);
         out.u32(resource.colorSpace);
-        out.bytes(resource.bytes == null ? new byte[0] : resource.bytes);
+        int length = resource.bytes == null ? 0 : resource.bytesLength;
+        out.u32(length);
+        if (length > 0) out.out.write(resource.bytes, resource.bytesOffset, length);
     }
 
     private SceneWriter() {

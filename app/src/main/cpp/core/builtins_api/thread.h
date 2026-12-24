@@ -60,6 +60,7 @@ Value VmThreadSleep(VMState& state, VObject* self, const Value* args, size_t n, 
 Value VmThreadYield(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadOnSpinWait(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadSetDaemon(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmThreadSetPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadGetState(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

@@ -839,6 +839,8 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       result.value = requested_termination_ == A64CallTermination::kCancelled
                          ? std::numeric_limits<uint64_t>::max()
                          : ReadX(0);
+      result.float_value = ReadFloat(0);
+      result.double_value = ReadDouble(0);
       if (requested_termination_ == A64CallTermination::kExited) {
 #if defined(__ANDROID__)
         if (result.value == 134) {

@@ -19,7 +19,6 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
     private long completedTasks;
     private long submittedTasks;
     private Worker firstWorker;
-    private int threadSequence;
 
     public ThreadPoolExecutor(
             int corePoolSize,
@@ -100,40 +99,59 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         if (command == null) {
             throw new NullPointerException("command");
         }
+        boolean rejectShutdown = false;
+        int wc = 0;
+        int core = 0;
         synchronized (this) {
             ensureInitialized();
             if (shutdown) {
+                rejectShutdown = true;
+            } else {
+                submittedTasks++;
+                wc = workerCount;
+                core = corePoolSize;
+            }
+        }
+        if (rejectShutdown) {
+            reject(command);
+            return;
+        }
+        // JDK 语义：以下慢操作（线程创建/start、队列 offer）都在执行器锁外执行，
+        // 避免 UI 线程提交任务时与 worker 的 activeCount 锁竞争或等待线程启动。
+        if (wc < core) {
+            if (addWorker(command, true)) {
+                return;
+            }
+        }
+        boolean offered = false;
+        if (!isShutdown()) {
+            offered = workQueue.offer(command);
+        }
+        if (offered) {
+            boolean needWorker = false;
+            synchronized (this) {
+                if (shutdown) {
+                    if (workQueue.remove(command)) {
+                        rejectShutdown = true;
+                    }
+                } else if (workerCount == 0 || workerCount < corePoolSize) {
+                    needWorker = true;
+                }
+                notifyAll();
+            }
+            if (rejectShutdown) {
                 reject(command);
                 return;
             }
-            submittedTasks++;
-            // JDK ThreadPoolExecutor.execute 语义：
-            // 1) 当前 worker 数低于 corePoolSize → 直接新建核心 worker 并把
-            //    command 作为它的 firstTask（不经过队列）。
-            if (workerCount < corePoolSize) {
-                if (addWorker(command, true)) {
-                    notifyAll();
-                    return;
-                }
+            if (needWorker) {
+                addWorker(null, false);
             }
-            // 2) 否则入队；队列 offer 返回 false 代表“调用方应扩容 worker”：
-            //    可能是 SynchronousQueue 无等待消费者，也可能是应用自定义队列
-            //    （如淘宝 CentralSchedulerQueue 用 false 表达 ACT_TO_EXECUTE）。
-            //    此时必须 addWorker(command, false) 让新 worker 直接执行 firstTask，
-            //    不能忙等重试或降级 caller-runs，否则任务会同步跑在 UI 线程。
-            if (!shutdown && workQueue.offer(command)) {
-                if (workerCount == 0 || workerCount < corePoolSize) {
-                    addWorker(null, false);
-                }
-                notifyAll();
-                return;
-            }
-            if (addWorker(command, false)) {
-                notifyAll();
-                return;
-            }
-            reject(command);
+            return;
         }
+        if (addWorker(command, false)) {
+            return;
+        }
+        reject(command);
     }
 
     @Override
@@ -361,31 +379,46 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
     }
 
     private boolean addWorker(Runnable firstTask, boolean core) {
-        if (workerCount >= (core ? corePoolSize : maximumPoolSize)) {
-            return false;
-        }
         Worker worker = new Worker(firstTask);
-        worker.next = firstWorker;
-        firstWorker = worker;
-        workerCount++;
-        largestPoolSize = Math.max(largestPoolSize, workerCount);
+        synchronized (this) {
+            if (shutdown) {
+                return false;
+            }
+            if (workerCount >= (core ? corePoolSize : maximumPoolSize)) {
+                return false;
+            }
+            worker.next = firstWorker;
+            firstWorker = worker;
+            workerCount++;
+            largestPoolSize = Math.max(largestPoolSize, workerCount);
+        }
         Thread thread;
         try {
             thread = createWorkerThread(worker);
         } catch (Throwable failure) {
-            removeWorker(worker);
+            synchronized (this) {
+                removeWorker(worker);
+            }
             return false;
         }
         if (thread == null) {
-            removeWorker(worker);
+            synchronized (this) {
+                removeWorker(worker);
+            }
             return false;
         }
-        thread.setName("guest-pool-" + (++threadSequence));
-        worker.thread = thread;
+        synchronized (this) {
+            worker.thread = thread;
+            notifyAll();
+        }
         try {
+            // 不在执行器锁内启动线程：Thread.start 涉及宿主线程创建/guest 运行时
+            // 挂接，持锁启动会把所有提交任务的主线程/工作线程串行阻塞。
             thread.start();
         } catch (Throwable failure) {
-            removeWorker(worker);
+            synchronized (this) {
+                removeWorker(worker);
+            }
             return false;
         }
         return true;

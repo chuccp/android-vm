@@ -9,6 +9,7 @@ import android.widget.FrameLayout;
 
 import com.nestvm.host.NativeBridge;
 import com.nestvm.host.scene.SceneView;
+import com.nestvm.host.scene.codec.SceneCodec;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -206,13 +207,13 @@ public final class SurfaceHost {
             if (buffer.remaining() < 4) break;
             int length = buffer.getInt();
             if (length <= 0 || length > buffer.remaining()) break;
-            byte[] envelope = new byte[length];
-            buffer.get(envelope);
+            int offset = buffer.position();
+            buffer.position(offset + length);
             try {
-                if (!installScene(envelope)) {
+                if (!installScene(blob, offset, length)) {
                     Log.w(TAG, "scene frame rejected revision="
-                            + (envelope.length >= 19
-                            ? ByteBuffer.wrap(envelope).order(ByteOrder.LITTLE_ENDIAN).getInt(11) : -1));
+                            + (length >= 19
+                            ? SceneCodec.frameRevision(blob, offset, length) : -1));
                     requestFullScene();
                 }
             } catch (Throwable error) {
@@ -223,12 +224,16 @@ public final class SurfaceHost {
     }
 
     private boolean installScene(byte[] envelope) {
+        return installScene(envelope, 0, envelope == null ? 0 : envelope.length);
+    }
+
+    private boolean installScene(byte[] data, int offset, int length) {
         boolean first = sceneView == null;
         if (sceneView == null) {
             sceneView = new SceneView(activity);
             sceneView.setApkPath(apkPath);
         }
-        if (!sceneView.setScene(envelope)) return false;
+        if (!sceneView.setScene(data, offset, length)) return false;
         if (root != sceneView) {
             root = sceneView;
             showSurface(sceneView);

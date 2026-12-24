@@ -44,25 +44,31 @@ final class NodeImageSupport {
     }
 
     static Bitmap decode(SceneResource resource) {
-        if (resource == null || resource.bytes == null) return null;
+        if (resource == null || !resource.hasBytes()) return null;
+        final byte[] bytes = resource.bytes;
+        final int offset = resource.bytesOffset;
+        final int length = resource.bytesLength;
         if (resource.kind == 3) {
-            return BitmapFactory.decodeByteArray(
-                    resource.bytes, 0, resource.bytes.length);
+            return BitmapFactory.decodeByteArray(bytes, offset, length);
         }
-        if (resource.kind != 2 || resource.bytes.length < 8) return null;
-        ByteBuffer in = ByteBuffer.wrap(resource.bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (resource.kind != 2 || length < 8) return null;
+        ByteBuffer in = ByteBuffer.wrap(bytes, offset, length).slice()
+                .order(ByteOrder.LITTLE_ENDIAN);
         int width = in.getInt();
         int height = in.getInt();
         if (width <= 0 || height <= 0
                 || (long) width * height > 16_777_216L) {
             return null;
         }
-        int count = width * height;
+        long count = (long) width * height;
         if (in.remaining() < count * 4L) return null;
-        int[] pixels = new int[count];
-        for (int i = 0; i < count; i++) pixels[i] = in.getInt();
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+        // 原始像素传输编码已是内存字节序（RGBA），直接拷入 Bitmap，
+        // 避免在主线程分配 width*height 的 int[] 造成 GC 风暴。
+        ByteBuffer pixels = ByteBuffer.wrap(
+                bytes, offset + 8, (int) (count * 4L))
+                .order(ByteOrder.LITTLE_ENDIAN);
+        bitmap.copyPixelsFromBuffer(pixels);
         return bitmap;
     }
 

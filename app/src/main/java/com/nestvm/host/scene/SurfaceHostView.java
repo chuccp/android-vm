@@ -44,6 +44,7 @@ public final class SurfaceHostView extends FrameLayout {
     private int appliedWebScriptSeq = 0;
     private String pendingWebScript = "";
     private int lastWebProgress = -1;
+    private int surfaceUpdateCount;
     private boolean webPageFinished;
     private boolean webPayloadLoaded;
     private String loadedWebPayload = "";
@@ -99,6 +100,7 @@ public final class SurfaceHostView extends FrameLayout {
             applyNode(node);
             return;
         }
+        android.util.Log.i("NestVmSurface", "bind-new object=" + node.objectId + " role=" + node.semanticRole + " gid=" + node.guestSurfaceId + " oldGid=" + guestSurfaceId);
         releaseContent();
         boundRole = node.semanticRole;
         boundPayload = payload;
@@ -155,6 +157,12 @@ public final class SurfaceHostView extends FrameLayout {
                 @Override
                 public void onSurfaceTextureUpdated(
                         android.graphics.SurfaceTexture surface) {
+                    if (guestSurfaceId != 0) {
+                        int n = ++surfaceUpdateCount;
+                        if (n <= 60 || n % 30 == 0) {
+                            android.util.Log.i("NestVmSurface", "updated guest=" + guestSurfaceId + " n=" + n + " ts=" + surface.getTimestamp());
+                        }
+                    }
                 }
             });
             content = texture;
@@ -428,11 +436,17 @@ public final class SurfaceHostView extends FrameLayout {
     private void registerHostSurface(TextureView texture) {
         if (guestSurfaceId == 0 || hostSurface != null || !texture.isAvailable()) return;
         hostSurface = new Surface(texture.getSurfaceTexture());
+        android.util.Log.i("NestVmSurface", "register guest=" + guestSurfaceId + " w=" + texture.getWidth() + " h=" + texture.getHeight() + " hw=" + texture.isHardwareAccelerated() + " attached=" + texture.isAttachedToWindow() + " shown=" + texture.isShown());
         NativeBridge.nativeRegisterExternalSurface(guestSurfaceId, hostSurface);
     }
 
     private void releaseHostSurface() {
         int previousSurfaceId = guestSurfaceId;
+        if (previousSurfaceId != 0) {
+            int n = surfaceUpdateCount;
+            int obj = objectId;
+            android.util.Log.i("NestVmSurface", "release guest=" + previousSurfaceId + " object=" + obj + " updates=" + n);
+        }
         if (previousSurfaceId != 0) {
             NativeBridge.nativeUnregisterExternalSurface(previousSurfaceId);
         }

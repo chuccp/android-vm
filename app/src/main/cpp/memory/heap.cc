@@ -143,7 +143,10 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
   // 直址元数据数组：每个 16B 槽位 2 字节（8MB 区 = 1MB），随 region 生命周期。
   const size_t meta_slots = size / kAlign;
   auto* meta = new (std::nothrow) uint16_t[meta_slots]();
-  if (meta == nullptr) {
+  auto* mark_bits = new (std::nothrow) uint64_t[slots]();
+  if (meta == nullptr || mark_bits == nullptr) {
+    delete[] meta;
+    delete[] mark_bits;
     delete[] starts;
     ::munmap(base, size);
     return false;
@@ -154,7 +157,12 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
   r.used.store(initial_used, std::memory_order_relaxed);
   r.starts = starts;
   r.meta = meta;
+  r.mark_bits = mark_bits;
   IndexRegionLocked(&r, base, size);
+  const uintptr_t new_lo = reinterpret_cast<uintptr_t>(base);
+  const uintptr_t new_hi = new_lo + size;
+  if (new_lo < region_span_lo_) region_span_lo_ = new_lo;
+  if (new_hi > region_span_hi_) region_span_hi_ = new_hi;
   ++region_count_;
   *base_out = base;
   return true;
@@ -195,7 +203,12 @@ const Heap::Region* Heap::RegionContainingLocked(uintptr_t a) const {
   const Region* bucketed =
       region_buckets_[(a >> 20) & (kRegionBucketCount - 1)].load(
           std::memory_order_acquire);
-  if (bucketed != nullptr) {
+  if (bucketed == nullptr) {
+    // IndexRegionLocked 会为其覆盖的每个 1MB 页写入非空指针且从不写回 null；
+    // 桶为空说明该 1MB 页从未映射任何堆区，无需再线性扫描 regions_。
+    return nullptr;
+  }
+  {
     const uintptr_t base = reinterpret_cast<uintptr_t>(bucketed->base);
     if (a >= base && a - base < bucketed->size) return bucketed;
   }
@@ -276,10 +289,17 @@ void Heap::SetCapacity(size_t capacity) {
 }
 
 Heap::~Heap() {
+  for (auto& entry : external_resources_) {
+    if (entry.second.release != nullptr && entry.second.resource != nullptr) {
+      entry.second.release(entry.second.resource);
+    }
+  }
+  external_resources_.clear();
   for (size_t i = 0; i < region_count_; ++i) {
     Region& r = regions_[i];
     delete[] r.starts;
     delete[] r.meta;
+    delete[] r.mark_bits;
     if (r.base != nullptr) ::munmap(r.base, r.size);
   }
 }
@@ -508,52 +528,150 @@ void Heap::NoteGcRunLocked(size_t freed_bytes, uint64_t elapsed_us) {
   gc_time_us_ += elapsed_us;
   // 以本轮清扫后的 used_ 重算下一水位（GC 期间 used_ 只减不增）。
   gc_watermark_ = NextGcWatermarkLocked(used_);
+  proactive_gc_pending_.store(false, std::memory_order_relaxed);
 }
 
-void Heap::SweepLocked(const std::vector<void*>& live) {
-  // 1) 标记阶段对象：live/pinned 里的对象起点在直址 meta 槽位打 kMetaMark。
-  auto mark = [&](void* p) {
-    size_t slot = 0;
-    Region* r = FindRegionLocked(p, &slot);
-    if (r == nullptr || r->meta == nullptr) return;
-    if (slot >= r->used.load(std::memory_order_relaxed) / kAlign) return;
-    const uint16_t v = r->meta[slot];
-    if ((v & ~kMetaMark) != 0) r->meta[slot] = static_cast<uint16_t>(v | kMetaMark);
-  };
-  for (void* p : live) mark(p);
-  for (void* p : pinned_) mark(p);
-  // 2) 顺序扫描每个 region 的直址元数据：带标记=保留（清标记），否则回收进空闲链。
+void Heap::RegisterExternalResource(void* owner, void* resource,
+                                    ExternalReleaseFn release) {
+  if (owner == nullptr || resource == nullptr || release == nullptr) return;
+  AssertNoGcLock("RegisterExternalResource");
+  void* old_resource = nullptr;
+  ExternalReleaseFn old_release = nullptr;
+  {
+    runtime_lib::VmSharedMutexUniqueLock lock(mu_);
+    auto it = external_resources_.find(owner);
+    if (it != external_resources_.end()) {
+      if (it->second.resource == resource) return;
+      old_resource = it->second.resource;
+      old_release = it->second.release;
+    }
+    external_resources_[owner] = ExternalResource{resource, release};
+  }
+  if (old_release != nullptr && old_resource != nullptr) old_release(old_resource);
+}
+
+void Heap::ReleaseExternalResource(void* owner) {
+  if (owner == nullptr) return;
+  AssertNoGcLock("ReleaseExternalResource");
+  void* resource = nullptr;
+  ExternalReleaseFn release = nullptr;
+  {
+    runtime_lib::VmSharedMutexUniqueLock lock(mu_);
+    auto it = external_resources_.find(owner);
+    if (it == external_resources_.end()) return;
+    resource = it->second.resource;
+    release = it->second.release;
+    external_resources_.erase(it);
+  }
+  if (release != nullptr && resource != nullptr) release(resource);
+}
+
+void Heap::SweepExternalResourcesLocked() {
+  for (auto it = external_resources_.begin(); it != external_resources_.end();) {
+    const void* owner = it->first;
+    bool live = false;
+    if ((reinterpret_cast<uintptr_t>(owner) & 15u) == 0) {
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(owner);
+      const Region* r = RegionContainingLocked(addr);
+      if (r != nullptr && r->starts != nullptr && r->mark_bits != nullptr) {
+        const size_t slot = (addr - reinterpret_cast<uintptr_t>(r->base)) / 16u;
+        const uint64_t mask = 1ull << (slot & 63);
+        const uint64_t start_word =
+            reinterpret_cast<const std::atomic<uint64_t>*>(r->starts)[slot >> 6].load(
+                std::memory_order_relaxed);
+        live = (start_word & mask) != 0 && (r->mark_bits[slot >> 6] & mask) != 0;
+      }
+    }
+    if (!live) {
+      if (it->second.release != nullptr && it->second.resource != nullptr) {
+        it->second.release(it->second.resource);
+      }
+      it = external_resources_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void Heap::ClearMarkBitsLocked() {
+  for (size_t i = 0; i < region_count_; ++i) {
+    Region& r = regions_[i];
+    if (r.mark_bits == nullptr) continue;
+    const size_t slots = (r.size / kAlign + 63) / 64;
+    std::memset(r.mark_bits, 0, slots * sizeof(uint64_t));
+  }
+}
+
+void Heap::SweepLocked() {
+  // 顺序扫描每个 region 的对象起点位图（仅遍历已分配对象，不再扫全部 16B
+  // 槽位），GC 标记位=保留（清标记），否则回收进空闲链。
   size_t next_count = 0;
   size_t used = 0;
   const size_t count = published_region_count_.load(std::memory_order_acquire);
   for (size_t ri = 0; ri < count; ++ri) {
     Region& r = regions_[ri];
-    if (r.meta == nullptr) continue;
+    if (r.meta == nullptr || r.starts == nullptr) continue;
     const size_t nslots = r.used.load(std::memory_order_relaxed) / kAlign;
+    const size_t words = (nslots + 63) / 64;
     uint16_t* meta = r.meta;
-    std::atomic<uint64_t>* starts = r.starts;
+    uint64_t* starts = reinterpret_cast<uint64_t*>(r.starts);
+    uint64_t* marks = r.mark_bits;
     uint8_t* base = r.base;
-    for (size_t slot = 0; slot < nslots; ++slot) {
-      const uint16_t v = meta[slot];
-      if (v == 0) continue;
-      if ((v & kMetaMark) != 0) {
-        meta[slot] = static_cast<uint16_t>(v & ~kMetaMark);
-        next_count++;
-        used += SlotSizeLocked(r, slot);
-      } else {
-        const size_t sz = SlotSizeLocked(r, slot);
-        void* p = base + slot * kAlign;
-        if ((v & ~kMetaMark) == kMetaLarge) large_allocs_.erase(p);
-        if (!identities_.empty()) identities_.erase(p);
-        if (sz != 0) {
-          free_lists_[sz].push_back(p);
-          free_block_total_++;
+    const bool has_marks = marks != nullptr;
+    const bool has_ident = !identities_.empty();
+    // 相邻对象多为同尺寸（同一类连续分配），缓存上次尺寸的空闲链向量，
+    // 避免每个死亡对象都做一次 unordered_map 哈希查找。
+    size_t last_sz = 0;
+    std::vector<void*>* last_free = nullptr;
+    for (size_t w = 0; w < words; ++w) {
+      uint64_t bits = __atomic_load_n(starts + w, __ATOMIC_RELAXED);
+      if (bits == 0) continue;
+      uint64_t mark_word = has_marks ? marks[w] : 0;
+      uint64_t new_bits = bits;
+      while (bits != 0) {
+        const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
+        bits &= bits - 1;
+        const size_t slot = (w << 6) + bit;
+        if (slot >= nslots) {
+          new_bits &= ~(1ull << bit);
+          continue;
         }
-        meta[slot] = 0;
-        if (starts != nullptr) {
-          starts[slot >> 6].fetch_and(~(1ull << (slot & 63)),
-                                       std::memory_order_relaxed);
+        const uint16_t v = meta[slot];
+        if (v == 0) {
+          new_bits &= ~(1ull << bit);
+          continue;
         }
+        const uint64_t mark_mask = 1ull << bit;
+        const bool live = has_marks && (mark_word & mark_mask) != 0;
+        if (live) {
+          mark_word &= ~mark_mask;
+          next_count++;
+          used += __builtin_expect(v == kMetaLarge, 0) ? SlotSizeLocked(r, slot)
+                                                       : static_cast<size_t>(v) * kAlign;
+        } else {
+          const size_t sz = __builtin_expect(v == kMetaLarge, 0) ? SlotSizeLocked(r, slot)
+                                                                 : static_cast<size_t>(v) * kAlign;
+          void* p = base + slot * kAlign;
+          if (__builtin_expect(v == kMetaLarge, 0)) large_allocs_.erase(p);
+          if (__builtin_expect(has_ident, 0)) identities_.erase(p);
+          if (sz != 0) {
+            if (__builtin_expect(sz == last_sz, 1)) {
+              last_free->push_back(p);
+            } else {
+              auto& vec = free_lists_[sz];
+              vec.push_back(p);
+              last_sz = sz;
+              last_free = &vec;
+            }
+            free_block_total_++;
+          }
+          meta[slot] = 0;
+          new_bits &= ~mark_mask;
+        }
+      }
+      if (has_marks) marks[w] = mark_word;
+      if (new_bits != __atomic_load_n(starts + w, __ATOMIC_RELAXED)) {
+        __atomic_store_n(starts + w, new_bits, __ATOMIC_RELAXED);
       }
     }
   }
@@ -572,6 +690,7 @@ void Heap::SetGcTrigger(GcTriggerFn fn, void* ctx) {
   if (fn != nullptr && gc_watermark_ == 0) {
     gc_watermark_ = NextGcWatermarkLocked(used_);
   }
+  if (fn == nullptr) proactive_gc_pending_.store(false, std::memory_order_relaxed);
 }
 
 size_t Heap::NextGcWatermarkLocked(size_t used) const {
@@ -633,6 +752,13 @@ size_t Heap::alloc_recovered() const {
   return alloc_recovered_;
 }
 
+namespace {
+std::atomic<Heap::AllocObserverFn> g_alloc_observer{nullptr};
+}
+void Heap::SetAllocObserver(AllocObserverFn fn) {
+  g_alloc_observer.store(fn, std::memory_order_release);
+}
+
 size_t Heap::bytes_allocated() const {
   AssertNoGcLock("bytes_allocated");
   runtime_lib::VmSharedLock lock(mu_);
@@ -662,17 +788,28 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
   GcTriggerFn trigger = nullptr;
   void* trigger_ctx = nullptr;
   bool proactive = false;
+  bool proactive_urgent = false;
   bool deferred_zero = false;
   // 锁内收尾：记录 GC 触发器并在越过水位时抬水位、标记 proactive。
+  // 普通越水位只挂 pending（会话空闲时 GC），避免在 UI 帧中途打断；
+  // 堆接近容量（>=75%）才同步回收兜底。
   auto capture_trigger_locked = [&]() {
     trigger = gc_trigger_;
     trigger_ctx = gc_ctx_;
     if (p != nullptr && trigger != nullptr && gc_watermark_ != 0 &&
-        used_ >= gc_watermark_ && g_gc_lock_owner != this) {
-      proactive = true;
-      // 先抬水位：即使本轮触发被合并进在跑的 GC（CollectGarbage 直接返回 0），
-      // 也不会在后续每次分配上反复触发。
-      gc_watermark_ = NextGcWatermarkLocked(used_);
+        g_gc_lock_owner != this) {
+      const size_t hard_limit = capacity_ - capacity_ / 4;
+      if (used_ >= gc_watermark_ || used_ >= hard_limit) {
+        // 先抬水位：即使本轮触发被合并进在跑的 GC（CollectGarbage 直接返回 0），
+        // 也不会在后续每次分配上反复触发。
+        gc_watermark_ = NextGcWatermarkLocked(used_);
+        if (used_ >= hard_limit) {
+          proactive = true;
+          proactive_urgent = true;
+        } else {
+          proactive_gc_pending_.store(true, std::memory_order_release);
+        }
+      }
     }
   };
   {
@@ -706,7 +843,7 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
     if (!committed) p = nullptr;
   }
   if (p != nullptr) {
-    if (proactive) {
+    if (proactive && proactive_urgent) {
       // 刚分配出的块还没交给调用方，本轮清扫看不到它——先钉住再触发。
       // keep_pinned 时堆锁内已登记钉住，本轮 GC 已可见，且钉住归调用方释放。
       if (keep_pinned) {
@@ -721,6 +858,8 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
         trigger(trigger_ctx);  // 不持 mu_ 进入 GC；GC 自行取独占锁
       }
     }
+    Heap::AllocObserverFn obs = g_alloc_observer.load(std::memory_order_relaxed);
+    if (obs != nullptr) obs(size);
     return p;
   }
   if (trigger == nullptr) return p;
@@ -786,7 +925,15 @@ void Heap::ForEachAllocated(void (*fn)(void* obj, void* arg), void* arg) const {
 void Heap::Sweep(const std::vector<void*>& live) {
   AssertNoGcLock("Sweep");
   runtime_lib::VmSharedMutexUniqueLock lock(mu_);
-  SweepLocked(live);
+  ClearMarkBitsLocked();
+  for (void* p : live) {
+    size_t slot = 0;
+    Region* r = FindRegionLocked(p, &slot);
+    if (r != nullptr && r->mark_bits != nullptr) {
+      r->mark_bits[slot >> 6] |= (1ull << (slot & 63));
+    }
+  }
+  SweepLocked();
 }
 
 }  // namespace nestvm::mem

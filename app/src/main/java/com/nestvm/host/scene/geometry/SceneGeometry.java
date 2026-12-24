@@ -8,21 +8,60 @@ import com.nestvm.host.scene.model.SceneNode;
 import com.nestvm.host.scene.model.SceneSemantics;
 import com.nestvm.host.scene.model.SceneStore;
 
-import java.util.HashMap;
-import java.util.Map;
-
-/** The single coordinate, transform, z-order and clip calculation surface. */
+/**
+ * The single coordinate, transform, z-order and clip calculation surface.
+ *
+ * <p>几何查询在每帧每个节点上会被频密调用（分层绘制、裁剪、命中测试）。缓存全部用
+ * 原始类型开放寻址数组实现：避免 HashMap&lt;Integer,...&gt; 自动装箱与临时数组分配，
+ * 帧内主线程绘制不再产生 GC 压力。
+ */
 public final class SceneGeometry {
+    private static final int CACHE_BITS = 12;
+    private static final int CACHE_SIZE = 1 << CACHE_BITS;
+    private static final int CACHE_MASK = CACHE_SIZE - 1;
+
     private final SceneStore store;
     private final ViewportController viewport;
     private int viewWidth;
     private int viewHeight;
     private long cacheToken = Long.MIN_VALUE;
-    private final Map<Integer, float[]> originCache = new HashMap<>();
-    private final Map<Integer, Float> alphaCache = new HashMap<>();
-    private final Map<Integer, Long> zCache = new HashMap<>();
+    private int cacheEpoch = 1;
     private int drawerOverrideNodeId;
     private float drawerOverrideProgress = -1f;
+
+    // origin 缓存
+    private final int[] originKey = new int[CACHE_SIZE];
+    private final int[] originEpoch = new int[CACHE_SIZE];
+    private final float[] originX = new float[CACHE_SIZE];
+    private final float[] originY = new float[CACHE_SIZE];
+
+    // effectiveAlpha 缓存
+    private final int[] alphaKey = new int[CACHE_SIZE];
+    private final int[] alphaEpoch = new int[CACHE_SIZE];
+    private final float[] alphaValue = new float[CACHE_SIZE];
+
+    // effectiveZ 缓存
+    private final int[] zKey = new int[CACHE_SIZE];
+    private final int[] zEpoch = new int[CACHE_SIZE];
+    private final long[] zValue = new long[CACHE_SIZE];
+
+    // ancestorClip 缓存：clipState 0=未算 1=无裁剪 2=有裁剪
+    private final int[] aclipKey = new int[CACHE_SIZE];
+    private final int[] aclipEpoch = new int[CACHE_SIZE];
+    private final int[] aclipState = new int[CACHE_SIZE];
+    private final int[] aclipL = new int[CACHE_SIZE];
+    private final int[] aclipT = new int[CACHE_SIZE];
+    private final int[] aclipR = new int[CACHE_SIZE];
+    private final int[] aclipB = new int[CACHE_SIZE];
+
+    // scrollViewportClip 缓存
+    private final int[] vclipKey = new int[CACHE_SIZE];
+    private final int[] vclipEpoch = new int[CACHE_SIZE];
+    private final int[] vclipState = new int[CACHE_SIZE];
+    private final int[] vclipL = new int[CACHE_SIZE];
+    private final int[] vclipT = new int[CACHE_SIZE];
+    private final int[] vclipR = new int[CACHE_SIZE];
+    private final int[] vclipB = new int[CACHE_SIZE];
 
     public SceneGeometry(SceneStore store, ViewportController viewport) {
         this.store = store;
@@ -46,18 +85,23 @@ public final class SceneGeometry {
 
     public void invalidate() {
         cacheToken = Long.MIN_VALUE;
+        if (++cacheEpoch == 0) cacheEpoch = 1;
     }
 
     /** Host-driven drawer presentation progress (0 closed .. 1 open). */
     public void setDrawerProgressOverride(int nodeId, float progress) {
+        float clamped = Math.max(0f, Math.min(1f, progress));
+        if (drawerOverrideNodeId == nodeId && drawerOverrideProgress == clamped) return;
         drawerOverrideNodeId = nodeId;
-        drawerOverrideProgress = Math.max(0f, Math.min(1f, progress));
+        drawerOverrideProgress = clamped;
+        invalidate();
     }
 
     public void clearDrawerProgressOverride(int nodeId) {
         if (nodeId != 0 && nodeId != drawerOverrideNodeId) return;
         drawerOverrideNodeId = 0;
         drawerOverrideProgress = -1f;
+        invalidate();
     }
 
     public boolean hasDrawerProgressOverride(int nodeId) {
@@ -84,27 +128,33 @@ public final class SceneGeometry {
                 ^ (viewport.version() & 0xFFFFFFFFL);
         if (token == cacheToken) return;
         cacheToken = token;
-        originCache.clear();
-        alphaCache.clear();
-        zCache.clear();
+        if (++cacheEpoch == 0) cacheEpoch = 1;
     }
 
-    public float[] absoluteOrigin(SceneNode node) {
-        if (node == null) return new float[] {0f, 0f};
-        ensureCache();
-        float[] cached = originCache.get(node.objectId);
-        if (cached != null) return new float[] {cached[0], cached[1]};
-        // Node bounds describe the laid-out box; matrix[2]/[5] carry the
-        // guest's View.translationX/Y. The host must include that translation
-        // in placement so animated/moved nodes (and their children) land where
-        // the direct-line Android View would be.
+    private static int slotFor(int objectId, int salt) {
+        int h = objectId * 0x9E3779B1;
+        h ^= h >>> 16;
+        h += salt * 0x85EBCA6B;
+        h ^= h >>> 13;
+        return h & CACHE_MASK;
+    }
+
+    /** 计算节点绝对原点（含 translation/滚动偏移/overscroll 拉伸），结果同时写入缓存。 */
+    private int computeOrigin(SceneNode node) {
+        int slot = slotFor(node.objectId, 1);
+        if (originEpoch[slot] == cacheEpoch && originKey[slot] == node.objectId) {
+            return slot;
+        }
+        // 先递归父节点（父节点的写入可能覆盖同一槽位，这里最后再写回自己）。
         float x = node.bounds[0] + node.matrix[2];
         float y = node.bounds[1] + node.matrix[5];
         SceneNode parent = node.parentId == -1 ? null : store.node(node.parentId);
         if (parent != null) {
-            float[] parentOrigin = absoluteOrigin(parent);
-            x += parentOrigin[0];
-            y += parentOrigin[1];
+            int pslot = computeOrigin(parent);
+            float px = originX[pslot];
+            float py = originY[pslot];
+            x += px;
+            y += py;
             if (parent.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE) {
                 x -= viewport.offsetX(parent.objectId);
                 y -= viewport.offsetY(parent.objectId);
@@ -115,43 +165,104 @@ public final class SceneGeometry {
                 int nodeWidth = width(node);
                 int parentWidth = width(parent);
                 if (node.drawerSide == SceneSemantics.DRAWER_SIDE_END) {
-                    x = parentOrigin[0] + parentWidth
+                    x = px + parentWidth
                             - Math.round(nodeWidth * drawerOverrideProgress);
                 } else {
-                    x = parentOrigin[0] - nodeWidth
+                    x = px - nodeWidth
                             + Math.round(nodeWidth * drawerOverrideProgress);
                 }
-                y = parentOrigin[1];
+                y = py;
             }
         }
-        float[] stretched = applyOverscrollStretch(node, x, y);
-        float[] result = {stretched[0], stretched[1]};
-        originCache.put(node.objectId, result);
-        return new float[] {x, y};
+        // overscroll 拉伸（Android 12+ stretch）
+        if (node.parentId != -1) {
+            SceneNode current = store.node(node.parentId);
+            for (int depth = 0; current != null && depth < 128; depth++) {
+                if (current.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE) {
+                    float overX = viewport.overscrollX(current.objectId);
+                    float overY = viewport.overscrollY(current.objectId);
+                    if (overX != 0f || overY != 0f) {
+                        int oslot = computeOrigin(current);
+                        float bx = originX[oslot];
+                        float by = originY[oslot];
+                        int vw = Math.max(1, width(current));
+                        int vh = Math.max(1, height(current));
+                        if (overX != 0f) {
+                            float sx = 1f + stretchFraction(overX, vw);
+                            float anchorX = overX < 0f ? bx : bx + vw;
+                            x = anchorX + (x - anchorX) * sx;
+                        }
+                        if (overY != 0f) {
+                            float sy = 1f + stretchFraction(overY, vh);
+                            float anchorY = overY < 0f ? by : by + vh;
+                            y = anchorY + (y - anchorY) * sy;
+                        }
+                    }
+                }
+                if (current.parentId == -1) break;
+                current = store.node(current.parentId);
+            }
+        }
+        slot = slotFor(node.objectId, 1);
+        originKey[slot] = node.objectId;
+        originEpoch[slot] = cacheEpoch;
+        originX[slot] = x;
+        originY[slot] = y;
+        return slot;
+    }
+
+    /** 节点绝对原点 X（不分配数组，供热路径使用）。 */
+    public float originX(SceneNode node) {
+        if (node == null) return 0f;
+        ensureCache();
+        return originX[computeOrigin(node)];
+    }
+
+    /** 节点绝对原点 Y（不分配数组，供热路径使用）。 */
+    public float originY(SceneNode node) {
+        if (node == null) return 0f;
+        ensureCache();
+        return originY[computeOrigin(node)];
+    }
+
+    public float[] absoluteOrigin(SceneNode node) {
+        if (node == null) return new float[] {0f, 0f};
+        ensureCache();
+        int slot = computeOrigin(node);
+        return new float[] {originX[slot], originY[slot]};
     }
 
     public float effectiveAlpha(SceneNode node) {
         if (node == null) return 0f;
         ensureCache();
-        Float cached = alphaCache.get(node.objectId);
-        if (cached != null) return cached;
+        int slot = slotFor(node.objectId, 2);
+        if (alphaEpoch[slot] == cacheEpoch && alphaKey[slot] == node.objectId) {
+            return alphaValue[slot];
+        }
         SceneLayer layer = store.index().layer(node.layerId);
         if (layer != null && !layer.visible) {
-            alphaCache.put(node.objectId, 0f);
+            alphaKey[slot] = node.objectId;
+            alphaEpoch[slot] = cacheEpoch;
+            alphaValue[slot] = 0f;
             return 0f;
         }
         float alpha = 1f;
         SceneNode current = node;
         for (int depth = 0; current != null && depth < 128; depth++) {
             if ((current.flags & SceneSemantics.FLAG_VISIBLE) == 0) {
-                alphaCache.put(node.objectId, 0f);
+                alphaKey[slot] = node.objectId;
+                alphaEpoch[slot] = cacheEpoch;
+                alphaValue[slot] = 0f;
                 return 0f;
             }
             alpha *= Math.max(0f, Math.min(1f, current.alpha));
             if (current.parentId == -1) break;
             current = store.node(current.parentId);
         }
-        alphaCache.put(node.objectId, alpha);
+        slot = slotFor(node.objectId, 2);
+        alphaKey[slot] = node.objectId;
+        alphaEpoch[slot] = cacheEpoch;
+        alphaValue[slot] = alpha;
         return alpha;
     }
 
@@ -163,8 +274,10 @@ public final class SceneGeometry {
     public long effectiveZ(SceneNode node) {
         if (node == null) return 0;
         ensureCache();
-        Long cached = zCache.get(node.objectId);
-        if (cached != null) return cached;
+        int slot = slotFor(node.objectId, 3);
+        if (zEpoch[slot] == cacheEpoch && zKey[slot] == node.objectId) {
+            return zValue[slot];
+        }
         long z = 0;
         SceneNode current = node;
         for (int depth = 0; current != null && depth < 128; depth++) {
@@ -174,63 +287,125 @@ public final class SceneGeometry {
         }
         SceneLayer layer = store.index().layer(node.layerId);
         if (layer != null) z += (long) layer.zOrder * 1_000_000L;
-        zCache.put(node.objectId, z);
+        slot = slotFor(node.objectId, 3);
+        zKey[slot] = node.objectId;
+        zEpoch[slot] = cacheEpoch;
+        zValue[slot] = z;
         return z;
     }
 
     /** Ancestor clipping excluding scrollable viewports (handled separately). */
     public Rect ancestorClip(SceneNode node) {
-        if (node == null || node.parentId == -1) return null;
-        Rect result = null;
-        SceneNode current = store.node(node.parentId);
-        for (int depth = 0; current != null && depth < 128; depth++) {
-            if (current.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE) {
+        Rect out = new Rect();
+        return ancestorClip(node, out) ? out : null;
+    }
+
+    /** 写入 out，返回是否存在祖先裁剪（热路径零分配）。 */
+    public boolean ancestorClip(SceneNode node, Rect out) {
+        if (node == null || node.parentId == -1) return false;
+        ensureCache();
+        int slot = slotFor(node.objectId, 4);
+        if (aclipEpoch[slot] != cacheEpoch || aclipKey[slot] != node.objectId) {
+            int state = 1;
+            int l = 0, t = 0, r = 0, b = 0;
+            SceneNode current = store.node(node.parentId);
+            for (int depth = 0; current != null && depth < 128; depth++) {
+                if (current.semanticRole != SceneSemantics.SCENE_ROLE_SCROLLABLE) {
+                    int w = current.bounds[2] - current.bounds[0];
+                    int h = current.bounds[3] - current.bounds[1];
+                    if (w > 0 && h > 0) {
+                        float ox = originX(current);
+                        float oy = originY(current);
+                        int cl = (int) ox;
+                        int ct = (int) oy;
+                        int cr = cl + w;
+                        int cb = ct + h;
+                        if (state == 1) {
+                            l = cl; t = ct; r = cr; b = cb;
+                            state = 2;
+                        } else if (l < cr && cl < r && t < cb && ct < b) {
+                            if (cl > l) l = cl;
+                            if (ct > t) t = ct;
+                            if (cr < r) r = cr;
+                            if (cb < b) b = cb;
+                        } else {
+                            l = t = r = b = 0;
+                            state = 2;
+                        }
+                    }
+                }
                 if (current.parentId == -1) break;
                 current = store.node(current.parentId);
-                continue;
             }
-            int w = current.bounds[2] - current.bounds[0];
-            int h = current.bounds[3] - current.bounds[1];
-            if (w > 0 && h > 0) {
-                float[] origin = absoluteOrigin(current);
-                Rect r = new Rect((int) origin[0], (int) origin[1],
-                        (int) origin[0] + w, (int) origin[1] + h);
-                if (result == null) {
-                    result = r;
-                } else if (!result.intersect(r)) {
-                    result.setEmpty();
-                }
-            }
-            if (current.parentId == -1) break;
-            current = store.node(current.parentId);
+            slot = slotFor(node.objectId, 4);
+            aclipKey[slot] = node.objectId;
+            aclipEpoch[slot] = cacheEpoch;
+            aclipState[slot] = state;
+            aclipL[slot] = l;
+            aclipT[slot] = t;
+            aclipR[slot] = r;
+            aclipB[slot] = b;
         }
-        return result;
+        if (aclipState[slot] == 1) return false;
+        out.set(aclipL[slot], aclipT[slot], aclipR[slot], aclipB[slot]);
+        return true;
     }
 
     /** Intersection of all scrollable ancestor viewports (fixed in root space). */
     public Rect scrollViewportClip(SceneNode node) {
-        if (node == null || node.parentId == -1) return null;
-        Rect result = null;
-        SceneNode current = store.node(node.parentId);
-        for (int depth = 0; current != null && depth < 128; depth++) {
-            if (current.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE) {
-                int w = current.bounds[2] - current.bounds[0];
-                int h = current.bounds[3] - current.bounds[1];
-                if (w > 0 && h > 0) {
-                    float[] origin = absoluteOrigin(current);
-                    Rect r = new Rect((int) origin[0], (int) origin[1],
-                            (int) origin[0] + w, (int) origin[1] + h);
-                    if (result == null) {
-                        result = r;
-                    } else if (!result.intersect(r)) {
-                        result.setEmpty();
+        Rect out = new Rect();
+        return scrollViewportClip(node, out) ? out : null;
+    }
+
+    /** 写入 out，返回是否存在滚动视口裁剪（热路径零分配）。 */
+    public boolean scrollViewportClip(SceneNode node, Rect out) {
+        if (node == null || node.parentId == -1) return false;
+        ensureCache();
+        int slot = slotFor(node.objectId, 5);
+        if (vclipEpoch[slot] != cacheEpoch || vclipKey[slot] != node.objectId) {
+            int state = 1;
+            int l = 0, t = 0, r = 0, b = 0;
+            SceneNode current = store.node(node.parentId);
+            for (int depth = 0; current != null && depth < 128; depth++) {
+                if (current.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE) {
+                    int w = current.bounds[2] - current.bounds[0];
+                    int h = current.bounds[3] - current.bounds[1];
+                    if (w > 0 && h > 0) {
+                        float ox = originX(current);
+                        float oy = originY(current);
+                        int cl = (int) ox;
+                        int ct = (int) oy;
+                        int cr = cl + w;
+                        int cb = ct + h;
+                        if (state == 1) {
+                            l = cl; t = ct; r = cr; b = cb;
+                            state = 2;
+                        } else if (l < cr && cl < r && t < cb && ct < b) {
+                            if (cl > l) l = cl;
+                            if (ct > t) t = ct;
+                            if (cr < r) r = cr;
+                            if (cb < b) b = cb;
+                        } else {
+                            l = t = r = b = 0;
+                            state = 2;
+                        }
                     }
                 }
+                if (current.parentId == -1) break;
+                current = store.node(current.parentId);
             }
-            if (current.parentId == -1) break;
-            current = store.node(current.parentId);
+            slot = slotFor(node.objectId, 5);
+            vclipKey[slot] = node.objectId;
+            vclipEpoch[slot] = cacheEpoch;
+            vclipState[slot] = state;
+            vclipL[slot] = l;
+            vclipT[slot] = t;
+            vclipR[slot] = r;
+            vclipB[slot] = b;
         }
-        return result;
+        if (vclipState[slot] == 1) return false;
+        out.set(vclipL[slot], vclipT[slot], vclipR[slot], vclipB[slot]);
+        return true;
     }
 
     public boolean isInside(SceneNode node, SceneNode ancestor) {
@@ -246,11 +421,10 @@ public final class SceneGeometry {
 
     public boolean containsPoint(SceneNode node, float x, float y) {
         if (node == null) return false;
-        float[] origin = absoluteOrigin(node);
         int w = width(node);
         int h = height(node);
-        return x >= origin[0] && x <= origin[0] + w
-                && y >= origin[1] && y <= origin[1] + h;
+        return x >= originX(node) && x <= originX(node) + w
+                && y >= originY(node) && y <= originY(node) + h;
     }
 
     public SceneNode nearestScrollableAncestor(SceneNode node, boolean vertical) {
@@ -331,35 +505,6 @@ public final class SceneGeometry {
 
     private static float stretchFraction(float overscroll, int viewportSize) {
         return Math.min(0.08f, Math.abs(overscroll) / Math.max(1f, viewportSize) * 0.05f);
-    }
-
-    private float[] applyOverscrollStretch(SceneNode node, float x, float y) {
-        if (node == null || node.parentId == -1) return new float[] {x, y};
-        SceneNode current = store.node(node.parentId);
-        for (int depth = 0; current != null && depth < 128; depth++) {
-            if (current.semanticRole == SceneSemantics.SCENE_ROLE_SCROLLABLE) {
-                float overX = viewport.overscrollX(current.objectId);
-                float overY = viewport.overscrollY(current.objectId);
-                if (overX != 0f || overY != 0f) {
-                    float[] base = absoluteOrigin(current);
-                    int vw = Math.max(1, width(current));
-                    int vh = Math.max(1, height(current));
-                    if (overX != 0f) {
-                        float sx = 1f + stretchFraction(overX, vw);
-                        float anchorX = overX < 0f ? base[0] : base[0] + vw;
-                        x = anchorX + (x - anchorX) * sx;
-                    }
-                    if (overY != 0f) {
-                        float sy = 1f + stretchFraction(overY, vh);
-                        float anchorY = overY < 0f ? base[1] : base[1] + vh;
-                        y = anchorY + (y - anchorY) * sy;
-                    }
-                }
-            }
-            if (current.parentId == -1) break;
-            current = store.node(current.parentId);
-        }
-        return new float[] {x, y};
     }
 
     public float rotationDegrees(SceneNode node) {

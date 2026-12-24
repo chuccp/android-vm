@@ -12,8 +12,12 @@ public final class SceneCodec {
     public static final int KIND_PATCH = 2;
 
     public static SceneFrame decodeFrame(byte[] envelope) {
+        return decodeFrame(envelope, 0, envelope == null ? 0 : envelope.length);
+    }
+
+    public static SceneFrame decodeFrame(byte[] data, int offset, int length) {
         try {
-            return new SceneReader().readFrame(envelope);
+            return new SceneReader().readFrame(data, offset, length);
         } catch (Throwable error) {
             lastError = error.getMessage() == null
                     ? error.getClass().getSimpleName() : error.getMessage();
@@ -22,8 +26,12 @@ public final class SceneCodec {
     }
 
     public static ScenePatch decodePatch(byte[] envelope) {
+        return decodePatch(envelope, 0, envelope == null ? 0 : envelope.length);
+    }
+
+    public static ScenePatch decodePatch(byte[] data, int offset, int length) {
         try {
-            return new SceneReader().readPatch(envelope);
+            return new SceneReader().readPatch(data, offset, length);
         } catch (Throwable error) {
             lastError = error.getMessage() == null
                     ? error.getClass().getSimpleName() : error.getMessage();
@@ -32,16 +40,24 @@ public final class SceneCodec {
     }
 
     public static int frameKind(byte[] envelope) {
-        if (envelope == null || envelope.length < 19) return 0;
-        return envelope[6] & 0xFF;
+        return envelope == null ? 0 : frameKind(envelope, 0, envelope.length);
+    }
+
+    public static int frameKind(byte[] data, int offset, int length) {
+        if (data == null || length < 19 || offset < 0 || offset > data.length - length) return 0;
+        return data[offset + 6] & 0xFF;
     }
 
     public static int frameRevision(byte[] envelope) {
-        if (envelope == null || envelope.length < 19) return -1;
-        return (envelope[11] & 0xFF)
-                | ((envelope[12] & 0xFF) << 8)
-                | ((envelope[13] & 0xFF) << 16)
-                | ((envelope[14] & 0xFF) << 24);
+        return envelope == null ? -1 : frameRevision(envelope, 0, envelope.length);
+    }
+
+    public static int frameRevision(byte[] data, int offset, int length) {
+        if (data == null || length < 19 || offset < 0 || offset > data.length - length) return -1;
+        return (data[offset + 11] & 0xFF)
+                | ((data[offset + 12] & 0xFF) << 8)
+                | ((data[offset + 13] & 0xFF) << 16)
+                | ((data[offset + 14] & 0xFF) << 24);
     }
 
     public static String lastError() {

@@ -276,6 +276,7 @@ public final class NativeBridge {
      * data = 读数据/OPEN 元数据/错误诊断。
      */
     public static native void nativeTlsReply(long id, int status, long handle, byte[] data);
+    public static native void nativeTlsReplySlice(long id, int status, long handle, byte[] data, int offset, int length);
 
     /**
      * 设备 TLS 桥接自检：引导 runtime.dex 并调用 guest

@@ -172,15 +172,17 @@ public abstract class ViewGroup extends View implements ViewParent {
      */
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
         if (child == null || child.mVisibility != VISIBLE) return false;
-        final int save = canvas.save();
-        canvas.translate(child.mLeft, child.mTop);
-        nativePushOverlaySuppress(canvas);
-        try {
-            child.draw(canvas);
-        } finally {
-            nativePopOverlaySuppress(canvas);
-        }
-        canvas.restoreToCount(save);
+        // AOSP View.draw(Canvas, ViewGroup, long) → updateDisplayListIfDirty()：
+        // 子 View 只有在自身显示列表失效（invalidated / 首次进入可视树）时才会
+        // 重新录制显示列表；显示列表仍然有效时只把已有的 RenderNode 合成进
+        // 当前显示列表（canvas.drawRenderNode），不会再次进入 child.draw()。
+        //
+        // VM 中每个拥有自绘（onDraw / dispatchDraw 覆写）或前景 Drawable 的
+        // View 都是独立的显示列表捕获站点（SelectiveGuestDraw），只有脏站点
+        // 才重新调用 view.draw(Canvas) 录制；其余节点由宿主按 Snapshot 里的
+        // 显示列表属性直接合成。因此这里不再递归调用 child.draw —— 否则父容器
+        // 一次 invalidate 就会让整棵子树在解释器里重跑 View.draw 链路（滚动时
+        // 单张卡片数百毫秒），且子节点自身的录制还会在站点循环里重复执行一次。
         return true;
     }
 
@@ -1401,9 +1403,24 @@ public abstract class ViewGroup extends View implements ViewParent {
             this.height = a.getLayoutDimension(1, WRAP_CONTENT);
             a.recycle();
         }
+
+        /** AOSP ViewGroup.LayoutParams：由 View.resolveLayoutParams 回调解析布局方向。 */
+        public void resolveLayoutDirection(int layoutDirection) {
+        }
+
+        public void setLayoutDirection(int layoutDirection) {
+        }
+
+        public int getLayoutDirection() {
+            return 0; // LAYOUT_DIRECTION_LTR
+        }
     }
 
     // ---- AOSP 同形的 LayoutParams 工厂（FrameLayout 等子类会覆写）----
+
+    /** AOSP ViewGroup.onSetLayoutParams：子 View setLayoutParams 后父容器回调。 */
+    protected void onSetLayoutParams(View child, LayoutParams layoutParams) {
+    }
 
     protected LayoutParams generateDefaultLayoutParams() {
         return new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
@@ -1427,6 +1444,7 @@ public abstract class ViewGroup extends View implements ViewParent {
         public int topMargin;
         public int rightMargin;
         public int bottomMargin;
+        private int mLayoutDirection = -1;
 
         /** AOSP 同形：无参构造。 */
         public MarginLayoutParams() {
@@ -1491,6 +1509,28 @@ public abstract class ViewGroup extends View implements ViewParent {
             topMargin = top;
             rightMargin = right;
             bottomMargin = bottom;
+        }
+
+        @Override
+        public void resolveLayoutDirection(int layoutDirection) {
+            final boolean isRtl = layoutDirection == 1; // View.LAYOUT_DIRECTION_RTL
+            final boolean wasRtl = mLayoutDirection == 1;
+            if (isRtl != wasRtl) {
+                int left = leftMargin;
+                leftMargin = rightMargin;
+                rightMargin = left;
+            }
+            mLayoutDirection = layoutDirection;
+        }
+
+        @Override
+        public void setLayoutDirection(int layoutDirection) {
+            mLayoutDirection = layoutDirection;
+        }
+
+        @Override
+        public int getLayoutDirection() {
+            return mLayoutDirection;
         }
     }
 }

@@ -79,6 +79,7 @@ inline void glReadPixels(int, int, int, int, GLenum, GLenum, void *) {}
 #include "framework/input/ui_bridge_input.h"
 #include "framework/view_snapshot.h"
 #include "core/class_linker.h"
+#include "core/bitmap_pixels.h"
 #include "core/object_access.h"
 #include "core/runtime_state.h"
 #include "core/virtual_invoke.h"
@@ -430,20 +431,16 @@ Value EglSwapBuffers(VMState &state, VObject *, const Value *args, size_t n,
                                 guest_surface, bitmap_field->offset));
     int32_t width = 0;
     int32_t height = 0;
-    VArray *pixels = nullptr;
+    int32_t* pixels = nullptr;
+    int32_t pixel_capacity = 0;
     if (bitmap != nullptr) {
-      if (VField *wf = FindInstanceField(bitmap->klass, "mWidth")) {
-        width = GetIField(bitmap, wf->offset);
-      }
-      if (VField *hf = FindInstanceField(bitmap->klass, "mHeight")) {
-        height = GetIField(bitmap, hf->offset);
-      }
-      if (VField *bf = FindInstanceField(bitmap->klass, "mBuffer")) {
-        pixels = reinterpret_cast<VArray *>(GetRefField(bitmap, bf->offset));
-      }
+      width = bitmap_pixels::Width(bitmap);
+      height = bitmap_pixels::Height(bitmap);
+      pixels = static_cast<int32_t*>(bitmap_pixels::Data(bitmap));
+      pixel_capacity = bitmap_pixels::Capacity(bitmap);
     }
     if (width > 0 && height > 0 && width * height <= 16'777'216 &&
-        pixels != nullptr && pixels->length >= width * height) {
+        pixels != nullptr && pixel_capacity >= width * height) {
       std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
       glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
       for (int32_t y = 0; y < height; ++y) {
@@ -454,9 +451,7 @@ Value EglSwapBuffers(VMState &state, VObject *, const Value *args, size_t n,
                                (static_cast<int32_t>(rgba[source]) << 16) |
                                (static_cast<int32_t>(rgba[source + 1]) << 8) |
                                static_cast<int32_t>(rgba[source + 2]);
-          // Bitmap.mBuffer 是 int[]（ARGB_8888，元素 4 字节），步长必须按 4 走。
-          std::memcpy(pixels->data() + (static_cast<size_t>(y) * width + x) * 4,
-                      &argb, sizeof(argb));
+          pixels[static_cast<size_t>(y) * width + x] = argb;
         }
       }
       state.guest.view.layout_requested = true;

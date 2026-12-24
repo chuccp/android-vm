@@ -282,9 +282,6 @@ public final class InputRouter {
             clearHostPressed();
             SceneLayer overlayLayer = overlay.activeOverlayLayer();
             float[] card = overlay.dialogCardRectForLayer(overlayLayer);
-            android.util.Log.i("NestVmInDbg", "dispatch DOWN overlay=" + (overlayLayer == null ? "null" : (overlayLayer.layerId + " root=" + overlayLayer.rootId + " vis=" + overlayLayer.visible))
-                    + " card=" + (card == null ? "null" : ("" + card[0] + "," + card[1] + "," + card[2] + "," + card[3]))
-                    + " dialogLayer=" + overlay.activeDialogLayer() + " modalGesture=" + modalGesture);
             boolean insideCard = card != null
                     && event.getX() >= card[0] && event.getX() <= card[2]
                     && event.getY() >= card[1] && event.getY() <= card[3];
@@ -367,10 +364,6 @@ public final class InputRouter {
     }
 
     public boolean onTouchEvent(MotionEvent event) {
-        final long dbgTouchEnter = android.os.SystemClock.uptimeMillis();
-        android.util.Log.i("NestVmInputDbg", "onTouch frame=" + (store.frame() != null) + " ev=" + (event == null ? "null" : event.getActionMasked() + "@" + event.getX() + "," + event.getY())
-                + " modal=" + modalGesture + " activeOwner=" + activeOwner + " suppressed=" + rawTouchSuppressed
-                + (event == null ? "" : " dt=" + (event.getEventTime() - event.getDownTime()) + " upt=" + event.getEventTime()));
         if (store.frame() == null || event == null) return false;
         int action = event.getActionMasked();
         boolean drawerPointerGesture = false;
@@ -725,11 +718,6 @@ public final class InputRouter {
             modalRawGuest = modalGesture && !rawTouchSuppressed && pressedHostClickObjectId == 0;
             rawGuestGesture =
                     !rawTouchSuppressed && (!modalGesture || modalRawGuest) && !drawerScrimTap;
-            android.util.Log.i("NestVmInDbg", "DOWN end rawGuest=" + rawGuestGesture
-                    + " suppressed=" + rawTouchSuppressed + " modal=" + modalGesture
-                    + " drawerScrim=" + drawerScrimTap + " hit=" + gestureHitObjectId
-                    + " pressedHost=" + pressedHostClickObjectId
-                    + " candidate=" + candidateOwner + " active=" + activeOwner);
         } else if (action == MotionEvent.ACTION_UP
                 || action == MotionEvent.ACTION_CANCEL) {
             host.removeCallbacks(longPress);
@@ -844,12 +832,6 @@ public final class InputRouter {
             drawerScrimTap = false;
         }
         host.performClick();
-        long dbgTouchMs = android.os.SystemClock.uptimeMillis() - dbgTouchEnter;
-        if (dbgTouchMs >= 30) {
-            android.util.Log.i("NestVmInputDbg", "onTouch slow " + dbgTouchMs + "ms ev="
-                    + event.getActionMasked() + " raw=" + rawGuestGesture
-                    + " consumed=" + scrollGestureConsumed);
-        }
         return true;
     }
 

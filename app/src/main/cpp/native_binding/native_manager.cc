@@ -1588,6 +1588,22 @@ bool NativeManager::InvokeGuestNative(
   nativevm::NativeCallResult guest =
       guest_runtime_->CallNative(method, abi_args, abi_count);
   NestVmGuestNativeBlockEnd();
+#if defined(__ANDROID__)
+  if (method != nullptr && method->declaring != nullptr &&
+      method->declaring->descriptor.rfind("Lorg/libpag/", 0) == 0) {
+    char pag_prop[8] = {0};
+    if (__system_property_get("debug.nestvm.paglog", pag_prop) > 0 && pag_prop[0] == '1') {
+      double darg = 0.0;
+      if (abi_count > 2) std::memcpy(&darg, &abi_args[2], sizeof(darg));
+      __android_log_print(ANDROID_LOG_INFO, "NestVmPagNative", "%s.%s ok=%d ret=%c rv=0x%llx dv=%.9f recv=0x%llx darg=%.9f",
+                          method->declaring->descriptor.c_str(), method->name.c_str(),
+                          guest.ok ? 1 : 0,
+                          method->return_type.empty() ? 'V' : method->return_type[0],
+                          (unsigned long long)guest.value, guest.double_value,
+                          abi_count > 1 ? (unsigned long long)abi_args[1] : 0ULL, darg);
+    }
+  }
+#endif
   if (sec_block_trace && !guest.ok) NestVmBlockTraceDump();
   if (native_verbose && method->name == "doCommandNative" && guest.ok &&
       arg_count > 0 && (args[0].i == 10101 || args[0].i == 10102 || args[0].i == 10103 || args[0].i == 10104 || args[0].i == 10107)) {

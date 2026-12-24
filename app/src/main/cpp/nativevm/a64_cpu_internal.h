@@ -698,3 +698,5 @@ inline uint64_t SaturatingSub(uint64_t left, uint64_t right, unsigned bits,
 }
 
 } // namespace nestvm::nativevm::a64_internal
+
+

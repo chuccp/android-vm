@@ -16,6 +16,8 @@
 #include "core/scope_state.h"
 
 #include <unistd.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 
 #if defined(__linux__)
 #include <sys/epoll.h>
@@ -2039,6 +2041,66 @@ Value ProcessMyPid(VMState& state, VObject* self, const Value* args, size_t n, b
   r.i = state.guest.services.vm_process_id != 0
             ? state.guest.services.vm_process_id
             : static_cast<int32_t>(::getpid());
+  return r;
+}
+
+namespace {
+int ClampThreadNice(int priority) {
+  if (priority < -20) return -20;
+  if (priority > 19) return 19;
+  return priority;
+}
+}  // namespace
+
+Value ProcessSetThreadPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 1) return Value{};
+  const int priority = ClampThreadNice(static_cast<int>(args[0].i));
+  // tid 0 表示调用线程（承载当前 guest 线程的宿主 pthread）。主线程走前台
+  // top-app 调度语义：记录 guest 请求值，内核 nice 由前台/后台状态决定。
+  if (CurrentThreadIsGuestMain(state)) {
+    SetGuestMainThreadNice(state, priority);
+  } else {
+    ::setpriority(PRIO_PROCESS, 0, priority);
+  }
+  return Value{};
+}
+
+Value ProcessSetThreadPriorityForTid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2) return Value{};
+  const int tid = static_cast<int>(args[0].i);
+  const int priority = ClampThreadNice(static_cast<int>(args[1].i));
+  // guest 的 myTid() 当前投影为进程 pid（VM 主执行线程），单参数语义是
+  // 绝对主流用法；这里只对当前线程投影生效，未知 tid 静默忽略。
+  if (tid == 0 || tid == static_cast<int>(::getpid())) {
+    if (CurrentThreadIsGuestMain(state)) {
+      SetGuestMainThreadNice(state, priority);
+    } else {
+      ::setpriority(PRIO_PROCESS, 0, priority);
+    }
+  }
+  return Value{};
+}
+
+Value ProcessGetThreadPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  int logical = 0;
+  if (CurrentThreadIsGuestMain(state) &&
+      GetGuestMainThreadRequestedNice(state, &logical)) {
+    Value r{};
+    r.i = logical;
+    return r;
+  }
+  errno = 0;
+  const int nice = ::getpriority(PRIO_PROCESS, 0);
+  Value r{};
+  r.i = errno == 0 ? nice : 0;
   return r;
 }
 

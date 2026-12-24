@@ -48,6 +48,16 @@
 
 namespace nestvm::nativevm {
 using namespace a64_internal;
+uint64_t g_debug_nojit_begin = 0;
+uint64_t g_debug_nojit_end = 0;
+uint64_t g_probe_gray_raster = 0;
+uint64_t g_probe_map_scale = 0;
+uint64_t g_probe_map_affine = 0;
+uint64_t g_probe_map_trans = 0;
+static int g_probe_gray_n = 0;
+static int g_probe_map_n = 0;
+static uint64_t g_probe_last_scale_dst = 0;
+static int g_probe_last_scale_count = 0;
 namespace {
 
 
@@ -2539,6 +2549,187 @@ extern "C" void NestVmWatchBlockDump(uint64_t pc, const A64ThreadContext& ctx) {
 #endif
 }
 
+#if defined(__ANDROID__)
+static void DumpGrayRasterProbe(const GuestAddressSpace& as,
+                                const A64ThreadContext& ctx) {
+  const int idx = g_probe_gray_n++;
+  if (idx >= 40) return;
+  const uint64_t params = ctx.x[1];
+  uint64_t target = 0, source = 0;
+  uint32_t flags = 0;
+  as.ReadU64(params, &target);
+  as.ReadU64(params + 8, &source);
+  as.ReadU32(params + 16, &flags);
+  uint32_t hdr = 0;
+  as.ReadU32(source, &hdr);
+  const int16_t nc = static_cast<int16_t>(hdr & 0xFFFFu);
+  const int16_t np = static_cast<int16_t>(hdr >> 16);
+  uint64_t points = 0, tags = 0, contours = 0;
+  uint32_t oflags = 0;
+  as.ReadU64(source + 8, &points);
+  as.ReadU64(source + 16, &tags);
+  as.ReadU64(source + 24, &contours);
+  as.ReadU32(source + 32, &oflags);
+  uint32_t rows = 0, width = 0, ng = 0;
+  int32_t pitch = 0;
+  uint64_t buffer = 0;
+  as.ReadU32(target, &rows);
+  as.ReadU32(target + 4, &width);
+  uint32_t pitch_u = 0;
+  as.ReadU32(target + 8, &pitch_u);
+  pitch = static_cast<int32_t>(pitch_u);
+  as.ReadU64(target + 16, &buffer);
+  as.ReadU32(target + 24, &ng);
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmGray",
+      "n=%d flags=0x%x src=0x%llx nc=%d np=%d pts=0x%llx tags=0x%llx cont=0x%llx of=0x%x "
+      "tgt=0x%llx rows=%u width=%u pitch=%d buf=0x%llx ng=0x%x",
+      idx, flags, (unsigned long long)source, (int)nc, (int)np,
+      (unsigned long long)points, (unsigned long long)tags,
+      (unsigned long long)contours, oflags, (unsigned long long)target, rows,
+      width, pitch, (unsigned long long)buffer, ng);
+  if (idx < 3) {
+    uint64_t fp = ctx.x[29];
+    uint64_t lr = ctx.x[30];
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGray", "n=%d bt lr=0x%llx fp=0x%llx", idx,
+                        (unsigned long long)lr, (unsigned long long)fp);
+    for (int f = 0; f < 16 && fp != 0; ++f) {
+      uint64_t prev = 0, ret = 0;
+      if (!as.ReadU64(fp, &prev) || !as.ReadU64(fp + 8, &ret)) break;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGray", "n=%d bt#%d ret=0x%llx", idx, f,
+                          (unsigned long long)ret);
+      if (prev <= fp) break;
+      fp = prev;
+    }
+  }
+  if (g_probe_last_scale_dst != 0 && g_probe_last_scale_count > 0) {
+    char lspath[128];
+    snprintf(lspath, sizeof(lspath), "/data/user/0/com.nestvm.host/files/gray_%02d_ls.bin", idx);
+    FILE* lsf = fopen(lspath, "wb");
+    if (lsf) {
+      int32_t n = g_probe_last_scale_count;
+      fwrite(&n, 4, 1, lsf);
+      for (int k = 0; k < n * 2; ++k) {
+        uint32_t v = 0;
+        as.ReadU32(g_probe_last_scale_dst + (uint64_t)k * 4, &v);
+        float fv = 0;
+        std::memcpy(&fv, &v, 4);
+        fwrite(&fv, 4, 1, lsf);
+      }
+      fclose(lsf);
+    }
+  }
+  if (g_probe_last_scale_dst != 0) {
+    uint32_t dv[16] = {0};
+    for (int i = 0; i < 16; ++i) as.ReadU32(g_probe_last_scale_dst + i * 4, &dv[i]);
+    float df[16];
+    std::memcpy(df, dv, sizeof(df));
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGray",
+                        "n=%d lastscale dst=0x%llx f=[%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f]",
+                        idx, (unsigned long long)g_probe_last_scale_dst,
+                        df[0], df[1], df[2], df[3], df[4], df[5], df[6], df[7],
+                        df[8], df[9], df[10], df[11], df[12], df[13], df[14], df[15]);
+  }
+  if (np > 0 && np <= 256) {
+    char spath[128];
+    snprintf(spath, sizeof(spath), "/data/user/0/com.nestvm.host/files/gray_%02d_scan.bin", idx);
+    FILE* sf = fopen(spath, "wb");
+    if (sf) {
+      uint64_t scan_start = points > 256 ? points - 256 : points;
+      for (uint64_t off = 0; off < 4096; off += 4) {
+        uint32_t v = 0;
+        if (!as.ReadU32(scan_start + off, &v)) break;
+        fwrite(&v, 4, 1, sf);
+      }
+      fclose(sf);
+    }
+  }
+  // Dump up to 4096 points and all contours as raw binary for offline analysis.
+  char path[128];
+  snprintf(path, sizeof(path), "/data/user/0/com.nestvm.host/files/gray_%02d.bin", idx);
+  FILE* f = fopen(path, "wb");
+  if (f) {
+    int32_t h[6] = {nc, np, (int32_t)rows, (int32_t)width, pitch, (int32_t)flags};
+    fwrite(h, sizeof(int32_t), 6, f);
+    const int lim = np > 4096 ? 4096 : np;
+    for (int i = 0; i < lim; ++i) {
+      uint64_t px = 0, py = 0;
+      as.ReadU64(points + (uint64_t)i * 16, &px);
+      as.ReadU64(points + (uint64_t)i * 16 + 8, &py);
+      int64_t v[2] = {static_cast<int64_t>(px), static_cast<int64_t>(py)};
+      fwrite(v, 8, 2, f);
+    }
+    for (int i = 0; i < nc && i < 256; ++i) {
+      uint16_t c = 0;
+      as.ReadU16(contours + (uint64_t)i * 2, &c);
+      fwrite(&c, 2, 1, f);
+    }
+    {
+      uint8_t tbyte = 0;
+      for (int i = 0; i < lim; ++i) {
+        as.ReadU8(tags + (uint64_t)i, &tbyte);
+        fwrite(&tbyte, 1, 1, f);
+      }
+    }
+    fclose(f);
+  }
+  if (np > 0 && np <= 4096) {
+    int64_t minx = std::numeric_limits<int64_t>::max(), maxx = std::numeric_limits<int64_t>::min();
+    int64_t miny = std::numeric_limits<int64_t>::max(), maxy = std::numeric_limits<int64_t>::min();
+    for (int i = 0; i < np; ++i) {
+      uint64_t px = 0, py = 0;
+      as.ReadU64(points + (uint64_t)i * 16, &px);
+      as.ReadU64(points + (uint64_t)i * 16 + 8, &py);
+      int64_t x = static_cast<int64_t>(px), y = static_cast<int64_t>(py);
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGray",
+                        "n=%d bbox x=[%lld,%lld] y=[%lld,%lld]", idx,
+                        (long long)minx, (long long)maxx, (long long)miny,
+                        (long long)maxy);
+  }
+}
+
+static void DumpMapPtsProbe(const GuestAddressSpace& as,
+                            const A64ThreadContext& ctx, const char* kind) {
+  const int idx = g_probe_map_n++;
+  if (idx >= 120) return;
+  const int32_t count = static_cast<int32_t>(ctx.x[3]);
+  if (count < 4 || count > 4096) return;
+  const uint64_t matrix = ctx.x[0];
+  const uint64_t src = ctx.x[2];
+  const uint64_t dst = ctx.x[1];
+  uint32_t m[9] = {0};
+  for (int i = 0; i < 9; ++i) as.ReadU32(matrix + i * 4, &m[i]);
+  float mf[9];
+  std::memcpy(mf, m, sizeof(mf));
+  uint32_t s[8] = {0};
+  for (int i = 0; i < 8; ++i) as.ReadU32(src + i * 4, &s[i]);
+  float sf[8];
+  std::memcpy(sf, s, sizeof(sf));
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmMapPts",
+      "i=%d kind=%s count=%d src=0x%llx dst=0x%llx m=[%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f] "
+      "s=[%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f]",
+      idx, kind, (int)count, (unsigned long long)src, (unsigned long long)dst,
+      mf[0], mf[1], mf[2], mf[3], mf[4], mf[5], mf[6], mf[7], mf[8],
+      sf[0], sf[1], sf[2], sf[3], sf[4], sf[5], sf[6], sf[7]);
+  if (strcmp(kind, "Scale") == 0) { g_probe_last_scale_dst = dst; g_probe_last_scale_count = count; }
+  if (idx < 3) {
+    uint64_t fp = ctx.x[29];
+    for (int f = 0; f < 10 && fp != 0; ++f) {
+      uint64_t prev = 0, ret = 0;
+      if (!as.ReadU64(fp, &prev) || !as.ReadU64(fp + 8, &ret)) break;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmMapPts", "i=%d bt#%d ret=0x%llx", idx, f,
+                          (unsigned long long)ret);
+      if (prev <= fp) break;
+      fp = prev;
+    }
+  }
+}
+#endif
+
 A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
                                                     std::string* error) {
   if (executed == nullptr) return BlockRunResult::kNotApplicable;
@@ -2548,6 +2739,10 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   return BlockRunResult::kNotApplicable;
 #else
   const uint64_t guest_pc = context_.pc;
+  if (g_debug_nojit_begin != 0 && guest_pc >= g_debug_nojit_begin &&
+      guest_pc < g_debug_nojit_end) {
+    return BlockRunResult::kNotApplicable;
+  }
   // Boundary callbacks may dispatch Guest signals and re-enter Call(), which can
   // purge/rebuild this CPU's code cache. Complete them before taking any block
   // iterator or raw code pointer.
@@ -2660,6 +2855,22 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     for (size_t chained = 0;; ++chained) {
       NestVmBlockTraceRecord(current_block->meta.block_pc);
       NestVmWatchBlockDump(current_block->meta.block_pc, context_);
+#if defined(__ANDROID__)
+      if (g_probe_gray_raster != 0 &&
+          current_block->meta.block_pc == g_probe_gray_raster) {
+        DumpGrayRasterProbe(address_space_, context_);
+      }
+      if (g_probe_map_scale != 0) {
+        const uint64_t probe_pc = current_block->meta.block_pc;
+        if (probe_pc == g_probe_map_scale) {
+          DumpMapPtsProbe(address_space_, context_, "Scale");
+        } else if (probe_pc == g_probe_map_affine) {
+          DumpMapPtsProbe(address_space_, context_, "Affine");
+        } else if (probe_pc == g_probe_map_trans) {
+          DumpMapPtsProbe(address_space_, context_, "Trans");
+        }
+      }
+#endif
       make_entry(current_block)(&context_);
       total_ops += current_block->native_instruction_count;
       ++pending_jit_execs_;

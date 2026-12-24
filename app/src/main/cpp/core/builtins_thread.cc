@@ -8,6 +8,9 @@
 #include "core/builtins.h"
 #include "runtime_lib/diag_log.h"
 #include <sys/syscall.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +39,7 @@
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -98,30 +102,6 @@ void ResetProxySessionCaches();
 
 namespace nestvm::runtime {
 using namespace object_access;
-void GuestEventLoopWakeForState(VMState* state);
-int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms);
-
-// GC STW 屏障（跨 TU 供解释器热路径内联查询，见 interpreter.h extern）。
-std::atomic<bool> g_stw_requested{false};
-
-namespace {
-
-// ---- 全局线程注册表 ----
-// 锁纪律：
-//   1. g_thread_mu 保护线程/monitor 状态；持锁期间不做 VM 分配、不调用
-//      InvokeMethod/ThrowNew（可能触发 GC）。需要抛异常的路径先在锁内记下
-//      结果，放锁后再抛。
-//   2. 谓词在 g_thread_mu 内执行，只读本表字段。
-struct VmThreadContext;
-
-struct MonitorRec {
-  VMState* session = nullptr;
-  VClass* klass = nullptr;
-  VmThreadContext* owner = nullptr;
-  uint32_t count = 0;
-  std::vector<VmThreadContext*> entry_waiters;
-  std::vector<VmThreadContext*> wait_waiters;
-};
 
 struct VmThreadContext {
   VMState* state = nullptr;
@@ -141,6 +121,8 @@ struct VmThreadContext {
   // OS 线程入口函数真正离开执行环境（宿主栈退出）后置位；会话收尾等待它。
   std::atomic<bool> host_exited{false};
   std::atomic<bool> daemon{false};
+  // Java Thread.setPriority 映射的 nice（0 表示未显式设置，保持缺省继承值）。
+  std::atomic<int> java_priority{0};
   // 宿主原生/桥接线程按需挂接（而非 JavaThreadEntry 载体）：生命周期跟随宿主
   // 线程，不适用 host_exited 收尾等待；用 in_guest 判断是否仍停留在 Java 栈内。
   std::atomic<bool> native_attached{false};
@@ -169,8 +151,43 @@ struct SessionThreadState {
   std::atomic<bool> in_guest_main{false};
   std::atomic<bool> main_done{false};
   std::atomic<VmThreadContext*> main_ctx{nullptr};
+  // 主线程（Android 进程 UI 线程）宿主 tid 与请求的 nice。前台会话按 Android
+  // top-app 语义把主线程内核 nice 提升到 -10；guest 通过 Process.setThreadPriority
+  // 设置的逻辑值仍按原值回报，后台切走时恢复为请求值（默认 0）。
+  std::atomic<int> main_host_tid{0};
+  std::atomic<int> main_logical_nice{0};
+  std::atomic<bool> main_logical_nice_valid{false};
   std::string run_error;  // g_thread_mu
 };
+
+
+namespace main_prio_detail {
+void ApplySessionMainNiceLocked(SessionThreadState& session, void* state);
+}
+void GuestEventLoopWakeForState(VMState* state);
+int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms);
+
+// GC STW 屏障（跨 TU 供解释器热路径内联查询，见 interpreter.h extern）。
+std::atomic<bool> g_stw_requested{false};
+
+namespace {
+
+// ---- 全局线程注册表 ----
+// 锁纪律：
+//   1. g_thread_mu 保护线程/monitor 状态；持锁期间不做 VM 分配、不调用
+//      InvokeMethod/ThrowNew（可能触发 GC）。需要抛异常的路径先在锁内记下
+//      结果，放锁后再抛。
+//   2. 谓词在 g_thread_mu 内执行，只读本表字段。
+struct MonitorRec {
+  VMState* session = nullptr;
+  VClass* klass = nullptr;
+  VmThreadContext* owner = nullptr;
+  uint32_t count = 0;
+  std::vector<VmThreadContext*> entry_waiters;
+  std::vector<VmThreadContext*> wait_waiters;
+};
+
+
 
 std::mutex g_thread_mu;
 // 收敛到 GuestHotTls 单一 TLS 结构：本文件内沿用旧名（宏展开为热结构字段），
@@ -203,7 +220,7 @@ std::atomic<uint64_t> g_generation_counter{0};
 std::atomic<bool> g_legacy_stop_requested{false};
 std::string g_legacy_run_error;  // g_thread_mu
 std::unordered_map<VObject*, VmThreadContext*> g_ctx_by_thread;  // g_thread_mu
-std::map<ObjHeader*, MonitorRec> g_monitors;            // g_thread_mu
+std::unordered_map<ObjHeader*, MonitorRec> g_monitors;   // g_thread_mu
 std::vector<VmThreadContext*> g_all_ctxs;                        // g_thread_mu
 int64_t g_tid_counter = 1;  // 1 = 主线程（g_thread_mu）
 std::atomic<long long> g_guest_run_budget_ms{60000};
@@ -703,6 +720,27 @@ void DispatchThreadTerminated(VMState& state, VmThreadContext* ctx) {
   }
 }
 
+int ThreadPeerPriority(VMState& state, VObject* peer) {
+  if (peer == nullptr || peer->klass == nullptr) return 5;
+  VMethod probe;
+  probe.name = "getPriority";
+  probe.param_types = {};
+  probe.return_type = "I";
+  VMethod* get_priority = peer->klass->FindInterfaceImpl(&probe);
+  if (get_priority == nullptr) return 5;
+  Value self{};
+  self.ref = reinterpret_cast<ObjHeader*>(peer);
+  Value rv{};
+  if (InvokeMethod(state, get_priority, &self, 1, &rv)) {
+    int prio = rv.i;
+    if (prio < 1) prio = 1;
+    if (prio > 10) prio = 10;
+    return prio;
+  }
+  if (state.HasPendingException()) state.ClearException();
+  return 5;
+}
+
 std::string ThreadPeerName(VMState& state, VObject* peer) {
   std::string name = "Thread";
   if (peer == nullptr || peer->klass == nullptr) return name;
@@ -731,6 +769,7 @@ void EnterThreadEnv(VmThreadContext* ctx) {
   ctx->exec_ctx = AcquireExecutionContext(ctx);
   ctx->exec_ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_relaxed);
   ctx->exec_ctx->state = ctx->state;
+  ctx->exec_ctx->is_main_guest_context = ctx->is_main;
   ctx->exec_ctx->session_generation = ctx->session_generation;
   InstallExecutionContext(ctx->exec_ctx);
   SetCurrentCtx(ctx);
@@ -806,15 +845,78 @@ struct ThreadStartPayload {
   VmThreadContext* ctx = nullptr;
 };
 
+int ThreadNiceFloor() {
+  static std::atomic<int> cached{-2};
+  int v = cached.load(std::memory_order_acquire);
+  if (v == -2) {
+    v = -1;
+#if defined(__ANDROID__)
+    char buf[32] = {};
+    if (__system_property_get("debug.nestvm.threadfloor", buf) > 0) {
+      v = atoi(buf);
+      if (v < -20 || v > 19) v = -1;
+    }
+#endif
+    cached.store(v, std::memory_order_release);
+  }
+  return v;
+}
+
+int JavaPriorityToNice(int java_priority) {
+  // AOSP java_prio_to_nice（libcore/ART）：1..10 -> 19,16,13,10,0,-2,-4,-5,-6,-8。
+  // 默认 NORM_PRIORITY=5 必须映射到 nice 0，否则后台池/网络/解码线程会被压到 7
+  // 而在单核上与系统线程竞争失配。
+  static const int kNiceValues[10] = {19, 16, 13, 10, 0, -2, -4, -5, -6, -8};
+  if (java_priority < 1) java_priority = 1;
+  if (java_priority > 10) java_priority = 10;
+  int nice = kNiceValues[java_priority - 1];
+  const int floor_nice = ThreadNiceFloor();
+  if (floor_nice >= 0 && nice < floor_nice) nice = floor_nice;
+  return nice;
+}
+
+std::string ShortHostThreadName(const std::string& name) {
+  std::string out;
+  for (size_t i = 0; i < name.size();) {
+    const unsigned char ch = static_cast<unsigned char>(name[i]);
+    size_t len = 1;
+    if (ch < 0x80) {
+      len = 1;
+    } else if ((ch & 0xE0) == 0xC0) {
+      len = 2;
+    } else if ((ch & 0xF0) == 0xE0) {
+      len = 3;
+    } else if ((ch & 0xF8) == 0xF0) {
+      len = 4;
+    }
+    if (i + len > name.size() || out.size() + len > 15) break;
+    out.append(name, i, len);
+    i += len;
+  }
+  return out;
+}
+
 void* JavaThreadEntry(void* raw) {
   PrepareCrashSignalDelivery();
   ThreadStartPayload* p = static_cast<ThreadStartPayload*>(raw);
   VmThreadContext* ctx = p->ctx;
   ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_release);
+  const int java_priority = ctx->java_priority.load(std::memory_order_acquire);
+  if (java_priority > 0) {
+    ::setpriority(PRIO_PROCESS, 0, JavaPriorityToNice(java_priority));
+  }
   delete p;
   VMState& state = *ctx->state;
   nestvm::session::NoteGuestThreadStarted(&state);
   EnterThreadEnv(ctx);
+#if defined(__ANDROID__)
+  if (!ctx->java_name.empty()) {
+    const std::string short_name = ShortHostThreadName(ctx->java_name);
+    if (!short_name.empty()) {
+      ::pthread_setname_np(::pthread_self(), short_name.c_str());
+    }
+  }
+#endif
   VMethod probe;
   probe.name = "run";
   probe.param_types = {};
@@ -879,8 +981,16 @@ void* MainThreadEntry(void* raw) {
     }
   }
   SessionThreadState* session = SessionOf(&state);
-  if (session != nullptr) session->main_ctx.store(ctx, std::memory_order_release);
+  if (session != nullptr) {
+    session->main_ctx.store(ctx, std::memory_order_release);
+    session->main_host_tid.store(static_cast<int>(::gettid()),
+                                 std::memory_order_release);
+  }
   EnterThreadEnv(ctx);
+  if (session != nullptr) {
+    ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_release);
+    main_prio_detail::ApplySessionMainNiceLocked(*session, &state);
+  }
 
   bool fn_ok = false;
   // 主线程在整个 guest 会话期间保持 active（interpreter_depth>=1）：LifecycleDriver
@@ -1063,6 +1173,74 @@ void PumpMessages(VMState& state, bool* ok) {
 }
 
 }  // namespace
+
+namespace main_prio_detail {
+// 当前处于前台的 guest 会话 VMState（由 AppProcessManager::SetActive 维护）。
+std::atomic<void*> g_foreground_guest_state{nullptr};
+
+bool IsForegroundGuestState(const void* state) {
+  return state != nullptr &&
+         g_foreground_guest_state.load(std::memory_order_acquire) == state;
+}
+
+int EffectiveSessionMainNice(const void* state, int logical_nice) {
+  // 前台 top-app 主线程始终至少 -10；guest 显式请求更高优先级（如音频 -16）保留。
+  if (IsForegroundGuestState(state) && logical_nice > -10) return -10;
+  return logical_nice;
+}
+
+void ApplySessionMainNiceLocked(SessionThreadState& session, void* state) {
+  const int tid = session.main_host_tid.load(std::memory_order_acquire);
+  if (tid <= 0 || state == nullptr) return;
+  const int logical = session.main_logical_nice_valid.load(std::memory_order_acquire)
+                          ? session.main_logical_nice.load(std::memory_order_relaxed)
+                          : 0;
+  ::setpriority(PRIO_PROCESS, tid, EffectiveSessionMainNice(state, logical));
+}
+}  // namespace
+
+void SetForegroundGuestState(VMState* state) {
+  void* old = main_prio_detail::g_foreground_guest_state.exchange(
+      static_cast<void*>(state), std::memory_order_acq_rel);
+  if (old == state) return;
+  if (old != nullptr) {
+    SessionThreadState* old_session = SessionOf(static_cast<VMState*>(old));
+    if (old_session != nullptr) main_prio_detail::ApplySessionMainNiceLocked(*old_session, old);
+  }
+  if (state != nullptr) {
+    SessionThreadState* new_session = SessionOf(state);
+    if (new_session != nullptr) main_prio_detail::ApplySessionMainNiceLocked(*new_session, state);
+  }
+}
+
+bool CurrentThreadIsGuestMain(VMState& state) {
+  SessionThreadState* session = SessionOf(&state);
+  if (session == nullptr) return false;
+  return CurrentCtx() != nullptr &&
+         CurrentCtx() == session->main_ctx.load(std::memory_order_acquire);
+}
+
+void SetGuestMainThreadNice(VMState& state, int logical_nice) {
+  SessionThreadState* session = SessionOf(&state);
+  if (session == nullptr) {
+    ::setpriority(PRIO_PROCESS, 0, logical_nice);
+    return;
+  }
+  session->main_logical_nice.store(logical_nice, std::memory_order_relaxed);
+  session->main_logical_nice_valid.store(true, std::memory_order_release);
+  main_prio_detail::ApplySessionMainNiceLocked(*session, &state);
+}
+
+bool GetGuestMainThreadRequestedNice(VMState& state, int* logical_nice) {
+  SessionThreadState* session = SessionOf(&state);
+  if (session == nullptr || logical_nice == nullptr ||
+      !session->main_logical_nice_valid.load(std::memory_order_acquire)) {
+    return false;
+  }
+  *logical_nice = session->main_logical_nice.load(std::memory_order_relaxed);
+  return true;
+}
+
 
 void RecordCurrentGuestStackTopForGc() { RecordCurrentGuestStackTopForGcImpl(); }
 
@@ -1926,9 +2104,34 @@ Value ThreadStart(VMState& state, VObject* self, const Value* args, size_t n, bo
     return Value{};
   }
   ctx->state = &state;
+  // Android 语义：未显式 setPriority 的线程按 Thread.priority（构造时继承父线程
+  // 的 Java 优先级，默认 NORM_PRIORITY=5）映射到宿主 nice，而不是放任 pthread
+  // 继承创建者的实时 nice（UI -4 / 后台 0 混杂，导致后台线程抢占前台 UI）。
+  if (ctx->java_priority.load(std::memory_order_acquire) == 0) {
+    ctx->java_priority.store(ThreadPeerPriority(state, self), std::memory_order_release);
+  }
   ctx->started.store(true, std::memory_order_release);
   auto* payload = new ThreadStartPayload{ctx};
-  if (!StartDetachedThread(&JavaThreadEntry, payload, kGuestStackBytes)) {
+  const auto ts_t0 = std::chrono::steady_clock::now();
+  const bool ts_ok = StartDetachedThread(&JavaThreadEntry, payload, kGuestStackBytes);
+  const auto ts_t1 = std::chrono::steady_clock::now();
+#if defined(__ANDROID__)
+  {
+    static std::atomic<uint64_t> ts_cnt{0}, ts_total{0}, ts_slow{0};
+    uint64_t c = ts_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+    const long long d = std::chrono::duration_cast<std::chrono::microseconds>(ts_t1 - ts_t0).count();
+    ts_total.fetch_add(static_cast<uint64_t>(d > 0 ? d : 0), std::memory_order_relaxed);
+    if (d > 5000) ts_slow.fetch_add(1, std::memory_order_relaxed);
+    if ((c & 63u) == 0) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmThreadStartDiag",
+          "cnt=%llu total_us=%llu slow5ms=%llu",
+          static_cast<unsigned long long>(c),
+          static_cast<unsigned long long>(ts_total.load()),
+          static_cast<unsigned long long>(ts_slow.load()));
+    }
+  }
+#endif
+  if (!ts_ok) {
     delete payload;
     ctx->started.store(false, std::memory_order_release);
     state.ThrowNew("Ljava/lang/InternalError;", "Thread.start: OS thread create failed");
@@ -2302,12 +2505,43 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
 // ---- monitor 解释器落点 ----
 
 void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
+  auto t0 = std::chrono::steady_clock::now();
+  {
+    static std::atomic<uint64_t> all_enters{0};
+    uint64_t c = all_enters.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((c & 8191u) == 0) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmMonDiag", "all_enters=%llu nmon=%zu",
+                          static_cast<unsigned long long>(c), g_monitors.size());
+    }
+  }
+  bool waited = false;
   VmThreadContext* me = CurrentCtx();
   std::unique_lock<std::mutex> lock(g_thread_mu);
   for (;;) {
     MonitorRec& rec = GetMonitorLocked(obj);
     if (me != nullptr && rec.owner == me) {
       rec.count += 1;
+      if (waited) {
+        lock.unlock();
+        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        static std::atomic<uint64_t> diag_total{0};
+        static std::atomic<uint64_t> diag_cnt{0};
+        static std::atomic<uint64_t> diag_enter{0};
+        diag_enter.fetch_add(1, std::memory_order_relaxed);
+        diag_total.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+        uint64_t c = diag_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 64 || (c & 63u) == 0) {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmMonDiag",
+              "waited cnt=%llu total_us=%llu nmon=%zu enter=%llu last_us=%lld cls=%s",
+              static_cast<unsigned long long>(c),
+              static_cast<unsigned long long>(diag_total.load() / 1000),
+              g_monitors.size(),
+              static_cast<unsigned long long>(diag_enter.load()),
+              static_cast<long long>(ns / 1000),
+              obj && obj->klass ? obj->klass->descriptor.c_str() : "?");
+        }
+      }
       return;
     }
     // 空闲判定必须同时看 count：owner==nullptr 也可能是无上下文线程持有
@@ -2315,6 +2549,25 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
     if (rec.owner == nullptr && rec.count == 0) {
       rec.owner = me;
       rec.count = 1;
+      if (waited) {
+        lock.unlock();
+        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        {
+          static std::atomic<uint64_t> diag_total2{0};
+          static std::atomic<uint64_t> diag_cnt2{0};
+          diag_total2.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+          uint64_t c = diag_cnt2.fetch_add(1, std::memory_order_relaxed) + 1;
+          if (c <= 64 || (c & 63u) == 0) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmMonDiag",
+                "granted cnt=%llu total_us=%llu nmon=%zu last_us=%lld cls=%s",
+                static_cast<unsigned long long>(c),
+                static_cast<unsigned long long>(diag_total2.load() / 1000),
+                g_monitors.size(), static_cast<long long>(ns / 1000),
+                obj && obj->klass ? obj->klass->descriptor.c_str() : "?");
+          }
+        }
+      }
       return;
     }
     if (me == nullptr) {
@@ -2326,6 +2579,7 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
       lock.lock();
       continue;
     }
+    waited = true;
     rec.entry_waiters.push_back(me);
     me->wait_state.store(1, std::memory_order_release);
     // Java 语义：monitor-enter 不可被 interrupt/取消跳过；必须拿到锁才返回，
@@ -2443,6 +2697,8 @@ void FinalizeSessionState(VMState& state, SessionThreadState* session) {
     session->in_guest_main.store(false, std::memory_order_release);
     session->main_done.store(false, std::memory_order_release);
     session->main_ctx.store(nullptr, std::memory_order_release);
+    session->main_host_tid.store(0, std::memory_order_release);
+    session->main_logical_nice_valid.store(false, std::memory_order_release);
   }
   state.session_thread_state = nullptr;
   EraseSessionDataFor(&state);
@@ -2841,6 +3097,38 @@ Value VmThreadSetDaemon(VMState& state, VObject* self, const Value* args, size_t
   }
   VmThreadContext* ctx = EnsureCtx(state, thread);
   ctx->daemon.store(args[1].i != 0, std::memory_order_release);
+  *ok = true;
+  return Value{};
+}
+
+Value VmThreadSetPriority(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  VObject* thread = ThreadArg(args, n, 0);
+  if (thread == nullptr || n < 2) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "thread");
+    *ok = false;
+    return Value{};
+  }
+  int priority = static_cast<int>(args[1].i);
+  if (priority < 1) priority = 1;
+  if (priority > 10) priority = 10;
+  VmThreadContext* ctx = EnsureCtx(state, thread);
+  if (ctx == nullptr) {
+    *ok = true;
+    return Value{};
+  }
+  ctx->java_priority.store(priority, std::memory_order_release);
+  if (ctx->started.load(std::memory_order_acquire) &&
+      !ctx->completed.load(std::memory_order_acquire)) {
+    if (ctx->is_main) {
+      SetGuestMainThreadNice(state, JavaPriorityToNice(priority));
+    } else {
+      const int host_tid = ctx->host_tid.load(std::memory_order_acquire);
+      if (host_tid > 0) {
+        ::setpriority(PRIO_PROCESS, host_tid, JavaPriorityToNice(priority));
+      }
+    }
+  }
   *ok = true;
   return Value{};
 }

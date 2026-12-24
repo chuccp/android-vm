@@ -456,19 +456,21 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
   int32_t height = 0;
   bool recycled = false;
   bool has_alpha = true;
-  ObjHeader* buffer_header = nullptr;
+  int64_t pixel_pointer = 0;
+  int32_t pixel_capacity = 0;
   if (!ReadObjectField(bitmap, "mWidth", &width) ||
       !ReadObjectField(bitmap, "mHeight", &height) ||
       !ReadObjectField(bitmap, "mRecycled", &recycled) ||
       !ReadObjectField(bitmap, "mHasAlpha", &has_alpha) ||
-      !ReadObjectField(bitmap, "mBuffer", &buffer_header) ||
-      width < 0 || height < 0 || recycled ||
-      buffer_header == nullptr) {
+      !ReadObjectField(bitmap, "mPixels", &pixel_pointer) ||
+      !ReadObjectField(bitmap, "mPixelCount", &pixel_capacity) ||
+      width < 0 || height < 0 || recycled || pixel_pointer == 0) {
     return finish(kBadParameter);
   }
-  auto* buffer = reinterpret_cast<runtime::VArray*>(buffer_header);
+  int32_t* pixels = reinterpret_cast<int32_t*>(
+      static_cast<uintptr_t>(static_cast<uint64_t>(pixel_pointer)));
   const size_t pixel_count = static_cast<size_t>(width) * height;
-  if (pixel_count > static_cast<size_t>(buffer->length) ||
+  if (pixel_count > static_cast<size_t>(pixel_capacity) ||
       pixel_count > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
     return finish(kBadParameter);
   }
@@ -498,8 +500,8 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
     if (guest_pixels == 0) return finish(kAllocationFailed);
     std::vector<uint32_t> packed_pixels(pixel_count);
     if (bytes != 0) {
-      std::memcpy(packed_pixels.data(), buffer->data(), bytes);
-      // Java int[] 内存为 little-endian ARGB（字节序 B,G,R,A）；NDK
+      std::memcpy(packed_pixels.data(), pixels, bytes);
+      // 像素内存为 little-endian ARGB（字节序 B,G,R,A）；NDK
       // ANDROID_BITMAP_FORMAT_RGBA_8888 的字节序为 R,G,B,A。
       for (uint32_t& pixel : packed_pixels) {
         pixel = (pixel & 0xFF00FF00u) |
@@ -513,7 +515,7 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
       runtime_->ReleaseGuestMemory(guest_pixels);
       return finish(kAllocationFailed);
     }
-    bitmap_locks_[decoded] = BitmapLock{buffer, guest_pixels, allocation_size};
+    bitmap_locks_[decoded] = BitmapLock{bitmap, guest_pixels, allocation_size};
     return finish(kSuccess);
   }
   auto lock = bitmap_locks_.find(decoded);
@@ -525,12 +527,23 @@ bool GuestNativeJniRuntime::DispatchPlatformSymbol(
     return finish(kBadParameter);
   }
   if (bytes != 0) {
+    int64_t current_pointer = 0;
+    int32_t current_capacity = 0;
+    if (!ReadObjectField(lock->second.bitmap, "mPixels", &current_pointer) ||
+        !ReadObjectField(lock->second.bitmap, "mPixelCount", &current_capacity) ||
+        current_pointer == 0 || pixel_count > static_cast<size_t>(current_capacity)) {
+      runtime_->ReleaseGuestMemory(lock->second.guest_pixels);
+      bitmap_locks_.erase(lock);
+      return finish(kBadParameter);
+    }
+    int32_t* pixels = reinterpret_cast<int32_t*>(
+        static_cast<uintptr_t>(static_cast<uint64_t>(current_pointer)));
     for (size_t i = 0; i < pixel_count; ++i) {
       uint32_t pixel = packed_pixels[i];
       pixel = (pixel & 0xFF00FF00u) |
               ((pixel & 0x00FF0000u) >> 16) |
               ((pixel & 0x000000FFu) << 16);
-      lock->second.buffer->store_raw(static_cast<int32_t>(i), pixel);
+      pixels[i] = static_cast<int32_t>(pixel);
     }
   }
   runtime_->ReleaseGuestMemory(lock->second.guest_pixels);

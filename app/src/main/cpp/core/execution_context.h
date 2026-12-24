@@ -41,6 +41,8 @@ struct ExecutionContext {
   std::array<ThrowFrameSite, 32> last_throw_sites{};
   size_t last_throw_site_count = 0;
   bool throw_backtrace_materialized = true;
+  // 诊断：标记本执行上下文是否属于会话主线程（仅用于诊断采样过滤）。
+  bool is_main_guest_context = false;
   // 诊断计数按线程归属（类加载耗时采样）。
   int find_class_depth = 0;
   // 解释器执行深度：>0 表示本线程正在跑 Java 字节码（GC STW 需要它到安全点）。

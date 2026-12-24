@@ -129,6 +129,10 @@ inline constexpr size_t kA64JitNativeBlockLimit = 2048;
 struct A64CallResult {
   bool ok = false;
   uint64_t value = 0;
+  // AAPCS64: F/D return values arrive in v0 and are not part of value/x0.
+  // Capture them before nested calls restore the caller's CPU context.
+  float float_value = 0.0f;
+  double double_value = 0.0;
   uint64_t steps = 0;
   uint64_t first_pc = 0;
   uint64_t last_pc = 0;

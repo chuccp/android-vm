@@ -190,10 +190,17 @@ public final class FontBridge {
         }
     }
 
+    private static int sDrawTextCount;
+
     /** Canvas(Bitmap).drawText：用宿主真字体把文本光栅化进透明位图并回传像素。 */
     private static void drawTextToBitmap(long id, long base, float sizePx) {
         int width = Math.max(0, NativeBridge.nativeFontWidth(id));
         int height = Math.max(0, NativeBridge.nativeFontHeight(id));
+        sDrawTextCount++;
+        if ((sDrawTextCount & 15) == 0) {
+            android.util.Log.i("NestVmFontAlloc", "drawText=" + sDrawTextCount
+                    + " last=" + width + "x" + height);
+        }
         int[] pixels = null;
         if (width > 0 && height > 0 && width <= 4096 && height <= 4096
                 && (long) width * height <= 4L * 1024 * 1024) {

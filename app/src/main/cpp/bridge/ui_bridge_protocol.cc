@@ -348,9 +348,16 @@ namespace {
 void PutDrawCmd(std::vector<uint8_t>& b, const DrawCommand& c) {
   uint8_t wire_op = static_cast<uint8_t>(c.op);
   uint32_t image_token = 0;
-  if (c.op == DrawOp::kDrawBitmap && c.image_bits != nullptr) {
-    image_token = RegisterDrawImage(c.image_bits, c.i[0], c.i[1]);
-    if (image_token != 0) {
+  if ((c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kDrawPathShader) &&
+      c.image_bits != nullptr) {
+    const int32_t bitmap_w =
+        c.op == DrawOp::kDrawPathShader ? static_cast<int32_t>(c.f[0] + 0.5f)
+                                        : c.i[0];
+    const int32_t bitmap_h =
+        c.op == DrawOp::kDrawPathShader ? static_cast<int32_t>(c.f[1] + 0.5f)
+                                        : c.i[1];
+    image_token = RegisterDrawImage(c.image_bits, bitmap_w, bitmap_h);
+    if (image_token != 0 && c.op == DrawOp::kDrawBitmap) {
       wire_op = static_cast<uint8_t>(DrawOp::kDrawImageResource);
     }
   }
@@ -378,7 +385,9 @@ void PutDrawCmd(std::vector<uint8_t>& b, const DrawCommand& c) {
       PutU32(b, static_cast<uint32_t>(c.bits.size()));
       PutU32ArrayRaw(b, c.bits.data(), c.bits.size());
     }
-  } else if (c.op == DrawOp::kClipPath || c.op == DrawOp::kFillRectGradient) {
+  } else if (c.op == DrawOp::kClipPath || c.op == DrawOp::kFillRectGradient ||
+             c.op == DrawOp::kDrawPath ||
+             c.op == DrawOp::kDrawPathShader) {
     PutU32(b, static_cast<uint32_t>(c.bits.size()));
     PutU32ArrayRaw(b, c.bits.data(), c.bits.size());
   } else {
@@ -465,7 +474,8 @@ DrawCommand GetDrawCmd(Reader& r) {
   if (c.op == DrawOp::kDrawText) {
     c.text = r.Str16();
   } else if (c.op == DrawOp::kDrawBitmap || c.op == DrawOp::kClipPath ||
-             c.op == DrawOp::kFillRectGradient) {
+             c.op == DrawOp::kFillRectGradient || c.op == DrawOp::kDrawPath ||
+             c.op == DrawOp::kDrawPathShader) {
     uint32_t bits_len = r.U32();
     if (!r.Need(static_cast<size_t>(bits_len) * 4)) {
       r.ok = false;
