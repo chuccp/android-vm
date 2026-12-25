@@ -125,4 +125,18 @@ public class Date {
     public int getTimezoneOffset() {
         return -(java.util.TimeZone.getDefault().getOffset(millis) / 60000);
     }
+
+    // ---- AOSP/OpenJDK legacy 格式化 API（kotlinx-coroutines 调试日志等调用） ----
+    @Deprecated
+    public String toLocaleString() {
+        return java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(this);
+    }
+
+    @Deprecated
+    public String toGMTString() {
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
+            "d MMM yyyy HH:mm:ss 'GMT'", Locale.US);
+        fmt.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+        return fmt.format(this);
+    }
 }

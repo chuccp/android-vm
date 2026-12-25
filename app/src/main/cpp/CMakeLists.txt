@@ -118,6 +118,14 @@ add_library(nestvm_runtime STATIC
   core/builtins.cc
   core/builtins_string.cc
   core/builtins_hot.cc
+  core/builtins_crypto.cc
+  core/builtins_regex.cc
+  core/builtins_character.cc
+  core/builtins_buffers.cc
+  core/builtins_stream.cc
+  core/builtins_collections.cc
+  core/builtins_arrays.cc
+  core/builtins_codec.cc
   core/builtins_system.cc
   core/builtins_thread.cc
   core/builtins_runtime_primitives.cc
@@ -231,6 +239,7 @@ add_library(nestvm_framework STATIC
   framework/intrinsics/framework_inflate.cc
   framework/intrinsics/framework_resource_args.cc
   framework/intrinsics/framework_media.cc
+  framework/intrinsics/framework_media_codec.cc
   framework/intrinsics/framework_net.cc
   framework/intrinsics/framework_os.cc
   framework/intrinsics/framework_session.cc

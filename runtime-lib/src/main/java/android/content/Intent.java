@@ -287,6 +287,13 @@ public class Intent implements Cloneable, Parcelable {
         return this;
     }
 
+    public Intent putExtras(Intent src) {
+        if (src != null && src.mExtras != null) {
+            extras().putAll(src.mExtras);
+        }
+        return this;
+    }
+
     public boolean hasExtra(String name) {
         return mExtras != null && mExtras.containsKey(name);
     }

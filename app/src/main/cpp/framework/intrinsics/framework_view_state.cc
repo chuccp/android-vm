@@ -113,22 +113,31 @@ void RefreshViewDrawableState(VMState &state, VObject *view) {
   constexpr int32_t kSelected = 16842913;
   constexpr int32_t kPressed = 16842919;
   constexpr int32_t kActivated = 16843518;
-  std::vector<int32_t> values;
-  values.reserve(6);
-  if (IsViewEnabled(state, view))
-    values.push_back(kEnabled);
-  if (state.guest.view.window_focused)
-    values.push_back(kWindowFocused);
-  if (IsViewFocused(state, view))
-    values.push_back(kFocused);
+  // 状态集合未变化时跳过分配 int[] 与 guest setState 虚调用（快照每帧对
+  // 每个视图都会刷新 Drawable 状态，绝大多数帧状态位完全相同）。
+  uint8_t state_mask = 0;
+  if (IsViewEnabled(state, view)) state_mask |= 1u;
+  if (state.guest.view.window_focused) state_mask |= 2u;
+  if (IsViewFocused(state, view)) state_mask |= 4u;
   auto pressed = state.guest.input.touch_pressed.find(view);
   if (pressed != state.guest.input.touch_pressed.end() && pressed->second) {
-    values.push_back(kPressed);
+    state_mask |= 8u;
   }
-  if (IsViewSelected(state, view))
-    values.push_back(kSelected);
-  if (IsViewActivated(state, view))
-    values.push_back(kActivated);
+  if (IsViewSelected(state, view)) state_mask |= 16u;
+  if (IsViewActivated(state, view)) state_mask |= 32u;
+  auto applied = state.guest.view.view_drawable_state_applied.find(view);
+  if (applied != state.guest.view.view_drawable_state_applied.end() &&
+      applied->second.drawable == background && applied->second.mask == state_mask) {
+    return;
+  }
+  std::vector<int32_t> values;
+  values.reserve(6);
+  if (state_mask & 1u) values.push_back(kEnabled);
+  if (state_mask & 2u) values.push_back(kWindowFocused);
+  if (state_mask & 4u) values.push_back(kFocused);
+  if (state_mask & 8u) values.push_back(kPressed);
+  if (state_mask & 16u) values.push_back(kSelected);
+  if (state_mask & 32u) values.push_back(kActivated);
 
   VClass *int_array =
       state.linker->FindArrayClass(state.linker->PrimitiveClass('I'));
@@ -151,6 +160,8 @@ void RefreshViewDrawableState(VMState &state, VObject *view) {
                    {"[I"}, "Z", &arg, 1, &changed)) {
     state.ClearException();
   }
+  state.guest.view.view_drawable_state_applied[view] =
+      DrawableStateApplied{background, state_mask};
   if (state.heap != nullptr)
     state.heap->Unpin(args_array);
 }
@@ -209,6 +220,15 @@ int32_t GetViewNextFocusId(VMState &state, VObject *view, int direction) {
   return found == state.guest.view.view_next_focus.end()
              ? 0
              : found->second[static_cast<size_t>(direction)];
+}
+
+void GetViewNextFocusIds(VMState &state, VObject *view, int32_t out_ids[4]) {
+  out_ids[0] = out_ids[1] = out_ids[2] = out_ids[3] = 0;
+  if (view == nullptr) return;
+  auto found = state.guest.view.view_next_focus.find(view);
+  if (found == state.guest.view.view_next_focus.end()) return;
+  for (int i = 0; i < 4; ++i)
+    out_ids[i] = found->second[static_cast<size_t>(i)];
 }
 
 bool IsViewFocusable(VMState &state, VObject *view) {

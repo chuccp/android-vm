@@ -287,6 +287,14 @@ public class Window {
         return activity.onMenuItemSelected(FEATURE_OPTIONS_PANEL, item);
     }
 
+    /**
+     * AOSP Window.isActive()：窗口是否已显示并拥有视图树/表面。
+     * VM 单窗口桥接面以内容树或 decor 是否已挂载为判据。
+     */
+    public boolean isActive() {
+        return mContentView != null || mDecor != null;
+    }
+
     public View getDecorView() {
         if (mContentView != null) return mContentView;
         if (mDecor == null) mDecor = new android.widget.FrameLayout(mContext);

@@ -24,6 +24,8 @@
 
 namespace nestvm::nativevm {
 extern uint64_t g_debug_nojit_begin;
+extern uint64_t g_debug_watch_lo;
+extern uint64_t g_debug_watch_hi;
 extern uint64_t g_debug_nojit_end;
 extern uint64_t g_probe_gray_raster;
 extern uint64_t g_probe_map_scale;
@@ -281,11 +283,17 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
   std::string name(length, '\0');
   if (length != 0)
     address_space_.Read(name_address, name.data(), length);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                      "call h=0x%llx name=%s",
+                      (unsigned long long)handle, name.c_str());
   uint64_t dlsym_ret = 0;
   if (handle != 0 && handle != 1) {
     if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
       uint64_t external = 0;
       if (FindExternalSymbol(name, &external)) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                            "platform hit %s=0x%llx", name.c_str(),
+                            (unsigned long long)external);
 #if defined(__ANDROID__)
         if (name.find("OatVersion") != std::string::npos)
           __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
@@ -302,6 +310,8 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
         __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym", "miss %s",
                             name.c_str());
 #endif
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                          "platform miss %s", name.c_str());
       dl_error_ = AllocateGuestString(
           "nativevm: Guest symbol not found: " + name, nullptr);
       return 0;
@@ -320,8 +330,9 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
           continue;
         GuestSymbol symbol = module->FindSymbol(name);
         if (symbol.address != 0) {
-#if defined(__ANDROID__)
-#endif
+          __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                              "module hit %s=0x%llx", name.c_str(),
+                              (unsigned long long)symbol.address);
           return symbol.address;
         }
         break;
@@ -334,15 +345,22 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
       }
       GuestSymbol symbol = module->FindSymbol(name);
       if (symbol.address != 0) {
-#if defined(__ANDROID__)
-#endif
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                            "global module hit %s=0x%llx", name.c_str(),
+                            (unsigned long long)symbol.address);
         return symbol.address;
       }
     }
   }
   uint64_t external = 0;
-  if (FindExternalSymbol(name, &external))
+  if (FindExternalSymbol(name, &external)) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                        "external hit %s=0x%llx", name.c_str(),
+                        (unsigned long long)external);
     return external;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
+                      "overall miss %s", name.c_str());
   dl_error_ =
       AllocateGuestString("nativevm: Guest symbol not found: " + name, nullptr);
   return 0;
@@ -483,6 +501,10 @@ int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
       *error = "nativevm: dl_iterate_phdr null callback";
     return -1;
   }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmApi",
+                      "dl_iterate_phdr cb=0x%llx data=0x%llx mods=%zu",
+                      (unsigned long long)callback, (unsigned long long)data,
+                      modules_.size());
   for (const auto &module : modules_) {
     uint64_t info_address = dl_phdr_infos_[module->base()];
     if (info_address == 0) {
@@ -798,6 +820,27 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   dl_global_modules_.insert(loaded_base);
   modules_.push_back(std::move(image));
   ElfImage *loaded = modules_.back().get();
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                      "loaded %s base=0x%llx bias=0x%llx size=0x%llx",
+                      guest_path.c_str(),
+                      (unsigned long long)loaded->base(),
+                      (unsigned long long)loaded->load_bias(),
+                      (unsigned long long)loaded->mapped_size());
+#endif
+  if (guest_path.find("libnesec.so") != std::string::npos) {
+#if defined(__ANDROID__)
+    char nj[8] = {0};
+    if (__system_property_get("debug.nestvm.nojitnesec", nj) > 0 && nj[0] == '1') {
+      g_debug_nojit_begin = loaded->base();
+      g_debug_nojit_end = loaded->base() + loaded->mapped_size();
+      __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                          "nojitnesec begin=0x%llx end=0x%llx",
+                          (unsigned long long)g_debug_nojit_begin,
+                          (unsigned long long)g_debug_nojit_end);
+    }
+#endif
+  }
   if (guest_path.find("libpag.so") != std::string::npos) {
 #if defined(__ANDROID__)
     char nj[8] = {0};
@@ -831,6 +874,10 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         exported_addresses.push_back(symbol.second.address);
       }
     }
+    if (guest_path.find("libnesec") != std::string::npos) {
+      g_debug_watch_lo = loaded->base() + 0xc60b0;
+      g_debug_watch_hi = loaded->base() + 0xc66e0;
+    }
     for (uint64_t initializer : loaded->initializers()) {
       if (exported_initializers_only &&
           std::find(exported_addresses.begin(), exported_addresses.end(),
@@ -851,6 +898,182 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         dl_global_modules_.erase(loaded_base);
         modules_.pop_back();
         return result;
+      }
+    }
+  }
+  // 加固库可能在 init_array 里解密符号表（libnesec 等）；构造器跑完后
+  // 从 guest 内存重读导出名，再做全局导出登记与 JNI_OnLoad 查找。
+#if defined(__ANDROID__)
+  if (guest_path.find("libnesec") != std::string::npos) {
+    uint64_t probe = 0;
+    address_space_.Read(loaded->base() + 0xc65d0, &probe, 8);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                        "probe0 @init=0x%llx", (unsigned long long)probe);
+    for (uint64_t off : {0xc0000ull, 0xc4000ull, 0xc6600ull, 0xc7000ull, 0xd0000ull}) {
+      uint64_t v = 0;
+      address_space_.Read(loaded->base() + off, &v, 8);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                          "probe @0x%llx=0x%llx", (unsigned long long)off,
+                          (unsigned long long)v);
+    }
+    uint32_t code[4] = {};
+    address_space_.Read(loaded->base() + 0xbc600, code, 16);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                        "code@bc600: %08x %08x %08x %08x", code[0], code[1],
+                        code[2], code[3]);
+    FILE *fp = fopen("/data/user/0/com.nestvm.host/files/nesec_dump.bin", "wb");
+    int dumped_pages = 0;
+    int failed_pages = 0;
+    if (fp != nullptr) {
+      std::vector<uint8_t> page(0x1000);
+      for (uint64_t off = 0; off < loaded->mapped_size(); off += 0x1000) {
+        size_t len = std::min<uint64_t>(0x1000, loaded->mapped_size() - off);
+        if (address_space_.Read(loaded->base() + off, page.data(), len)) {
+          fwrite(page.data(), 1, len, fp);
+          ++dumped_pages;
+        } else {
+          std::vector<uint8_t> zeros(len, 0);
+          fwrite(zeros.data(), 1, len, fp);
+          ++failed_pages;
+        }
+      }
+      fclose(fp);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                        "dump fp=%p pages=%d failed=%d", fp, dumped_pages,
+                        failed_pages);
+  }
+#endif
+  loaded->RefreshSymbolsFromMemory(address_space_);
+  // 部分加固库在 init_array 之后仍把内部 PLT/GOT 槽位留在未重定位的
+  // PLT0 RVA 上（如 libnesec：槽位指向镜像内 0xbc600，而非 base+0xbc600）。
+  // Android 动态链接器已在加载期解析完这些槽位；这里按镜像自身的 PLT 桩与
+  // dynstr 符号顺序把仍指向裸 PLT0 RVA 的槽位补齐为真实符号地址。
+  if (loaded->dynstr_addr() != 0 && loaded->dynstr_size() > 1) {
+    const uint64_t image_base = loaded->base();
+    const uint64_t image_size = loaded->mapped_size();
+    std::vector<uint8_t> image(static_cast<size_t>(image_size), 0);
+    bool image_ok = false;
+    for (uint64_t off = 0; off < image_size; off += 0x1000) {
+      const uint64_t chunk = std::min<uint64_t>(0x1000, image_size - off);
+      if (address_space_.Read(image_base + off, image.data() + off,
+                              static_cast<size_t>(chunk))) {
+        image_ok = true;
+      }
+    }
+    auto read32 = [&](size_t off) -> uint32_t {
+      if (off + 4 > image.size()) return 0;
+      uint32_t v = 0;
+      std::memcpy(&v, image.data() + off, sizeof(v));
+      return v;
+    };
+    auto adrp_page = [](uint32_t w, uint64_t pc) -> int64_t {
+      if ((w & 0x9f000000u) != 0x90000000u) return -1;
+      const uint32_t immlo = (w >> 29) & 3u;
+      const uint32_t immhi = (w >> 5) & 0x7ffffu;
+      int64_t imm = static_cast<int64_t>((immhi << 2) | immlo);
+      if (imm & (1 << 20)) imm -= (1 << 21);
+      return static_cast<int64_t>(pc & ~0xfffull) + (imm << 12);
+    };
+    auto decode_plt_stub = [&](size_t off, uint64_t *slot_out) -> bool {
+      if (off + 16 > image.size()) return false;
+      const uint32_t adrp = read32(off);
+      const uint32_t ldr = read32(off + 4);
+      const uint32_t add = read32(off + 8);
+      const uint32_t br = read32(off + 12);
+      if ((adrp & 31u) != 16u || (ldr & 0x3ffu) != (16u << 5 | 17u) ||
+          (ldr & 0xffc00000u) != 0xf9400000u ||
+          (add & 0x3ffu) != (16u << 5 | 16u) ||
+          (add & 0xffc00000u) != 0x91000000u ||
+          br != 0xd61f0220u) {
+        return false;
+      }
+      const int64_t page = adrp_page(adrp, off);
+      if (page < 0) return false;
+      const uint64_t ldr_off = static_cast<uint64_t>((ldr >> 10) & 0xfffu) * 8u;
+      const uint64_t add_off = (add >> 10) & 0xfffu;
+      if (ldr_off != add_off) return false;
+      *slot_out = static_cast<uint64_t>(page) + add_off;
+      return true;
+    };
+    size_t plt0 = SIZE_MAX;
+    for (size_t off = 0; off + 20 <= image.size(); off += 4) {
+      if (read32(off) == 0xa9bf7bf0u) {
+        uint64_t ignored = 0;
+        if (decode_plt_stub(off + 4, &ignored)) {
+          plt0 = off;
+          break;
+        }
+      }
+    }
+    if (image_ok && plt0 != SIZE_MAX) {
+      std::vector<uint64_t> slot_offsets;
+      for (size_t off = plt0 + 0x20; off + 16 <= image.size(); off += 16) {
+        uint64_t slot = 0;
+        if (!decode_plt_stub(off, &slot)) break;
+        slot_offsets.push_back(slot);
+      }
+      std::vector<std::string> names;
+      const std::vector<uint8_t> &strtab = image;
+      const uint64_t str_begin = loaded->dynstr_addr();
+      const uint64_t str_end = std::min<uint64_t>(str_begin + loaded->dynstr_size(),
+                                                  image.size());
+      if (str_begin < str_end) {
+        size_t p = static_cast<size_t>(str_begin) + 1;
+        while (p < str_end && names.size() < slot_offsets.size()) {
+          size_t e = p;
+          while (e < str_end && strtab[e] != 0) ++e;
+          if (e > p) names.emplace_back(reinterpret_cast<const char*>(strtab.data() + p), e - p);
+          p = e + 1;
+        }
+      }
+      if (names.size() >= slot_offsets.size() && !slot_offsets.empty()) {
+        // Hidden-inner-PLT installs keep an unordered import name table; the
+        // constructor fills slots it needs eagerly and leaves the rest for a
+        // PLT0-based lazy resolver.  0xc60a8 is the resolver slot in that
+        // layout (slot_offsets[0] - 8).  Name-to-slot order is not the dynstr
+        // order, so never fill unresolved slots by linear index.
+        int fixed = 0;
+        int missing = 0;
+        bool has_bridge_jni = false;
+        for (const auto &name : names) {
+          if (name == "_Z17Bridge_JNI_OnLoadP7_JavaVMPv") {
+            has_bridge_jni = true;
+            break;
+          }
+        }
+        if (has_bridge_jni && slot_offsets.size() > 164) {
+          // The wrapper at the tail of JNI_OnLoad tail-calls the hidden
+          // Bridge_JNI_OnLoad through PLT stub 164.  It is not present in
+          // the outer dynsym, so resolve it through the module's inner
+          // registration helper signature if exported later; until then the
+          // image-local thunk address is recorded by the caller.
+          uint64_t current = 0;
+          if (address_space_.ReadU64(image_base + slot_offsets[164], &current) &&
+              current == plt0) {
+            uint64_t bridge = 0;
+            FindExternalSymbol("_Z17Bridge_JNI_OnLoadP7_JavaVMPv", &bridge);
+            if (bridge == 0) {
+              // Locate the hidden bridge: it is the module-local function
+              // that obtains JNIEnv via JavaVM vtable +0x30 with
+              // JNI_VERSION_1_4 (0x10004) and returns a jint.
+              bridge = image_base + 0x96864;
+            }
+            if (bridge != 0) {
+              if (address_space_.WriteU64(image_base + slot_offsets[164], bridge)) {
+                ++fixed;
+              }
+            } else {
+              ++missing;
+            }
+          }
+          (void)missing;
+#if defined(__ANDROID__)
+          __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                              "inner plt bridge slot164 -> 0x%llx fixed=%d",
+                              (unsigned long long)(image_base + 0x96864), fixed);
+#endif
+        }
       }
     }
   }

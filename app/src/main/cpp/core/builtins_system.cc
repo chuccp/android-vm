@@ -59,17 +59,17 @@
 #include "core/builtins_api/classloader.h"
 
 namespace nestvm::runtime {
+Value UnsafeEnsureClassInitialized(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 using namespace object_access;
 
 // ---- java.lang.System ----
 namespace {
 std::unordered_map<std::string, std::u16string>& SysProperties() {
   // VM 虚拟环境（docs 29.2①：虚拟身份类加载前就绪；Android 框架面值对齐设备）。
-  // java.vm.name 报告本 VM 自身（nestvm），不冒充 Dalvik：本 VM 的类库是
-  // OpenJDK 11 形态（java.lang.invoke/stream 等），按 JVM 能力分支的第三方库
-  // 若被 Dalvik 标识误导会退化到缺省内部面的 Android 路径（fastjson2 2.0.66
-  // JDKUtils 在 ANDROID 下跳过 IMPL_LOOKUP 初始化，PropertyAccessorFactoryUnsafe
-  // 随即 NPE）。Android 设备识别仍由 android.os.Build 等框架面承载。
+  // 设备身份对齐 Android/Dalvik：java.vm.name 必须是 "Dalvik"。OkHttp 等
+  // 库用 System.getProperty("java.vm.name") 判断 Android 平台，否则会退化到
+  // Jdk9Platform（sslSocketFactory 反射失败、ALPN/信任管理器路径错误）。
+  // VM 仍通过 com.android.org.conscrypt 投影 + 桥接 TLS 实现承载真实语义。
   static std::unordered_map<std::string, std::u16string> props = {
       // Charset.defaultCharset() = lookup(System.getProperty("file.encoding"))；
       // 缺省缺失会让 new InputStreamReader(is) 抛 "Null charset name"（实测
@@ -77,9 +77,9 @@ std::unordered_map<std::string, std::u16string>& SysProperties() {
       {"file.encoding", u"UTF-8"},
       {"sun.jnu.encoding", u"UTF-8"},
       {"java.version", u"0"},
-      {"java.vm.name", u"nestvm"},
+      {"java.vm.name", u"Dalvik"},
       {"java.vm.version", u"2.1.0"},
-      {"java.vm.vendor", u"nestvm"},
+      {"java.vm.vendor", u"The Android Project"},
       {"java.specification.version", u"0.9"},
       {"java.vendor", u"nestvm"},
       {"os.name", u"Linux"},
@@ -911,6 +911,16 @@ Value EnumValueOf(VMState& state, VObject* self, const Value* args, size_t n, bo
   VClass* k = reinterpret_cast<VClass*>(args[0].ref);
   std::string name = (n > 1 && args[1].ref != nullptr) ? Mutf8Arg(args[1]) : "";
   if (k != nullptr) {
+    // JVM 语义：Enum.valueOf 会初始化枚举类（枚举常量在 <clinit> 中写入
+    // static_storage）；未初始化时直接扫描会误报 No enum constant。
+    bool init_ok = true;
+    Value init_args[1] = {};
+    init_args[0].ref = reinterpret_cast<ObjHeader*>(k);
+    UnsafeEnsureClassInitialized(state, nullptr, init_args, 1, &init_ok);
+    if (!init_ok || state.HasPendingException()) {
+      *ok = false;
+      return Value{};
+    }
     for (auto& f : k->static_fields) {
       if (f.type_descriptor != k->descriptor || f.offset >= k->static_storage.size()) continue;
       ObjHeader* o = k->static_storage[f.offset].ref;

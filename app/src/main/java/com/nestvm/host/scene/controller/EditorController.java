@@ -152,9 +152,14 @@ public final class EditorController {
     }
 
     public void bringToFront() {
-        if (editor != null && editor.getVisibility() == View.VISIBLE) {
-            editor.bringToFront();
-        }
+        View view = overlayView();
+        if (view != null) view.bringToFront();
+    }
+
+    /** Visible editor overlay, or null; used to avoid reordering every frame. */
+    public View overlayView() {
+        return editor != null && editor.getVisibility() == View.VISIBLE
+                ? editor : null;
     }
 
     public boolean showIme() {

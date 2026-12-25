@@ -33,6 +33,21 @@
 
 namespace nestvm::nativevm {
 using namespace a64_internal;
+uint64_t g_debug_watch_lo = 0;
+uint64_t g_debug_watch_hi = 0;
+#if defined(__ANDROID__)
+static void WatchStoreEvent(const char* kind, uint64_t pc, uint64_t addr,
+                            uint64_t value, size_t size) {
+  if (g_debug_watch_lo == 0 || addr < g_debug_watch_lo ||
+      addr >= g_debug_watch_hi) {
+    return;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmGotWrite",
+                      "%s pc=0x%llx addr=0x%llx val=0x%llx size=%zu", kind,
+                      (unsigned long long)pc, (unsigned long long)addr,
+                      (unsigned long long)value, size);
+}
+#endif
 namespace { std::atomic<uint64_t> g_diag_throw_pc{0}; }
 void SetDiagThrowPc(uint64_t pc) { g_diag_throw_pc.store(pc, std::memory_order_relaxed); }
 
@@ -376,6 +391,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
       }
       uint64_t value =
           element_size == 4 ? static_cast<uint32_t>(ReadZ(reg)) : ReadZ(reg);
+#if defined(__ANDROID__)
+      WatchStoreEvent("pairstore", current_pc, where, value, element_size);
+#endif
       return address_space_.Write(where, &value, element_size);
     };
     if (load) {
@@ -557,6 +575,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     } else {
       uint64_t value = ReadZ(rt);
       size_t bytes = 1u << size;
+#if defined(__ANDROID__)
+      WatchStoreEvent("store", context_.pc, address, value, bytes);
+#endif
       if (!address_space_.Write(address, &value, bytes)) {
         return MemoryFault(address, "store", error);
       }
@@ -612,6 +633,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
       WriteZ(rt, value, operation.destination_64);
     } else {
       uint64_t value = ReadZ(rt);
+#if defined(__ANDROID__)
+      WatchStoreEvent("storer", context_.pc, address, value, 1u << size);
+#endif
       if (!address_space_.Write(address, &value, 1u << size)) {
         return MemoryFault(address, "register-offset store", error);
       }
@@ -649,6 +673,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
       WriteZ(rt, value, operation.destination_64);
     } else {
       uint64_t value = ReadZ(rt);
+#if defined(__ANDROID__)
+      WatchStoreEvent("storeu", context_.pc, address, value, 1u << size);
+#endif
       if (!address_space_.Write(address, &value, 1u << size)) {
         return MemoryFault(address, "unscaled store", error);
       }
@@ -787,6 +814,42 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       }
       __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
                           trace.c_str());
+      if (context_.x[30] >= 0x10) {
+        uint32_t caller_words[8] = {};
+        if (address_space_.Read(context_.x[30] - 0x10, caller_words,
+                                sizeof(caller_words))) {
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmFaultDiag",
+              "caller@lr-0x10: %08x %08x %08x %08x | %08x %08x %08x %08x",
+              caller_words[0], caller_words[1], caller_words[2],
+              caller_words[3], caller_words[4], caller_words[5],
+              caller_words[6], caller_words[7]);
+        }
+      }
+      {
+        uint64_t slots[8] = {};
+        if (context_.x[16] != 0 &&
+            address_space_.Read(context_.x[16] - 0x20, slots,
+                                sizeof(slots))) {
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmFaultDiag",
+              "x16[-0x20..]: %llx %llx %llx %llx | %llx %llx %llx %llx",
+              (unsigned long long)slots[0], (unsigned long long)slots[1],
+              (unsigned long long)slots[2], (unsigned long long)slots[3],
+              (unsigned long long)slots[4], (unsigned long long)slots[5],
+              (unsigned long long)slots[6], (unsigned long long)slots[7]);
+        }
+      }
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmFaultDiag",
+          "regs x6=0x%llx x7=0x%llx x8=0x%llx x9=0x%llx x11=0x%llx x12=0x%llx "
+          "x13=0x%llx x15=0x%llx x16=0x%llx x17=0x%llx x18=0x%llx x22=0x%llx",
+          (unsigned long long)context_.x[6], (unsigned long long)context_.x[7],
+          (unsigned long long)context_.x[8], (unsigned long long)context_.x[9],
+          (unsigned long long)context_.x[11], (unsigned long long)context_.x[12],
+          (unsigned long long)context_.x[13], (unsigned long long)context_.x[15],
+          (unsigned long long)context_.x[16], (unsigned long long)context_.x[17],
+          (unsigned long long)context_.x[18], (unsigned long long)context_.x[22]);
       {
         uint32_t code_words[16] = {};
         const uint64_t code_begin =

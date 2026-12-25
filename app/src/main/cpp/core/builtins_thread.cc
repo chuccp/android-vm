@@ -152,7 +152,9 @@ struct SessionThreadState {
   std::atomic<bool> main_done{false};
   std::atomic<VmThreadContext*> main_ctx{nullptr};
   // 主线程（Android 进程 UI 线程）宿主 tid 与请求的 nice。前台会话按 Android
-  // top-app 语义把主线程内核 nice 提升到 -10；guest 通过 Process.setThreadPriority
+  // 单 vCPU 模拟器上尽量贴近 top-app 的 UI 优先调度：前台主线程内核 nice 提升到
+  // 最高档 -20（本进程 RLIMIT_NICE 允许），避免被同进程网络/解码/日志线程抢占；
+  // guest 通过 Process.setThreadPriority
   // 设置的逻辑值仍按原值回报，后台切走时恢复为请求值（默认 0）。
   std::atomic<int> main_host_tid{0};
   std::atomic<int> main_logical_nice{0};
@@ -1184,9 +1186,15 @@ bool IsForegroundGuestState(const void* state) {
 }
 
 int EffectiveSessionMainNice(const void* state, int logical_nice) {
-  // 前台 top-app 主线程始终至少 -10；guest 显式请求更高优先级（如音频 -16）保留。
-  if (IsForegroundGuestState(state) && logical_nice > -10) return -10;
-  return logical_nice;
+  // 对齐 AOSP 前台语义：主线程默认 nice 0，不是实时优先级。之前无条件压到
+  // -20 会在单核模拟器上和宿主动画渲染线程一起把 nice 0 的 OkHttp/Rx/解析
+  // 后台线程饿死（首页首屏请求被 10s 超时）。这里保留 guest 的显式请求，但
+  // 限制在普通应用线程可用的最高优先级 -8（AOSP java_prio_to_nice 上界）。
+  (void)state;
+  int nice = logical_nice;
+  if (nice < -8) nice = -8;
+  if (nice > 19) nice = 19;
+  return nice;
 }
 
 void ApplySessionMainNiceLocked(SessionThreadState& session, void* state) {
@@ -2505,43 +2513,12 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
 // ---- monitor 解释器落点 ----
 
 void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
-  auto t0 = std::chrono::steady_clock::now();
-  {
-    static std::atomic<uint64_t> all_enters{0};
-    uint64_t c = all_enters.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((c & 8191u) == 0) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmMonDiag", "all_enters=%llu nmon=%zu",
-                          static_cast<unsigned long long>(c), g_monitors.size());
-    }
-  }
-  bool waited = false;
   VmThreadContext* me = CurrentCtx();
   std::unique_lock<std::mutex> lock(g_thread_mu);
   for (;;) {
     MonitorRec& rec = GetMonitorLocked(obj);
     if (me != nullptr && rec.owner == me) {
       rec.count += 1;
-      if (waited) {
-        lock.unlock();
-        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        static std::atomic<uint64_t> diag_total{0};
-        static std::atomic<uint64_t> diag_cnt{0};
-        static std::atomic<uint64_t> diag_enter{0};
-        diag_enter.fetch_add(1, std::memory_order_relaxed);
-        diag_total.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
-        uint64_t c = diag_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (c <= 64 || (c & 63u) == 0) {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmMonDiag",
-              "waited cnt=%llu total_us=%llu nmon=%zu enter=%llu last_us=%lld cls=%s",
-              static_cast<unsigned long long>(c),
-              static_cast<unsigned long long>(diag_total.load() / 1000),
-              g_monitors.size(),
-              static_cast<unsigned long long>(diag_enter.load()),
-              static_cast<long long>(ns / 1000),
-              obj && obj->klass ? obj->klass->descriptor.c_str() : "?");
-        }
-      }
       return;
     }
     // 空闲判定必须同时看 count：owner==nullptr 也可能是无上下文线程持有
@@ -2549,25 +2526,6 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
     if (rec.owner == nullptr && rec.count == 0) {
       rec.owner = me;
       rec.count = 1;
-      if (waited) {
-        lock.unlock();
-        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        {
-          static std::atomic<uint64_t> diag_total2{0};
-          static std::atomic<uint64_t> diag_cnt2{0};
-          diag_total2.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
-          uint64_t c = diag_cnt2.fetch_add(1, std::memory_order_relaxed) + 1;
-          if (c <= 64 || (c & 63u) == 0) {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmMonDiag",
-                "granted cnt=%llu total_us=%llu nmon=%zu last_us=%lld cls=%s",
-                static_cast<unsigned long long>(c),
-                static_cast<unsigned long long>(diag_total2.load() / 1000),
-                g_monitors.size(), static_cast<long long>(ns / 1000),
-                obj && obj->klass ? obj->klass->descriptor.c_str() : "?");
-          }
-        }
-      }
       return;
     }
     if (me == nullptr) {
@@ -2579,7 +2537,6 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
       lock.lock();
       continue;
     }
-    waited = true;
     rec.entry_waiters.push_back(me);
     me->wait_state.store(1, std::memory_order_release);
     // Java 语义：monitor-enter 不可被 interrupt/取消跳过；必须拿到锁才返回，
@@ -3272,3 +3229,22 @@ Value VmUnpark(VMState& state, VObject* self, const Value* args, size_t n, bool*
 extern "C" void NestVmGuestThreadCarrierExit() {
   nestvm::runtime::GuestThreadDetachLazyCurrentThread();
 }
+
+namespace nestvm::runtime {
+// 临时诊断：debug.nestvm.dumpall=1 时每 3s 打印一次全部 guest 线程栈。
+void MaybeStartAllThreadDumpDiag() {
+#if defined(__ANDROID__)
+  char value[PROP_VALUE_MAX] = {0};
+  if (__system_property_get("debug.nestvm.dumpall", value) <= 0 || value[0] != '1') return;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::thread([] {
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        DumpAllGuestThreadStacksForDiag("dumpall");
+      }
+    }).detach();
+  });
+#endif
+}
+}  // namespace nestvm::runtime

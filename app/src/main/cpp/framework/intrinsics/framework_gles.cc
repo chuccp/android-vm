@@ -47,6 +47,7 @@ inline EGLBoolean eglDestroyContext(EGLDisplay, EGLContext) { return 0; }
 inline EGLBoolean eglDestroySurface(EGLDisplay, EGLSurface) { return 0; }
 inline EGLBoolean eglTerminate(EGLDisplay) { return 0; }
 inline EGLint eglGetError() { return EGL_SUCCESS; }
+inline EGLBoolean eglReleaseThread() { return 1; }
 inline EGLBoolean eglSwapBuffers(EGLDisplay, EGLSurface) { return 0; }
 using GLenum = unsigned;
 using GLbitfield = unsigned;
@@ -68,6 +69,36 @@ inline void glLinkProgram(GLuint) {}
 inline void glGetProgramiv(GLuint, GLenum, GLint *) {}
 inline void glUseProgram(GLuint) {}
 inline void glReadPixels(int, int, int, int, GLenum, GLenum, void *) {}
+using GLboolean = unsigned char;
+using GLsizei = int;
+using GLfloat = float;
+inline void glGenTextures(GLsizei, GLuint *) {}
+inline void glDeleteTextures(GLsizei, const GLuint *) {}
+inline void glBindTexture(GLenum, GLuint) {}
+inline void glActiveTexture(GLenum) {}
+inline void glTexParameteri(GLenum, GLenum, GLint) {}
+inline void glTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) {}
+inline void glTexSubImage2D(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *) {}
+inline void glGetIntegerv(GLenum, GLint *) {}
+inline void glBindFramebuffer(GLenum, GLuint) {}
+inline void glFramebufferTexture2D(GLenum, GLenum, GLenum, GLuint, GLint) {}
+inline void glGenFramebuffers(GLsizei, GLuint *) {}
+inline void glDeleteFramebuffers(GLsizei, const GLuint *) {}
+inline void glGenBuffers(GLsizei, GLuint *) {}
+inline void glDeleteBuffers(GLsizei, const GLuint *) {}
+inline void glBindBuffer(GLenum, GLuint) {}
+inline void glBufferData(GLenum, long, const void *, GLenum) {}
+inline void glVertexAttribPointer(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) {}
+inline void glEnableVertexAttribArray(GLuint) {}
+inline void glDisableVertexAttribArray(GLuint) {}
+inline GLint glGetAttribLocation(GLuint, const char *) { return -1; }
+inline GLint glGetUniformLocation(GLuint, const char *) { return -1; }
+inline void glUniform1i(GLint, GLint) {}
+inline void glGetShaderInfoLog(GLuint, GLsizei, GLsizei *, char *) {}
+inline void glGetProgramInfoLog(GLuint, GLsizei, GLsizei *, char *) {}
+inline void glDeleteShader(GLuint) {}
+inline void glDeleteProgram(GLuint) {}
+inline void glDrawArrays(GLenum, GLint, GLsizei) {}
 #endif
 
 #include <algorithm>
@@ -137,13 +168,23 @@ std::vector<EGLint> ReadEglAttributes(VArray *array, int32_t offset) {
   std::vector<EGLint> attributes;
   if (array == nullptr || offset < 0 || offset >= array->length)
     return attributes;
-  for (int32_t index = offset; index < array->length; ++index) {
-    EGLint value = static_cast<int32_t>(array->load_raw(index));
-    attributes.push_back(value);
-    if (value == EGL_NONE)
+  // EGL 属性表是 (key, value) 对，终止符 EGL_NONE 只在 key 位生效；
+  // value 位出现同值（如 EGL_CONFIG_CAVEAT=EGL_NONE）不能提前截断。
+  bool terminated = false;
+  for (int32_t index = offset; index < array->length; index += 2) {
+    EGLint key = static_cast<int32_t>(array->load_raw(index));
+    if (key == EGL_NONE) {
+      attributes.push_back(EGL_NONE);
+      terminated = true;
       break;
+    }
+    if (index + 1 >= array->length)
+      break;
+    EGLint value = static_cast<int32_t>(array->load_raw(index + 1));
+    attributes.push_back(key);
+    attributes.push_back(value);
   }
-  if (attributes.empty() || attributes.back() != EGL_NONE)
+  if (!terminated)
     attributes.push_back(EGL_NONE);
   return attributes;
 }
@@ -383,6 +424,14 @@ Value EglDestroySurface(VMState &state, VObject *, const Value *args, size_t n,
   return result;
 }
 
+Value EglReleaseThread(VMState &, VObject *, const Value *, size_t n, bool *ok) {
+  (void)n;
+  *ok = true;
+  Value result{};
+  result.i = eglReleaseThread() ? 1 : 0;
+  return result;
+}
+
 Value EglTerminate(VMState &state, VObject *, const Value *args, size_t n,
                    bool *ok) {
   *ok = true;
@@ -595,6 +644,195 @@ Value GlesReadPixels(VMState &, VObject *, const Value *args, size_t n,
   glReadPixels(args[0].i, args[1].i, args[2].i, args[3].i,
                static_cast<GLenum>(args[4].i), static_cast<GLenum>(args[5].i),
                reinterpret_cast<void *>(address));
+  return Value{};
+}
+
+Value GlesGenTextures(VMState &, VObject *, const Value *args, size_t n,
+                      bool *ok) {
+  *ok = true;
+  if (n < 3 || args[1].ref == nullptr)
+    return Value{};
+  const int32_t count = args[0].i;
+  if (count <= 0 || count > 1024)
+    return Value{};
+  std::vector<GLuint> ids(static_cast<size_t>(count), 0);
+  glGenTextures(count, ids.data());
+  VArray *array = static_cast<VArray *>(args[1].ref);
+  for (int32_t i = 0; i < count; ++i) {
+    WriteIntArray(array, args[2].i + i, static_cast<int32_t>(ids[i]));
+  }
+  return Value{};
+}
+
+Value GlesDeleteTextures(VMState &, VObject *, const Value *args, size_t n,
+                         bool *ok) {
+  *ok = true;
+  if (n < 3 || args[1].ref == nullptr)
+    return Value{};
+  const int32_t count = args[0].i;
+  VArray *array = static_cast<VArray *>(args[1].ref);
+  if (count <= 0 || count > 1024 || args[2].i < 0 ||
+      args[2].i + count > array->length)
+    return Value{};
+  std::vector<GLuint> ids(static_cast<size_t>(count), 0);
+  for (int32_t i = 0; i < count; ++i) {
+    ids[static_cast<size_t>(i)] =
+        static_cast<GLuint>(array->load_raw(args[2].i + i));
+  }
+  glDeleteTextures(count, ids.data());
+  return Value{};
+}
+
+Value GlesBindTexture(VMState &, VObject *, const Value *args, size_t n,
+                      bool *ok) {
+  *ok = true;
+  if (n >= 2)
+    glBindTexture(static_cast<GLenum>(args[0].i),
+                  static_cast<GLuint>(args[1].i));
+  return Value{};
+}
+
+Value GlesActiveTexture(VMState &, VObject *, const Value *args, size_t n,
+                        bool *ok) {
+  *ok = true;
+  if (n >= 1) glActiveTexture(static_cast<GLenum>(args[0].i));
+  return Value{};
+}
+
+Value GlesTexParameteri(VMState &, VObject *, const Value *args, size_t n,
+                        bool *ok) {
+  *ok = true;
+  if (n >= 3)
+    glTexParameteri(static_cast<GLenum>(args[0].i),
+                    static_cast<GLenum>(args[1].i), args[2].i);
+  return Value{};
+}
+
+Value GlesTexImage2D(VMState &, VObject *, const Value *args, size_t n,
+                     bool *ok) {
+  *ok = true;
+  if (n < 9)
+    return Value{};
+  void *pixels = nullptr;
+  if (args[8].ref != nullptr) {
+    VObject *buffer = reinterpret_cast<VObject *>(args[8].ref);
+    int64_t address = 0;
+    for (VClass *klass = buffer->klass; klass != nullptr && address == 0;
+         klass = klass->super_class) {
+      for (const VField &field : klass->instance_fields) {
+        if (field.name == "address" && field.type_descriptor == "J") {
+          address = GetLField(buffer, field.offset);
+          break;
+        }
+      }
+    }
+    pixels = reinterpret_cast<void *>(address);
+  }
+  glTexImage2D(static_cast<GLenum>(args[0].i), args[1].i, args[2].i,
+               args[3].i, args[4].i, args[5].i, static_cast<GLenum>(args[6].i),
+               static_cast<GLenum>(args[7].i), pixels);
+  return Value{};
+}
+
+Value GlesTexSubImage2D(VMState &, VObject *, const Value *args, size_t n,
+                        bool *ok) {
+  *ok = true;
+  if (n < 9)
+    return Value{};
+  void *pixels = nullptr;
+  if (args[8].ref != nullptr) {
+    VObject *buffer = reinterpret_cast<VObject *>(args[8].ref);
+    int64_t address = 0;
+    for (VClass *klass = buffer->klass; klass != nullptr && address == 0;
+         klass = klass->super_class) {
+      for (const VField &field : klass->instance_fields) {
+        if (field.name == "address" && field.type_descriptor == "J") {
+          address = GetLField(buffer, field.offset);
+          break;
+        }
+      }
+    }
+    pixels = reinterpret_cast<void *>(address);
+  }
+  glTexSubImage2D(static_cast<GLenum>(args[0].i), args[1].i, args[2].i,
+                  args[3].i, args[4].i, args[5].i,
+                  static_cast<GLenum>(args[6].i),
+                  static_cast<GLenum>(args[7].i), pixels);
+  return Value{};
+}
+
+Value GlesGetIntegerv(VMState &, VObject *, const Value *args, size_t n,
+                      bool *ok) {
+  *ok = true;
+  if (n < 3 || args[1].ref == nullptr)
+    return Value{};
+  GLint value = 0;
+  glGetIntegerv(static_cast<GLenum>(args[0].i), &value);
+  WriteIntArray(static_cast<VArray *>(args[1].ref), args[2].i, value);
+  return Value{};
+}
+
+Value GlesBindFramebuffer(VMState &, VObject *, const Value *args, size_t n,
+                          bool *ok) {
+  *ok = true;
+  if (n >= 2)
+    glBindFramebuffer(static_cast<GLenum>(args[0].i),
+                      static_cast<GLuint>(args[1].i));
+  return Value{};
+}
+
+Value GlesFramebufferTexture2D(VMState &, VObject *, const Value *args,
+                               size_t n, bool *ok) {
+  *ok = true;
+  if (n >= 5)
+    glFramebufferTexture2D(static_cast<GLenum>(args[0].i),
+                           static_cast<GLenum>(args[1].i),
+                           static_cast<GLenum>(args[2].i),
+                           static_cast<GLuint>(args[3].i), args[4].i);
+  return Value{};
+}
+
+Value GlesGetShaderInfoLog(VMState &state, VObject *, const Value *args,
+                           size_t n, bool *ok) {
+  *ok = true;
+  Value result{};
+  if (n < 1) return result;
+  char buffer[512] = {0};
+  GLsizei length = 0;
+  glGetShaderInfoLog(static_cast<GLuint>(args[0].i), sizeof(buffer), &length,
+                     buffer);
+  std::string value(buffer, static_cast<size_t>(std::max(0, static_cast<int>(length))));
+  std::u16string utf16(value.begin(), value.end());
+  result.ref = state.linker->AllocString(utf16);
+  return result;
+}
+
+Value GlesGetProgramInfoLog(VMState &state, VObject *, const Value *args,
+                            size_t n, bool *ok) {
+  *ok = true;
+  Value result{};
+  if (n < 1) return result;
+  char buffer[512] = {0};
+  GLsizei length = 0;
+  glGetProgramInfoLog(static_cast<GLuint>(args[0].i), sizeof(buffer), &length,
+                      buffer);
+  std::string value(buffer, static_cast<size_t>(std::max(0, static_cast<int>(length))));
+  std::u16string utf16(value.begin(), value.end());
+  result.ref = state.linker->AllocString(utf16);
+  return result;
+}
+
+Value GlesDeleteShader(VMState &, VObject *, const Value *args, size_t n,
+                       bool *ok) {
+  *ok = true;
+  if (n >= 1) glDeleteShader(static_cast<GLuint>(args[0].i));
+  return Value{};
+}
+
+Value GlesDeleteProgram(VMState &, VObject *, const Value *args, size_t n,
+                        bool *ok) {
+  *ok = true;
+  if (n >= 1) glDeleteProgram(static_cast<GLuint>(args[0].i));
   return Value{};
 }
 

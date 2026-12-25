@@ -206,6 +206,7 @@ public:
   }
 
   uint64_t ReadX(int index) const;
+  uint64_t ReadStackPointer() const { return ReadSp(); }
   bool ReadGuestMemory(uint64_t address, void* out, size_t size) const {
     return address_space_.Read(address, out, size);
   }

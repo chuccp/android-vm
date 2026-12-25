@@ -24,6 +24,7 @@ public final class VmSettings {
     private static final String PREFS_NAME = "nestvm_settings";
     private static final String KEY_LOCALE = "vm_locale";
     private static final String KEY_CUSTOM_MAC = "vm_custom_mac";
+    private static final String KEY_DEBUG_MODE = "vm_debug_mode";
 
     private static final String KEY_LOCATION_ENABLED = "vm_location_enabled";
     private static final String KEY_LOCATION_PROVIDER = "vm_location_provider";
@@ -50,6 +51,15 @@ public final class VmSettings {
         prefs(context).edit()
                 .putString(KEY_LOCALE, tag == null ? FOLLOW_SYSTEM : tag)
                 .apply();
+    }
+
+    /** 调试模式：开启后打开 guest 应用时显示内存/CPU 透明浮窗。 */
+    public static boolean isDebugModeEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_DEBUG_MODE, false);
+    }
+
+    public static void setDebugModeEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_DEBUG_MODE, enabled).apply();
     }
 
     /** 自定义 VM MAC；空串表示未自定义，使用默认 MAC。 */

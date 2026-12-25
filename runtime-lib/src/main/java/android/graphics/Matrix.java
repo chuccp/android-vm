@@ -118,7 +118,7 @@ public class Matrix {
         this.mValues[MTRANS_Y] = -kx * px;
     }
 
-    public void setConcat(Matrix a, Matrix b) {
+    public boolean setConcat(Matrix a, Matrix b) {
         float[] va = a != null ? a.mValues : ident();
         float[] vb = b != null ? b.mValues : ident();
         float[] r = new float[9];
@@ -130,6 +130,31 @@ public class Matrix {
             }
         }
         System.arraycopy(r, 0, this.mValues, 0, 9);
+        return true;
+    }
+
+    public boolean preScale(float sx, float sy, float px, float py) {
+        Matrix m = new Matrix();
+        m.setScale(sx, sy, px, py);
+        return preConcat(m);
+    }
+
+    public boolean postScale(float sx, float sy, float px, float py) {
+        Matrix m = new Matrix();
+        m.setScale(sx, sy, px, py);
+        return postConcat(m);
+    }
+
+    public boolean preRotate(float degrees, float px, float py) {
+        Matrix m = new Matrix();
+        m.setRotate(degrees, px, py);
+        return preConcat(m);
+    }
+
+    public boolean postRotate(float degrees, float px, float py) {
+        Matrix m = new Matrix();
+        m.setRotate(degrees, px, py);
+        return postConcat(m);
     }
 
     public boolean preTranslate(float dx, float dy) {

@@ -157,7 +157,8 @@ NativeRuntime::NativeRuntime()
       "__android_log_buf_write",
       "__stack_chk_fail",
       "__libc_current_sigrtmax",
-      "fopen",
+      "__libc_current_sigrtmin",
+           "fopen",
       "fgets",
       "feof",
       "strtol",
@@ -844,6 +845,7 @@ NativeRuntime::NativeRuntime()
   const char *platform_graphics_symbols[] = {
       "AAssetManager_fromJava",
       "AAssetManager_open",
+      "AAsset_openFileDescriptor",
       "AAssetManager_openDir",
       "AAssetDir_close",
       "AAssetDir_getNextFileName",
@@ -1765,7 +1767,9 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     return ok;
   }
   if (route == 0 && (name == "modf" || name == "modff")) {
-    const uint64_t out = cpu.ReadX(1);
+    // AAPCS64：浮点实参走 v 寄存器、整数/指针实参走 x 寄存器，两套序列独立计数。
+    // modf(double x, double *iptr) 的 iptr 是第 1 个整数实参 → x0（不是 x1）。
+    const uint64_t out = cpu.ReadX(0);
     if (name == "modf") {
       double integral = 0;
       const double fraction = std::modf(cpu.ReadDouble(0), &integral);
@@ -1792,7 +1796,8 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     return true;
   }
   if (route == 0 && (name == "frexp" || name == "frexpf")) {
-    const uint64_t out = cpu.ReadX(1);
+    // frexp(double x, int *exp)：exp 指针同样是第 1 个整数实参 → x0。
+    const uint64_t out = cpu.ReadX(0);
     if (out == 0 || !address_space_.IsWritable(out, 4)) {
       if (error != nullptr) *error = "nativevm: frexp output fault";
       return false;

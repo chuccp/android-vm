@@ -228,15 +228,15 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
   if (name == "ldexp" || name == "scalbn") {
     cpu.SetDoubleReturn(
         name == "ldexp"
-            ? ::ldexp(cpu.ReadDouble(0), static_cast<int>(cpu.ReadX(1)))
-            : ::scalbn(cpu.ReadDouble(0), static_cast<int>(cpu.ReadX(1))));
+            ? ::ldexp(cpu.ReadDouble(0), static_cast<int>(cpu.ReadX(0)))
+            : ::scalbn(cpu.ReadDouble(0), static_cast<int>(cpu.ReadX(0))));
     return true;
   }
   if (name == "ldexpf" || name == "scalbnf") {
     cpu.SetFloatReturn(
         name == "ldexpf"
-            ? ::ldexpf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(1)))
-            : ::scalbnf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(1))));
+            ? ::ldexpf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(0)))
+            : ::scalbnf(cpu.ReadFloat(0), static_cast<int>(cpu.ReadX(0))));
     return true;
   }
   if (name == "lrint" || name == "llrint") {

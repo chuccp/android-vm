@@ -77,6 +77,28 @@ public class IntentFilter {
         return scheme != null && dataSchemes.contains(scheme);
     }
 
+    public final int countDataTypes() {
+        return dataTypes.size();
+    }
+
+    public final String getDataType(int index) {
+        return dataTypes.get(index);
+    }
+
+    // Android hidden API：Tinker InlineFenceAction 等框架代码会直接调用这些
+    // 计数方法判断 IntentFilter 形态；当前 runtime 未建模的维度返回 0。
+    public final int countDataSchemeSpecificParts() {
+        return 0;
+    }
+
+    public final int countDataAuthorities() {
+        return 0;
+    }
+
+    public final int countDataPaths() {
+        return 0;
+    }
+
     public final int countActions() {
         return actions.size();
     }

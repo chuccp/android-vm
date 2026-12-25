@@ -10,6 +10,11 @@ public final class NativeBridge {
 
     public static native String nativeVmVersion();
 
+    /** 设置下一次启动该 APK 时使用的快捷方式 Intent（空串清除覆盖）。 */
+    public static native void nativeSetPendingLaunchIntent(String apkPath, String action,
+                                                            String data, String targetPackage,
+                                                            String targetClass);
+
 
     // ---- 字体桥 worker 通道（guest fiber 不直接调宿主 JNI；见 FontBridge）----
     /** 阻塞取下一条字体请求（无请求休眠）；返回请求 id，0=退出。 */

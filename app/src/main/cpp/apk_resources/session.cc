@@ -1113,6 +1113,14 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
           if (!lib.name.empty()) stack.back().uses_libraries.push_back(std::move(lib));
         }
       } else if (f.elem == "provider") {
+        // 仅收集 <application> 下的真实组件声明；<queries> 内也允许
+        // <provider android:authorities=...>（包可见性查询声明），AOSP 不会
+        // 把它注册成 ContentProvider（实测网易云 <queries> 的 devfp.oaid.*
+        // 被误当组件导致启动链在 provider.create 失败）。
+        if (stack.empty() || stack.back().elem != "application") {
+          p += size;
+          continue;
+        }
         ProviderEntry e;
         e.name = AttrStr(f, "name");
         if (!e.name.empty()) {
@@ -1156,9 +1164,6 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
         e.name = AttrStr(f, "name");
         if (e.name.empty() && f.elem == "activity-alias") e.name = AttrStr(f, "name");
         if (!e.name.empty()) {
-          if (f.elem == "activity" && f.launcher) {
-            manifest_.launcher_activity = e.name;
-          }
           e.process_name = AttrStr(f, "process");
           e.parent_name = AttrStr(f, "parentActivityName");
           e.target_name = AttrStr(f, "targetActivity");
@@ -1236,6 +1241,48 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
       }
     }
     p += size;
+  }
+  {
+    // AOSP 启动入口语义：android:enabled=false 的 activity 不可被 launcher
+    // 解析；真实 LAUNCHER 入口优先于 activity-alias，alias 需解析到
+    // targetActivity。LeakCanary 的 DisplayLeakActivity（enabled=false）等
+    // 调试组件不能抢占入口。
+    auto has_main_launcher = [](const ActivityEntry &a) {
+      for (const auto &flt : a.intent_filters) {
+        bool main = false;
+        bool launcher = false;
+        for (const auto &act : flt.actions) {
+          if (act == "android.intent.action.MAIN") main = true;
+        }
+        for (const auto &cat : flt.categories) {
+          if (cat == "android.intent.category.LAUNCHER") launcher = true;
+        }
+        if (main && launcher) return true;
+      }
+      return false;
+    };
+    manifest_.launcher_activity.clear();
+    for (const auto &a : manifest_.activities) {
+      if (!a.enabled || !a.target_name.empty() || !has_main_launcher(a)) continue;
+      manifest_.launcher_activity = a.name;
+      break;
+    }
+    if (manifest_.launcher_activity.empty()) {
+      for (const auto &a : manifest_.activities) {
+        if (!a.enabled || a.target_name.empty() || !has_main_launcher(a)) continue;
+        manifest_.launcher_activity = a.target_name;
+        break;
+      }
+    }
+    if (manifest_.launcher_activity.empty()) {
+      // 兼容极端 APK：无显式 enabled 入口时退回旧行为（任一 LAUNCHER 声明）。
+      for (const auto &a : manifest_.activities) {
+        if (!has_main_launcher(a)) continue;
+        manifest_.launcher_activity =
+            a.target_name.empty() ? a.name : a.target_name;
+        break;
+      }
+    }
   }
   return true;
 }
@@ -1827,6 +1874,51 @@ bool LookupResourceStringArray(const std::string& apk_path, uint32_t res_id,
     } else {
       out->push_back(std::string());  // 非串元素最小面 = 空串占位
     }
+  }
+  return true;
+}
+
+bool LookupResourceIntArray(const std::string& apk_path, uint32_t res_id,
+                            std::vector<int32_t>* out, std::string* error) {
+  if (out == nullptr) return false;
+  out->clear();
+  const std::string res_apk = ResourceApkPathFor(apk_path, res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
+  if (table == nullptr) return false;
+  const ResSimpleEntry* hit =
+      FindResEntryFor(*table, res_id >> 24, (res_id >> 16) & 0xFF, res_id & 0xFFFF);
+  if (hit == nullptr || !hit->complex) {
+    if (error != nullptr) *error = "resId: no int array value";
+    return false;
+  }
+  for (const auto& v : hit->bag) {
+    uint8_t type = v.first;
+    uint32_t data = v.second;
+    int32_t value = 0;
+    bool resolved = false;
+    for (int hop = 0; hop < 16; ++hop) {
+      if ((type & 0xF0) == kTypeIntDec) {  // TYPE_INT_DEC/HEX/BOOLEAN/COLOR 族
+        value = static_cast<int32_t>(data);
+        resolved = true;
+        break;
+      }
+      if (type == 0x01 || type == 0x02) {  // TYPE_REFERENCE / TYPE_ATTRIBUTE
+        const ResTableData* ref_table =
+            GetResTable(ResourceApkPathFor(res_apk, data), nullptr);
+        if (ref_table == nullptr) break;
+        const ResSimpleEntry* ref = FindResEntryFor(*ref_table, data >> 24,
+                                                    (data >> 16) & 0xFF, data & 0xFFFF);
+        if (ref == nullptr || ref->complex || ref->is_string) break;
+        type = ref->vtype;
+        data = ref->data;
+        continue;
+      }
+      // 非整型元素（如 color/dimension）按 TypedArray 强转口径回落 data。
+      value = static_cast<int32_t>(data);
+      resolved = true;
+      break;
+    }
+    out->push_back(resolved ? value : 0);
   }
   return true;
 }

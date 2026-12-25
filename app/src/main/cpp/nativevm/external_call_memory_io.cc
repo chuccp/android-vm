@@ -49,6 +49,15 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         *error = "nativevm: memcpy memory fault";
       return finish(false);
     }
+#if defined(__ANDROID__)
+    if (count >= 8 &&
+        *reinterpret_cast<const uint64_t *>(source) == 0xbc600) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmWatch",
+                          "memcpy pc=0x%llx dst=0x%llx src=0x%llx count=%llu",
+                          (unsigned long long)0, (unsigned long long)destination,
+                          (unsigned long long)source, (unsigned long long)count);
+    }
+#endif
     std::memmove(reinterpret_cast<void *>(destination),
                  reinterpret_cast<const void *>(source), count);
     return finish(set_result(destination));

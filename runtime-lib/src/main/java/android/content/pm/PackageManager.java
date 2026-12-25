@@ -4,6 +4,55 @@ import android.content.ComponentName;
 import android.content.Intent;
 
 public class PackageManager {
+    /** API 33+ int-flag wrapper overloads used by modern AndroidX/Compose code. */
+    public static final class PackageInfoFlags {
+        private final long mValue;
+
+        private PackageInfoFlags(long value) {
+            mValue = value;
+        }
+
+        public static PackageInfoFlags of(long value) {
+            return new PackageInfoFlags(value);
+        }
+
+        public long getValue() {
+            return mValue;
+        }
+    }
+
+    public static final class ApplicationInfoFlags {
+        private final long mValue;
+
+        private ApplicationInfoFlags(long value) {
+            mValue = value;
+        }
+
+        public static ApplicationInfoFlags of(long value) {
+            return new ApplicationInfoFlags(value);
+        }
+
+        public long getValue() {
+            return mValue;
+        }
+    }
+
+    public static final class ComponentInfoFlags {
+        private final long mValue;
+
+        private ComponentInfoFlags(long value) {
+            mValue = value;
+        }
+
+        public static ComponentInfoFlags of(long value) {
+            return new ComponentInfoFlags(value);
+        }
+
+        public long getValue() {
+            return mValue;
+        }
+    }
+
     public static class NameNotFoundException extends Exception {
         public NameNotFoundException() {
         }
@@ -32,6 +81,11 @@ public class PackageManager {
         return info;
     }
 
+    public ApplicationInfo getApplicationInfo(String packageName, PackageInfoFlags flags)
+            throws NameNotFoundException {
+        return getApplicationInfo(packageName, 0);
+    }
+
     public PackageInfo getPackageInfo(String packageName, int flags)
             throws NameNotFoundException {
         if (!isInstalledPackage(packageName)) {
@@ -43,6 +97,16 @@ public class PackageManager {
         info.versionCode = 1;
         info.applicationInfo = getApplicationInfo(packageName, flags);
         return info;
+    }
+
+    public PackageInfo getPackageInfo(String packageName, PackageInfoFlags flags)
+            throws NameNotFoundException {
+        return getPackageInfo(packageName, 0);
+    }
+
+    public ApplicationInfo getApplicationInfo(String packageName, ApplicationInfoFlags flags)
+            throws NameNotFoundException {
+        return getApplicationInfo(packageName, 0);
     }
 
     /**

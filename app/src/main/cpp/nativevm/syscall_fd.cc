@@ -1,4 +1,5 @@
 #include "nativevm/syscall_runtime.h"
+#include <fcntl.h>
 #include "nativevm/syscall_internal.h"
 
 namespace nestvm::nativevm {
@@ -256,6 +257,44 @@ GuestSyscallResult GuestSyscallDispatcher::Fcntl(uint64_t fd, int command,
       return GuestSyscallResult::Error(EPERM);
     }
     source.memfd->seals |= requested;
+    return GuestSyscallResult::Ok();
+  }
+  if (command == kGuestFGetLk || command == kGuestFSetLk ||
+      command == kGuestFSetLkW || command == kGuestFGetLk64 ||
+      command == kGuestFSetLk64 || command == kGuestFSetLkW64) {
+    // Guest arm64 struct flock / flock64 (bits/flock.h):
+    // { short l_type; short l_whence; pad[4]; off64_t l_start; off64_t l_len;
+    //   pid_t l_pid; pad[4]; }
+    if (source.host_fd < 0) return GuestSyscallResult::Error(EINVAL);
+    if (argument == 0 || !address_space_.IsReadable(argument, 32) ||
+        !address_space_.IsWritable(argument, 32)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    uint16_t type = 0, whence = 0;
+    uint64_t start = 0, len = 0;
+    if (!address_space_.ReadU16(argument + 0, &type) ||
+        !address_space_.ReadU16(argument + 2, &whence) ||
+        !address_space_.ReadU64(argument + 8, &start) ||
+        !address_space_.ReadU64(argument + 16, &len)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    struct flock host{};
+    host.l_type = static_cast<short>(type);
+    host.l_whence = static_cast<short>(whence);
+    host.l_start = static_cast<off_t>(start);
+    host.l_len = static_cast<off_t>(len);
+    const bool get = command == kGuestFGetLk || command == kGuestFGetLk64;
+    const bool wait = command == kGuestFSetLkW || command == kGuestFSetLkW64;
+    const int host_cmd = get ? F_GETLK : (wait ? F_SETLKW : F_SETLK);
+    const int status = ::fcntl(source.host_fd, host_cmd, &host);
+    if (status != 0) return GuestSyscallResult::Error(errno);
+    if (get) {
+      address_space_.WriteU16(argument + 0, static_cast<uint16_t>(host.l_type));
+      address_space_.WriteU16(argument + 2, static_cast<uint16_t>(host.l_whence));
+      address_space_.WriteU64(argument + 8, static_cast<uint64_t>(host.l_start));
+      address_space_.WriteU64(argument + 16, static_cast<uint64_t>(host.l_len));
+      address_space_.WriteU32(argument + 24, static_cast<uint32_t>(host.l_pid));
+    }
     return GuestSyscallResult::Ok();
   }
   return GuestSyscallResult::Error(EINVAL);

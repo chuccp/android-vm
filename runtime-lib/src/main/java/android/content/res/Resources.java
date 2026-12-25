@@ -61,19 +61,17 @@ public class Resources {
     }
 
     public Configuration getConfiguration() {
+        // 先从 VmContext 刷新窗口度量；只读 mDisplayMetrics 原始字段会拿到
+        // 早于窗口创建的 0x0 值，orientation 永远被判成竖屏。
+        DisplayMetrics dm = getDisplayMetrics();
         Configuration configuration = new Configuration(mConfiguration);
-        configuration.density = mDisplayMetrics.density > 0
-                ? mDisplayMetrics.density : 2.0f;
-        configuration.densityDpi = mDisplayMetrics.densityDpi > 0
-                ? mDisplayMetrics.densityDpi : 320;
-        configuration.screenWidthDp =
-                (int) (mDisplayMetrics.widthPixels / configuration.density);
-        configuration.screenHeightDp =
-                (int) (mDisplayMetrics.heightPixels / configuration.density);
+        configuration.density = dm.density > 0 ? dm.density : 2.0f;
+        configuration.densityDpi = dm.densityDpi > 0 ? dm.densityDpi : 320;
+        configuration.screenWidthDp = (int) (dm.widthPixels / configuration.density);
+        configuration.screenHeightDp = (int) (dm.heightPixels / configuration.density);
         configuration.smallestScreenWidthDp = Math.min(
                 configuration.screenWidthDp, configuration.screenHeightDp);
-        configuration.orientation = mDisplayMetrics.widthPixels
-                > mDisplayMetrics.heightPixels
+        configuration.orientation = dm.widthPixels > dm.heightPixels
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
         // AOSP Configuration 公开字段面随窗口配置计算（宿主同口径）。此前
@@ -192,7 +190,14 @@ public class Resources {
     }
 
     public int getColor(int id) {
-        return VmResources.getColor(this, id);
+        try {
+            int r = VmResources.getColor(this, id);
+            android.util.Log.i("NestVmResDbg", "getColor(0x" + Integer.toHexString(id) + ")=" + Integer.toHexString(r) + " res=" + this);
+            return r;
+        } catch (Throwable t) {
+            android.util.Log.i("NestVmResDbg", "getColor FAIL 0x" + Integer.toHexString(id) + " res=" + this, t);
+            throw t;
+        }
     }
 
     public int getInteger(int id) {

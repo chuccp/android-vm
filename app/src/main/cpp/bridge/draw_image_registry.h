@@ -18,6 +18,11 @@ uint32_t RegisterDrawImage(const std::shared_ptr<const std::vector<uint32_t>>& p
                            int32_t width, int32_t height);
 uint32_t RegisterDrawImageRaw(const uint32_t* pixels, int32_t width, int32_t height);
 DrawImagePayload LookupDrawImagePayload(uint32_t token);
+// Raw 位图 token 由对应的 draw 流模板持有：模板释放后 token 负载才可回收。
+void BindDrawImageTokenOwner(
+    uint32_t token, const std::shared_ptr<const std::vector<uint8_t>>& owner);
+// 在场景帧构建完成后调用，清理模板已释放的 raw 图像负载。
+void PruneExpiredDrawImages();
 void ResetDrawImageRegistryForTests();
 
 }  // namespace nestvm::bridge

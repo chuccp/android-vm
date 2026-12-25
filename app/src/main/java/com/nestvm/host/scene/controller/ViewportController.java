@@ -272,7 +272,9 @@ public final class ViewportController {
         if (dy != 0 && node.scrollRange[1] > 0) {
             changed |= dragAxis(offset, 1, node.scrollRange[1], dy, over, 1);
         }
-        if (changed) notifyViewportChanged();
+        if (changed) {
+            notifyViewportChanged();
+        }
         return changed;
     }
 
@@ -384,7 +386,9 @@ public final class ViewportController {
     }
 
     public void stopFling() {
-        if (flingNodeId != 0) finishFling();
+        if (flingNodeId != 0) {
+            finishFling();
+        }
         if (springActive) stopSpring();
     }
 

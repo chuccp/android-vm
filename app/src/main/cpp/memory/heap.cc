@@ -603,6 +603,8 @@ void Heap::ClearMarkBitsLocked() {
 }
 
 void Heap::SweepLocked() {
+  // 身份表由独立锁保护（ObjectIdentity 不再持全堆 mu_）；扫描回收期间独占。
+  runtime_lib::VmSharedMutexUniqueLock ident_lock(identity_mu_);
   // 顺序扫描每个 region 的对象起点位图（仅遍历已分配对象，不再扫全部 16B
   // 槽位），GC 标记位=保留（清标记），否则回收进空闲链。
   size_t next_count = 0;
@@ -889,7 +891,7 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
 
 uint32_t Heap::ObjectIdentity(const void* p) const {
   AssertNoGcLock("ObjectIdentity");
-  runtime_lib::VmSharedMutexUniqueLock lock(mu_);
+  runtime_lib::VmSharedMutexUniqueLock lock(identity_mu_);
   return ObjectIdentityLocked(p);
 }
 

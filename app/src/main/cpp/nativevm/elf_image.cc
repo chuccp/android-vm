@@ -87,6 +87,7 @@ struct ProgramHeader {
 
 struct SectionHeader {
   uint32_t type = 0;
+  uint64_t addr = 0;
   uint64_t offset = 0;
   uint64_t size = 0;
   uint32_t link = 0;
@@ -313,6 +314,7 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
                             static_cast<size_t>(i) * section_entry_size;
       SectionHeader header;
       std::memcpy(&header.type, data.data() + offset + 4, sizeof(header.type));
+      std::memcpy(&header.addr, data.data() + offset + 16, sizeof(header.addr));
       std::memcpy(&header.offset, data.data() + offset + 24,
                   sizeof(header.offset));
       std::memcpy(&header.size, data.data() + offset + 32, sizeof(header.size));
@@ -440,6 +442,7 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
                           symbol_count * symbol_entry_size, &symbols_offset);
     if (dynamic_table_valid) {
       SectionHeader strings;
+      strings.addr = strings_address;
       strings.offset = strings_offset;
       strings.size = strings_size;
       parsed.sections.push_back(strings);
@@ -447,6 +450,7 @@ ParsedElf ParseHeaders(const std::vector<uint8_t> &data, std::string *error) {
           static_cast<uint32_t>(parsed.sections.size() - 1);
       SectionHeader symbols;
       symbols.type = kShtDynsym;
+      symbols.addr = symbols_address;
       symbols.offset = symbols_offset;
       symbols.size = symbol_count * symbol_entry_size;
       symbols.link = strings_index;
@@ -686,6 +690,14 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
     }
   }
 
+#if defined(__ANDROID__)
+  if (guest_path.find("libnesec") != std::string::npos) {
+    uint64_t probe = 0;
+    address_space.Read(image->base() + 0xc65d0, &probe, 8);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                        "probe0 @map=0x%llx", (unsigned long long)probe);
+  }
+#endif
   std::vector<SymbolEntry> symbols;
   bool dynsym_found = false;
   size_t dynstr_offset = 0;
@@ -727,6 +739,11 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
           bytes, string_start + name_offset,
           static_cast<size_t>(string_section.offset + string_section.size));
     };
+    image->dynsym_addr_ = section.addr;
+    image->dynsym_size_ = section.size;
+    image->dynsym_entsize_ = section.entsize;
+    image->dynstr_addr_ = string_section.addr;
+    image->dynstr_size_ = string_section.size;
     image->symbols_.reserve(symbols.size());
     for (size_t i = 0; i < symbols.size(); ++i) {
       std::string name = resolve_symbol_name(symbols[i].name_offset);
@@ -1457,6 +1474,52 @@ GuestSymbol ElfImage::FindSymbol(const std::string &name) const {
   if (it == symbols_.end())
     return {};
   return it->second;
+}
+
+bool ElfImage::RefreshSymbolsFromMemory(GuestAddressSpace& address_space) {
+  if (dynsym_addr_ == 0 || dynsym_size_ == 0 || dynsym_entsize_ < 24 ||
+      dynstr_addr_ == 0 || dynstr_size_ == 0) {
+    return false;
+  }
+  std::vector<uint8_t> strtab(static_cast<size_t>(dynstr_size_));
+  if (!address_space.Read(load_bias_ + static_cast<uintptr_t>(dynstr_addr_),
+                          strtab.data(), strtab.size())) {
+    return false;
+  }
+  const size_t count = static_cast<size_t>(dynsym_size_ / dynsym_entsize_);
+  GuestSymbolMap refreshed;
+  refreshed.reserve(count);
+  std::vector<uint8_t> raw(static_cast<size_t>(dynsym_entsize_));
+  for (size_t i = 0; i < count; ++i) {
+    const uintptr_t entry = load_bias_ +
+        static_cast<uintptr_t>(dynsym_addr_ + i * dynsym_entsize_);
+    if (!address_space.Read(entry, raw.data(), raw.size())) continue;
+    SymbolEntry sym{};
+    std::memcpy(&sym.name_offset, raw.data(), sizeof(sym.name_offset));
+    std::memcpy(&sym.info, raw.data() + 4, sizeof(sym.info));
+    std::memcpy(&sym.section_index, raw.data() + 6, sizeof(sym.section_index));
+    std::memcpy(&sym.value, raw.data() + 8, sizeof(sym.value));
+    std::memcpy(&sym.size, raw.data() + 16, sizeof(sym.size));
+    if (sym.section_index == 0 || sym.value == 0 ||
+        sym.name_offset >= strtab.size()) {
+      continue;
+    }
+    size_t end = sym.name_offset;
+    while (end < strtab.size() && strtab[end] != '\0') ++end;
+    if (end == sym.name_offset) continue;
+    std::string name(reinterpret_cast<const char*>(strtab.data() + sym.name_offset),
+                     end - sym.name_offset);
+    GuestSymbol guest_symbol;
+    guest_symbol.module = GuestModuleId{generation_};
+    guest_symbol.address = load_bias_ + static_cast<uintptr_t>(sym.value);
+    guest_symbol.size = sym.size;
+    guest_symbol.name = name;
+    guest_symbol.is_ifunc = (sym.info & 0xFu) == kSttGnuIfunc;
+    refreshed.emplace(std::move(name), std::move(guest_symbol));
+  }
+  if (refreshed.empty()) return false;
+  symbols_ = std::move(refreshed);
+  return true;
 }
 
 } // namespace nestvm::nativevm

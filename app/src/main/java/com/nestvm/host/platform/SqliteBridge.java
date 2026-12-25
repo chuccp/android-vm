@@ -21,7 +21,6 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -144,20 +143,13 @@ public final class SqliteBridge {
             for (;;) {
                 Job job;
                 try {
-                    job = queue.poll(60, TimeUnit.SECONDS);
+                    // 不做空闲超时回收：guest SQLiteDatabase 对象可能长期持有连接
+                    // （任意长间隔后再查询/事务），AOSP 只在 close() 时释放连接。
+                    // 此前 60s poll 超时会静默关闭仍在 guest 侧打开状态的对象，
+                    // 之后该 Db 的任何操作都报 "SQLiteDatabase is closed"。
+                    job = queue.take();
                 } catch (InterruptedException e) {
                     break;
-                }
-                if (job == null) {
-                    synchronized (LANES_LOCK) {
-                        if (queue.isEmpty()) {
-                            if (ownerDbId >= 0) DB_LANES.remove(ownerDbId, this);
-                            else LANES.remove(laneId, this);
-                            closeAll();
-                            return;
-                        }
-                        continue;
-                    }
                 }
                 if (job.op == OP_LANE_SHUTDOWN) {
                     closeAll();
@@ -167,15 +159,20 @@ public final class SqliteBridge {
                 try {
                     response = handle(job.dbId, job.op, job.payload);
                 } catch (Throwable t) {
-                    Log.w(TAG, "op " + job.op + " failed: " + t);
+                    Log.w(TAG, "op " + job.op + " db=" + job.dbId + " failed: " + t);
                     response = error(t);
                 }
-                if (job.op == OP_CLOSE) {
-                    synchronized (LANES_LOCK) {
-                        if (ownerDbId >= 0) DB_LANES.remove(ownerDbId, this);
-                    }
-                }
                 NativeBridge.nativeSqliteComplete(job.id, response);
+                if (job.op == OP_CLOSE && ownerDbId >= 0) {
+                    // 专属 db lane：guest 已 close 该 SQLiteDatabase，送完回执后
+                    // 注销映射并结束线程，避免空转线程泄漏。
+                    synchronized (LANES_LOCK) {
+                        DB_LANES.remove(ownerDbId, this);
+                        LANES.remove(ownerDbId, this);
+                    }
+                    closeAll();
+                    return;
+                }
             }
             closeAll();
         }

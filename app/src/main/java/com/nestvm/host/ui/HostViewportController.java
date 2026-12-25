@@ -76,22 +76,36 @@ final class HostViewportController {
     }
 
     void startWhenReady(ApkEntry entry, String apkPath, String label) {
-        waitForStableViewport(entry, apkPath, label, 0, -1, -1);
+        waitForStableViewport(entry, apkPath, label, 0, -1, -1, 0);
     }
 
     private void waitForStableViewport(ApkEntry entry, String apkPath, String label,
-                                       int attempt, int lastWidth, int lastHeight) {
+                                       int attempt, int lastWidth, int lastHeight,
+                                       int stableCount) {
         viewport.post(() -> {
             int width = viewport.getWidth();
             int height = viewport.getHeight();
-            if (width > 0 && height > 0 && width == lastWidth && height == lastHeight) {
+            // setRequestedOrientation 是异步的：系统旋转/全屏 inset 变化可能晚于
+            // 首次布局。必须等到视口方向真的切到目标朝向，并连续稳定若干帧，
+            // 否则 guest 会话会按旧朝向（如竖屏 480x1067）建窗，宿主转横屏后
+            // 整页被黑边信箱化且 guest Configuration.orientation 仍是竖屏。
+            boolean orientationReady = landscape
+                    ? (width > height) : (height >= width);
+            boolean stable = width > 0 && height > 0 && width == lastWidth
+                    && height == lastHeight && orientationReady;
+            int nextStable = stable ? stableCount + 1 : 0;
+            if (nextStable >= 3) {
+                Log.i(TAG, "viewport ready " + width + "x" + height
+                        + " landscape=" + landscape + " attempt=" + attempt);
                 startAtViewport(entry, apkPath, label, width, height);
                 return;
             }
-            if (attempt < 30) {
+            if (attempt < 60) {
                 viewport.postDelayed(() -> waitForStableViewport(
-                        entry, apkPath, label, attempt + 1, width, height), 16);
+                        entry, apkPath, label, attempt + 1, width, height, nextStable), 32);
             } else if (width > 0 && height > 0) {
+                Log.w(TAG, "viewport settle timeout " + width + "x" + height
+                        + " landscape=" + landscape);
                 startAtViewport(entry, apkPath, label, width, height);
             } else {
                 surfaceHost.setWindowSize(720, 1600);

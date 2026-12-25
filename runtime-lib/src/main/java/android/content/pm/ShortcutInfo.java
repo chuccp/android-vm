@@ -1,86 +1,192 @@
 package android.content.pm;
 
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.LocusId;
+import android.graphics.drawable.Icon;
+import android.os.PersistableBundle;
+
+import java.util.HashSet;
+import java.util.Set;
+
+/**
+ * Guest-side ShortcutInfo model (AOSP public surface subset).
+ * The constants must match android.content.pm.ShortcutManager.
+ */
 public class ShortcutInfo {
-    public String getId() { return null; }
-    public CharSequence getShortLabel() { return null; }
-    public CharSequence getLongLabel() { return null; }
+    public static final int DISABLED_REASON_NOT_DISABLED = 0;
+    public static final int DISABLED_REASON_BY_USER_SELECT = 1;
+    public static final int DISABLED_REASON_APP_DISABLED = 2;
+    public static final int DISABLED_REASON_BACKUP_NOT_SUPPORTED = 3;
+    public static final int DISABLED_REASON_VERSION_LOWER = 4;
+    public static final int DISABLED_REASON_POLICY_CHANGE = 5;
+    public static final int DISABLED_REASON_OTHER = 6;
+
+    String mId;
+    String mPackageName;
+    CharSequence mShortLabel;
+    CharSequence mLongLabel;
+    CharSequence mDisabledMessage;
+    ComponentName mActivity;
+    Intent mIntent;
+    Intent[] mIntents;
+    Icon mIcon = null;
+    Set<String> mCategories = null;
+    PersistableBundle mExtras = null;
+    int mRank = 0;
+    boolean mEnabled = true;
+    boolean mLongLived = false;
+    int mDisabledReason = DISABLED_REASON_NOT_DISABLED;
+    int mStartingTheme = 0;
+    LocusId mLocusId;
+
+    public ShortcutInfo() {
+    }
+
+    private ShortcutInfo(Builder b) {
+        mId = b.mId;
+        mPackageName = b.mPackageName;
+        mShortLabel = b.mShortLabel;
+        mLongLabel = b.mLongLabel;
+        mDisabledMessage = b.mDisabledMessage;
+        mActivity = b.mActivity;
+        mIntent = b.mIntent;
+        mIntents = b.mIntents;
+        mIcon = b.mIcon;
+        mCategories = b.mCategories == null ? null : new HashSet<String>(b.mCategories);
+        mExtras = b.mExtras;
+        mRank = b.mRank;
+        mEnabled = b.mEnabled;
+        mLongLived = b.mLongLived;
+        mStartingTheme = b.mStartingTheme;
+        mLocusId = b.mLocusId;
+    }
+
+    public String getId() { return mId; }
+    public String getPackage() { return mPackageName; }
+    public CharSequence getShortLabel() { return mShortLabel; }
+    public CharSequence getLongLabel() { return mLongLabel; }
+    public CharSequence getDisabledMessage() { return mDisabledMessage; }
+    public int getDisabledReason() { return mDisabledReason; }
+    public ComponentName getActivity() { return mActivity; }
+    public Intent getIntent() { return mIntent; }
+    public Intent[] getIntents() { return mIntents; }
+    public Icon getIcon() { return mIcon; }
+    public Set<String> getCategories() { return mCategories; }
+    public PersistableBundle getExtras() { return mExtras; }
+    public int getRank() { return mRank; }
+    public boolean isEnabled() { return mEnabled; }
+    public boolean isLongLived() { return mLongLived; }
+    public int getStartingTheme() { return mStartingTheme; }
+    public LocusId getLocusId() { return mLocusId; }
+    public boolean hasKeyFieldsOnly() { return false; }
 
     public static class Builder {
+        private final String mId;
+        private final String mPackageName;
+        private CharSequence mShortLabel;
+        private CharSequence mLongLabel;
+        private CharSequence mDisabledMessage;
+        private ComponentName mActivity;
+        private Intent mIntent;
+        private Intent[] mIntents;
+        private Icon mIcon;
+        private Set<String> mCategories;
+        private PersistableBundle mExtras;
+        private int mRank;
+        private boolean mEnabled = true;
+        private boolean mLongLived;
+        private int mStartingTheme;
+        private LocusId mLocusId;
 
-
-        public Builder(android.content.Context a0, java.lang.String a1) {
+        public Builder(android.content.Context context, String id) {
+            mId = id;
+            mPackageName = context == null ? null : context.getPackageName();
         }
 
-        public android.content.pm.ShortcutInfo.Builder setLocusId(android.content.LocusId a0) {
-            return null;
+        public Builder setLocusId(LocusId locusId) {
+            mLocusId = locusId;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setActivity(android.content.ComponentName a0) {
-            return null;
+        public Builder setActivity(ComponentName activity) {
+            mActivity = activity;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setIcon(android.graphics.drawable.Icon a0) {
-            return null;
+        public Builder setIcon(Icon icon) {
+            mIcon = icon;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setStartingTheme(int a0) {
-            return null;
+        public Builder setStartingTheme(int theme) {
+            mStartingTheme = theme;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setShortLabel(java.lang.CharSequence a0) {
-            return null;
+        public Builder setShortLabel(CharSequence shortLabel) {
+            mShortLabel = shortLabel;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setLongLabel(java.lang.CharSequence a0) {
-            return null;
+        public Builder setLongLabel(CharSequence longLabel) {
+            mLongLabel = longLabel;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setDisabledMessage(java.lang.CharSequence a0) {
-            return null;
+        public Builder setDisabledMessage(CharSequence disabledMessage) {
+            mDisabledMessage = disabledMessage;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setCategories(java.util.Set<java.lang.String> a0) {
-            return null;
+        public Builder setCategories(Set<String> categories) {
+            mCategories = categories == null ? null : new HashSet<String>(categories);
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setIntent(android.content.Intent a0) {
-            return null;
+        public Builder setIntent(Intent intent) {
+            mIntent = intent;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setIntents(android.content.Intent[] a0) {
-            return null;
+        public Builder setIntents(Intent[] intents) {
+            mIntents = intents;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setPerson(android.app.Person a0) {
-            return null;
+        public Builder setPerson(android.app.Person person) {
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setPersons(android.app.Person[] a0) {
-            return null;
+        public Builder setPersons(android.app.Person[] persons) {
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setLongLived(boolean a0) {
-            return null;
+        public Builder setLongLived(boolean longLived) {
+            mLongLived = longLived;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setRank(int a0) {
-            return null;
+        public Builder setRank(int rank) {
+            mRank = rank;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setExtras(android.os.PersistableBundle a0) {
-            return null;
+        public Builder setExtras(PersistableBundle extras) {
+            mExtras = extras;
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder addCapabilityBinding(android.content.pm.Capability a0, android.content.pm.CapabilityParams a1) {
-            return null;
+        public Builder addCapabilityBinding(Capability capability, CapabilityParams params) {
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo.Builder setExcludedFromSurfaces(int a0) {
-            return null;
+        public Builder setExcludedFromSurfaces(int surfaces) {
+            return this;
         }
 
-        public android.content.pm.ShortcutInfo build() {
-            return null;
+        public ShortcutInfo build() {
+            return new ShortcutInfo(this);
         }
     }
 }

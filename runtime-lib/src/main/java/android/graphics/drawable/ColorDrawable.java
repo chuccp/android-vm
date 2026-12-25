@@ -47,6 +47,19 @@ public class ColorDrawable extends Drawable {
 
     @Override
     public ConstantState getConstantState() {
-        return null;
+        return new ColorState(mColor);
+    }
+
+    private static final class ColorState extends ConstantState {
+        private final int mColor;
+
+        ColorState(int color) {
+            mColor = color;
+        }
+
+        @Override
+        public Drawable newDrawable() {
+            return new ColorDrawable(mColor);
+        }
     }
 }

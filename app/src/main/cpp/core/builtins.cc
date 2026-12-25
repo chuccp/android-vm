@@ -639,6 +639,7 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/io/VmFile;", "mkdir", {"Ljava/lang/String;", "Z"}, "Z", FileNativeMkdir},
       {"Ljava/io/VmFile;", "create", {"Ljava/lang/String;"}, "Z", FileNativeCreate},
       {"Ljava/io/VmFile;", "delete", {"Ljava/lang/String;"}, "Z", FileNativeDelete},
+      {"Ljava/io/VmFile;", "deleteOnExit", {"Ljava/lang/String;"}, "V", FileNativeDeleteOnExit},
       {"Ljava/io/VmFile;", "rename", {"Ljava/lang/String;", "Ljava/lang/String;"}, "Z",
        FileNativeRename},
       {"Ljava/io/VmFile;", "list", {"Ljava/lang/String;"}, "[Ljava/lang/String;",
@@ -700,6 +701,8 @@ void BindWellKnownNatives(VClass* klass) {
        {"[I", "I", "I", "I", "I", "I", "I"}, "V", BitmapNativeReadPixels},
       {"Landroid/graphics/Bitmap;", "nativeWritePixels",
        {"[I", "I", "I", "I", "I", "I", "I"}, "V", BitmapNativeWritePixels},
+      {"Landroid/graphics/Bitmap;", "nativeCopyPixelsFromBuffer",
+       {"Ljava/nio/ByteBuffer;", "I"}, "V", BitmapNativeCopyPixelsFromBuffer},
       {"Ljava/io/VmFileIO;", "fileOutputStreamInitIDs", {}, "V", NoopClinit},
       {"Ljava/io/VmFileIO;", "fileOutputStreamOpen0",
        {"Ljava/io/FileOutputStream;", "Ljava/lang/String;", "Z"}, "V",
@@ -780,6 +783,62 @@ void BindWellKnownNatives(VClass* klass) {
        ForwardInstanceIntrinsic<NetIsReachable0V6>},
       {"Ljava/net/VmDatagramPacket;", "init", {}, "V", NoopClinit},
       {"Ljava/net/VmPlainDatagramSocketImpl;", "init", {}, "V", NoopClinit},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "bind0",
+       {"Ljava/net/PlainDatagramSocketImpl;", "I", "Ljava/net/InetAddress;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramBind0>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "send0",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/DatagramPacket;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramSend0>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "peek",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/InetAddress;"}, "I",
+       ForwardInstanceIntrinsic<NetDatagramPeek>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "peekData",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/DatagramPacket;"}, "I",
+       ForwardInstanceIntrinsic<NetDatagramPeekData>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "receive0",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/DatagramPacket;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramReceive0>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "setTimeToLive",
+       {"Ljava/net/PlainDatagramSocketImpl;", "I"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramSetTimeToLive>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "getTimeToLive",
+       {"Ljava/net/PlainDatagramSocketImpl;"}, "I",
+       ForwardInstanceIntrinsic<NetDatagramGetTimeToLive>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "setTTL",
+       {"Ljava/net/PlainDatagramSocketImpl;", "B"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramSetTTL>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "getTTL",
+       {"Ljava/net/PlainDatagramSocketImpl;"}, "B",
+       ForwardInstanceIntrinsic<NetDatagramGetTTL>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "join",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/InetAddress;",
+        "Ljava/net/NetworkInterface;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramJoin>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "leave",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/InetAddress;",
+        "Ljava/net/NetworkInterface;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramLeave>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "datagramSocketCreate",
+       {"Ljava/net/PlainDatagramSocketImpl;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramSocketCreate>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "datagramSocketClose",
+       {"Ljava/net/PlainDatagramSocketImpl;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramSocketClose>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "socketSetOption0",
+       {"Ljava/net/PlainDatagramSocketImpl;", "I", "Ljava/lang/Object;"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramSetOption0>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "socketGetOption",
+       {"Ljava/net/PlainDatagramSocketImpl;", "I"}, "Ljava/lang/Object;",
+       ForwardInstanceIntrinsic<NetDatagramGetOption>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "connect0",
+       {"Ljava/net/PlainDatagramSocketImpl;", "Ljava/net/InetAddress;", "I"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramConnect0>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "disconnect0",
+       {"Ljava/net/PlainDatagramSocketImpl;", "I"}, "V",
+       ForwardInstanceIntrinsic<NetDatagramDisconnect0>},
+      {"Ljava/net/VmPlainDatagramSocketImpl;", "dataAvailable",
+       {"Ljava/net/PlainDatagramSocketImpl;"}, "I",
+       ForwardInstanceIntrinsic<NetDatagramDataAvailable>},
       {"Ljava/net/VmAbstractPlainDatagramSocketImpl;", "isReusePortAvailable0", {}, "Z",
        NetIsReusePortAvailable0},
       {"Ljava/net/VmInetAddress;", "init", {}, "V", NoopClinit},
@@ -1304,7 +1363,7 @@ void RegisterBuiltins(ClassLinker* linker) {
     msg.declaring = throwable;
     msg.name = "detailMessage";
     msg.type_descriptor = "Ljava/lang/String;";
-    msg.access_flags = kAccProtected;
+    msg.access_flags = kAccPrivate;
     msg.offset = 0;
     msg.is_static = false;
     throwable->instance_fields.push_back(std::move(msg));
@@ -1312,7 +1371,7 @@ void RegisterBuiltins(ClassLinker* linker) {
     cause.declaring = throwable;
     cause.name = "cause";
     cause.type_descriptor = "Ljava/lang/Throwable;";
-    cause.access_flags = kAccProtected;
+    cause.access_flags = kAccPrivate;
     cause.offset = 8;
     cause.is_static = false;
     throwable->instance_fields.push_back(std::move(cause));
@@ -2137,8 +2196,17 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddMethodSkeleton(member, "getDeclaringClass", {}, "Ljava/lang/Class;", pub | kAccAbstract);
       AddMethodSkeleton(member, "getName", {}, "Ljava/lang/String;", pub | kAccAbstract);
       AddMethodSkeleton(member, "getModifiers", {}, "I", pub | kAccAbstract);
+      // Android java.lang.reflect.Member 契约含 isSynthetic()（API 24 / Java 8）；
+      // Kotlin 反射枚举成员时走接口调用，缺失会 NoSuchMethodError 打断 Moshi 适配器。
+      AddMethodSkeleton(member, "isSynthetic", {}, "Z", pub | kAccAbstract);
     }
     VClass* ao = reg(MakeClass(linker, &all, "Ljava/lang/reflect/AccessibleObject;", object, 0, pub));
+    if (ao != nullptr) {
+      // OpenJDK/Android 契约：AccessibleObject implements AnnotatedElement，
+      // Field/Method/Constructor 继承它后可作为 AnnotatedElement 传入 Kotlin 反射。
+      linker->AddPendingBuiltinInterface("Ljava/lang/reflect/AccessibleObject;",
+                                         "Ljava/lang/reflect/AnnotatedElement;");
+    }
     if (ao != nullptr) {
       AddIntrinsicMethod(ao, "setAccessible", {"Z"}, "V", pub, AOASetAccessible);
       AddIntrinsicMethod(ao, "isAccessible", {}, "Z", pub, AOAIsAccessible);
@@ -2207,6 +2275,9 @@ void RegisterBuiltins(ClassLinker* linker) {
                          "[Ljava/lang/reflect/Type;", pub, MethodGetGenericExceptionTypes);
       AddIntrinsicMethod(jl_method, "getGenericReturnType", {}, "Ljava/lang/reflect/Type;", pub,
                          MethodGetGenericReturnType);
+      AddIntrinsicMethod(jl_method, "getTypeParameters", {},
+                         "[Ljava/lang/reflect/TypeVariable;", pub,
+                         MethodGetTypeParameters);
       AddIntrinsicMethod(jl_method, "invoke",
                          {"Ljava/lang/Object;", "[Ljava/lang/Object;"},
                          "Ljava/lang/Object;", pub, MethodInvoke);
@@ -2238,6 +2309,9 @@ void RegisterBuiltins(ClassLinker* linker) {
                          "[Ljava/lang/reflect/Type;", pub, MethodGetGenericParameterTypes);
       AddIntrinsicMethod(jl_ctor, "getGenericExceptionTypes", {},
                          "[Ljava/lang/reflect/Type;", pub, MethodGetGenericExceptionTypes);
+      AddIntrinsicMethod(jl_ctor, "getTypeParameters", {},
+                         "[Ljava/lang/reflect/TypeVariable;", pub,
+                         MethodGetTypeParameters);
       AddIntrinsicMethod(jl_ctor, "newInstance", {"[Ljava/lang/Object;"},
                          "Ljava/lang/Object;", pub, CtorNewInstance);
       AddIntrinsicMethod(jl_ctor, "getAnnotation", {"Ljava/lang/Class;"},
@@ -2347,6 +2421,10 @@ void RegisterBuiltins(ClassLinker* linker) {
                          ClsGetSuperclass);
       AddIntrinsicMethod(class_class, "getInterfaces", {}, "[Ljava/lang/Class;", pub,
                          ClsGetInterfaces);
+      AddIntrinsicMethod(class_class, "getDeclaredClasses", {}, "[Ljava/lang/Class;", pub,
+                         ClsGetDeclaredClasses);
+      AddIntrinsicMethod(class_class, "getClasses", {}, "[Ljava/lang/Class;", pub,
+                         ClsGetClasses);
       AddIntrinsicMethod(class_class, "isAssignableFrom", {"Ljava/lang/Class;"}, "Z", pub,
                          ClsIsAssignableFrom);
       AddIntrinsicMethod(class_class, "isInstance", {"Ljava/lang/Object;"}, "Z", pub,
@@ -3050,38 +3128,80 @@ void RegisterBuiltins(ClassLinker* linker) {
 }
 
 // ---- <clinit> 失败 erroneous 语义（docs 03 章 12）----
-// 失败类登记（VClass* 为键，只增不清）：后续 active use 经
-// EnsureClassInitialized/EnsureInitialized 短路抛 NoClassDefFoundError，
-// 不再重跑 <clinit>（重跑 = 静态字面量解密清单原地打转的机制来源）。
+// 失败类登记以「会话 generation + VClass*」为键（只增不清）：后续 active use
+// 经 EnsureClassInitialized 短路抛 NoClassDefFoundError，不再重跑 <clinit>。
+// 不能只用 VClass*：宿主多会话复用堆/类元数据地址，且 JNI 回调期
+// scope::CurrentVMState() 可能为空，旧会话的地址会误伤新会话的同地址类
+// （实测 NEDialog 被误判 erroneous）。
 namespace {
-struct FailedClinitSessionState {
-  std::vector<const VClass*> table;
+struct FailedClinitEntry {
+  uint64_t generation = 0;
+  const VClass* klass = nullptr;
 };
-std::vector<const VClass*>& FailedClinitTable() {
-  return SessionData<FailedClinitSessionState>().table;
-}
+std::mutex g_failed_clinit_mu;
+std::vector<FailedClinitEntry> g_failed_clinit;
 }  // namespace
 
-void NoteClinitFailure(VClass* klass) {
+void NoteClinitFailure(VMState* state, VClass* klass) {
   if (klass == nullptr) return;
-  std::vector<const VClass*>& table = FailedClinitTable();
-  for (const VClass* k : table) {
-    if (k == klass) return;
+  const uint64_t generation = state != nullptr ? state->session_generation : 0;
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmClinitPush",
+                      "note failure %s ptr=%p gen=%llu", klass->descriptor.c_str(),
+                      static_cast<void*>(klass), static_cast<unsigned long long>(generation));
+#endif
+  std::lock_guard<std::mutex> lock(g_failed_clinit_mu);
+  for (const auto& e : g_failed_clinit) {
+    if (e.generation == generation && e.klass == klass) return;
   }
-  table.push_back(klass);
+  g_failed_clinit.push_back({generation, klass});
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmClinitPush",
+                      "push %s ptr=%p gen=%llu size=%zu", klass->descriptor.c_str(),
+                      static_cast<void*>(klass), static_cast<unsigned long long>(generation),
+                      g_failed_clinit.size());
+#endif
 }
 
-bool IsClinitFailed(const VClass* klass) {
+bool IsClinitFailed(const VMState* state, const VClass* klass) {
   if (klass == nullptr) return false;
-  for (const VClass* k : FailedClinitTable()) {
-    if (k == klass) return true;
+  const uint64_t generation = state != nullptr ? state->session_generation : 0;
+  std::lock_guard<std::mutex> lock(g_failed_clinit_mu);
+  for (const auto& e : g_failed_clinit) {
+    if (e.generation == generation && e.klass == klass) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
+                          "failed-hit %s gen=%llu size=%zu entry_gen=%llu entry_ptr=%p",
+                          klass->descriptor.c_str(), static_cast<unsigned long long>(generation),
+                          g_failed_clinit.size(), static_cast<unsigned long long>(e.generation),
+                          static_cast<const void*>(e.klass));
+#endif
+      return true;
+    }
   }
+#if defined(__ANDROID__)
+  if (!g_failed_clinit.empty()) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
+                        "failed-miss %s gen=%llu size=%zu", klass->descriptor.c_str(),
+                        static_cast<unsigned long long>(generation), g_failed_clinit.size());
+  }
+#endif
   return false;
 }
 
-// 跨会话清理：FailedClinitTable 以 VClass* 为键且只增不清；下一会话的新
-// VClass（栈/堆地址可能复用）若撞上旧地址会被误判为 erroneous。
-void ResetFailedClinitTable() { FailedClinitTable().clear(); }
-
+// 跨会话清理：按当前会话 generation 移除；无当前会话时清空（宿主单测）。
+void ResetFailedClinitTable() {
+  const VMState* current = scope::CurrentVMState();
+  const uint64_t generation = current != nullptr ? current->session_generation : 0;
+  std::lock_guard<std::mutex> lock(g_failed_clinit_mu);
+  if (current == nullptr) {
+    g_failed_clinit.clear();
+    return;
+  }
+  g_failed_clinit.erase(
+      std::remove_if(g_failed_clinit.begin(), g_failed_clinit.end(),
+                     [&](const FailedClinitEntry& e) { return e.generation == generation; }),
+      g_failed_clinit.end());
+}
 
 }  // namespace nestvm::runtime

@@ -130,6 +130,7 @@ public final class ContactsContract {
         }
 
         public static final class Phone implements DataColumnsWithJoins {
+            public static final Uri CONTENT_URI = Uri.withAppendedPath(Data.CONTENT_URI, "phones");
             public static final String CONTENT_ITEM_TYPE = "vnd.android.cursor.item/phone_v2";
             public static final String NUMBER = "data1";
             public static final String TYPE = "data2";

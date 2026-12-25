@@ -117,7 +117,8 @@ void AddStaticField(VClass* klass, const char* name, const char* type) {
   f.declaring = klass;
   f.name = name;
   f.type_descriptor = type;
-  f.access_flags = kPriv | kStatic;
+  // 网络类内建常量在 AOSP 中为 public static，支持反射读取。
+  f.access_flags = 0x1 | kStatic;
   f.offset = static_cast<uint32_t>(klass->static_fields.size());
   f.is_static = true;
   klass->static_fields.push_back(std::move(f));
@@ -358,22 +359,38 @@ Value CMIsDefaultNetworkActive(VMState& state, VObject*, const Value*, size_t, b
   return r;
 }
 
+bool IsNetworkCallbackInstance(VObject* obj) {
+  if (obj == nullptr) return false;
+  for (VClass* k = obj->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/net/ConnectivityManager$NetworkCallback;") return true;
+  }
+  return false;
+}
+
 Value CMRegisterCallback(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
   *ok = true;
   // 启动窗口期无网络：只注册不回调（AOSP 无默认网络时不会 onAvailable）。
   if (BootNetworkOffline()) return Value{};
   // (NetworkRequest, NetworkCallback[, Handler]) / (NetworkCallback)
+  // 按类继承链识别回调：应用子类名通常被混淆，不能靠自身类名匹配；
+  // 3 参重载最后一个参数是 Handler，不能误当回调调用。
   VObject* callback = nullptr;
   for (size_t i = 0; i < n; i++) {
     VObject* candidate = static_cast<VObject*>(args[i].ref);
-    if (candidate != nullptr && candidate->klass != nullptr &&
-        candidate->klass->descriptor.find("NetworkCallback") != std::string::npos) {
+    if (IsNetworkCallbackInstance(candidate)) {
       callback = candidate;
       break;
     }
   }
-  if (callback == nullptr && n > 0) callback = static_cast<VObject*>(args[n - 1].ref);
-  NotifyAvailable(state, callback);
+  if (callback == nullptr && n >= 2) {
+    VObject* candidate = static_cast<VObject*>(args[1].ref);
+    if (IsNetworkCallbackInstance(candidate)) callback = candidate;
+  }
+  if (callback == nullptr && n == 1) {
+    VObject* candidate = static_cast<VObject*>(args[0].ref);
+    if (IsNetworkCallbackInstance(candidate)) callback = candidate;
+  }
+  if (callback != nullptr) NotifyAvailable(state, callback);
   return Value{};
 }
 

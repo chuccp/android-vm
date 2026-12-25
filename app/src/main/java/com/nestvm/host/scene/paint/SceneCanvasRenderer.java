@@ -1,7 +1,6 @@
 package com.nestvm.host.scene.paint;
 
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -16,12 +15,14 @@ import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import android.text.style.AbsoluteSizeSpan;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StrikethroughSpan;
 import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
+import android.text.style.UnderlineSpan;
 
 import com.nestvm.host.scene.ApkDrawableLoader;
 import com.nestvm.host.scene.diagnostics.SceneDiagnostics;
@@ -862,6 +863,8 @@ public final class SceneCanvasRenderer {
                     : type == 4 ? new RelativeSizeSpan(value / 1000f)
                     : type == 5 ? new StrikethroughSpan()
                     : type == 6 && value != 0 ? new TypefaceSpan("monospace")
+                    : type == 7 && value > 0 ? new AbsoluteSizeSpan(value)
+                    : type == 8 ? new UnderlineSpan()
                     : null;
             if (span != null && end > start) {
                 styled.setSpan(span, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -908,7 +911,7 @@ public final class SceneCanvasRenderer {
                 : resourceCacheKey(res.resourceId, res.generation);
         Bitmap bitmap = bitmapCache.get(key);
         if (bitmap != null && !bitmap.isRecycled()) return bitmap;
-        bitmap = decodeBitmap(res);
+        bitmap = SceneBitmapCodec.decode(res);
         if (bitmap != null) {
             bitmapCache.put(key, bitmap);
             trimBitmapCache();
@@ -1021,37 +1024,6 @@ public final class SceneCanvasRenderer {
             if (bitmap != null && !bitmap.isRecycled()) bytes -= bitmap.getByteCount();
             iterator.remove();
         }
-    }
-
-    static Bitmap decodeBitmap(SceneResource resource) {
-        if (resource == null || !resource.hasBytes()) return null;
-        final byte[] bytes = resource.bytes;
-        final int offset = resource.bytesOffset;
-        final int length = resource.bytesLength;
-        if (resource.kind == 3) {
-            return BitmapFactory.decodeByteArray(bytes, offset, length);
-        }
-        if (resource.kind != 2 || length < 8) return null;
-        ByteBuffer in = ByteBuffer.wrap(bytes, offset, length).slice()
-                .order(ByteOrder.LITTLE_ENDIAN);
-        int width = in.getInt();
-        int height = in.getInt();
-        if (width <= 0 || height <= 0
-                || (long) width * height > 16_777_216L) {
-            return null;
-        }
-        long count = (long) width * height;
-        if (in.remaining() < count * 4L) return null;
-        Bitmap bitmap = Bitmap.createBitmap(
-                width, height, Bitmap.Config.ARGB_8888);
-        // 原始像素在传输层是按 ARGB int 小端逐像素编码，内存字节序与
-        // Android ARGB_8888 原生 RGBA 布局一致；直接拷入 Bitmap，避免
-        // 在主线程分配 width*height 的 int[] 触发 GC 风暴。
-        java.nio.ByteBuffer pixels = java.nio.ByteBuffer.wrap(
-                bytes, offset + 8, (int) (count * 4L))
-                .order(ByteOrder.LITTLE_ENDIAN);
-        bitmap.copyPixelsFromBuffer(pixels);
-        return bitmap;
     }
 
     private static final class TextLayoutCacheEntry {

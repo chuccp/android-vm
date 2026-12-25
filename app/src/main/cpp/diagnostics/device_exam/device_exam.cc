@@ -3729,6 +3729,22 @@ void Complete(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker* lin
          reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_data_dir)));
   SetRef(ctx->application_info, 32,
          reinterpret_cast<ObjHeader*>(AllocStr(linker, virtual_lib_dir)));
+  auto set_app_info_str = [&](const char* field_name, const std::string& value) {
+    if (value.empty()) return;
+    for (VClass* c = ctx->application_info->klass; c != nullptr; c = c->super_class) {
+      for (const auto& f : c->instance_fields) {
+        if (f.name == field_name) {
+          SetRef(ctx->application_info, f.offset,
+                 reinterpret_cast<ObjHeader*>(AllocStr(linker, value)));
+          return;
+        }
+      }
+    }
+  };
+  // @hide 但真实框架存在的 ABI/库路径字段（Tinker/SoLoader 反射读取）：
+  // 字段本身由 runtime-lib ApplicationInfo 提供并在 Complete 收尾时补入本类。
+  set_app_info_str("primaryCpuAbi", "arm64-v8a");
+  set_app_info_str("nativeLibraryRootDir", virtual_lib_dir);
   {
     // targetSdkVersion = manifest 真实 targetSdk（虚拟身份如实投影）
     uint64_t tslot = static_cast<uint64_t>(static_cast<uint32_t>(target_sdk));
@@ -4313,10 +4329,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           const auto diag_frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now() - diag_frame_t0)
                                          .count();
-          if (choreographer_pending) {
-            const auto extend = tick_now + std::chrono::milliseconds(32);
-            if (fast_poll_until < extend) fast_poll_until = extend;
-          }
+          // Choreographer callbacks keep the frame loop ticking at 16ms
+          // (animation scheduling), but they must not force full traversal /
+          // snapshot for frames that did not actually invalidate the tree.
+          // Only real input, dirty flags or visual patch changes extend
+          // fast_poll_until.
           nestvm::bridge::AdvanceGuestFlings(&s, std::max<int64_t>(1, tick_elapsed));
           uint32_t object_click = 0;
           uint32_t adapter_object = 0;
@@ -4727,7 +4744,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               if (content != nullptr) {
                 nestvm::runtime::SetDialogHostView(content, run->width, run->height);
                 last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
-                std::vector<uint8_t> full = run->ui->last_view_tree();
+                nestvm::framework::DumpGuestViewTreeForDiag(content, "activity-resume", 120);
+                // Activity 切换后必须把新窗口树重新导出给宿主：仅把
+                // last_snap 换成新树而不导出，会让下一帧 diff 恒为空，
+                // 宿主停留在上一 Activity 的残留画面/黑屏。
+                bool exported = nestvm::framework::ExportViewTreeFromSnapshot(
+                    &s, content, run->width, run->height, run->ui, last_snap);
+                std::vector<uint8_t> full = exported ? run->ui->last_view_tree()
+                                                     : std::vector<uint8_t>();
                 if (!full.empty()) {
                   session_presented++;
                   if (auto process = nestvm::session::CurrentAppProcess()) {

@@ -22,6 +22,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <android/log.h>
 
 namespace nestvm::runtime {
 using namespace object_access;
@@ -94,6 +95,65 @@ Value ProxyDispatchImpl(size_t slot, VMState &state, VObject *self,
     state.ThrowNew("Ljava/lang/InternalError;", "proxy dispatch target lost");
     *ok = false;
     return Value{};
+  }
+  if (target->declaring != nullptr &&
+      target->declaring->descriptor.find("RCTDeviceEventEmitter") !=
+          std::string::npos) {
+    std::string ev;
+    if (n > 0 && args[0].ref != nullptr && args[0].ref->klass != nullptr &&
+        args[0].ref->klass->descriptor == "Ljava/lang/String;") {
+      ev = reinterpret_cast<const VString*>(args[0].ref)->ToModifiedUtf8();
+      if (ev.size() > 80) ev.resize(80);
+    }
+    std::string a1 = "null";
+    if (n > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr) {
+      a1 = args[1].ref->klass->descriptor;
+      if (a1 == "[B") {
+        const VArray* ba = reinterpret_cast<const VArray*>(args[1].ref);
+        int32_t len = ba->length;
+        a1 += " len=" + std::to_string(len) + " runs=";
+        std::string cur;
+        for (int32_t i = 0; i < len && i < 500; ++i) {
+          uint8_t ch = ba->element(i)[0];
+          if (ch >= 0x20 && ch < 0x7f) {
+            cur.push_back(static_cast<char>(ch));
+          } else {
+            if (cur.size() >= 4) { a1 += cur; a1 += "|"; }
+            cur.clear();
+          }
+        }
+        if (cur.size() >= 4) { a1 += cur; a1 += "|"; }
+        if (a1.size() > 320) a1.resize(320);
+        if (len <= 400) {
+          static const char* kHex = "0123456789abcdef";
+          std::string hx = " hex=";
+          for (int32_t i = 0; i < len; ++i) {
+            uint8_t b = ba->element(i)[0];
+            hx.push_back(kHex[b >> 4]);
+            hx.push_back(kHex[b & 15]);
+          }
+          a1 += hx;
+        }
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestProxy",
+                        "RCTDeviceEventEmitter.%s n=%zu ev=%s a1=%s",
+                        target->name.c_str(), n, ev.c_str(), a1.c_str());
+  }
+  if (target->name == "receiveTouches") {
+    __android_log_print(ANDROID_LOG_INFO, "NestProxy",
+                        "TOUCH %s.%s n=%zu", target->declaring ? target->declaring->descriptor.c_str() : "?",
+                        target->name.c_str(), n);
+  }
+  if (target->declaring != nullptr &&
+      target->declaring->descriptor ==
+          "Lcom/facebook/react/modules/core/JSTimers;") {
+    int32_t alen = -1;
+    if (n > 0 && args[0].ref != nullptr)
+      alen = reinterpret_cast<VArray *>(args[0].ref)->length;
+    __android_log_print(ANDROID_LOG_INFO, "NestProxy",
+                        "JSTimers.%s n=%zu arr=%d", target->name.c_str(), n,
+                        alen);
   }
   VField *h_f = ProxyHandlerField(self->klass);
   ObjHeader *handler = nullptr;

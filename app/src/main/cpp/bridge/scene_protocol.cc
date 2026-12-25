@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -706,6 +707,8 @@ int32_t ReadLeI32(const std::vector<uint8_t>& bytes, size_t offset) {
 // resource_id，不复制像素、不重新哈希大位图。
 struct DrawStreamTemplateEntry {
   std::weak_ptr<const std::vector<uint8_t>> source;
+  // compact 仅在 source 存活期间复用；插入时清理 source 已释放的旧条目，
+  // 避免动画每帧新模板永久占住已解析流。
   std::shared_ptr<const std::vector<uint8_t>> compact;
 };
 std::mutex g_draw_template_mu;
@@ -721,12 +724,15 @@ std::shared_ptr<const std::vector<uint8_t>> DrawStreamTemplateFor(
     auto it = g_draw_template_cache.find(key);
     if (it != g_draw_template_cache.end()) {
       auto owner = it->second.source.lock();
-      if (owner && owner.get() == key) return it->second.compact;
+      if (owner && owner.get() == key && it->second.compact) {
+        return it->second.compact;
+      }
     }
   }
   const std::vector<uint8_t>& bytes = *src;
   auto dst = std::make_shared<std::vector<uint8_t>>();
   dst->reserve(std::min<size_t>(bytes.size(), 4096));
+  std::vector<uint32_t> raw_tokens;
   size_t off = 0;
   bool ok = true;
   while (off < bytes.size()) {
@@ -759,6 +765,7 @@ std::shared_ptr<const std::vector<uint8_t>> DrawStreamTemplateFor(
         const uint32_t token = RegisterDrawImageRaw(
             reinterpret_cast<const uint32_t*>(bytes.data() + off + 60), sw, sh);
         if (token != 0) {
+          raw_tokens.push_back(token);
           const size_t base = dst->size();
           dst->insert(dst->end(), bytes.begin() + static_cast<ptrdiff_t>(off),
                       bytes.begin() + static_cast<ptrdiff_t>(off + 56));
@@ -771,6 +778,10 @@ std::shared_ptr<const std::vector<uint8_t>> DrawStreamTemplateFor(
           handled = true;
         }
       }
+    } else if (op == static_cast<uint8_t>(DrawOp::kDrawImageResource) ||
+               op == static_cast<uint8_t>(DrawOp::kDrawPathShader)) {
+      const uint32_t token = ReadLe32(bytes, off + 44);
+      if (token != 0) raw_tokens.push_back(token);
     }
     if (!handled) {
       dst->insert(dst->end(), bytes.begin() + static_cast<ptrdiff_t>(off),
@@ -785,9 +796,10 @@ std::shared_ptr<const std::vector<uint8_t>> DrawStreamTemplateFor(
     return fallback;
   }
   std::shared_ptr<const std::vector<uint8_t>> compact = dst;
+  for (uint32_t token : raw_tokens) BindDrawImageTokenOwner(token, compact);
   {
     std::lock_guard<std::mutex> lock(g_draw_template_mu);
-    if (g_draw_template_cache.size() > 512) {
+    if (g_draw_template_cache.size() >= 64) {
       for (auto it = g_draw_template_cache.begin(); it != g_draw_template_cache.end();) {
         if (it->second.source.expired()) it = g_draw_template_cache.erase(it);
         else ++it;
@@ -811,6 +823,9 @@ struct SceneResourceAllocator {
   std::unordered_map<uint32_t, const render::SceneResource*> prev_by_id;
   std::unordered_set<uint32_t> used_rids;
   std::unordered_map<uint64_t, uint32_t> content_to_rid;
+  long long debug_alloc_us = 0, debug_finalize_us = 0, debug_alloc_bytes = 0;
+  int debug_alloc_calls = 0, debug_hash_calls = 0;
+  int debug_kind_calls[16] = {};
 
   void Init(render::SceneFrame* target, const render::SceneFrame* prev) {
     frame = target;
@@ -857,10 +872,24 @@ struct SceneResourceAllocator {
 
   uint32_t Allocate(render::SceneResource resource) {
     if (!resource.bytes) return 0;
+    const auto alloc_t0 = std::chrono::steady_clock::now();
+    if (resource.content_hash == 0) ++debug_hash_calls;
+    ++debug_alloc_calls;
+    if (static_cast<size_t>(resource.kind) < 16) ++debug_kind_calls[static_cast<size_t>(resource.kind)];
+    debug_alloc_bytes += static_cast<long long>(resource.bytes->size());
     FinalizeResource(&resource, process_id);
+    const auto alloc_t1 = std::chrono::steady_clock::now();
+    debug_finalize_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                             alloc_t1 - alloc_t0)
+                             .count();
     const uint64_t key = Key(resource);
     auto same = content_to_rid.find(key);
-    if (same != content_to_rid.end()) return same->second;
+    if (same != content_to_rid.end()) {
+      debug_alloc_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - alloc_t0)
+                            .count();
+      return same->second;
+    }
     if (previous != nullptr) {
       auto found = prev_by_key.find(key);
       if (found != prev_by_key.end()) {
@@ -877,6 +906,9 @@ struct SceneResourceAllocator {
           frame->resources.push_back(std::move(resource));
           used_rids.insert(rid);
           content_to_rid.emplace(key, rid);
+          debug_alloc_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - alloc_t0)
+                                .count();
           return rid;
         }
       }
@@ -894,6 +926,9 @@ struct SceneResourceAllocator {
     frame->resources.push_back(std::move(resource));
     used_rids.insert(rid);
     content_to_rid.emplace(key, rid);
+    debug_alloc_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - alloc_t0)
+                          .count();
     return rid;
   }
 };
@@ -906,7 +941,9 @@ struct ResolvedDrawStreamEntry {
   std::weak_ptr<const std::vector<uint8_t>> tmpl;
   std::vector<uint32_t> tokens;
   std::vector<uint32_t> rids;
-  std::shared_ptr<const std::vector<uint8_t>> resolved;
+  // 不能强持有 resolved：模板失效后它只应随上一帧 SceneResource 一起释放，
+  // 否则动画每帧新模板都会把整份已解析流留在缓存里，宿主 native 堆持续膨胀。
+  std::weak_ptr<const std::vector<uint8_t>> resolved;
 };
 std::mutex g_resolved_stream_mu;
 std::unordered_map<const void*, ResolvedDrawStreamEntry> g_resolved_stream_cache;
@@ -921,59 +958,75 @@ std::shared_ptr<const std::vector<uint8_t>> ResolveDrawStreamTemplate(
   using render::SceneResourceKind;
   if (!tmpl || tmpl->empty()) return tmpl;
   const std::vector<uint8_t>& bytes = *tmpl;
+  // 快速路径：缓存里保存了该模板解析出的 token 列表，直接按当前资源表重映射，
+  // 不必每帧重新扫描整段 draw stream。纯文字/矩形等无图片 token 的流直接复用原字节。
   std::vector<uint32_t> tokens;
-  std::vector<uint32_t> rids;
-  size_t off = 0;
-  while (off + 60 <= bytes.size()) {
-    const uint8_t op = bytes[off];
-    if (op == static_cast<uint8_t>(DrawOp::kDrawText)) {
-      if (off + 58 > bytes.size()) break;
-      const uint16_t text_bytes = static_cast<uint16_t>(
-          bytes[off + 56] | (static_cast<uint16_t>(bytes[off + 57]) << 8));
-      const size_t payload_len = 2 + static_cast<size_t>(text_bytes);
-      if (off + 56 + payload_len > bytes.size()) break;
-      off += 56 + payload_len;
-      continue;
-    }
-    const uint32_t count = ReadLe32(bytes, off + 56);
-    const uint64_t payload_bytes = static_cast<uint64_t>(count) * 4ull;
-    if (payload_bytes > static_cast<uint64_t>(bytes.size() - off - 60)) break;
-    const size_t payload_len = 4 + static_cast<size_t>(payload_bytes);
-    if (off + 56 + payload_len > bytes.size()) break;
-    if (op == static_cast<uint8_t>(DrawOp::kDrawImageResource) ||
-        op == static_cast<uint8_t>(DrawOp::kDrawPathShader)) {
-      const uint32_t token = ReadLe32(bytes, off + 44);
-      uint32_t rid = 0;
-      auto mapped = token_to_rid->find(token);
-      if (mapped != token_to_rid->end()) {
-        rid = mapped->second;
-      } else {
-        const DrawImagePayload payload = LookupDrawImagePayload(token);
-        if (payload.bytes != nullptr && allocator != nullptr) {
-          SceneResource resource;
-          resource.generation = node_generation;
-          resource.kind = SceneResourceKind::kImagePixels;
-          resource.bytes = payload.bytes;
-          resource.content_hash = payload.hash;
-          rid = allocator->Allocate(std::move(resource));
-        }
-        (*token_to_rid)[token] = rid;
-      }
-      tokens.push_back(token);
-      rids.push_back(rid);
-    }
-    off += 56 + payload_len;
-  }
+  std::shared_ptr<const std::vector<uint8_t>> cached_resolved;
+  std::vector<uint32_t> cached_rids;
   {
     std::lock_guard<std::mutex> lock(g_resolved_stream_mu);
     auto found = g_resolved_stream_cache.find(tmpl.get());
     if (found != g_resolved_stream_cache.end()) {
       auto owner = found->second.tmpl.lock();
-      if (owner && owner.get() == tmpl.get() &&
-          found->second.tokens == tokens && found->second.rids == rids) {
-        return found->second.resolved;
+      if (owner && owner.get() == tmpl.get()) {
+        tokens = found->second.tokens;
+        cached_rids = found->second.rids;
+        cached_resolved = found->second.resolved.lock();
       }
     }
+  }
+  if (!cached_resolved) {
+    size_t off = 0;
+    while (off + 60 <= bytes.size()) {
+      const uint8_t op = bytes[off];
+      if (op == static_cast<uint8_t>(DrawOp::kDrawText)) {
+        if (off + 58 > bytes.size()) break;
+        const uint16_t text_bytes = static_cast<uint16_t>(
+            bytes[off + 56] | (static_cast<uint16_t>(bytes[off + 57]) << 8));
+        const size_t payload_len = 2 + static_cast<size_t>(text_bytes);
+        if (off + 56 + payload_len > bytes.size()) break;
+        off += 56 + payload_len;
+        continue;
+      }
+      const uint32_t count = ReadLe32(bytes, off + 56);
+      const uint64_t payload_bytes = static_cast<uint64_t>(count) * 4ull;
+      if (payload_bytes > static_cast<uint64_t>(bytes.size() - off - 60)) break;
+      const size_t payload_len = 4 + static_cast<size_t>(payload_bytes);
+      if (off + 56 + payload_len > bytes.size()) break;
+      if (op == static_cast<uint8_t>(DrawOp::kDrawImageResource) ||
+          op == static_cast<uint8_t>(DrawOp::kDrawPathShader)) {
+        tokens.push_back(ReadLe32(bytes, off + 44));
+      }
+      off += 56 + payload_len;
+    }
+  }
+  std::vector<uint32_t> rids;
+  rids.reserve(tokens.size());
+  for (uint32_t token : tokens) {
+    uint32_t rid = 0;
+    auto mapped = token_to_rid->find(token);
+    if (mapped != token_to_rid->end()) {
+      rid = mapped->second;
+    } else {
+      const DrawImagePayload payload = LookupDrawImagePayload(token);
+      if (payload.bytes != nullptr && allocator != nullptr) {
+        SceneResource resource;
+        resource.generation = node_generation;
+        resource.kind = SceneResourceKind::kImagePixels;
+        resource.bytes = payload.bytes;
+        resource.content_hash = payload.hash;
+        rid = allocator->Allocate(std::move(resource));
+      }
+      (*token_to_rid)[token] = rid;
+    }
+    rids.push_back(rid);
+  }
+  if (cached_resolved && rids == cached_rids) {
+    return cached_resolved;
+  }
+  if (tokens.empty()) {
+    // 无资源 token 的流直接复用模板即可；缓存只会用强引用把模板永久留住。
+    return tmpl;
   }
   auto out = std::make_shared<std::vector<uint8_t>>(bytes);
   // 按顺序把每个 token 对应的 rid 写回副本中所有引用位置。
@@ -1012,7 +1065,7 @@ std::shared_ptr<const std::vector<uint8_t>> ResolveDrawStreamTemplate(
   std::shared_ptr<const std::vector<uint8_t>> result = out;
   {
     std::lock_guard<std::mutex> lock(g_resolved_stream_mu);
-    if (g_resolved_stream_cache.size() > 1024) {
+    if (g_resolved_stream_cache.size() >= 256) {
       for (auto it = g_resolved_stream_cache.begin();
            it != g_resolved_stream_cache.end();) {
         if (it->second.tmpl.expired()) it = g_resolved_stream_cache.erase(it);
@@ -1061,21 +1114,6 @@ bool LayerEqual(const render::SceneLayer& a, const render::SceneLayer& b) {
          a.flags == b.flags;
 }
 
-uint32_t FindLayerRoot(
-    uint32_t node_id,
-    const std::unordered_map<uint32_t, uint32_t>& parents,
-    const std::unordered_map<uint32_t, uint32_t>& layer_by_root) {
-  uint32_t current = node_id;
-  for (size_t depth = 0; depth < 512; ++depth) {
-    auto layer = layer_by_root.find(current);
-    if (layer != layer_by_root.end()) return layer->second;
-    auto parent = parents.find(current);
-    if (parent == parents.end() || parent->second == kNoObject) return 0;
-    current = parent->second;
-  }
-  return 0;
-}
-
 }  // namespace
 
 render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
@@ -1103,6 +1141,7 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   using render::SceneResource;
   using render::SceneResourceKind;
 
+  const auto build_t0 = std::chrono::steady_clock::now();
   SceneFrame frame;
   frame.process_id = snapshot.process_id();
   frame.snapshot_id = snapshot.snapshot_id();
@@ -1111,15 +1150,32 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   frame.viewport_width = std::max(0, viewport_width);
   frame.viewport_height = std::max(0, viewport_height);
 
-  std::unordered_map<uint32_t, uint32_t> parents;
-  std::unordered_map<uint32_t, int32_t> child_counts;
-  for (const ViewNode& node : snapshot.nodes()) {
-    parents[node.handle.object_id] = node.parent_id;
-    if (node.parent_id != kNoObject) child_counts[node.parent_id]++;
+  const size_t snapshot_node_count = snapshot.nodes().size();
+  std::unordered_map<uint32_t, uint32_t> id_to_index;
+  id_to_index.reserve(snapshot_node_count * 2 + 8);
+  id_to_index.max_load_factor(0.7f);
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    id_to_index.emplace(snapshot.nodes()[i].handle.object_id,
+                        static_cast<uint32_t>(i));
+  }
+  std::vector<int32_t> child_counts(snapshot_node_count, 0);
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    const ViewNode& node = snapshot.nodes()[i];
+    if (node.parent_id == kNoObject) continue;
+    auto parent_at = id_to_index.find(node.parent_id);
+    if (parent_at != id_to_index.end()) child_counts[parent_at->second]++;
   }
 
+  frame.layers.reserve(4);
+  frame.nodes.reserve(
+      std::min<size_t>(snapshot_node_count, static_cast<size_t>(kSceneMaxNodes)));
+  if (previous != nullptr) {
+    frame.resources.reserve(previous->resources.size() + 16);
+  }
   std::unordered_map<uint32_t, uint32_t> layer_by_root;
-  for (const ViewNode& node : snapshot.nodes()) {
+  layer_by_root.reserve(8);
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    const ViewNode& node = snapshot.nodes()[i];
     if (node.parent_id != kNoObject) continue;
     if (frame.layers.size() >= kSceneMaxLayers) break;
     SceneLayer layer;
@@ -1169,16 +1225,35 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     frame.layers.push_back(layer);
   }
 
-  std::unordered_map<uint32_t, uint32_t> window_id_by_layer;
-  window_id_by_layer.reserve(frame.layers.size());
-  for (const SceneLayer& layer : frame.layers) {
-    window_id_by_layer[layer.layer_id] = layer.window_id;
+  std::vector<uint32_t> layer_id_by_index(snapshot_node_count, 0);
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    const ViewNode& node = snapshot.nodes()[i];
+    auto root_layer = layer_by_root.find(node.handle.object_id);
+    if (root_layer != layer_by_root.end()) {
+      layer_id_by_index[i] = root_layer->second;
+      continue;
+    }
+    if (node.parent_id == kNoObject) continue;
+    auto parent_at = id_to_index.find(node.parent_id);
+    if (parent_at != id_to_index.end() &&
+        parent_at->second < layer_id_by_index.size()) {
+      layer_id_by_index[i] = layer_id_by_index[parent_at->second];
+    }
   }
 
   SceneResourceAllocator allocator;
   allocator.Init(&frame, previous);
-  for (const ViewNode& view : snapshot.nodes()) {
+  const long long build_pre_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - build_t0)
+          .count();
+  long long build_base_us = 0, build_helpers_us = 0, build_res_us = 0;
+  long long build_draw_us = 0, build_bg_us = 0, build_img_us = 0;
+  std::vector<uint32_t> frame_index_by_snapshot_index(snapshot_node_count, UINT32_MAX);
+  for (size_t node_index = 0; node_index < snapshot_node_count; ++node_index) {
+    const ViewNode& view = snapshot.nodes()[node_index];
     if (frame.nodes.size() >= kSceneMaxNodes) break;
+    const auto node_t0 = std::chrono::steady_clock::now();
     SceneNode node;
     node.process_id = frame.process_id;
     node.object_id = view.handle.object_id;
@@ -1193,10 +1268,14 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.guest_surface_id = IntProp(view, kPropGuestSurfaceObjectId, 0);
     node.surface_external_active =
         IntProp(view, kPropGuestSurfaceExternalActive, 0) != 0;
-    node.layer_id = FindLayerRoot(node.object_id, parents, layer_by_root);
-    auto window_at = window_id_by_layer.find(node.layer_id);
-    node.window_id =
-        window_at == window_id_by_layer.end() ? 0 : window_at->second;
+    node.layer_id = layer_id_by_index[node_index];
+    node.window_id = 0;
+    for (const SceneLayer& layer : frame.layers) {
+      if (layer.layer_id == node.layer_id) {
+        node.window_id = layer.window_id;
+        break;
+      }
+    }
     ReadBounds(view, node.bounds);
     BuildMatrix(view, node.matrix);
     const PropValue* overscroll = FindProp(view, kPropOverscroll);
@@ -1326,6 +1405,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const PropValue* encoded = FindProp(view, kPropImageBytes);
     const PropValue* surface_pixels = FindProp(view, kPropSurfacePixels);
     const PropValue* draw = FindProp(view, kPropCustomDraw);
+    const auto node_t1 = std::chrono::steady_clock::now();
+    build_base_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                         node_t1 - node_t0)
+                         .count();
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
@@ -1459,10 +1542,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     }
     if (node.accessibility_role == SceneAccessibilityRole::kList ||
         node.accessibility_role == SceneAccessibilityRole::kGrid) {
-      auto direct_children = child_counts.find(node.object_id);
       const int32_t item_count = std::max(
           CollectionItemCount(view),
-          direct_children == child_counts.end() ? 0 : direct_children->second);
+          child_counts[node_index]);
       const int32_t columns = node.accessibility_role == SceneAccessibilityRole::kGrid
                                   ? std::max(1, IntProp(view, kPropGridColumns, 1))
                                   : 1;
@@ -1480,7 +1562,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
             SceneAccessibilityCollectionFlags::kSceneCollectionHierarchical;
       }
     }
-
+    const auto node_t2 = std::chrono::steady_clock::now();
+    build_helpers_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                            node_t2 - node_t1)
+                            .count();
     std::unordered_map<uint32_t, uint32_t> draw_token_to_rid;
     if (draw != nullptr && draw->bytes != nullptr && !draw->bytes->empty()) {
       auto tmpl = DrawStreamTemplateFor(draw->bytes);
@@ -1508,6 +1593,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                                rid);
       }
     }
+    const auto node_t3 = std::chrono::steady_clock::now();
+    build_draw_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                         node_t3 - node_t2)
+                         .count();
     const PropValue* background = FindProp(view, kPropBackgroundDrawable);
     if (background != nullptr && background->bytes != nullptr &&
         !background->bytes->empty()) {
@@ -1556,6 +1645,10 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       resource.bytes = spans->bytes;
       node.text_span_resource_id = allocator.Allocate(std::move(resource));
     }
+    const auto node_t4 = std::chrono::steady_clock::now();
+    build_bg_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                       node_t4 - node_t3)
+                       .count();
     const PropValue* image_bytes =
         image != nullptr && image->bytes != nullptr && !image->bytes->empty() ? image
         : encoded != nullptr && encoded->bytes != nullptr && !encoded->bytes->empty() ? encoded
@@ -1593,20 +1686,43 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.render_path = SceneRenderPath::kCanvas;
       node.kind = SceneNodeKind::kImage;
     }
+    const auto node_t5 = std::chrono::steady_clock::now();
+    build_img_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                        node_t5 - node_t4)
+                        .count();
+    build_res_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - node_t2)
+                        .count();
+    frame_index_by_snapshot_index[node_index] = static_cast<uint32_t>(frame.nodes.size());
     frame.nodes.push_back(std::move(node));
   }
-  std::unordered_map<uint32_t, SceneNode*> by_id;
-  by_id.reserve(frame.nodes.size());
-  for (SceneNode& node : frame.nodes) by_id[node.object_id] = &node;
-  for (SceneNode& node : frame.nodes) {
-    if (node.parent_id == kNoObject) continue;
-    auto parent = by_id.find(node.parent_id);
-    if (parent == by_id.end() ||
-        parent->second->accessibility_collection_kind ==
+  std::vector<uint32_t> frame_node_snapshot_index;
+  frame_node_snapshot_index.reserve(frame.nodes.size());
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    if (frame_index_by_snapshot_index[i] != UINT32_MAX) {
+      frame_node_snapshot_index.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  std::vector<uint32_t> parent_snapshot_index(snapshot_node_count, UINT32_MAX);
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    const ViewNode& view = snapshot.nodes()[i];
+    if (view.parent_id == kNoObject) continue;
+    auto parent_at = id_to_index.find(view.parent_id);
+    if (parent_at != id_to_index.end()) {
+      parent_snapshot_index[i] = parent_at->second;
+    }
+  }
+  for (size_t fi = 0; fi < frame.nodes.size(); ++fi) {
+    SceneNode& node = frame.nodes[fi];
+    const uint32_t si = frame_node_snapshot_index[fi];
+    if (parent_snapshot_index[si] == UINT32_MAX) continue;
+    const uint32_t parent_frame = frame_index_by_snapshot_index[parent_snapshot_index[si]];
+    if (parent_frame == UINT32_MAX ||
+        frame.nodes[parent_frame].accessibility_collection_kind ==
             SceneCollectionKind::kNone) {
       continue;
     }
-    const SceneNode& collection = *parent->second;
+    const SceneNode& collection = frame.nodes[parent_frame];
     const int32_t columns = std::max(1, collection.accessibility_collection_columns);
     node.accessibility_collection_row =
         static_cast<int32_t>(node.child_index) / columns;
@@ -1616,39 +1732,44 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.accessibility_collection_column_span = 1;
   }
 
-  std::unordered_map<uint32_t, std::pair<int32_t, int32_t>> child_extent;
-  std::unordered_map<uint32_t, const ViewNode*> views_by_id;
-  for (const ViewNode& view : snapshot.nodes()) {
-    views_by_id[view.handle.object_id] = &view;
-    if (view.parent_id == kNoObject) continue;
+  std::vector<std::pair<int32_t, int32_t>> child_extent(snapshot_node_count,
+                                                        {0, 0});
+  for (size_t i = 0; i < snapshot_node_count; ++i) {
+    if (parent_snapshot_index[i] == UINT32_MAX) continue;
+    const ViewNode& view = snapshot.nodes()[i];
     int32_t bounds[4] = {0, 0, 0, 0};
     ReadBounds(view, bounds);
-    auto& extent = child_extent[view.parent_id];
+    auto& extent = child_extent[parent_snapshot_index[i]];
     extent.first = std::max(extent.first, std::max(bounds[2], bounds[2] - bounds[0]));
-    extent.second = std::max(extent.second, std::max(bounds[3], bounds[3] - bounds[1]));
+    extent.second = std::max(extent.second,
+                             std::max(bounds[3], bounds[3] - bounds[1]));
   }
 
   // Post-pass: layer roots, drawers, scroll semantics and visual traits.
   for (SceneLayer& layer : frame.layers) {
-    auto root = by_id.find(layer.root_id);
-    if (root == by_id.end()) continue;
-    for (int i = 0; i < 4; ++i) layer.root_card_bounds[i] = root->second->bounds[i];
+    auto root_at = id_to_index.find(layer.root_id);
+    if (root_at == id_to_index.end()) continue;
+    const uint32_t root_frame = frame_index_by_snapshot_index[root_at->second];
+    if (root_frame == UINT32_MAX) continue;
+    SceneNode& root = frame.nodes[root_frame];
+    for (int i = 0; i < 4; ++i) layer.root_card_bounds[i] = root.bounds[i];
     if (layer.kind == SceneLayerKind::kDialog) {
-      root->second->semantic_role = SceneSemanticRole::kDialogRoot;
-      root->second->render_path = SceneRenderPath::kCanvas;
+      root.semantic_role = SceneSemanticRole::kDialogRoot;
+      root.render_path = SceneRenderPath::kCanvas;
     } else if (layer.kind == SceneLayerKind::kPopup) {
-      root->second->semantic_role = SceneSemanticRole::kPopupRoot;
-      root->second->render_path = SceneRenderPath::kCanvas;
+      root.semantic_role = SceneSemanticRole::kPopupRoot;
+      root.render_path = SceneRenderPath::kCanvas;
     }
   }
 
-  for (SceneNode& node : frame.nodes) {
-    const ViewNode* view = nullptr;
-    auto view_at = views_by_id.find(node.object_id);
-    if (view_at != views_by_id.end()) view = view_at->second;
+  for (size_t fi = 0; fi < frame.nodes.size(); ++fi) {
+    SceneNode& node = frame.nodes[fi];
+    const uint32_t si = frame_node_snapshot_index[fi];
+    const ViewNode* view = &snapshot.nodes()[si];
     const ViewNode* parent_view = nullptr;
-    auto parent_view_at = views_by_id.find(node.parent_id);
-    if (parent_view_at != views_by_id.end()) parent_view = parent_view_at->second;
+    if (parent_snapshot_index[si] != UINT32_MAX) {
+      parent_view = &snapshot.nodes()[parent_snapshot_index[si]];
+    }
 
     if (parent_view != nullptr &&
         ClassNameContains(*parent_view, "DrawerLayout")) {
@@ -1690,9 +1811,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.scroll_state = SceneScrollState::kIdle;
       node.scroll_viewport[0] = std::max(0, node.bounds[2] - node.bounds[0]);
       node.scroll_viewport[1] = std::max(0, node.bounds[3] - node.bounds[1]);
-      auto extent = child_extent.find(node.object_id);
-      const int32_t content_width = extent == child_extent.end() ? 0 : extent->second.first;
-      const int32_t content_height = extent == child_extent.end() ? 0 : extent->second.second;
+      auto extent = child_extent[si];
+      const int32_t content_width = extent.first;
+      const int32_t content_height = extent.second;
       node.scroll_content[0] = std::max(node.scroll_viewport[0], content_width);
       node.scroll_content[1] = std::max(node.scroll_viewport[1], content_height);
       const PropValue* scroll = FindProp(*view, kPropScroll);
@@ -1749,6 +1870,31 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   for (SceneNode& node : frame.nodes) {
     node.content_kind = ContentKindFor(node.kind);
   }
+  const long long build_total_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - build_t0)
+                                       .count();
+  if (build_total_us >= 8000) {
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmBuild",
+        "total=%lld pre=%lld base=%lld helpers=%lld res=%lld(draw=%lld bg=%lld img=%lld) rest=%lld nodes=%zu res_count=%zu",
+        build_total_us / 1000, build_pre_us / 1000, build_base_us / 1000,
+        build_helpers_us / 1000, build_res_us / 1000, build_draw_us / 1000,
+        build_bg_us / 1000, build_img_us / 1000,
+        (build_total_us - build_pre_us - build_base_us - build_helpers_us -
+         build_res_us) / 1000,
+        frame.nodes.size(), frame.resources.size());
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmBuild",
+        "alloc_us=%lld finalize_us=%lld calls=%d hash_calls=%d bytes=%lld kinds=%d,%d,%d,%d,%d,%d,%d,%d",
+        allocator.debug_alloc_us, allocator.debug_finalize_us,
+        allocator.debug_alloc_calls, allocator.debug_hash_calls,
+        allocator.debug_alloc_bytes, allocator.debug_kind_calls[0],
+        allocator.debug_kind_calls[1], allocator.debug_kind_calls[2],
+        allocator.debug_kind_calls[3], allocator.debug_kind_calls[4],
+        allocator.debug_kind_calls[5], allocator.debug_kind_calls[6],
+        allocator.debug_kind_calls[7]);
+  }
+  PruneExpiredDrawImages();
   return frame;
 }
 

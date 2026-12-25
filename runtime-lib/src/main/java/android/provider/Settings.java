@@ -148,6 +148,19 @@ public final class Settings {
             return rawGet(name);
         }
 
+        public static String getStringForUser(ContentResolver resolver, String name, int userHandle) {
+            return getString(resolver, name);
+        }
+
+        public static int getIntForUser(ContentResolver resolver, String name, int def, int userHandle) {
+            return getInt(resolver, name, def);
+        }
+
+        public static boolean putStringForUser(ContentResolver resolver, String name, String value, int userHandle) {
+            rawPut(name, value);
+            return true;
+        }
+
         public static int getInt(ContentResolver resolver, String name, int def) {
             return parseInt(rawGet(name), def);
         }
@@ -232,6 +245,14 @@ public final class Settings {
 
         public static String getString(ContentResolver resolver, String name) {
             return rawGet(name);
+        }
+
+        public static String getStringForUser(ContentResolver resolver, String name, int userHandle) {
+            return getString(resolver, name);
+        }
+
+        public static int getIntForUser(ContentResolver resolver, String name, int def, int userHandle) {
+            return getInt(resolver, name, def);
         }
 
         public static int getInt(ContentResolver resolver, String name, int def) {
@@ -323,6 +344,14 @@ public final class Settings {
 
         public static String getString(ContentResolver resolver, String name) {
             return rawGet(name);
+        }
+
+        public static String getStringForUser(ContentResolver resolver, String name, int userHandle) {
+            return getString(resolver, name);
+        }
+
+        public static int getIntForUser(ContentResolver resolver, String name, int def, int userHandle) {
+            return getInt(resolver, name, def);
         }
 
         public static int getInt(ContentResolver resolver, String name, int def) {

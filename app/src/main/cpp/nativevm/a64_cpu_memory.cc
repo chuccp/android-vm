@@ -1,5 +1,8 @@
 #include "nativevm/a64_cpu.h"
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 #include <cstring>
 #include <limits>
 #include <string>
@@ -60,6 +63,15 @@ bool A64Cpu::WriteMemoryValue(uint64_t address, size_t size, uint64_t value,
     if (error != nullptr) *error = "nativevm: invalid atomic access size";
     return false;
   }
+#if defined(__ANDROID__)
+  if (size == 8 && (value == 0xbc600 || (value & 0xffff000000000000ULL) == 0xdec0000000000000ULL)) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmWatch",
+                        "wmv pc=0x%llx addr=0x%llx val=0x%llx",
+                        (unsigned long long)context_.pc,
+                        (unsigned long long)address,
+                        (unsigned long long)value);
+  }
+#endif
   if (!address_space_.Write(address, &value, size)) {
     return MemoryFault(address, operation, error);
   }

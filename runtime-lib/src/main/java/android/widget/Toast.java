@@ -10,6 +10,7 @@ public class Toast {
     private final Context mContext;
     CharSequence mText;
     int mDuration = LENGTH_SHORT;
+    private android.view.View mView;
 
     public Toast(Context context) {
         mContext = context;
@@ -36,6 +37,15 @@ public class Toast {
 
     public void setDuration(int duration) {
         mDuration = duration;
+    }
+
+    /** Deprecated on modern Android but still used by legacy/custom toast code. */
+    public void setView(android.view.View view) {
+        mView = view;
+    }
+
+    public android.view.View getView() {
+        return mView;
     }
 
     public int getDuration() {

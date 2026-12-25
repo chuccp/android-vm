@@ -208,7 +208,7 @@ void EnsureDialogRootsRegistered(VMState& state) {
 // 单个窗口的 measure/layout（Window 宽高意图 -> spec；默认居中）。
 // PopupWindow 叠加层：不带 dim + 不收窄留白，位置取登记时的 guest 坐标
 // （AOSP showAsDropDown/showAtLocation 的锚定结果），越界时向屏幕内侧收。
-void LayoutOne(VMState& state, DialogEntry& e) {
+void LayoutOne(VMState& state, DialogEntry& e, bool force_layout = false) {
   if (e.content == nullptr || e.content->klass == nullptr) return;
   const int32_t host_w = DialogHostWidth();
   const int32_t host_h = DialogHostHeight();
@@ -261,8 +261,10 @@ void LayoutOne(VMState& state, DialogEntry& e) {
   // 窗口 LayoutParams 变更（如 show 后 setAttributes）会让根 View 进入
   // FORCE_LAYOUT，即使新 spec 的 EXACTLY 尺寸与旧的 AT_MOST 测量尺寸相同，
   // View.measure 也必须重新 onMeasure（否则 AT_MOST 下塌缩的子项不会展开）。
-  CallVirtual(state, e.content, "forceLayout", {}, "V", nullptr, 0, nullptr);
-  if (state.HasPendingException()) state.ClearException();
+  if (force_layout) {
+    CallVirtual(state, e.content, "forceLayout", {}, "V", nullptr, 0, nullptr);
+    if (state.HasPendingException()) state.ClearException();
+  }
   Value margins[2] = {};
   margins[0].i = MakeSpec(width_size, width_spec_mode);
   margins[1].i = MakeSpec(height_size, height_spec_mode);
@@ -407,7 +409,7 @@ Value VmDialogShow(VMState& state, VObject* self, const Value* args, size_t n, b
   }
   for (auto& e : snapshot) {
     if (e.dialog == dialog) {
-      LayoutOne(state, e);
+      LayoutOne(state, e, /*force_layout=*/true);
       break;
     }
   }
@@ -444,7 +446,7 @@ Value VmDialogUpdateWindow(VMState& state, VObject* self, const Value* args, siz
     }
   }
   if (!found || updated.dialog == nullptr) return Value{};
-  LayoutOne(state, updated);
+  LayoutOne(state, updated, /*force_layout=*/true);
   RequestGuestLayout(state);
   return Value{};
 }
@@ -540,7 +542,7 @@ void ShowPopupWindow(VMState& state, VObject* popup, VObject* content, int32_t x
   }
   for (auto& e : snapshot) {
     if (e.dialog == popup) {
-      LayoutOne(state, e);
+      LayoutOne(state, e, /*force_layout=*/true);
       break;
     }
   }

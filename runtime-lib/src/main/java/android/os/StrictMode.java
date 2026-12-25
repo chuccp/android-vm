@@ -45,6 +45,10 @@ public class StrictMode {
                 return this;
             }
 
+            public Builder permitNetwork() {
+                return this;
+            }
+
             public Builder permitDiskReads() {
                 return this;
             }

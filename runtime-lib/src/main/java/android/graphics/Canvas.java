@@ -168,6 +168,12 @@ public class Canvas {
 
     public native boolean getClipBounds(Rect bounds);
 
+    public Rect getClipBounds() {
+        Rect r = new Rect();
+        if (!getClipBounds(r)) return null;
+        return r;
+    }
+
     public native void setBitmap(Bitmap bitmap);
 
     /** 将 RenderNode 录制的显示列表按节点属性回放到当前画布命令流。 */

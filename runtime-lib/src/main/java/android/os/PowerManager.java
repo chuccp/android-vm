@@ -42,7 +42,7 @@ public final class PowerManager {
     }
 
     public android.os.PowerManager.WakeLock newWakeLock(int a0, java.lang.String a1) {
-        return null;
+        return new WakeLock(this);
     }
 
     public boolean isWakeLockLevelSupported(int a0) {
@@ -50,11 +50,11 @@ public final class PowerManager {
     }
 
     public boolean isScreenOn() {
-        return false;
+        return true;
     }
 
     public boolean isInteractive() {
-        return false;
+        return true;
     }
 
     public boolean isRebootingUserspaceSupported() {
@@ -105,7 +105,7 @@ public final class PowerManager {
     }
 
     public boolean isIgnoringBatteryOptimizations(java.lang.String a0) {
-        return false;
+        return true;
     }
 
     public boolean isSustainedPerformanceModeSupported() {
@@ -140,6 +140,9 @@ public final class PowerManager {
     }
 
     public final class WakeLock {
+        private boolean referenceCounted;
+        private int count;
+        private boolean held;
 
         public WakeLock() {
         }
@@ -151,29 +154,42 @@ public final class PowerManager {
         }
 
         public void setReferenceCounted(boolean a0) {
+            referenceCounted = a0;
         }
 
-        public void acquire() {
+        public synchronized void acquire() {
+            if (referenceCounted) {
+                count++;
+            } else if (held) {
+                throw new RuntimeException("WakeLock already held");
+            }
+            held = true;
         }
 
         public void acquire(long a0) {
+            acquire();
         }
 
-        public void release() {
+        public synchronized void release() {
+            if (count > 0) {
+                count--;
+            }
+            held = count > 0;
         }
 
         public void release(int a0) {
+            release();
         }
 
         public boolean isHeld() {
-            return false;
+            return held;
         }
 
         public void setWorkSource(android.os.WorkSource a0) {
         }
 
         public java.lang.String toString() {
-            return null;
+            return "WakeLock{held=" + held + "}";
         }
 
         public void setStateListener(java.util.concurrent.Executor a0, android.os.PowerManager.WakeLockStateListener a1) {

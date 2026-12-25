@@ -162,9 +162,70 @@ public final class AesCipherSpi extends CipherSpi {
         for (int i = 0; i < 16; i++) out[outOff + i] = (byte) st[i];
     }
 
+    private void updateCfbRegister(byte[] reg, byte[] src, int srcOff, int n) {
+        if (n >= 16) {
+            System.arraycopy(src, srcOff, reg, 0, 16);
+        } else {
+            System.arraycopy(reg, n, reg, 0, 16 - n);
+            System.arraycopy(src, srcOff, reg, 16 - n, n);
+        }
+    }
+
+    private byte[] cryptCfb(byte[] input, boolean encrypt, boolean pkcs)
+            throws IllegalBlockSizeException, BadPaddingException {
+        byte[] data;
+        if (encrypt) {
+            if (pkcs) {
+                int pad = 16 - (input.length % 16);
+                data = new byte[input.length + pad];
+                System.arraycopy(input, 0, data, 0, input.length);
+                for (int i = input.length; i < data.length; i++) data[i] = (byte) pad;
+            } else {
+                data = input;
+            }
+        } else {
+            if (pkcs && (input.length == 0 || (input.length % 16) != 0))
+                throw new IllegalBlockSizeException("input not block aligned");
+            data = input;
+        }
+        if (iv == null || iv.length != 16) throw new IllegalStateException("CFB IV missing");
+        int seg = "CFB8".equals(mode) ? 1 : 16;
+        byte[] reg = iv.clone();
+        byte[] ks = new byte[16];
+        byte[] out = new byte[data.length];
+        int off = 0;
+        while (off < data.length) {
+            encryptBlock(reg, 0, ks, 0);
+            int n = Math.min(seg, data.length - off);
+            if (encrypt) {
+                byte[] ct = new byte[n];
+                for (int i = 0; i < n; i++) ct[i] = (byte) (data[off + i] ^ ks[i]);
+                System.arraycopy(ct, 0, out, off, n);
+                updateCfbRegister(reg, ct, 0, n);
+            } else {
+                for (int i = 0; i < n; i++) out[off + i] = (byte) (data[off + i] ^ ks[i]);
+                updateCfbRegister(reg, data, off, n);
+            }
+            off += n;
+        }
+        if (!encrypt && pkcs) {
+            int pad = out[out.length - 1] & 0xff;
+            if (pad < 1 || pad > 16 || pad > out.length)
+                throw new BadPaddingException("bad PKCS5 padding");
+            for (int i = out.length - pad; i < out.length; i++) {
+                if ((out[i] & 0xff) != pad) throw new BadPaddingException("bad PKCS5 padding");
+            }
+            byte[] trimmed = new byte[out.length - pad];
+            System.arraycopy(out, 0, trimmed, 0, trimmed.length);
+            return trimmed;
+        }
+        return out;
+    }
+
     private byte[] crypt(byte[] input, boolean encrypt)
             throws IllegalBlockSizeException, BadPaddingException {
         boolean pkcs = !"NoPadding".equalsIgnoreCase(padding);
+        if ("CFB".equals(mode) || "CFB8".equals(mode)) return cryptCfb(input, encrypt, pkcs);
         byte[] data;
         if (encrypt) {
             if (pkcs) {
@@ -222,7 +283,8 @@ public final class AesCipherSpi extends CipherSpi {
     }
 
     @Override protected void engineSetMode(String m) throws NoSuchAlgorithmException {
-        if (!"CBC".equalsIgnoreCase(m) && !"ECB".equalsIgnoreCase(m))
+        if (!"CBC".equalsIgnoreCase(m) && !"ECB".equalsIgnoreCase(m)
+                && !"CFB".equalsIgnoreCase(m) && !"CFB8".equalsIgnoreCase(m))
             throw new NoSuchAlgorithmException("unsupported AES mode " + m);
         mode = m.toUpperCase(java.util.Locale.ENGLISH);
     }
@@ -235,10 +297,7 @@ public final class AesCipherSpi extends CipherSpi {
     @Override protected int engineGetBlockSize() { return 16; }
     @Override protected int engineGetOutputSize(int inputLen) {
         int total = buffered.size() + inputLen;
-        if ("ECB".equalsIgnoreCase(mode) || "CBC".equalsIgnoreCase(mode)) {
-            if (opmode == javax.crypto.Cipher.ENCRYPT_MODE) return total + 16;
-            return total;
-        }
+        if (opmode == javax.crypto.Cipher.ENCRYPT_MODE) return total + 16;
         return total;
     }
     @Override protected byte[] engineGetIV() { return iv == null ? null : iv.clone(); }
@@ -254,7 +313,8 @@ public final class AesCipherSpi extends CipherSpi {
         buffered.reset();
     }
     @Override protected void engineInit(int op, Key key, SecureRandom random) throws InvalidKeyException {
-        if ("CBC".equalsIgnoreCase(mode)) throw new InvalidKeyException("CBC requires IV");
+        if ("CBC".equalsIgnoreCase(mode) || "CFB".equalsIgnoreCase(mode) || "CFB8".equalsIgnoreCase(mode))
+            throw new InvalidKeyException("CBC/CFB requires IV");
         initKey(op, key, null);
     }
     @Override protected void engineInit(int op, Key key, AlgorithmParameterSpec params, SecureRandom random)
@@ -265,8 +325,9 @@ public final class AesCipherSpi extends CipherSpi {
                 throw new InvalidAlgorithmParameterException("expected IvParameterSpec");
             ivBytes = ((IvParameterSpec) params).getIV();
         }
-        if ("CBC".equalsIgnoreCase(mode) && (ivBytes == null || ivBytes.length != 16))
-            throw new InvalidAlgorithmParameterException("CBC requires 16-byte IV");
+        if (("CBC".equalsIgnoreCase(mode) || "CFB".equalsIgnoreCase(mode) || "CFB8".equalsIgnoreCase(mode))
+                && (ivBytes == null || ivBytes.length != 16))
+            throw new InvalidAlgorithmParameterException("CBC/CFB requires 16-byte IV");
         initKey(op, key, ivBytes);
     }
     @Override protected void engineInit(int op, Key key, AlgorithmParameters params, SecureRandom random)
@@ -280,8 +341,9 @@ public final class AesCipherSpi extends CipherSpi {
                 throw new InvalidAlgorithmParameterException(e);
             }
         }
-        if ("CBC".equalsIgnoreCase(mode) && (ivBytes == null || ivBytes.length != 16))
-            throw new InvalidAlgorithmParameterException("CBC requires 16-byte IV");
+        if (("CBC".equalsIgnoreCase(mode) || "CFB".equalsIgnoreCase(mode) || "CFB8".equalsIgnoreCase(mode))
+                && (ivBytes == null || ivBytes.length != 16))
+            throw new InvalidAlgorithmParameterException("CBC/CFB requires 16-byte IV");
         initKey(op, key, ivBytes);
     }
     @Override protected byte[] engineUpdate(byte[] input, int inputOffset, int inputLen) {

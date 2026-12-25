@@ -639,6 +639,24 @@ public abstract class Context {
         if (AUTOFILL_SERVICE.equals(name)) {
             return android.view.autofill.AutofillManager.getInstance();
         }
+        if (POWER_SERVICE.equals(name)) {
+            return sPowerManager;
+        }
+        if (ACTIVITY_SERVICE.equals(name)) {
+            return sActivityManager;
+        }
+        if (ALARM_SERVICE.equals(name)) {
+            return sAlarmManager;
+        }
+        if (KEYGUARD_SERVICE.equals(name)) {
+            return sKeyguardManager;
+        }
+        if (NOTIFICATION_SERVICE.equals(name)) {
+            return sNotificationManager;
+        }
+        if (USER_SERVICE.equals(name)) {
+            return sUserManager;
+        }
         return null;
     }
 
@@ -661,8 +679,33 @@ public abstract class Context {
         if (serviceClass == android.view.autofill.AutofillManager.class) {
             return AUTOFILL_SERVICE;
         }
+        if (serviceClass == android.os.PowerManager.class) {
+            return POWER_SERVICE;
+        }
+        if (serviceClass == android.app.ActivityManager.class) {
+            return ACTIVITY_SERVICE;
+        }
+        if (serviceClass == android.app.AlarmManager.class) {
+            return ALARM_SERVICE;
+        }
+        if (serviceClass == android.app.KeyguardManager.class) {
+            return KEYGUARD_SERVICE;
+        }
+        if (serviceClass == android.app.NotificationManager.class) {
+            return NOTIFICATION_SERVICE;
+        }
+        if (serviceClass == android.os.UserManager.class) {
+            return USER_SERVICE;
+        }
         return null;
     }
+
+    private static final android.os.PowerManager sPowerManager = new android.os.PowerManager();
+    private static final android.app.ActivityManager sActivityManager = new android.app.ActivityManager();
+    private static final android.app.AlarmManager sAlarmManager = new android.app.AlarmManager();
+    private static final android.app.KeyguardManager sKeyguardManager = new android.app.KeyguardManager();
+    private static final android.app.NotificationManager sNotificationManager = new android.app.NotificationManager();
+    private static final android.os.UserManager sUserManager = new android.os.UserManager();
 
     public CharSequence getText(int resId) {
         // 资源文本是宿主提供的能力，经 VmContext 解析；失败回落 guest Resources。

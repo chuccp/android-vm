@@ -2,6 +2,7 @@ package java.util.regex;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -18,6 +19,11 @@ public final class Pattern {
 
     private final com.google.re2j.Pattern implementation;
     private final String original;
+    // 编译期缓存：Pattern 本身不可变，重复 compile 同一表达式时直接复用不可变实现。
+    // 解释执行下 RE2J 编译器（Parser/Compiler）成本极高，而大量通用库/网络栈会
+    // 在每次请求/序列化时重复 compile 常量正则。限制容量避免无限增长。
+    private static final HashMap<String, Pattern> COMPILE_CACHE = new HashMap<>();
+    private static final int COMPILE_CACHE_LIMIT = 384;
 
     private Pattern(String expression, int flags) {
         this.original = expression;
@@ -25,7 +31,7 @@ public final class Pattern {
             com.google.re2j.Pattern.CASE_INSENSITIVE |
                 com.google.re2j.Pattern.MULTILINE |
                 com.google.re2j.Pattern.DOTALL);
-        String source = translateNamedGroups(expression);
+        String source = translateJavaUnicodeEscapes(translateNamedGroups(expression));
         if ((flags & LITERAL) != 0) {
             source = quote(source);
         }
@@ -60,7 +66,18 @@ public final class Pattern {
         if (expression == null) {
             throw new NullPointerException("regex");
         }
-        return new Pattern(expression, flags);
+        String key = flags + "\u0000" + expression;
+        synchronized (COMPILE_CACHE) {
+            Pattern cached = COMPILE_CACHE.get(key);
+            if (cached != null) return cached;
+        }
+        Pattern created = new Pattern(expression, flags);
+        synchronized (COMPILE_CACHE) {
+            if (COMPILE_CACHE.size() >= COMPILE_CACHE_LIMIT) COMPILE_CACHE.clear();
+            Pattern prev = COMPILE_CACHE.put(key, created);
+            if (prev != null) return prev;
+        }
+        return created;
     }
 
     public static boolean matches(String expression, CharSequence input) {
@@ -112,6 +129,47 @@ public final class Pattern {
 
     Map<String, Integer> namedGroups() {
         return implementation.namedGroups();
+    }
+
+    /**
+     * Java 正则的 \\uXXXX 字符转义 -> re2j 的 \\x{XXXX}。re2j 不认 \\u 转义
+     * （如 [\\u4E00-\\u9FA5]），而 Java 字符串来源（资源/配置里的字面量
+     * 正则）可能直接携带反斜杠形式。转义对按两字符扫描，保证 \\\\uXXXX
+     * 这类字面反斜杠序列不被误改。
+     */
+    private static String translateJavaUnicodeEscapes(String expression) {
+        if (expression.indexOf("\\u") < 0) return expression;
+        StringBuilder out = new StringBuilder(expression.length() + 8);
+        int i = 0;
+        int len = expression.length();
+        while (i < len) {
+            char c = expression.charAt(i);
+            if (c == '\\' && i + 5 < len && expression.charAt(i + 1) == 'u') {
+                int value = 0;
+                boolean valid = true;
+                for (int k = i + 2; k < i + 6; k++) {
+                    int digit = Character.digit(expression.charAt(k), 16);
+                    if (digit < 0) {
+                        valid = false;
+                        break;
+                    }
+                    value = (value << 4) | digit;
+                }
+                if (valid) {
+                    out.append("\\x{").append(Integer.toHexString(value)).append('}');
+                    i += 6;
+                    continue;
+                }
+            }
+            if (c == '\\' && i + 1 < len) {
+                out.append(c).append(expression.charAt(i + 1));
+                i += 2;
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
     }
 
     /**
@@ -304,6 +362,8 @@ public final class Pattern {
     }
 
     private static String translateNamedGroups(String expression) {
+        // 绝大多数正则不含命名分组；直接返回原串，避免逐字符重建。
+        if (expression.indexOf("(?<") < 0) return expression;
         StringBuilder output = new StringBuilder(expression.length() + 8);
         int index = 0;
         while (index < expression.length()) {

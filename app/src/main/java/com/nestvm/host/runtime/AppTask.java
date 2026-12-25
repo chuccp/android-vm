@@ -2,6 +2,7 @@ package com.nestvm.host.runtime;
 
 import com.nestvm.host.NativeBridge;
 import com.nestvm.host.catalog.ApkEntry;
+import com.nestvm.host.catalog.AppShortcut;
 
 /** One app task owned by the VM's internal app-process manager. */
 public final class AppTask {
@@ -21,6 +22,8 @@ public final class AppTask {
     public volatile boolean stopRequested;
     public volatile int windowWidth = 720;
     public volatile int windowHeight = 1600;
+    /** 桌面快捷方式冷启动参数；由 AppTaskManager 在此次启动时消费。 */
+    public volatile AppShortcut pendingShortcut;
 
     public AppTask(ApkEntry entry) {
         this.entry = entry;

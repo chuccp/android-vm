@@ -444,6 +444,10 @@ public final class SceneGeometry {
         return null;
     }
 
+
+
+
+
     public int width(SceneNode node) {
         return Math.max(0, node.bounds[2] - node.bounds[0]);
     }

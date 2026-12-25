@@ -32,6 +32,10 @@ public class Display {
     public static final int STATE_ON_SUSPEND = 6;
     public static final int FRAME_RATE_CATEGORY_NORMAL = 0;
     public static final int FRAME_RATE_CATEGORY_HIGH = 1;
+    public static final int ROTATION_0 = 0;
+    public static final int ROTATION_90 = 1;
+    public static final int ROTATION_180 = 2;
+    public static final int ROTATION_270 = 3;
 
     private final int mWidth;
     private final int mHeight;
@@ -48,32 +52,48 @@ public class Display {
         return 0;
     }
 
+    /** 当前 guest 窗口宽度（随横竖屏切换实时变化）；构造参数仅作无窗口时的兜底。 */
+    private int widthPx() {
+        int w = android.content.VmContext.widthPixels();
+        return w > 0 ? w : this.mWidth;
+    }
+
+    private int heightPx() {
+        int h = android.content.VmContext.heightPixels();
+        return h > 0 ? h : this.mHeight;
+    }
+
     public int getWidth() {
-        return this.mWidth;
+        return widthPx();
     }
 
     public int getHeight() {
-        return this.mHeight;
+        return heightPx();
     }
 
     public void getMetrics(android.util.DisplayMetrics outMetrics) {
         if (outMetrics != null) {
-            outMetrics.widthPixels = this.mWidth;
-            outMetrics.heightPixels = this.mHeight;
-            // 与 framework_resources_theme.cc 的 guest DisplayMetrics 单例保持一致
-            // （540x960 / density 2.0 = 320dpi）。
-            outMetrics.density = 2.0f;
-            outMetrics.scaledDensity = 2.0f;
-            outMetrics.densityDpi = 320;
-            outMetrics.xdpi = 320.0f;
-            outMetrics.ydpi = 320.0f;
+            outMetrics.widthPixels = widthPx();
+            outMetrics.heightPixels = heightPx();
+            float d = android.content.VmContext.density();
+            if (d <= 0f) d = 2.0f;
+            int dpi = android.content.VmContext.densityDpi();
+            if (dpi <= 0) dpi = 320;
+            float sd = android.content.VmContext.scaledDensity();
+            float xdpi = android.content.VmContext.xdpi();
+            float ydpi = android.content.VmContext.ydpi();
+            outMetrics.density = d;
+            outMetrics.scaledDensity = sd > 0f ? sd : d;
+            outMetrics.densityDpi = dpi;
+            outMetrics.xdpi = xdpi > 0f ? xdpi : dpi;
+            outMetrics.ydpi = ydpi > 0f ? ydpi : dpi;
         }
     }
 
     public void getSize(android.graphics.Point outSize) {
         if (outSize != null) {
-            outSize.x = this.mWidth;
-            outSize.y = this.mHeight;
+            outSize.x = widthPx();
+            outSize.y = heightPx();
         }
     }
 
@@ -86,7 +106,7 @@ public class Display {
     }
 
     public int getRotation() {
-        return 0;
+        return widthPx() > heightPx() ? ROTATION_90 : ROTATION_0;
     }
 
     public float getRefreshRate() {
@@ -94,7 +114,8 @@ public class Display {
     }
 
     float getResourcesDensity() {
-        return 2.0f;
+        float d = android.content.VmContext.density();
+        return d > 0f ? d : 2.0f;
     }
 
     public int getDisplayId() {
@@ -112,17 +133,18 @@ public class Display {
         return getAppVsyncOffsetNanos() - 1_000_000L;
     }
     public void getCurrentSizeRange(Point smallest, Point largest) {
-        if (smallest != null) smallest.set(mWidth, mHeight);
-        if (largest != null) largest.set(mWidth, mHeight);
+        int w = widthPx(), h = heightPx();
+        if (smallest != null) smallest.set(w, h);
+        if (largest != null) largest.set(w, h);
     }
     public void getRectSize(Rect out) {
-        if (out != null) out.set(0, 0, mWidth, mHeight);
+        if (out != null) out.set(0, 0, widthPx(), heightPx());
     }
     public int getPixelFormat() { return 1; }
     public int getState() { return STATE_ON; }
     public int getFlags() { return FLAG_SUPPORTS_PROTECTED_BUFFERS; }
-    public int getOrientation() { return 0; }
-    public boolean isValid() { return mWidth > 0 && mHeight > 0; }
+    public int getOrientation() { return getRotation(); }
+    public boolean isValid() { return widthPx() > 0 && heightPx() > 0; }
     public boolean isInternal() { return true; }
     public boolean isWideColorGamut() { return true; }
     public boolean isHdr() { return false; }
@@ -137,7 +159,7 @@ public class Display {
     public DisplayCutout getCutout() { return null; }
     public android.view.DisplayShape getShape() {
         Path path = new Path();
-        path.addRect(0f, 0f, mWidth, mHeight, Path.Direction.CW);
+        path.addRect(0f, 0f, widthPx(), heightPx(), Path.Direction.CW);
         return new DisplayShape(path);
     }
     public RoundedCorner getRoundedCorner(int position) { return null; }
@@ -146,7 +168,7 @@ public class Display {
     public List<FrameRateVelocityPoint> getFrameRateVelocityMapping() {
         return Collections.emptyList();
     }
-    public Mode getMode() { return new Mode(1, mWidth, mHeight, getRefreshRate()); }
+    public Mode getMode() { return new Mode(1, widthPx(), heightPx(), getRefreshRate()); }
     public Mode[] getSupportedModes() { return new Mode[] {getMode()}; }
     public HdrCapabilities getHdrCapabilities() { return HdrCapabilities.EMPTY; }
     public void registerHdrSdrRatioChangedListener(Executor executor,
@@ -292,6 +314,6 @@ public class Display {
 
     @Override
     public String toString() {
-        return "Display(" + this.mWidth + "x" + this.mHeight + ")";
+        return "Display(" + widthPx() + "x" + heightPx() + ")";
     }
 }

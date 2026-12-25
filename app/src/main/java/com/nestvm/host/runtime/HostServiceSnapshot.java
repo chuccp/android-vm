@@ -46,11 +46,31 @@ public final class HostServiceSnapshot {
             appendNetwork(context, values);
             appendLocation(context, values);
             appendDisplay(context, values);
+            appendFeatures(context, values);
             appendGms(values);
             try {
                 NativeBridge.nativeSetHostValues(values.toString());
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    // Host PackageManager system features bridge (guest PackageManager.hasSystemFeature).
+    private static void appendFeatures(Context context, StringBuilder values) {
+        try {
+            android.content.pm.FeatureInfo[] features =
+                    context.getPackageManager().getSystemAvailableFeatures();
+            if (features == null || features.length == 0) return;
+            StringBuilder out = new StringBuilder();
+            for (android.content.pm.FeatureInfo info : features) {
+                String feature = info == null ? null : info.name;
+                if (feature == null || feature.isEmpty()) continue;
+                if (feature.indexOf('|') >= 0 || feature.indexOf('\n') >= 0) continue;
+                if (out.length() > 0) out.append('|');
+                out.append(feature);
+            }
+            if (out.length() > 0) values.append("pm.features=").append(out).append('\n');
+        } catch (Throwable ignored) {
         }
     }
 

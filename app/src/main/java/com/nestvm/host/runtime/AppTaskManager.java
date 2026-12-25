@@ -6,6 +6,7 @@ import android.util.Log;
 
 import com.nestvm.host.NativeBridge;
 import com.nestvm.host.catalog.ApkEntry;
+import com.nestvm.host.catalog.AppShortcut;
 import com.nestvm.host.diagnostics.DiagnosticsRunner;
 import com.nestvm.host.platform.HostObjectBridge;
 import com.nestvm.host.platform.TlsBridge;
@@ -202,6 +203,14 @@ public final class AppTaskManager {
                         // 若创建期间用户已切到另一个 app：本会话在后台继续启动，
                         // 不抢 active；切回时由恢复路径请求全量快照。
                     });
+                    AppShortcut shortcut = task.pendingShortcut;
+                    task.pendingShortcut = null;
+                    if (shortcut != null) {
+                        NativeBridge.nativeSetPendingLaunchIntent(apkPath, shortcut.action,
+                                shortcut.data, shortcut.targetPackage, shortcut.targetClass);
+                    } else {
+                        NativeBridge.nativeSetPendingLaunchIntent(apkPath, "", "", "", "");
+                    }
                     report = NativeBridge.nativeRunAppProcess(processId, runtimeDex, apkPath);
                 }
             } catch (Throwable t) {

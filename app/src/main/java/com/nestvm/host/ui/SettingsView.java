@@ -42,6 +42,8 @@ final class SettingsView {
 
         void onLocationSettingsChanged();
 
+        void onDebugModeChanged(boolean enabled);
+
         void onClosed();
     }
 
@@ -51,6 +53,7 @@ final class SettingsView {
     private static final int PAGE_DETAIL = 3;
     private static final int PAGE_NETWORK = 4;
     private static final int PAGE_LOCATION = 5;
+    private static final int PAGE_SYSTEM = 6;
     static final int REQUEST_LOCATION_PERMISSION = 4101;
 
     final FrameLayout root;
@@ -59,6 +62,7 @@ final class SettingsView {
     private final Listener listener;
     private final FrameLayout page;
     private int currentPage = PAGE_MAIN;
+    private boolean detailFromDesktop;
 
     SettingsView(Activity activity, List<ApkEntry> apps, Listener listener) {
         this.activity = activity;
@@ -80,7 +84,14 @@ final class SettingsView {
     }
 
     void open() {
+        detailFromDesktop = false;
         showMain();
+        root.setVisibility(View.VISIBLE);
+    }
+
+    /** 从桌面“查看应用信息”直接进入应用详情，返回时回到桌面。 */
+    void openAppInfo(ApkEntry app) {
+        showDetail(app, true);
         root.setVisibility(View.VISIBLE);
     }
 
@@ -88,6 +99,7 @@ final class SettingsView {
         if (root.getVisibility() != View.VISIBLE) return;
         root.setVisibility(View.GONE);
         currentPage = PAGE_MAIN;
+        detailFromDesktop = false;
         listener.onClosed();
     }
 
@@ -96,12 +108,13 @@ final class SettingsView {
         if (!isOpen()) return false;
         switch (currentPage) {
             case PAGE_DETAIL:
-                showAppList();
+                leaveDetail();
                 break;
             case PAGE_LANGUAGE:
             case PAGE_APPS:
             case PAGE_NETWORK:
             case PAGE_LOCATION:
+            case PAGE_SYSTEM:
                 showMain();
                 break;
             default:
@@ -119,6 +132,13 @@ final class SettingsView {
         LinearLayout content = startPage("设置", "‹ 返回", this::close);
 
         LinearLayout card = card();
+        card.addView(buildEntryRow(
+                "系统设置",
+                "调试模式 · " + (VmSettings.isDebugModeEnabled(activity) ? "已开启" : "已关闭"),
+                this::showSystemSettings), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        card.addView(divider());
         card.addView(buildEntryRow(
                 "虚拟环境语言",
                 VmSettings.labelForTag(VmSettings.getLocaleTag(activity)),
@@ -487,6 +507,45 @@ final class SettingsView {
         return button;
     }
 
+    // ---- 二级：系统设置（调试模式） ----
+
+    private void showSystemSettings() {
+        currentPage = PAGE_SYSTEM;
+        page.removeAllViews();
+        LinearLayout content = startPage("系统设置", "‹ 设置", this::showMain);
+
+        LinearLayout card = card();
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(HostTheme.dp(activity, 16), HostTheme.dp(activity, 14),
+                HostTheme.dp(activity, 16), HostTheme.dp(activity, 14));
+
+        LinearLayout texts = new LinearLayout(activity);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(text("调试模式", 15, HostTheme.TEXT));
+        TextView summary = text("打开应用时显示内存与 CPU 透明浮窗", 12,
+                HostTheme.TEXT_SECONDARY);
+        summary.setPadding(0, HostTheme.dp(activity, 3), 0, 0);
+        texts.addView(summary);
+        row.addView(texts, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch debugSwitch = new Switch(activity);
+        debugSwitch.setChecked(VmSettings.isDebugModeEnabled(activity));
+        debugSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
+            VmSettings.setDebugModeEnabled(activity, checked);
+            listener.onDebugModeChanged(checked);
+        });
+        row.addView(debugSwitch);
+        row.setOnClickListener(view -> debugSwitch.toggle());
+        card.addView(row, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        content.addView(card);
+        content.addView(hintText("开启后，打开任意应用时右上角会显示当前进程内存和 CPU 占用信息；浮窗透明且不拦截应用操作。"));
+    }
+
     // ---- 二级：虚拟环境语言 ----
 
     private void showLanguage() {
@@ -576,7 +635,7 @@ final class SettingsView {
             row.addView(texts, new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             row.addView(text("›", 18, HostTheme.TEXT_SECONDARY));
-            row.setOnClickListener(view -> showDetail(app));
+            row.setOnClickListener(view -> showDetail(app, false));
             card.addView(row, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -587,10 +646,21 @@ final class SettingsView {
 
     // ---- 三级：应用详情 ----
 
-    private void showDetail(ApkEntry app) {
+    private void leaveDetail() {
+        if (detailFromDesktop) {
+            detailFromDesktop = false;
+            close();
+        } else {
+            showAppList();
+        }
+    }
+
+    private void showDetail(ApkEntry app, boolean fromDesktop) {
         currentPage = PAGE_DETAIL;
+        detailFromDesktop = fromDesktop;
         page.removeAllViews();
-        LinearLayout content = startPage("应用详情", "‹ 已安装应用", this::showAppList);
+        LinearLayout content = startPage("应用详情",
+                fromDesktop ? "‹ 桌面" : "‹ 已安装应用", this::leaveDetail);
 
         LinearLayout heading = new LinearLayout(activity);
         heading.setOrientation(LinearLayout.HORIZONTAL);

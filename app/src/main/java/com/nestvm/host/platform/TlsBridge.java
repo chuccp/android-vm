@@ -88,6 +88,7 @@ public final class TlsBridge {
     private static final AtomicLong NEXT_HANDLE = new AtomicLong();
     private static final ConcurrentHashMap<Long, Conn> CONNS = new ConcurrentHashMap<>();
 
+    private static final java.util.Set<Long> READ_LOG_SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final ExecutorService IO_POOL =
             Executors.newCachedThreadPool(new ThreadFactory() {
                 private final AtomicLong seq = new AtomicLong();
@@ -262,6 +263,9 @@ public final class TlsBridge {
                 }
                 final int readTimeout = timeoutMs;
                 final int want = maxBytes <= 0 ? 8192 : Math.min(maxBytes, MAX_REPLY_BYTES);
+                if (DEBUG_IO && READ_LOG_SEEN.add(handle)) {
+                    Log.d(TAG, "ROP h=" + handle + " " + host + " want=" + want + " t=" + readTimeout);
+                }
                 IO_POOL.execute(() -> {
                     try {
                         byte[] buffer = READ_BUFFERS.get();
@@ -713,7 +717,12 @@ public final class TlsBridge {
                 int n = Math.min(length, 512);
                 String head = new String(data, offset, n, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
-                Log.d(TAG, "REQ h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
+                Log.d(TAG, "REQ h=" + handle + " " + host + " len=" + length + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
+                if (length <= 64) {
+                    StringBuilder hx = new StringBuilder();
+                    for (int i = 0; i < length; i++) hx.append(String.format("%02x", data[offset + i] & 0xff));
+                    Log.d(TAG, "REQHEX h=" + handle + " " + hx);
+                }
             }
             output.write(data, offset, length);
             output.flush();
@@ -757,6 +766,10 @@ public final class TlsBridge {
                 String head = new String(buffer, 0, lim, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
                 Log.d(TAG, "RSP h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
+            } else if (DEBUG_IO) {
+                Log.d(TAG, "RSPB h=" + handle + " " + host + " n=" + n
+                        + " b0=" + (buffer[0] & 0xff) + " b1=" + (n > 1 ? (buffer[1] & 0xff) : 0)
+                        + " b2=" + (n > 2 ? (buffer[2] & 0xff) : 0) + " b3=" + (n > 3 ? (buffer[3] & 0xff) : 0));
             }
             return n;
         }

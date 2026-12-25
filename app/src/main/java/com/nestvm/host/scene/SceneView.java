@@ -499,9 +499,27 @@ public final class SceneView extends FrameLayout implements PressFeedbackHost {
     }
 
     private void bringOverlaysToFront() {
-        if (popupAnchor != null && popupAnchor.getParent() == this) {
-            popupAnchor.bringToFront();
+        View popup = popupAnchor != null && popupAnchor.getParent() == this
+                ? popupAnchor : null;
+        View edit = editor.overlayView();
+        // 宿主 ViewGroup 的 bringToFront 会 remove/add 并 requestLayout；
+        // 每帧无脑调用会让整棵宿主视图树每帧重新 measure/layout。
+        // 只有新增 band 或 overlay 后才需要重排，已就位时直接跳过。
+        int count = getChildCount();
+        int at = count - 1;
+        boolean ordered = true;
+        View[] desired = {popup, edit, accessibilityAnchor};
+        for (int i = desired.length - 1; i >= 0; i--) {
+            View view = desired[i];
+            if (view == null) continue;
+            if (at < 0 || getChildAt(at) != view) {
+                ordered = false;
+                break;
+            }
+            at--;
         }
+        if (ordered) return;
+        if (popup != null) popup.bringToFront();
         editor.bringToFront();
         accessibilityAnchor.bringToFront();
     }

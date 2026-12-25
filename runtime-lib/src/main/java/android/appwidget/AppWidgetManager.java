@@ -115,6 +115,11 @@ public class AppWidgetManager {
         return new ArrayList<>();
     }
 
+    public List<AppWidgetProviderInfo> getInstalledProvidersForPackage(
+            String packageName, android.os.UserHandle profile) {
+        return new ArrayList<>();
+    }
+
     public int[] getAppWidgetIdsForHost(ComponentName host) {
         return new int[0];
     }

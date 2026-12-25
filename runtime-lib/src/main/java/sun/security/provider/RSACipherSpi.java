@@ -77,7 +77,9 @@ public final class RSACipherSpi extends CipherSpi {
 
     @Override
     protected void engineSetMode(String mode) throws NoSuchAlgorithmException {
-        if (mode == null || !mode.equalsIgnoreCase("ECB")) {
+        // Android/BouncyCastle 与 Conscrypt 接受 "RSA/None/*"（等价 ECB）。
+        if (mode == null || !(mode.equalsIgnoreCase("ECB")
+                || mode.equalsIgnoreCase("None"))) {
             throw new NoSuchAlgorithmException("Unsupported RSA mode: " + mode);
         }
         this.mode = "ECB";

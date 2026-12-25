@@ -46,6 +46,7 @@ Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t 
 Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void NotifyGuestLocaleFromConfiguration(VMState& state, VObject* cfg);
 Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ResGetIntArray(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetResourcePackageName(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
 Value ResOpenXmlParser(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

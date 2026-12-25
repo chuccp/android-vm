@@ -79,6 +79,31 @@ Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   return r;
 }
 
+// android.content.pm.VmHostFeatures.has(String)：宿主 PackageManager 特性真值
+// （HostServiceSnapshot 以 '|' 分隔下发 pm.features）。
+Value VmHostFeaturesHas(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.i = 0;
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const std::string feature = Mutf8Arg(args[0]);
+  if (feature.empty()) return r;
+  std::string features;
+  if (!hostbridge::GetHostValue("pm.features", &features) || features.empty()) return r;
+  size_t start = 0;
+  while (start <= features.size()) {
+    size_t end = features.find('|', start);
+    if (end == std::string::npos) end = features.size();
+    if (features.compare(start, end - start, feature) == 0) {
+      r.i = 1;
+      return r;
+    }
+    if (end == features.size()) break;
+    start = end + 1;
+  }
+  return r;
+}
+
 // LocationManager 单例（AOSP getSystemService(LOCATION_SERVICE) 缓存面同形）。
 VObject* AllocLocationManager(VMState& state) {
   if (state.guest.services.location_manager != nullptr) return state.guest.services.location_manager;
@@ -119,6 +144,18 @@ VObject* AllocTelephonyManager(VMState& state) {
 // Context.getSystemService(String)：audio -> AudioManager 单例；phone -> 桥接
 // TelephonyManager（宿主真值快照）；其余 null（未桥接服务不伪造身份）。
 
+namespace {
+VObject* AllocShortcutManager(VMState& state, VObject* context) {
+  Value arg{};
+  arg.ref = reinterpret_cast<ObjHeader*>(context);
+  bool sm_ok = true;
+  VObject* sm = NewLibObject(state, "Landroid/content/pm/ShortcutManager;",
+                             {"Landroid/content/Context;"}, &arg, 1, &sm_ok);
+  if (sm == nullptr) state.ClearException();
+  return sm;
+}
+}  // namespace
+
 Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
@@ -155,6 +192,10 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
   } else if (name == "notification") {
     // AOSP Context.NOTIFICATION_SERVICE = "notification"（宿主通知桥单例）
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
+  } else if (name == "shortcut") {
+    // AOSP Context.SHORTCUT_SERVICE = "shortcut"（guest ShortcutManager：
+    // 记录应用动态快捷方式，供宿主桌面长按菜单展示）
+    r.ref = reinterpret_cast<ObjHeader*>(AllocShortcutManager(state, self));
   } else if (name == "appops") {
     bool app_ops_ok = true;
     VObject* manager =
@@ -254,6 +295,25 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
     VObject* lm = NewLibObject(state, "Landroid/app/LocaleManager;", {}, nullptr, 0, &lm_ok);
     if (lm == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(lm);
+  } else if (name == "power") {
+    // AOSP Context.POWER_SERVICE = "power"：lib PowerManager（交互态/亮屏投影；
+    // RN 原生模块构造时按非空 PowerManager 解包，缺此 NPE 导致 createReactContext 中断）。
+    bool pm_ok = true;
+    VObject* pm = NewLibObject(state, "Landroid/os/PowerManager;", {}, nullptr, 0, &pm_ok);
+    if (pm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(pm);
+  } else if (name == "alarm") {
+    // AOSP Context.ALARM_SERVICE = "alarm"：lib AlarmManager（本地调度 no-op）。
+    bool al_ok = true;
+    VObject* al = NewLibObject(state, "Landroid/app/AlarmManager;", {}, nullptr, 0, &al_ok);
+    if (al == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(al);
+  } else if (name == "keyguard") {
+    // AOSP Context.KEYGUARD_SERVICE = "keyguard"：lib KeyguardManager（无锁屏投影）。
+    bool kg_ok = true;
+    VObject* kg = NewLibObject(state, "Landroid/app/KeyguardManager;", {}, nullptr, 0, &kg_ok);
+    if (kg == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(kg);
   }
   return r;
 }
@@ -262,7 +322,6 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
 // Class 镜像对象即 VClass*（VM 类元数据同形）。
 Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok) {
-  (void)self;
   *ok = true;
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
@@ -297,6 +356,8 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     r.ref = reinterpret_cast<ObjHeader*>(AllocLocationManager(state));
   } else if (klass->descriptor == "Landroid/app/NotificationManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocNotificationManager(state));
+  } else if (klass->descriptor == "Landroid/content/pm/ShortcutManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(AllocShortcutManager(state, self));
   } else if (klass->descriptor == "Landroid/content/ClipboardManager;") {
     bool cb_ok = true;
     VObject* cb = NewLibObject(state, "Landroid/content/ClipboardManager;", {}, nullptr, 0,
@@ -371,6 +432,21 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     VObject* lm = NewLibObject(state, "Landroid/app/LocaleManager;", {}, nullptr, 0, &lm_ok);
     if (lm == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(lm);
+  } else if (klass->descriptor == "Landroid/os/PowerManager;") {
+    bool pm_ok = true;
+    VObject* pm = NewLibObject(state, "Landroid/os/PowerManager;", {}, nullptr, 0, &pm_ok);
+    if (pm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(pm);
+  } else if (klass->descriptor == "Landroid/app/AlarmManager;") {
+    bool al_ok = true;
+    VObject* al = NewLibObject(state, "Landroid/app/AlarmManager;", {}, nullptr, 0, &al_ok);
+    if (al == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(al);
+  } else if (klass->descriptor == "Landroid/app/KeyguardManager;") {
+    bool kg_ok = true;
+    VObject* kg = NewLibObject(state, "Landroid/app/KeyguardManager;", {}, nullptr, 0, &kg_ok);
+    if (kg == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(kg);
   }
   return r;
 }

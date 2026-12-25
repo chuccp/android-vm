@@ -48,9 +48,9 @@ void AssertBuiltinRegistration(const std::vector<VClass*>& all,
 // 的失败路径把状态退回 kResolved（重试友好），若不在调用侧收口，失败的
 // <clinit> 会被反复重跑（每次重跑 = 静态字段字面量解密清单重新走一遍 =
 // "循环不推进"原地打转实证）。登记表挂 VClass* 为键，只增不清。
-void NoteClinitFailure(VClass* klass);
+void NoteClinitFailure(VMState* state, VClass* klass);
 void ResetFailedClinitTable();
-bool IsClinitFailed(const VClass* klass);
+bool IsClinitFailed(const VMState* state, const VClass* klass);
 
 // java.lang.* 标准 native 方法（Float/Double 位转换等）绑定到 VM intrinsic。
 // 类加载（DefineClass）后调用：给 vendored Float/Double 等 lib 类的 native 方法

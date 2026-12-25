@@ -3,23 +3,27 @@ package android.security;
 /**
  * Guest 侧 android.security.NetworkSecurityPolicy（AOSP 公开面补齐）。
  *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
+ * <p>Android 上 getInstance() 永不返回 null，OkHttp 会反射调用 getInstance()
+ * 再在实例上调用 isCleartextTrafficPermitted(host)。这里返回进程级单例；
+ * VM 网络桥不强制拦截明文流量，因此默认允许明文（等价于 manifest 声明
+ * usesCleartextTraffic=true / 旧 targetSdk 的默认行为）。
  */
 public class NetworkSecurityPolicy {
+
+    private static final NetworkSecurityPolicy INSTANCE = new NetworkSecurityPolicy();
 
     public NetworkSecurityPolicy() {
     }
 
     public static android.security.NetworkSecurityPolicy getInstance() {
-        return null;
+        return INSTANCE;
     }
 
     public boolean isCleartextTrafficPermitted() {
-        return false;
+        return true;
     }
 
     public boolean isCleartextTrafficPermitted(java.lang.String a0) {
-        return false;
+        return true;
     }
 }

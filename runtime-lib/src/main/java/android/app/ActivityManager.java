@@ -301,7 +301,7 @@ public class ActivityManager {
         }
     }
 
-    public class TaskDescription implements android.os.Parcelable {
+    public static class TaskDescription implements android.os.Parcelable {
 
         public static final android.os.Parcelable.Creator CREATOR = null;
 
@@ -372,38 +372,38 @@ public class ActivityManager {
             return false;
         }
 
-        public final class Builder {
-
+        public static final class Builder {
+            private final TaskDescription mDescription = new TaskDescription();
 
             public Builder() {
             }
 
             public android.app.ActivityManager.TaskDescription.Builder setLabel(java.lang.String a0) {
-                return null;
+                return this;
             }
 
             public android.app.ActivityManager.TaskDescription.Builder setIcon(int a0) {
-                return null;
+                return this;
             }
 
             public android.app.ActivityManager.TaskDescription.Builder setPrimaryColor(int a0) {
-                return null;
+                return this;
             }
 
             public android.app.ActivityManager.TaskDescription.Builder setBackgroundColor(int a0) {
-                return null;
+                return this;
             }
 
             public android.app.ActivityManager.TaskDescription.Builder setStatusBarColor(int a0) {
-                return null;
+                return this;
             }
 
             public android.app.ActivityManager.TaskDescription.Builder setNavigationBarColor(int a0) {
-                return null;
+                return this;
             }
 
             public android.app.ActivityManager.TaskDescription build() {
-                return null;
+                return mDescription;
             }
         }
     }

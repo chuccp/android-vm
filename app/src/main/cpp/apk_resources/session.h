@@ -286,6 +286,11 @@ bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::str
 bool LookupResourceStringArray(const std::string& apk_path, uint32_t res_id,
                                std::vector<std::string>* out, std::string* error);
 
+// resId -> 整数数组（resources.arsc array type：complex bag 逐项解析为 int，
+// 引用项沿 Res_value reference 链取终值）。Resources.getIntArray 语义源。
+bool LookupResourceIntArray(const std::string& apk_path, uint32_t res_id,
+                            std::vector<int32_t>* out, std::string* error);
+
 // resId -> 类型化值（Res_value；reference 链解析到终值，最多 16 跳）。
 // 终值 TYPE_STRING（0x03）时 *out_string 填全局 string pool 值（data = 池索引）；
 // 其余类型（color/dimen/int/bool）由调用方按 Android complex 口径解释 data。

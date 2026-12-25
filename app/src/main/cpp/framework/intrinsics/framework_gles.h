@@ -29,6 +29,8 @@ Value EglDestroySurface(VMState &state, VObject *self, const Value *args,
                         size_t count, bool *ok);
 Value EglTerminate(VMState &state, VObject *self, const Value *args,
                    size_t count, bool *ok);
+Value EglReleaseThread(VMState &state, VObject *self, const Value *args,
+                       size_t count, bool *ok);
 Value EglGetError(VMState &state, VObject *self, const Value *args,
                   size_t count, bool *ok);
 Value EglSwapBuffers(VMState &state, VObject *self, const Value *args,
@@ -64,5 +66,33 @@ Value GlesGetError(VMState &state, VObject *self, const Value *args,
                    size_t count, bool *ok);
 Value GlesGetString(VMState &state, VObject *self, const Value *args,
                     size_t count, bool *ok);
+Value GlesGenTextures(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
+Value GlesDeleteTextures(VMState &state, VObject *self, const Value *args,
+                         size_t count, bool *ok);
+Value GlesBindTexture(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
+Value GlesActiveTexture(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value GlesTexParameteri(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value GlesTexImage2D(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesTexSubImage2D(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value GlesGetIntegerv(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
+Value GlesBindFramebuffer(VMState &state, VObject *self, const Value *args,
+                          size_t count, bool *ok);
+Value GlesFramebufferTexture2D(VMState &state, VObject *self, const Value *args,
+                               size_t count, bool *ok);
+Value GlesGetShaderInfoLog(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesGetProgramInfoLog(VMState &state, VObject *self, const Value *args,
+                            size_t count, bool *ok);
+Value GlesDeleteShader(VMState &state, VObject *self, const Value *args,
+                       size_t count, bool *ok);
+Value GlesDeleteProgram(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
 
 } // namespace nestvm::runtime

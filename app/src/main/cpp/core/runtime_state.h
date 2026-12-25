@@ -97,14 +97,14 @@ struct GuestServiceState {
 };
 
 struct GuestInputState {
-  std::map<VObject*, ObjHeader*> touch_delegates;
-  std::map<VObject*, ObjHeader*> touch_listeners;
-  std::map<VObject*, bool> touch_pressed;
-  std::map<VObject*, int64_t> touch_down_time;
-  std::map<VObject*, float> touch_down_x;
-  std::map<VObject*, float> touch_down_y;
-  std::map<VObject*, bool> touch_long_dispatched;
-  std::map<VObject*, std::pair<int32_t, int32_t>> text_selection;
+  std::unordered_map<VObject*, ObjHeader*> touch_delegates;
+  std::unordered_map<VObject*, ObjHeader*> touch_listeners;
+  std::unordered_map<VObject*, bool> touch_pressed;
+  std::unordered_map<VObject*, int64_t> touch_down_time;
+  std::unordered_map<VObject*, float> touch_down_x;
+  std::unordered_map<VObject*, float> touch_down_y;
+  std::unordered_map<VObject*, bool> touch_long_dispatched;
+  std::unordered_map<VObject*, std::pair<int32_t, int32_t>> text_selection;
   VObject* pointer_target = nullptr;
   float pointer_down_global_x = 0.0f;
   float pointer_down_global_y = 0.0f;
@@ -119,59 +119,67 @@ struct GuestInputState {
   bool pointer_handled = false;
   VObject* pointer_capture_view = nullptr;
   std::vector<GuestFlingState> active_flings;
-  std::map<VObject*, std::pair<int32_t, int32_t>> view_overscroll;
+  std::unordered_map<VObject*, std::pair<int32_t, int32_t>> view_overscroll;
   int32_t overscroll_age_ms = -1;
   bool overscroll_snapshot_seen = false;
+};
+
+struct DrawableStateApplied {
+  ObjHeader* drawable = nullptr;
+  uint8_t mask = 0;
 };
 
 struct GuestViewState {
   // object_id -> (view identity, generation) used by the UI snapshot walker.
   std::unordered_map<uint32_t, std::pair<VObject*, uint32_t>> object_generations;
-  std::map<VObject*, VObject*> context_themes;
-  std::map<VObject*, VObject*> view_overlays;
-  std::map<VObject*, std::vector<VObject*>> component_callbacks;
-  std::map<VObject*, std::vector<std::string>> intent_filter_actions;
-  std::map<VObject*, std::vector<std::string>> intent_filter_categories;
-  std::map<VObject*, std::pair<int32_t, int32_t>> view_min_sizes;
+  std::unordered_map<VObject*, VObject*> context_themes;
+  std::unordered_map<VObject*, VObject*> view_overlays;
+  std::unordered_map<VObject*, std::vector<VObject*>> component_callbacks;
+  std::unordered_map<VObject*, std::vector<std::string>> intent_filter_actions;
+  std::unordered_map<VObject*, std::vector<std::string>> intent_filter_categories;
+  std::unordered_map<VObject*, std::pair<int32_t, int32_t>> view_min_sizes;
   // VmHostView 绑定出来的宿主真 View 句柄（guest View 实例 -> HostUiBridge 句柄）。
-  std::map<VObject*, int64_t> host_view_handles;
-  std::map<VObject*, VObject*> view_tree_observers;
+  std::unordered_map<VObject*, int64_t> host_view_handles;
+  std::unordered_map<VObject*, VObject*> view_tree_observers;
   std::set<VObject*> layout_requested_views;
   bool layout_requested = false;
   bool draw_requested = false;
   bool window_focused = false;
   bool view_attached = false;
-  std::map<VObject*, int> view_selected;
-  std::map<VObject*, int> view_activated;
-  std::map<VObject*, float> view_rotation;
-  std::map<VObject*, ObjHeader*> view_content_description;
-  std::map<VObject*, int32_t> view_background_resource;
-  std::map<VObject*, ObjHeader*> view_background_drawable;
-  std::map<VObject*, int32_t> view_background_tint;
-  std::map<VObject*, int32_t> view_text_style;
-  std::map<VObject*, std::string> view_font_family;
-  std::map<VObject*, bool> view_focusable;
-  std::map<VObject*, bool> view_focused;
-  std::map<VObject*, std::array<int32_t, 4>> view_next_focus;
-  std::map<VObject*, ObjHeader*> view_focus_listener;
-  std::map<VObject*, float> view_scale_x;
-  std::map<VObject*, float> view_scale_y;
-  std::map<VObject*, float> view_elevation;
-  std::map<VObject*, float> view_translation_z;
-  std::map<VObject*, bool> view_include_font_padding;
-  std::map<VObject*, float> view_line_spacing_extra;
-  std::map<VObject*, float> view_line_spacing_multiplier;
-  std::map<VObject*, float> view_letter_spacing;
-  std::map<VObject*, bool> view_clip_children;
-  std::map<VObject*, bool> view_clip_to_padding;
-  std::map<VObject*, bool> view_enabled;
-  std::map<VObject*, bool> view_fits_system_windows;
-  std::map<VObject*, int> view_important_for_accessibility;
-  std::map<VObject*, int> view_accessibility_live_region;
-  std::map<VObject*, VObject*> view_insets_listener;
-  std::map<VObject*, VObject*> view_animation;
-  std::map<VObject*, VObject*> view_layout_animation;
-  std::map<VObject*, VObject*> view_layout_transition;
+  std::unordered_map<VObject*, int> view_selected;
+  std::unordered_map<VObject*, int> view_activated;
+  std::unordered_map<VObject*, float> view_rotation;
+  std::unordered_map<VObject*, ObjHeader*> view_content_description;
+  std::unordered_map<VObject*, int32_t> view_background_resource;
+  std::unordered_map<VObject*, ObjHeader*> view_background_drawable;
+  std::unordered_map<VObject*, int32_t> view_background_tint;
+  std::unordered_map<VObject*, int32_t> view_text_style;
+  std::unordered_map<VObject*, std::string> view_font_family;
+  std::unordered_map<VObject*, bool> view_focusable;
+  std::unordered_map<VObject*, bool> view_focused;
+  std::unordered_map<VObject*, std::array<int32_t, 4>> view_next_focus;
+  std::unordered_map<VObject*, ObjHeader*> view_focus_listener;
+  std::unordered_map<VObject*, float> view_scale_x;
+  std::unordered_map<VObject*, float> view_scale_y;
+  std::unordered_map<VObject*, float> view_elevation;
+  std::unordered_map<VObject*, float> view_translation_z;
+  std::unordered_map<VObject*, bool> view_include_font_padding;
+  std::unordered_map<VObject*, float> view_line_spacing_extra;
+  std::unordered_map<VObject*, float> view_line_spacing_multiplier;
+  std::unordered_map<VObject*, float> view_letter_spacing;
+  std::unordered_map<VObject*, bool> view_clip_children;
+  std::unordered_map<VObject*, bool> view_clip_to_padding;
+  std::unordered_map<VObject*, bool> view_enabled;
+  std::unordered_map<VObject*, bool> view_fits_system_windows;
+  std::unordered_map<VObject*, int> view_important_for_accessibility;
+  std::unordered_map<VObject*, int> view_accessibility_live_region;
+  std::unordered_map<VObject*, VObject*> view_insets_listener;
+  std::unordered_map<VObject*, VObject*> view_animation;
+  std::unordered_map<VObject*, VObject*> view_layout_animation;
+  std::unordered_map<VObject*, VObject*> view_layout_transition;
+  // 已下发给 StateListDrawable 的最后状态集合（drawable + 状态位），避免每帧
+  // 对同一视图重复分配 int[] 并执行 guest setState 虚调用。
+  std::unordered_map<VObject*, DrawableStateApplied> view_drawable_state_applied;
   std::unordered_map<VObject*, ClickEntry> click_entries;
   uint64_t click_generation = 0;
   uint64_t next_snapshot_id = 1;
@@ -198,13 +206,13 @@ struct GuestRenderState {
   std::set<VObject*> egl_gpu_surfaces;
   std::set<void*> egl_external_surfaces;
   std::set<VObject*> egl_external_surface_objects;
-  std::map<VObject*, std::vector<render::DrawCommand>> view_draws;
+  std::unordered_map<VObject*, std::vector<render::DrawCommand>> view_draws;
   // app-owned ViewGroup 覆写 dispatchDraw 的自绘命令流（AOSP dispatchDraw 语义：
   // 在子树之后/之前绘制），宿主在子树之后按层合成。
-  std::map<VObject*, std::vector<render::DrawCommand>> view_overlay_draws;
+  std::unordered_map<VObject*, std::vector<render::DrawCommand>> view_overlay_draws;
   // View.onDrawForeground 绘制的 mForeground Drawable（含应用自定义 Drawable）
   // 命令流：AOSP 语义在子树之后绘制，录制与缓存策略同 onDraw。
-  std::map<VObject*, std::vector<render::DrawCommand>> view_foreground_draws;
+  std::unordered_map<VObject*, std::vector<render::DrawCommand>> view_foreground_draws;
   // 显示列表缓存（AOSP RenderNode/display-list 语义）：被 invalidate 过的
   // app-owned 自绘视图才需要在下一帧重新录制 onDraw/dispatchDraw 命令流。
   // invalidate()/invalidateDisplayList() 可在任意 guest 线程调用（AOSP 的

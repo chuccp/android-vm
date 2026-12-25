@@ -124,6 +124,7 @@ bool IsViewFocusable(VMState& state, VObject* view);
 bool IsViewFocused(VMState& state, VObject* view);
 void SetViewNextFocusId(VMState& state, VObject* view, int direction, int32_t id);
 int32_t GetViewNextFocusId(VMState& state, VObject* view, int direction);
+void GetViewNextFocusIds(VMState& state, VObject* view, int32_t out_ids[4]);
 void SetViewFocusListener(VMState& state, VObject* view, ObjHeader* listener);
 ObjHeader* GetViewFocusListener(VMState& state, VObject* view);
 bool RequestViewFocus(VMState& state, VObject* view);
@@ -198,6 +199,8 @@ struct ResourceSeam {
                         std::string* error);
   bool (*lookup_string_array)(const std::string& apk_path, uint32_t res_id,
                               std::vector<std::string>* out, std::string* error);
+  bool (*lookup_int_array)(const std::string& apk_path, uint32_t res_id,
+                           std::vector<int32_t>* out, std::string* error);
   // 类型化值（Res_value 终值；LayoutInflater 面 @color/@dimen/@string 解析源）
   bool (*lookup_value)(const std::string& apk_path, uint32_t res_id, uint8_t* out_type,
                        uint32_t* out_data, std::string* out_string, std::string* error);

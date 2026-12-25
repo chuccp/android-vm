@@ -1,6 +1,7 @@
 package android.view;
 
 import android.content.Context;
+import android.util.Log;
 import android.content.VmContext;
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
@@ -582,7 +583,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // AOSP View.layout: 只有 bounds 变化或 PFLAG_LAYOUT_REQUIRED 才走
         // onLayout；measures 被 measure cache 跳过时这里也不会白跑子树布局。
         boolean changed = l != mLeft || t != mTop || r != mRight || b != mBottom;
-        final boolean sizeChanged = (r - l) != (mRight - mLeft) || (b - t) != (mBottom - mTop);
+        final int oldWidth = mRight - mLeft;
+        final int oldHeight = mBottom - mTop;
+        final boolean sizeChanged = (r - l) != oldWidth || (b - t) != oldHeight;
         if (changed || mLayoutRequired) {
             mLayoutRequired = false;
             mLeft = l;
@@ -591,8 +594,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             mBottom = b;
             mPrivateDirty = true;
             if (sizeChanged) {
-                // AOSP View.setFrame/sizeChange：尺寸变化使该 View 的显示列表失效
-                // （onDraw 往往依赖宽高），位置变化则不需要重录。
+                // AOSP View.setFrame/sizeChange：尺寸变化先回调 onSizeChanged，
+                // 再使显示列表失效（自定义 View 常在此计算绘制/点击区域）。
+                onSizeChanged(r - l, b - t, oldWidth, oldHeight);
                 try {
                     VmContext.invalidateDisplayList(this);
                 } catch (Throwable ignored) {
@@ -826,22 +830,30 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void requestLayout() {
-        // A GONE subtree may retain a stale per-view layout flag because it was
-        // skipped by the previous traversal. Host traversal scheduling must
-        // still observe a later visibility/measure request from that subtree.
-        // 只置位：宿主 traversal 由场景帧驱动，不再回调 ART 线程。
-        // AOSP View.requestLayout: every ancestor enters FORCE_LAYOUT so
-        // parent containers (RecyclerView/LayoutManager shouldMeasureChild,
-        // custom layouts consulting isLayoutRequested()) re-measure path to us.
-        View node = this;
-        for (int depth = 0; node != null && depth < 128; depth++) {
-            node.mLayoutRequested = true;
-            if (!(node.mParent instanceof View)) break;
-            node = (View) node.mParent;
+        // AOSP View.requestLayout：置位自身 FORCE_LAYOUT，按 ViewParent 虚调用向
+        // 上传播（父容器可覆写拦截，如 RecyclerView 布局期 startIntercept-
+        // RequestLayout 把子项绑定期的重排合并到本次 dispatchLayout）。不能直接
+        // 遍历所有祖先强制置脏，否则布局期子项 setText/setBackground 会穿透
+        // 拦截器，每帧反复请求整树 layout（RecyclerView 无限重绑）。
+        mLayoutRequested = true;
+        ViewParent parent = mParent;
+        if (parent == null) {
+            try {
+                VmContext.requestLayout(this);
+            } catch (Throwable ignored) {
+            }
+            return;
         }
-        try {
-            VmContext.requestLayout(this);
-        } catch (Throwable ignored) {
+        if (!parent.isLayoutRequested()) {
+            parent.requestLayout();
+            if (!parent.isLayoutRequested()) {
+                // 父容器覆写 requestLayout 但拦截了传播（未置位自身标记）：
+                // 仍需通知宿主调度 traversal，保证延迟的布局/绘制不被饿死。
+                try {
+                    VmContext.requestLayout(this);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -1006,6 +1018,22 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (alpha < 0f) alpha = 0f;
         if (alpha > 1f) alpha = 1f;
         if (mAlpha != alpha) {
+            Log.i("NestAlpha", getClass().getName() + "@"
+                    + System.identityHashCode(this) + " " + mAlpha + "->" + alpha);
+            if (alpha == 0f || (alpha > 0f && alpha < 1.0E-30f)) {
+                try {
+                    StackTraceElement[] st = Thread.currentThread().getStackTrace();
+                    StringBuilder sb = new StringBuilder("ST ");
+                    for (int i = 0; i < st.length && i < 16; i++) {
+                        sb.append(st[i].getClassName()).append('.')
+                          .append(st[i].getMethodName()).append('@')
+                          .append(st[i].getLineNumber()).append(" <- ");
+                    }
+                    Log.i("NestAlphaST", sb.toString());
+                } catch (Throwable t) {
+                    Log.i("NestAlphaST", "err " + t);
+                }
+            }
             mAlpha = alpha;
             invalidate();
         }
@@ -1372,6 +1400,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
         if (!result && onTouchEvent(event)) {
             result = true;
+        }
+        if (result && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            Log.i("NestTouchTrace", "View.hit " + getClass().getName()
+                    + " clickable=" + isClickable() + " listener=" + (mOnTouchListener != null));
         }
         return result;
     }
@@ -1891,6 +1923,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             mBackground.unscheduleSelf(null);
         }
         mBackground = background;
+        if (background != null && background.getClass().getName().contains("GradientDrawable")) {
+            android.util.Log.i("NestVmBgDbg", "View.setBackgroundDrawable " + getClass().getName() + " bg=0x"
+                    + Integer.toHexString(((android.graphics.drawable.GradientDrawable) background).getColor().getDefaultColor())
+                    + " mBackgroundColor=0x" + Integer.toHexString(mBackgroundColor));
+        }
         if (background != null) {
             background.setCallback(mDrawableCallback);
             background.setBounds(0, 0, getWidth(), getHeight());
@@ -1909,7 +1946,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         // AOSP 里设置过背景的 View.getBackground() 必非 null，调用方（如 Kotlin
         // requireNotNull(background)、DrawableKt.toBitmap）会直接解引用；缺省时
         // 生成颜色对应的 ColorDrawable，保持非 null 契约。
-        if (mBackground == null) {
+        // AOSP 语义：未设置背景时返回 null（RN 的 ReactViewGroup 依赖这一点判断
+        // 是否需要把 ReactViewBackgroundDrawable 直接设为背景；若懒建透明
+        // ColorDrawable，会被包成 LayerDrawable 导致背景投影丢失）。
+        // 仅当 inflate 路径直接写入过非透明 mBackgroundColor 时补建，维持
+        // “设置过颜色的 View 背景非 null”契约。
+        if (mBackground == null && mBackgroundColor != 0) {
             mBackground = new ColorDrawable(mBackgroundColor);
         }
         return mBackground;

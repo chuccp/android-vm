@@ -699,17 +699,28 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
     case offsetof(JNINativeInterface, GetVersion):
       cpu.SetReturnValue(JNI_VERSION_1_6);
       return true;
-    case offsetof(JNINativeInterface, DefineClass):
+    case offsetof(JNINativeInterface, DefineClass): {
+      // guest 字符串指针不可直接当 host const char* 用（可能跨映射页，
+      // 末尾字节被截断）；统一按 address_space 读取为 NUL 结尾拷贝。
+      const std::string dc_name = GuestString(cpu.ReadX(1));
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(
           Env()->functions->DefineClass(
-              host_env, reinterpret_cast<const char*>(cpu.ReadX(1)),
+              host_env, dc_name.c_str(),
               reinterpret_cast<jobject>(cpu.ReadX(2)),
               reinterpret_cast<const jbyte*>(cpu.ReadX(3)),
               static_cast<jsize>(cpu.ReadX(4)))));
       return true;
+    }
     case offsetof(JNINativeInterface, FindClass): {
-      const char* name = reinterpret_cast<const char*>(cpu.ReadX(1));
+      const std::string gc_name = GuestString(cpu.ReadX(1));
+      const char* name = gc_name.c_str();
       jclass found = Env()->functions->FindClass(host_env, name);
+#if defined(__ANDROID__)
+      if (found == nullptr) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmFindClass",
+                            "miss %s", GuestString(cpu.ReadX(1)).c_str());
+      }
+#endif
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(found));
       return true;
     }
@@ -751,11 +762,12 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       cpu.SetReturnValue(Env()->functions->Throw(
           host_env, reinterpret_cast<jthrowable>(cpu.ReadX(1))));
       return true;
-    case offsetof(JNINativeInterface, ThrowNew):
+    case offsetof(JNINativeInterface, ThrowNew): {
+      const std::string tn_msg = GuestString(cpu.ReadX(2));
       cpu.SetReturnValue(static_cast<uint64_t>(Env()->functions->ThrowNew(
-          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
-          reinterpret_cast<const char*>(cpu.ReadX(2)))));
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)), tn_msg.c_str())));
       return true;
+    }
     case offsetof(JNINativeInterface, ExceptionCheck):
       cpu.SetReturnValue(Env()->functions->ExceptionCheck(host_env));
       return true;
@@ -827,27 +839,33 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
           host_env, reinterpret_cast<jobject>(cpu.ReadX(1)),
           reinterpret_cast<jclass>(cpu.ReadX(2))));
       return true;
-    case offsetof(JNINativeInterface, GetMethodID):
+    case offsetof(JNINativeInterface, GetMethodID): {
+      const std::string gm_name = GuestString(cpu.ReadX(2));
+      const std::string gm_sig = GuestString(cpu.ReadX(3));
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(
           Env()->functions->GetMethodID(
               host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
-              reinterpret_cast<const char*>(cpu.ReadX(2)),
-              reinterpret_cast<const char*>(cpu.ReadX(3)))));
+              gm_name.c_str(), gm_sig.c_str())));
       return true;
-    case offsetof(JNINativeInterface, GetFieldID):
+    }
+    case offsetof(JNINativeInterface, GetFieldID): {
+      const std::string gf_name = GuestString(cpu.ReadX(2));
+      const std::string gf_sig = GuestString(cpu.ReadX(3));
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(
           Env()->functions->GetFieldID(
               host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
-              reinterpret_cast<const char*>(cpu.ReadX(2)),
-              reinterpret_cast<const char*>(cpu.ReadX(3)))));
+              gf_name.c_str(), gf_sig.c_str())));
       return true;
-    case offsetof(JNINativeInterface, GetStaticFieldID):
+    }
+    case offsetof(JNINativeInterface, GetStaticFieldID): {
+      const std::string gsf_name = GuestString(cpu.ReadX(2));
+      const std::string gsf_sig = GuestString(cpu.ReadX(3));
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(
           Env()->functions->GetStaticFieldID(
               host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
-              reinterpret_cast<const char*>(cpu.ReadX(2)),
-              reinterpret_cast<const char*>(cpu.ReadX(3)))));
+              gsf_name.c_str(), gsf_sig.c_str())));
       return true;
+    }
     case offsetof(JNINativeInterface, GetObjectField):
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(
           Env()->functions->GetObjectField(
@@ -986,10 +1004,12 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       cpu.SetReturnValue(0);
       return true;
     }
-    case offsetof(JNINativeInterface, NewStringUTF):
-      cpu.SetReturnValue(reinterpret_cast<uint64_t>(Env()->functions->NewStringUTF(
-          host_env, reinterpret_cast<const char*>(cpu.ReadX(1)))));
+    case offsetof(JNINativeInterface, NewStringUTF): {
+      const std::string ns_utf = GuestString(cpu.ReadX(1));
+      cpu.SetReturnValue(reinterpret_cast<uint64_t>(
+          Env()->functions->NewStringUTF(host_env, ns_utf.c_str())));
       return true;
+    }
     case offsetof(JNINativeInterface, GetStringUTFLength):
       cpu.SetReturnValue(Env()->functions->GetStringUTFLength(
           host_env, reinterpret_cast<jstring>(cpu.ReadX(1))));
@@ -1190,10 +1210,11 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       cpu.SetReturnValue(0);
       return true;
     case offsetof(JNINativeInterface, GetStaticMethodID): {
-      const char* name = reinterpret_cast<const char*>(cpu.ReadX(2));
-      const char* signature = reinterpret_cast<const char*>(cpu.ReadX(3));
+      const std::string gsm_name = GuestString(cpu.ReadX(2));
+      const std::string gsm_sig = GuestString(cpu.ReadX(3));
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(Env()->functions->GetStaticMethodID(
-          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)), name, signature)));
+          host_env, reinterpret_cast<jclass>(cpu.ReadX(1)),
+          gsm_name.c_str(), gsm_sig.c_str())));
       return true;
     }
     case offsetof(JNINativeInterface, RegisterNatives):

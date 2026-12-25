@@ -8,6 +8,7 @@ import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.InputDevice;
@@ -23,6 +24,7 @@ import com.nestvm.host.NativeBridge;
 import com.nestvm.host.catalog.ApkCatalog;
 import com.nestvm.host.catalog.ApkCatalogController;
 import com.nestvm.host.catalog.ApkEntry;
+import com.nestvm.host.catalog.AppShortcut;
 import com.nestvm.host.runtime.BridgeBoot;
 import com.nestvm.host.diagnostics.DiagnosticsRunner;
 import com.nestvm.host.diagnostics.HostDiagnosticsController;
@@ -111,6 +113,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 单核模拟器下宿主 UI 线程负责帧解码/提交/绘制，需要略高于普通
+        // 后台线程，但不能用 -20：连续动画（骨架屏/下拉刷新）期间 -20 会
+        // 让渲染线程独占 vCPU，把 guest 网络/解析线程饿死。这里对齐 AOSP
+        // DISPLAY 优先级 -4（RenderThread 由系统设 -10），给后台留出 CPU。
+        try {
+            Process.setThreadPriority(-4);
+        } catch (Throwable ignored) {
+        }
         taskManager = new AppTaskManager(new AppTaskManager.Listener() {
             @Override
             public Context context() {
@@ -266,6 +276,7 @@ public class MainActivity extends Activity {
         if (recentsSwitcher != null) recentsSwitcher.destroy();
         if (taskManager != null) taskManager.stopAll();
         PopupMenuBridge.dismissAll();
+        if (hostShell != null) hostShell.release();
         releaseSessionUi();
         super.onDestroy();
     }
@@ -373,6 +384,11 @@ public class MainActivity extends Activity {
             @Override
             public void openApp(ApkEntry entry) {
                 openGuestApp(entry);
+            }
+
+            @Override
+            public void openAppShortcut(ApkEntry entry, AppShortcut shortcut) {
+                openGuestAppShortcut(entry, shortcut);
             }
 
             @Override
@@ -484,6 +500,7 @@ public class MainActivity extends Activity {
         presentation.exitFullscreen();
         runningView.setVisibility(View.GONE);
         desktopView.setVisibility(View.VISIBLE);
+        if (hostShell != null) hostShell.setGuestVisible(false);
         if (hostShell != null) hostShell.notifyAppsChanged();
         refreshApps();
     }
@@ -576,6 +593,7 @@ public class MainActivity extends Activity {
     void openGuestApp(final ApkEntry app) {
         if (app == null || app.apk == null) return;
         AppTask task = taskManager.findOrCreate(app);
+        task.pendingShortcut = null;
         // 多会话（VM 内部多 AppProcess）：任何已存在的后台任务都保留进程/VM 状态。
         // 点击其图标只做“挂起当前前台会话 + 激活并恢复目标任务”，不停止任何进程。
         if (task.hasLiveProcess()) {
@@ -583,6 +601,20 @@ public class MainActivity extends Activity {
             return;
         }
         // 冷启动新任务前，把当前前台会话协作挂起到后台（不销毁）。
+        taskManager.suspendActiveForSwitch(task);
+        activateGuestTask(task);
+    }
+
+    /** 桌面长按菜单启动应用自身快捷方式（冷启动通过 launch Intent 直达）。 */
+    void openGuestAppShortcut(final ApkEntry app, final AppShortcut shortcut) {
+        if (app == null || app.apk == null) return;
+        AppTask task = taskManager.findOrCreate(app);
+        if (task.hasLiveProcess()) {
+            task.pendingShortcut = null;
+            resumeBackgroundTask(task);
+            return;
+        }
+        task.pendingShortcut = shortcut;
         taskManager.suspendActiveForSwitch(task);
         activateGuestTask(task);
     }

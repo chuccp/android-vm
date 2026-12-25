@@ -168,9 +168,15 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
     key.push_back('#');
     key.append(std::to_string(top->dex_pc));
   }
+  const auto& backtrace = state.last_throw_backtrace.get();
+  bool force_report = false;
+  for (size_t i = 0; i < backtrace.size() && i < 12; i++) {
+    if (backtrace[i].find("okhttp3") != std::string::npos) { force_report = true; break; }
+  }
   {
     std::lock_guard<std::mutex> lock(seen_mutex);
-    if (!seen.insert(key).second) return;
+    if (!force_report && !seen.insert(key).second) return;
+    if (force_report && seen.size() < kThrowProbeCap) seen.insert(key);
     // 上限只做内存兜底：真实 app 冷启动的 distinct 异常数远超几百条，
     // 过小的上限会让后段（弹框/引导等）异常被整体静默——命中上限必须留痕。
     if (seen.size() > kThrowProbeCap) {
@@ -192,7 +198,6 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
                         top_m->declaring != nullptr ? top_m->declaring->descriptor.c_str() : "?",
                         top_m->name.c_str(), top->dex_pc, op);
   }
-  const auto& backtrace = state.last_throw_backtrace.get();
   const size_t bt_limit = 6;
   for (size_t i = 0; i < backtrace.size() && i < bt_limit; i++) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmThrow", "  at %s",

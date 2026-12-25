@@ -12,7 +12,13 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     public static final int PADDING_MODE_NEST = 0;
     public static final int PADDING_MODE_STACK = 1;
 
+    private Drawable[] mDrawables;
+
     public LayerDrawable(android.graphics.drawable.Drawable[] a0) {
+        mDrawables = a0 == null ? new Drawable[0] : a0.clone();
+        for (Drawable d : mDrawables) {
+            if (d != null) d.setCallback(this);
+        }
     }
 
     public void inflate(android.content.res.Resources a0, org.xmlpull.v1.XmlPullParser a1, android.util.AttributeSet a2, android.content.res.Resources.Theme a3) {
@@ -30,7 +36,12 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public int addLayer(android.graphics.drawable.Drawable a0) {
-        return 0;
+        Drawable[] next = new Drawable[mDrawables.length + 1];
+        System.arraycopy(mDrawables, 0, next, 0, mDrawables.length);
+        next[mDrawables.length] = a0;
+        if (a0 != null) a0.setCallback(this);
+        mDrawables = next;
+        return next.length - 1;
     }
 
     public android.graphics.drawable.Drawable findDrawableByLayerId(int a0) {
@@ -45,7 +56,7 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public int getNumberOfLayers() {
-        return 0;
+        return mDrawables == null ? 0 : mDrawables.length;
     }
 
     public boolean setDrawableByLayerId(int a0, android.graphics.drawable.Drawable a1) {
@@ -57,10 +68,14 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public void setDrawable(int a0, android.graphics.drawable.Drawable a1) {
+        if (mDrawables == null || a0 < 0 || a0 >= mDrawables.length) return;
+        mDrawables[a0] = a1;
+        if (a1 != null) a1.setCallback(this);
     }
 
     public android.graphics.drawable.Drawable getDrawable(int a0) {
-        return null;
+        if (mDrawables == null || a0 < 0 || a0 >= mDrawables.length) return null;
+        return mDrawables[a0];
     }
 
     public void setLayerSize(int a0, int a1, int a2) {
@@ -152,6 +167,10 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public void draw(android.graphics.Canvas a0) {
+        if (mDrawables == null) return;
+        for (Drawable d : mDrawables) {
+            if (d != null) d.draw(a0);
+        }
     }
 
     public int getChangingConfigurations() {
@@ -205,7 +224,13 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public boolean setVisible(boolean a0, boolean a1) {
-        return false;
+        boolean changed = false;
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) changed |= d.setVisible(a0, a1);
+            }
+        }
+        return changed;
     }
 
     public void setDither(boolean a0) {

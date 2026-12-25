@@ -4,12 +4,16 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
+import com.android.org.conscrypt.SSLParametersImpl;
 
 /**
  * 桥接 SSLSocketFactory：每次 createSocket 向宿主 TLS 栈建立一条独立 TLS
  * 连接（不使用 guest 明文 socket fd；DNS/SNI/证书链/主机名校验由宿主完成）。
  */
 public class BridgedSSLSocketFactory extends SSLSocketFactory {
+    // OkHttp AndroidPlatform 从 SSLSocketFactory 的 sslParameters 字段提取信任管理器。
+    private final SSLParametersImpl sslParameters =
+            new SSLParametersImpl(new BridgedX509TrustManager());
 
     public BridgedSSLSocketFactory() {
     }

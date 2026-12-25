@@ -70,6 +70,15 @@ public class TelephonyManager {
     public TelephonyManager(android.content.Context context) {
     }
 
+    public TelephonyManager createForSubscriptionId(int subscriptionId) {
+        return this;
+    }
+
+    public TelephonyManager createForPhoneAccountHandle(
+            android.telecom.PhoneAccountHandle accountHandle) {
+        return this;
+    }
+
     /**
      * 进程级权限门（TelephonyManager 实例由 C++ 侧直接分配，不走 Java 构造器，
      * 因此不依赖实例字段/构造器初始化 Context）。

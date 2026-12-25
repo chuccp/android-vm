@@ -132,7 +132,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     if (ignored > in.remaining()) return null;
                     in.position(in.position() + (int) ignored);
                     if (bitmapLookup == null && resourceLookup != null) {
-                        command.bitmap = SceneCanvasRenderer.decodeBitmap(
+                        command.bitmap = SceneBitmapCodec.decode(
                                 resourceLookup.apply(command.i[6]));
                     }
                 } else if (command.op == OP_FILL_RECT_GRADIENT) {
@@ -186,7 +186,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
                     command.shaderMatrix = new float[6];
                     System.arraycopy(words, pathCount, command.shaderMatrix, 0, 6);
                     if (bitmapLookup == null && resourceLookup != null) {
-                        command.bitmap = SceneCanvasRenderer.decodeBitmap(
+                        command.bitmap = SceneBitmapCodec.decode(
                                 resourceLookup.apply(command.i[6]));
                     }
                 } else {

@@ -129,8 +129,8 @@ struct MetricsCacheEntry {
   int32_t metrics[5] = {0, 0, 0, 0, 0};
 };
 
-constexpr size_t kMeasureCacheMaxEntries = 2048;
-constexpr size_t kMeasureCacheMaxChars = 256 * 1024;
+constexpr size_t kMeasureCacheMaxEntries = 16384;
+constexpr size_t kMeasureCacheMaxChars = 1024 * 1024;
 constexpr size_t kMetricsCacheMaxEntries = 256;
 
 std::mutex g_font_cache_mu;

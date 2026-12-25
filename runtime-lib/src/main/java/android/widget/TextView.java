@@ -74,6 +74,21 @@ public class TextView extends View {
     /** 最近一次 onMeasure 使用的行高（TextView.getLineHeight 依赖）。 */
     private int mLineHeight = 0;
 
+    // AOSP TextView 用 mLayout 缓存折行结果，重复 traversal 时 measure 为 O(1)。
+    // 这里按影响折行的输入做键缓存（文本/字号/字体/字距缩放/最大行数/available/
+    // includeFontPadding），避免每帧对整棵视图树重新二分测量（跨宿主字体桥往返）。
+    private boolean mMeasureCacheValid;
+    private String mMeasureCacheText;
+    private float mMeasureCacheTextSize;
+    private Typeface mMeasureCacheTypeface;
+    private float mMeasureCacheTextScaleX;
+    private int mMeasureCacheMaxLines;
+    private int mMeasureCacheAvailable;
+    private boolean mMeasureCacheIncludeFontPadding;
+    private int mMeasureCacheLines;
+    private int mMeasureCacheLongestLine;
+    private int mMeasureCacheLineHeight;
+
     // 构造期不做宿主绑定：guest fiber 栈上拿不到宿主 JavaVM（HostJavaEnv::Open
     // 拒绝 attach），宿主控件只能由宿主线程侧按场景导出物化（scene 的
     // class_name + createView 路径）。VmHostView 保留给宿主线程上下文使用。
@@ -158,72 +173,100 @@ public class TextView extends View {
                 ? Integer.MAX_VALUE
                 : Math.max(0, widthSize - getPaddingLeft() - getPaddingRight());
 
-        int lines = 0;
-        int longestLine = 0;
-        int paraStart = 0;
-        for (int i = 0; i <= text.length(); i++) {
-            if (i != text.length() && text.charAt(i) != '\n') continue;
-            final int paraEnd = i;
-            if (paraEnd == paraStart) {
-                lines++; // 空段仍占一行
-            } else {
-                final int whole = (int) Math.ceil(
-                        paint.measureText(text, paraStart, paraEnd));
-                if (whole <= available) {
-                    // 常见路径：整段放得下，只量一次（与旧实现开销相同）。
-                    lines++;
-                    if (whole > longestLine) longestLine = whole;
+        final float textScaleX = paint.getTextScaleX();
+        int lines;
+        int longestLine;
+        final int lineHeight;
+        if (mMeasureCacheValid
+                && available == mMeasureCacheAvailable
+                && mMaxLines == mMeasureCacheMaxLines
+                && mIncludeFontPadding == mMeasureCacheIncludeFontPadding
+                && mTextSize == mMeasureCacheTextSize
+                && mTypeface == mMeasureCacheTypeface
+                && textScaleX == mMeasureCacheTextScaleX
+                && text.equals(mMeasureCacheText)) {
+            lines = mMeasureCacheLines;
+            longestLine = mMeasureCacheLongestLine;
+            lineHeight = mMeasureCacheLineHeight;
+        } else {
+            lines = 0;
+            longestLine = 0;
+            int paraStart = 0;
+            for (int i = 0; i <= text.length(); i++) {
+                if (i != text.length() && text.charAt(i) != '\n') continue;
+                final int paraEnd = i;
+                if (paraEnd == paraStart) {
+                    lines++; // 空段仍占一行
                 } else {
-                    int start = paraStart;
-                    while (start < paraEnd) {
-                        int end = fitEnd(paint, text, start, paraEnd, available);
-                        if (end <= start) end = start + 1;
-                        if (end < paraEnd) {
-                            // AOSP 简单断行（BreakStrategy.SIMPLE）：先在放得下的
-                            // 最后一个空格后断，整词放不下才按字符断。直装实测
-                            // "Guest thread completed" 断成 "Guest thread" /
-                            // "completed"；按字符断会得到 "Guest thread complete"，
-                            // 行数与宿主 StaticLayout 对不上，wrap_content 卡片的
-                            // 高度就会算错（ANDROID API 卡片因此少算一行）。
-                            final int space = text.lastIndexOf(' ', end - 1);
-                            if (space > start) end = space + 1;
-                        }
-                        // 行尾空格不计入行宽（AOSP 折行判断同样不计尾随空白）。
-                        int widthEnd = end;
-                        while (widthEnd > start && text.charAt(widthEnd - 1) == ' ') {
-                            widthEnd--;
-                        }
-                        final int w = (int) Math.ceil(paint.measureText(text, start, widthEnd));
-                        if (w > longestLine) longestLine = w;
+                    final int whole = (int) Math.ceil(
+                            paint.measureText(text, paraStart, paraEnd));
+                    if (whole <= available) {
+                        // 常见路径：整段放得下，只量一次（与旧实现开销相同）。
                         lines++;
-                        start = end;
+                        if (whole > longestLine) longestLine = whole;
+                    } else {
+                        int start = paraStart;
+                        while (start < paraEnd) {
+                            int end = fitEnd(paint, text, start, paraEnd, available);
+                            if (end <= start) end = start + 1;
+                            if (end < paraEnd) {
+                                // AOSP 简单断行（BreakStrategy.SIMPLE）：先在放得下的
+                                // 最后一个空格后断，整词放不下才按字符断。直装实测
+                                // "Guest thread completed" 断成 "Guest thread" /
+                                // "completed"；按字符断会得到 "Guest thread complete"，
+                                // 行数与宿主 StaticLayout 对不上，wrap_content 卡片的
+                                // 高度就会算错（ANDROID API 卡片因此少算一行）。
+                                final int space = text.lastIndexOf(' ', end - 1);
+                                if (space > start) end = space + 1;
+                            }
+                            // 行尾空格不计入行宽（AOSP 折行判断同样不计尾随空白）。
+                            int widthEnd = end;
+                            while (widthEnd > start && text.charAt(widthEnd - 1) == ' ') {
+                                widthEnd--;
+                            }
+                            final int w = (int) Math.ceil(paint.measureText(text, start, widthEnd));
+                            if (w > longestLine) longestLine = w;
+                            lines++;
+                            start = end;
+                        }
                     }
                 }
+                paraStart = i + 1;
             }
-            paraStart = i + 1;
+            if (lines == 0) lines = 1;
+            if (lines > mMaxLines) lines = mMaxLines;
+            // 行高按真实字体度量（ascent/descent）计算：固定 1.2 倍在 42px 字号下
+            // 只有 51px，而宿主实际行高更大，物化后的 TextView 会互相挤压/裁字。
+            final Paint.FontMetricsInt fmi = paint.getFontMetricsInt();
+            // AOSP 口径：includeFontPadding=true（默认）时行高取 bottom - top，
+            // 否则取 descent - ascent。宿主字体度量桥返回真实 Android FontMetricsInt，
+            // 只按 descent - ascent 算会让每行矮掉一份行距（20sp 标题 72 而非 82），
+            // 抽屉 header 因此比直装矮 14px、副标题底部被裁。
+            final int fontMetricsHeight = mIncludeFontPadding
+                    ? fmi.bottom - fmi.top
+                    : fmi.descent - fmi.ascent;
+            // Minikin 行框按行内实际用到的字体取：中文走 Noto Sans CJK fallback，
+            // 行框约 1.4667 em，比拉丁字体(约 1.333 em)高约 10%。宿主字体度量桥只
+            // 给主字体（拉丁）的 fmi，于是中文行每行少 5px@15sp：直装行高 66、
+            // 桥接 61，行距 146 vs 141，两行即累积 10px（组件实验室行底色与文字
+            // 相对直装逐行错开 6–11px）。
+            final int fallbackMetricsHeight = containsCjk(text)
+                    ? (int) Math.ceil(mTextSize * CJK_LINE_HEIGHT_EM) : 0;
+            lineHeight = Math.max(
+                    Math.max((int) Math.ceil(mTextSize * 1.2f), fontMetricsHeight),
+                    fallbackMetricsHeight);
+            mMeasureCacheValid = true;
+            mMeasureCacheText = text;
+            mMeasureCacheTextSize = mTextSize;
+            mMeasureCacheTypeface = mTypeface;
+            mMeasureCacheTextScaleX = textScaleX;
+            mMeasureCacheMaxLines = mMaxLines;
+            mMeasureCacheAvailable = available;
+            mMeasureCacheIncludeFontPadding = mIncludeFontPadding;
+            mMeasureCacheLines = lines;
+            mMeasureCacheLongestLine = longestLine;
+            mMeasureCacheLineHeight = lineHeight;
         }
-        if (lines == 0) lines = 1;
-        if (lines > mMaxLines) lines = mMaxLines;
-        // 行高按真实字体度量（ascent/descent）计算：固定 1.2 倍在 42px 字号下
-        // 只有 51px，而宿主实际行高更大，物化后的 TextView 会互相挤压/裁字。
-        final Paint.FontMetricsInt fmi = paint.getFontMetricsInt();
-        // AOSP 口径：includeFontPadding=true（默认）时行高取 bottom - top，
-        // 否则取 descent - ascent。宿主字体度量桥返回真实 Android FontMetricsInt，
-        // 只按 descent - ascent 算会让每行矮掉一份行距（20sp 标题 72 而非 82），
-        // 抽屉 header 因此比直装矮 14px、副标题底部被裁。
-        final int fontMetricsHeight = mIncludeFontPadding
-                ? fmi.bottom - fmi.top
-                : fmi.descent - fmi.ascent;
-        // Minikin 行框按行内实际用到的字体取：中文走 Noto Sans CJK fallback，
-        // 行框约 1.4667 em，比拉丁字体(约 1.333 em)高约 10%。宿主字体度量桥只
-        // 给主字体（拉丁）的 fmi，于是中文行每行少 5px@15sp：直装行高 66、
-        // 桥接 61，行距 146 vs 141，两行即累积 10px（组件实验室行底色与文字
-        // 相对直装逐行错开 6–11px）。
-        final int fallbackMetricsHeight = containsCjk(text)
-                ? (int) Math.ceil(mTextSize * CJK_LINE_HEIGHT_EM) : 0;
-        final int lineHeight = Math.max(
-                Math.max((int) Math.ceil(mTextSize * 1.2f), fontMetricsHeight),
-                fallbackMetricsHeight);
         mLineCount = lines;
         mLineHeight = lineHeight;
         Drawable[] cds = getCompoundDrawables();
@@ -418,6 +461,11 @@ public class TextView extends View {
             if (mText == null) mText = "";
         }
         return mOriginalText;
+    }
+
+    /** AOSP 同形：TextView.length() 等价于 getText().length()。 */
+    public int length() {
+        return getText().length();
     }
 
     /** AOSP 同形：单参重载按 SP 解释（代码里 setTextSize(15) 即 15sp）。 */
@@ -874,7 +922,97 @@ public class TextView extends View {
 
     /** AOSP TextView 输入类型（InputType.*）与 TransformationMethod 状态面。 */
     private int mInputType;
+    private android.text.method.KeyListener mKeyListener;
     private android.text.method.TransformationMethod mTransformationMethod;
+
+    public void setKeyListener(android.text.method.KeyListener input) {
+        mKeyListener = input;
+        if (input != null) mInputType = input.getInputType();
+    }
+
+    public android.text.method.KeyListener getKeyListener() {
+        return mKeyListener;
+    }
+
+    private int mSelectionStart;
+    private int mSelectionEnd;
+
+    public int getSelectionStart() {
+        int len = getText() == null ? 0 : getText().length();
+        return Math.max(0, Math.min(mSelectionStart, len));
+    }
+
+    public int getSelectionEnd() {
+        int len = getText() == null ? 0 : getText().length();
+        return Math.max(0, Math.min(mSelectionEnd, len));
+    }
+
+    public boolean hasSelection() {
+        return getSelectionEnd() > getSelectionStart();
+    }
+
+    public void setSelection(int index) {
+        setSelection(index, index);
+    }
+
+    public void setSelection(int start, int stop) {
+        int len = getText() == null ? 0 : getText().length();
+        start = Math.max(0, Math.min(start, len));
+        stop = Math.max(0, Math.min(stop, len));
+        mSelectionStart = start;
+        mSelectionEnd = stop;
+        onSelectionChanged(start, stop);
+        invalidate();
+    }
+
+    public void extendSelection(int index) {
+        setSelection(mSelectionStart, index);
+    }
+
+    public void selectAll() {
+        setSelection(0, getText() == null ? 0 : getText().length());
+    }
+
+    protected void onSelectionChanged(int selStart, int selEnd) {
+    }
+
+    private int mBreakStrategy;
+    private int mJustificationMode;
+    private int mHyphenationFrequency;
+    private boolean mShowSoftInputOnFocus = true;
+    private boolean mSelectAllOnFocus;
+    private int mAutoSizeTextType;
+    private int mAutoSizeMinTextSize;
+    private int mAutoSizeMaxTextSize;
+    private int mAutoSizeStepGranularity = -1;
+
+    public int getBreakStrategy() { return mBreakStrategy; }
+    public void setBreakStrategy(int breakStrategy) { mBreakStrategy = breakStrategy; }
+    public int getJustificationMode() { return mJustificationMode; }
+    public void setJustificationMode(int justificationMode) { mJustificationMode = justificationMode; }
+    public int getHyphenationFrequency() { return mHyphenationFrequency; }
+    public void setHyphenationFrequency(int hyphenationFrequency) { mHyphenationFrequency = hyphenationFrequency; }
+    public boolean getShowSoftInputOnFocus() { return mShowSoftInputOnFocus; }
+    public void setShowSoftInputOnFocus(boolean show) { mShowSoftInputOnFocus = show; }
+    public void setSelectAllOnFocus(boolean selectAllOnFocus) { mSelectAllOnFocus = selectAllOnFocus; }
+    public boolean getSelectAllOnFocus() { return mSelectAllOnFocus; }
+    public void setAutoSizeTextTypeWithDefaults(int autoSizeTextType) { mAutoSizeTextType = autoSizeTextType; }
+    public void setAutoSizeTextTypeUniformWithConfiguration(int autoSizeMinTextSize,
+            int autoSizeMaxTextSize, int autoSizeStepGranularity, int unit) {
+        mAutoSizeMinTextSize = autoSizeMinTextSize;
+        mAutoSizeMaxTextSize = autoSizeMaxTextSize;
+        mAutoSizeStepGranularity = autoSizeStepGranularity;
+        mAutoSizeTextType = 1;
+    }
+    public void setAutoSizeTextTypeUniformWithPresetSizes(int[] presetSizes, int unit) {
+        if (presetSizes != null && presetSizes.length > 0) mAutoSizeTextType = 1;
+    }
+    public int getAutoSizeMinTextSize() { return mAutoSizeMinTextSize; }
+    public int getAutoSizeMaxTextSize() { return mAutoSizeMaxTextSize; }
+    public int getAutoSizeStepGranularity() { return mAutoSizeStepGranularity; }
+    public int getAutoSizeTextType() { return mAutoSizeTextType; }
+    public void setTextAppearance(int resId) { setTextAppearance(getContext(), resId); }
+    public void setTextAppearance(Context context, int resId) { }
 
     public void setInputType(int type) {
         mInputType = type;

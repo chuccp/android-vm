@@ -5,6 +5,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -452,6 +453,10 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     thread->started_ = true;
   }
   thread->carrier_ = std::thread([this, thread, pc, arguments] {
+    // guest 原生 pthread 默认继承创建者调度属性；VM 会把前台会话主线程提升到
+    // nice -20，这里必须恢复默认 nice 0，否则后台原生线程会继承最高优先级
+    // 反过来与 UI 主线程争抢单核 CPU。
+    ::setpriority(PRIO_PROCESS, 0, 0);
     // 每个 guest 宿主线程都要能跑故障处理器：解除继承来的崩溃信号屏蔽，并装好
     // 备用信号栈（SA_ONSTACK）。缺任何一项，guest 原生故障都会静默带走宿主进程。
     UnblockCrashSignalsForCarrier();

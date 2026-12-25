@@ -59,6 +59,26 @@ namespace {
 
 std::mutex g_guest_package_mu;
 std::string g_current_guest_package;
+
+struct PendingLaunchIntent {
+  std::string action;
+  std::string data;
+  std::string target_package;
+  std::string target_class;
+};
+std::mutex g_pending_launch_mu;
+std::map<std::string, PendingLaunchIntent> g_pending_launch;
+
+bool TakePendingLaunchIntent(const std::string& apk_path, PendingLaunchIntent* out) {
+  if (apk_path.empty() || out == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_pending_launch_mu);
+  auto it = g_pending_launch.find(apk_path);
+  if (it == g_pending_launch.end()) return false;
+  *out = it->second;
+  g_pending_launch.erase(it);
+  return true;
+}
+
 std::string DirName(const std::string& path) {
   const size_t slash = path.find_last_of('/');
   if (slash == std::string::npos) return ".";
@@ -169,6 +189,25 @@ std::string CurrentGuestPackageName() {
 void SetCurrentGuestPackageName(const std::string& package_name) {
   std::lock_guard<std::mutex> lock(g_guest_package_mu);
   g_current_guest_package = package_name;
+}
+
+void SetPendingAppLaunchIntent(const std::string& apk_path,
+                               const std::string& action,
+                               const std::string& data,
+                               const std::string& target_package,
+                               const std::string& target_class) {
+  if (apk_path.empty()) return;
+  std::lock_guard<std::mutex> lock(g_pending_launch_mu);
+  if (action.empty() && data.empty() && target_package.empty() && target_class.empty()) {
+    g_pending_launch.erase(apk_path);
+    return;
+  }
+  PendingLaunchIntent pending;
+  pending.action = action;
+  pending.data = data;
+  pending.target_package = target_package;
+  pending.target_class = target_class;
+  g_pending_launch[apk_path] = std::move(pending);
 }
 
 std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
@@ -454,6 +493,16 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     // Manifest -> 生命周期配置 -> 驱动全链（S5 失败即停）
     nestvm::framework::LifecycleConfig cfg =
         nestvm::framework::ConfigFromManifest(sessions.back()->manifest());
+    {
+      PendingLaunchIntent pending;
+      if (TakePendingLaunchIntent(app_path, &pending)) {
+        cfg.launch_action = pending.action;
+        cfg.launch_data = pending.data;
+        cfg.launch_target_package = pending.target_package;
+        cfg.launch_target_class = pending.target_class;
+        if (!pending.target_class.empty()) cfg.activity_class = pending.target_class;
+      }
+    }
     SetCurrentGuestPackageName(cfg.package_name);
     // AOSP ContextImpl 装配：app ApplicationInfo（sourceDir/packageName）与 app
     // Resources 在生命周期之前就位。缺失时 Context.getResources() 直接抛
@@ -483,6 +532,8 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
         set_str("publicSourceDir", guest_code_path);
         set_str("packageName", cfg.package_name);
         set_str("dataDir", "/data/user/0/" + cfg.package_name);
+        set_str("primaryCpuAbi", "arm64-v8a");
+        set_str("nativeLibraryRootDir", "/data/user/0/" + cfg.package_name + "/lib");
         nestvm::runtime::SetContextApplicationInfo(app_info);
         nestvm::runtime::VObject* installed_resources =
             nestvm::runtime::AllocResources(state, app_path, cfg.package_name);
@@ -514,6 +565,10 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     // framework_dialog 的默认窗口值并缓存 0.667 缩放，之后即使旋转
     // 重排也不会重新计算，整页始终比正式版小 1/3。
     nestvm::runtime::SetDialogHostView(nullptr, guest_w, guest_h);
+    // AOSP 首帧前 Resources.getConfiguration() 就必须反映真实窗口朝向/尺寸：
+    // 之前只在运行期 resize 时更新，启动阶段 orientation 恒为 UNDEFINED，
+    // 按方向二选一 Activity（横/竖屏两套页面）的应用会选错布局变体。
+    nestvm::runtime::UpdateGuestWindowConfiguration(state, guest_w, guest_h);
     driver.set_first_frame_presenter([&](nestvm::runtime::VObject* activity,
                                     const nestvm::framework::PhaseRunner& run_phase,
                                     std::string* error) {

@@ -53,6 +53,11 @@ public class AudioManager {
     /** API 1+：查询某流是否静音（本 VM 无真实音频流，仅维护 mute 状态位）。 */
     private final java.util.HashMap<Integer, Boolean> mMuteStates = new java.util.HashMap<>();
 
+    /** AOSP API 1+：蓝牙 SCO 是否开启（VM 无真实蓝牙音频通道）。 */
+    public boolean isBluetoothScoOn() {
+        return false;
+    }
+
     public boolean isStreamMute(int streamType) {
         Boolean b = mMuteStates.get(streamType);
         return b != null && b;

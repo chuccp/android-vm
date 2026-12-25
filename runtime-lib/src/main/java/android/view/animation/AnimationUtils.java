@@ -5,9 +5,15 @@ import android.animation.TimeInterpolator;
 import android.content.Context;
 import android.content.VmContext;
 import android.content.res.XmlResourceParser;
+import android.os.SystemClock;
 
 /** XML and programmatic loaders for guest tween animations. */
 public class AnimationUtils {
+    /** AOSP: monotonic time base for all Scroller/OverScroller animations. */
+    public static long currentAnimationTimeMillis() {
+        return SystemClock.uptimeMillis();
+    }
+
     private static final int END_DOCUMENT = 1;
     private static final int START_TAG = 2;
     private static final int END_TAG = 3;

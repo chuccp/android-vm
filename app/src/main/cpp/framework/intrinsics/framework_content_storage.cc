@@ -920,6 +920,9 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
                                                   : "/data/user/0/" + name;
         SetAppInfoString(state, created, "dataDir", data_dir);
         SetAppInfoString(state, created, "processName", name);
+        SetAppInfoString(state, created, "primaryCpuAbi", "arm64-v8a");
+        SetAppInfoString(state, created, "nativeLibraryRootDir",
+                         data_dir + "/lib");
         std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
         if (g_context_app_info == nullptr) g_context_app_info = created;
         app_info = g_context_app_info;
@@ -1115,7 +1118,9 @@ VObject* CtxExternalDirFace(VMState& state, VObject* self, const std::string& ki
   } else {
     path = root + "/Android/data/" + pkg + "/" + kind;
     if (!type.empty()) {
-      if (type.find('/') != std::string::npos || type.find('\0') != std::string::npos) {
+      // AOSP buildExternalStorageAppFilesDirs：type 作为相对子路径拼到 files/
+      // 下（应用常传 "Cache/xxx/Music3" 这类多级 type），不是单段目录名。
+      if (type.find('\0') != std::string::npos) {
         state.ThrowNew("Ljava/lang/IllegalArgumentException;", "bad external dir type");
         *ok = false;
         return nullptr;

@@ -7,7 +7,8 @@ public class WindowManagerImpl implements WindowManager {
 
     @Override
     public Display getDefaultDisplay() {
-        return new Display(540, 960);
+        return new Display(android.content.VmContext.widthPixels(),
+                android.content.VmContext.heightPixels());
     }
 
     @Override

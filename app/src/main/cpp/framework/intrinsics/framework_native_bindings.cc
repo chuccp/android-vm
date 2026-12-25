@@ -117,5 +117,96 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
     for (VMethod& m : klass->direct_methods) bind_window(m);
     for (VMethod& m : klass->virtual_methods) bind_window(m);
   }
+
+  if (klass->descriptor == "Landroid/media/MediaCodec;") {
+    auto bind_codec = [](VMethod& m) {
+      if (m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
+      IntrinsicFn fn = nullptr;
+      const std::string& ret = m.return_type;
+      const auto& p = m.param_types;
+      if (m.name == "createByCodecName" && m.IsStatic() && ret == "Landroid/media/MediaCodec;" &&
+          p == std::vector<std::string>{"Ljava/lang/String;"}) {
+        fn = MediaCodecCreateByCodecName;
+      } else if (m.name == "configure" && ret == "V" && p.size() == 4 &&
+                 p[0] == "Landroid/media/MediaFormat;" &&
+                 p[1] == "Landroid/view/Surface;" &&
+                 p[2] == "Landroid/media/MediaCrypto;" && p[3] == "I") {
+        fn = MediaCodecConfigure;
+      } else if (m.name == "start" && ret == "V" && p.empty()) {
+        fn = MediaCodecStart;
+      } else if (m.name == "stop" && ret == "V" && p.empty()) {
+        fn = MediaCodecStop;
+      } else if (m.name == "flush" && ret == "V" && p.empty()) {
+        fn = MediaCodecFlush;
+      } else if (m.name == "release" && ret == "V" && p.empty()) {
+        fn = MediaCodecRelease;
+      } else if (m.name == "setOutputSurface" && ret == "V" &&
+                 p == std::vector<std::string>{"Landroid/view/Surface;"}) {
+        fn = MediaCodecSetOutputSurface;
+      } else if (m.name == "dequeueInputBuffer" && ret == "I" &&
+                 p == std::vector<std::string>{"J"}) {
+        fn = MediaCodecDequeueInputBuffer;
+      } else if (m.name == "dequeueOutputBuffer" && ret == "I" && p.size() == 2 &&
+                 p[0] == "Landroid/media/MediaCodec$BufferInfo;" && p[1] == "J") {
+        fn = MediaCodecDequeueOutputBuffer;
+      } else if (m.name == "getInputBuffer" && ret == "Ljava/nio/ByteBuffer;" &&
+                 p == std::vector<std::string>{"I"}) {
+        fn = MediaCodecGetInputBuffer;
+      } else if (m.name == "getOutputBuffer" && ret == "Ljava/nio/ByteBuffer;" &&
+                 p == std::vector<std::string>{"I"}) {
+        fn = MediaCodecGetOutputBuffer;
+      } else if (m.name == "getOutputFormat" && ret == "Landroid/media/MediaFormat;" &&
+                 p.empty()) {
+        fn = MediaCodecGetOutputFormat;
+      } else if (m.name == "queueInputBuffer" && ret == "V" &&
+                 p == std::vector<std::string>{"I", "I", "I", "J", "I"}) {
+        fn = MediaCodecQueueInputBuffer;
+      } else if (m.name == "queueSecureInputBuffer" && ret == "V" && p.size() == 5 &&
+                 p[0] == "I" && p[1] == "I" &&
+                 p[2] == "Landroid/media/MediaCodec$CryptoInfo;" && p[3] == "J" &&
+                 p[4] == "I") {
+        fn = MediaCodecQueueSecureInputBuffer;
+      } else if (m.name == "releaseOutputBuffer" && ret == "V" &&
+                 p == std::vector<std::string>{"I", "Z"}) {
+        fn = MediaCodecReleaseOutputBufferBool;
+      } else if (m.name == "releaseOutputBuffer" && ret == "V" &&
+                 p == std::vector<std::string>{"I", "J"}) {
+        fn = MediaCodecReleaseOutputBufferTime;
+      } else if (m.name == "setVideoScalingMode" && ret == "V" &&
+                 p == std::vector<std::string>{"I"}) {
+        fn = MediaCodecSetVideoScalingMode;
+      } else if (m.name == "setParameters" && ret == "V" &&
+                 p == std::vector<std::string>{"Landroid/os/Bundle;"}) {
+        fn = MediaCodecNoOp;
+      } else if (m.name == "setCallback" && ret == "V" && p.size() == 2) {
+        fn = MediaCodecSetCallback;
+      } else if (m.name == "setOnFrameRenderedListener" && ret == "V" && p.size() == 2) {
+        fn = MediaCodecNoOp;
+      } else if (m.name == "getMetrics" && ret == "Landroid/os/PersistableBundle;" &&
+                 p.empty()) {
+        fn = MediaCodecNoOp;
+      } else if (m.name == "getName" && ret == "Ljava/lang/String;" && p.empty()) {
+        fn = MediaCodecGetName;
+      }
+      if (fn != nullptr) m.native_fn = ToIntrinsicSlot(fn);
+    };
+    for (VMethod& m : klass->direct_methods) bind_codec(m);
+    for (VMethod& m : klass->virtual_methods) bind_codec(m);
+  }
+
+  if (klass->descriptor == "Landroid/os/VmHostCodecEvent;") {
+    for (VMethod& m : klass->virtual_methods) {
+      if (m.name == "run" && m.return_type == "V" && m.param_types.empty() &&
+          m.native_fn == nullptr) {
+        m.native_fn = ToIntrinsicSlot(VmHostCodecEventRun);
+      }
+    }
+    for (VMethod& m : klass->direct_methods) {
+      if (m.name == "run" && m.return_type == "V" && m.param_types.empty() &&
+          m.native_fn == nullptr) {
+        m.native_fn = ToIntrinsicSlot(VmHostCodecEventRun);
+      }
+    }
+  }
 }
 }  // namespace nestvm::runtime

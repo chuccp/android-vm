@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nestvm::runtime {
 using namespace object_access;
@@ -56,6 +57,59 @@ Value ClsGetInterfaces(VMState &state, VObject *self, const Value *args,
   r.ref = arr;
   return r;
 }
+// Class.getDeclaredClasses() / getClasses()：按 descriptor 前缀枚举成员类
+// （同一 ClassLoader 下 "L<outer>$<Simple>;" 且 Simple 不含 '$'）。
+static Value ClsCollectMemberClasses(VMState &state, VClass *k, bool public_only) {
+  Value r{};
+  std::vector<VClass *> out;
+  if (k != nullptr && !k->is_array && !k->is_primitive &&
+      !k->descriptor.empty() && k->descriptor[0] == 'L' &&
+      k->descriptor.back() == ';' && state.linker != nullptr) {
+    std::string outer = k->descriptor.substr(1, k->descriptor.size() - 2);
+    std::string prefix = "L" + outer + "$";
+    std::vector<VClass *> all = state.linker->AllClassesSnapshot();
+    for (VClass *c : all) {
+      if (c == nullptr || c == k || c->is_array || c->is_primitive) continue;
+      const std::string &d = c->descriptor;
+      if (d.size() <= prefix.size() + 1 || d.compare(0, prefix.size(), prefix) != 0) continue;
+      if (d.back() != ';') continue;
+      std::string simple = d.substr(prefix.size(), d.size() - prefix.size() - 1);
+      if (simple.empty() || simple.find_first_of("$0123456789") != std::string::npos) continue;
+      if (c->class_loader != k->class_loader) continue;
+      if (public_only && (c->access_flags & kAccPublic) == 0) continue;
+      out.push_back(c);
+    }
+  }
+  VClass *cls_class = state.linker->FindClass("Ljava/lang/Class;");
+  VArray *arr = state.linker->AllocArray(state.linker->FindArrayClass(cls_class),
+                                         static_cast<int32_t>(out.size()));
+  if (arr == nullptr) {
+    ThrowOOM(state, "getDeclaredClasses");
+    return Value{};
+  }
+  for (size_t i = 0; i < out.size(); i++) {
+    ArrSetRef(arr, static_cast<int32_t>(i), reinterpret_cast<ObjHeader *>(out[i]));
+  }
+  r.ref = arr;
+  return r;
+}
+
+Value ClsGetDeclaredClasses(VMState &state, VObject *self, const Value *args,
+                            size_t n, bool *ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  return ClsCollectMemberClasses(state, reinterpret_cast<VClass *>(self), false);
+}
+
+Value ClsGetClasses(VMState &state, VObject *self, const Value *args,
+                    size_t n, bool *ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  return ClsCollectMemberClasses(state, reinterpret_cast<VClass *>(self), true);
+}
+
 Value ClsIsAssignableFrom(VMState &state, VObject *self, const Value *args,
                           size_t n, bool *ok) {
   (void)state;
@@ -333,26 +387,51 @@ Value ClsGetPackage(VMState &state, VObject *self, const Value *args, size_t n,
   return r;
 }
 
+namespace {
+const char *PrimitiveKeyword(char c) {
+  switch (c) {
+  case 'Z': return "boolean";
+  case 'B': return "byte";
+  case 'S': return "short";
+  case 'C': return "char";
+  case 'I': return "int";
+  case 'J': return "long";
+  case 'F': return "float";
+  case 'D': return "double";
+  case 'V': return "void";
+  default: return nullptr;
+  }
+}
+std::string ClassSimpleNameOf(const VClass *k) {
+  if (k == nullptr) return "";
+  const std::string &d = k->descriptor;
+  if (d.size() == 1) {
+    const char *kw = PrimitiveKeyword(d[0]);
+    return kw != nullptr ? kw : d;
+  }
+  if (!d.empty() && d[0] == '[') {
+    // Java：数组 simpleName = 元素 simpleName + "[]"（多维数组递归展开）
+    return ClassSimpleNameOf(k->component_type) + "[]";
+  }
+  if (d.size() >= 2 && d.front() == 'L' && d.back() == ';') {
+    std::string name = d.substr(1, d.size() - 2);
+    size_t slash = name.rfind('/');
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    size_t dollar = name.rfind('$');
+    if (dollar != std::string::npos) name = name.substr(dollar + 1);
+    return name;
+  }
+  return d;
+}
+}  // namespace
+
 Value ClsGetSimpleName(VMState &state, VObject *self, const Value *args,
                        size_t n, bool *ok) {
   (void)args;
   (void)n;
   VClass *k = reinterpret_cast<VClass *>(self);
-  std::string name;
-  if (k != nullptr) {
-    std::string d = k->descriptor;
-    if (!d.empty() && d[0] == 'L' && d.back() == ';')
-      d = d.substr(1, d.size() - 2);
-    size_t slash = d.rfind('/');
-    if (slash != std::string::npos)
-      d = d.substr(slash + 1);
-    size_t dollar = d.rfind('$');
-    if (dollar != std::string::npos)
-      d = d.substr(dollar + 1);
-    name = d;
-  }
-  std::u16string out(name.begin(), name.end());
-  return MakeStr(state, out, ok);
+  std::string name = ClassSimpleNameOf(k);
+  return MakeStr(state, std::u16string(name.begin(), name.end()), ok);
 }
 // Class.isAnonymousClass/isLocalClass/isMemberClass/isSynthetic（缺口 6：Gson
 // 反射面）。前三者按 dex 二进制名约定（与 ClsGetSimpleName 同口径，OpenJDK
@@ -540,7 +619,20 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
   std::string dot = (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
   std::string desc = classpath::DotToDescriptor(dot);
   VObject *loader = (n > 2) ? static_cast<VObject *>(args[2].ref) : nullptr;
+  const bool dbgFor = (dot == "java.lang.String" || dot.find("BundleMetaInfo") != std::string::npos ||
+                       dot.find("BundleVersionInfo") != std::string::npos);
+  if (dbgFor) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmForDbg",
+                        "pre dot=%s desc=%s n=%zu loader=%p pending=%d caller_pending_before=1",
+                        dot.c_str(), desc.c_str(), n, (void*)loader,
+                        (int)state.HasPendingException());
+  }
   VClass *k = state.linker->FindClass(&state, loader, desc);
+  if (dbgFor) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmForDbg",
+                        "post dot=%s found=%d pending=%d", dot.c_str(), k ? 1 : 0,
+                        (int)state.HasPendingException());
+  }
   if (dot.find("servertransaction") != std::string::npos) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "forName %s -> %s pending=%d", dot.c_str(), k ? "ok" : "null", (int)state.HasPendingException());
   }

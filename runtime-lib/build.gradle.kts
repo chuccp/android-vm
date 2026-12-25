@@ -81,6 +81,10 @@ val compileGuestJavaCore = tasks.register<JavaCompile>("compileGuestJavaCore") {
         include("jdk/**")
         include("sun/**")
         include("org/**")
+        // Android conscrypt/SSLSockets 投影与 javax 同属 java.base 补丁面；
+        // 放进本任务与 javax/net/ssl 一起编译，避免 AGP 任务中与 android.jar
+        // 的 java.base 模块包冲突。
+        include("android/net/ssl/**")
     })
     classpath = guestJavaBootLibraries
     destinationDirectory.set(guestJavaCoreClasses)
@@ -142,6 +146,7 @@ afterEvaluate {
         val jdkRoot = guestJavaJdkRoot.toPath()
         val sunRoot = guestJavaSunRoot.toPath()
         val orgRoot = guestJavaOrgRoot.toPath()
+        val androidNetSslRoot = guestJavaRoot.resolve("android/net/ssl").toPath()
         setSource(source.filter {
             val path = it.toPath()
             !path.startsWith(coreRoot)
@@ -149,6 +154,7 @@ afterEvaluate {
                     && !path.startsWith(jdkRoot)
                     && !path.startsWith(sunRoot)
                     && !path.startsWith(orgRoot)
+                    && !path.startsWith(androidNetSslRoot)
         })
         }
     }

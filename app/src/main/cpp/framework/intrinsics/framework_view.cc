@@ -9,6 +9,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 #include <dirent.h>
@@ -112,7 +113,16 @@ void RequestGuestLayout(VMState &state) {
   state.guest.view.layout_requested = true;
   static std::atomic<uint64_t> diag_req_count{0};
   const uint64_t seq = diag_req_count.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (seq <= 12 || (seq % 60) == 0) {
+#if defined(__ANDROID__)
+  static const bool layoutreq_diag = []() {
+    char value[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.layoutreq", value) > 0 && value[0] == '1';
+  }();
+#else
+  static const bool layoutreq_diag = false;
+#endif
+  const bool want_diag = layoutreq_diag && seq <= 60;
+  if (want_diag || seq <= 12 || (seq % 60) == 0) {
     ExecutionContext *ec = CurrentExecutionContext();
     std::string chain;
     if (ec != nullptr) {
@@ -129,8 +139,15 @@ void RequestGuestLayout(VMState &state) {
         chain += std::to_string(f->dex_pc);
       }
     }
-    NESTVM_VERBOSE_LOGI("NestVmLayoutReq", "seq=%llu chain=%s",
-                        (unsigned long long)seq, chain.c_str());
+    if (want_diag) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmLayoutReqA", "seq=%llu chain=%s",
+                          (unsigned long long)seq, chain.c_str());
+#endif
+    } else {
+      NESTVM_VERBOSE_LOGI("NestVmLayoutReq", "seq=%llu chain=%s",
+                          (unsigned long long)seq, chain.c_str());
+    }
   }
 }
 

@@ -156,6 +156,9 @@ Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t 
 Value PMGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetPackageUid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetPackageInfoFlags(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetApplicationInfoFlags(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetPackageUidFlags(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMResolveContentProvider(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args, size_t n,

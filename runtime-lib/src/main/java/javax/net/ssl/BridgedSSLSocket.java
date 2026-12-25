@@ -1,6 +1,8 @@
 package javax.net.ssl;
 
 import android.util.Base64;
+import com.android.org.conscrypt.OpenSSLSocketImpl;
+import com.android.org.conscrypt.SSLParametersImpl;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,7 +32,7 @@ import java.util.TreeMap;
  *
  * 握手在宿主 OPEN 内完成，startHandshake 为 no-op；SO_TIMEOUT 映射宿主读超时。
  */
-final class BridgedSSLSocket extends SSLSocket {
+final class BridgedSSLSocket extends OpenSSLSocketImpl {
     private static final String[] DEFAULT_PROTOCOLS = {"TLSv1.3", "TLSv1.2"};
 
     // OkHttp ConnectionSpec 兼容性判据（enabled/supported 交集非空即可）；宿主
@@ -86,6 +88,9 @@ final class BridgedSSLSocket extends SSLSocket {
     // SSLParameters.setApplicationProtocols 传入，宿主 TLS 栈协商并回传结果。
     private String[] applicationProtocols = new String[0];
     private String applicationProtocol;
+    // OkHttp AndroidPlatform/Platform 反射读取的 conscrypt 字段。
+    private final SSLParametersImpl sslParameters =
+            new SSLParametersImpl(new BridgedX509TrustManager());
 
     BridgedSSLSocket() {
         super();
@@ -803,6 +808,41 @@ final class BridgedSSLSocket extends SSLSocket {
     @Override
     public boolean getEnableSessionCreation() {
         return enableSessionCreation;
+    }
+
+    // ---- Android OpenSSLSocketImpl 反射入口（OkHttp AndroidPlatform）----
+
+    @Override
+    public void setUseSessionTickets(boolean useSessionTickets) {
+        // 宿主 TLS 栈不启用客户端 session ticket 控制面。
+    }
+
+    @Override
+    public void setHostname(String hostname) {
+        setDeferredHostname(hostname);
+    }
+
+    @Override
+    public void setAlpnProtocols(byte[] alpnProtocols) {
+        if (connected || closed || alpnProtocols == null) return;
+        List<String> protocols = new ArrayList<>();
+        int i = 0;
+        while (i < alpnProtocols.length) {
+            int len = alpnProtocols[i++] & 0xFF;
+            if (len == 0) continue;
+            if (i + len > alpnProtocols.length) break;
+            protocols.add(new String(alpnProtocols, i, len, StandardCharsets.UTF_8));
+            i += len;
+        }
+        applicationProtocols = protocols.toArray(new String[0]);
+    }
+
+    @Override
+    public byte[] getAlpnSelectedProtocol() {
+        if (!connected) return null;
+        String protocol = getApplicationProtocol();
+        if (protocol == null || protocol.isEmpty()) return null;
+        return protocol.getBytes(StandardCharsets.UTF_8);
     }
 
     @Override

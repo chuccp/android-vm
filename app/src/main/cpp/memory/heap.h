@@ -242,6 +242,9 @@ class Heap {
   void AssertNoGcLock(const char* api) const;
 
   mutable runtime_lib::VmSharedMutex mu_;  // 保护以下全部元数据
+  // 惰性身份表独立锁：快照每帧对数百 View 读 ObjectIdentity，若与全堆分配
+  // 共用 mu_ 独占锁会与 guest 线程分配互相争抢；身份表只增删查自身条目。
+  mutable runtime_lib::VmSharedMutex identity_mu_;
   const uint64_t id_;                       // 堆实例代号（构造时取号，先于其余成员）
 
   std::array<Region, kMaxRegions> regions_;

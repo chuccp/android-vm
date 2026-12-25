@@ -206,7 +206,11 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public int getInt(String key, int defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            return (v == null) ? defValue : ((Integer) v).intValue();
+            int r = (v == null) ? defValue : ((Integer) v).intValue();
+            if ("current_theme".equals(key)) {
+                android.util.Log.d("NestVmPrefDbg", "getInt current_theme=" + r + " def=" + defValue + " name=" + mName);
+            }
+            return r;
         }
     }
 

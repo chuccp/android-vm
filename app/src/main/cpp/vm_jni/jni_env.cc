@@ -374,9 +374,14 @@ bool EnsureInitialized(JNIEnvExt* e, VClass* klass) {
     return false;
   }
   if (klass->status == ClassStatus::kInitialized) return true;
+  // 进入前已有挂起异常（native 调用 JNI 时留下的 NPE 等）：ART 不会在这种
+  // 状态下跑 <clinit>；不能把调用方的旧异常当成该类 <clinit> 失败并误标
+  // erroneous（实测 libnesec 探测 GetArrayLength(null) 后接 GetStaticFieldID，
+  // 旧 NPE 被记到 NEDialog 头上，随后整个壳 attachBaseContext 失败）。
+  if (e->vmstate != nullptr && e->vmstate->HasPendingException()) return false;
   // erroneous 语义（docs 03 章 12）：<clinit> 曾失败 -> 不再重跑（同
   // interpreter EnsureClassInitialized；重跑 = 字面量解密清单原地打转）。
-  if (IsClinitFailed(klass)) {
+  if (IsClinitFailed(e->vmstate, klass)) {
     if (e->vmstate != nullptr) {
       e->vmstate->ThrowNew("Ljava/lang/NoClassDefFoundError;",
                            klass->descriptor + " (erroneous: <clinit> previously failed)");
@@ -385,7 +390,7 @@ bool EnsureInitialized(JNIEnvExt* e, VClass* klass) {
   }
   if (e->vmstate == nullptr || e->vmstate->linker == nullptr) return true;
   if (e->vmstate->linker->InitializeClass(klass, e->vmstate)) return true;
-  if (e->vmstate->HasPendingException()) NoteClinitFailure(klass);
+  if (e->vmstate->HasPendingException()) NoteClinitFailure(e->vmstate, klass);
   e->vmstate->ClearException();
   e->vmstate->ThrowNew("Ljava/lang/ExceptionInInitializerError;",
                        klass->descriptor + " <clinit> failed");
@@ -1795,6 +1800,15 @@ jfieldID JniGetFieldID(JNIEnv* env, jclass clazz, const char* name, const char* 
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VField* f = FindField(k, name, sig, /*want_static=*/false);
+  if (f == nullptr && sig != nullptr) {
+    // 部分 native 库省略对象类型签名的结尾 ';'（如 "Ljava/lang/String"）。
+    // 精确匹配失败后按补全描述符再试一次，兼容这类实际 APK。
+    std::string s(sig);
+    if (!s.empty() && s.back() != ';' && (s[0] == 'L' || s[0] == '[')) {
+      std::string fixed = s + ";";
+      f = FindField(k, name, fixed.c_str(), /*want_static=*/false);
+    }
+  }
   RecordJniOp("GetFieldID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (f ? " OK" : " FAIL"));
 #if NESTVM_CALL_DIAGNOSTICS
   {
@@ -2189,6 +2203,13 @@ jfieldID JniGetStaticFieldID(JNIEnv* env, jclass clazz, const char* name, const 
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VField* f = FindField(k, name, sig, /*want_static=*/true);
+  if (f == nullptr && sig != nullptr) {
+    std::string s(sig);
+    if (!s.empty() && s.back() != ';' && (s[0] == 'L' || s[0] == '[')) {
+      std::string fixed = s + ";";
+      f = FindField(k, name, fixed.c_str(), /*want_static=*/true);
+    }
+  }
   RecordJniOp("GetStaticFieldID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (f ? " OK" : " FAIL"));
 #if NESTVM_CALL_DIAGNOSTICS
   {
@@ -2198,10 +2219,16 @@ jfieldID JniGetStaticFieldID(JNIEnv* env, jclass clazz, const char* name, const 
   }
 #endif
   if (f == nullptr) {
+    std::string diag;
+    for (auto& sf : k->static_fields) {
+      if (sf.name == (name ? name : "")) {
+        diag += "[match name st=" + std::to_string(sf.is_static ? 1 : 0) + " type=" + sf.type_descriptor + "]";
+      }
+    }
     __android_log_print(ANDROID_LOG_INFO, "NestVmJniField",
-                        "GetStaticFieldID FAIL %s.%s %s caller=%s",
+                        "GetStaticFieldID FAIL %s.%s %s caller=%s nstatic=%zu %s",
                         k->descriptor.c_str(), name ? name : "?", sig ? sig : "?",
-                        NativeCurrentGuestMethod().c_str());
+                        NativeCurrentGuestMethod().c_str(), k->static_fields.size(), diag.c_str());
     e->vmstate->ThrowNew("Ljava/lang/NoSuchFieldError;",
                          std::string(name != nullptr ? name : "") + " " +
                              std::string(sig != nullptr ? sig : ""));

@@ -405,7 +405,9 @@ void AddStaticField(VClass* klass, const char* name, const char* type) {
   f.declaring = klass;
   f.name = name;
   f.type_descriptor = type;
-  f.access_flags = kAccPrivate | kAccStatic;
+  // 框架内建静态字段在 AOSP 中均为 public static（如 Build.VERSION.SDK_INT、
+  // Context 常量），需可被 Class.getField / Kotlin 反射读取。
+  f.access_flags = kAccPublic | kAccStatic;
   f.offset = static_cast<uint32_t>(klass->static_fields.size());
   f.is_static = true;
   klass->static_fields.push_back(std::move(f));
@@ -1576,6 +1578,10 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                                 VClass* object, uint32_t ctor, uint32_t pub,
                                 uint32_t stat, uint32_t pub_final,
                                 VClass* view_group) {
+  {
+    void MaybeStartAllThreadDumpDiag();
+    MaybeStartAllThreadDumpDiag();
+  }
   // ---- android.util.Log（stderr 落点） ----
   VClass* log = MakeClass(linker, &all, "Landroid/util/Log;", object, 0, kAccPublic | kAccFinal);
   if (log != nullptr) {
@@ -1868,10 +1874,49 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
         {"EGL_PBUFFER_BIT", 1},
         {"EGL_WINDOW_BIT", 4},
         {"EGL_PIXMAP_BIT", 2},
-        {"EGL_RED_SIZE", 0x3024},
-        {"EGL_GREEN_SIZE", 0x3023},
-        {"EGL_BLUE_SIZE", 0x3022},
+        {"EGL_BUFFER_SIZE", 0x3020},
         {"EGL_ALPHA_SIZE", 0x3021},
+        {"EGL_BLUE_SIZE", 0x3022},
+        {"EGL_GREEN_SIZE", 0x3023},
+        {"EGL_RED_SIZE", 0x3024},
+        {"EGL_DEPTH_SIZE", 0x3025},
+        {"EGL_STENCIL_SIZE", 0x3026},
+        {"EGL_CONFIG_CAVEAT", 0x3027},
+        {"EGL_CONFIG_ID", 0x3028},
+        {"EGL_LEVEL", 0x3029},
+        {"EGL_MAX_PBUFFER_HEIGHT", 0x302A},
+        {"EGL_MAX_PBUFFER_WIDTH", 0x302B},
+        {"EGL_MAX_PBUFFER_PIXELS", 0x302C},
+        {"EGL_NATIVE_RENDERABLE", 0x302D},
+        {"EGL_NATIVE_VISUAL_ID", 0x302E},
+        {"EGL_NATIVE_VISUAL_TYPE", 0x302F},
+        {"EGL_PRESERVED_RESOURCES", 0x3030},
+        {"EGL_SAMPLES", 0x3031},
+        {"EGL_SAMPLE_BUFFERS", 0x3032},
+        {"EGL_TRANSPARENT_TYPE", 0x3034},
+        {"EGL_TRANSPARENT_BLUE_VALUE", 0x3035},
+        {"EGL_TRANSPARENT_GREEN_VALUE", 0x3036},
+        {"EGL_TRANSPARENT_RED_VALUE", 0x3037},
+        {"EGL_BIND_TO_TEXTURE_RGB", 0x3039},
+        {"EGL_BIND_TO_TEXTURE_RGBA", 0x303A},
+        {"EGL_MIN_SWAP_INTERVAL", 0x303B},
+        {"EGL_MAX_SWAP_INTERVAL", 0x303C},
+        {"EGL_LUMINANCE_SIZE", 0x303D},
+        {"EGL_COLOR_BUFFER_TYPE", 0x303F},
+        {"EGL_RGB_BUFFER", 0x308E},
+        {"EGL_LUMINANCE_BUFFER", 0x308F},
+        {"EGL_OPENGL_ES3_BIT", 0x0040},
+        {"EGL_OPENGL_ES_API", 0x30A0},
+        {"EGL_OPENGL_API", 0x30A2},
+        {"EGL_SWAP_BEHAVIOR", 0x3093},
+        {"EGL_BUFFER_PRESERVED", 0x3094},
+        {"EGL_BUFFER_DESTROYED", 0x3095},
+        {"EGL_CONFORMANT", 0x3042},
+        {"EGL_NO_TEXTURE", 0},
+        {"EGL_TEXTURE_2D", 0x305F},
+        {"EGL_TEXTURE", 0x305C},
+        {"EGL_TEXTURE_RGB", 0x305D},
+        {"EGL_TEXTURE_RGBA", 0x305E},
         {"EGL_NONE", 0x3038},
         {"EGL_WIDTH", 0x3057},
         {"EGL_HEIGHT", 0x3056},
@@ -1932,6 +1977,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(egl14, "eglTerminate", {"Landroid/opengl/EGLDisplay;"},
                        "Z", stat, EglTerminate);
     AddIntrinsicMethod(egl14, "eglGetError", {}, "I", stat, EglGetError);
+    AddIntrinsicMethod(egl14, "eglReleaseThread", {}, "Z", stat, EglReleaseThread);
     AddIntrinsicMethod(egl14, "eglSwapBuffers",
                        {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLSurface;"},
                        "Z", stat, EglSwapBuffers);
@@ -1958,6 +2004,45 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
         {"GL_COMPILE_STATUS", 0x8B81},
         {"GL_LINK_STATUS", 0x8B82},
         {"GL_TRUE", 1},
+        {"GL_FALSE", 0},
+        {"GL_TEXTURE_2D", 0x0DE1},
+        {"GL_TEXTURE0", 0x84C0},
+        {"GL_TEXTURE_MIN_FILTER", 0x2801},
+        {"GL_TEXTURE_MAG_FILTER", 0x2800},
+        {"GL_TEXTURE_WRAP_S", 0x2802},
+        {"GL_TEXTURE_WRAP_T", 0x2803},
+        {"GL_LINEAR", 0x2601},
+        {"GL_NEAREST", 0x2600},
+        {"GL_CLAMP_TO_EDGE", 0x812F},
+        {"GL_FRAMEBUFFER", 0x8D40},
+        {"GL_COLOR_ATTACHMENT0", 0x8CE0},
+        {"GL_ARRAY_BUFFER", 0x8892},
+        {"GL_STATIC_DRAW", 0x88E4},
+        {"GL_DYNAMIC_DRAW", 0x88E8},
+        {"GL_STREAM_DRAW", 0x88E0},
+        {"GL_TRIANGLES", 0x0004},
+        {"GL_TRIANGLE_STRIP", 0x0005},
+        {"GL_TRIANGLE_FAN", 0x0006},
+        {"GL_FLOAT", 0x1406},
+        {"GL_SHORT", 0x1402},
+        {"GL_UNSIGNED_SHORT", 0x1403},
+        {"GL_UNSIGNED_INT", 0x1405},
+        {"GL_RGB", 0x1907},
+        {"GL_R8", 0x8229},
+        {"GL_RED", 0x1903},
+        {"GL_DEPTH_COMPONENT16", 0x81A5},
+        {"GL_DEPTH_TEST", 0x0B71},
+        {"GL_BLEND", 0x0BE2},
+        {"GL_SRC_ALPHA", 0x0302},
+        {"GL_ONE_MINUS_SRC_ALPHA", 0x0303},
+        {"GL_ONE", 1},
+        {"GL_TEXTURE_EXTERNAL_OES", 0x8D65},
+        {"GL_TEXTURE_WRAP_S", 0x2802},
+        {"GL_UNPACK_ALIGNMENT", 0x0CF5},
+        {"GL_PACK_ALIGNMENT", 0x0D05},
+        {"GL_MAX_TEXTURE_SIZE", 0x0D33},
+        {"GL_VIEWPORT", 0x0BA2},
+        {"GL_CURRENT_PROGRAM", 0x8B8D},
     };
     for (const auto& item : gl_constants) {
       AddStaticField(gles20, item.name, "I");
@@ -1986,6 +2071,38 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(gles20, "glReadPixels",
                        {"I", "I", "I", "I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat,
                        GlesReadPixels);
+    AddIntrinsicMethod(gles20, "glGenTextures", {"I", "[I", "I"}, "V", stat,
+                       GlesGenTextures);
+    AddIntrinsicMethod(gles20, "glDeleteTextures", {"I", "[I", "I"}, "V", stat,
+                       GlesDeleteTextures);
+    AddIntrinsicMethod(gles20, "glBindTexture", {"I", "I"}, "V", stat,
+                       GlesBindTexture);
+    AddIntrinsicMethod(gles20, "glActiveTexture", {"I"}, "V", stat,
+                       GlesActiveTexture);
+    AddIntrinsicMethod(gles20, "glTexParameteri", {"I", "I", "I"}, "V", stat,
+                       GlesTexParameteri);
+    AddIntrinsicMethod(gles20, "glTexImage2D",
+                       {"I", "I", "I", "I", "I", "I", "I", "I",
+                        "Ljava/nio/Buffer;"},
+                       "V", stat, GlesTexImage2D);
+    AddIntrinsicMethod(gles20, "glTexSubImage2D",
+                       {"I", "I", "I", "I", "I", "I", "I", "I",
+                        "Ljava/nio/Buffer;"},
+                       "V", stat, GlesTexSubImage2D);
+    AddIntrinsicMethod(gles20, "glGetIntegerv", {"I", "[I", "I"}, "V", stat,
+                       GlesGetIntegerv);
+    AddIntrinsicMethod(gles20, "glBindFramebuffer", {"I", "I"}, "V", stat,
+                       GlesBindFramebuffer);
+    AddIntrinsicMethod(gles20, "glFramebufferTexture2D", {"I", "I", "I", "I", "I"},
+                       "V", stat, GlesFramebufferTexture2D);
+    AddIntrinsicMethod(gles20, "glGetShaderInfoLog", {"I"}, "Ljava/lang/String;",
+                       stat, GlesGetShaderInfoLog);
+    AddIntrinsicMethod(gles20, "glGetProgramInfoLog", {"I"}, "Ljava/lang/String;",
+                       stat, GlesGetProgramInfoLog);
+    AddIntrinsicMethod(gles20, "glDeleteShader", {"I"}, "V", stat,
+                       GlesDeleteShader);
+    AddIntrinsicMethod(gles20, "glDeleteProgram", {"I"}, "V", stat,
+                       GlesDeleteProgram);
   }
   // android.system.StructStat / Os / ErrnoException（真实 syscall 投影面）。
   VClass* struct_stat =
@@ -2826,6 +2943,7 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        ResGetStringArray);
     AddIntrinsicMethod(resources, "getTextArray", {"I"}, "[Ljava/lang/CharSequence;", pub,
                        ResGetStringArray);
+    AddIntrinsicMethod(resources, "getIntArray", {"I"}, "[I", pub, ResGetIntArray);
   }
   // android.app.IntentService 为 runtime-lib 纯 Java 类（Service 子类）；
 // 其上还有 android.appwidget.* 纯 Java 标准类。
@@ -2847,8 +2965,20 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     // 其余包名必须抛 NameNotFoundException，供社交 SDK 的已安装检测走缺省分支。
     AddIntrinsicMethod(pm_cls, "getPackageInfo", {"Ljava/lang/String;", "I"},
                        "Landroid/content/pm/PackageInfo;", pub, PMGetPackageInfo);
+    AddIntrinsicMethod(pm_cls, "getPackageInfo",
+                       {"Ljava/lang/String;",
+                        "Landroid/content/pm/PackageManager$PackageInfoFlags;"},
+                       "Landroid/content/pm/PackageInfo;", pub, PMGetPackageInfoFlags);
     AddIntrinsicMethod(pm_cls, "getApplicationInfo", {"Ljava/lang/String;", "I"},
                        "Landroid/content/pm/ApplicationInfo;", pub, PMGetApplicationInfo);
+    AddIntrinsicMethod(pm_cls, "getApplicationInfo",
+                       {"Ljava/lang/String;",
+                        "Landroid/content/pm/PackageManager$PackageInfoFlags;"},
+                       "Landroid/content/pm/ApplicationInfo;", pub, PMGetApplicationInfoFlags);
+    AddIntrinsicMethod(pm_cls, "getApplicationInfo",
+                       {"Ljava/lang/String;",
+                        "Landroid/content/pm/ApplicationInfoFlags;"},
+                       "Landroid/content/pm/ApplicationInfo;", pub, PMGetApplicationInfoFlags);
     AddIntrinsicMethod(pm_cls, "getResourcesForApplication",
                        {"Landroid/content/pm/ApplicationInfo;"},
                        "Landroid/content/res/Resources;", pub, PMGetResourcesForApplication);
@@ -2860,6 +2990,14 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        "Ljava/lang/CharSequence;", pub, PMGetText);
     AddIntrinsicMethod(pm_cls, "getPackageUid", {"Ljava/lang/String;", "I"}, "I", pub,
                        PMGetPackageUid);
+    AddIntrinsicMethod(pm_cls, "getPackageUid",
+                       {"Ljava/lang/String;",
+                        "Landroid/content/pm/PackageManager$PackageInfoFlags;"},
+                       "I", pub, PMGetPackageUidFlags);
+    AddIntrinsicMethod(pm_cls, "hasSystemFeature", {"Ljava/lang/String;"}, "Z", pub,
+                       VmHostFeaturesHas);
+    AddIntrinsicMethod(pm_cls, "hasSystemFeature", {"Ljava/lang/String;", "I"}, "Z", pub,
+                       VmHostFeaturesHas);
     // 组件启用态面（AOSP PMS；VM 无 PackageManager 写入面——默认态/空转）
     AddIntrinsicMethod(pm_cls, "getComponentEnabledSetting",
                        {"Landroid/content/ComponentName;"}, "I", pub, ReturnZeroInt);
@@ -3231,6 +3369,182 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
   VClass* ctx = MakeClass(linker, &all, "Landroid/content/Context;", object, 16,
                           kAccPublic | kAccAbstract);
   if (ctx != nullptr) {
+    // 平台 API 常量面：runtime-lib 的 android.content.Context 被 C++ 内建骨架子类
+    // 覆盖，但常量字段由 Java 类提供；JNI/反射按字段名查找（如 WIFI_SERVICE）时必须
+    // 在内建类上同样存在。与 runtime-lib Context.java 常量表保持一致。
+    {
+      static const struct { const char* name; const char* value; } kCtxStrings[] = {
+          {"ACCESSIBILITY_SERVICE", "accessibility"},
+          {"ACCOUNT_SERVICE", "account"},
+          {"ACTIVITY_SERVICE", "activity"},
+          {"ADVANCED_PROTECTION_SERVICE", "advanced_protection"},
+          {"ALARM_SERVICE", "alarm"},
+          {"APPWIDGET_SERVICE", "appwidget"},
+          {"APP_FUNCTION_SERVICE", "app_function"},
+          {"APP_OPS_SERVICE", "appops"},
+          {"APP_SEARCH_SERVICE", "app_search"},
+          {"AUDIO_SERVICE", "audio"},
+          {"AUTOFILL_SERVICE", "autofill"},
+          {"BATTERY_SERVICE", "batterymanager"},
+          {"BIOMETRIC_SERVICE", "biometric"},
+          {"BLOB_STORE_SERVICE", "blob_store"},
+          {"BLUETOOTH_SERVICE", "bluetooth"},
+          {"BUGREPORT_SERVICE", "bugreport"},
+          {"CAMERA_SERVICE", "camera"},
+          {"CAPTIONING_SERVICE", "captioning"},
+          {"CARRIER_CONFIG_SERVICE", "carrier_config"},
+          {"CHOOSER_SERVICE", "chooser"},
+          {"CLIPBOARD_SERVICE", "clipboard"},
+          {"COMPANION_DEVICE_SERVICE", "companiondevice"},
+          {"CONNECTIVITY_DIAGNOSTICS_SERVICE", "connectivity_diagnostics"},
+          {"CONNECTIVITY_SERVICE", "connectivity"},
+          {"CONSUMER_IR_SERVICE", "consumer_ir"},
+          {"CONTACT_KEYS_SERVICE", "contact_keys"},
+          {"CREDENTIAL_SERVICE", "credential"},
+          {"CROSS_PROFILE_APPS_SERVICE", "crossprofileapps"},
+          {"DEVICE_LOCK_SERVICE", "device_lock"},
+          {"DEVICE_POLICY_SERVICE", "device_policy"},
+          {"DISPLAY_HASH_SERVICE", "display_hash"},
+          {"DISPLAY_SERVICE", "display"},
+          {"DOMAIN_VERIFICATION_SERVICE", "domain_verification"},
+          {"DOWNLOAD_SERVICE", "download"},
+          {"DROPBOX_SERVICE", "dropbox"},
+          {"EUICC_SERVICE", "euicc"},
+          {"FILE_INTEGRITY_SERVICE", "file_integrity"},
+          {"FILE_SERVICE", "file"},
+          {"FINGERPRINT_SERVICE", "fingerprint"},
+          {"GAME_SERVICE", "game"},
+          {"GRAMMATICAL_INFLECTION_SERVICE", "grammatical_inflection"},
+          {"HARDWARE_PROPERTIES_SERVICE", "hardware_properties"},
+          {"HEALTHCONNECT_SERVICE", "healthconnect"},
+          {"INPUT_METHOD_SERVICE", "input_method"},
+          {"INPUT_SERVICE", "input"},
+          {"IPSEC_SERVICE", "ipsec"},
+          {"JOB_SCHEDULER_SERVICE", "jobscheduler"},
+          {"KEYGUARD_SERVICE", "keyguard"},
+          {"KEYSTORE_SERVICE", "keystore"},
+          {"LAUNCHER_APPS_SERVICE", "launcherapps"},
+          {"LAYOUT_INFLATER_SERVICE", "layout_inflater"},
+          {"LOCALE_SERVICE", "locale"},
+          {"LOCATION_SERVICE", "location"},
+          {"MEDIA_COMMUNICATION_SERVICE", "media_communication"},
+          {"MEDIA_METRICS_SERVICE", "media_metrics"},
+          {"MEDIA_PROJECTION_SERVICE", "media_projection"},
+          {"MEDIA_QUALITY_SERVICE", "media_quality"},
+          {"MEDIA_ROUTER_SERVICE", "media_router"},
+          {"MEDIA_SESSION_SERVICE", "media_session"},
+          {"MIDI_SERVICE", "midi"},
+          {"NETWORK_STATS_SERVICE", "netstats"},
+          {"NFC_SERVICE", "nfc"},
+          {"NOTIFICATION_SERVICE", "notification"},
+          {"NPU_SERVICE", "npu"},
+          {"NSD_SERVICE", "servicediscovery"},
+          {"OVERLAY_SERVICE", "overlay"},
+          {"PCC_SANDBOX_SERVICE", "pcc_sandbox"},
+          {"PEOPLE_SERVICE", "people"},
+          {"PERFORMANCE_HINT_SERVICE", "performance_hint"},
+          {"PERSISTENT_DATA_BLOCK_SERVICE", "persistent_data_block"},
+          {"POWER_SERVICE", "power"},
+          {"PRINT_SERVICE", "print"},
+          {"PROFILING_SERVICE", "profiling"},
+          {"RESTRICTIONS_SERVICE", "restrictions"},
+          {"ROLE_SERVICE", "role"},
+          {"SATELLITE_SERVICE", "satellite"},
+          {"SEARCH_SERVICE", "search"},
+          {"SECURITY_STATE_SERVICE", "security_state"},
+          {"SENSOR_SERVICE", "sensor"},
+          {"SERIAL_SERVICE", "serial"},
+          {"SHORTCUT_SERVICE", "shortcut"},
+          {"STATUS_BAR_SERVICE", "statusbar"},
+          {"STORAGE_SERVICE", "storage"},
+          {"STORAGE_STATS_SERVICE", "storagestats"},
+          {"SYSTEM_HEALTH_SERVICE", "systemhealth"},
+          {"TELECOM_SERVICE", "telecom"},
+          {"TELEPHONY_IMS_SERVICE", "telephony_ims"},
+          {"TELEPHONY_PHONE_NUMBER_SERVICE", "telephony_phone_number"},
+          {"TELEPHONY_SERVICE", "phone"},
+          {"TELEPHONY_SUBSCRIPTION_SERVICE", "telephony_subscription_service"},
+          {"TETHERING_SERVICE", "tethering"},
+          {"TEXT_CLASSIFICATION_SERVICE", "textclassification"},
+          {"TEXT_SERVICES_MANAGER_SERVICE", "textservices"},
+          {"TV_AD_SERVICE", "tv_ad"},
+          {"TV_INPUT_SERVICE", "tv_input"},
+          {"TV_INTERACTIVE_APP_SERVICE", "tv_interactive_app"},
+          {"UI_MODE_SERVICE", "uimode"},
+          {"USAGE_STATS_SERVICE", "usagestats"},
+          {"USB_SERVICE", "usb"},
+          {"USER_SERVICE", "user"},
+          {"VIBRATOR_MANAGER_SERVICE", "vibrator_manager"},
+          {"VIBRATOR_SERVICE", "vibrator"},
+          {"VIRTUAL_DEVICE_SERVICE", "virtualdevice"},
+          {"VPN_MANAGEMENT_SERVICE", "vpn_management"},
+          {"WALLPAPER_SERVICE", "wallpaper"},
+          {"WEB_APP_SERVICE", "web_app"},
+          {"WIFI_AWARE_SERVICE", "wifiaware"},
+          {"WIFI_P2P_SERVICE", "wifip2p"},
+          {"WIFI_RTT_RANGING_SERVICE", "wifirtt"},
+          {"WIFI_SERVICE", "wifi"},
+          {"WINDOW_SERVICE", "window"},
+      };
+      static const struct { const char* name; int32_t value; } kCtxInts[] = {
+          {"BIND_AUTO_CREATE", static_cast<int32_t>(1u)},
+          {"BIND_DEBUG_UNBIND", static_cast<int32_t>(2u)},
+          {"BIND_NOT_FOREGROUND", static_cast<int32_t>(4u)},
+          {"BIND_ABOVE_CLIENT", static_cast<int32_t>(8u)},
+          {"BIND_ALLOW_OOM_MANAGEMENT", static_cast<int32_t>(16u)},
+          {"BIND_WAIVE_PRIORITY", static_cast<int32_t>(32u)},
+          {"BIND_IMPORTANT", static_cast<int32_t>(64u)},
+          {"BIND_ADJUST_WITH_ACTIVITY", static_cast<int32_t>(128u)},
+          {"BIND_NOT_PERCEPTIBLE", static_cast<int32_t>(256u)},
+          {"BIND_ALLOW_ACTIVITY_STARTS", static_cast<int32_t>(512u)},
+          {"BIND_INCLUDE_CAPABILITIES", static_cast<int32_t>(4096u)},
+          {"BIND_SHARED_ISOLATED_PROCESS", static_cast<int32_t>(8192u)},
+          {"BIND_PACKAGE_ISOLATED_PROCESS", static_cast<int32_t>(16384u)},
+          {"BIND_EXTERNAL_SERVICE", static_cast<int32_t>(2147483648u)},
+          {"CONTEXT_INCLUDE_CODE", static_cast<int32_t>(1u)},
+          {"CONTEXT_IGNORE_SECURITY", static_cast<int32_t>(2u)},
+          {"CONTEXT_RESTRICTED", static_cast<int32_t>(4u)},
+          {"MODE_PRIVATE", static_cast<int32_t>(0u)},
+          {"MODE_WORLD_READABLE", static_cast<int32_t>(1u)},
+          {"MODE_WORLD_WRITEABLE", static_cast<int32_t>(2u)},
+          {"MODE_MULTI_PROCESS", static_cast<int32_t>(4u)},
+          {"MODE_ENABLE_WRITE_AHEAD_LOGGING", static_cast<int32_t>(8u)},
+          {"MODE_NO_LOCALIZED_COLLATORS", static_cast<int32_t>(16u)},
+          {"MODE_APPEND", static_cast<int32_t>(32768u)},
+          {"RECEIVER_VISIBLE_TO_INSTANT_APPS", static_cast<int32_t>(1u)},
+          {"RECEIVER_EXPORTED", static_cast<int32_t>(2u)},
+          {"RECEIVER_NOT_EXPORTED", static_cast<int32_t>(4u)},
+          {"DEVICE_ID_DEFAULT", static_cast<int32_t>(0u)},
+          {"DEVICE_ID_INVALID", static_cast<int32_t>(4294967295u)},
+      };
+      for (const auto& c : kCtxStrings) {
+        AddStaticField(ctx, c.name, "Ljava/lang/String;");
+        for (auto& f : ctx->static_fields) {
+          if (f.name == c.name) {
+            Value slot;
+            std::memset(&slot, 0, sizeof(slot));
+            std::u16string utf16;
+            for (const char* ch = c.value; *ch != 0; ++ch)
+              utf16.push_back(static_cast<char16_t>(static_cast<unsigned char>(*ch)));
+            slot.ref = reinterpret_cast<ObjHeader*>(linker->AllocString(utf16));
+            ctx->static_storage[f.offset] = slot;
+            break;
+          }
+        }
+      }
+      for (const auto& c : kCtxInts) {
+        AddStaticField(ctx, c.name, "I");
+        for (auto& f : ctx->static_fields) {
+          if (f.name == c.name) {
+            Value slot;
+            std::memset(&slot, 0, sizeof(slot));
+            slot.i = c.value;
+            ctx->static_storage[f.offset] = slot;
+            break;
+          }
+        }
+      }
+    }
     AddInstanceField(ctx, "mPackageName", "Ljava/lang/String;", 0);
     AddInstanceField(ctx, "mApplicationContext", "Landroid/content/Context;", 8);
     AddIntrinsicMethod(ctx, "getPackageName", {}, "Ljava/lang/String;", pub, CtxGetPackageName);

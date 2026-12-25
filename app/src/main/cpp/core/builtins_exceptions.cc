@@ -3,6 +3,7 @@
 
 #include "core/builtins.h"
 #include "runtime_lib/diag_log.h"
+#include <android/log.h>
 
 #include <algorithm>
 #include <array>
@@ -220,6 +221,9 @@ Value AssertionErrorInitObject(VMState& state, VObject* self, const Value* args,
         name += static_cast<VString*>(vm)->ToModifiedUtf8();
       }
       text = name;
+    } else if (value->klass != nullptr &&
+               value->klass->descriptor == "Ljava/lang/String;") {
+      text = static_cast<VString*>(reinterpret_cast<ObjHeader*>(value))->ToModifiedUtf8();
     } else {
       // 非 Throwable：Object.toString 粗略形（诊断面足够）
       std::string name = value->klass != nullptr ? value->klass->descriptor : "Ljava/lang/Object;";
@@ -722,6 +726,25 @@ bool ThrowablePrintRec(VMState& state, VObject* self, VObject* target,
 }
 
 bool ThrowablePrintTo(VMState& state, VObject* self, VObject* target, bool* ok) {
+  // Optional logcat mirror of guest printStackTrace (debug.nestvm.throwprint=1).
+  static const bool throw_print_diag = [] {
+    char value[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.throwprint", value) > 0 && value[0] == '1';
+  }();
+  if (throw_print_diag && self != nullptr) {
+    bool tok = true;
+    Value ts = ThrowableToString(state, self, nullptr, 0, &tok);
+    std::string dump = tok && ts.ref != nullptr ? AsString(ts.ref)->ToModifiedUtf8() : "?";
+    Value st = ThrowableGetStackTrace(state, self, nullptr, 0, &tok);
+    VArray* frames = reinterpret_cast<VArray*>(st.ref);
+    for (int32_t i = 0; tok && frames != nullptr && i < frames->length; i++) {
+      ObjHeader* ste = nullptr;
+      std::memcpy(&ste, frames->data() + static_cast<size_t>(i) * 8, sizeof(ste));
+      if (ste == nullptr) continue;
+      dump += "\n" + ThrowableFrameLine(static_cast<VObject*>(ste));
+    }
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmThrowPrint", "%s", dump.c_str());
+  }
   std::vector<VObject*> seen;
   seen.push_back(self);
   return ThrowablePrintBody(state, self, target, &seen, "", ok);

@@ -923,6 +923,25 @@ jint NativeCreateAppProcess(JNIEnv* env, jclass, jobject host_context,
   return id;
 }
 
+void NativeSetPendingLaunchIntent(JNIEnv* env, jclass, jstring apk_path,
+                                  jstring action, jstring data,
+                                  jstring target_package, jstring target_class) {
+  if (apk_path == nullptr) return;
+  auto jstring_to_utf8 = [env](jstring value) -> std::string {
+    if (value == nullptr) return std::string();
+    const char* chars = env->functions->GetStringUTFChars(env, value, nullptr);
+    if (chars == nullptr) return std::string();
+    std::string out(chars);
+    env->functions->ReleaseStringUTFChars(env, value, chars);
+    return out;
+  };
+  const std::string apk = jstring_to_utf8(apk_path);
+  if (apk.empty()) return;
+  nestvm::session::SetPendingAppLaunchIntent(
+      apk, jstring_to_utf8(action), jstring_to_utf8(data),
+      jstring_to_utf8(target_package), jstring_to_utf8(target_class));
+}
+
 jstring NativeRunAppProcess(JNIEnv* env, jclass, jint id, jstring runtime_dex_path,
                             jstring apk_path) {
   auto process = nestvm::session::FindAppProcess(id);
@@ -1170,6 +1189,10 @@ const JNINativeMethod kMethods[] = {
     {"nativeCreateAppProcess",
      "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)I",
      reinterpret_cast<void*>(NativeCreateAppProcess)},
+    {"nativeSetPendingLaunchIntent",
+     "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+     "Ljava/lang/String;)V",
+     reinterpret_cast<void*>(NativeSetPendingLaunchIntent)},
     {"nativeRunAppProcess",
      "(ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
      reinterpret_cast<void*>(NativeRunAppProcess)},

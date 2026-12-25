@@ -630,6 +630,7 @@ void InstallResourceSeam() {
       &apk::ParseResourceXml,
       &apk::LookupResourceString,
       &apk::LookupResourceStringArray,
+      &apk::LookupResourceIntArray,
       &apk::LookupResourceValue,
       &apk::LookupResourceStyle,
       &apk::LookupResourceStyleCached,
@@ -852,6 +853,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
         // LaunchActivityItem: mIntent/mInfo/mReferrer/mState），Application
         // 绑定与初始化期间保持可见，直到启动 Activity 前由驱动派发给 mH。
         if (!config.activity_class.empty()) {
+          VObject* launch_data_uri = nullptr;
           if (!Instantiate("android.content.Intent", &launch_intent)) {
             *reason = error_;
             return false;
@@ -862,15 +864,47 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
             return CallVirtualOn(launch_intent, method, {"Ljava/lang/String;"},
                                  "Landroid/content/Intent;", &v, 1, nullptr);
           };
-          if (!set_intent_str("setAction", "android.intent.action.MAIN") ||
-              !set_intent_str("addCategory", "android.intent.category.LAUNCHER")) {
+          const bool shortcut_launch =
+              !config.launch_action.empty() || !config.launch_data.empty();
+          const std::string launch_action =
+              config.launch_action.empty()
+                  ? (shortcut_launch ? "android.intent.action.VIEW"
+                                     : "android.intent.action.MAIN")
+                  : config.launch_action;
+          if (!set_intent_str("setAction", launch_action) ||
+              (!shortcut_launch &&
+               !set_intent_str("addCategory", "android.intent.category.LAUNCHER"))) {
             *reason = error_;
             return false;
           }
+          if (!config.launch_data.empty()) {
+            if (!Instantiate("android.net.Uri", &launch_data_uri)) {
+              *reason = error_;
+              return false;
+            }
+            VField* uri_field = FindInstanceField(launch_data_uri->klass, "mUriString");
+            if (uri_field == nullptr) {
+              *reason = "Uri.mUriString field missing";
+              return false;
+            }
+            SetRefField(launch_data_uri, uri_field->offset,
+                        reinterpret_cast<ObjHeader*>(
+                            AllocUtf8String(state_, config.launch_data)));
+            Value uri_arg{};
+            uri_arg.ref = reinterpret_cast<ObjHeader*>(launch_data_uri);
+            if (!CallVirtualOn(launch_intent, "setData", {"Landroid/net/Uri;"},
+                               "Landroid/content/Intent;", &uri_arg, 1, nullptr)) {
+              *reason = error_;
+              return false;
+            }
+          }
           {
+            const std::string& target_package =
+                config.launch_target_package.empty() ? config.package_name
+                                                     : config.launch_target_package;
             Value cn[2] = {};
             cn[0].ref = reinterpret_cast<ObjHeader*>(
-                AllocUtf8String(state_, config.package_name));
+                AllocUtf8String(state_, target_package));
             cn[1].ref = reinterpret_cast<ObjHeader*>(
                 AllocUtf8String(state_, config.activity_class));
             if (!CallVirtualOn(launch_intent, "setClassName",

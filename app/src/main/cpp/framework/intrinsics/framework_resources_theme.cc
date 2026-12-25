@@ -36,6 +36,8 @@ using namespace object_access;
 
 // 会话上下文/运行期注册表（进程级共享；锁 = g_ctx_state_mutex）。
 ResourceSeam g_resource_seam = {};
+// drawable 资源登记代号：每次新增/清空登记表递增，用于失效“未登记”负缓存。
+std::atomic<uint64_t> g_drawable_res_epoch{1};
 
 // 取值助手：快照后立刻放锁（锁内不得回调 VM/GC）。
 namespace {
@@ -396,6 +398,45 @@ Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t
   return r;
 }
 
+// Resources.getIntArray：resId -> arsc 数组值 -> int[]（引用项解析为终值整型）。
+Value ResGetIntArray(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)n;
+  *ok = true;
+  Value r{};
+  int32_t res_id = static_cast<int32_t>(args[0].i);
+  std::string apk = ResObjApkPath(self);
+  const auto lookup_int_array = g_resource_seam.lookup_int_array;
+  if (lookup_int_array == nullptr) {
+    state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
+                   "resource seam not installed (int-array)");
+    *ok = false;
+    return r;
+  }
+  std::vector<int32_t> out;
+  std::string err;
+  if (!lookup_int_array(apk, static_cast<uint32_t>(res_id), &out, &err)) {
+    state.ThrowNew("Landroid/content/res/Resources$NotFoundException;",
+                   err.empty() ? "Int array resource ID not found" : err);
+    *ok = false;
+    return r;
+  }
+  VClass* int_cls = state.linker->PrimitiveClass('I');
+  VClass* iarr_cls = int_cls != nullptr ? state.linker->FindArrayClass(int_cls) : nullptr;
+  VArray* arr =
+      iarr_cls != nullptr ? state.linker->AllocArray(iarr_cls, static_cast<int32_t>(out.size()))
+                          : nullptr;
+  if (arr == nullptr) {
+    ThrowOOM(state, "getIntArray");
+    *ok = false;
+    return r;
+  }
+  for (size_t i = 0; i < out.size(); i++) {
+    arr->store_raw(static_cast<int32_t>(i), static_cast<uint32_t>(out[i]));
+  }
+  r.ref = arr;
+  return r;
+}
+
 // ProviderInfo.loadXmlMetaData(pm, name)（AOSP PackageItemInfo 语义）：
 // meta-data int 资源 id -> pm.getResourcesForApplication(this.applicationInfo)
 // -> Resources.getXml(resId)；无 meta-data/id = null。
@@ -554,6 +595,9 @@ VObject* PMNewApplicationInfo(VMState& state, const std::string& package_name) {
   PMSetStringField(state, info, "sourceDir", guest_code_path);
   PMSetStringField(state, info, "publicSourceDir", guest_code_path);
   PMSetStringField(state, info, "dataDir", "/data/user/0/" + package_name);
+  PMSetStringField(state, info, "primaryCpuAbi", "arm64-v8a");
+  PMSetStringField(state, info, "nativeLibraryRootDir",
+                   "/data/user/0/" + package_name + "/lib");
   PMSetIntField(info, "targetSdkVersion", 35);
   PMSetIntField(info, "minSdkVersion", 31);
   return info;
@@ -668,6 +712,23 @@ Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t 
   }
   r.ref = reinterpret_cast<ObjHeader*>(info);
   return r;
+}
+
+// API 33+ PackageManager$PackageInfoFlags / ApplicationInfoFlags 重载：
+// 语义与 int-flags 版本一致（本 VM 不按 flags 裁剪字段）。
+Value PMGetPackageInfoFlags(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  return PMGetPackageInfo(state, self, args, n, ok);
+}
+
+Value PMGetApplicationInfoFlags(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok) {
+  return PMGetApplicationInfo(state, self, args, n, ok);
+}
+
+Value PMGetPackageUidFlags(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  return PMGetPackageUid(state, self, args, n, ok);
 }
 
 namespace {
@@ -3063,6 +3124,7 @@ void RegisterDrawableOne(VMState& state, ObjHeader* o, uint32_t res_id) {
   std::lock_guard<std::mutex> lk(g_drawable_res_mu);
   if (g_drawable_res.count(o) != 0) return;
   g_drawable_res.emplace(o, res_id);
+  g_drawable_res_epoch.fetch_add(1, std::memory_order_release);
   if (state.heap != nullptr) state.heap->Pin(o);  // 侧表键：GC 根
 }
 
@@ -3198,8 +3260,10 @@ bool IsBitmapDrawableClass(VClass* k) {
 bool IsDrawableGraphNodeClass(VClass* k) {
   if (k == nullptr) return false;
   if (k->is_array) {
-    // Drawable[] / Drawable[][]（Android ContainerState 与 Fresco 层数组均为此形态）
-    return k->descriptor.find("Landroid/graphics/drawable/Drawable;") != std::string::npos;
+    // Drawable[] / Drawable[][]（Android ContainerState 与 Fresco 层数组均为此形态），
+    // 以及 LayerDrawable$ChildDrawable[] 等 drawable 包内数组。
+    const std::string& d = k->descriptor;
+    return d.find("Drawable") != std::string::npos;
   }
   for (VClass* p = k; p != nullptr; p = p->super_class) {
     if (p->descriptor == "Landroid/graphics/drawable/Drawable;" ||
@@ -3207,7 +3271,11 @@ bool IsDrawableGraphNodeClass(VClass* k) {
       return true;
     }
   }
-  return false;
+  // 状态持有类（LayerDrawable$LayerState、Fresco *State 等）：位于 drawable
+  // 包或类名带 Drawable$ 的内部类，允许作为图节点继续下钻到真正的 Drawable。
+  const std::string& d = k->descriptor;
+  return d.find("/drawable/") != std::string::npos ||
+         d.find("Drawable$") != std::string::npos;
 }
 
 bool BitmapHasContent(VObject* bmp, int* pixels_out) {
@@ -3237,10 +3305,25 @@ bool BitmapHasContent(VObject* bmp, int* pixels_out) {
 
 uint32_t ResolveGuestDrawableResource(VObject* drawable) {
   if (drawable == nullptr) return 0;
+  ObjHeader* root = reinterpret_cast<ObjHeader*>(drawable);
+  // 负缓存：多数背景/图片 Drawable 从未登记资源 id，旧路径每帧都做一次
+  // 图遍历 + 锁 + 队列分配。登记表变化时 epoch 递增自动失效；同 epoch 内
+  // 指针复用得到的仍是“未登记 = 0”，结论不变。
+  struct NegativeCacheEntry {
+    ObjHeader* root = nullptr;
+    uint64_t epoch = 0;
+  };
+  static thread_local NegativeCacheEntry negative_cache[1024];
+  constexpr size_t kNegativeCacheMask = 1023;
+  const size_t neg_slot = (reinterpret_cast<uintptr_t>(root) >> 4) & kNegativeCacheMask;
+  const uint64_t epoch = g_drawable_res_epoch.load(std::memory_order_acquire);
+  if (negative_cache[neg_slot].root == root &&
+      negative_cache[neg_slot].epoch == epoch) {
+    return 0;
+  }
   FrameworkSession& session = FrameworkCurrentSession();
   std::lock_guard<std::mutex> lk(session.drawable_res_mu);
   auto& table = session.drawable_res;
-  ObjHeader* root = reinterpret_cast<ObjHeader*>(drawable);
   auto root_it = table.find(root);
   if (root_it != table.end()) return root_it->second;
   const uint32_t generation = BeginGraphWalk();
@@ -3259,16 +3342,27 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
       CollectGuestObjectRefs(o, &queue);
     }
     // 新入队的节点去重（原语义：visited 超过 512 个节点即放弃）。
+    // 资源登记只发生在 Drawable / ConstantState / Drawable[] 节点上（见
+    // RegisterDrawableRefs）：只沿 Drawable 对象图下钻，避免把 Controller /
+    // Context / 整棵 View 树等非绘制对象拉进 BFS（与
+    // FindGuestBitmapDrawableInGraph 同口径）。否则一旦登记表 epoch 变化
+    // 负缓存失效，滚动加载图片期间每帧会做多次数百节点的反射式遍历。
     size_t write = level_end;
     for (size_t i = level_end; i < queue.size(); ++i) {
-      if (GraphWalkVisited(queue[i], generation)) continue;
-      queue[write++] = queue[i];
+      ObjHeader* cand = queue[i];
+      if (cand == nullptr || cand->klass == nullptr ||
+          !IsDrawableGraphNodeClass(cand->klass)) {
+        continue;
+      }
+      if (GraphWalkVisited(cand, generation)) continue;
+      queue[write++] = cand;
       if (write > 512) return 0;
     }
     queue.resize(write);
     level_begin = level_end;
     level_end = queue.size();
   }
+  negative_cache[neg_slot] = NegativeCacheEntry{root, epoch};
   return 0;
 }
 
@@ -3277,6 +3371,20 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
 // 多候选时取像素面积最大者（占位小图 vs 实际大图）。
 VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
   if (root == nullptr) return nullptr;
+  // 快路径：root 本身就是持有像素的 BitmapDrawable（ImageView 的绝大多数
+  // 情形），无需分配队列做对象图遍历。BitmapDrawable 不含嵌套 Drawable，
+  // 不存在面积更大的子候选，与下方 BFS 结论一致。
+  if (root->klass != nullptr && !root->klass->is_array &&
+      IsBitmapDrawableClass(root->klass)) {
+    if (VField* bf = FindInstanceFieldLit(root->klass, "mBitmap")) {
+      ObjHeader* bh = GetRefField(root, bf->offset);
+      int area = 0;
+      if (bh != nullptr &&
+          BitmapHasContent(reinterpret_cast<VObject*>(bh), &area)) {
+        return root;
+      }
+    }
+  }
   const uint32_t generation = BeginGraphWalk();
   ObjHeader* root_header = reinterpret_cast<ObjHeader*>(root);
   GraphWalkVisited(root_header, generation);
@@ -3333,6 +3441,7 @@ VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
 void ResetGuestDrawableResources() {
   std::lock_guard<std::mutex> lk(g_drawable_res_mu);
   g_drawable_res.clear();
+  g_drawable_res_epoch.fetch_add(1, std::memory_order_release);
 }
 
 // Resources.getDrawable(int)：资源为颜色值 -> ColorDrawable（真颜色可绘制）；
@@ -4266,6 +4375,9 @@ Value ResGetColor(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return r;
   }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmResDbg",
+                      "Res.getColor res=0x%08x -> 0x%08x apk=%s",
+                      (unsigned)args[0].i, (unsigned)color, apk.c_str());
   r.i = color;
   return r;
 }
@@ -4331,6 +4443,7 @@ void ResetFrameworkResourcesSessionCaches() {
   {
     std::lock_guard<std::mutex> lock(g_drawable_res_mu);
     g_drawable_res.clear();
+    g_drawable_res_epoch.fetch_add(1, std::memory_order_release);
   }
 }
 

@@ -529,6 +529,7 @@ Value TlsNativeClose(VMState& state, VObject* self, const Value* args, size_t n,
   const int64_t handle = args[0].l;
   TLS_LOG("guest close handle=%lld available=%d", static_cast<long long>(handle),
           TlsBridgeAvailable() ? 1 : 0);
+  DumpJavaStackForDiag("tlsclose");
   if (handle == 0 || !TlsBridgeAvailable()) return Value{};
   const int64_t id = TlsQueueClose(handle);
   TlsReply reply;

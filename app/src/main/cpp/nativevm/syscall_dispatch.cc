@@ -381,8 +381,16 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     return Munmap(arguments[0], arguments[1]);
   case kMremap:
     return Mremap(arguments);
-  case kMprotect:
+  case kMprotect: {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmApi",
+                        "mprotect addr=0x%llx len=0x%llx prot=0x%llx",
+                        (unsigned long long)arguments[0],
+                        (unsigned long long)arguments[1],
+                        (unsigned long long)arguments[2]);
+#endif
     return Mprotect(arguments[0], arguments[1], static_cast<int>(arguments[2]));
+  }
   case kMsync:
     return Msync(arguments[0], arguments[1], static_cast<int>(arguments[2]));
   case kFcntl:

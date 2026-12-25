@@ -105,6 +105,12 @@ class ElfImage {
   bool has_symbol(const std::string& name) const;
   GuestSymbol FindSymbol(const std::string& name) const;
   const GuestSymbolMap& symbols() const { return symbols_; }
+  // 部分加固库在 init_array 构造器里原地解密 .dynstr/.dynsym（如网易
+  // libnesec 的符号加密壳）。AOSP dlopen 在构造器之后才 dlsym JNI_OnLoad/
+  // Java_*，因此在构造器执行后从 guest 内存重读符号名并刷新导出表。
+  bool RefreshSymbolsFromMemory(GuestAddressSpace& address_space);
+  uint64_t dynstr_addr() const { return dynstr_addr_; }
+  uint64_t dynstr_size() const { return dynstr_size_; }
 
   const std::string& guest_path() const { return guest_path_; }
   const std::string& soname() const { return soname_; }
@@ -156,6 +162,11 @@ class ElfImage {
   mutable bool versioned_symbols_ready_ = false;
   std::string versioned_symbols_blob_;
   GuestSymbolMap symbols_;
+  uint64_t dynsym_addr_ = 0;
+  uint64_t dynsym_size_ = 0;
+  uint64_t dynsym_entsize_ = 0;
+  uint64_t dynstr_addr_ = 0;
+  uint64_t dynstr_size_ = 0;
   uintptr_t base_ = 0;
   uintptr_t load_bias_ = 0;
   size_t mapped_size_ = 0;

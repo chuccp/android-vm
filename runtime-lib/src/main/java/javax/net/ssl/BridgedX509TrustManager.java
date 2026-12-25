@@ -11,7 +11,10 @@ import java.security.cert.X509Certificate;
  * identification）完成；acceptedIssuers 投影宿主系统信任根，供 OkHttp 等
  * CertificateChainCleaner / TrustRootIndex 做 guest 侧链整理与 pin 校验。
  */
-final class BridgedX509TrustManager implements X509TrustManager {
+public final class BridgedX509TrustManager implements X509TrustManager {
+    public BridgedX509TrustManager() {
+    }
+
     private static volatile X509Certificate[] sAcceptedIssuers;
 
     @Override

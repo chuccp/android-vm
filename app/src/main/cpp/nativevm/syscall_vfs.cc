@@ -171,6 +171,11 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
         confinement_root = path_data_root_;
         break;
       }
+      // 祖先目录 /data、/data/user、/data/user/0（以及 /data/data）在 Android 上
+      // 对应用是可 stat/穿越的；映射到宿主同名系统目录，以便 mkPath 逐级探测。
+      if (host_path.empty() && IsPathWithin(alias, result.guest_path)) {
+        host_path = result.guest_path;
+      }
     }
     if (host_path.empty() &&
         IsPathWithin(result.guest_path, "/tmp")) {

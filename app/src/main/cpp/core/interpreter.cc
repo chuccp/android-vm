@@ -544,7 +544,13 @@ bool EnsureClassInitialized(VMState& state, VClass* klass) {
   // InitializeClass 失败路径（状态退回 kResolved）会让失败 <clinit> 反复
   // 重跑——每次重跑把该类的静态字面量解密清单原地重走一遍（"循环不推进"
   // 周期打转的机制来源）。
-  if (IsClinitFailed(klass)) {
+  if (IsClinitFailed(&state, klass)) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
+                        "erroneous short-circuit %s ptr=%p status=%d",
+                        klass->descriptor.c_str(), static_cast<void*>(klass),
+                        static_cast<int>(klass->status));
+#endif
     state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
                    klass->descriptor + " (erroneous: <clinit> previously failed)");
     return false;
@@ -561,7 +567,7 @@ bool EnsureClassInitialized(VMState& state, VClass* klass) {
     return false;
   }
   // <clinit> 异常：登记 erroneous（此后 active use 短路，不再重跑）
-  if (state.HasPendingException()) NoteClinitFailure(klass);
+  if (state.HasPendingException()) NoteClinitFailure(&state, klass);
   // docs 03 章 12：<clinit> 异常包装为 ExceptionInInitializerError。
   // 诊断面：内层异常类+消息并入包装消息（ExceptionInInitializerError cause
   // 语义的可观察投影；缺口归因需要根因，不丢内层）。
@@ -3190,99 +3196,6 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                            Frame& frame, std::vector<Frame*>& frame_stack,
                            ObjHeader*& pending_exception) {
   const VMethod* method = frame.method;
-  // TEMP DIAG: 单次 guest 方法调用 wall/cpu 耗时（debug.nestvm.tpeslow=1）。
-  struct SlowCallDiagGuard {
-    bool on = false;
-    int64_t t0 = 0;
-    int64_t c0 = 0;
-    const VMethod* method = nullptr;
-    SlowCallDiagGuard(const VMethod* m) {
-      static const bool enabled = [] {
-#if defined(__ANDROID__)
-        char value[PROP_VALUE_MAX] = {};
-        __system_property_get("debug.nestvm.tpeslow", value);
-        return value[0] == '1';
-#else
-        return false;
-#endif
-      }();
-      if (!enabled || m == nullptr) return;
-      on = true;
-      method = m;
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      t0 = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-      c0 = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-    }
-    ~SlowCallDiagGuard() {
-      if (!on) return;
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-      int64_t cnow = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-      int64_t wall = now - t0;
-      int64_t cpu = cnow - c0;
-      if (wall < 80000) return;
-      __android_log_print(
-          ANDROID_LOG_INFO, "NestVmCallSlow",
-          "wall_us=%lld cpu_us=%lld depth=%zu %s.%s",
-          static_cast<long long>(wall), static_cast<long long>(cpu),
-          CurrentExecutionContext() != nullptr
-              ? CurrentExecutionContext()->frame_stack.size()
-              : 0,
-          method->declaring != nullptr ? method->declaring->descriptor.c_str() : "?",
-          method->name.c_str());
-    }
-  } slow_diag{method};
-  // TEMP DIAG: measure ThreadPoolExecutor.execute call count/duration
-  struct TpeDiagGuard {
-    bool on = false;
-    int64_t t0 = 0;
-    int64_t c0 = 0;
-    static int64_t CpuUs() {
-      struct timespec ts;
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-      return static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-    }
-    TpeDiagGuard(const VMethod* m) {
-      if (m != nullptr && m->declaring != nullptr && m->name == "execute" &&
-          m->declaring->descriptor.find("Ljava/util/concurrent/ThreadPoolExecutor;") !=
-              std::string::npos) {
-        on = true;
-        t0 = std::chrono::duration_cast<std::chrono::microseconds>(
-                 std::chrono::steady_clock::now().time_since_epoch())
-                 .count();
-        c0 = CpuUs();
-      }
-    }
-    ~TpeDiagGuard() {
-      if (!on) return;
-      int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch())
-                        .count();
-      int64_t dt = now - t0;
-      int64_t dc = CpuUs() - c0;
-      static std::atomic<uint64_t> cnt{0}, total{0}, maxv{0}, over1ms{0}, cpu_total{0};
-      uint64_t c = cnt.fetch_add(1, std::memory_order_relaxed) + 1;
-      total.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
-      cpu_total.fetch_add(static_cast<uint64_t>(dc < 0 ? 0 : dc), std::memory_order_relaxed);
-      if (dt > 1000) over1ms.fetch_add(1, std::memory_order_relaxed);
-      uint64_t old = maxv.load(std::memory_order_relaxed);
-      while (static_cast<uint64_t>(dt) > old &&
-             !maxv.compare_exchange_weak(old, static_cast<uint64_t>(dt))) {}
-      if ((c & 1023u) == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmTpeDiag",
-                            "cnt=%llu total_us=%llu cpu_us=%llu max_us=%llu over1ms=%llu",
-                            static_cast<unsigned long long>(c),
-                            static_cast<unsigned long long>(total.load() / 1),
-                            static_cast<unsigned long long>(cpu_total.load()),
-                            static_cast<unsigned long long>(maxv.load()),
-                            static_cast<unsigned long long>(over1ms.load()));
-      }
-    }
-  } tpe_diag{method};
   const dex::CodeItem* code = method->code;
   const uint32_t nregs = code->registers_size;
   if (frame.regs.size() < 2u * (nregs + 1u)) frame.regs.resize(2u * (nregs + 1u), 0u);
@@ -3542,9 +3455,21 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       }
       case dex::kConstClass: {
         VClass* k = CachedType(method, ins[1]);
+        bool kc_cached = (k != nullptr);
         if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
           k = state.linker->ResolveType(method->dex_file, ins[1], &state);
         }
+#if defined(__ANDROID__)
+        if (method->dex_file != nullptr) {
+          std::string kd(method->dex_file->GetTypeDescriptor(ins[1]));
+          if (kd.find("reactnative/k0") != std::string::npos) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmK0Dbg",
+                "const-class %s desc=%s cached=%d k=%p kdesc=%s pending=%d",
+                method->name.c_str(), kd.c_str(), (int)kc_cached, (void*)k,
+                k ? k->descriptor.c_str() : "-", (int)state.HasPendingException());
+          }
+        }
+#endif
         if (k == nullptr) {
           ThrowTypeResolveError(state, method->dex_file, ins[1]);
           continue;
@@ -4085,6 +4010,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                                   ? LoadSlotVolatile(&slot)
                                   : static_cast<uint64_t>(slot.l);
           uint64_t bits = NarrowRead(n, raw_bits);
+
           if (n == Narrow::kRef) {
             // 静态引用槽读出即校验（脏槽位型诊断直接指向字段）
 #if NESTVM_STRICT_REF_CHECK

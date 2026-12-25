@@ -1,6 +1,7 @@
 package android.widget;
 
 import android.content.Context;
+import android.graphics.drawable.ColorDrawable;
 import android.util.AttributeSet;
 
 /**
@@ -45,6 +46,11 @@ public class EditText extends TextView {
     /** 输入框的主题默认文本色（直装实测 #202020，区别于普通 TextView 的 #717272）。 */
     private void applyDefaultTextColor() {
         setTextColor(0xFF202020);
+        // AOSP 的 EditText 由主题 editTextStyle 提供非 null 背景（9-patch/ripple）。
+        // 运行时主题未携带该 drawable 时补一个透明 ColorDrawable，保证
+        // View.getBackground() 对 EditText 恒非 null（RN 的 underlineColorAndroid
+        // 等属性 setter 直接对 getBackground() 调 getConstantState/setColorFilter）。
+        if (getBackground() == null) setBackground(new ColorDrawable(0));
     }
 
     /**
@@ -122,18 +128,24 @@ public class EditText extends TextView {
         return mEnabled;
     }
 
+    @Override
     public void setSelection(int index) {
+        super.setSelection(index);
     }
 
+    @Override
     public int getSelectionStart() {
-        return 0;
+        return super.getSelectionStart();
     }
 
+    @Override
     public int getSelectionEnd() {
-        return 0;
+        return super.getSelectionEnd();
     }
 
+    @Override
     public void extendSelection(int index) {
+        super.extendSelection(index);
     }
 
     public void setCursorVisible(boolean visible) {

@@ -7,6 +7,7 @@ import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -45,6 +46,9 @@ public final class SceneDrawableDecoder {
             int strokeColor = in.getInt();
             in.getFloat();
             in.getFloat();
+            android.util.Log.d("NestVmBgDecode", "kind2 color=0x" + Integer.toHexString(color)
+                    + " shape=" + shape + " corner=" + cornerRadius + " stroke=" + strokeWidth
+                    + " strokeColor=0x" + Integer.toHexString(strokeColor) + " colorCount=" + colorCount);
             GradientDrawable.Orientation[] orientations =
                     GradientDrawable.Orientation.values();
             GradientDrawable drawable = new GradientDrawable(
@@ -57,6 +61,12 @@ public final class SceneDrawableDecoder {
             if (radiusCount == 8) drawable.setCornerRadii(radii);
             if (strokeWidth > 0) drawable.setStroke(strokeWidth, strokeColor);
             return drawable;
+        }
+        if (kind == 4) {
+            int count = Math.max(0, Math.min(8, in.getInt()));
+            Drawable[] layers = new Drawable[count];
+            for (int i = 0; i < count; i++) layers[i] = decode(in);
+            return new LayerDrawable(layers);
         }
         if (kind == 3) {
             int state = in.get() & 0xFF;

@@ -261,8 +261,10 @@ uint64_t DrawImagePayloadHash(const std::vector<uint8_t>& bytes) {
 }
 struct DrawImageEntry {
   std::weak_ptr<const std::vector<uint32_t>> pixels;
+  const void* pixels_key = nullptr;
   uint32_t token = 0;
   DrawImagePayload payload;
+  std::weak_ptr<const std::vector<uint8_t>> owner;
 };
 std::mutex g_draw_image_mu;
 std::unordered_map<const void*, DrawImageEntry> g_draw_images_by_pixels;
@@ -270,10 +272,9 @@ std::unordered_map<uint32_t, DrawImageEntry> g_draw_images_by_token;
 uint32_t g_next_draw_image_token = 1;
 
 void PruneDrawImagesLocked() {
-  if (g_draw_images_by_token.size() <= 512) return;
   for (auto it = g_draw_images_by_token.begin(); it != g_draw_images_by_token.end();) {
-    if (it->second.pixels.expired()) {
-      g_draw_images_by_pixels.erase(it->second.payload.bytes.get());
+    if (it->second.pixels.expired() && it->second.owner.expired()) {
+      g_draw_images_by_pixels.erase(it->second.pixels_key);
       it = g_draw_images_by_token.erase(it);
     } else {
       ++it;
@@ -312,10 +313,13 @@ uint32_t RegisterDrawImage(const std::shared_ptr<const std::vector<uint32_t>>& p
   info.hash = DrawImagePayloadHash(*payload);
   info.bytes = std::move(payload);
   const uint32_t token = g_next_draw_image_token++;
-  DrawImageEntry entry{pixels, token, info};
+  DrawImageEntry entry;
+  entry.pixels = pixels;
+  entry.pixels_key = pixels.get();
+  entry.token = token;
+  entry.payload = info;
   g_draw_images_by_pixels[pixels.get()] = entry;
   g_draw_images_by_token[token] = std::move(entry);
-  PruneDrawImagesLocked();
   return token;
 }
 
@@ -334,6 +338,27 @@ DrawImagePayload LookupDrawImagePayload(uint32_t token) {
   auto it = g_draw_images_by_token.find(token);
   if (it == g_draw_images_by_token.end()) return {};
   return it->second.payload;
+}
+
+void BindDrawImageTokenOwner(
+    uint32_t token, const std::shared_ptr<const std::vector<uint8_t>>& owner) {
+  if (token == 0 || !owner) return;
+  std::lock_guard<std::mutex> lock(g_draw_image_mu);
+  auto it = g_draw_images_by_token.find(token);
+  if (it != g_draw_images_by_token.end()) it->second.owner = owner;
+  auto by_pixels = g_draw_images_by_pixels.find(
+      it != g_draw_images_by_token.end() ? it->second.pixels_key : nullptr);
+  if (by_pixels != g_draw_images_by_pixels.end()) {
+    auto token_it = g_draw_images_by_token.find(token);
+    if (token_it != g_draw_images_by_token.end()) {
+      by_pixels->second.owner = token_it->second.owner;
+    }
+  }
+}
+
+void PruneExpiredDrawImages() {
+  std::lock_guard<std::mutex> lock(g_draw_image_mu);
+  PruneDrawImagesLocked();
 }
 
 void ResetDrawImageRegistryForTests() {

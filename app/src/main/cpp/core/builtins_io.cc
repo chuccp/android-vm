@@ -68,6 +68,7 @@
 #include "core/builtins_api/thread.h"
 #include "core/builtins_api/io.h"
 #include "core/builtins_io_internal.h"
+#include "core/builtins_reflect_internal.h"
 #include "core/builtins_api/exceptions.h"
 
 namespace nestvm::runtime {
@@ -1122,6 +1123,17 @@ Value FileNativeCreate(VMState& state, VObject* self, const Value* args, size_t 
     r.i = 1;
   }
   return r;
+}
+
+// Android libcore File.deleteOnExit 本身为空实现，这里保持同样语义。
+Value FileNativeDeleteOnExit(VMState& state, VObject* self, const Value* args,
+                             size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  (void)state;
+  *ok = true;
+  return Value{};
 }
 
 Value FileNativeDelete(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -2339,6 +2351,822 @@ Value NetIsReusePortAvailable0(VMState& state, VObject* self, const Value* args,
     ::close(fd);
   }
 #endif
+  return r;
+}
+
+// ---- java.net.VmPlainDatagramSocketImpl：UDP native 面（POSIX 直通）----
+// 字段契约同 TCP 面：DatagramSocketImpl.fd(FileDescriptor) / localPort(I)；
+// AbstractPlainDatagramSocketImpl.timeout(I)/connected(Z)；
+// DatagramPacket.buf([B)/offset/length/address/port。
+namespace {
+
+VObject* DatagramGetObjField(VObject* o, const char* name) {
+  if (o == nullptr) return nullptr;
+  VField* f = FindInstField(o->klass, name);
+  VObject* v = nullptr;
+  if (f != nullptr) std::memcpy(&v, o->field_data() + f->offset, sizeof(v));
+  return v;
+}
+
+int32_t DatagramGetIntField(VObject* o, const char* name, int32_t def = 0) {
+  if (o == nullptr) return def;
+  VField* f = FindInstField(o->klass, name);
+  return f != nullptr ? GetIField(o, f->offset) : def;
+}
+
+int DatagramSockFamily(int fd) {
+  sockaddr_storage local{};
+  socklen_t llen = sizeof(local);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) == 0)
+    return local.ss_family;
+  return AF_INET6;
+}
+
+int DatagramSockPort(const sockaddr_storage& ss) {
+  if (ss.ss_family == AF_INET) {
+    sockaddr_in sin{};
+    std::memcpy(&sin, &ss, sizeof(sin));
+    return ntohs(sin.sin_port);
+  }
+  if (ss.ss_family == AF_INET6) {
+    sockaddr_in6 sin6{};
+    std::memcpy(&sin6, &ss, sizeof(sin6));
+    return ntohs(sin6.sin6_port);
+  }
+  return 0;
+}
+
+bool DatagramReadPacket(VMState& state, VObject* p, std::vector<uint8_t>* out,
+                        int32_t* off, VObject** addr, int32_t* port, bool* ok) {
+  if (p == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "DatagramPacket is null");
+    *ok = false;
+    return false;
+  }
+  VObject* buf = DatagramGetObjField(p, "buf");
+  int32_t o = DatagramGetIntField(p, "offset");
+  int32_t len = DatagramGetIntField(p, "length");
+  if (buf == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "DatagramPacket buffer is null");
+    *ok = false;
+    return false;
+  }
+  out->resize(static_cast<size_t>(len > 0 ? len : 0));
+  if (len > 0) {
+    int32_t array_len = reinterpret_cast<VArray*>(buf)->length;
+    if (o < 0 || len < 0 || o > array_len - len) {
+      state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;", "DatagramPacket offset/length");
+      *ok = false;
+      return false;
+    }
+    ArrGetBytes(reinterpret_cast<VArray*>(buf), o, len, out->data());
+  }
+  *off = 0;
+  *addr = static_cast<VObject*>(DatagramGetObjField(p, "address"));
+  *port = DatagramGetIntField(p, "port", -1);
+  return true;
+}
+}  // namespace
+
+Value NetDatagramSocketCreate(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)args; (void)n;
+  VObject* fdobj = SockImplFd(self);
+  if (self == nullptr || fdobj == nullptr) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
+  if (fd >= 0) {
+    int off = 0;  // 双栈（v4-mapped）；失败保留 v6-only
+    ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+  } else {
+    fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  }
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::string("socket: ") + std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  FDSetHostFd(fdobj, fd);
+  SetIntObjField(self, "localPort", 0);
+  return Value{};
+}
+
+Value NetDatagramSocketClose(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)state; (void)args; (void)n; (void)ok;
+  VObject* fdobj = SockImplFd(self);
+  if (fdobj == nullptr) return Value{};
+  int fd = FDHostFd(fdobj);
+  if (fd >= 0) {
+    ::close(fd);
+    FDSetHostFd(fdobj, -1);
+  }
+  return Value{};
+}
+
+// bind0(lport, laddr)：laddr=null 视作通配地址（与 TCP socketBind 同口径）。
+Value NetDatagramBind0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  int32_t lport = n >= 1 ? args[0].i : 0;
+  VObject* laddr = n >= 2 ? static_cast<VObject*>(args[1].ref) : nullptr;
+  sockaddr_storage ss{};
+  socklen_t slen = 0;
+  if (laddr != nullptr) {
+    if (!InetToSockaddr(state, laddr, lport, &ss, &slen, ok)) return Value{};
+    std::string aerr;
+    if (!AdaptSockaddrForSocket(fd, &ss, &slen, &aerr)) {
+      state.ThrowNew("Ljava/net/SocketException;", aerr);
+      *ok = false;
+      return Value{};
+    }
+  } else {
+    int family = DatagramSockFamily(fd);
+    if (family == AF_INET) {
+      sockaddr_in sin{};
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons(static_cast<uint16_t>(lport));
+      sin.sin_addr.s_addr = htonl(INADDR_ANY);
+      std::memcpy(&ss, &sin, sizeof(sin));
+      slen = sizeof(sin);
+    } else {
+      sockaddr_in6 sin6{};
+      sin6.sin6_family = AF_INET6;
+      sin6.sin6_port = htons(static_cast<uint16_t>(lport));
+      std::memcpy(&ss, &sin6, sizeof(sin6));
+      slen = sizeof(sin6);
+    }
+  }
+  int rc;
+  do {
+    rc = ::bind(fd, reinterpret_cast<sockaddr*>(&ss), slen);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) {
+    ThrowBindErrno(state, errno);
+    *ok = false;
+    return Value{};
+  }
+  sockaddr_storage local{};
+  socklen_t llen = sizeof(local);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) == 0) {
+    SetIntObjField(self, "localPort", DatagramSockPort(local));
+  }
+  return Value{};
+}
+
+Value NetDatagramConnect0(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "connect address");
+    *ok = false;
+    return Value{};
+  }
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  sockaddr_storage ss{};
+  socklen_t slen = 0;
+  if (!InetToSockaddr(state, static_cast<VObject*>(args[0].ref), args[1].i, &ss, &slen, ok))
+    return Value{};
+  std::string aerr;
+  if (!AdaptSockaddrForSocket(fd, &ss, &slen, &aerr)) {
+    state.ThrowNew("Ljava/net/SocketException;", aerr);
+    *ok = false;
+    return Value{};
+  }
+  int rc;
+  do {
+    rc = ::connect(fd, reinterpret_cast<sockaddr*>(&ss), slen);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) {
+    ThrowConnectErrno(state, errno);
+    *ok = false;
+    return Value{};
+  }
+  sockaddr_storage local{};
+  socklen_t llen = sizeof(local);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) == 0) {
+    int lport = DatagramSockPort(local);
+    if (lport > 0) SetIntObjField(self, "localPort", lport);
+  }
+  return Value{};
+}
+
+Value NetDatagramDisconnect0(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd >= 0) {
+    // Linux：connect(AF_UNSPEC) 解除 UDP 默认对端。
+    sockaddr sa{};
+    sa.sa_family = AF_UNSPEC;
+    (void)n;
+    (void)args;
+    ::connect(fd, &sa, sizeof(sa));
+  }
+  (void)state;
+  *ok = true;
+  return Value{};
+}
+
+// send0(p)：p.address!=null → sendto；否则（已 connect 的 socket）走 send。
+Value NetDatagramSend0(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  VObject* p = n >= 1 ? static_cast<VObject*>(args[0].ref) : nullptr;
+  std::vector<uint8_t> data;
+  int32_t off = 0;
+  VObject* addr = nullptr;
+  int32_t port = -1;
+  if (!DatagramReadPacket(state, p, &data, &off, &addr, &port, ok)) return Value{};
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  ssize_t r;
+  if (addr != nullptr) {
+    sockaddr_storage ss{};
+    socklen_t slen = 0;
+    if (!InetToSockaddr(state, addr, port, &ss, &slen, ok)) return Value{};
+    std::string aerr;
+    if (!AdaptSockaddrForSocket(fd, &ss, &slen, &aerr)) {
+      state.ThrowNew("Ljava/net/SocketException;", aerr);
+      *ok = false;
+      return Value{};
+    }
+    do {
+      r = ::sendto(fd, data.data(), data.size(), 0, reinterpret_cast<sockaddr*>(&ss), slen);
+    } while (r < 0 && errno == EINTR);
+  } else {
+    if (DatagramGetIntField(self, "connected", 0) == 0) {
+      state.ThrowNew("Ljava/net/SocketException;", "Destination address is null");
+      *ok = false;
+      return Value{};
+    }
+    do {
+      r = ::send(fd, data.data(), data.size(), 0);
+    } while (r < 0 && errno == EINTR);
+  }
+  if (r < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+
+// receive0(p)：按 SO_TIMEOUT（AbstractPlainDatagramSocketImpl.timeout 字段）
+// 协程化等待 + recvfrom，回填 buf/address/port/length（AOSP packet 语义）。
+Value NetDatagramReceive0(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  *ok = true;
+  VObject* p = n >= 1 ? static_cast<VObject*>(args[0].ref) : nullptr;
+  if (p == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "DatagramPacket is null");
+    *ok = false;
+    return Value{};
+  }
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  VObject* buf = DatagramGetObjField(p, "buf");
+  int32_t off = DatagramGetIntField(p, "offset");
+  int32_t len = DatagramGetIntField(p, "length");
+  if (buf == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "DatagramPacket buffer is null");
+    *ok = false;
+    return Value{};
+  }
+  int32_t array_len = reinterpret_cast<VArray*>(buf)->length;
+  if (off < 0 || len < 0 || off > array_len - len) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;", "DatagramPacket offset/length");
+    *ok = false;
+    return Value{};
+  }
+  int timeout_ms = DatagramGetIntField(self, "timeout", 0);
+  long long deadline = timeout_ms > 0 ? MonotonicNowMs() + timeout_ms : -1;
+  int pr = CooperativePoll(fd, POLLIN, deadline);
+  if (pr == 0) {
+    state.ThrowNew("Ljava/net/SocketTimeoutException;", "Receive timed out");
+    *ok = false;
+    return Value{};
+  }
+  if (pr < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  std::vector<uint8_t> tmp(static_cast<size_t>(len > 0 ? len : 1));
+  sockaddr_storage ss{};
+  socklen_t slen = sizeof(ss);
+  ssize_t r;
+  do {
+    r = ::recvfrom(fd, tmp.data(), static_cast<size_t>(len), 0,
+                   reinterpret_cast<sockaddr*>(&ss), &slen);
+  } while (r < 0 && errno == EINTR);
+  if (r < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  if (r > 0) ArrSetBytes(reinterpret_cast<VArray*>(buf), off, static_cast<int32_t>(r), tmp.data());
+  VObject* addr = SockaddrToInetAddress(state, ss, ok);
+  if (!*ok) return Value{};
+  SetObjField(p, "address", addr);
+  SetIntObjField(p, "port", DatagramSockPort(ss));
+  SetIntObjField(p, "length", static_cast<int32_t>(r));
+  return Value{};
+}
+
+Value NetDatagramPeek(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)n; (void)args;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  Value r{};
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return r;
+  }
+  uint8_t dummy = 0;
+  sockaddr_storage ss{};
+  socklen_t slen = sizeof(ss);
+  ssize_t nr = ::recvfrom(fd, &dummy, 0, MSG_PEEK, reinterpret_cast<sockaddr*>(&ss), &slen);
+  if (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+    return r;
+  }
+  r.i = DatagramSockPort(ss);
+  return r;
+}
+
+// peekData(p)：MSG_PEEK|MSG_TRUNC 取数据长度与来源，不消费内核队列。
+Value NetDatagramPeekData(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  *ok = true;
+  VObject* p = n >= 1 ? static_cast<VObject*>(args[0].ref) : nullptr;
+  if (p == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "DatagramPacket is null");
+    *ok = false;
+    return Value{};
+  }
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  sockaddr_storage ss{};
+  socklen_t slen = sizeof(ss);
+  uint8_t dummy = 0;
+  ssize_t nr = ::recvfrom(fd, &dummy, 1, MSG_PEEK | MSG_TRUNC,
+                          reinterpret_cast<sockaddr*>(&ss), &slen);
+  if (nr < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  VObject* addr = SockaddrToInetAddress(state, ss, ok);
+  if (!*ok) return Value{};
+  SetObjField(p, "address", addr);
+  SetIntObjField(p, "port", DatagramSockPort(ss));
+  Value r{};
+  r.i = static_cast<int32_t>(nr);
+  return r;
+}
+
+Value NetDatagramSetTimeToLive(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  *ok = true;
+  int ttl = n >= 1 ? args[0].i : 1;
+  if (ttl < 0 || ttl > 255) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "ttl out of range");
+    *ok = false;
+    return Value{};
+  }
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  uint8_t v = static_cast<uint8_t>(ttl);
+  int rc4 = ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &v, sizeof(v));
+  int rc6 = ::setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &ttl, sizeof(ttl));
+  if (rc4 != 0 && rc6 != 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value NetDatagramGetTimeToLive(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)args; (void)n;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  Value r{};
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return r;
+  }
+  uint8_t v4 = 0;
+  socklen_t l4 = sizeof(v4);
+  if (::getsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &v4, &l4) == 0) {
+    r.i = v4;
+    return r;
+  }
+  int v6 = 0;
+  socklen_t l6 = sizeof(v6);
+  if (::getsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &v6, &l6) == 0) {
+    r.i = v6;
+    return r;
+  }
+  int ttl = 1;
+  socklen_t l = sizeof(ttl);
+  if (::getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &l) == 0) {
+    r.i = ttl;
+    return r;
+  }
+  state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+  *ok = false;
+  return r;
+}
+
+Value NetDatagramSetTTL(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  int ttl = n >= 1 ? (args[0].i & 0xff) : 1;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  if (::setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) != 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value NetDatagramGetTTL(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args; (void)n;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  Value r{};
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return r;
+  }
+  int ttl = 1;
+  socklen_t l = sizeof(ttl);
+  if (::getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &l) != 0) {
+    if (::getsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, &l) != 0) {
+      state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+      *ok = false;
+      return r;
+    }
+  }
+  r.i = static_cast<int8_t>(ttl);
+  return r;
+}
+
+namespace {
+int32_t DatagramNetIfIndex(VObject* net_if) {
+  if (net_if == nullptr) return 0;
+  VField* f = FindInstField(net_if->klass, "index");
+  return f != nullptr ? GetIField(net_if, f->offset) : 0;
+}
+
+Value DatagramMulticast(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool join, bool* ok) {
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "multicast address");
+    *ok = false;
+    return Value{};
+  }
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  std::vector<uint8_t> bytes;
+  int32_t scope = 0;
+  if (!InetAddrBytes(state, static_cast<VObject*>(args[0].ref), &bytes, &scope, ok))
+    return Value{};
+  VObject* net_if = n >= 2 ? static_cast<VObject*>(args[1].ref) : nullptr;
+  int32_t ifindex = DatagramNetIfIndex(net_if);
+  int rc = -1;
+  if (bytes.size() == 4) {
+    ip_mreqn req{};
+    std::memcpy(&req.imr_multiaddr, bytes.data(), 4);
+    req.imr_address.s_addr = htonl(INADDR_ANY);
+    req.imr_ifindex = ifindex;
+    rc = ::setsockopt(fd, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, &req,
+                      sizeof(req));
+  } else {
+    ipv6_mreq req{};
+    std::memcpy(&req.ipv6mr_multiaddr, bytes.data(), 16);
+    req.ipv6mr_interface = static_cast<unsigned int>(ifindex);
+    rc = ::setsockopt(fd, IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, &req,
+                      sizeof(req));
+  }
+  if (rc != 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+}  // namespace
+
+Value NetDatagramJoin(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return DatagramMulticast(state, self, args, n, true, ok);
+}
+
+Value NetDatagramLeave(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  return DatagramMulticast(state, self, args, n, false, ok);
+}
+
+namespace {
+// val（Boolean/Integer）→ int；失败返回 false（不抛，调用侧兜底）。
+bool DatagramBoxedInt(VMState& state, VObject* val, int32_t* out) {
+  if (val == nullptr || val->klass == nullptr) return false;
+  const std::string& desc = val->klass->descriptor;
+  Value v{};
+  if (desc == "Ljava/lang/Boolean;") {
+    if (!UnboxValue(state, val, 'Z', &v)) return false;
+    *out = v.i != 0 ? 1 : 0;
+    return true;
+  }
+  if (desc == "Ljava/lang/Integer;") {
+    if (!UnboxValue(state, val, 'I', &v)) return false;
+    *out = v.i;
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
+Value NetDatagramSetOption0(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  *ok = true;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  int opt = n >= 1 ? args[0].i : -1;
+  VObject* val = n >= 2 ? static_cast<VObject*>(args[1].ref) : nullptr;
+  int32_t iv = 0;
+  int rc = 0;
+  switch (opt) {
+    case 0x0004:  // SO_REUSEADDR
+    case 0x000E:  // SO_REUSEPORT
+    case 0x0020: {  // SO_BROADCAST
+      if (!DatagramBoxedInt(state, val, &iv)) {
+        state.ThrowNew("Ljava/net/SocketException;", "bad boolean option value");
+        *ok = false;
+        return Value{};
+      }
+      int sys_opt = opt == 0x0004 ? SO_REUSEADDR : opt == 0x000E ? SO_REUSEPORT : SO_BROADCAST;
+      rc = ::setsockopt(fd, SOL_SOCKET, sys_opt, &iv, sizeof(iv));
+      break;
+    }
+    case 0x1001:  // SO_SNDBUF
+    case 0x1002: {  // SO_RCVBUF
+      if (!DatagramBoxedInt(state, val, &iv)) {
+        state.ThrowNew("Ljava/net/SocketException;", "bad buffer size option value");
+        *ok = false;
+        return Value{};
+      }
+      rc = ::setsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &iv, sizeof(iv));
+      break;
+    }
+    case 0x0003: {  // IP_TOS
+      if (!DatagramBoxedInt(state, val, &iv)) {
+        state.ThrowNew("Ljava/net/SocketException;", "bad IP_TOS value");
+        *ok = false;
+        return Value{};
+      }
+      if (DatagramSockFamily(fd) == AF_INET6) {
+#ifdef IPV6_TCLASS
+        rc = ::setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &iv, sizeof(iv));
+#else
+        rc = ::setsockopt(fd, IPPROTO_IP, IP_TOS, &iv, sizeof(iv));
+#endif
+      } else {
+        rc = ::setsockopt(fd, IPPROTO_IP, IP_TOS, &iv, sizeof(iv));
+      }
+      break;
+    }
+    case 0x0012: {  // IP_MULTICAST_LOOP
+      if (!DatagramBoxedInt(state, val, &iv)) {
+        state.ThrowNew("Ljava/net/SocketException;", "bad IP_MULTICAST_LOOP value");
+        *ok = false;
+        return Value{};
+      }
+      uint8_t loop = static_cast<uint8_t>(iv != 0 ? 1 : 0);
+      rc = ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+      if (rc != 0) {
+        rc = ::setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));
+      }
+      break;
+    }
+    case 0x0010: {  // IP_MULTICAST_IF（InetAddress）
+      if (val == nullptr) {
+        state.ThrowNew("Ljava/net/SocketException;", "bad IP_MULTICAST_IF value");
+        *ok = false;
+        return Value{};
+      }
+      sockaddr_storage ss{};
+      socklen_t slen = 0;
+      if (!InetToSockaddr(state, val, 0, &ss, &slen, ok)) return Value{};
+      if (ss.ss_family == AF_INET) {
+        sockaddr_in sin{};
+        std::memcpy(&sin, &ss, sizeof(sin));
+        rc = ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &sin.sin_addr, sizeof(sin.sin_addr));
+      } else {
+        sockaddr_in6 sin6{};
+        std::memcpy(&sin6, &ss, sizeof(sin6));
+        rc = ::setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &sin6.sin6_scope_id,
+                          sizeof(sin6.sin6_scope_id));
+      }
+      break;
+    }
+    case 0x001F: {  // IP_MULTICAST_IF2（NetworkInterface）
+      int32_t ifindex = DatagramNetIfIndex(val);
+      rc = ::setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifindex, sizeof(ifindex));
+      break;
+    }
+    case 0x1006:  // SO_TIMEOUT：Java 层 timeout 字段承载（同 TCP native no-op）
+    default:
+      return Value{};
+  }
+  if (rc != 0) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value NetDatagramGetOption(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  *ok = true;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return Value{};
+  }
+  int opt = n >= 1 ? args[0].i : -1;
+  if (opt == 0x000F) {  // SO_BINDADDR → InetAddress
+    sockaddr_storage local{};
+    socklen_t llen = sizeof(local);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) != 0 ||
+        (local.ss_family != AF_INET && local.ss_family != AF_INET6)) {
+      uint8_t any[4] = {0, 0, 0, 0};
+      VObject* addr = MakeInetAddressBytes(state, any, 4, nullptr, 0, ok);
+      Value r{};
+      r.ref = addr;
+      return r;
+    }
+    VObject* addr = SockaddrToInetAddress(state, local, ok);
+    Value r{};
+    if (*ok) r.ref = addr;
+    return r;
+  }
+  auto box_int = [&](int32_t v) -> Value {
+    Value in{};
+    in.i = v;
+    ObjHeader* boxed = nullptr;
+    if (!BoxValue(state, 'I', in, &boxed) || boxed == nullptr) {
+      *ok = false;
+      return Value{};
+    }
+    Value out{};
+    out.ref = boxed;
+    return out;
+  };
+  auto get_int_opt = [&](int level, int name, int* out) -> bool {
+    *out = 0;
+    socklen_t l = sizeof(*out);
+    return ::getsockopt(fd, level, name, out, &l) == 0;
+  };
+  int v = 0;
+  bool boolish = false;
+  bool success = false;
+  switch (opt) {
+    case 0x0004:  // SO_REUSEADDR
+      boolish = true;
+      success = get_int_opt(SOL_SOCKET, SO_REUSEADDR, &v);
+      break;
+    case 0x000E:  // SO_REUSEPORT
+      boolish = true;
+      success = get_int_opt(SOL_SOCKET, SO_REUSEPORT, &v);
+      break;
+    case 0x0020:  // SO_BROADCAST
+      boolish = true;
+      success = get_int_opt(SOL_SOCKET, SO_BROADCAST, &v);
+      break;
+    case 0x1001:  // SO_SNDBUF
+      success = get_int_opt(SOL_SOCKET, SO_SNDBUF, &v);
+      break;
+    case 0x1002:  // SO_RCVBUF
+      success = get_int_opt(SOL_SOCKET, SO_RCVBUF, &v);
+      break;
+    case 0x0003:  // IP_TOS
+      if (DatagramSockFamily(fd) == AF_INET6) {
+#ifdef IPV6_TCLASS
+        success = get_int_opt(IPPROTO_IPV6, IPV6_TCLASS, &v);
+#else
+        success = get_int_opt(IPPROTO_IP, IP_TOS, &v);
+#endif
+      } else {
+        success = get_int_opt(IPPROTO_IP, IP_TOS, &v);
+      }
+      break;
+    case 0x0012: {  // IP_MULTICAST_LOOP
+      boolish = true;
+      uint8_t loop = 0;
+      socklen_t l = sizeof(loop);
+      success = ::getsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, &l) == 0;
+      if (!success) success = ::getsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, &l) == 0;
+      v = loop != 0 ? 1 : 0;
+      break;
+    }
+    case 0x0010: {  // IP_MULTICAST_IF → InetAddress
+      in_addr ia{};
+      socklen_t l = sizeof(ia);
+      if (::getsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ia, &l) != 0) {
+        return Value{};  // null（Java 面按 InetAddress 处理）
+      }
+      VObject* addr = MakeInetAddressBytes(state, reinterpret_cast<const uint8_t*>(&ia), 4,
+                                           nullptr, 0, ok);
+      Value r{};
+      if (*ok) r.ref = addr;
+      return r;
+    }
+    case 0x001F:  // IP_MULTICAST_IF2：Java 面要求 NetworkInterface；未实现返回 null
+      return Value{};
+    case 0x1006:  // SO_TIMEOUT 在 Java 层处理
+    default:
+      return Value{};
+  }
+  if (!success) {
+    state.ThrowNew("Ljava/net/SocketException;", std::strerror(errno));
+    *ok = false;
+    return Value{};
+  }
+  if (boolish) v = v != 0 ? 1 : 0;
+  return box_int(v);
+}
+
+Value NetDatagramDataAvailable(VMState& state, VObject* self, const Value* args, size_t n,
+                               bool* ok) {
+  (void)args; (void)n;
+  VObject* fdobj = SockImplFd(self);
+  int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
+  Value r{};
+  if (fd < 0) {
+    state.ThrowNew("Ljava/net/SocketException;", "Socket is closed");
+    *ok = false;
+    return r;
+  }
+  int nbytes = 0;
+  if (::ioctl(fd, FIONREAD, &nbytes) != 0) {
+    r.i = 0;
+    return r;
+  }
+  r.i = nbytes > 0 ? nbytes : 0;
   return r;
 }
 

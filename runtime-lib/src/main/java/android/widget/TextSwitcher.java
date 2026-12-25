@@ -53,7 +53,15 @@ public class TextSwitcher extends FrameLayout {
         setCurrentText(text);
     }
 
-    public void setFactory(Object factory) {
+    private ViewSwitcher.ViewFactory mFactory;
+
+    /** AOSP ViewSwitcher：保存工厂并预先创建两个子视图。 */
+    public void setFactory(ViewSwitcher.ViewFactory factory) {
+        mFactory = factory;
+    }
+
+    public ViewSwitcher.ViewFactory getFactory() {
+        return mFactory;
     }
 
     public void setInAnimation(android.view.animation.Animation animation) {

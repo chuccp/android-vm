@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -150,7 +151,17 @@ struct QuickClassInfo {
   int32_t off_accessibility_live_region = -1;
   int32_t off_fits_system_windows = -1;
   int32_t off_background = -1;
+  int32_t off_focusable = -1;
+  int32_t off_focused = -1;
+  int32_t off_focused_by_default = -1;
+  int32_t off_on_click_listener = -1;
+  int32_t off_on_long_click_listener = -1;
+  int32_t off_on_item_click_listener = -1;
+  int32_t off_navigation_click_listener = -1;
+  int32_t off_typeface = -1;
+  int32_t off_text = -1;
   bool background_overridden = false;
+  bool is_compound_button = false;
   int8_t layout_kind = 0;
   uint8_t scroll_hint = 0;
   bool is_view_group = false;
@@ -223,6 +234,7 @@ QuickClassInfo& ClassInfoFor(VClass* klass) {
       }
       if (d == "Landroid/widget/GridLayout;") fresh.is_grid_layout = true;
       if (d == "Landroid/widget/StackView;") fresh.is_stack_view = true;
+      if (d == "Landroid/widget/CompoundButton;") fresh.is_compound_button = true;
       if (d == "Landroid/widget/EditText;" ||
           d == "Landroid/widget/AutoCompleteTextView;") {
         fresh.is_edit_text_like = true;
@@ -285,23 +297,21 @@ QuickClassInfo& ClassInfoFor(VClass* klass) {
       }
       break;
     }
+    auto field_off = [&](const char* name) {
+      VField* f = FindInstanceFieldLit(klass, name);
+      return f != nullptr ? static_cast<int32_t>(f->offset) : -1;
+    };
+    fresh.off_focusable = field_off("mFocusable");
+    fresh.off_focused = field_off("mFocused");
+    fresh.off_focused_by_default = field_off("mFocusedByDefault");
+    fresh.off_on_click_listener = field_off("mOnClickListener");
+    fresh.off_on_long_click_listener = field_off("mOnLongClickListener");
+    fresh.off_on_item_click_listener = field_off("mOnItemClickListener");
+    fresh.off_navigation_click_listener = field_off("mNavigationClickListener");
+    fresh.off_typeface = field_off("mTypeface");
+    fresh.off_text = field_off("mText");
   }
   slot = fresh;
-#if defined(__ANDROID__)
-  {
-    static std::atomic<int> qci_logs{0};
-    if (fresh.klass != nullptr && qci_logs.fetch_add(1, std::memory_order_relaxed) < 14) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmQCI",
-                          "%s en=%d sel=%d act=%d rot=%d imp=%d live=%d fits=%d vg=%d iv=%d lay=%d",
-                          fresh.klass->descriptor.c_str(), fresh.off_enabled,
-                          fresh.off_selected, fresh.off_activated, fresh.off_rotation,
-                          fresh.off_important_for_accessibility,
-                          fresh.off_accessibility_live_region,
-                          fresh.off_fits_system_windows, (int)fresh.is_view_group,
-                          (int)fresh.is_image_view, (int)fresh.layout_kind);
-    }
-  }
-#endif
   return slot;
 }
 
@@ -498,6 +508,80 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     EncodeDrawableSpec(current, out, depth + 1);
     return;
   }
+  if (desc == "Landroid/graphics/drawable/LayerDrawable;") {
+    VArray* layers = reinterpret_cast<VArray*>(ViewRef(d, "mDrawables"));
+    int32_t count = layers != nullptr ? layers->length : 0;
+    if (count < 0) count = 0;
+    if (count > 8) count = 8;
+    PutU8(out, 4);
+    PutI32(out, count);
+    for (int32_t i = 0; i < count; i++) {
+      ObjHeader* child = nullptr;
+      std::memcpy(&child, layers->data() + static_cast<size_t>(i) * 8,
+                  sizeof(child));
+      EncodeDrawableSpec(child, out, depth + 1);
+    }
+    return;
+  }
+  // React Native 的 View 背景统一是 ReactViewBackgroundDrawable（自定义
+  // Drawable：纯色/圆角/边框），不在 AOSP Drawable 类型面内。按 AOSP
+  // GradientDrawable 等价形状投影（kind=2），宿主用真实 GradientDrawable 绘制。
+  if (desc == "Lcom/facebook/react/views/view/ReactViewBackgroundDrawable;") {
+    auto spacing_value = [&](const char* field, float fallback) -> float {
+      ObjHeader* sp_ref = ViewRef(d, field);
+      if (sp_ref == nullptr) return fallback;
+      VObject* sp = reinterpret_cast<VObject*>(sp_ref);
+      VArray* values = reinterpret_cast<VArray*>(ViewRef(sp, "mSpacing"));
+      if (values != nullptr && values->length > 8) {
+        float v = ArrayF(values, 8);  // Spacing.ALL = 8
+        if (!std::isnan(v)) return v;
+      }
+      float def = ViewF(sp, "mDefaultValue");
+      return std::isnan(def) ? fallback : def;
+    };
+    int32_t color = ViewI(d, "mColor");
+    int32_t bg_alpha = ViewI(d, "mAlpha");
+    if (bg_alpha >= 0 && bg_alpha < 255) {
+      int32_t ca = (color >> 24) & 0xFF;
+      ca = ca * bg_alpha / 255;
+      color = (color & 0x00FFFFFF) | (ca << 24);
+    }
+    float radius = ViewF(d, "mBorderRadius");
+    if (std::isnan(radius) || radius < 0.0f) radius = 0.0f;
+    ObjHeader* radii_ref = ViewRef(d, "mBorderCornerRadii");
+    if (radii_ref != nullptr && radius <= 0.0f) {
+      VArray* radii = reinterpret_cast<VArray*>(radii_ref);
+      if (radii != nullptr && radii->length > 0) {
+        float first = ArrayF(radii, 0);
+        if (!std::isnan(first) && first > 0.0f) radius = first;
+      }
+    }
+    float bw = spacing_value("mBorderWidth", 0.0f);
+    if (std::isnan(bw) || bw < 0.0f) bw = 0.0f;
+    int32_t stroke_color = 0;
+    if (bw > 0.0f) {
+      float rgb = spacing_value("mBorderRGB", 0.0f);
+      float ba = spacing_value("mBorderAlpha", 255.0f);
+      int32_t a = static_cast<int32_t>(ba);
+      if (a < 0) a = 0;
+      if (a > 255) a = 255;
+      stroke_color = (a << 24) | (static_cast<int32_t>(rgb) & 0x00FFFFFF);
+    }
+    int32_t stroke_width = static_cast<int32_t>(bw + 0.5f);
+    if (bw > 0.0f && stroke_width == 0) stroke_width = 1;
+    PutU8(out, 2);
+    PutI32(out, 0);               // shape: RECTANGLE
+    PutI32(out, 0);               // orientation: TOP_BOTTOM
+    PutI32(out, color);
+    PutI32(out, 0);               // gradient colors count
+    PutF32(out, radius);
+    PutI32(out, 0);               // per-corner radii count
+    PutI32(out, stroke_width);
+    PutI32(out, stroke_color);
+    PutF32(out, 0.0f);            // dashWidth
+    PutF32(out, 0.0f);            // dashGap
+    return;
+  }
   // FocusSkinDrawable 是四层状态皮肤。四层必须一起投影：未聚焦时也要把焦点层
   // 交给宿主，宿主之后收到 focus 变化才能立即切换，同时不重复执行 guest
   // Drawable 代码。state 只作为宿主首次绘制前的当前状态快照。
@@ -517,6 +601,38 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
   }
   // 其他自定义 Drawable 交给宿主保留原背景，而不是错误地画一块黑底。
   PutU8(out, 0);
+}
+
+std::shared_ptr<const std::vector<uint8_t>> EncodeDrawableSpecShared(
+    ObjHeader* drawable) {
+  // 背景/前景 Drawable 的投影规格每帧都会重建；内容不变的视图占绝大多数。
+  // 对同一 Drawable 复用不可变字节（shared_ptr 身份一致），下游 Scene 资源分配
+  // 可直接走指针相等与已缓存哈希，避免每帧对数百份规格重复哈希/比较。
+  thread_local std::vector<uint8_t> scratch;
+  thread_local std::unordered_map<const void*, std::weak_ptr<const std::vector<uint8_t>>>
+      cache;
+  if (scratch.capacity() < 256) scratch.reserve(256);
+  scratch.clear();
+  EncodeDrawableSpec(drawable, &scratch, 0);
+  if (scratch.empty() || (scratch.size() == 1 && scratch[0] == 0)) {
+    return nullptr;
+  }
+  auto found = cache.find(drawable);
+  if (found != cache.end()) {
+    if (auto existing = found->second.lock()) {
+      if (*existing == scratch) return existing;
+    }
+  }
+  auto fresh = std::make_shared<std::vector<uint8_t>>(scratch);
+  cache[drawable] = fresh;
+  if (cache.size() > 2048) {
+    for (auto it = cache.begin(); it != cache.end();) {
+      if (it->second.expired()) it = cache.erase(it);
+      else ++it;
+    }
+    if (cache.size() > 4096) cache.clear();
+  }
+  return fresh;
 }
 
 // 引用字段若为 guest String 才当字符串读（CharSequence/Spannable 等跳过）。
@@ -635,11 +751,15 @@ std::string TextToString(VMState& state, ObjHeader* ref) {
   return {};
 }
 
-bool IsClickableSpanClass(VClass* klass) {
+bool IsSpanSubclass(VClass* klass, const char* base_descriptor) {
   for (VClass* k = klass; k != nullptr; k = k->super_class) {
-    if (k->descriptor == "Landroid/text/style/ClickableSpan;") return true;
+    if (k->descriptor == base_descriptor) return true;
   }
   return false;
+}
+
+bool IsClickableSpanClass(VClass* klass) {
+  return IsSpanSubclass(klass, "Landroid/text/style/ClickableSpan;");
 }
 
 void PutTextSpanEntry(std::vector<uint8_t>* out, int32_t type, int32_t start,
@@ -729,19 +849,22 @@ std::vector<uint8_t> EncodeTextSpans(VMState& state, ObjHeader* text) {
     int32_t end = ArrayI(range, 1);
     if (start < 0 || end <= start) continue;
     VObject* span = reinterpret_cast<VObject*>(span_ref);
+    // Android span 语义按类继承判定（instanceof），不能只匹配基类精确类名：
+    // React Native 用 ReactForegroundColorSpan/ReactBackgroundColorSpan/
+    // ReactAbsoluteSizeSpan/ReactStrikethroughSpan 等子类承载 Text 样式。
     const std::string& desc = span->klass->descriptor;
-    if (desc == "Landroid/text/style/ForegroundColorSpan;") {
+    if (IsSpanSubclass(span->klass, "Landroid/text/style/ForegroundColorSpan;")) {
       PutTextSpanEntry(&entries, 1, start, end, ViewI(span, "mColor"));
-    } else if (desc == "Landroid/text/style/BackgroundColorSpan;") {
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/BackgroundColorSpan;")) {
       PutTextSpanEntry(&entries, 2, start, end, ViewI(span, "mColor"));
-    } else if (desc == "Landroid/text/style/StyleSpan;") {
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/StyleSpan;")) {
       PutTextSpanEntry(&entries, 3, start, end, ViewI(span, "mStyle"));
-    } else if (desc == "Landroid/text/style/RelativeSizeSpan;") {
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/RelativeSizeSpan;")) {
       PutTextSpanEntry(&entries, 4, start, end,
                        static_cast<int32_t>(ViewF(span, "mProportion") * 1000.0f));
-    } else if (desc == "Landroid/text/style/StrikethroughSpan;") {
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/StrikethroughSpan;")) {
       PutTextSpanEntry(&entries, 5, start, end, 0);
-    } else if (desc == "Landroid/text/style/TypefaceSpan;") {
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/TypefaceSpan;")) {
       int32_t payload = 0;
       ObjHeader* family = ViewRef(span, "mFamily");
       VString* family_text = AsGuestString(family);
@@ -750,9 +873,14 @@ std::vector<uint8_t> EncodeTextSpans(VMState& state, ObjHeader* text) {
         if (name == "monospace") payload = 1;
       }
       PutTextSpanEntry(&entries, 6, start, end, payload);
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/AbsoluteSizeSpan;")) {
+      PutTextSpanEntry(&entries, 7, start, end, ViewI(span, "mSize"));
+    } else if (IsSpanSubclass(span->klass, "Landroid/text/style/UnderlineSpan;")) {
+      PutTextSpanEntry(&entries, 8, start, end, 0);
     } else if (IsClickableSpanClass(span->klass)) {
       EncodeClickableSpanState(state, span, start, end, &entries);
     }
+    (void)desc;
   }
   if (entries.empty()) return out;
   const int32_t entry_count =
@@ -851,14 +979,130 @@ std::string JoinStringArray(VArray* array) {
 }
 
 
+// 快照 walk 每帧要维护三个临时表：已访问视图、object_id 碰撞检查、children
+// 重建索引。std::unordered_map/set 每个节点一次堆分配；改为开放寻址扁平表，
+// 整次快照只分配一块连续数组，避免每帧数百次 malloc/free。
+inline size_t FlatPointerHash(const void* p) {
+  uint64_t x = reinterpret_cast<uintptr_t>(p) >> 4;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return static_cast<size_t>(x);
+}
+
+class FlatViewSet {
+ public:
+  explicit FlatViewSet(size_t expected) {
+    size_t cap = 64;
+    while (cap < expected * 2) cap <<= 1;
+    slots_.assign(cap, nullptr);
+    mask_ = cap - 1;
+  }
+  bool Insert(VObject* view) {
+    size_t i = FlatPointerHash(view) & mask_;
+    while (slots_[i] != nullptr) {
+      if (slots_[i] == view) return false;
+      i = (i + 1) & mask_;
+    }
+    slots_[i] = view;
+    return true;
+  }
+
+ private:
+  std::vector<VObject*> slots_;
+  size_t mask_ = 0;
+};
+
+class FlatIdViewMap {
+ public:
+  struct Slot {
+    uint32_t id = 0;
+    VObject* view = nullptr;
+  };
+  explicit FlatIdViewMap(size_t expected) {
+    size_t cap = 64;
+    while (cap < expected * 2) cap <<= 1;
+    slots_.assign(cap, Slot{});
+    mask_ = cap - 1;
+  }
+  VObject* Find(uint32_t id) const {
+    size_t i = (id * 2654435761u) & mask_;
+    while (slots_[i].id != 0) {
+      if (slots_[i].id == id) return slots_[i].view;
+      i = (i + 1) & mask_;
+    }
+    return nullptr;
+  }
+  void Insert(uint32_t id, VObject* view) {
+    size_t i = (id * 2654435761u) & mask_;
+    while (slots_[i].id != 0) {
+      if (slots_[i].id == id) {
+        slots_[i].view = view;
+        return;
+      }
+      i = (i + 1) & mask_;
+    }
+    slots_[i].id = id;
+    slots_[i].view = view;
+  }
+
+ private:
+  std::vector<Slot> slots_;
+  size_t mask_ = 0;
+};
+
+class FlatIdIndexMap {
+ public:
+  struct Slot {
+    uint32_t id = 0;
+    uint32_t index_plus_one = 0;
+  };
+  explicit FlatIdIndexMap(size_t expected) {
+    size_t cap = 64;
+    while (cap < expected * 2) cap <<= 1;
+    slots_.assign(cap, Slot{});
+    mask_ = cap - 1;
+  }
+  void Insert(uint32_t id, size_t index) {
+    size_t i = (id * 2654435761u) & mask_;
+    while (slots_[i].id != 0) {
+      if (slots_[i].id == id) {
+        slots_[i].index_plus_one = static_cast<uint32_t>(index + 1);
+        return;
+      }
+      i = (i + 1) & mask_;
+    }
+    slots_[i].id = id;
+    slots_[i].index_plus_one = static_cast<uint32_t>(index + 1);
+  }
+  bool Find(uint32_t id, size_t* out_index) const {
+    if (id == 0) return false;
+    size_t i = (id * 2654435761u) & mask_;
+    while (slots_[i].id != 0) {
+      if (slots_[i].id == id) {
+        *out_index = slots_[i].index_plus_one - 1;
+        return true;
+      }
+      i = (i + 1) & mask_;
+    }
+    return false;
+  }
+
+ private:
+  std::vector<Slot> slots_;
+  size_t mask_ = 0;
+};
+
 void RebuildChildren(std::vector<ViewNode>& nodes) {
-  std::unordered_map<uint32_t, size_t> index;
-  index.reserve(nodes.size() * 2 + 16);
-  for (size_t i = 0; i < nodes.size(); i++) index.emplace(nodes[i].handle.object_id, i);
+  FlatIdIndexMap index(nodes.size() + 16);
+  for (size_t i = 0; i < nodes.size(); i++)
+    index.Insert(nodes[i].handle.object_id, i);
   for (ViewNode& nd : nodes) {
     nd.children.clear();
-    auto it = index.find(nd.parent_id);
-    if (it != index.end()) nodes[it->second].children.push_back(nd.handle.object_id);
+    size_t parent_index = 0;
+    if (index.Find(nd.parent_id, &parent_index)) {
+      nodes[parent_index].children.push_back(nd.handle.object_id);
+    }
   }
 }
 
@@ -867,34 +1111,51 @@ void RebuildChildren(std::vector<ViewNode>& nodes) {
 
 // guest ImageView 资源 id -> APK 内资源文件字节（PNG 等；宿主解码出画）。
 // app APK 取 default_app loader 的 resource_zips（设备/宿主单 app 会话同源）。
-bool LoadImageResourceBytes(VMState& state, uint32_t res_id, std::vector<uint8_t>* out) {
-  static std::map<std::string, std::vector<uint8_t>> cache;
-  if (state.linker == nullptr || out == nullptr || res_id == 0) return false;
-  std::string apk;
+// 返回共享不可变缓冲：同一资源在多帧/多节点间复用，避免每帧复制图片字节。
+struct ImageResourceCacheKey {
+  const void* loader = nullptr;
+  uint32_t res_id = 0;
+  bool operator==(const ImageResourceCacheKey& o) const {
+    return loader == o.loader && res_id == o.res_id;
+  }
+};
+struct ImageResourceCacheKeyHash {
+  size_t operator()(const ImageResourceCacheKey& k) const {
+    uint64_t h = reinterpret_cast<uintptr_t>(k.loader) >> 4;
+    h ^= static_cast<uint64_t>(k.res_id) * 0x9e3779b97f4a7c15ull;
+    return static_cast<size_t>(h ^ (h >> 32));
+  }
+};
+std::shared_ptr<const std::vector<uint8_t>> LoadImageResourceBytesShared(
+    VMState& state, uint32_t res_id) {
+  if (state.linker == nullptr || res_id == 0) return nullptr;
   classpath::LoaderState* st = state.linker->loaders().default_app();
+  if (st == nullptr) return nullptr;
+  static thread_local std::unordered_map<ImageResourceCacheKey,
+                                         std::shared_ptr<const std::vector<uint8_t>>,
+                                         ImageResourceCacheKeyHash>
+      cache;
+  const ImageResourceCacheKey key{st, res_id};
+  auto hit = cache.find(key);
+  if (hit != cache.end()) return hit->second;
+  std::string apk;
   for (const std::string& z : st->resource_zips) {
     if (z.size() >= 4 && z.compare(z.size() - 4, 4, ".apk") == 0) {
       apk = z;
       break;
     }
   }
-  if (apk.empty()) return false;
-  const std::string key = apk + "#" + std::to_string(res_id);
-  auto hit = cache.find(key);
-  if (hit != cache.end()) {
-    *out = hit->second;
-    return !out->empty();
-  }
+  if (apk.empty()) return nullptr;
   const nestvm::runtime::ResourceSeam* seam = nestvm::runtime::GetResourceSeam();
-  if (seam == nullptr || seam->open_resource_file == nullptr) return false;
+  if (seam == nullptr || seam->open_resource_file == nullptr) return nullptr;
   std::string entry_path;
   std::string err;
   std::vector<uint8_t> bytes;
-  if (!seam->open_resource_file(apk, res_id, &entry_path, &bytes, &err)) return false;
-  if (bytes.empty() || bytes.size() > (4u << 20)) return false;
-  cache.emplace(key, bytes);
-  *out = std::move(bytes);
-  return true;
+  if (!seam->open_resource_file(apk, res_id, &entry_path, &bytes, &err)) return nullptr;
+  if (bytes.empty() || bytes.size() > (4u << 20)) return nullptr;
+  auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+  cache.emplace(key, shared);
+  return shared;
 }
 
 // ---- guest View 树 -> 快照 ----
@@ -953,57 +1214,33 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           std::chrono::steady_clock::now().time_since_epoch())
           .count();
   uint32_t accent_color = 0;
-  const auto sx_prof_theme0 = std::chrono::steady_clock::now();
   const std::string apk_path = GuestApkPath(state.linker);
   if (!apk_path.empty()) {
     nestvm::runtime::ResolveThemeColorAttr(apk_path, nestvm::runtime::GetAppThemeResId(),
                                           0x01010435 /* android:colorAccent */, &accent_color);
   }
-  const auto sx_prof_theme_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - sx_prof_theme0).count();
-  long long sx_prof_walk_ms = 0, sx_prof_tail_ms = 0, sx_prof_windows_ms = 0;
-  long long sx_prof_body_ns = 0, sx_prof_child_ns = 0;
-  long long sx_prof_head_ns = 0, sx_prof_mid_ns = 0, sx_prof_tail2_ns = 0;
-  const auto sx_prof_walk0 = std::chrono::steady_clock::now();
   // 点击登记表代号推进（walk 到的视图标记为本代活视图；离树旧视图随后淘汰）。
   BeginGuestSnapshotWalk(state);
-  std::unordered_map<uint32_t, VObject*> used_ids;
-  used_ids.reserve(1024);
-  std::unordered_set<VObject*> visited_views;
-  visited_views.reserve(1024);
-  long long sx_t0 = 0;
-  long long sx_text = 0, sx_span = 0, sx_bg = 0, sx_draw = 0, sx_img = 0;
-  long long sx_h_a = 0, sx_h_b = 0, sx_h_c = 0;
-  long long sx_t_style = 0, sx_t_lp = 0, sx_t_click = 0, sx_t_img = 0;
-  long long sx_t_a11y = 0, sx_t_tail = 0;
-  size_t sx_nodes = 0;
-  auto sx_us = []() {
-    return (long long)std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-  };
-  auto sx_begin = [&]() { sx_t0 = sx_us(); };
-  auto sx_end = [&](long long& acc) { acc += sx_us() - sx_t0; };
+  snap.nodes.reserve(768);
+  FlatIdViewMap used_ids(1024);
+  FlatViewSet visited_views(1024);
   std::function<void(VObject*, uint32_t, uint32_t)> walk =
       [&](VObject* view, uint32_t parent_id, uint32_t child_index) {
         if (view == nullptr) return;
         // 同一视图对象可能同时作为 content_view 与 dialog/popup 根被遍历
         // （或出现在多条窗口登记里）。重复遍历必须跳过，否则会沿用同一
         // object_id 产出重复节点，导致宿主 SceneReader 整帧拒绝。
-        if (!visited_views.insert(view).second) return;
-        const auto node_prof_t0 = std::chrono::steady_clock::now();
-        const long long sx_ht0 = sx_us();
-        sx_nodes++;
+        if (!visited_views.Insert(view)) return;
         ViewNode nd;
-        nd.props.reserve(48);
+        nd.props.reserve(64);
         uint32_t object_id = StableViewId(state.heap, view);
-        auto clash = used_ids.find(object_id);
-        while (clash != used_ids.end() && clash->second != view) {
+        VObject* clash = used_ids.Find(object_id);
+        while (clash != nullptr && clash != view) {
           ++object_id;
           if (object_id == 0u || object_id == 0xFFFFFFFFu) object_id = 1;
-          clash = used_ids.find(object_id);
+          clash = used_ids.Find(object_id);
         }
-        used_ids.emplace(object_id, view);
+        used_ids.Insert(object_id, view);
         nd.handle.object_id = object_id;
         nd.node_generation = NextGuestNodeGeneration(state, object_id, view);
         nd.parent_id = parent_id;
@@ -1055,12 +1292,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           // xml_checkedtext="CheckedTextView" —— 文本与类名相同是应用自己的
           // 取值，不能当"类名误当文本"过滤掉（过滤会让 CheckedTextView 那行
           // 只剩勾选标记、标签消失）。
-          sx_begin();
           add(kPropText, PropValue::String(TextToString(state, text_ref)));
-          sx_end(sx_text);
-          sx_begin();
           std::vector<uint8_t> spans = EncodeTextSpans(state, text_ref);
-          sx_end(sx_span);
           if (!spans.empty()) add(kPropTextSpans, PropValue::Bytes(std::move(spans)));
         }
         if (cinfo.is_text_clock) {
@@ -1115,8 +1348,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         add(kPropTextColorHint, PropValue::Int(ViewI(view, "mHintTextColor")));
         add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
-        const long long sx_ht1 = sx_us();
-        sx_h_a += sx_ht1 - sx_ht0;
         int32_t background_res = nestvm::runtime::GetViewBackgroundResource(state, view);
         add(kPropBackgroundTint,
             PropValue::Int(nestvm::runtime::GetViewBackgroundTint(state, view)));
@@ -1153,8 +1384,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             add(kPropWebViewScript, PropValue::String(TextToString(state, script_ref)));
           }
         }
-        const long long sx_ht2 = sx_us();
-        sx_h_b += sx_ht2 - sx_ht1;
         ObjHeader* bg_drawable = nullptr;
         if (cinfo.off_background >= 0 && !cinfo.background_overridden) {
           bg_drawable = GetRefField(view, static_cast<uint32_t>(cinfo.off_background));
@@ -1172,36 +1401,25 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               ResolveCurrentDrawableResource(bg_drawable));
         }
         add(kPropBackgroundResource, PropValue::Int(background_res));
-        sx_h_c += sx_us() - sx_ht2;
         if (bg_drawable != nullptr) {
-          sx_begin();
           nestvm::runtime::RefreshViewDrawableState(state, view);
-          std::vector<uint8_t> encoded;
-          EncodeDrawableSpec(bg_drawable, &encoded, 0);
-          sx_end(sx_bg);
           // kind=0 表示 guest Drawable 暂无可编码规格；不要下发空规格，
           // 否则宿主会把它当成"背景资源解码失败"并覆盖真实背景/画红框。
-          const bool has_spec =
-              !encoded.empty() && !(encoded.size() == 1 && encoded[0] == 0);
-          if (has_spec) add(kPropBackgroundDrawable, PropValue::Bytes(std::move(encoded)));
+          auto encoded = EncodeDrawableSpecShared(bg_drawable);
+          if (encoded != nullptr) {
+            add(kPropBackgroundDrawable, PropValue::SharedBytes(std::move(encoded)));
+          }
         }
         // View.mForeground：AOSP 在子树之后绘制；已知形状走 DrawableSpec，
         // 应用自定义 Drawable 走 onDrawForeground 录制的命令流。
         ObjHeader* fg_drawable = ViewRef(view, "mForeground");
         if (fg_drawable != nullptr) {
-          sx_begin();
           nestvm::runtime::RefreshViewDrawableState(state, view);
-          std::vector<uint8_t> encoded;
-          EncodeDrawableSpec(fg_drawable, &encoded, 0);
-          sx_end(sx_bg);
-          const bool has_spec =
-              !encoded.empty() && !(encoded.size() == 1 && encoded[0] == 0);
-          if (has_spec) add(kPropForegroundDrawable, PropValue::Bytes(std::move(encoded)));
+          auto encoded = EncodeDrawableSpecShared(fg_drawable);
+          if (encoded != nullptr) {
+            add(kPropForegroundDrawable, PropValue::SharedBytes(std::move(encoded)));
+          }
         }
-        const auto node_prof_head1 = std::chrono::steady_clock::now();
-        sx_prof_head_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               node_prof_head1 - node_prof_t0)
-                               .count();
         auto fg_stream = state.guest.render.view_foreground_draws.find(view);
         if (fg_stream != state.guest.render.view_foreground_draws.end()) {
           auto encoded = EncodeDrawStreamCached(
@@ -1211,7 +1429,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             add(kPropForegroundDraw, PropValue::SharedBytes(encoded));
           }
         }
-        sx_begin();
         auto custom_draw = state.guest.render.view_draws.find(view);
         if (custom_draw != state.guest.render.view_draws.end()) {
           auto encoded = EncodeDrawStreamCached(view, custom_draw->second, false);
@@ -1226,41 +1443,101 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               overlay_draw->second, true);
           add(kPropOverlayDraw, PropValue::SharedBytes(encoded));
         }
-        sx_end(sx_draw);
-        const auto node_prof_draw1 = std::chrono::steady_clock::now();
-        sx_prof_mid_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              node_prof_draw1 - node_prof_head1)
-                              .count();
-        const long long sx_q0 = sx_us();
         if (accent_color != 0) add(kPropAccentColor, PropValue::Int(accent_color));
-        add(kPropTextStyle, PropValue::Int(nestvm::runtime::GetViewTextStyle(state, view)));
-        add(kPropFontFamily,
-            PropValue::String(nestvm::runtime::GetViewFontFamily(state, view)));
-        const std::string custom_font =
-            nestvm::runtime::GetViewCustomFontFile(state, view);
-        if (!custom_font.empty()) {
-          add(kPropCustomFont, PropValue::String(custom_font));
+        if (cinfo.is_text_view) {
+          int32_t text_style = 0;
+          if (!state.guest.view.view_text_style.empty()) {
+            auto it = state.guest.view.view_text_style.find(view);
+            if (it != state.guest.view.view_text_style.end()) text_style = it->second;
+          }
+          add(kPropTextStyle, PropValue::Int(text_style));
+          std::string font_family;
+          if (!state.guest.view.view_font_family.empty()) {
+            auto it = state.guest.view.view_font_family.find(view);
+            if (it != state.guest.view.view_font_family.end()) font_family = it->second;
+          }
+          add(kPropFontFamily, PropValue::String(std::move(font_family)));
+          std::string custom_font;
+          if (cinfo.off_typeface >= 0) {
+            ObjHeader* typeface_ref =
+                GetRefField(view, static_cast<uint32_t>(cinfo.off_typeface));
+            if (typeface_ref != nullptr && typeface_ref->klass != nullptr) {
+              VField* file_field =
+                  FindInstanceFieldLit(typeface_ref->klass, "mFontFile");
+              if (file_field != nullptr) {
+                ObjHeader* file_ref = GetRefField(
+                    reinterpret_cast<VObject*>(typeface_ref), file_field->offset);
+                if (file_ref != nullptr && file_ref->klass != nullptr &&
+                    file_ref->klass->descriptor == "Ljava/lang/String;") {
+                  custom_font = static_cast<VString*>(file_ref)->ToModifiedUtf8();
+                }
+              }
+            }
+          }
+          if (!custom_font.empty()) {
+            add(kPropCustomFont, PropValue::String(std::move(custom_font)));
+          }
         }
-        if (cinfo.is_text_view && FindField(view->klass, "mText") != nullptr) {
-          add(kPropIncludeFontPadding,
-              PropValue::Bool(nestvm::runtime::GetViewIncludeFontPadding(state, view)));
+        if (cinfo.is_text_view && cinfo.off_text >= 0) {
+          bool include_padding = true;
+          if (!state.guest.view.view_include_font_padding.empty()) {
+            auto it = state.guest.view.view_include_font_padding.find(view);
+            if (it != state.guest.view.view_include_font_padding.end()) {
+              include_padding = it->second;
+            }
+          }
+          add(kPropIncludeFontPadding, PropValue::Bool(include_padding));
+          float spacing_extra = 0.0f;
+          if (!state.guest.view.view_line_spacing_extra.empty()) {
+            auto it = state.guest.view.view_line_spacing_extra.find(view);
+            if (it != state.guest.view.view_line_spacing_extra.end()) {
+              spacing_extra = it->second;
+            }
+          }
+          float spacing_multiplier = 1.0f;
+          if (!state.guest.view.view_line_spacing_multiplier.empty()) {
+            auto it = state.guest.view.view_line_spacing_multiplier.find(view);
+            if (it != state.guest.view.view_line_spacing_multiplier.end()) {
+              spacing_multiplier = it->second;
+            }
+          }
           std::vector<uint8_t> spacing;
-          PutF32(&spacing, nestvm::runtime::GetViewLineSpacingExtra(state, view));
-          PutF32(&spacing, nestvm::runtime::GetViewLineSpacingMultiplier(state, view));
+          PutF32(&spacing, spacing_extra);
+          PutF32(&spacing, spacing_multiplier);
           add(kPropLineSpacing, PropValue::Bytes(std::move(spacing)));
-          add(kPropLetterSpacing,
-              PropValue::Float(nestvm::runtime::GetViewLetterSpacing(state, view)));
+          float letter_spacing = 0.0f;
+          if (!state.guest.view.view_letter_spacing.empty()) {
+            auto it = state.guest.view.view_letter_spacing.find(view);
+            if (it != state.guest.view.view_letter_spacing.end()) {
+              letter_spacing = it->second;
+            }
+          }
+          add(kPropLetterSpacing, PropValue::Float(letter_spacing));
         }
         add(kPropAlpha, PropValue::Float(ViewF(view, "mAlpha")));
         add(kPropRotation, PropValue::Float(
             cinfo.off_rotation >= 0
                 ? LocalGetFField(view, static_cast<uint32_t>(cinfo.off_rotation))
                 : GuestViewFloat(state, view, "getRotation", 0.0f)));
-        add(kPropElevation, PropValue::Float(nestvm::runtime::GetViewElevation(state, view)));
-        add(kPropTranslationZ,
-            PropValue::Float(nestvm::runtime::GetViewTranslationZ(state, view)));
+        float elevation = 0.0f;
+        if (!state.guest.view.view_elevation.empty()) {
+          auto it = state.guest.view.view_elevation.find(view);
+          if (it != state.guest.view.view_elevation.end()) elevation = it->second;
+        }
+        add(kPropElevation, PropValue::Float(elevation));
+        float translation_z = 0.0f;
+        if (!state.guest.view.view_translation_z.empty()) {
+          auto it = state.guest.view.view_translation_z.find(view);
+          if (it != state.guest.view.view_translation_z.end()) {
+            translation_z = it->second;
+          }
+        }
+        add(kPropTranslationZ, PropValue::Float(translation_z));
         add(kPropScroll, PropValue::Point(ViewI(view, "mScrollX"), ViewI(view, "mScrollY")));
-        auto overscroll = state.guest.input.view_overscroll.find(view);
+        auto overscroll = state.guest.input.view_overscroll.end();
+        if (!state.guest.input.view_overscroll.empty()) {
+          overscroll = state.guest.input.view_overscroll.find(view);
+        }
 #if defined(__ANDROID__)
         if (overscroll != state.guest.input.view_overscroll.end()) {
           state.guest.input.overscroll_snapshot_seen = true;
@@ -1281,11 +1558,15 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // Custom containers (AutoGridLayout/CenteredColumn/etc.) also expose it
         // and rely on false to let focus glow draw outside child bounds.
         if (FindField(view->klass, "mChildren") != nullptr) {
-          add(kPropClipChildren,
-              PropValue::Bool(nestvm::runtime::GetViewClipChildren(state, view)));
+          bool clip_children = true;
+          if (!state.guest.view.view_clip_children.empty()) {
+            auto it = state.guest.view.view_clip_children.find(view);
+            if (it != state.guest.view.view_clip_children.end()) {
+              clip_children = it->second;
+            }
+          }
+          add(kPropClipChildren, PropValue::Bool(clip_children));
         }
-        sx_t_style += sx_us() - sx_q0;
-        const long long sx_q1 = sx_us();
         VObject* lp = reinterpret_cast<VObject*>(ViewRef(view, "mLayoutParams"));
         if (lp != nullptr) {
           add(kPropLayoutParams, PropValue::Point(ViewI(lp, "width"), ViewI(lp, "height")));
@@ -1295,15 +1576,42 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                               ViewI(lp, "rightMargin"), ViewI(lp, "bottomMargin")));
           add(kPropLayoutWeight, PropValue::Float(ViewF(lp, "weight")));
         }
-        sx_t_lp += sx_us() - sx_q1;
-        const long long sx_q2 = sx_us();
-        add(kPropHasClickListener, PropValue::Bool(HasGuestClickListener(state, view)));
-        add(kPropHasLongClickListener, PropValue::Bool(HasGuestLongClickListener(state, view)));
+        bool has_click = false;
+        bool has_long_click = false;
+        if (!state.guest.view.click_entries.empty()) {
+          auto ce = state.guest.view.click_entries.find(view);
+          if (ce != state.guest.view.click_entries.end()) {
+            if (ce->second.listener != nullptr) has_click = true;
+            if (ce->second.long_listener != nullptr) has_long_click = true;
+          }
+        }
+        if (!has_click) {
+          if (cinfo.off_on_click_listener >= 0 &&
+              GetRefField(view, static_cast<uint32_t>(cinfo.off_on_click_listener)) !=
+                  nullptr) {
+            has_click = true;
+          } else if (cinfo.off_navigation_click_listener >= 0 &&
+                     GetRefField(view, static_cast<uint32_t>(
+                                          cinfo.off_navigation_click_listener)) !=
+                         nullptr) {
+            has_click = true;
+          } else if (cinfo.is_compound_button) {
+            has_click = true;
+          }
+        }
+        if (!has_long_click && cinfo.off_on_long_click_listener >= 0 &&
+            GetRefField(view, static_cast<uint32_t>(
+                                 cinfo.off_on_long_click_listener)) != nullptr) {
+          has_long_click = true;
+        }
+        add(kPropHasClickListener, PropValue::Bool(has_click));
+        add(kPropHasLongClickListener, PropValue::Bool(has_long_click));
         add(kPropHasItemClick,
-            PropValue::Bool(ViewRef(view, "mOnItemClickListener") != nullptr));
+            PropValue::Bool(
+                cinfo.off_on_item_click_listener >= 0 &&
+                GetRefField(view, static_cast<uint32_t>(
+                                     cinfo.off_on_item_click_listener)) != nullptr));
         add(kPropGravity, PropValue::Int(ViewI(view, "mGravity")));
-        sx_t_click += sx_us() - sx_q2;
-        const long long sx_q3 = sx_us();
         int32_t image_res = ViewI(view, "mImageResource");
         ObjHeader* drawable = ViewRef(view, "mDrawable");
         if (image_res == 0) {
@@ -1354,7 +1662,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         // 通用 Drawable 持有者解析：mDrawable 指向的层级/Drawable[] 内实际
         // 绘制的 BitmapDrawable（Fresco/DrawableWrapper 等）。
-        sx_begin();
         VObject* bitmap_drawable = drawable != nullptr
             ? nestvm::runtime::FindGuestBitmapDrawableInGraph(
                   reinterpret_cast<VObject*>(drawable))
@@ -1389,26 +1696,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         }
         if (!image_payload_emitted && image_res != 0) {
-          std::vector<uint8_t> image_bytes;
-          if (LoadImageResourceBytes(state, static_cast<uint32_t>(image_res), &image_bytes)) {
+          auto image_bytes =
+              LoadImageResourceBytesShared(state, static_cast<uint32_t>(image_res));
+          if (image_bytes != nullptr && image_bytes->size() >= 4) {
             // XML 资源字节交给宿主 drawableLoader（kPropImageResource）装载；
             // 只对真实编码位图下发 kPropImageBytes，避免宿主 decode 失败标错。
-            const bool raster = image_bytes.size() >= 4 &&
-                ((image_bytes[0] == 0x89 && image_bytes[1] == 'P' &&
-                  image_bytes[2] == 'N' && image_bytes[3] == 'G') ||
-                 (image_bytes[0] == 0xff && image_bytes[1] == 0xd8) ||
-                 (image_bytes[0] == 'G' && image_bytes[1] == 'I' &&
-                  image_bytes[2] == 'F') ||
-                 (image_bytes[0] == 'B' && image_bytes[1] == 'M') ||
-                 (image_bytes.size() >= 12 && image_bytes[0] == 'R' &&
-                  image_bytes[1] == 'I' && image_bytes[2] == 'F' &&
-                  image_bytes[3] == 'F'));
+            const std::vector<uint8_t>& b = *image_bytes;
+            const bool raster = b.size() >= 4 &&
+                ((b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') ||
+                 (b[0] == 0xff && b[1] == 0xd8) ||
+                 (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') ||
+                 (b[0] == 'B' && b[1] == 'M') ||
+                 (b.size() >= 12 && b[0] == 'R' && b[1] == 'I' &&
+                  b[2] == 'F' && b[3] == 'F'));
             if (raster) {
-              add(kPropImageBytes, PropValue::Bytes(std::move(image_bytes)));
+              add(kPropImageBytes, PropValue::SharedBytes(std::move(image_bytes)));
             }
           }
         }
-        sx_end(sx_img);
         const bool surface_view =
             cinfo.is_surface_view || FindField(view->klass, "mSurface") != nullptr;
         if (surface_view) {
@@ -1548,8 +1853,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (FindField(view->klass, "mButtonResource") != nullptr) {
           add(kPropButtonDrawableResource, PropValue::Int(ViewI(view, "mButtonResource")));
         }
-        sx_t_img += sx_us() - sx_q3;
-        const long long sx_q4 = sx_us();
         add(kPropViewInputType, PropValue::Int(ViewI(view, "mInputType")));
         add(kPropMaxLines, PropValue::Int(ViewI(view, "mMaxLines")));
         if (ObjHeader* ellipsize = ViewRef(view, "mEllipsize")) {
@@ -1612,9 +1915,31 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropTranslation,
             PropValue::Point(static_cast<int32_t>(ViewF(view, "mTranslationX")),
                              static_cast<int32_t>(ViewF(view, "mTranslationY"))));
-        bool focused = nestvm::runtime::IsViewFocused(state, view);
+        bool focused = false;
+        if (cinfo.off_focused >= 0 &&
+            LocalGetIField(view, static_cast<uint32_t>(cinfo.off_focused)) != 0) {
+          focused = true;
+        } else if (cinfo.off_focused_by_default >= 0 &&
+                   LocalGetIField(
+                       view, static_cast<uint32_t>(cinfo.off_focused_by_default)) != 0) {
+          focused = true;
+        } else if (!state.guest.view.view_focused.empty()) {
+          auto it = state.guest.view.view_focused.find(view);
+          if (it != state.guest.view.view_focused.end()) focused = it->second;
+        }
         add(kPropFocused, PropValue::Bool(focused));
-        add(kPropFocusable, PropValue::Bool(nestvm::runtime::IsViewFocusable(state, view)));
+        bool focusable = false;
+        if (cinfo.off_focusable >= 0 &&
+            LocalGetIField(view, static_cast<uint32_t>(cinfo.off_focusable)) != 0) {
+          focusable = true;
+        } else if (!state.guest.view.view_focusable.empty()) {
+          auto it = state.guest.view.view_focusable.find(view);
+          if (it != state.guest.view.view_focusable.end() && it->second) {
+            focusable = true;
+          }
+        }
+        if (!focusable && cinfo.is_edit_text_like) focusable = true;
+        add(kPropFocusable, PropValue::Bool(focusable));
         add(kPropEnabled,
             PropValue::Bool(cinfo.off_enabled >= 0
                                 ? LocalGetIField(view, static_cast<uint32_t>(cinfo.off_enabled)) != 0
@@ -1627,10 +1952,16 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             PropValue::Bool(cinfo.off_activated >= 0
                                 ? LocalGetIField(view, static_cast<uint32_t>(cinfo.off_activated)) != 0
                                 : GuestViewBool(state, view, "isActivated", false)));
-        std::string content_description =
-            nestvm::runtime::GetViewContentDescriptionText(state, view);
-        if (!content_description.empty()) {
-          add(kPropContentDescription, PropValue::String(content_description));
+        if (!state.guest.view.view_content_description.empty()) {
+          auto it = state.guest.view.view_content_description.find(view);
+          if (it != state.guest.view.view_content_description.end() &&
+              it->second != nullptr) {
+            std::string content_description =
+                static_cast<VString*>(it->second)->ToModifiedUtf8();
+            if (!content_description.empty()) {
+              add(kPropContentDescription, PropValue::String(std::move(content_description)));
+            }
+          }
         }
         add(kPropAccessibilityImportance,
             PropValue::Int(cinfo.off_important_for_accessibility >= 0
@@ -1647,25 +1978,35 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                                 ? LocalGetIField(view, static_cast<uint32_t>(
                                                           cinfo.off_fits_system_windows)) != 0
                                 : GuestViewBool(state, view, "getFitsSystemWindows", false)));
-        add(kPropNextFocusUp, PropValue::Int(nestvm::runtime::GetViewNextFocusId(state, view, 0)));
-        add(kPropNextFocusDown, PropValue::Int(nestvm::runtime::GetViewNextFocusId(state, view, 1)));
-        add(kPropNextFocusLeft, PropValue::Int(nestvm::runtime::GetViewNextFocusId(state, view, 2)));
-        add(kPropNextFocusRight, PropValue::Int(nestvm::runtime::GetViewNextFocusId(state, view, 3)));
+        int32_t next_focus_ids[4] = {0, 0, 0, 0};
+        if (!state.guest.view.view_next_focus.empty()) {
+          auto it = state.guest.view.view_next_focus.find(view);
+          if (it != state.guest.view.view_next_focus.end()) {
+            for (int i = 0; i < 4; ++i) {
+              next_focus_ids[i] = it->second[static_cast<size_t>(i)];
+            }
+          }
+        }
+        add(kPropNextFocusUp, PropValue::Int(next_focus_ids[0]));
+        add(kPropNextFocusDown, PropValue::Int(next_focus_ids[1]));
+        add(kPropNextFocusLeft, PropValue::Int(next_focus_ids[2]));
+        add(kPropNextFocusRight, PropValue::Int(next_focus_ids[3]));
+        float scale_x = 1.0f;
+        if (!state.guest.view.view_scale_x.empty()) {
+          auto it = state.guest.view.view_scale_x.find(view);
+          if (it != state.guest.view.view_scale_x.end()) scale_x = it->second;
+        }
+        float scale_y = 1.0f;
+        if (!state.guest.view.view_scale_y.empty()) {
+          auto it = state.guest.view.view_scale_y.find(view);
+          if (it != state.guest.view.view_scale_y.end()) scale_y = it->second;
+        }
         add(kPropScale,
-            PropValue::Point(
-                static_cast<int32_t>(nestvm::runtime::GetViewScaleX(state, view) * 4096.0f),
-                static_cast<int32_t>(nestvm::runtime::GetViewScaleY(state, view) * 4096.0f)));
+            PropValue::Point(static_cast<int32_t>(scale_x * 4096.0f),
+                             static_cast<int32_t>(scale_y * 4096.0f)));
 
-        sx_t_tail += sx_us() - sx_q4;
         uint32_t self_id = nd.handle.object_id;
         snap.nodes.push_back(std::move(nd));
-        const auto node_prof_t1 = std::chrono::steady_clock::now();
-        sx_prof_body_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               node_prof_t1 - node_prof_t0)
-                               .count();
-        sx_prof_tail2_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                node_prof_t1 - node_prof_draw1)
-                                .count();
 
         VArray* children = reinterpret_cast<VArray*>(ViewRef(view, "mChildren"));
         if (children != nullptr) {
@@ -1676,9 +2017,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             walk(reinterpret_cast<VObject*>(ref), self_id, static_cast<uint32_t>(i));
           }
         }
-        sx_prof_child_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - node_prof_t1)
-                                .count();
       };
   auto attach_window_props = [&](size_t node_index, VObject* root) {
     if (root == nullptr || node_index >= snap.nodes.size()) return;
@@ -1736,42 +2074,61 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
       }
     }
   }
-  sx_prof_walk_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - sx_prof_walk0).count();
-  const auto sx_prof_tail0 = std::chrono::steady_clock::now();
   RebuildChildren(snap.nodes);  // children 向量（由 parent_id 重建）
-  const auto sx_prof_win0 = std::chrono::steady_clock::now();
   snap.windows = nestvm::framework::WindowManagerFor(state).Snapshot();
-  sx_prof_windows_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - sx_prof_win0).count();
-  sx_prof_tail_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - sx_prof_tail0).count();
   EndGuestSnapshotWalk(state);
-  {
-    const long long sx_total =
+#if defined(__ANDROID__)
+  if (ViewTreeLoggingEnabled()) {
+    const long long total_ms =
         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count() -
         snap.captured_at_nanos / 1000000LL;
-    if (sx_total >= 30 && ViewTreeLoggingEnabled()) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmSnap",
-                          "nodes=%zu total=%lldms text=%lld span=%lld bg=%lld draw=%lld img=%lld "
-                          "theme=%lld walk=%lld tail=%lld win=%lld body=%lld child=%lld "
-                          "head=%lld mid=%lld tail2=%lld ha=%lld hb=%lld hc=%lld "
-                          "style=%lld lp=%lld click=%lld imgs=%lld a11y=%lld tailx=%lld",
-                          sx_nodes, sx_total, sx_text / 1000, sx_span / 1000, sx_bg / 1000,
-                          sx_draw / 1000, sx_img / 1000, sx_prof_theme_ms, sx_prof_walk_ms,
-                          sx_prof_tail_ms, sx_prof_windows_ms,
-                          (long long)(sx_prof_body_ns / 1000000),
-                          (long long)(sx_prof_child_ns / 1000000),
-                          (long long)(sx_prof_head_ns / 1000000),
-                          (long long)(sx_prof_mid_ns / 1000000),
-                          (long long)(sx_prof_tail2_ns / 1000000),
-                          sx_h_a / 1000, sx_h_b / 1000, sx_h_c / 1000,
-                          sx_t_style / 1000, sx_t_lp / 1000, sx_t_click / 1000,
-                          sx_t_img / 1000, sx_t_a11y / 1000, sx_t_tail / 1000);
+    if (total_ms >= 20) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSnap", "nodes=%zu total=%lldms",
+                          snap.nodes.size(), total_ms);
+    }
+    char vt_dump[PROP_VALUE_MAX] = {};
+    bool vt_dump_on = __system_property_get("debug.nestvm.viewdump", vt_dump) > 0 &&
+                      std::strcmp(vt_dump, "1") == 0;
+    static long long last_vt_dump_ms = 0;
+    long long vt_now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (vt_dump_on && snap.nodes.size() >= 15 && vt_now - last_vt_dump_ms >= 1000) {
+      last_vt_dump_ms = vt_now;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmVT",
+                          "=== BEGIN present nodes=%zu ===", snap.nodes.size());
+      size_t limit = snap.nodes.size() < 400 ? snap.nodes.size() : 400;
+      for (size_t i = 0; i < limit; i++) {
+        const ViewNode& n = snap.nodes[i];
+        int32_t l=0,t=0,r=0,b=0, vis=-1, bg=0, bgr=0, tc=0, bgdMode=0;
+        float a=1.0f, dim=-1.0f;
+        std::string txt, desc;
+        bool hasBgDrawable=false;
+        for (const Prop& pr : n.props) {
+          if (pr.key == kPropBounds) { l=pr.value.rect[0]; t=pr.value.rect[1]; r=pr.value.rect[2]; b=pr.value.rect[3]; }
+          else if (pr.key == kPropVisibility) vis = pr.value.i;
+          else if (pr.key == kPropAlpha) a = pr.value.f;
+          else if (pr.key == kPropBackgroundColor) bg = pr.value.i;
+          else if (pr.key == kPropBackgroundResource) bgr = pr.value.i;
+          else if (pr.key == kPropTextColor) tc = pr.value.i;
+          else if (pr.key == kPropText) txt = pr.value.s;
+          else if (pr.key == kPropContentDescription) desc = pr.value.s;
+          else if (pr.key == kPropWindowDim) dim = pr.value.f;
+          else if (pr.key == kPropBackgroundDrawable) hasBgDrawable = true;
+        }
+        if (txt.size() > 32) txt.resize(32);
+        std::string clean;
+        for (char ch : txt) clean += (ch == '\n' ? ' ' : ch);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmVT",
+            "#%zu p=%u %s [%d,%d,%d,%d] vis=%d a=%.2f bg=%08x bgr=%08x bgd=%d tc=%08x t=%s%s%s dim=%.2f",
+            i, n.parent_id, n.class_name.c_str(),
+            l,t,r,b, vis, a, (unsigned)bg, (unsigned)bgr, (int)hasBgDrawable, (unsigned)tc,
+            clean.c_str(), desc.empty() ? "" : " cd=", desc.empty() ? "" : desc.substr(0,24).c_str(), dim);
+      }
     }
   }
+#endif
   return snap.Build();
 }
 
@@ -1799,12 +2156,33 @@ bool ExportViewTreeFromSnapshot(VMState* state, VObject* content_view, int32_t w
   if (state == nullptr || output == nullptr) return false;
   if (snap.nodes().empty()) return false;
   // Product path: Guest traversal -> class-agnostic Scene -> full/patch.
+  const auto exp_t0 = std::chrono::steady_clock::now();
   std::shared_ptr<const nestvm::render::SceneFrame> previous =
       CopyLastSceneModel();
   nestvm::render::SceneFrame scene =
       BuildSceneFrame(snap, width, height, previous.get());
+  const auto exp_t1 = std::chrono::steady_clock::now();
   std::vector<uint8_t> env = SubmitSceneFrame(std::move(scene));
-  return output->PresentViewTree(std::move(env));
+  const size_t env_bytes = env.size();
+  const auto exp_t2 = std::chrono::steady_clock::now();
+  bool ok = output->PresentViewTree(std::move(env));
+  const auto exp_t3 = std::chrono::steady_clock::now();
+  const long long exp_total = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  exp_t3 - exp_t0).count();
+  if (exp_total >= 10) {
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmExp",
+        "total=%lld build=%lld submit=%lld present=%lld nodes=%zu bytes=%zu",
+        exp_total,
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            exp_t1 - exp_t0).count(),
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            exp_t2 - exp_t1).count(),
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            exp_t3 - exp_t2).count(),
+        snap.nodes().size(), env_bytes);
+  }
+  return ok;
 }
 
 bool ExportViewTreeErased(void* state, void* content_view, int32_t width,

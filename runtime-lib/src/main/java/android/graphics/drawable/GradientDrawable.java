@@ -59,6 +59,7 @@ public class GradientDrawable extends Drawable {
 
     /** AOSP 同形：纯色填充。 */
     public void setColor(int argb) {
+        android.util.Log.i("NestVmBgDbg", "GradientDrawable.setColor(0x" + Integer.toHexString(argb) + ")");
         mColor = argb;
         mColorStateList = null;
         mColors = null;
@@ -213,6 +214,66 @@ public class GradientDrawable extends Drawable {
 
     @Override
     public ConstantState getConstantState() {
-        return null;
+        return new GradientState(this);
+    }
+
+    private static final class GradientState extends ConstantState {
+        private final int mShape;
+        private final int mColor;
+        private final android.content.res.ColorStateList mColorStateList;
+        private final Orientation mOrientation;
+        private final int[] mColors;
+        private final float mCornerRadius;
+        private final float[] mCornerRadii;
+        private final int mStrokeWidth;
+        private final int mStrokeColor;
+        private final android.content.res.ColorStateList mStrokeColorStateList;
+        private final float mDashWidth;
+        private final float mDashGap;
+        private final int mGradientType;
+        private final int mAlpha;
+        private final int mIntrinsicWidth;
+        private final int mIntrinsicHeight;
+
+        GradientState(GradientDrawable g) {
+            mShape = g.mShape;
+            mColor = g.mColor;
+            mColorStateList = g.mColorStateList;
+            mOrientation = g.mOrientation;
+            mColors = g.mColors == null ? null : g.mColors.clone();
+            mCornerRadius = g.mCornerRadius;
+            mCornerRadii = g.mCornerRadii == null ? null : g.mCornerRadii.clone();
+            mStrokeWidth = g.mStrokeWidth;
+            mStrokeColor = g.mStrokeColor;
+            mStrokeColorStateList = g.mStrokeColorStateList;
+            mDashWidth = g.mDashWidth;
+            mDashGap = g.mDashGap;
+            mGradientType = g.mGradientType;
+            mAlpha = g.mAlpha;
+            mIntrinsicWidth = g.mIntrinsicWidth;
+            mIntrinsicHeight = g.mIntrinsicHeight;
+        }
+
+        @Override
+        public Drawable newDrawable() {
+            GradientDrawable g = new GradientDrawable();
+            g.mShape = mShape;
+            g.mColor = mColor;
+            g.mColorStateList = mColorStateList;
+            g.mOrientation = mOrientation;
+            g.mColors = mColors == null ? null : mColors.clone();
+            g.mCornerRadius = mCornerRadius;
+            g.mCornerRadii = mCornerRadii == null ? null : mCornerRadii.clone();
+            g.mStrokeWidth = mStrokeWidth;
+            g.mStrokeColor = mStrokeColor;
+            g.mStrokeColorStateList = mStrokeColorStateList;
+            g.mDashWidth = mDashWidth;
+            g.mDashGap = mDashGap;
+            g.mGradientType = mGradientType;
+            g.mAlpha = mAlpha;
+            g.mIntrinsicWidth = mIntrinsicWidth;
+            g.mIntrinsicHeight = mIntrinsicHeight;
+            return g;
+        }
     }
 }

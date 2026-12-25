@@ -307,25 +307,19 @@ VClass *CallerClassFromState(VMState &state) {
   return nullptr;
 }
 
-// 成员可见性（Android：setAccessible 后放行；否则 public 成员 + public 声明类，
-// 或 public 成员声明在包私有类里且调用方与其同 runtime package——Java 语言
-// 访问控制同包可访问语义）。
+// 成员可见性（对齐 Android/ART 反射语义）：
+// - setAccessible(true) 后直接放行；
+// - public 成员即使声明在包私有/非 public 类中（如 RN 的 RenderableViewManager
+//   这类 package-private 的 ViewManager 子类），通过反射 Method.invoke 仍可调用；
+//   ART 的反射调用不会因“声明类非 public”而拒绝 public 方法（与桌面 JDK 不同，
+//   RN 的 ViewManagersPropertyCache 正是依赖这一行为，且不会显式 setAccessible）。
 bool MemberAccessible(VMState &state, VObject *mirror, uint32_t acc,
                       VClass *declaring) {
+  (void)state;
+  (void)declaring;
   if (MirrorAccessible(mirror))
     return true;
-  if ((acc & 0x1) == 0)
-    return false;
-  if (declaring != nullptr && (declaring->access_flags & 0x1) != 0)
-    return true;
-  if (declaring != nullptr) {
-    VClass *caller = CallerClassFromState(state);
-    if (caller != nullptr && caller != declaring &&
-        RuntimePackageOf(caller) == RuntimePackageOf(declaring) &&
-        caller->class_loader == declaring->class_loader)
-      return true;
-  }
-  return false;
+  return (acc & 0x1) != 0;
 }
 
 // ---- 泛型签名面（JVMS 4.7.9.1 class signature 子集 → lib Type 镜像）----
@@ -704,10 +698,17 @@ bool DecodeAnnoValue(dex::DexFile *dex, const uint8_t **pp, const uint8_t *end,
     out->k = DexAnnoVal::K::kInt;
     out->i = static_cast<int64_t>(raw);
     return true;
-  case 0x10: // VALUE_FLOAT（低 4 字节位型，右零填充）
-  case 0x11: // VALUE_DOUBLE（低 8 字节位型）
-    if (!ReadFixedLE(pp, end, width, &raw))
-      return false;
+  case 0x10: // VALUE_FLOAT（位型前缀，右（低位）零填充）
+  case 0x11: // VALUE_DOUBLE（位型前缀，右（低位）零填充）
+    if (type == 0x10) {
+      if (width > 4 || !ReadFixedLE(pp, end, width, &raw))
+        return false;
+      raw <<= (4 - width) * 8;
+    } else {
+      if (width > 8 || !ReadFixedLE(pp, end, width, &raw))
+        return false;
+      raw <<= (8 - width) * 8;
+    }
     out->k = type == 0x10 ? DexAnnoVal::K::kFloat : DexAnnoVal::K::kDouble;
     out->i = static_cast<int64_t>(raw);
     return true;
@@ -1107,12 +1108,43 @@ bool ReifyType(ReifyCtx &ctx, const GNode &n, ObjHeader **out, int depth) {
     return true;
   }
   case GNode::K::kVar: {
-    // 身份键（genericDeclaration, name）：方法级声明优先。
+    // 类型变量归属：方法/构造器级 formal 参数优先（genericDeclaration = 成员镜像），
+    // 否则落到声明类（genericDeclaration = Class 镜像）。这决定 TypeVariable 的
+    // 身份：Moshi Util.resolve 依赖 (声明类, name) 匹配，把构造器参数里的类级 T
+    // 错记成构造器级 T 会导致泛型解析失败（"No JsonAdapter for Data"）。
+    std::vector<GNode> bounds;
+    bool in_method = false;
+    bool in_class = false;
+    if (ctx.msig != nullptr) {
+      for (size_t i = 0; i < ctx.msig->formal_names.size(); i++) {
+        if (ctx.msig->formal_names[i] == n.name) {
+          bounds = ctx.msig->formal_bounds[i];
+          in_method = true;
+          break;
+        }
+      }
+    }
+    if (!in_method && ctx.sig != nullptr) {
+      for (size_t i = 0; i < ctx.sig->formal_names.size(); i++) {
+        if (ctx.sig->formal_names[i] == n.name) {
+          bounds = ctx.sig->formal_bounds[i];
+          in_class = true;
+          break;
+        }
+      }
+    }
+    ObjHeader *decl_obj = nullptr;
+    if (in_method && ctx.decl_obj != nullptr)
+      decl_obj = ctx.decl_obj;
+    else if (in_class)
+      decl_obj = reinterpret_cast<ObjHeader *>(ctx.decl);
+    else
+      decl_obj = ctx.decl_obj != nullptr
+                     ? ctx.decl_obj
+                     : reinterpret_cast<ObjHeader *>(ctx.decl);
     std::string key;
     {
-      uintptr_t decl_id = ctx.decl_obj != nullptr
-                              ? reinterpret_cast<uintptr_t>(ctx.decl_obj)
-                              : reinterpret_cast<uintptr_t>(ctx.decl);
+      uintptr_t decl_id = reinterpret_cast<uintptr_t>(decl_obj);
       key = std::to_string(decl_id) + ":" + n.name;
     }
     if (ctx.var_in_progress != nullptr) {
@@ -1132,26 +1164,6 @@ bool ReifyType(ReifyCtx &ctx, const GNode &n, ObjHeader **out, int depth) {
     }
     VString *name =
         state.linker->AllocString(std::u16string(n.name.begin(), n.name.end()));
-    // bounds 取形式声明（方法级优先，同名形式参数的 bounds;未声明退化 Object）
-    std::vector<GNode> bounds;
-    bool found = false;
-    if (ctx.msig != nullptr) {
-      for (size_t i = 0; i < ctx.msig->formal_names.size(); i++) {
-        if (ctx.msig->formal_names[i] == n.name) {
-          bounds = ctx.msig->formal_bounds[i];
-          found = true;
-          break;
-        }
-      }
-    }
-    if (!found && ctx.sig != nullptr) {
-      for (size_t i = 0; i < ctx.sig->formal_names.size(); i++) {
-        if (ctx.sig->formal_names[i] == n.name) {
-          bounds = ctx.sig->formal_bounds[i];
-          break;
-        }
-      }
-    }
     if (bounds.empty()) {
       GNode obj;
       obj.k = GNode::K::kClass;
@@ -1165,10 +1177,7 @@ bool ReifyType(ReifyCtx &ctx, const GNode &n, ObjHeader **out, int depth) {
       return false;
     }
     SetMirrorRef(o, "name", reinterpret_cast<ObjHeader *>(name));
-    SetMirrorRef(o, "genericDeclaration",
-                 ctx.decl_obj != nullptr
-                     ? ctx.decl_obj
-                     : reinterpret_cast<ObjHeader *>(ctx.decl));
+    SetMirrorRef(o, "genericDeclaration", decl_obj);
     SetMirrorRef(o, "bounds", ba);
     if (ctx.var_in_progress != nullptr)
       ctx.var_in_progress->erase(key);
@@ -1319,6 +1328,14 @@ Value ClsGetTypeParameters(VMState &state, VObject *self, const Value *args,
   if (ReadClassSignatureText(k, &sig))
     have_sig = ParseClassSignature(sig, &csig);
   size_t count = have_sig ? csig.formal_names.size() : 0u;
+  if (k != nullptr && k->descriptor.find("ApiResult;") != std::string::npos) {
+    std::string names;
+    for (auto &nm : csig.formal_names) names += nm + ",";
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGenDbg",
+                        "ClsTypeParams %s sig=[%s] have=%d count=%zu names=%s",
+                        k->descriptor.c_str(), sig.c_str(), (int)have_sig, count,
+                        names.c_str());
+  }
   VArray *arr = state.linker->AllocArray(state.linker->FindArrayClass(tv_cls),
                                          static_cast<int32_t>(count));
   if (arr == nullptr) {
@@ -1714,6 +1731,65 @@ Value MethodGetGenericReturnType(VMState &state, VObject *self,
       reinterpret_cast<ObjHeader *>(state.linker->FindClass(m->return_type));
   return r;
 }
+Value MethodGetTypeParameters(VMState &state, VObject *self,
+                              const Value *args, size_t n, bool *ok) {
+  (void)args;
+  (void)n;
+  VMethod *m = MirrorMethod(self);
+  VClass *tv_cls = state.linker->FindClass("Ljava/lang/reflect/TypeVariable;");
+  if (tv_cls == nullptr) {
+    state.ThrowNew("Ljava/lang/InternalError;",
+                   "java.lang.reflect.TypeVariable missing");
+    *ok = false;
+    return Value{};
+  }
+  std::string sig;
+  MethodSig msig;
+  bool have_sig = m != nullptr && m->declaring != nullptr &&
+                  ReadMethodSignatureText(m, &sig) &&
+                  ParseMethodSignature(sig, &msig);
+  size_t count = have_sig ? msig.formal_names.size() : 0u;
+  if (m != nullptr && m->declaring != nullptr &&
+      m->declaring->descriptor.find("ApiResult;") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGenDbg",
+                        "MethodTypeParams %s.%s sig=[%s] have=%d count=%zu",
+                        m->declaring->descriptor.c_str(), m->name.c_str(),
+                        sig.c_str(), (int)have_sig, count);
+  }
+  VArray *arr = state.linker->AllocArray(state.linker->FindArrayClass(tv_cls),
+                                         static_cast<int32_t>(count));
+  if (arr == nullptr) {
+    ThrowOOM(state, "getTypeParameters");
+    *ok = false;
+    return Value{};
+  }
+  if (have_sig) {
+    std::string class_sig;
+    ClassSig csig;
+    bool have_csig = ReadClassSignatureText(m->declaring, &class_sig) &&
+                     ParseClassSignature(class_sig, &csig);
+    std::map<std::string, ObjHeader *> inprog;
+    ReifyCtx ctx{&state, m->declaring, have_csig ? &csig : nullptr, &msig,
+                 self};
+    ctx.var_in_progress = &inprog;
+    for (size_t i = 0; i < count; i++) {
+      GNode var;
+      var.k = GNode::K::kVar;
+      var.name = msig.formal_names[i];
+      ObjHeader *t = nullptr;
+      if (!ReifyType(ctx, var, &t, 0)) {
+        FailReify(state);
+        *ok = false;
+        return Value{};
+      }
+      ArrSetRef(arr, static_cast<int32_t>(i), t);
+    }
+  }
+  Value r{};
+  r.ref = arr;
+  *ok = true;
+  return r;
+}
 Value MethodGetExceptionTypes(VMState &state, VObject *self, const Value *args,
                               size_t n, bool *ok) {
   (void)self;
@@ -1765,6 +1841,30 @@ Value MethodInvoke(VMState &state, VObject *self, const Value *args, size_t n,
   if (!marshal_ok) {
     *ok = false;
     return Value{};
+  }
+  if (m->declaring != nullptr) {
+    const std::string& dd = m->declaring->descriptor;
+    bool is_rpc = dd.find("NativeRpcModule") != std::string::npos;
+    bool is_rct_emitter = dd.find("RCTDeviceEventEmitter") != std::string::npos;
+    if ((is_rpc && m->name.rfind("dispatch", 0) == 0) ||
+        (is_rct_emitter && m->name == "emit")) {
+      std::string a0prev;
+      if (full.size() > 1 && full[1].ref != nullptr &&
+          full[1].ref->klass != nullptr &&
+          full[1].ref->klass->descriptor == "Ljava/lang/String;") {
+        const VString* vs = reinterpret_cast<const VString*>(full[1].ref);
+        std::string tmp = vs->ToModifiedUtf8();
+        if (tmp.size() > 160) tmp.resize(160);
+        for (char& c : tmp) if (c == '\n' || c == '\r') c = ' ';
+        a0prev = tmp;
+      } else if (full.size() > 1 && full[1].ref != nullptr &&
+                 full[1].ref->klass != nullptr) {
+        a0prev = full[1].ref->klass->descriptor;
+      }
+      __android_log_print(ANDROID_LOG_INFO, "NestBridgeCall",
+                          "%s.%s argc=%zu a0=%s",
+                          dd.c_str(), m->name.c_str(), full.size(), a0prev.c_str());
+    }
   }
   // 虚派发（java.lang.reflect.Method.invoke 语义，JLS 15.12.4.4）：非 static
   // 且非私有实例方法按接收者运行时类动态查找（接口方法镜像经此落到实现——

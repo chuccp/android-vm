@@ -172,8 +172,15 @@ public class JSONObject {
      * @throws JSONException if the parse fails or doesn't yield a {@code
      *     JSONObject}.
      */
+    private static String logJsonIn(String json) {
+        if (json != null && json.length() <= 4096) {
+            android.util.Log.i("NestVmJsonIn", json.length() + " " + (json.length() > 700 ? json.substring(0, 700) : json));
+        }
+        return json;
+    }
+
     public JSONObject(String json) throws JSONException {
-        this(new JSONTokener(json));
+        this(new JSONTokener(logJsonIn(json)));
     }
 
     /**

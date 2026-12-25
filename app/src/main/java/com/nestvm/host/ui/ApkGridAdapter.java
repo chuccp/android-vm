@@ -7,7 +7,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
@@ -60,7 +59,6 @@ final class ApkGridAdapter extends BaseAdapter {
         tile.setGravity(Gravity.CENTER_HORIZONTAL);
         tile.setPadding(HostTheme.dp(context, 2), HostTheme.dp(context, 1),
                 HostTheme.dp(context, 2), HostTheme.dp(context, 1));
-        addPressFeedback(tile);
 
         FrameLayout iconBox = new FrameLayout(context);
         tile.addView(iconBox, new LinearLayout.LayoutParams(
@@ -162,20 +160,5 @@ final class ApkGridAdapter extends BaseAdapter {
         return label.substring(0, 1).toUpperCase(Locale.getDefault());
     }
 
-    private static void addPressFeedback(View tile) {
-        tile.setOnTouchListener((view, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    view.setAlpha(0.58f);
-                    break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    view.setAlpha(1f);
-                    break;
-                default:
-                    break;
-            }
-            return false;
-        });
-    }
+
 }

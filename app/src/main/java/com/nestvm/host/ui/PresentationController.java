@@ -79,6 +79,7 @@ final class PresentationController {
     void showRunning(String title, String status) {
         shell.desktopView.setVisibility(View.GONE);
         shell.runningView.setVisibility(View.VISIBLE);
+        shell.setGuestVisible(true);
         shell.runTitleView.setText(title);
         shell.runStatusView.setText(status);
         shell.guestCardView.setVisibility(View.GONE);
@@ -89,6 +90,7 @@ final class PresentationController {
     void resumeBackgroundGuest(String title) {
         shell.desktopView.setVisibility(View.GONE);
         shell.runningView.setVisibility(View.VISIBLE);
+        shell.setGuestVisible(true);
         shell.runTitleView.setText(title);
         shell.runStatusView.setText("运行中");
         enterFullscreen();

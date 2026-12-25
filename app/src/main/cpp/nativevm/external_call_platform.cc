@@ -17,6 +17,8 @@
 #include <ctime>
 #include <cwctype>
 #include <sys/time.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 #include <map>
 #include <mutex>
@@ -592,6 +594,51 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   }
   if (name == "AAssetDir_close") {
     return finish(set_result(0));
+  }
+  if (name == "AAsset_openFileDescriptor") {
+    // NDK 声明 int AAsset_openFileDescriptor(AAsset*, off64_t* outStart,
+    // off64_t* outLength)。在 VM 中资产字节来自宿主导入的 APK，没有可直接
+    // 复用的 zip fd；用 memfd 承载同样的字节区间并登记为 guest fd，使上层
+    // 通过 pread/lseek/dup 访问资产时语义不变。
+#if defined(__ANDROID__)
+    const uint64_t handle = cpu.ReadX(0);
+    const uint64_t out_start = cpu.ReadX(1);
+    const uint64_t out_length = cpu.ReadX(2);
+    std::vector<uint8_t> bytes;
+    {
+      std::lock_guard<std::mutex> lock(AssetTableMutex());
+      auto it = AssetTable().find(handle);
+      if (it == AssetTable().end()) return finish(set_syscall_error(EBADF));
+      bytes = it->second.bytes;
+    }
+    const int fd = ::memfd_create("nestvm_asset", MFD_CLOEXEC);
+    if (fd < 0) return finish(set_syscall_error(errno));
+    size_t written = 0;
+    while (written < bytes.size()) {
+      const ssize_t n = ::write(fd, bytes.data() + written, bytes.size() - written);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        const int saved = errno;
+        ::close(fd);
+        return finish(set_syscall_error(saved));
+      }
+      written += static_cast<size_t>(n);
+    }
+    if (::lseek(fd, 0, SEEK_SET) < 0) {
+      const int saved = errno;
+      ::close(fd);
+      return finish(set_syscall_error(saved));
+    }
+    if ((out_start != 0 && !address_space_.WriteU64(out_start, 0)) ||
+        (out_length != 0 && !address_space_.WriteU64(out_length, bytes.size()))) {
+      ::close(fd);
+      return finish(set_syscall_error(EFAULT));
+    }
+    const uint64_t guest_fd = syscalls_->RegisterGuestFd(fd, true, "", 0);
+    return finish(set_result(guest_fd));
+#else
+    return finish(set_syscall_error(ENOSYS));
+#endif
   }
   if (name == "AAsset_close") {
     const uint64_t handle = cpu.ReadX(0);
@@ -2122,7 +2169,8 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         ::uselocale(reinterpret_cast<locale_t>(cpu.ReadX(0))))));
   }
   if (name == "freelocale") {
-    ::freelocale(reinterpret_cast<locale_t>(cpu.ReadX(0)));
+    // 客体侧 locale_t 可能来自客体分配器或已做 tag 清洗，不能直接交给宿主
+    // bionic free（会因 top-byte tag 不匹配直接 abort）；VM 内忽略释放即可。
     return finish(set_result(0));
   }
   if (name == "strtoll_l") {

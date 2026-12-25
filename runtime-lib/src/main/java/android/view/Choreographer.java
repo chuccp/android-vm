@@ -1,7 +1,9 @@
 package android.view;
 
 import android.os.Handler;
+import android.util.Log;
 import android.os.Looper;
+import android.os.VmLooper;
 
 import java.util.ArrayList;
 
@@ -38,10 +40,21 @@ public final class Choreographer {
 
     private static final class CallbackRecord {
         final FrameCallback callback;
+        final Runnable action;
+        final Object token;
         final long dueNanos;
 
         CallbackRecord(FrameCallback callback, long dueNanos) {
             this.callback = callback;
+            this.action = null;
+            this.token = null;
+            this.dueNanos = dueNanos;
+        }
+
+        CallbackRecord(Runnable action, Object token, long dueNanos) {
+            this.callback = null;
+            this.action = action;
+            this.token = token;
             this.dueNanos = dueNanos;
         }
     }
@@ -99,17 +112,20 @@ public final class Choreographer {
         synchronized (sLock) {
             choreographer = sMainInstance;
             if (choreographer == null) return false;
+            boolean hasCallbacks;
+            synchronized (choreographer.mCallbacks) {
+                hasCallbacks = !choreographer.mCallbacks.isEmpty();
+            }
             if (sLastMainDispatchNanos != 0L &&
                     frameTimeNanos - sLastMainDispatchNanos < 15_000_000L) {
-                boolean hp = choreographer.hasPendingSoon();
-                android.util.Log.i("NestVmChoreoDbg", "skip frame=" + frameTimeNanos + " last=" + sLastMainDispatchNanos + " cb=" + choreographer.mCallbacks.size() + " hp=" + hp);
-                return hp;
+                if (hasCallbacks) {
+                    return choreographer.hasPendingSoon();
+                }
+                return false;
             }
             sLastMainDispatchNanos = frameTimeNanos;
         }
-        boolean r = choreographer.dispatchFrame(frameTimeNanos);
-        android.util.Log.i("NestVmChoreoDbg", "dispatch frame=" + frameTimeNanos + " r=" + r + " left=" + choreographer.mCallbacks.size());
-        return r;
+        return choreographer.dispatchFrame(frameTimeNanos);
     }
 
     private boolean hasPendingSoon() {
@@ -168,6 +184,44 @@ public final class Choreographer {
         }
     }
 
+    /** AOSP Choreographer.postCallback(int, Runnable, Object)。 */
+    public void postCallback(int callbackType, Runnable action, Object token) {
+        postCallbackDelayed(callbackType, action, token, 0L);
+    }
+
+    /** AOSP Choreographer.postCallbackDelayed(int, Runnable, Object, long)。 */
+    public void postCallbackDelayed(int callbackType, Runnable action, Object token,
+            long delayMillis) {
+        if (action == null) {
+            throw new IllegalArgumentException("action must not be null");
+        }
+        if (delayMillis < 0) {
+            throw new IllegalArgumentException("delayMillis must be >= 0");
+        }
+        if (delayMillis == 0 && mLastFrameTimeNanos != 0L) {
+            // 非 AOSP 的兼容入口：允许同步调度，无需特殊处理。
+        }
+        long dueNanos = System.nanoTime() + delayMillis * 1_000_000L;
+        synchronized (mCallbacks) {
+            mCallbacks.add(new CallbackRecord(action, token, dueNanos));
+            scheduleHandlerFrameLocked();
+        }
+    }
+
+    /** AOSP Choreographer.removeCallbacks(Runnable, Object)。 */
+    public void removeCallbacks(Runnable action, Object token) {
+        if (action == null) return;
+        synchronized (mCallbacks) {
+            for (int i = mCallbacks.size() - 1; i >= 0; i--) {
+                CallbackRecord record = mCallbacks.get(i);
+                if (record.action == action
+                        && (token == null || record.token == token)) {
+                    mCallbacks.remove(i);
+                }
+            }
+        }
+    }
+
     private boolean dispatchFrame(long frameTimeNanos) {
         mLastFrameTimeNanos = frameTimeNanos;
         ArrayList<CallbackRecord> due = null;
@@ -184,14 +238,23 @@ public final class Choreographer {
             }
         }
         if (due != null) {
-            android.util.Log.i("NestVmChoreoDbg", "due=" + due.size() + " cb=" + due.get(0).callback.getClass().getName());
             for (int i = 0; i < due.size(); i++) {
-                FrameCallback cb = due.get(i).callback;
+                CallbackRecord record = due.get(i);
                 try {
-                    cb.doFrame(frameTimeNanos);
+                    if (record.callback != null) {
+                        record.callback.doFrame(frameTimeNanos);
+                    } else if (record.action != null) {
+                        record.action.run();
+                    }
                 } catch (Throwable t) {
-                    android.util.Log.e("NestVmChoreo", "doFrame failed cb=" + cb.getClass().getName(), t);
-                    throw t;
+                    // 单个帧回调异常不阻断本帧其余回调的派发（框架层异常/缺失方法
+                    // 由上层按 Android 语义上报，但帧管线保持存活，避免 RN 等
+                    // 自续期 FrameCallback 链被永久打断）。
+                    Log.e("NestChoreo", "frame callback threw: "
+                            + (record.callback != null
+                                    ? record.callback.getClass().getName()
+                                    : String.valueOf(record.action))
+                            + " : " + t, t);
                 }
             }
         }
@@ -223,7 +286,12 @@ public final class Choreographer {
                 long due = mCallbacks.get(i).dueNanos;
                 if (due < earliest) earliest = due;
             }
-            if (earliest <= now + 16_000_000L) return;
+            if (earliest <= now + 16_000_000L) {
+                // 立即到期的 VSYNC 回调：唤醒阻塞中的 session 帧循环，
+                // 避免静止页面里 rAF/TimerModule 帧回调被拖到 1s 空闲探测。
+                VmLooper.wake();
+                return;
+            }
             delayMillis = (earliest - now) / 1_000_000L;
             if (delayMillis < 1L) delayMillis = 1L;
         } else {

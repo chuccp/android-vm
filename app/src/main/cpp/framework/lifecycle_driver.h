@@ -31,6 +31,11 @@ struct LifecycleConfig {
   std::string activity_class;  // 空 = 跳过 Activity 阶段
   // manifest android:launchMode（已展开的全限定类名 -> 0..3；AOSP 语义）
   std::unordered_map<std::string, int> activity_launch_modes;
+  // 桌面快捷方式冷启动覆盖：非空时替换默认 MAIN/LAUNCHER Intent。
+  std::string launch_action;
+  std::string launch_data;
+  std::string launch_target_package;
+  std::string launch_target_class;
 };
 
 // 从 ManifestInfo 生成配置（相对名按包名展开；providers 按 initOrder 降序）。

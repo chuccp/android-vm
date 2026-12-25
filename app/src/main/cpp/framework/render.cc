@@ -177,7 +177,17 @@ Value NoOp(VMState& state, VObject* self, const Value* args, size_t n, bool* ok)
   return Value{};
 }
 
-// View.measure(widthSpec, heightSpec) -> onMeasure（可覆写）。
+// 写 guest View 整型/布尔实例字段（缺失字段时忽略）。
+void SetViewI(VObject* v, const char* name, int32_t value) {
+  if (v == nullptr || v->klass == nullptr) return;
+  if (VField* f = FindInstanceField(v->klass, name)) SetIField(v, f->offset, value);
+}
+
+// AOSP View.measure：forceLayout（mLayoutRequested）或 spec 变化且非
+// EXACTLY 命中当前尺寸时才进入 onMeasure；无 forceLayout 命中 measure
+// cache 时复用上次尺寸；真正执行过 measure 才置 mLayoutRequired。
+// 旧实现无条件 onMeasure，宿主每帧 traversal 都会整树重测，
+// RecyclerView 布局期绑定触发子 View requestLayout 后会无穷重排。
 Value ViewMeasure(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   if (n < 2) {
@@ -185,7 +195,38 @@ Value ViewMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return Value{};
   }
-  if (!CallVirtual(state, self, "onMeasure", {"I", "I"}, "V", args, 2, nullptr)) *ok = false;
+  const int32_t width_spec = args[0].i;
+  const int32_t height_spec = args[1].i;
+  const bool force_layout = ViewI(self, "mLayoutRequested") != 0;
+  const bool spec_changed = width_spec != ViewI(self, "mOldWidthMeasureSpec") ||
+                            height_spec != ViewI(self, "mOldHeightMeasureSpec");
+  const bool spec_exactly = GetSpecMode(width_spec) == kExactly &&
+                            GetSpecMode(height_spec) == kExactly;
+  const bool matches_spec_size = ViewI(self, "mMeasuredWidth") == GetSpecSize(width_spec) &&
+                                 ViewI(self, "mMeasuredHeight") == GetSpecSize(height_spec);
+  const bool needs_layout = spec_changed && (!spec_exactly || !matches_spec_size);
+  if (force_layout || needs_layout) {
+    const bool cache_hit = !force_layout &&
+                           width_spec == ViewI(self, "mCacheWidthSpec") &&
+                           height_spec == ViewI(self, "mCacheHeightSpec");
+    if (cache_hit) {
+      SetViewI(self, "mMeasuredWidth", ViewI(self, "mCachedMeasureWidth"));
+      SetViewI(self, "mMeasuredHeight", ViewI(self, "mCachedMeasureHeight"));
+    } else {
+      if (!CallVirtual(state, self, "onMeasure", {"I", "I"}, "V", args, 2, nullptr)) {
+        *ok = false;
+        return Value{};
+      }
+      SetViewI(self, "mCacheWidthSpec", width_spec);
+      SetViewI(self, "mCacheHeightSpec", height_spec);
+      SetViewI(self, "mCachedMeasureWidth", ViewI(self, "mMeasuredWidth"));
+      SetViewI(self, "mCachedMeasureHeight", ViewI(self, "mMeasuredHeight"));
+    }
+    SetViewI(self, "mLayoutRequired", 1);
+  }
+  SetViewI(self, "mOldWidthMeasureSpec", width_spec);
+  SetViewI(self, "mOldHeightMeasureSpec", height_spec);
+  SetViewI(self, "mLayoutRequested", 0);
   return Value{};
 }
 
@@ -349,10 +390,18 @@ Value ViewLayout(VMState& state, VObject* self, const Value* args, size_t n, boo
   oa[2].i = t;
   oa[3].i = r;
   oa[4].i = b;
-  if (!CallVirtual(state, self, "onLayout", {"Z", "I", "I", "I", "I"}, "V", oa, 5, nullptr)) {
-    *ok = false;
+  // AOSP View.layout：仅 bounds 变化或存在 PFLAG_LAYOUT_REQUIRED
+  // （measure 实际执行过）才触发 onLayout，随后清除两个脏标记。
+  // 旧实现无条件 onLayout，宿主每次 traversal 都会让 RecyclerView
+  // 重新走完整 dispatchLayout/绑定循环。
+  if (changed || ViewI(self, "mLayoutRequired") != 0) {
+    if (!CallVirtual(state, self, "onLayout", {"Z", "I", "I", "I", "I"}, "V", oa, 5, nullptr)) {
+      *ok = false;
+    }
+    SetViewI(self, "mLayoutRequired", 0);
   }
   // AOSP layout：清除 FORCE_LAYOUT（isLayoutRequested 状态位投影）。
+  SetViewI(self, "mLayoutRequested", 0);
   ClearGuestLayoutRequested(state, self);
   return Value{};
 }
@@ -1500,16 +1549,20 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
       VObject* child = reinterpret_cast<VObject*>(ref);
       if (ViewI(child, "mVisibility") == 8) continue;  // GONE：不参与 measure
       ChildLp lp = ReadChildLp(child);
-      Value cargs[2] = {};
-      cargs[0].i = ChildMeasureSpecFull(wspec,
-                                        ViewI(self, "mPaddingLeft") +
-                                            ViewI(self, "mPaddingRight"),
-                                        lp.ml, lp.mr, 0, lp.width);
-      cargs[1].i = ChildMeasureSpecFull(hspec,
-                                        ViewI(self, "mPaddingTop") +
-                                            ViewI(self, "mPaddingBottom"),
-                                        lp.mt, lp.mb, 0, lp.height);
-      if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", cargs, 2, nullptr)) {
+      // AOSP FrameLayout.onMeasure 走 ViewGroup.measureChildWithMargins 虚调用，
+      // 子类（NestedScrollView 等）可覆写测量规格（如把唯一子项高度改为
+      // UNSPECIFIED 让内容自量）。直接 child.measure 会绕过覆写，导致
+      // NestedScrollView 内 LinearLayout 被 AT_MOST(视口) 限高、其中
+      // wrap_content RecyclerView 因 auto-measure 拿到 0 高而塌成 padding。
+      Value margs[5] = {};
+      margs[0].ref = ref;
+      margs[1].i = wspec;
+      margs[2].i = 0;
+      margs[3].i = hspec;
+      margs[4].i = 0;
+      if (!CallVirtual(state, self, "measureChildWithMargins",
+                       {"Landroid/view/View;", "I", "I", "I", "I"}, "V", margs, 5,
+                       nullptr)) {
         *ok = false;
         return Value{};
       }
@@ -1532,10 +1585,23 @@ Value ContainerOnMeasure(VMState& state, VObject* self, const Value* args, size_
   SetMeasured(state, self, measured_w, measured_h);
 
 
+  // 子类若覆写了 measureChildWithMargins（如 NestedScrollView 会把唯一子项
+  // 高度改为 UNSPECIFIED 让内容自量），它已按自身语义完成首轮测量；
+  // 这里按父 LP 规格直接 child.measure 的第二轮会绕过该覆写，把内容重新
+  // 压回 AT_MOST(视口高度)，导致内部 wrap_content RecyclerView 再次塌陷。
+  bool overrides_measure_child = false;
+  if (self->klass != nullptr) {
+    for (const auto& vm : self->klass->virtual_methods) {
+      if (vm.name == "measureChildWithMargins") {
+        overrides_measure_child = true;
+        break;
+      }
+    }
+  }
   // AOSP FrameLayout 第二轮：父规格不是 EXACTLY 时，MATCH_PARENT 子项要等
   // 容器自身尺寸确定后再按该尺寸重测。否则 wrap_content 容器内的 match_parent
   // 自绘 View 会保留首轮的 0 高（焦点环/光晕是直接受影响面）。
-  if (children != nullptr &&
+  if (!overrides_measure_child && children != nullptr &&
       (GetSpecMode(wspec) != kExactly || GetSpecMode(hspec) != kExactly)) {
     for (int32_t i = 0; i < children->length; i++) {
       ObjHeader* ref = GetArrRef(children, i);

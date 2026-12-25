@@ -34,6 +34,7 @@ Value ThreadCurrentThread(VMState& state, VObject* self, const Value* args, size
 Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 void DumpJavaStackForDiag(const char* tag);
 void DumpAllGuestThreadStacksForDiag(const char* tag);
+void MaybeStartAllThreadDumpDiag();
 Value ThreadHoldsLock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadInterrupt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ThreadIsAlive(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

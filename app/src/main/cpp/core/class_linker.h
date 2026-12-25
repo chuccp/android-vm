@@ -103,6 +103,9 @@ class ClassLinker {
   VClass* FindClass(VObject* loader, std::string_view descriptor);
   // 带 VMState：Java loadClass 回落的异常可传递到调用方 pending_exception
   VClass* FindClass(VMState* state, VObject* loader, std::string_view descriptor);
+  // boot 面解析（ClassTable/基本/数组/overlay/boot dex/borrowed）：不含 app loader
+  // 与 Java loadClass 回落。供 ClassLoader.loadClass 双亲委派到 boot 时使用。
+  VClass* FindBootClass(VMState* state, std::string_view descriptor);
   VClass* DefineClass(dex::DexFile* dex, uint32_t class_def_idx);
   VClass* DefineClass(dex::DexFile* dex, uint32_t class_def_idx, VObject* loader);
   VClass* FindArrayClass(VClass* component);
@@ -169,6 +172,7 @@ class ClassLinker {
 
  private:
   VClass* FindClassImpl(VMState* state, VObject* loader, std::string_view descriptor);
+  VClass* FindBootClassImpl(VMState* state, VObject* loader, std::string_view descriptor);
   // docs 12 章 22.1 / class_linker.cc:3392-3399：链上不认识时回落 Java loadClass
   VClass* FindClassViaJavaLoadClass(VMState* state, VObject* loader, const std::string& desc);
   VClass* DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t class_def_idx,

@@ -33,5 +33,7 @@ Value BitmapNativeReadPixels(VMState& state, VObject* self, const Value* args, s
                              bool* ok);
 Value BitmapNativeWritePixels(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
+Value BitmapNativeCopyPixelsFromBuffer(VMState& state, VObject* self, const Value* args,
+                                       size_t n, bool* ok);
 
 } // namespace nestvm::runtime

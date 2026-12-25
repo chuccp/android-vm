@@ -54,6 +54,8 @@ Value ClsGetField(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value ClsGetGenericInterfaces(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsGetGenericSuperclass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsGetInterfaces(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ClsGetDeclaredClasses(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value ClsGetClasses(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsGetMethod(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsGetModifiers(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ClsGetModule(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -106,6 +108,8 @@ Value MethodGetGenericExceptionTypes(VMState& state, VObject* self, const Value*
                                      bool* ok);
 Value MethodGetGenericReturnType(VMState& state, VObject* self, const Value* args, size_t n,
                                  bool* ok);
+Value MethodGetTypeParameters(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok);
 Value MethodGetParameterTypes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MethodGetParameterAnnotations(VMState& state, VObject* self, const Value* args, size_t n,
                                     bool* ok);

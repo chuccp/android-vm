@@ -143,6 +143,7 @@ Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 // android.hardware 传感器桥（framework/intrinsics/framework_sensor.cc）：
 // Context.getSystemService("sensor") 落点 + android.hardware.VmHostSensors 钩子。
 VObject* AllocSensorManager(VMState& state);
+Value VmHostFeaturesHas(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostSensorsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostSensorsPoll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // 宿主通知桥（framework/intrinsics/framework_notification.cc + hostbridge/notification_bridge.cc）：
@@ -162,6 +163,48 @@ Value VmPrefsRead(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value VmPrefsWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AudioManagerGetDevices(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AudioDeviceGetType(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value MediaCodecCreateByCodecName(VMState& state, VObject* self, const Value* args,
+                                  size_t n, bool* ok);
+Value MediaCodecConfigure(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok);
+Value MediaCodecStart(VMState& state, VObject* self, const Value* args, size_t n,
+                      bool* ok);
+Value MediaCodecStop(VMState& state, VObject* self, const Value* args, size_t n,
+                     bool* ok);
+Value MediaCodecFlush(VMState& state, VObject* self, const Value* args, size_t n,
+                      bool* ok);
+Value MediaCodecRelease(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok);
+Value MediaCodecDequeueInputBuffer(VMState& state, VObject* self, const Value* args,
+                                   size_t n, bool* ok);
+Value MediaCodecGetInputBuffer(VMState& state, VObject* self, const Value* args,
+                               size_t n, bool* ok);
+Value MediaCodecQueueInputBuffer(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok);
+Value MediaCodecQueueSecureInputBuffer(VMState& state, VObject* self, const Value* args,
+                                       size_t n, bool* ok);
+Value MediaCodecDequeueOutputBuffer(VMState& state, VObject* self, const Value* args,
+                                    size_t n, bool* ok);
+Value MediaCodecGetOutputBuffer(VMState& state, VObject* self, const Value* args,
+                                size_t n, bool* ok);
+Value MediaCodecReleaseOutputBufferBool(VMState& state, VObject* self, const Value* args,
+                                        size_t n, bool* ok);
+Value MediaCodecReleaseOutputBufferTime(VMState& state, VObject* self, const Value* args,
+                                        size_t n, bool* ok);
+Value MediaCodecSetOutputSurface(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok);
+Value MediaCodecGetOutputFormat(VMState& state, VObject* self, const Value* args,
+                                size_t n, bool* ok);
+Value MediaCodecSetVideoScalingMode(VMState& state, VObject* self, const Value* args,
+                                    size_t n, bool* ok);
+Value MediaCodecNoOp(VMState& state, VObject* self, const Value* args, size_t n,
+                     bool* ok);
+Value MediaCodecGetName(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok);
+Value MediaCodecSetCallback(VMState& state, VObject* self, const Value* args,
+                            size_t n, bool* ok);
+Value VmHostCodecEventRun(VMState& state, VObject* self, const Value* args,
+                          size_t n, bool* ok);
 Value MediaPlayerInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MediaPlayerNoOp(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MediaPlayerSetPreferredDevice(VMState& state, VObject* self, const Value* args, size_t n,

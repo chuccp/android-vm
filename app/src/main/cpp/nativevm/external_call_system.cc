@@ -464,6 +464,11 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
   if (name == "__libc_current_sigrtmax") {
     return finish(set_result(64));
   }
+  if (name == "__libc_current_sigrtmin") {
+    // Bionic reserves the lowest three RT signals for its own runtime, so
+    // applications observe SIGRTMIN == 35 on arm64.
+    return finish(set_result(35));
+  }
   if (name == "pthread_atfork") {
     return finish(set_result(0));
   }

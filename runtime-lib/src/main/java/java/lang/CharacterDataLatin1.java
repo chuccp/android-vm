@@ -1375,12 +1375,15 @@ final class CharacterDataLatin1 extends CharacterData {
 
     @Override
     int toLowerCase(int ch) {
+        // ASCII 快路径：A-Z 以外全部恒等，避免每次调用都走表查找。
+        if (ch < 128) return (ch >= 'A' && ch <= 'Z') ? (ch + 32) : ch;
         int v = mapLookup(LOWERM, ch);
         return v == -1 ? ch : v;
     }
 
     @Override
     int toUpperCase(int ch) {
+        if (ch < 128) return (ch >= 'a' && ch <= 'z') ? (ch - 32) : ch;
         int v = mapLookup(UPPERM, ch);
         return v == -1 ? ch : v;
     }

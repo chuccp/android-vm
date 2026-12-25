@@ -229,56 +229,21 @@ public final class Bitmap {
             throw new IllegalArgumentException("src must be a ByteBuffer");
         }
         java.nio.ByteBuffer bb = (java.nio.ByteBuffer) src;
-        int bpp = bytesPerPixel();
-        long required = (long) mWidth * mHeight * bpp;
-        if (bb.remaining() < required) {
-            throw new RuntimeException("Buffer not large enough for pixels");
-        }
-        int count = mPixelCount;
-        if (mConfig == Config.RGB_565) {
-            for (int i = 0; i < count; i++) {
-                int lo = bb.get() & 0xff;
-                int hi = bb.get() & 0xff;
-                int v = lo | (hi << 8);
-                int r = (v >> 11) & 0x1f;
-                int g = (v >> 5) & 0x3f;
-                int b = v & 0x1f;
-                r = (r << 3) | (r >> 2);
-                g = (g << 2) | (g >> 4);
-                b = (b << 3) | (b >> 2);
-                nativeSetPixelValue(i, 0xff000000 | (r << 16) | (g << 8) | b);
-            }
+        int mode;
+        if (mConfig == Config.ALPHA_8) {
+            mode = 0;
+        } else if (mConfig == Config.RGB_565) {
+            mode = 1;
         } else if (mConfig == Config.ARGB_4444) {
-            for (int i = 0; i < count; i++) {
-                int lo = bb.get() & 0xff;
-                int hi = bb.get() & 0xff;
-                int v = lo | (hi << 8);
-                int a = (v >> 12) & 0xf;
-                int r = (v >> 8) & 0xf;
-                int g = (v >> 4) & 0xf;
-                int b = v & 0xf;
-                a = (a << 4) | a;
-                r = (r << 4) | r;
-                g = (g << 4) | g;
-                b = (b << 4) | b;
-                nativeSetPixelValue(i, (a << 24) | (r << 16) | (g << 8) | b);
-            }
-        } else if (mConfig == Config.ALPHA_8) {
-            for (int i = 0; i < count; i++) {
-                int a = bb.get() & 0xff;
-                nativeSetPixelValue(i, a << 24);
-            }
+            mode = 2;
         } else {
-            for (int i = 0; i < count; i++) {
-                int r = bb.get() & 0xff;
-                int g = bb.get() & 0xff;
-                int b = bb.get() & 0xff;
-                int a = bb.get() & 0xff;
-                nativeSetPixelValue(i, (a << 24) | (r << 16) | (g << 8) | b);
-            }
+            mode = 3;
         }
+        nativeCopyPixelsFromBuffer(bb, mode);
         mGeneration++;
     }
+
+    private native void nativeCopyPixelsFromBuffer(java.nio.ByteBuffer src, int mode);
 
     public void copyPixelsToBuffer(java.nio.Buffer dst) {
         checkRecycled();

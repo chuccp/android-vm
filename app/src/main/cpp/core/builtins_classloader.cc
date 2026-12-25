@@ -153,10 +153,14 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
       r.ref = k;
       return r;
     }
-  } else if (VClass* k = state.linker->FindClassInLoaderChain(parent, desc)) {
+  } else if (VClass* k = state.linker->FindBootClass(&state, desc)) {
+    // boot 父加载器：ClassTable(内置类) + boot dex + 借用类（与 ART BootClassLoader 对齐）
     Value r{};
     r.ref = k;
     return r;
+  } else if (state.HasPendingException()) {
+    *ok = false;
+    return Value{};
   }
 
   // 2. 自身 findClass

@@ -524,7 +524,12 @@ VClass* ClassLinker::FindClass(VMState* state, VObject* loader, std::string_view
   return FindClassImpl(state, loader, descriptor);
 }
 
-VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_view descriptor) {
+VClass* ClassLinker::FindBootClass(VMState* state, std::string_view descriptor) {
+  return FindBootClassImpl(state, nullptr, descriptor);
+}
+
+VClass* ClassLinker::FindBootClassImpl(VMState* state, VObject* loader,
+                                       std::string_view descriptor) {
   // 1. ClassTable（含内置类）：透明哈希直接查 string_view，命中路径零分配。
   {
     runtime_lib::VmSharedLock lock(class_mu_);
@@ -538,7 +543,7 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   }
   if (!descriptor.empty() && descriptor[0] == '[') {
     // 递归找元素类
-    VClass* elem = FindClassImpl(state, loader, descriptor.substr(1));
+    VClass* elem = FindBootClassImpl(state, loader, descriptor.substr(1));
     return elem == nullptr ? nullptr : FindArrayClass(elem);
   }
   std::string desc(descriptor);
@@ -584,13 +589,30 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     }
     if (state != nullptr && state->HasPendingException()) return nullptr;
   }
+  return nullptr;
+}
+
+VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_view descriptor) {
+  // 数组：元素类必须走完整解析（app dex / loader 回落），不能只查 boot 面。
+  if (!descriptor.empty() && descriptor[0] == '[') {
+    VClass* elem = FindClassImpl(state, loader, descriptor.substr(1));
+    return elem == nullptr ? nullptr : FindArrayClass(elem);
+  }
+  if (VClass* k = FindBootClassImpl(state, loader, descriptor)) return k;
+  if (state != nullptr && state->HasPendingException()) return nullptr;
+  std::string desc(descriptor);
+#if defined(__ANDROID__) && defined(NESTVM_CLASSLOAD_DIAG)
+  FindClassTimer find_timer(desc.c_str());
+#endif
   // 顺序：boot -> Java loadClass 回落 -> app dex（调用方指定次序）。
   // 回落失败（ClassNotFoundException 等）不终止查找：清掉挂起异常后继续查
   // app dex —— guest 自己的类只存在于 app 的 6 个 dex 里，若在回落处直接返回
   // 失败，com.* / androidx.* 将永远解析不到。
+  const bool jdbg = desc == "Lcom/facebook/react/modules/core/JSTimers;";
   if (loader != nullptr) {
     // 4a. Java loadClass 回落（docs 12 章 22.1）
     VClass* k4a = FindClassViaJavaLoadClass(state, loader, desc);
+    if (jdbg) __android_log_print(ANDROID_LOG_INFO, "NestVmJDbg", "4a k=%p pend=%d last=%s", (void*)k4a, state ? (int)state->HasPendingException() : -1, last_error_.c_str());
     if (k4a) return k4a;
     // Java loadClass 是回退探测而非最终结论：其抛出的 CNFE 必须清理后再走
     // app dex 链。state 为空（ResolveType/ResolveMethod 等解析路径）时
@@ -599,6 +621,7 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
     // 成功解析的类调用整体判为异常（DefaultTrackSelector$SpatializerWrapperV32）。
     VMState* eff_state = state != nullptr ? state : CurrentSessionState();
     if (eff_state != nullptr && eff_state->HasPendingException()) eff_state->ClearException();
+    if (jdbg) __android_log_print(ANDROID_LOG_INFO, "NestVmJDbg", "cleared? pend=%d", state ? (int)state->HasPendingException() : -1);
   }
   // 4b. app loader 链：最后一级。loader 可以是应用安装的子 ClassLoader
   // （如动态模块 ClassLoader，自身无 dex、parent 指向原 app loader）；此时
@@ -608,7 +631,11 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   classpath::LoaderState* app_state =
       loader == nullptr ? loaders_.default_app() : loaders_.Lookup(loader);
   if (app_state != nullptr) {
-    if (VClass* k = FindClassInLoaderChain(app_state, desc)) return k;
+    if (VClass* k = FindClassInLoaderChain(app_state, desc)) {
+      if (jdbg) __android_log_print(ANDROID_LOG_INFO, "NestVmJDbg", "4b hit k=%p desc=%s", (void*)k, k->descriptor.c_str());
+      return k;
+    }
+    if (jdbg) __android_log_print(ANDROID_LOG_INFO, "NestVmJDbg", "4b miss pend=%d", state ? (int)state->HasPendingException() : -1);
     if (state != nullptr && state->HasPendingException()) return nullptr;
   }
   // 类供给的边界（Android 语义 + 体积折中）：
@@ -887,6 +914,10 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     vf.is_static = false;
     klass->instance_fields.push_back(std::move(vf));
   }
+  if (descriptor == "Landroid/content/Context;") {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDefineCtx",
+                        "DefineClassImpl Context static=%zu instance=%zu", cdata.static_fields.size(), cdata.instance_fields.size());
+  }
   DexCache* class_dex_cache = GetOrCreateDexCache(dex);
   auto load_method = [&](const dex::EncodedMethod& em, std::vector<VMethod>* out) {
     const dex::MethodId& mid = dex->GetMethodId(em.method_idx);
@@ -1038,7 +1069,16 @@ VClass* ClassLinker::ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* 
   classpath::LoaderState* st = loaders_.GetDexLoader(dex);
   VObject* loader = st != nullptr ? st->loader_object : nullptr;
   const std::string type_desc(dex->GetTypeDescriptor(type_idx));
+  const bool jdbg = type_desc == "Lcom/facebook/react/modules/core/JSTimers;";
+  if (jdbg) __android_log_print(ANDROID_LOG_INFO, "NestVmJDbg", "ResolveType enter dex=%p idx=%u loader=%p st=%p pend=%d", (void*)dex, type_idx, (void*)loader, (void*)st, state ? (int)state->HasPendingException() : -1);
   VClass* k = FindClassImpl(state, loader, type_desc);
+  if (jdbg) __android_log_print(ANDROID_LOG_INFO, "NestVmJDbg", "ResolveType out k=%p desc=%s pend=%d last=%s", (void*)k, k ? k->descriptor.c_str() : "-", state ? (int)state->HasPendingException() : -1, last_error_.c_str());
+  if (type_desc == "Lcom/netease/cloudmusic/reactnative/k0;") {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmK0Dbg",
+        "ResolveType k0 -> %p pending=%d last=%s loader=%p", (void*)k,
+        state ? (int)state->HasPendingException() : -1, last_error_.c_str(),
+        (void*)loader);
+  }
   if (k == nullptr) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmPm",
                         "ResolveTypeFail dex=%p desc=%s st=%p loader=%p default_has=%d boot_has=%d last=%s",
@@ -1444,6 +1484,31 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
     }
     if (!clinit_ok) {
       // <clinit> 异常：包装留给调用方（docs 03 章 12），这里记录 erroneous 语义
+#if defined(__ANDROID__)
+      {
+        ObjHeader* pe = state != nullptr ? static_cast<ObjHeader*>(state->pending_exception) : nullptr;
+        std::string pdesc = "(null)";
+        if (pe != nullptr && pe->klass != nullptr) pdesc = pe->klass->descriptor;
+        __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
+                            "clinit invoke failed %s hasExc=%d exc=%s",
+                            klass->descriptor.c_str(),
+                            state != nullptr && state->HasPendingException() ? 1 : 0,
+                            pdesc.c_str());
+        if (state != nullptr) {
+          int nfr = 0;
+          for (auto it = state->frame_stack.rbegin();
+               it != state->frame_stack.rend() && nfr < 12; ++it, ++nfr) {
+            const Frame* ff = *it;
+            if (ff == nullptr || ff->method == nullptr) continue;
+            const VMethod* fm = ff->method;
+            __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
+                                "  frame[%d] %s.%s pc=%u", nfr,
+                                fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
+                                fm->name.c_str(), ff->dex_pc);
+          }
+        }
+      }
+#endif
       FinishClinit(klass, ClassStatus::kResolved);
       return false;
     }

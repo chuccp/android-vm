@@ -21,6 +21,11 @@ public class LinkProperties {
         return null;
     }
 
+    /** AOSP API 21+：当前链接的 HTTP 代理（无代理返回 null）。 */
+    public android.net.ProxyInfo getHttpProxy() {
+        return null;
+    }
+
     public String getDomains() {
         return null;
     }

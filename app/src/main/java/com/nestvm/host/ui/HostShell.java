@@ -18,10 +18,14 @@ import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.nestvm.host.catalog.ApkEntry;
+import com.nestvm.host.catalog.AppShortcut;
+import com.nestvm.host.catalog.AppShortcutStore;
+import com.nestvm.host.settings.VmSettings;
 import com.nestvm.host.runtime.SurfaceHost;
 import com.nestvm.host.runtime.HostServiceSnapshot;
 
@@ -35,6 +39,8 @@ import java.util.List;
 final class HostShell {
     interface Delegate {
         void openApp(ApkEntry entry);
+
+        void openAppShortcut(ApkEntry entry, AppShortcut shortcut);
 
         boolean isAppBackgroundRunning(ApkEntry entry);
 
@@ -80,6 +86,7 @@ final class HostShell {
     final SurfaceHost surfaceHost;
     /** 边框可缩进控制条：Android 三键（返回/桌面/切换）+ 日志按钮。 */
     final FrameLayout guestControlDock;
+    final DebugOverlayView debugOverlay;
     final SettingsView settingsView;
     private TextView dockHandle;
     private LinearLayout dockPanel;
@@ -135,6 +142,8 @@ final class HostShell {
         guestFloatingLogText = floating.text;
         guestFloatingLogScroll = floating.scroll;
         guestControlDock = buildControlDock(delegate);
+        debugOverlay = new DebugOverlayView(activity);
+        debugOverlay.setDebugEnabled(VmSettings.isDebugModeEnabled(activity));
 
         runningView.setVisibility(View.GONE);
         root.addView(desktopView);
@@ -162,6 +171,11 @@ final class HostShell {
             }
 
             @Override
+            public void onDebugModeChanged(boolean enabled) {
+                debugOverlay.setDebugEnabled(enabled);
+            }
+
+            @Override
             public void onClosed() {
                 desktopView.setVisibility(View.VISIBLE);
                 guestControlDock.setVisibility(View.VISIBLE);
@@ -180,6 +194,13 @@ final class HostShell {
                 HostTheme.dp(activity, 24), HostTheme.dp(activity, 52));
         dockParams.gravity = Gravity.TOP | Gravity.START;
         root.addView(guestControlDock, dockParams);
+        FrameLayout.LayoutParams debugParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        debugParams.gravity = Gravity.TOP | Gravity.END;
+        debugParams.setMargins(0, HostTheme.dp(activity, 30),
+                HostTheme.dp(activity, 10), 0);
+        root.addView(debugOverlay, debugParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             HostServiceSnapshot.updateWindowInsets(insets);
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
@@ -222,9 +243,56 @@ final class HostShell {
 
     void openSettings() {
         desktopView.setVisibility(View.VISIBLE);
+        debugOverlay.setAppVisible(false);
         setFloatingLogExpanded(false);
         guestControlDock.setVisibility(View.GONE);
         settingsView.open();
+    }
+
+    void openAppInfo(ApkEntry app) {
+        desktopView.setVisibility(View.VISIBLE);
+        debugOverlay.setAppVisible(false);
+        setFloatingLogExpanded(false);
+        guestControlDock.setVisibility(View.GONE);
+        settingsView.openAppInfo(app);
+    }
+
+    /** 桌面图标长按菜单：应用自身快捷方式在前，随后是固定项。 */
+    private void showAppContextMenu(View anchor, ApkEntry app, Delegate delegate) {
+        PopupMenu menu = new PopupMenu(activity, anchor);
+        final java.util.List<AppShortcut> shortcuts = AppShortcutStore.load(activity, app);
+        int shortcutIdBase = 1000;
+        for (int i = 0; i < shortcuts.size(); i++) {
+            AppShortcut shortcut = shortcuts.get(i);
+            menu.getMenu().add(1, shortcutIdBase + i, i, shortcut.label);
+        }
+        menu.getMenu().add(0, 1, 100, "打开");
+        menu.getMenu().add(0, 2, 101, "查看应用信息");
+        menu.getMenu().add(0, 3, 102, "卸载");
+        menu.setOnMenuItemClickListener(item -> {
+            int id = item.getItemId();
+            if (id >= shortcutIdBase) {
+                int index = id - shortcutIdBase;
+                if (index < shortcuts.size()) {
+                    delegate.openAppShortcut(app, shortcuts.get(index));
+                    return true;
+                }
+            }
+            switch (id) {
+                case 1:
+                    delegate.openApp(app);
+                    return true;
+                case 2:
+                    openAppInfo(app);
+                    return true;
+                case 3:
+                    delegate.removeApp(app);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        menu.show();
     }
 
     void closeSettings() {
@@ -237,6 +305,15 @@ final class HostShell {
 
     boolean handleSettingsPermissionResult(int requestCode) {
         return settingsView.onRequestPermissionsResult(requestCode);
+    }
+
+    /** guest 应用是否处于前台显示：调试浮窗仅在打开应用时显示。 */
+    void setGuestVisible(boolean visible) {
+        if (debugOverlay != null) debugOverlay.setAppVisible(visible);
+    }
+
+    void release() {
+        if (debugOverlay != null) debugOverlay.release();
     }
 
     boolean isFloatingLogExpanded() {
@@ -390,9 +467,9 @@ final class HostShell {
                 ? Math.max(edgeInset, availW - width - edgeInset) : edgeInset;
         lp.setMargins(x, controlDockPosY, 0, 0);
         guestControlDock.setLayoutParams(lp);
-        guestControlDock.setBackground(HostTheme.card(activity,
+        guestControlDock.setBackground(HostTheme.glowCard(activity,
                 controlDockExpanded ? 0xFBFFFFFF : 0xF4FFFFFF,
-                controlDockExpanded ? 22 : 14, 0xFFDCE6F3, 1f));
+                controlDockExpanded ? 22 : 14, 0xFFB9D1F5, 0xFF3B82F6));
         guestControlDock.setElevation(HostTheme.dp(activity,
                 controlDockExpanded ? 8 : 5));
         if (dockHandle != null) dockHandle.setVisibility(controlDockExpanded ? View.GONE : View.VISIBLE);
@@ -462,10 +539,10 @@ final class HostShell {
         });
         grid.setOnItemLongClickListener((parent, view, position, id) -> {
             if (position < apps.size()) {
-                delegate.removeApp(apps.get(position));
+                showAppContextMenu(view, apps.get(position), delegate);
                 return true;
             }
-            return false;
+            return true;
         });
         column.addView(grid, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
