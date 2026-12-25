@@ -116,6 +116,7 @@ final class ActivitySessionGateway implements SessionGateway {
 
     @Override
     public boolean showIme() {
+        if (activity.surfaceHost != null && activity.surfaceHost.showIme()) return true;
         View target = guestInputView();
         InputMethodManager manager = activity.getSystemService(InputMethodManager.class);
         return target != null && manager != null &&
@@ -124,6 +125,7 @@ final class ActivitySessionGateway implements SessionGateway {
 
     @Override
     public boolean hideIme() {
+        if (activity.surfaceHost != null && activity.surfaceHost.hideIme()) return true;
         View target = guestInputView();
         InputMethodManager manager = activity.getSystemService(InputMethodManager.class);
         return target != null && manager != null &&

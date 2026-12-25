@@ -189,6 +189,34 @@ public class TelephonyManager {
      * 通话状态变化）；{@code listener == null} 或 {@code events == LISTEN_NONE}
      * 按 AOSP 注销。
      */
+    private TelephonyCallback activeTelephonyCallback;
+
+    public void registerTelephonyCallback(java.util.concurrent.Executor executor,
+                                          TelephonyCallback callback) {
+        if (callback == null) {
+            throw new NullPointerException("callback must not be null");
+        }
+        this.activeTelephonyCallback = callback;
+        if (callback instanceof TelephonyCallback.CallStateListener && executor != null) {
+            final TelephonyCallback.CallStateListener listener =
+                    (TelephonyCallback.CallStateListener) callback;
+            try {
+                executor.execute(new Runnable() {
+                    @Override public void run() {
+                        listener.onCallStateChanged(CALL_STATE_IDLE);
+                    }
+                });
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    public void unregisterTelephonyCallback(TelephonyCallback callback) {
+        if (callback != null && this.activeTelephonyCallback == callback) {
+            this.activeTelephonyCallback = null;
+        }
+    }
+
     public void listen(PhoneStateListener listener, int events) {
         if (listener == null || events == PhoneStateListener.LISTEN_NONE) {
             sListener = null;

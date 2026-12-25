@@ -867,6 +867,18 @@ public class TextView extends View {
         return mEllipsize;
     }
 
+    /** AOSP TextView marquee 重复次数；-1 表示无限循环。 */
+    private int mMarqueeRepeatLimit = -1;
+
+    public void setMarqueeRepeatLimit(int marqueeLimit) {
+        mMarqueeRepeatLimit = marqueeLimit;
+        invalidate();
+    }
+
+    public int getMarqueeRepeatLimit() {
+        return mMarqueeRepeatLimit;
+    }
+
     public void setLineSpacing(float add, float mult) {
         if (mSpacingAdd != add || mSpacingMult != mult) {
             mSpacingAdd = add;

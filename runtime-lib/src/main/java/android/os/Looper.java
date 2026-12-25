@@ -41,6 +41,10 @@ public final class Looper {
     }
 
     public static void loop() {
+        // 宿主消息泵（PumpQueuesRealtime*）驱动派发期间，本线程再次进入
+        // Looper.loop() 时直接返回：外层泵就是本线程的消息循环，避免占用泵后
+        // 永不返回（应用常把主循环包进 Runnable 做崩溃护栏）。
+        if (VmLooper.isPumping()) return;
         Looper looper = myLooper();
         if (looper == null) {
             throw new RuntimeException(

@@ -165,6 +165,7 @@ public class AudioTrack implements android.media.AudioRouting {
     public int getPlaybackHeadPosition() { return (int) (consumedFramesNow() & 0x7fffffffL); }
     public int getUnderrunCount() { return 0; }
     public int getPerformanceMode() { return PERFORMANCE_MODE_NONE; }
+    public int getLatency() { return 0; }
     public static int getNativeOutputSampleRate(int streamType) { return 48000; }
     public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
         int sr = sampleRateInHz > 0 ? sampleRateInHz : 44100;

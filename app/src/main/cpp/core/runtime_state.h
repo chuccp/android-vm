@@ -49,6 +49,20 @@ struct GuestServiceBinding {
   VObject* intent = nullptr;
 };
 
+// AOSP startService/bindService 不在此调用栈内同步执行 Service.onCreate：
+// 服务生命周期必须作为主 Looper 上的后续消息派发，保证 Application.onCreate
+// 返回前启动任务（如 ServiceFacade 注册）已完成。操作在调用瞬间排队，
+// 真正执行时才创建实例并触发生命周期回调。
+struct DeferredServiceOp {
+  bool bind = false;
+  std::string descriptor;
+  VObject* context = nullptr;
+  VObject* intent = nullptr;
+  VObject* connection = nullptr;
+  VObject* component_name = nullptr;
+  int32_t start_id = 0;
+};
+
 struct GuestServiceRecord {
   VObject* instance = nullptr;
   int32_t next_start_id = 1;
@@ -72,6 +86,8 @@ struct GuestServiceRecord {
 
 struct GuestServiceState {
   std::map<std::string, GuestServiceRecord> service_records;
+  std::map<int64_t, DeferredServiceOp> deferred_service_ops;
+  int64_t next_deferred_service_op = 1;
   std::vector<ObjHeader*> shutdown_hooks;
   std::string current_process_name;
   VObject* initial_application = nullptr;
@@ -129,6 +145,14 @@ struct DrawableStateApplied {
   uint8_t mask = 0;
 };
 
+struct ViewSnapshotAux {
+  int32_t bg_resource = 0;
+  int32_t bg_tint = 0;
+  int32_t next_focus[4] = {0, 0, 0, 0};
+  float scale_x = 1.0f;
+  float scale_y = 1.0f;
+};
+
 struct GuestViewState {
   // object_id -> (view identity, generation) used by the UI snapshot walker.
   std::unordered_map<uint32_t, std::pair<VObject*, uint32_t>> object_generations;
@@ -150,17 +174,15 @@ struct GuestViewState {
   std::unordered_map<VObject*, int> view_activated;
   std::unordered_map<VObject*, float> view_rotation;
   std::unordered_map<VObject*, ObjHeader*> view_content_description;
-  std::unordered_map<VObject*, int32_t> view_background_resource;
+  // 快照热路径辅助状态合并表：背景资源/tint、nextFocus 四向、scale 单次
+  // 哈希查找取齐（原先每节点 5 次独立 unordered_map 查找）。
+  std::unordered_map<VObject*, ViewSnapshotAux> view_aux;
   std::unordered_map<VObject*, ObjHeader*> view_background_drawable;
-  std::unordered_map<VObject*, int32_t> view_background_tint;
   std::unordered_map<VObject*, int32_t> view_text_style;
   std::unordered_map<VObject*, std::string> view_font_family;
   std::unordered_map<VObject*, bool> view_focusable;
   std::unordered_map<VObject*, bool> view_focused;
-  std::unordered_map<VObject*, std::array<int32_t, 4>> view_next_focus;
   std::unordered_map<VObject*, ObjHeader*> view_focus_listener;
-  std::unordered_map<VObject*, float> view_scale_x;
-  std::unordered_map<VObject*, float> view_scale_y;
   std::unordered_map<VObject*, float> view_elevation;
   std::unordered_map<VObject*, float> view_translation_z;
   std::unordered_map<VObject*, bool> view_include_font_padding;

@@ -71,6 +71,8 @@ const char* AttrNameById(uint32_t id) {
     case 0x010103b4: return "paddingRight";
     case 0x010100d9: return "paddingBottom";
     case 0x010100dc: return "visibility";
+    case 0x010100ea: return "clipChildren";
+    case 0x010100eb: return "clipToPadding";
     case 0x010100af: return "gravity";
     case 0x010100c4: return "orientation";
     case 0x010100f2: return "layout";
@@ -2309,6 +2311,28 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         } else if (name == "orientation") {
           int32_t orent = ResolveIntValue(ctx, attr, 1);
           SetIntFieldByName(view, "mOrientation", orent);
+        } else if (name == "clipChildren" || name == "clipToPadding") {
+          // AOSP ViewGroup 构造器读取 android:clipChildren / clipToPadding，
+          // 默认均为 true；关闭后子项可越出父边界绘制（如播放器时间文字、
+          // 负偏移底部导航标签）。同步维护 C++ 快照状态与 guest mGroupFlags。
+          int32_t cv = ResolveIntValue(ctx, attr, -1);
+          if (cv < 0 && !attr.value.empty()) cv = (attr.value == "true") ? 1 : 0;
+          const bool clip = cv != 0;
+          if (name == "clipChildren") {
+            SetViewClipChildren(ctx.state, view, clip);
+            if (FindFieldInChain(view->klass, "mGroupFlags") != nullptr) {
+              int32_t gf = IntFieldByName(view, "mGroupFlags");
+              gf = clip ? (gf | 0x1) : (gf & ~0x1);
+              SetIntFieldByName(view, "mGroupFlags", gf);
+            }
+          } else {
+            SetViewClipToPadding(ctx.state, view, clip);
+            if (FindFieldInChain(view->klass, "mGroupFlags") != nullptr) {
+              int32_t gf = IntFieldByName(view, "mGroupFlags");
+              gf = clip ? (gf | 0x2) : (gf & ~0x2);
+              SetIntFieldByName(view, "mGroupFlags", gf);
+            }
+          }
         } else if (name == "fillViewport") {
           // AOSP ScrollView 构造器解析 android:fillViewport：内容不足视口时
           // 把子项高度拉伸到视口高度（weight / 底部对齐区域据此分配整屏空间）。

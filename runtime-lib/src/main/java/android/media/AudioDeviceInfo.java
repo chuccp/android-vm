@@ -54,6 +54,10 @@ public class AudioDeviceInfo {
         return mType;
     }
 
+    public String getAddress() {
+        return "";
+    }
+
     public int[] getChannelCounts() {
         return new int[] {2};
     }

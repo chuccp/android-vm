@@ -67,13 +67,16 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
       {"Landroid/os/VmLooper;", "uptimeMillis", {}, "J", VmLooperUptimeMillis},
       {"Landroid/os/VmLooper;", "noteIdleRun", {}, "V", VmLooperNoteIdleRun},
       {"Landroid/os/VmLooper;", "wake", {}, "V", VmLooperWake},
+      {"Landroid/os/VmLooper;", "isPumping", {}, "Z", VmLooperIsPumping},
       {"Landroid/os/VmClock;", "uptimeMillis", {}, "J", SCUptimeMillis},
       {"Landroid/os/VmClock;", "elapsedRealtime", {}, "J", SCElapsedRealtime},
       {"Landroid/os/VmClock;", "elapsedRealtimeNanos", {}, "J",
        SCElapsedRealtimeNanos},
       {"Landroid/os/VmClock;", "sleep", {"J"}, "V", SCSleep},
       {"Landroid/webkit/VmWebViewBridge;", "dispatchJsResult",
-       {"I", "I", "Ljava/lang/String;"}, "V", WebViewDispatchJsResult}
+       {"I", "I", "Ljava/lang/String;"}, "V", WebViewDispatchJsResult},
+      {"Landroid/os/VmServiceScheduler;", "dispatch", {"J"}, "V",
+       VmServiceSchedulerDispatch}
   };
   auto bind = [&](VMethod& m) {
     if (m.code != nullptr || m.native_fn != nullptr || m.jni_native_fn != nullptr) return;

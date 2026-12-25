@@ -33,17 +33,17 @@ void NotifyViewFocus(VMState &state, VObject *view, bool focused) {
               {"Landroid/view/View;", "Z"}, "V", args, 2, nullptr);
 }
 
+ViewSnapshotAux& AuxOf(VMState &state, VObject *view) {
+  return state.guest.view.view_aux[view];
+}
+
 } // namespace
 
 void SetViewBackgroundResource(VMState &state, VObject *view,
                                int32_t resource_id) {
   if (view == nullptr)
     return;
-  if (resource_id == 0) {
-    state.guest.view.view_background_resource.erase(view);
-    return;
-  }
-  state.guest.view.view_background_resource[view] = resource_id;
+  AuxOf(state, view).bg_resource = resource_id;
 }
 
 // TextView 当前自定义字体文件（Typeface.mFontFile，createFromAsset/File
@@ -70,9 +70,8 @@ std::string GetViewCustomFontFile(VMState &state, VObject *view) {
 }
 
 int32_t GetViewBackgroundResource(VMState &state, VObject *view) {
-  auto found = state.guest.view.view_background_resource.find(view);
-  return found == state.guest.view.view_background_resource.end() ? 0
-                                                             : found->second;
+  auto found = state.guest.view.view_aux.find(view);
+  return found == state.guest.view.view_aux.end() ? 0 : found->second.bg_resource;
 }
 
 void SetViewBackgroundDrawable(VMState &state, VObject *view,
@@ -169,12 +168,12 @@ void RefreshViewDrawableState(VMState &state, VObject *view) {
 void SetViewBackgroundTint(VMState &state, VObject *view, int32_t color) {
   if (view == nullptr || color == 0)
     return;
-  state.guest.view.view_background_tint[view] = color;
+  AuxOf(state, view).bg_tint = color;
 }
 
 int32_t GetViewBackgroundTint(VMState &state, VObject *view) {
-  auto found = state.guest.view.view_background_tint.find(view);
-  return found == state.guest.view.view_background_tint.end() ? 0 : found->second;
+  auto found = state.guest.view.view_aux.find(view);
+  return found == state.guest.view.view_aux.end() ? 0 : found->second.bg_tint;
 }
 
 void SetViewTextStyle(VMState &state, VObject *view, int32_t style) {
@@ -210,25 +209,25 @@ void SetViewNextFocusId(VMState &state, VObject *view, int direction,
                         int32_t id) {
   if (view == nullptr || direction < 0 || direction > 3)
     return;
-  state.guest.view.view_next_focus[view][static_cast<size_t>(direction)] = id;
+  AuxOf(state, view).next_focus[direction] = id;
 }
 
 int32_t GetViewNextFocusId(VMState &state, VObject *view, int direction) {
   if (view == nullptr || direction < 0 || direction > 3)
     return 0;
-  auto found = state.guest.view.view_next_focus.find(view);
-  return found == state.guest.view.view_next_focus.end()
+  auto found = state.guest.view.view_aux.find(view);
+  return found == state.guest.view.view_aux.end()
              ? 0
-             : found->second[static_cast<size_t>(direction)];
+             : found->second.next_focus[direction];
 }
 
 void GetViewNextFocusIds(VMState &state, VObject *view, int32_t out_ids[4]) {
   out_ids[0] = out_ids[1] = out_ids[2] = out_ids[3] = 0;
   if (view == nullptr) return;
-  auto found = state.guest.view.view_next_focus.find(view);
-  if (found == state.guest.view.view_next_focus.end()) return;
+  auto found = state.guest.view.view_aux.find(view);
+  if (found == state.guest.view.view_aux.end()) return;
   for (int i = 0; i < 4; ++i)
-    out_ids[i] = found->second[static_cast<size_t>(i)];
+    out_ids[i] = found->second.next_focus[i];
 }
 
 bool IsViewFocusable(VMState &state, VObject *view) {
@@ -332,28 +331,29 @@ void ClearViewFocus(VMState &state) {
 void SetViewScale(VMState &state, VObject *view, float x, float y) {
   if (view == nullptr)
     return;
-  state.guest.view.view_scale_x[view] = x;
-  state.guest.view.view_scale_y[view] = y;
+  ViewSnapshotAux &aux = AuxOf(state, view);
+  aux.scale_x = x;
+  aux.scale_y = y;
 }
 
 void SetViewScaleX(VMState &state, VObject *view, float x) {
   if (view != nullptr)
-    state.guest.view.view_scale_x[view] = x;
+    AuxOf(state, view).scale_x = x;
 }
 
 void SetViewScaleY(VMState &state, VObject *view, float y) {
   if (view != nullptr)
-    state.guest.view.view_scale_y[view] = y;
+    AuxOf(state, view).scale_y = y;
 }
 
 float GetViewScaleX(VMState &state, VObject *view) {
-  auto found = state.guest.view.view_scale_x.find(view);
-  return found == state.guest.view.view_scale_x.end() ? 1.0f : found->second;
+  auto found = state.guest.view.view_aux.find(view);
+  return found == state.guest.view.view_aux.end() ? 1.0f : found->second.scale_x;
 }
 
 float GetViewScaleY(VMState &state, VObject *view) {
-  auto found = state.guest.view.view_scale_y.find(view);
-  return found == state.guest.view.view_scale_y.end() ? 1.0f : found->second;
+  auto found = state.guest.view.view_aux.find(view);
+  return found == state.guest.view.view_aux.end() ? 1.0f : found->second.scale_y;
 }
 
 void SetViewRotation(VMState &state, VObject *view, float degrees) {

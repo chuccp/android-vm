@@ -33,6 +33,18 @@ public enum TimeUnit {
         return duration * nanos / SECONDS.nanos;
     }
 
+    public long toMinutes(long duration) {
+        return duration * nanos / MINUTES.nanos;
+    }
+
+    public long toHours(long duration) {
+        return duration * nanos / HOURS.nanos;
+    }
+
+    public long toDays(long duration) {
+        return duration * nanos / DAYS.nanos;
+    }
+
     public long convert(long sourceDuration, TimeUnit sourceUnit) {
         if (this == sourceUnit) {
             return sourceDuration;

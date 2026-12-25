@@ -2089,6 +2089,8 @@ void RegisterBuiltins(ClassLinker* linker) {
                          stat, DexLoadClass);
       AddIntrinsicMethod(dex_file, "getClassNameList", {"J"}, "[Ljava/lang/String;", stat,
                          DexGetClassNameList);
+      AddIntrinsicMethod(dex_file, "getClassNameList", {"Ljava/lang/Object;"},
+                         "[Ljava/lang/String;", stat, DexGetClassNameListObject);
       AddIntrinsicMethod(dex_file, "closeDexFile", {"J"}, "Z", stat, DexCloseDexFile);
       AddIntrinsicMethod(dex_file, "openDexFile", {"Ljava/lang/String;"}, "J", stat,
                          DexOpenDexFile);

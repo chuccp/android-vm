@@ -168,7 +168,9 @@ public abstract class Drawable {
         return false;
     }
 
-    public abstract ConstantState getConstantState();
+    public ConstantState getConstantState() {
+        return null;
+    }
 
     public Drawable mutate() {
         return this;

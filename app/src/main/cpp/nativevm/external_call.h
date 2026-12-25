@@ -119,6 +119,7 @@ struct NativeRuntime::GuestFileState {
   bool owned = true;
   bool virtual_file = false;
   bool error = false;
+  bool eof = false;
   size_t offset = 0;
   std::string bytes;
 };

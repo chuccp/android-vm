@@ -194,6 +194,15 @@ public class Path {
         arcTo(oval, startAngle, sweepAngle, false);
     }
 
+    public void addArc(RectF oval, float startAngle, float sweepAngle) {
+        arcTo(oval, startAngle, sweepAngle, true);
+    }
+
+    public void addArc(float left, float top, float right, float bottom,
+                       float startAngle, float sweepAngle) {
+        addArc(new RectF(left, top, right, bottom), startAngle, sweepAngle);
+    }
+
     public void arcTo(RectF oval, float startAngle, float sweepAngle, boolean forceMoveTo) {
         if (oval == null || sweepAngle == 0f) return;
         float cx = oval.centerX();

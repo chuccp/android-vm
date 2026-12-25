@@ -4568,6 +4568,20 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           }
           std::string status =
               nestvm::bridge::DispatchGuestTouchEvent(&s, touch_target, touch);
+          if ((touch.action & 0xff) == 0 && status.find("unhandled") != std::string::npos) {
+            std::string wb;
+            for (const auto& w : nestvm::framework::WindowManagerFor(s).Snapshot()) {
+              if (!wb.empty()) wb += ",";
+              wb += std::to_string(w.window_id) + ":" + std::to_string((int)w.window_type)
+                  + ":v" + std::to_string((int)w.visibility)
+                  + ":f" + std::to_string((int)w.focus);
+            }
+            __android_log_print(ANDROID_LOG_INFO, "NestVmTouchRoot",
+                "target=%s windows=[%s]",
+                touch_target != nullptr && touch_target->klass != nullptr
+                    ? touch_target->klass->descriptor.c_str() : "null",
+                wb.c_str());
+          }
             {
               const long long ev_ms =
                   (long long)std::chrono::duration_cast<std::chrono::milliseconds>(

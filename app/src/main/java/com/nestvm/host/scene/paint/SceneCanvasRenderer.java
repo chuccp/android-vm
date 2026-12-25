@@ -82,6 +82,45 @@ public final class SceneCanvasRenderer {
     private static final java.util.HashMap<String, android.graphics.Typeface>
             CUSTOM_TYPEFACES = new java.util.HashMap<>();
     private ApkDrawableLoader drawableLoader;
+    private final float[] ancestorScratch = new float[6];
+    private final float[] matrixScratch = new float[9];
+    private final Matrix concatMatrix = new Matrix();
+
+    /**
+     * 应用节点绘制变换：祖先 rotation/scale（各绕自身中心）→ 节点绝对原点 →
+     * 节点自身 rotation/scale（绕 view 中心，对齐 AOSP 默认 pivot）→ 越界拉伸。
+     */
+    private void applyNodeCanvasTransform(Canvas canvas, SceneNode node,
+                                          int width, int height, float stretchX, float stretchY) {
+        if (geometry.ancestorTransform(node, ancestorScratch)) {
+            matrixScratch[0] = ancestorScratch[0];
+            matrixScratch[1] = ancestorScratch[1];
+            matrixScratch[2] = ancestorScratch[2];
+            matrixScratch[3] = ancestorScratch[3];
+            matrixScratch[4] = ancestorScratch[4];
+            matrixScratch[5] = ancestorScratch[5];
+            matrixScratch[6] = 0f;
+            matrixScratch[7] = 0f;
+            matrixScratch[8] = 1f;
+            concatMatrix.setValues(matrixScratch);
+            canvas.concat(concatMatrix);
+        }
+        canvas.translate(geometry.originX(node), geometry.originY(node));
+        float scaleX = geometry.scaleX(node);
+        float scaleY = geometry.scaleY(node);
+        float rotation = geometry.rotationDegrees(node);
+        if (rotation != 0f || scaleX != 1f || scaleY != 1f) {
+            float cx = width * 0.5f;
+            float cy = height * 0.5f;
+            canvas.translate(cx, cy);
+            if (rotation != 0f) canvas.rotate(rotation);
+            if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+            canvas.translate(-cx, -cy);
+        }
+        if (stretchX != 1f || stretchY != 1f) {
+            canvas.scale(stretchX, stretchY);
+        }
+    }
 
     SceneCanvasRenderer(android.content.Context context, SceneStore store,
                         SceneGeometry geometry, SceneDiagnostics diagnostics) {
@@ -160,14 +199,8 @@ public final class SceneCanvasRenderer {
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float origin0 = geometry.originX(node);
-        float origin1 = geometry.originY(node);
-        canvas.translate(origin0, origin1);
-        float scaleX = geometry.scaleX(node) * geometry.stretchScaleX(node);
-        float scaleY = geometry.scaleY(node) * geometry.stretchScaleY(node);
-        float rotation = geometry.rotationDegrees(node);
-        if (rotation != 0f) canvas.rotate(rotation);
-        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        applyNodeCanvasTransform(canvas, node, width, height,
+                geometry.stretchScaleX(node), geometry.stretchScaleY(node));
         if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
             canvas.clipRect(0, 0, width, height);
         }
@@ -230,14 +263,7 @@ public final class SceneCanvasRenderer {
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float origin0 = geometry.originX(node);
-        float origin1 = geometry.originY(node);
-        canvas.translate(origin0, origin1);
-        float scaleX = geometry.scaleX(node);
-        float scaleY = geometry.scaleY(node);
-        float rotation = geometry.rotationDegrees(node);
-        if (rotation != 0f) canvas.rotate(rotation);
-        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        applyNodeCanvasTransform(canvas, node, width, height, 1f, 1f);
         if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
             canvas.clipRect(0, 0, width, height);
         }
@@ -264,14 +290,7 @@ public final class SceneCanvasRenderer {
         Drawable stream = foregroundDrawable(node);
         if (spec == null && stream == null) return;
         int save = canvas.save();
-        float origin0 = geometry.originX(node);
-        float origin1 = geometry.originY(node);
-        canvas.translate(origin0, origin1);
-        float scaleX = geometry.scaleX(node);
-        float scaleY = geometry.scaleY(node);
-        float rotation = geometry.rotationDegrees(node);
-        if (rotation != 0f) canvas.rotate(rotation);
-        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        applyNodeCanvasTransform(canvas, node, width, height, 1f, 1f);
         if ((node.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
             canvas.clipRect(0, 0, width, height);
         }
@@ -351,14 +370,8 @@ public final class SceneCanvasRenderer {
         int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return;
         int save = canvas.save();
-        float origin0 = geometry.originX(node);
-        float origin1 = geometry.originY(node);
-        canvas.translate(origin0, origin1);
-        float scaleX = geometry.scaleX(node) * geometry.stretchScaleX(node);
-        float scaleY = geometry.scaleY(node) * geometry.stretchScaleY(node);
-        float rotation = geometry.rotationDegrees(node);
-        if (rotation != 0f) canvas.rotate(rotation);
-        if (scaleX != 1f || scaleY != 1f) canvas.scale(scaleX, scaleY);
+        applyNodeCanvasTransform(canvas, node, width, height,
+                geometry.stretchScaleX(node), geometry.stretchScaleY(node));
         drawBackground(canvas, node, width, height);
         canvas.restoreToCount(save);
     }

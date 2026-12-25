@@ -3695,38 +3695,41 @@ bool ShapeAttrBoolInt(const std::string& apk, const apk::XmlResAttr& a, int32_t*
   return false;
 }
 
-// Resources.getDrawable 对 XML <shape> 的通用装载：按 AOSP GradientDrawable
-// 语义解析 solid/corners/stroke/gradient/size 等标签，产出 GradientDrawable。
-Value TryLoadShapeDrawable(VMState& state, const std::string& apk, uint32_t res_id) {
-  Value r{};
-  const ResourceSeam* seam = GetResourceSeam();
-  if (seam == nullptr || seam->open_resource_file == nullptr ||
-      seam->parse_xml_events == nullptr)
-    return r;
-  std::string entry;
-  std::string err;
-  std::vector<uint8_t> bytes;
-  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return r;
-  std::vector<apk::XmlResEvent> events;
-  if (!seam->parse_xml_events(bytes, &events, &err)) return r;
-  bool is_shape = false;
-  size_t root_attr_count = 0;
-  float root_w = 0, root_h = 0;
-  for (const auto& e : events) {
-    if (e.type == apk::XmlResEvent::kStartTag) {
-      is_shape = e.name == "shape";
-      root_attr_count = e.attrs.size();
-      for (const auto& a : e.attrs) {
-        if (std::strcmp(ShapeAttrName(a), "width") == 0) {
-          if (!ShapeAttrDim(apk, a, &root_w)) root_w = 0;
-        } else if (std::strcmp(ShapeAttrName(a), "height") == 0) {
-          if (!ShapeAttrDim(apk, a, &root_h)) root_h = 0;
-        }
-      }
-      break;
+// 查找 XML 开始标签对应的闭合标签下标（end 为闭标签本身；缺失时返回 events.size）。
+size_t XmlElementEndIndex(const std::vector<apk::XmlResEvent>& events, size_t start) {
+  int depth = 0;
+  for (size_t i = start; i < events.size(); ++i) {
+    if (events[i].type == apk::XmlResEvent::kStartTag) {
+      depth++;
+    } else if (events[i].type == apk::XmlResEvent::kEndTag) {
+      depth--;
+      if (depth <= 0) return i;
     }
   }
-  if (!is_shape) return r;
+  return events.size();
+}
+
+// 从 XML 事件切片 [root_idx, end_idx) 构建 <shape> -> GradientDrawable。
+// register_res_id != 0 时登记资源 id（供宿主按真实资源表装载/快照投影），
+// layer-list 内嵌 shape 传 0 避免子层误用父资源身份。
+Value BuildShapeDrawableFromEvents(VMState& state, const std::string& apk,
+                                   const std::vector<apk::XmlResEvent>& events,
+                                   size_t root_idx, size_t end_idx,
+                                   uint32_t register_res_id) {
+  Value r{};
+  if (root_idx >= events.size() ||
+      events[root_idx].type != apk::XmlResEvent::kStartTag ||
+      events[root_idx].name != "shape") {
+    return r;
+  }
+  float root_w = 0, root_h = 0;
+  for (const auto& a : events[root_idx].attrs) {
+    if (std::strcmp(ShapeAttrName(a), "width") == 0) {
+      if (!ShapeAttrDim(apk, a, &root_w)) root_w = 0;
+    } else if (std::strcmp(ShapeAttrName(a), "height") == 0) {
+      if (!ShapeAttrDim(apk, a, &root_h)) root_h = 0;
+    }
+  }
 
   VClass* gd_cls = state.linker->FindClass("Landroid/graphics/drawable/GradientDrawable;");
   if (gd_cls == nullptr || !CheckClassDefinition(state, gd_cls) ||
@@ -3784,7 +3787,8 @@ Value TryLoadShapeDrawable(VMState& state, const std::string& apk, uint32_t res_
   int32_t start_color = 0, end_color = 0, center_color = 0;
   bool has_start = false, has_end = false, has_center = false;
 
-  for (const auto& e : events) {
+  for (size_t ei = root_idx; ei < end_idx && ei < events.size(); ++ei) {
+    const auto& e = events[ei];
     if (e.type != apk::XmlResEvent::kStartTag) continue;
     if (e.name == "shape") {
       for (const auto& a : e.attrs) {
@@ -3918,10 +3922,36 @@ Value TryLoadShapeDrawable(VMState& state, const std::string& apk, uint32_t res_
                         policy);
   }
   r.ref = reinterpret_cast<ObjHeader*>(gd);
-  RegisterGuestDrawableResource(state, gd, res_id, false);
-  (void)root_attr_count;
+  if (register_res_id != 0) {
+    RegisterGuestDrawableResource(state, gd, register_res_id, false);
+  }
   return r;
 }
+
+Value TryLoadShapeDrawable(VMState& state, const std::string& apk, uint32_t res_id) {
+  Value r{};
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr)
+    return r;
+  std::string entry;
+  std::string err;
+  std::vector<uint8_t> bytes;
+  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return r;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return r;
+  size_t root_idx = events.size();
+  for (size_t i = 0; i < events.size(); ++i) {
+    if (events[i].type == apk::XmlResEvent::kStartTag) {
+      root_idx = i;
+      break;
+    }
+  }
+  if (root_idx >= events.size() || events[root_idx].name != "shape") return r;
+  return BuildShapeDrawableFromEvents(state, apk, events, root_idx,
+                                      XmlElementEndIndex(events, root_idx), res_id);
+}
+
 // Resources.getDrawable 对 XML <vector> 的通用装载：读取 android:width/height
 // 换算像素并设置到 VectorDrawable 的固有尺寸；实际矢量绘制由桥接按 resId 交宿主。
 Value TryLoadVectorDrawableIntrinsic(VMState& state, const std::string& apk, uint32_t res_id) {
@@ -4165,6 +4195,288 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
   return true;
 }
 
+
+// ---- XML <layer-list> -> guest LayerDrawable（AOSP LayerDrawable.createFromXml 语义）----
+// 用于 ProgressBar/SeekBar 等系统控件的多图层 drawable（background/secondaryProgress/progress），
+// 让应用可按 layer id 读取/替换子层，避免把整份 XML 误当成 VectorDrawableCompat 强转失败。
+Value MakeColorDrawableForRes(VMState& state, uint32_t res_id, int32_t color,
+                              bool register_res) {
+  Value r{};
+  if (state.linker == nullptr) return r;
+  VClass* cd_cls = state.linker->FindClass("Landroid/graphics/drawable/ColorDrawable;");
+  if (cd_cls == nullptr || !CheckClassDefinition(state, cd_cls) ||
+      !state.linker->InitializeClass(cd_cls, &state)) {
+    state.ClearException();
+    return r;
+  }
+  VObject* cd = state.linker->AllocObject(cd_cls);
+  if (cd == nullptr) return r;
+  for (auto& m : cd_cls->direct_methods) {
+    if (m.name != "<init>" || m.param_types.size() != 1 || m.param_types[0] != "I") continue;
+    Value cargs[2] = {};
+    cargs[0].ref = cd;
+    cargs[1].i = color;
+    Value ret{};
+    if (InvokeMethod(state, &m, cargs, 2, &ret)) {
+      r.ref = reinterpret_cast<ObjHeader*>(cd);
+      if (register_res && res_id != 0) {
+        RegisterGuestDrawableResource(state, cd, res_id, false);
+      }
+    } else {
+      state.ClearException();
+    }
+    break;
+  }
+  return r;
+}
+
+Value BuildDrawableElement(VMState& state, VObject* res_self, const std::string& apk,
+                           const std::vector<apk::XmlResEvent>& events,
+                           size_t begin, size_t end, uint32_t res_id, int depth);
+
+Value LoadDrawableResource(VMState& state, VObject* res_self, const std::string& apk,
+                           uint32_t res_id, int depth);
+
+Value TryLoadLayerDrawable(VMState& state, VObject* res_self, const std::string& apk,
+                           uint32_t res_id, int depth);
+
+Value BuildLayerDrawableFromEvents(VMState& state, VObject* res_self, const std::string& apk,
+                                   const std::vector<apk::XmlResEvent>& events,
+                                   size_t begin, size_t end, uint32_t res_id, int depth) {
+  Value none{};
+  if (depth > 4 || begin >= events.size() || begin >= end ||
+      events[begin].type != apk::XmlResEvent::kStartTag ||
+      events[begin].name != "layer-list") {
+    return none;
+  }
+  if (state.linker == nullptr) return none;
+  std::vector<ObjHeader*> layers;
+  std::vector<int32_t> ids;
+  for (size_t i = begin + 1; i < end && i < events.size();) {
+    if (events[i].type != apk::XmlResEvent::kStartTag) {
+      ++i;
+      continue;
+    }
+    size_t child_end = XmlElementEndIndex(events, i);
+    if (events[i].name != "item") {
+      i = child_end < end ? child_end + 1 : end;
+      continue;
+    }
+    int32_t item_id = 0;
+    uint32_t drawable_res = 0;
+    bool has_drawable_attr = false;
+    int32_t drawable_color = 0;
+    bool has_drawable_color = false;
+    for (const auto& a : events[i].attrs) {
+      if (a.res_id == 0x010100d0u) {  // android:id
+        if (a.value_type == 0x01 || a.value_type == 0x07) {
+          item_id = static_cast<int32_t>(a.value_data);
+        }
+      } else if (a.res_id == 0x01010199u) {  // android:drawable
+        has_drawable_attr = true;
+        if (a.value_type == 0x01 || a.value_type == 0x07) {
+          drawable_res = a.value_data;
+        } else if (ShapeAttrColor(apk, a, &drawable_color)) {
+          has_drawable_color = true;
+        }
+      }
+    }
+    Value layer{};
+    if (has_drawable_attr) {
+      if (drawable_res != 0) {
+        layer = LoadDrawableResource(state, res_self, apk, drawable_res, depth + 1);
+      } else if (has_drawable_color) {
+        layer = MakeColorDrawableForRes(state, 0, drawable_color, false);
+      }
+    }
+    if (layer.ref == nullptr) {
+      // 内嵌 drawable 元素：<shape> / 嵌套 <layer-list> / <scale> 等包装标签。
+      for (size_t j = i + 1; j < child_end && j < events.size();) {
+        if (events[j].type != apk::XmlResEvent::kStartTag) {
+          ++j;
+          continue;
+        }
+        size_t gend = XmlElementEndIndex(events, j);
+        layer = BuildDrawableElement(state, res_self, apk, events, j,
+                                     gend < child_end ? gend + 1 : child_end, 0,
+                                     depth + 1);
+        if (layer.ref != nullptr) break;
+        j = gend < child_end ? gend + 1 : child_end;
+      }
+    }
+    layers.push_back(reinterpret_cast<ObjHeader*>(layer.ref));
+    ids.push_back(item_id);
+    i = child_end < end ? child_end + 1 : end;
+  }
+  if (layers.empty()) return none;
+
+  VClass* drawable_cls = state.linker->FindClass("Landroid/graphics/drawable/Drawable;");
+  VClass* drawable_arr_cls =
+      state.linker->FindClass("[Landroid/graphics/drawable/Drawable;");
+  if (drawable_cls == nullptr || drawable_arr_cls == nullptr) {
+    state.ClearException();
+    return none;
+  }
+  VArray* arr = state.linker->AllocArray(drawable_arr_cls, static_cast<int32_t>(layers.size()));
+  if (arr == nullptr) return none;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    arr->store_raw(static_cast<int32_t>(i),
+                   reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(layers[i])));
+  }
+  VClass* ld_cls = state.linker->FindClass("Landroid/graphics/drawable/LayerDrawable;");
+  if (ld_cls == nullptr || !CheckClassDefinition(state, ld_cls) ||
+      !state.linker->InitializeClass(ld_cls, &state)) {
+    state.ClearException();
+    return none;
+  }
+  VObject* ld = state.linker->AllocObject(ld_cls);
+  if (ld == nullptr) return none;
+  bool ctor_ok = false;
+  for (auto& m : ld_cls->direct_methods) {
+    if (m.name != "<init>" || m.param_types.size() != 1 ||
+        m.param_types[0] != "[Landroid/graphics/drawable/Drawable;") {
+      continue;
+    }
+    Value ca[3] = {};
+    ca[0].ref = ld;
+    ca[1].ref = reinterpret_cast<ObjHeader*>(arr);
+    Value ret{};
+    ctor_ok = InvokeMethod(state, &m, ca, 2, &ret);
+    if (!ctor_ok) state.ClearException();
+    break;
+  }
+  if (!ctor_ok) return none;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (ids[i] == 0) continue;
+    Value ia[2] = {};
+    ia[0].i = static_cast<int32_t>(i);
+    ia[1].i = ids[i];
+    VirtualCallPolicy policy;
+    policy.throw_on_null = false;
+    policy.missing_method = VirtualCallFailure::kReturnFalse;
+    InvokeVirtualByName(state, ld, "setId", {"I", "I"}, "V", ia, 2, nullptr, policy);
+  }
+  Value out{};
+  out.ref = reinterpret_cast<ObjHeader*>(ld);
+  if (res_id != 0) {
+    RegisterGuestDrawableResource(state, ld, res_id, false);
+  }
+  return out;
+}
+
+Value BuildDrawableElement(VMState& state, VObject* res_self, const std::string& apk,
+                           const std::vector<apk::XmlResEvent>& events,
+                           size_t begin, size_t end, uint32_t res_id, int depth) {
+  Value none{};
+  if (begin >= events.size() || events[begin].type != apk::XmlResEvent::kStartTag) {
+    return none;
+  }
+  const std::string& tag = events[begin].name;
+  if (tag == "shape") {
+    return BuildShapeDrawableFromEvents(state, apk, events, begin, end, res_id);
+  }
+  if (tag == "layer-list") {
+    return BuildLayerDrawableFromEvents(state, res_self, apk, events, begin, end, res_id,
+                                        depth);
+  }
+  if (tag == "color") {
+    int32_t color = 0;
+    for (const auto& a : events[begin].attrs) {
+      if (a.res_id == 0x010101a5u || std::strcmp(ShapeAttrName(a), "color") == 0) {
+        if (ShapeAttrColor(apk, a, &color)) {
+          return MakeColorDrawableForRes(state, res_id, color, res_id != 0);
+        }
+      }
+    }
+    return none;
+  }
+  if (tag == "vector") {
+    if (res_id != 0) return TryLoadVectorDrawableIntrinsic(state, apk, res_id);
+    return none;
+  }
+  // <scale>/<inset>/<rotate>/<clip>/<ripple>/<selector> 等包装层：取第一个内嵌
+  // drawable 子元素（例如 SeekBar layer 的 <scale><shape>，scaleWidth=100% 时
+  // 缩放恒等，直接保留内层 drawable 的形状/颜色状态）。
+  if (tag == "scale" || tag == "inset" || tag == "rotate" || tag == "clip" ||
+      tag == "ripple" || tag == "selector" || tag == "level-list" ||
+      tag == "transition" || tag == "animated-selector" || tag == "item") {
+    for (size_t j = begin + 1; j < end && j < events.size();) {
+      if (events[j].type != apk::XmlResEvent::kStartTag) {
+        ++j;
+        continue;
+      }
+      size_t gend = XmlElementEndIndex(events, j);
+      Value inner = BuildDrawableElement(state, res_self, apk, events, j,
+                                         gend < end ? gend + 1 : end, 0, depth + 1);
+      if (inner.ref != nullptr) return inner;
+      j = gend < end ? gend + 1 : end;
+    }
+  }
+  return none;
+}
+
+Value LoadDrawableResource(VMState& state, VObject* res_self, const std::string& apk,
+                           uint32_t res_id, int depth) {
+  Value none{};
+  if (res_id == 0 || depth > 5) return none;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->lookup_value == nullptr) return none;
+  uint8_t type = 0;
+  uint32_t data = 0;
+  std::string str;
+  std::string err;
+  if (!seam->lookup_value(apk, res_id, &type, &data, &str, &err)) return none;
+  const bool is_color = type == 0x1c || type == 0x1d || type == 0x1e || type == 0x1f ||
+                        type == 0x10 || type == 0x11;
+  if (is_color) {
+    return MakeColorDrawableForRes(state, res_id, static_cast<int32_t>(data), true);
+  }
+  const bool xml = type == 0x03 && str.size() >= 4 &&
+                   str.compare(str.size() - 4, 4, ".xml") == 0;
+  if (xml) {
+    Value shape = TryLoadShapeDrawable(state, apk, res_id);
+    if (shape.ref != nullptr) return shape;
+    Value layer = TryLoadLayerDrawable(state, res_self, apk, res_id, depth + 1);
+    if (layer.ref != nullptr) return layer;
+    Value vector = TryLoadVectorDrawableIntrinsic(state, apk, res_id);
+    if (vector.ref != nullptr) return vector;
+    return none;
+  }
+  if (type == 0x03 && res_self != nullptr) {
+    Value raster{};
+    if (CreateBitmapDrawableFromResource(state, res_self, apk, res_id, &raster)) {
+      return raster;
+    }
+  }
+  return none;
+}
+
+Value TryLoadLayerDrawable(VMState& state, VObject* res_self, const std::string& apk,
+                           uint32_t res_id, int depth) {
+  Value none{};
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr) {
+    return none;
+  }
+  std::string entry;
+  std::string err;
+  std::vector<uint8_t> bytes;
+  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return none;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return none;
+  size_t root_idx = events.size();
+  for (size_t i = 0; i < events.size(); ++i) {
+    if (events[i].type == apk::XmlResEvent::kStartTag) {
+      root_idx = i;
+      break;
+    }
+  }
+  if (root_idx >= events.size() || events[root_idx].name != "layer-list") return none;
+  return BuildLayerDrawableFromEvents(state, res_self, apk, events, root_idx,
+                                      XmlElementEndIndex(events, root_idx), res_id, depth);
+}
+
 Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
@@ -4209,6 +4521,9 @@ Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n,
     }
     Value shape = TryLoadShapeDrawable(state, apk, static_cast<uint32_t>(args[0].i));
     if (shape.ref != nullptr) return shape;
+    Value layer = TryLoadLayerDrawable(state, self, apk,
+                                       static_cast<uint32_t>(args[0].i), 0);
+    if (layer.ref != nullptr) return layer;
     Value vector = TryLoadVectorDrawableIntrinsic(state, apk, static_cast<uint32_t>(args[0].i));
     if (vector.ref != nullptr) return vector;
     for (const char* desc : {"Landroidx/vectordrawable/graphics/drawable/VectorDrawableCompat;",

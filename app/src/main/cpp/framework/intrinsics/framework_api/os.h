@@ -43,6 +43,7 @@ Value VmLooperUptimeMillis(VMState& state, VObject* self, const Value* args, siz
 Value VmLooperNoteIdleRun(VMState& state, VObject* self, const Value* args, size_t n,
                           bool* ok);
 Value VmLooperWake(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLooperIsPumping(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsMyPid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsGetPpid(VMState& state, VObject* self, const Value* args, size_t n,
                 bool* ok);

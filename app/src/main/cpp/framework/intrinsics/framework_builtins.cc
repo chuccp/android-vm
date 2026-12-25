@@ -1054,6 +1054,108 @@ void StopServiceRecord(VMState& state, const std::string& descriptor,
   DestroyServiceIfIdle(state, descriptor);
 }
 
+bool EnqueueDeferredServiceOp(VMState& state, runtime::DeferredServiceOp op) {
+  const int64_t op_id = state.guest.services.next_deferred_service_op++;
+  state.guest.services.deferred_service_ops.emplace(op_id, std::move(op));
+  Value id_arg{};
+  id_arg.l = op_id;
+  bool runnable_ok = true;
+  VObject* runnable = NewLibObject(state, "Landroid/os/VmServiceScheduler;", {"J"},
+                                   &id_arg, 1, &runnable_ok);
+  if (runnable == nullptr || !runnable_ok ||
+      !PostRunnableToMainLooper(state, runnable)) {
+    state.guest.services.deferred_service_ops.erase(op_id);
+    if (state.HasPendingException()) state.ClearException();
+    return false;
+  }
+  return true;
+}
+
+void DispatchStartServiceOp(VMState& state, const runtime::DeferredServiceOp& op) {
+  auto it = state.guest.services.service_records.find(op.descriptor);
+  if (it == state.guest.services.service_records.end()) return;
+  runtime::GuestServiceRecord& record = it->second;
+  if (!record.started) return;
+  VClass* klass = nullptr;
+  if (!ResolveServiceClass(state, op.descriptor, &klass)) {
+    record.started = false;
+    DropServiceRecord(state, op.descriptor);
+    return;
+  }
+  if (!EnsureServiceInstance(state, op.context, klass, record)) {
+    record.started = false;
+    DropServiceRecord(state, op.descriptor);
+    return;
+  }
+  record.last_start_id = op.start_id;
+  Value start_args[3];
+  start_args[0].ref = op.intent;
+  start_args[1].i = 0;
+  start_args[2].i = op.start_id;
+  Value start_result{};
+  if (!InvokeServiceLifecycle(state, record, "onStartCommand",
+                              {"Landroid/content/Intent;", "I", "I"}, "I", start_args, 3,
+                              &start_result)) {
+    record.started = false;
+    DropServiceRecord(state, op.descriptor);
+    return;
+  }
+  DestroyServiceIfIdle(state, op.descriptor);
+}
+
+void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op) {
+  auto it = state.guest.services.service_records.find(op.descriptor);
+  if (it == state.guest.services.service_records.end()) return;
+  runtime::GuestServiceRecord& record = it->second;
+  VObject* connection = op.connection;
+  if (connection == nullptr) return;
+  for (const runtime::GuestServiceBinding& binding : record.bindings) {
+    if (binding.connection == connection) return;
+  }
+  VClass* klass = nullptr;
+  if (!ResolveServiceClass(state, op.descriptor, &klass)) {
+    DestroyServiceIfIdle(state, op.descriptor);
+    return;
+  }
+  if (!EnsureServiceInstance(state, op.context, klass, record)) {
+    DestroyServiceIfIdle(state, op.descriptor);
+    return;
+  }
+  const bool rebind = record.rebind_pending && record.last_binder != nullptr;
+  if (rebind) record.rebind_pending = false;
+  Value intent_args[1];
+  intent_args[0].ref = op.intent;
+  Value binder_value{};
+  if (rebind) {
+    if (!InvokeServiceLifecycle(state, record, "onRebind", {"Landroid/content/Intent;"}, "V",
+                                intent_args, 1, &binder_value)) {
+      record.rebind_pending = true;
+      DestroyServiceIfIdle(state, op.descriptor);
+      return;
+    }
+    binder_value.ref = record.last_binder;
+  } else if (!InvokeServiceLifecycle(state, record, "onBind", {"Landroid/content/Intent;"},
+                                     "Landroid/os/IBinder;", intent_args, 1, &binder_value)) {
+    DestroyServiceIfIdle(state, op.descriptor);
+    return;
+  }
+  record.bindings.push_back({connection, static_cast<VObject*>(binder_value.ref), op.intent});
+  record.last_bind_intent = op.intent;
+  record.last_binder = static_cast<VObject*>(binder_value.ref);
+  Value connected_args[2];
+  connected_args[0].ref = op.component_name;
+  connected_args[1].ref = binder_value.ref;
+  Value connected_result{};
+  if (!CallVirtual(state, connection, "onServiceConnected",
+                   {"Landroid/content/ComponentName;", "Landroid/os/IBinder;"}, "V",
+                   connected_args, 2, &connected_result)) {
+    record.bindings.pop_back();
+    DestroyServiceIfIdle(state, op.descriptor);
+    return;
+  }
+  record.bind_count++;
+}
+
 Value StartLocalService(VMState& state, VObject* self, const Value* args, bool* ok) {
   *ok = true;
   Value result{};
@@ -1062,28 +1164,20 @@ Value StartLocalService(VMState& state, VObject* self, const Value* args, bool* 
   if (!ResolveServiceComponent(state, static_cast<VObject*>(args[0].ref), &component)) {
     return result;
   }
-  VClass* klass = nullptr;
-  if (!ResolveServiceClass(state, component.descriptor, &klass)) return result;
-  runtime::GuestServiceRecord& record = state.guest.services.service_records[component.descriptor];
-  if (!EnsureServiceInstance(state, self, klass, record)) {
-    DropServiceRecord(state, component.descriptor);
-    return result;
-  }
+  runtime::GuestServiceRecord& record =
+      state.guest.services.service_records[component.descriptor];
   record.started = true;
   record.start_count++;
-  record.last_start_id = record.next_start_id++;
-  Value start_args[3];
-  start_args[0].ref = component.intent;
-  start_args[1].i = 0;
-  start_args[2].i = record.last_start_id;
-  Value start_result{};
-  if (!InvokeServiceLifecycle(state, record, "onStartCommand",
-                              {"Landroid/content/Intent;", "I", "I"}, "I", start_args, 3,
-                              &start_result)) {
-    DropServiceRecord(state, component.descriptor);
+  runtime::DeferredServiceOp op;
+  op.bind = false;
+  op.descriptor = component.descriptor;
+  op.context = self;
+  op.intent = component.intent;
+  op.component_name = component.name;
+  op.start_id = record.next_start_id++;
+  if (!EnqueueDeferredServiceOp(state, std::move(op))) {
     return result;
   }
-  DestroyServiceIfIdle(state, component.descriptor);
   result.ref = component.name;
   return result;
 }
@@ -1252,63 +1346,49 @@ Value CtxBindService(VMState& state, VObject* self, const Value* args, size_t n,
   if (!ResolveServiceComponent(state, static_cast<VObject*>(args[0].ref), &component)) {
     return result;
   }
-  VClass* klass = nullptr;
-  if (!ResolveServiceClass(state, component.descriptor, &klass)) return result;
   VObject* connection = static_cast<VObject*>(args[1].ref);
-  runtime::GuestServiceRecord& record = state.guest.services.service_records[component.descriptor];
-  if (!EnsureServiceInstance(state, self, klass, record)) {
-    DestroyServiceIfIdle(state, component.descriptor);
-    return result;
-  }
+  runtime::GuestServiceRecord& record =
+      state.guest.services.service_records[component.descriptor];
   for (const runtime::GuestServiceBinding& binding : record.bindings) {
-    if (binding.connection == connection) return result;
-  }
-
-  const bool rebind = record.rebind_pending && record.last_binder != nullptr;
-  if (rebind) record.rebind_pending = false;
-  Value intent_args[1];
-  intent_args[0].ref = component.intent;
-  Value binder_value{};
-  if (rebind) {
-    if (!InvokeServiceLifecycle(state, record, "onRebind", {"Landroid/content/Intent;"}, "V",
-                                intent_args, 1, &binder_value)) {
-      record.rebind_pending = true;
-      DestroyServiceIfIdle(state, component.descriptor);
+    if (binding.connection == connection) {
+      result.i = 1;
       return result;
     }
-    binder_value.ref = record.last_binder;
-  } else if (!InvokeServiceLifecycle(state, record, "onBind", {"Landroid/content/Intent;"},
-                                     "Landroid/os/IBinder;", intent_args, 1, &binder_value)) {
-    DestroyServiceIfIdle(state, component.descriptor);
+  }
+  for (const auto& [op_id, op] : state.guest.services.deferred_service_ops) {
+    (void)op_id;
+    if (op.bind && op.descriptor == component.descriptor && op.connection == connection) {
+      result.i = 1;
+      return result;
+    }
+  }
+  runtime::DeferredServiceOp op;
+  op.bind = true;
+  op.descriptor = component.descriptor;
+  op.context = self;
+  op.intent = component.intent;
+  op.connection = connection;
+  op.component_name = component.name;
+  if (!EnqueueDeferredServiceOp(state, std::move(op))) {
     return result;
   }
-
-  record.bindings.push_back({connection, static_cast<VObject*>(binder_value.ref),
-                             component.intent});
-  record.last_bind_intent = component.intent;
-  record.last_binder = static_cast<VObject*>(binder_value.ref);
-  Value connected_args[2];
-  connected_args[0].ref = component.name;
-  connected_args[1].ref = binder_value.ref;
-  Value connected_result{};
-  if (!CallVirtual(state, connection, "onServiceConnected",
-                   {"Landroid/content/ComponentName;", "Landroid/os/IBinder;"}, "V",
-                   connected_args, 2, &connected_result)) {
-    record.bindings.pop_back();
-    DestroyServiceIfIdle(state, component.descriptor);
-    return result;
-  }
-  record.bind_count++;
   result.i = 1;
   return result;
 }
-
 Value CtxUnbindService(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   *ok = true;
   Value result{};
   if (n < 1 || args[0].ref == nullptr) return result;
   VObject* connection = static_cast<VObject*>(args[0].ref);
+  for (auto op_it = state.guest.services.deferred_service_ops.begin();
+       op_it != state.guest.services.deferred_service_ops.end();) {
+    if (op_it->second.bind && op_it->second.connection == connection) {
+      op_it = state.guest.services.deferred_service_ops.erase(op_it);
+    } else {
+      ++op_it;
+    }
+  }
   for (auto& [descriptor, record] : state.guest.services.service_records) {
     auto binding = std::find_if(
         record.bindings.begin(), record.bindings.end(),
@@ -1350,7 +1430,11 @@ Value CtxStopService(VMState& state, VObject* self, const Value* args, size_t n,
     return result;
   }
   auto it = state.guest.services.service_records.find(component.descriptor);
-  if (it == state.guest.services.service_records.end() || it->second.instance == nullptr) return result;
+  if (it == state.guest.services.service_records.end()) return result;
+  if (it->second.instance == nullptr && !it->second.started &&
+      it->second.bindings.empty()) {
+    return result;
+  }
   StopServiceRecord(state, component.descriptor, it->second);
   result.i = 1;
   return result;
@@ -1450,10 +1534,31 @@ Value VmServiceIsForeground(VMState& state, VObject*, const Value* args, size_t 
   return ServiceIsForeground(state, VmServiceArg(args, n), nullptr, 0, ok);
 }
 
+
 // 数据根读写（framework_builtins.h 公开面；内部态在匿名域）
 }  // namespace
 namespace {
 }  // namespace
+
+Value VmServiceSchedulerDispatch(VMState& state, VObject* self, const Value* args, size_t n,
+                                 bool* ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 1) return result;
+  const int64_t op_id = args[0].l;
+  auto it = state.guest.services.deferred_service_ops.find(op_id);
+  if (it == state.guest.services.deferred_service_ops.end()) return result;
+  runtime::DeferredServiceOp op = std::move(it->second);
+  state.guest.services.deferred_service_ops.erase(it);
+  if (op.bind) {
+    DispatchBindServiceOp(state, op);
+  } else {
+    DispatchStartServiceOp(state, op);
+  }
+  return result;
+}
+
 // Resources 面公开落点（实现态在匿名域）
 // 资源缝 = 会话初始化期一次性装配的函数指针表（写入加锁；读取点拿到的是
 // 稳定地址 &g_resource_seam，跨 TU 读取面见各消费文件）。

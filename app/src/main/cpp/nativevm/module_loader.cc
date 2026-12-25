@@ -661,6 +661,8 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         "SL_IID_ANDROIDEFFECTSEND",
         "SL_IID_ANDROIDEXTENSIONS",
         "SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+        "SL_IID_AUDIODECODERCAPABILITIES",
+        "SL_IID_AUDIOENCODERCAPABILITIES",
         "SL_IID_AUDIOIODEVICECAPABILITIES",
         "SL_IID_BUFFERQUEUE",
         "SL_IID_DEVICEVOLUME",
@@ -840,6 +842,19 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
                           (unsigned long long)g_debug_nojit_end);
     }
 #endif
+  }
+  {
+    char nojit_name[64] = {0};
+    if (__system_property_get("debug.nestvm.nojitname", nojit_name) > 0 &&
+        nojit_name[0] != '\0' &&
+        guest_path.find(nojit_name) != std::string::npos) {
+      g_debug_nojit_begin = loaded->base();
+      g_debug_nojit_end = loaded->base() + loaded->mapped_size();
+      __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
+                          "nojitname=%s begin=0x%llx end=0x%llx", nojit_name,
+                          (unsigned long long)g_debug_nojit_begin,
+                          (unsigned long long)g_debug_nojit_end);
+    }
   }
   if (guest_path.find("libpag.so") != std::string::npos) {
 #if defined(__ANDROID__)

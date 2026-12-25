@@ -360,13 +360,19 @@ constexpr size_t kDeferredZeroMinBytes = 4096;
 }  // namespace
 
 void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
-  // 1. 空闲链复用（精确尺寸键）；无空闲块时跳过哈希查找（常态热路径）。
-  while (free_block_total_ != 0) {
-    auto fit = free_lists_.find(size);
-    if (fit == free_lists_.end() || fit->second.empty()) break;
+  // 1. 空闲链复用（best-fit，允许切分）：按空闲块大小升序找第一个 >= size 的块；
+  // 切出所需的 size 后剩余部分重新入链。旧实现只按精确 size 匹配，对象尺寸一旦
+  // 离散化就永远无法复用别的尺寸块，区域只增不减，最终撞上 kMaxRegions 上限，
+  // 即使堆内仍有大量空闲空间也表现为 OOM（网易云匿名主界面类定义失败即此因）。
+  while (free_block_total_ != 0 && !free_lists_.empty()) {
+    auto fit = free_lists_.lower_bound(size);
+    while (fit != free_lists_.end() && fit->second.empty()) ++fit;
+    if (fit == free_lists_.end()) break;
+    const size_t block_size = fit->first;
     void* p = fit->second.back();
     fit->second.pop_back();
     free_block_total_--;
+    if (fit->second.empty()) free_lists_.erase(fit);
     // 不变量：空闲链块必须落在某个 region 内（坏块=堆元数据被踩，
     // 直接复用会把「野指针」交给 new (mem) VObject() → SEGV_ACCERR 写保护页）。
     // 校验时直接拿到归属 region，随后直接置位图 bit，避免再次全 region 扫描。
@@ -378,14 +384,14 @@ void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
               std::memory_order_acquire);
       if (bucketed != nullptr) {
         const uintptr_t base = reinterpret_cast<uintptr_t>(bucketed->base);
-        if (a >= base && a + size <= base + bucketed->size) owner = bucketed;
+        if (a >= base && a + block_size <= base + bucketed->size) owner = bucketed;
       }
     }
     if (owner == nullptr) {
       for (size_t i = 0; i < region_count_; ++i) {
         Region& r = regions_[i];
         const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
-        if (a >= base && a + size <= base + r.size) {
+        if (a >= base && a + block_size <= base + r.size) {
           owner = &r;
           break;
         }
@@ -394,8 +400,15 @@ void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
     if (owner == nullptr || owner->starts == nullptr || owner->meta == nullptr) {
       bad_free_blocks_++;
       HeapLog("BAD-FREE-BLOCK free_lists_[%zu] p=%p regions=%zu (dropped)",
-              size, p, region_count_);
+              block_size, p, region_count_);
       continue;
+    }
+    // 切掉尾部多余空间归还空闲链。所有分配尺寸已按 kAlign 对齐，剩余空间必为
+    // kAlign 的整数倍；不足一块时直接整块交给本次分配（多余字节保持清零语义）。
+    const size_t remainder = block_size - size;
+    if (remainder >= kAlign) {
+      free_lists_[remainder].push_back(static_cast<uint8_t*>(p) + size);
+      free_block_total_++;
     }
     if (__builtin_expect(size >= kDeferredZeroMinBytes && deferred_zero != nullptr,
                          0)) {

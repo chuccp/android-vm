@@ -3069,19 +3069,41 @@ Value ClsNewInstance(VMState &state, VObject *self, const Value *args, size_t n,
     *ok = false;
     return Value{};
   }
-  VObject *obj = state.linker->AllocObject(k);
-  if (obj == nullptr) {
-    ThrowOOM(state, "Class.newInstance");
+  // Class.newInstance() 只接受**本类自身声明的 public 无参构造器**；
+  // 不能沿父类链查找，否则缺少无参构造器的类会错误命中 Object.<init>()V，
+  // 返回一个所有字段都为默认值的半成品对象（ART 会抛 InstantiationException）。
+  // 只在本类自身声明的无参构造器中查找；不可沿父类链命中
+  // Object.<init>()V，否则会返回字段全空的半成品对象。
+  // 访问语义对齐 ART：public 构造器可用；同运行时包内的包私有构造器
+  // （如 java.net.InetAddress 加载同包 Inet4AddressImpl）也可见。
+  VClass *caller = CallerClassFromState(state);
+  const std::string own_package = RuntimePackageOf(k);
+  const bool same_package = caller != nullptr && !own_package.empty() &&
+                            RuntimePackageOf(caller) == own_package;
+  const bool class_accessible = (k->access_flags & 0x1) != 0 || same_package;
+  if (!class_accessible) {
+    state.ThrowNew("Ljava/lang/IllegalAccessException;", ClassName(k));
     *ok = false;
     return Value{};
   }
-  VMethod probe;
-  probe.name = "<init>";
-  probe.return_type = "V";
-  VMethod *ctor = k->FindInterfaceImpl(&probe);
+  VMethod *ctor = nullptr;
+  for (auto &m : k->direct_methods) {
+    if (m.name == "<init>" && m.return_type == "V" &&
+        m.param_types.empty() &&
+        ((m.access_flags & 0x1) != 0 || same_package)) {
+      ctor = &m;
+      break;
+    }
+  }
   if (ctor == nullptr) {
     state.ThrowNew("Ljava/lang/InstantiationException;",
-                   ClassName(k) + " no no-arg constructor");
+                   ClassName(k) + " no accessible no-arg constructor");
+    *ok = false;
+    return Value{};
+  }
+  VObject *obj = state.linker->AllocObject(k);
+  if (obj == nullptr) {
+    ThrowOOM(state, "Class.newInstance");
     *ok = false;
     return Value{};
   }

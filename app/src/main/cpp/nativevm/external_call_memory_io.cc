@@ -495,6 +495,21 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(0));
     }
   }
+  if (name == "tmpfile") {
+    errno = 0;
+    FILE *stream = ::tmpfile();
+    if (stream == nullptr) {
+      return finish(set_syscall_error(errno == 0 ? EIO : errno));
+    }
+    auto file = std::make_unique<GuestFileState>();
+    file->fd = ::fileno(stream);
+    file->stream = stream;
+    file->owned = true;
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    const uint64_t handle = next_file_handle_++;
+    guest_files_[handle] = std::move(file);
+    return finish(set_result(handle));
+  }
   if (name == "fdopen") {
     const uint64_t guest_fd = cpu.ReadX(0);
     const std::string mode = read_string(cpu.ReadX(1));
@@ -540,8 +555,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     while (written + 1 < static_cast<size_t>(count)) {
       char byte = 0;
       if (file->virtual_file) {
-        if (file->offset >= file->bytes.size())
+        if (file->offset >= file->bytes.size()) {
+          file->eof = true;
           break;
+        }
         byte = file->bytes[file->offset++];
       } else if (file->stream != nullptr) {
         const int value = std::fgetc(file->stream);
@@ -558,8 +575,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
           errno = errno;
           break;
         }
-        if (read == 0)
+        if (read == 0) {
+          file->eof = true;
           break;
+        }
       }
       if (!address_space_.WriteU8(buffer + written,
                                   static_cast<uint8_t>(byte))) {
@@ -626,13 +645,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     GuestFileState *file = guest_file(cpu.ReadX(0));
     if (file == nullptr)
       return finish(set_result(0));
-    if (file->virtual_file) {
-      return finish(set_result(file->offset >= file->bytes.size() ? 1 : 0));
-    }
     if (file->stream != nullptr) {
       return finish(set_result(std::feof(file->stream) != 0 ? 1 : 0));
     }
-    return finish(set_result(0));
+    return finish(set_result(file->eof ? 1 : 0));
   }
   if (name == "srand48" || name == "lrand48") {
     static thread_local uint64_t state = 0x1234abcd330eULL;
@@ -657,6 +673,15 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
                                              std::ferror(file->stream) != 0)
                                  ? 1
                                  : 0));
+  }
+  if (name == "clearerr") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file != nullptr) {
+      file->error = false;
+      file->eof = false;
+      if (file->stream != nullptr) std::clearerr(file->stream);
+    }
+    return finish(set_result(0));
   }
   if (name == "fseek" || name == "rewind") {
     GuestFileState *file = guest_file(cpu.ReadX(0));
@@ -689,8 +714,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       status =
           ::lseek(file->fd, static_cast<off_t>(offset), origin) < 0 ? -1 : 0;
     }
-    if (status == 0)
+    if (status == 0) {
       file->error = false;
+      file->eof = false;
+    }
     return finish(
         set_result(name == "rewind"
                        ? 0
@@ -936,7 +963,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     return finish(set_syscall_error(ENOSYS));
 #endif
   }
-  if (name == "fwrite") {
+  if (name == "fwrite" || name == "__fwrite_chk") {
     GuestFileState *file = guest_file(cpu.ReadX(3));
     if (file == nullptr)
       return finish(set_result(0));
@@ -984,6 +1011,11 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
                            buffer, file->bytes.data() + file->offset, read)) {
         return finish(set_result(0));
       }
+      if (read == 0) {
+        file->eof = true;
+      } else {
+        file->eof = false;
+      }
       file->offset += read;
     } else if (file->stream != nullptr) {
       const size_t elements = std::fread(reinterpret_cast<void *>(buffer), size,
@@ -998,6 +1030,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         file->error = true;
       } else {
         read = static_cast<size_t>(result);
+        file->eof = result == 0;
       }
     }
 #if defined(__ANDROID__)
@@ -1036,8 +1069,11 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (file == nullptr)
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     if (file->virtual_file) {
-      if (file->offset >= file->bytes.size())
+      if (file->offset >= file->bytes.size()) {
+        file->eof = true;
         return finish(set_result(static_cast<uint64_t>(-1LL)));
+      }
+      file->eof = false;
       const uint8_t byte = static_cast<uint8_t>(file->bytes[file->offset++]);
       return finish(set_result(byte));
     }
@@ -1052,9 +1088,14 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     uint8_t byte = 0;
     const ssize_t count = ::read(file->fd, &byte, 1);
     if (count <= 0) {
-      if (count < 0) file->error = true;
+      if (count < 0) {
+        file->error = true;
+      } else {
+        file->eof = true;
+      }
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
+    file->eof = false;
     return finish(set_result(byte));
   }
   if (name == "getchar") {

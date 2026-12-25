@@ -376,6 +376,80 @@ public class Window {
         return true;
     }
 
+    // ---- 窗口过渡（AOSP Window 公开面；VM 无真实窗口过渡，仅保存配置）----
+    private android.transition.Transition mEnterTransition;
+    private android.transition.Transition mExitTransition;
+    private android.transition.Transition mReturnTransition;
+    private android.transition.Transition mReenterTransition;
+    private android.transition.Transition mSharedElementEnterTransition;
+    private android.transition.Transition mSharedElementExitTransition;
+    private android.transition.Transition mSharedElementReturnTransition;
+    private android.transition.Transition mSharedElementReenterTransition;
+
+    public void setEnterTransition(android.transition.Transition transition) {
+        mEnterTransition = transition;
+    }
+
+    public android.transition.Transition getEnterTransition() {
+        return mEnterTransition;
+    }
+
+    public void setExitTransition(android.transition.Transition transition) {
+        mExitTransition = transition;
+    }
+
+    public android.transition.Transition getExitTransition() {
+        return mExitTransition;
+    }
+
+    public void setReturnTransition(android.transition.Transition transition) {
+        mReturnTransition = transition;
+    }
+
+    public android.transition.Transition getReturnTransition() {
+        return mReturnTransition;
+    }
+
+    public void setReenterTransition(android.transition.Transition transition) {
+        mReenterTransition = transition;
+    }
+
+    public android.transition.Transition getReenterTransition() {
+        return mReenterTransition;
+    }
+
+    public void setSharedElementEnterTransition(android.transition.Transition transition) {
+        mSharedElementEnterTransition = transition;
+    }
+
+    public android.transition.Transition getSharedElementEnterTransition() {
+        return mSharedElementEnterTransition;
+    }
+
+    public void setSharedElementExitTransition(android.transition.Transition transition) {
+        mSharedElementExitTransition = transition;
+    }
+
+    public android.transition.Transition getSharedElementExitTransition() {
+        return mSharedElementExitTransition;
+    }
+
+    public void setSharedElementReturnTransition(android.transition.Transition transition) {
+        mSharedElementReturnTransition = transition;
+    }
+
+    public android.transition.Transition getSharedElementReturnTransition() {
+        return mSharedElementReturnTransition;
+    }
+
+    public void setSharedElementReenterTransition(android.transition.Transition transition) {
+        mSharedElementReenterTransition = transition;
+    }
+
+    public android.transition.Transition getSharedElementReenterTransition() {
+        return mSharedElementReenterTransition;
+    }
+
     public void setStatusBarContrastEnforced(boolean enforce) {
     }
 

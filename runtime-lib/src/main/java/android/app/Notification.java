@@ -14,7 +14,8 @@ import android.widget.RemoteViews;
  */
 public class Notification implements Parcelable {
 
-    public String icon;
+    /** AOSP 公开字段：通知小图标资源 id（非字符串；app 按 I 字段读写）。 */
+    public int icon;
     public int iconLevel;
     public int number;
     public CharSequence tickerText;
@@ -82,8 +83,7 @@ public class Notification implements Parcelable {
     }
 
     public Notification(Context context, int icon, CharSequence tickerText, long when) {
-        this.icon = context != null ? context.getPackageName() : null;
-        this.iconLevel = icon;
+        this.icon = icon;
         this.tickerText = tickerText;
         this.when = when;
     }
@@ -107,7 +107,7 @@ public class Notification implements Parcelable {
 
     @Override
     public void writeToParcel(Parcel out, int flags) {
-        out.writeString(icon);
+        out.writeInt(icon);
         out.writeInt(iconLevel);
         out.writeInt(number);
         out.writeValue(tickerText);
@@ -147,7 +147,7 @@ public class Notification implements Parcelable {
                 public Notification createFromParcel(Parcel source) {
                     Notification n = new Notification();
                     ClassLoader loader = Notification.class.getClassLoader();
-                    n.icon = source.readString();
+                    n.icon = source.readInt();
                     n.iconLevel = source.readInt();
                     n.number = source.readInt();
                     n.tickerText = (CharSequence) source.readValue(loader);
@@ -664,7 +664,7 @@ public class Notification implements Parcelable {
         }
 
         public Builder setSmallIcon(int icon) {
-            this.mN.iconLevel = icon;
+            this.mN.icon = icon;
             return this;
         }
 
@@ -673,7 +673,7 @@ public class Notification implements Parcelable {
         }
 
         public Builder setSmallIcon(int icon, int level) {
-            this.mN.iconLevel = icon;
+            this.mN.icon = icon;
             this.mN.iconLevel = level;
             return this;
         }

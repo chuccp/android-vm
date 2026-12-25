@@ -314,6 +314,9 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
     return finish(
         dispatch_syscall(syscall_numbers::kSchedGetAffinity, arguments, true));
   }
+  if (name == "sched_getcpu") {
+    return finish(set_result(0));
+  }
   if (name == "sched_setaffinity") {
     GuestSyscallDispatcher::Arguments arguments{
         cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), 0, 0, 0};

@@ -310,7 +310,12 @@ public final class SceneGeometry {
             int l = 0, t = 0, r = 0, b = 0;
             SceneNode current = store.node(node.parentId);
             for (int depth = 0; current != null && depth < 128; depth++) {
-                if (current.semanticRole != SceneSemantics.SCENE_ROLE_SCROLLABLE) {
+                // AOSP clipChildren 语义：只有 clipChildren=true 的祖先才把
+                // 自身 bounds 作为子树裁剪矩形；clipChildren=false（场景节点
+                // 无 FLAG_CLIP_TO_BOUNDS）必须放行越界子项（如播放器时间文字
+                // 越出 30dp 的 playSeekbarContainer）。
+                if (current.semanticRole != SceneSemantics.SCENE_ROLE_SCROLLABLE &&
+                    (current.flags & SceneSemantics.FLAG_CLIP_TO_BOUNDS) != 0) {
                     int w = current.bounds[2] - current.bounds[0];
                     int h = current.bounds[3] - current.bounds[1];
                     if (w > 0 && h > 0) {
@@ -513,5 +518,54 @@ public final class SceneGeometry {
 
     public float rotationDegrees(SceneNode node) {
         return (float) Math.toDegrees(Math.atan2(node.matrix[3], node.matrix[0]));
+    }
+
+    /**
+     * 祖先 View 的 rotation/scale 累积变换（AOSP transform 以 pivot 为中心，runtime-lib
+     * 未提供自定义 pivot 时默认 view 中心）。返回 false 表示祖先链上无变换。
+     * out 布局与 SceneNode.matrix 一致：[a, b, tx, c, d, ty]。
+     */
+    public boolean ancestorTransform(SceneNode node, float[] out) {
+        if (node == null || node.parentId == -1 || out == null || out.length < 6) {
+            return false;
+        }
+        float ba = 1f, bb = 0f, bc = 0f, bd = 1f, btx = 0f, bty = 0f;
+        boolean any = false;
+        SceneNode parent = store.node(node.parentId);
+        for (int depth = 0; parent != null && depth < 128; depth++) {
+            float a = parent.matrix[0];
+            float b = parent.matrix[1];
+            float c = parent.matrix[3];
+            float d = parent.matrix[4];
+            if (a != 1f || b != 0f || c != 0f || d != 1f) {
+                float cx = originX(parent) + width(parent) * 0.5f;
+                float cy = originY(parent) + height(parent) * 0.5f;
+                float atx = cx - a * cx - b * cy;
+                float aty = cy - c * cx - d * cy;
+                float na = a * ba + b * bc;
+                float nb = a * bb + b * bd;
+                float nc = c * ba + d * bc;
+                float nd = c * bb + d * bd;
+                float ntx = a * btx + b * bty + atx;
+                float nty = c * btx + d * bty + aty;
+                ba = na;
+                bb = nb;
+                bc = nc;
+                bd = nd;
+                btx = ntx;
+                bty = nty;
+                any = true;
+            }
+            if (parent.parentId == -1) break;
+            parent = store.node(parent.parentId);
+        }
+        if (!any) return false;
+        out[0] = ba;
+        out[1] = bb;
+        out[2] = btx;
+        out[3] = bc;
+        out[4] = bd;
+        out[5] = bty;
+        return true;
     }
 }

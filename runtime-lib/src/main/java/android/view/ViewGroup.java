@@ -61,6 +61,30 @@ public abstract class ViewGroup extends View implements ViewParent {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
 
+    public void setClipChildren(boolean clipChildren) {
+        if (clipChildren) {
+            mGroupFlags |= FLAG_CLIP_CHILDREN;
+        } else {
+            mGroupFlags &= ~FLAG_CLIP_CHILDREN;
+        }
+    }
+
+    public boolean getClipChildren() {
+        return (mGroupFlags & FLAG_CLIP_CHILDREN) != 0;
+    }
+
+    public void setClipToPadding(boolean clipToPadding) {
+        if (clipToPadding) {
+            mGroupFlags |= FLAG_CLIP_TO_PADDING;
+        } else {
+            mGroupFlags &= ~FLAG_CLIP_TO_PADDING;
+        }
+    }
+
+    public boolean getClipToPadding() {
+        return (mGroupFlags & FLAG_CLIP_TO_PADDING) != 0;
+    }
+
     public void setChildrenDrawingOrderEnabled(boolean enabled) {
         mChildrenDrawingOrderEnabled = enabled;
     }
@@ -1068,7 +1092,7 @@ public abstract class ViewGroup extends View implements ViewParent {
     /** AOSP ViewGroup.FLAG_DISALLOW_INTERCEPT */
     private static final int FLAG_DISALLOW_INTERCEPT = 0x80000;
 
-    private int mGroupFlags;
+    private int mGroupFlags = FLAG_CLIP_CHILDREN | FLAG_CLIP_TO_PADDING;
     private TouchTarget mFirstTouchTarget;
 
     private static final class TouchTarget {

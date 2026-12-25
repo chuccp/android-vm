@@ -239,6 +239,36 @@ public class Paint {
         return (mFlags & STRIKE_THRU_TEXT_FLAG) != 0;
     }
 
+    public void setSubpixelText(boolean subpixelText) {
+        mFlags = subpixelText
+                ? (mFlags | SUBPIXEL_TEXT_FLAG)
+                : (mFlags & ~SUBPIXEL_TEXT_FLAG);
+    }
+
+    public boolean isSubpixelText() {
+        return (mFlags & SUBPIXEL_TEXT_FLAG) != 0;
+    }
+
+    public void setLinearText(boolean linearText) {
+        mFlags = linearText
+                ? (mFlags | LINEAR_TEXT_FLAG)
+                : (mFlags & ~LINEAR_TEXT_FLAG);
+    }
+
+    public boolean isLinearText() {
+        return (mFlags & LINEAR_TEXT_FLAG) != 0;
+    }
+
+    public void setDevKernText(boolean devKern) {
+        mFlags = devKern
+                ? (mFlags | DEV_KERN_TEXT_FLAG)
+                : (mFlags & ~DEV_KERN_TEXT_FLAG);
+    }
+
+    public boolean isDevKernText() {
+        return (mFlags & DEV_KERN_TEXT_FLAG) != 0;
+    }
+
     public void setHinting(int mode) {
         this.mHinting = mode;
     }

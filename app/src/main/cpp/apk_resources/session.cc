@@ -1842,17 +1842,33 @@ bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::str
                           std::string* error) {
   if (out == nullptr) return false;
   out->clear();
-  const std::string& res_apk = ResourceApkPathFor(apk_path, res_id);
-  const ResTableData* table = GetResTable(res_apk, error);
-  if (table == nullptr) return false;
-  const ResSimpleEntry* hit =
-      FindResEntryFor(*table, res_id >> 24, (res_id >> 16) & 0xFF, res_id & 0xFFFF);
-  if (hit == nullptr || !hit->is_string || hit->str_idx >= table->global_strings.size()) {
-    if (error != nullptr) *error = "resId: no string value";
-    return false;
+  // 资源别名（Res_value TYPE_REFERENCE）需沿引用链解析到最终字符串；
+  // 典型如 @string/e -> @string/atp，aapt2 资源表里只保留 reference。
+  uint32_t current = res_id;
+  for (int depth = 0; depth < 16; ++depth) {
+    const std::string& res_apk = ResourceApkPathFor(apk_path, current);
+    const ResTableData* table = GetResTable(res_apk, error);
+    if (table == nullptr) return false;
+    const ResSimpleEntry* hit =
+        FindResEntryFor(*table, current >> 24, (current >> 16) & 0xFF, current & 0xFFFF);
+    if (hit == nullptr) {
+      if (error != nullptr) *error = "resId: no string value";
+      return false;
+    }
+    // TYPE_REFERENCE (0x01)：同样作用于 framework（0x01 包）资源。
+    if (hit->vtype == 0x01 && hit->data != 0 && hit->data != current) {
+      current = hit->data;
+      continue;
+    }
+    if (!hit->is_string || hit->str_idx >= table->global_strings.size()) {
+      if (error != nullptr) *error = "resId: no string value";
+      return false;
+    }
+    *out = table->global_strings[hit->str_idx];
+    return true;
   }
-  *out = table->global_strings[hit->str_idx];
-  return true;
+  if (error != nullptr) *error = "resId: string reference cycle";
+  return false;
 }
 
 bool LookupResourceStringArray(const std::string& apk_path, uint32_t res_id,

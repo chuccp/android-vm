@@ -15,4 +15,5 @@ public final class VmLooper {
     public static native long uptimeMillis();
     public static native void noteIdleRun();
     public static native void wake();
+    public static native boolean isPumping();
 }

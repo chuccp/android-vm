@@ -10,6 +10,7 @@
 #include <fnmatch.h>
 #include <regex.h>
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <ctime>
 #include <cwctype>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -464,6 +466,10 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     if (value == -1 && errno != 0) return finish(set_syscall_error(errno));
     return finish(set_result(static_cast<uint64_t>(
         static_cast<int64_t>(value))));
+  }
+  if (name == "nice") {
+    // 不修改宿主线程优先级：guest 的 nice 只做成功返回（bionic 返回新 nice 值）。
+    return finish(set_result(0));
   }
   if (name == "setrlimit") {
     return finish(set_result(0));
@@ -1850,6 +1856,65 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(result.error == 0 ? set_result(result.value)
                                     : set_syscall_error(result.error));
   }
+  // guest 文件描述符透传到宿主文件/套接字，没有虚拟终端；对齐 AOSP
+  // 非 tty 的 termios 语义：直接返回 -1/ENOTTY，避免布局差异写坏 guest 内存。
+  if (name == "tcgetattr" || name == "tcsetattr") {
+    return finish(set_syscall_error(ENOTTY));
+  }
+  if (name == "difftime") {
+    const int64_t t1 = static_cast<int64_t>(cpu.ReadX(0));
+    const int64_t t0 = static_cast<int64_t>(cpu.ReadX(1));
+    cpu.SetDoubleReturn(static_cast<double>(t1) - static_cast<double>(t0));
+    return finish(true);
+  }
+  if (name == "system") {
+    // 不在宿主 shell 执行 guest 传入命令；无可用 /system/bin/sh 服务时按失败返回。
+    return finish(set_syscall_error(ENOSYS));
+  }
+  if (name == "getservbyname") {
+    return finish(set_result(0));
+  }
+  if (name == "tmpnam") {
+    // 只生成唯一临时路径名（不创建文件）。长度控制在 AOSP L_tmpnam(20) 内。
+    static std::atomic<uint64_t> tmpnam_counter{0};
+    const uint64_t serial = tmpnam_counter.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t value =
+        (static_cast<uint64_t>(::getpid()) << 32) ^
+        (serial * 0x9E3779B97F4A7C15ULL);
+    char path[24];
+    std::snprintf(path, sizeof(path), "/tmp/%012llx",
+                  static_cast<unsigned long long>(value & 0xFFFFFFFFFFFFULL));
+    uint64_t dst = cpu.ReadX(0);
+    if (dst == 0) {
+      dst = AllocateGuest(sizeof(path), 1, error);
+      if (dst == 0) return finish(false);
+    }
+    const size_t length = std::strlen(path) + 1;
+    if (!address_space_.Write(dst, path, length)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(dst));
+  }
+  if (name == "times") {
+    struct tms host_times {};
+    const clock_t value = ::times(&host_times);
+    const uint64_t guest_ptr = cpu.ReadX(0);
+    if (value != static_cast<clock_t>(-1) && guest_ptr != 0) {
+      // Linux arm64 与宿主的 clock_t 均为 64-bit，struct tms 为 4 个 8 字节。
+      uint64_t fields[4] = {
+          static_cast<uint64_t>(host_times.tms_utime),
+          static_cast<uint64_t>(host_times.tms_stime),
+          static_cast<uint64_t>(host_times.tms_cutime),
+          static_cast<uint64_t>(host_times.tms_cstime),
+      };
+      if (!address_space_.Write(guest_ptr, fields, sizeof(fields))) {
+        return finish(set_syscall_error(EFAULT));
+      }
+    }
+    return finish(value == static_cast<clock_t>(-1)
+                      ? set_syscall_error(errno)
+                      : set_result(static_cast<uint64_t>(value)));
+  }
   if (name == "chdir") {
     const int status = syscalls_->ChangeDirectory(read_string(cpu.ReadX(0)));
     return finish(status == 0 ? set_result(0) : set_syscall_error(status));
@@ -1998,7 +2063,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                       ? set_syscall_error(errno)
                       : set_result(0));
   }
-  if (name == "fputwc") {
+  if (name == "fputwc" || name == "putwc") {
     GuestFileState *file = guest_file(cpu.ReadX(1));
     if (file == nullptr || file->stream == nullptr) {
       return finish(set_result(WEOF));

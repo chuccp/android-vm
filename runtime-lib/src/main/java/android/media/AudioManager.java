@@ -58,6 +58,11 @@ public class AudioManager {
         return false;
     }
 
+    /** AOSP API 1+：蓝牙 A2DP 是否开启（VM 无真实蓝牙音频通道）。 */
+    public boolean isBluetoothA2dpOn() {
+        return false;
+    }
+
     public boolean isStreamMute(int streamType) {
         Boolean b = mMuteStates.get(streamType);
         return b != null && b;
@@ -134,6 +139,15 @@ public class AudioManager {
         };
     }
 
+    /**
+     * API 31+：按音频属性查询匹配的输出设备（VM 无真实音频路由，返回空列表）。
+     * 调用方（音频路由观察/播放设备选择）以空列表作为“无匹配设备”的正常语义。
+     */
+    public java.util.List<android.media.AudioDeviceAttributes> getAudioDevicesForAttributes(
+            android.media.AudioAttributes attributes) {
+        return new java.util.ArrayList<android.media.AudioDeviceAttributes>();
+    }
+
     public void registerAudioDeviceCallback(AudioDeviceCallback callback, android.os.Handler handler) {}
     public void unregisterAudioDeviceCallback(AudioDeviceCallback callback) {}
 
@@ -155,6 +169,23 @@ public class AudioManager {
         public void onRecordingConfigChanged(java.util.List<android.media.AudioRecordingConfiguration> a0) {
         }
     }
+
+    public void registerAudioRecordingCallback(AudioRecordingCallback callback, android.os.Handler handler) {
+    }
+
+    public void unregisterAudioRecordingCallback(AudioRecordingCallback callback) {
+    }
+
+    public void registerAudioPlaybackCallback(AudioPlaybackCallback callback, android.os.Handler handler) {
+    }
+
+    public void unregisterAudioPlaybackCallback(AudioPlaybackCallback callback) {
+    }
+
+    public java.util.List<android.media.AudioRecordingConfiguration> getActiveRecordingConfigurations() {
+        return new java.util.ArrayList<android.media.AudioRecordingConfiguration>();
+    }
+
 
     public class AudioPlaybackCallback {
 

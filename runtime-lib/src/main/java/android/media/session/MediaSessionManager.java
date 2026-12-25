@@ -76,32 +76,49 @@ public final class MediaSessionManager {
         }
     }
 
-    public final class RemoteUserInfo {
+    public static final class RemoteUserInfo {
+        private final String mPackageName;
+        private final int mPid;
+        private final int mUid;
 
         public RemoteUserInfo() {
+            this("", 0, 0);
         }
 
-        public RemoteUserInfo(java.lang.String a0, int a1, int a2) {
+        public RemoteUserInfo(String packageName, int pid, int uid) {
+            mPackageName = packageName;
+            mPid = pid;
+            mUid = uid;
         }
 
-        public java.lang.String getPackageName() {
-            return null;
+        public String getPackageName() {
+            return mPackageName;
         }
 
         public int getPid() {
-            return 0;
+            return mPid;
         }
 
         public int getUid() {
-            return 0;
+            return mUid;
         }
 
-        public boolean equals(java.lang.Object a0) {
-            return false;
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof RemoteUserInfo)) return false;
+            RemoteUserInfo other = (RemoteUserInfo) o;
+            return mPid == other.mPid && mUid == other.mUid
+                    && (mPackageName == null ? other.mPackageName == null
+                    : mPackageName.equals(other.mPackageName));
         }
 
+        @Override
         public int hashCode() {
-            return 0;
+            int result = mPackageName == null ? 0 : mPackageName.hashCode();
+            result = 31 * result + mPid;
+            result = 31 * result + mUid;
+            return result;
         }
     }
 }

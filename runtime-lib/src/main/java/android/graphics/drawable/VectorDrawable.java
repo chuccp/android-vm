@@ -10,6 +10,7 @@ public class VectorDrawable extends android.graphics.drawable.Drawable {
 
     private int mIntrinsicWidth;
     private int mIntrinsicHeight;
+    private VectorDrawableState mConstantState;
 
     public VectorDrawable() {
     }
@@ -17,6 +18,10 @@ public class VectorDrawable extends android.graphics.drawable.Drawable {
     public void setIntrinsicSize(int width, int height) {
         mIntrinsicWidth = width;
         mIntrinsicHeight = height;
+        if (mConstantState != null) {
+            mConstantState.intrinsicWidth = width;
+            mConstantState.intrinsicHeight = height;
+        }
     }
 
     public android.graphics.drawable.Drawable mutate() {
@@ -24,7 +29,40 @@ public class VectorDrawable extends android.graphics.drawable.Drawable {
     }
 
     public android.graphics.drawable.Drawable.ConstantState getConstantState() {
-        return null;
+        if (mConstantState == null) {
+            mConstantState = new VectorDrawableState(mIntrinsicWidth, mIntrinsicHeight);
+        }
+        return mConstantState;
+    }
+
+    /**
+     * AOSP 同形：平台 VectorDrawable 的 ConstantState，支持
+     * getConstantState().newDrawable() 克隆（VectorDrawableCompat 的
+     * VectorDrawableDelegateState 会调用它）。克隆共享同一个状态对象，
+     * VM 桥接按 ConstantState 登记的资源 id 因此仍可解析。
+     */
+    private static final class VectorDrawableState extends Drawable.ConstantState {
+        int intrinsicWidth;
+        int intrinsicHeight;
+
+        VectorDrawableState(int width, int height) {
+            intrinsicWidth = width;
+            intrinsicHeight = height;
+        }
+
+        @Override
+        public Drawable newDrawable() {
+            VectorDrawable d = new VectorDrawable();
+            d.mIntrinsicWidth = intrinsicWidth;
+            d.mIntrinsicHeight = intrinsicHeight;
+            d.mConstantState = this;
+            return d;
+        }
+
+        @Override
+        public int getChangingConfigurations() {
+            return 0;
+        }
     }
 
     public void draw(android.graphics.Canvas a0) {

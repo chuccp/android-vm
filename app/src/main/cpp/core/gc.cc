@@ -454,6 +454,13 @@ void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
   if (guest->services.input_method_manager != nullptr) {
     mark(mark_ctx, guest->services.input_method_manager);
   }
+  for (const auto& [op_id, op] : guest->services.deferred_service_ops) {
+    (void)op_id;
+    if (op.context != nullptr) mark(mark_ctx, op.context);
+    if (op.intent != nullptr) mark(mark_ctx, op.intent);
+    if (op.connection != nullptr) mark(mark_ctx, op.connection);
+    if (op.component_name != nullptr) mark(mark_ctx, op.component_name);
+  }
   for (const auto& [descriptor, service] : guest->services.service_records) {
     (void)descriptor;
     if (service.instance != nullptr) mark(mark_ctx, service.instance);

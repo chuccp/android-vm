@@ -7,7 +7,7 @@ import android.content.Context;
  *
  * <p>状态面 + OnSeekBarChangeListener。
  */
-public class SeekBar extends ProgressBar {
+public class SeekBar extends AbsSeekBar {
 
     public SeekBar(Context context) {
         super(context);
@@ -27,7 +27,7 @@ public class SeekBar extends ProgressBar {
 
     /** Material SeekBar 的 wrap_content 高度来自轨道/滑块，不是 48dp 控件行。 */
     @Override
-    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+    public void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         float density = 1f;
         if (getContext() != null && getContext().getResources() != null) {
             density = getContext().getResources().getDisplayMetrics().density;
@@ -53,9 +53,6 @@ public class SeekBar extends ProgressBar {
 
     public void setOnSeekBarChangeListener(OnSeekBarChangeListener listener) {
         mOnSeekBarChangeListener = listener;
-    }
-
-    public void setThumb(android.graphics.drawable.Drawable thumb) {
     }
 
     public void setProgressTintList(Object tint) {

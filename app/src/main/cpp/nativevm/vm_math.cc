@@ -136,6 +136,15 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   visitor("lrintf");
   visitor("llrint");
   visitor("llrintf");
+  visitor("lround");
+  visitor("lroundf");
+  visitor("lroundl");
+  visitor("llround");
+  visitor("llroundf");
+  visitor("llroundl");
+  visitor("ldexpl");
+  visitor("fegetexceptflag");
+  visitor("fesetexceptflag");
   // C11 <fenv.h> 常用浮点环境接口（AArch64 bionic ABI）。React Native/Fabric
   // 及其依赖会引用这些符号；当前 VM 不维护 guest 浮点环境状态，按默认
   // round-to-nearest、无异常状态实现。
@@ -146,6 +155,25 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   visitor("fesetround");
   visitor("nan");
   visitor("nanf");
+  // bionic libm 导出的分类判定入口（ffmpeg 等原生库会直接引用）。
+  visitor("isinf");
+  visitor("isinff");
+  visitor("__isinf");
+  visitor("__isinff");
+  visitor("isnan");
+  visitor("isnanf");
+  visitor("__isnan");
+  visitor("__isnanf");
+  visitor("isfinite");
+  visitor("__isfinite");
+  visitor("__isfinitef");
+  visitor("isfinitef");
+  visitor("finite");
+  visitor("finitef");
+  visitor("isnormal");
+  visitor("isnormalf");
+  visitor("signbit");
+  visitor("fpclassify");
 }
 
 bool IsGuestMathSymbol(const std::string& name) {
@@ -165,6 +193,41 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
   }
   if (name == "nanf") {
     cpu.SetFloatReturn(std::numeric_limits<float>::quiet_NaN());
+    return true;
+  }
+  if (name == "isinf" || name == "__isinf" || name == "isnan" ||
+      name == "__isnan" || name == "isfinite" || name == "__isfinite" ||
+      name == "finite" || name == "isnormal" || name == "signbit" ||
+      name == "fpclassify") {
+    const double v = cpu.ReadDouble(0);
+    int r = 0;
+    if (name == "isinf" || name == "__isinf") r = std::isinf(v) ? 1 : 0;
+    else if (name == "isnan" || name == "__isnan") r = std::isnan(v) ? 1 : 0;
+    else if (name == "isfinite" || name == "__isfinite") r = std::isfinite(v) ? 1 : 0;
+    else if (name == "finite") r = std::isfinite(v) ? 1 : 0;
+    else if (name == "isnormal") r = std::isnormal(v) ? 1 : 0;
+    else if (name == "signbit") r = std::signbit(v) ? 1 : 0;
+    else if (name == "fpclassify") {
+      if (std::isnan(v)) r = 0;
+      else if (std::isinf(v)) r = (v > 0) ? 1 : 2;
+      else if (std::isnormal(v)) r = 4;
+      else if (v == 0) r = 3;
+      else r = 5;
+    }
+    cpu.SetReturnValue(static_cast<uint64_t>(r));
+    return true;
+  }
+  if (name == "isinff" || name == "__isinff" || name == "isnanf" ||
+      name == "__isnanf" || name == "isfinitef" || name == "__isfinitef" ||
+      name == "finitef" || name == "isnormalf") {
+    const float v = cpu.ReadFloat(0);
+    int r = 0;
+    if (name == "isinff" || name == "__isinff") r = std::isinf(v) ? 1 : 0;
+    else if (name == "isnanf" || name == "__isnanf") r = std::isnan(v) ? 1 : 0;
+    else if (name == "isfinitef" || name == "__isfinitef") r = std::isfinite(v) ? 1 : 0;
+    else if (name == "finitef") r = std::isfinite(v) ? 1 : 0;
+    else if (name == "isnormalf") r = std::isnormal(v) ? 1 : 0;
+    cpu.SetReturnValue(static_cast<uint64_t>(r));
     return true;
   }
   for (const UnaryDouble& entry : kUnaryDouble) {
@@ -245,6 +308,32 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
   }
   if (name == "lrintf" || name == "llrintf") {
     cpu.SetReturnValue(static_cast<uint64_t>(::llrintf(cpu.ReadFloat(0))));
+    return true;
+  }
+  if (name == "lround" || name == "llround") {
+    cpu.SetReturnValue(static_cast<uint64_t>(::llround(cpu.ReadDouble(0))));
+    return true;
+  }
+  if (name == "lroundf" || name == "llroundf") {
+    cpu.SetReturnValue(static_cast<uint64_t>(::llroundf(cpu.ReadFloat(0))));
+    return true;
+  }
+  if (name == "lroundl" || name == "llroundl") {
+    long double value = 0;
+    std::memcpy(&value, cpu.context().vector[0], sizeof(value));
+    cpu.SetReturnValue(static_cast<uint64_t>(::llroundl(value)));
+    return true;
+  }
+  if (name == "ldexpl") {
+    long double value = 0;
+    std::memcpy(&value, cpu.context().vector[0], sizeof(value));
+    const long double result =
+        ::ldexpl(value, static_cast<int>(cpu.ReadX(0)));
+    std::memcpy(cpu.context().vector[0], &result, sizeof(result));
+    return true;
+  }
+  if (name == "fegetexceptflag" || name == "fesetexceptflag") {
+    cpu.SetReturnValue(0);
     return true;
   }
   if (name == "feclearexcept" || name == "feraiseexcept") {

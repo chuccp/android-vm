@@ -622,6 +622,15 @@ public final class InputRouter {
                     }
                     pressHostView(hit);
                     gestureHitObjectId = hit.objectId;
+                    android.util.Log.i("NestVmImeDbg", "down xy=" + event.getX() + "," + event.getY()
+                            + " hit=" + hit.objectId + " cls=" + hit.className
+                            + " role=" + hit.semanticRole + " rp=" + hit.renderPath
+                            + " flags=" + hit.flags + " bounds="
+                            + java.util.Arrays.toString(hit.bounds)
+                            + " parent=" + hit.parentId + " layer=" + hit.layerId
+                            + " layers=" + store.index().layers().size()
+                            + " activeLayer=" + (overlay.activeOverlayLayer() == null ? -1 : overlay.activeOverlayLayer().layerId)
+                            + " children=" + hitChildrenSummary(hit));
                     final boolean insideDrawer = openDrawer != null
                             && overlayLayer == null
                             && geometry.isInside(hit, openDrawer);
@@ -657,8 +666,16 @@ public final class InputRouter {
                         }
                     }
                     if (editable) {
-                        semanticFocus(hit.objectId, true);
+                        android.util.Log.i("NestVmImeDbg", "hit editable id=" + hit.objectId
+                                + " cls=" + hit.className + " flags=" + hit.flags
+                                + " focused=" + ((hit.flags & SceneSemantics.FLAG_FOCUSED) != 0));
+                        String fs = semanticFocus(hit.objectId, true);
+                        android.util.Log.i("NestVmImeDbg", "semanticFocus=" + fs);
                         editor.focus(hit);
+                    } else if (hit != null && hit.className != null
+                            && hit.className.contains("Edit")) {
+                        android.util.Log.i("NestVmImeDbg", "hit non-editable id=" + hit.objectId
+                                + " cls=" + hit.className + " flags=" + hit.flags);
                     }
                     if (hostRange) {
                         beginHostRangeGesture(hit, event);
@@ -1138,5 +1155,17 @@ public final class InputRouter {
         if (overscroll == null || overscroll.length < 3) return;
         viewport.updateTransientOverscroll(overscroll[1], overscroll[2]);
         host.invalidate();
+    }
+
+    private String hitChildrenSummary(SceneNode hit) {
+        StringBuilder sb = new StringBuilder("[");
+        for (SceneNode c : store.children(hit.objectId)) {
+            sb.append(c.objectId).append(':').append(c.className)
+              .append(":f").append(c.flags).append(":r").append(c.semanticRole)
+              .append(":p").append(c.renderPath).append(":b")
+              .append(java.util.Arrays.toString(c.bounds)).append(" child=")
+              .append(store.children(c.objectId).size()).append("; ");
+        }
+        return sb.append(']').toString();
     }
 }

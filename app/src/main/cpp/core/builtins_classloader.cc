@@ -134,6 +134,22 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
   classpath::LoaderState* st = reg.Lookup(self);
   classpath::LoaderState* parent =
       st != nullptr ? (st->parent != nullptr ? st->parent : reg.boot()) : reg.boot();
+  // 数组类由 VM 依据元素类合成，不交给 Java loadClass（其入参是点号数组名，
+  // 各实现普遍不解析，容易错返回元素类本身）。
+  if (!desc.empty() && desc.front() == '[') {
+    if (VClass* k = state.linker->FindClass(&state, self, desc)) {
+      Value r{};
+      r.ref = k;
+      return r;
+    }
+    if (state.HasPendingException()) {
+      *ok = false;
+      return Value{};
+    }
+    state.ThrowNew("Ljava/lang/ClassNotFoundException;", name);
+    *ok = false;
+    return Value{};
+  }
   // 1. 双亲委派：parent.loadClass 虚拟调用（ART Java 模板）；boot 无对象走原生链
   if (parent->loader_object != nullptr && parent->loader_object != self) {
     std::u16string udot = DecodeModifiedUtf8(name);
@@ -616,6 +632,24 @@ Value DexGetClassNameList(VMState& state, VObject* self, const Value* args, size
   Value r{};
   r.ref = arr;
   return r;
+}
+
+// Android 14+ 公开 DexFile.getClassNameList(Object)：JNI 兼容入口。
+Value DexGetClassNameListObject(VMState& state, VObject* self, const Value* args, size_t n,
+                                bool* ok) {
+  (void)self;
+  (void)n;
+  int64_t cookie = 0;
+  if (n >= 1 && args[0].ref != nullptr) {
+    VClass* dex_cls = state.linker->FindClass("Ldalvik/system/DexFile;");
+    VField* cookie_field = dex_cls != nullptr ? FindInstanceField(dex_cls, "mCookie") : nullptr;
+    if (cookie_field != nullptr) {
+      cookie = GetLField(static_cast<VObject*>(args[0].ref), cookie_field->offset);
+    }
+  }
+  Value arg{};
+  arg.l = cookie;
+  return DexGetClassNameList(state, nullptr, &arg, 1, ok);
 }
 
 // dalvik/system/DexFile.closeDexFile(cookie)：清缓存；未注册才移除；全删净 true

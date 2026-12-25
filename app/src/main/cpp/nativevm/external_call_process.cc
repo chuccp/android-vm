@@ -658,6 +658,10 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(pid < 0 ? set_syscall_error(errno == 0 ? EAGAIN : errno)
                           : set_result(static_cast<uint64_t>(child_pid)));
   }
+  if (name == "vfork") {
+    // 不模拟共享地址空间的 vfork；libnesdk 等仅在极少数子进程路径使用。
+    return finish(set_syscall_error(ENOSYS));
+  }
   if (name == "fork") {
     const uint32_t child_pid =
         child_pid_allocator_ != nullptr

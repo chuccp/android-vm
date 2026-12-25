@@ -341,8 +341,10 @@ public class LinearLayout extends ViewGroup {
                     ? child.getMeasuredHeight() + mt + mb
                     : child.getMeasuredWidth() + ml + mr;
         }
-        final int mainSlack = Math.max(0,
-                (vertical ? contentH : contentW) - usedMain);
+        // AOSP 口径不夹断负剩余：子项总尺寸超过容器且 gravity 居中/末尾时，
+        // 起始偏移为负（如 63px 底部导航内放 117px 高、bottom 对齐的 tab 项，
+        // 其 top = 63 - 117 - bottomMargin = -58）。
+        final int mainSlack = (vertical ? contentH : contentW) - usedMain;
         final int mainOffset = Math.round(mainSlack * gravityFactor(vertical ? vGrav : hGrav));
         final int crossGrav = vertical ? hGrav : vGrav;
         int cursorX = padLeft;
@@ -375,14 +377,14 @@ public class LinearLayout extends ViewGroup {
             final int childHGrav = childGravity < 0 ? 0 : (childGravity & 0x07);
             final int childVGrav = childGravity < 0 ? 0 : ((childGravity >> 4) & 0x07);
             if (vertical) {
-                final int crossSlack = Math.max(0, contentW - (childWidth + ml + mr));
+                final int crossSlack = contentW - (childWidth + ml + mr);
                 final int childLeft = cursorX + ml
                         + Math.round(crossSlack * gravityFactor(childHGrav));
                 final int childTop = cursorY + mt;
                 child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
                 cursorY = childTop + childHeight + mb;
             } else {
-                final int crossSlack = Math.max(0, contentH - (childHeight + mt + mb));
+                final int crossSlack = contentH - (childHeight + mt + mb);
                 final int childLeft = cursorX + ml;
                 final int childTop = cursorY + mt
                         + Math.round(crossSlack * gravityFactor(childVGrav));

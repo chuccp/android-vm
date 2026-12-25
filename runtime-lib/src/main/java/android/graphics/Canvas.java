@@ -76,6 +76,14 @@ public class Canvas {
 
     public native void restoreToCount(int saveCount);
 
+    /** AOSP Canvas：设置/读取绘制过滤器（VM 绘制管线暂无 DrawFilter 后端，保留状态面）。 */
+    public DrawFilter getDrawFilter() {
+        return null;
+    }
+
+    public void setDrawFilter(DrawFilter filter) {
+    }
+
     public native boolean clipRect(float left, float top, float right, float bottom);
 
     public native boolean clipRect(int left, int top, int right, int bottom);

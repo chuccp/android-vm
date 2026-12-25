@@ -14,7 +14,7 @@ public final class CalendarContract {
     public static final java.lang.String ACTION_VIEW_MANAGED_PROFILE_CALENDAR_EVENT = "android.provider.calendar.action.VIEW_MANAGED_PROFILE_CALENDAR_EVENT";
     public static final java.lang.String AUTHORITY = "com.android.calendar";
     public static final java.lang.String CALLER_IS_SYNCADAPTER = "caller_is_syncadapter";
-    public static final android.net.Uri CONTENT_URI = null;
+    public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar");
     public static final java.lang.String EXTRA_CUSTOM_APP_URI = "customAppUri";
     public static final java.lang.String EXTRA_EVENT_ALL_DAY = "allDay";
     public static final java.lang.String EXTRA_EVENT_BEGIN_TIME = "beginTime";
@@ -30,7 +30,7 @@ public final class CalendarContract {
 
     public final class Attendees implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/attendees");
 
         public Attendees() {
         }
@@ -68,8 +68,8 @@ public final class CalendarContract {
 
     public final class CalendarAlerts implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
-        public static final android.net.Uri CONTENT_URI_BY_INSTANCE = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/calendar_alerts");
+        public static final android.net.Uri CONTENT_URI_BY_INSTANCE = android.net.Uri.parse("content://com.android.calendar/calendar_alerts/by_instance");
 
         public CalendarAlerts() {
         }
@@ -99,7 +99,7 @@ public final class CalendarContract {
         public static final java.lang.String KEY_TIMEZONE_TYPE = "timezoneType";
         public static final java.lang.String TIMEZONE_TYPE_AUTO = "auto";
         public static final java.lang.String TIMEZONE_TYPE_HOME = "home";
-        public static final android.net.Uri URI = null;
+        public static final android.net.Uri URI = android.net.Uri.parse("content://com.android.calendar/calendar_cache");
 
         public CalendarCache() {
         }
@@ -141,7 +141,7 @@ public final class CalendarContract {
 
     public final class CalendarEntity implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/calendar_entities");
 
         public CalendarEntity() {
         }
@@ -168,9 +168,9 @@ public final class CalendarContract {
     public final class Calendars implements android.provider.BaseColumns {
 
         public static final java.lang.String CALENDAR_LOCATION = "calendar_location";
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/calendars");
         public static final java.lang.String DEFAULT_SORT_ORDER = "calendar_displayName";
-        public static final android.net.Uri ENTERPRISE_CONTENT_URI = null;
+        public static final android.net.Uri ENTERPRISE_CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/calendars");
         public static final java.lang.String NAME = "name";
 
         public Calendars() {
@@ -179,7 +179,7 @@ public final class CalendarContract {
 
     public final class Colors implements android.provider.CalendarContract.ColorsColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/colors");
 
         public Colors() {
         }
@@ -196,7 +196,7 @@ public final class CalendarContract {
 
     public final class EventDays implements android.provider.CalendarContract.EventDaysColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/eventdays");
 
         public EventDays() {
         }
@@ -214,9 +214,9 @@ public final class CalendarContract {
 
     public final class Events implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_EXCEPTION_URI = null;
-        public static final android.net.Uri CONTENT_URI = null;
-        public static final android.net.Uri ENTERPRISE_CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_EXCEPTION_URI = android.net.Uri.parse("content://com.android.calendar/exception");
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/events");
+        public static final android.net.Uri ENTERPRISE_CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/events");
 
         public Events() {
         }
@@ -287,7 +287,7 @@ public final class CalendarContract {
 
     public final class EventsEntity implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/event_entities");
 
         public EventsEntity() {
         }
@@ -303,7 +303,7 @@ public final class CalendarContract {
 
     public final class ExtendedProperties implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/extendedproperties");
 
         public ExtendedProperties() {
         }
@@ -319,17 +319,17 @@ public final class CalendarContract {
     public final class Instances implements android.provider.BaseColumns {
 
         public static final java.lang.String BEGIN = "begin";
-        public static final android.net.Uri CONTENT_BY_DAY_URI = null;
-        public static final android.net.Uri CONTENT_SEARCH_BY_DAY_URI = null;
-        public static final android.net.Uri CONTENT_SEARCH_URI = null;
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_BY_DAY_URI = android.net.Uri.parse("content://com.android.calendar/instances/whenbyday");
+        public static final android.net.Uri CONTENT_SEARCH_BY_DAY_URI = android.net.Uri.parse("content://com.android.calendar/instances/searchbyday");
+        public static final android.net.Uri CONTENT_SEARCH_URI = android.net.Uri.parse("content://com.android.calendar/instances/search");
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/instances/when");
         public static final java.lang.String END = "end";
         public static final java.lang.String END_DAY = "endDay";
         public static final java.lang.String END_MINUTE = "endMinute";
-        public static final android.net.Uri ENTERPRISE_CONTENT_BY_DAY_URI = null;
-        public static final android.net.Uri ENTERPRISE_CONTENT_SEARCH_BY_DAY_URI = null;
-        public static final android.net.Uri ENTERPRISE_CONTENT_SEARCH_URI = null;
-        public static final android.net.Uri ENTERPRISE_CONTENT_URI = null;
+        public static final android.net.Uri ENTERPRISE_CONTENT_BY_DAY_URI = android.net.Uri.parse("content://com.android.calendar/instances/whenbyday");
+        public static final android.net.Uri ENTERPRISE_CONTENT_SEARCH_BY_DAY_URI = android.net.Uri.parse("content://com.android.calendar/instances/searchbyday");
+        public static final android.net.Uri ENTERPRISE_CONTENT_SEARCH_URI = android.net.Uri.parse("content://com.android.calendar/instances/search");
+        public static final android.net.Uri ENTERPRISE_CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/instances/when");
         public static final java.lang.String EVENT_ID = "event_id";
         public static final java.lang.String START_DAY = "startDay";
         public static final java.lang.String START_MINUTE = "startMinute";
@@ -348,7 +348,7 @@ public final class CalendarContract {
 
     public final class Reminders implements android.provider.BaseColumns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/reminders");
 
         public Reminders() {
         }
@@ -384,7 +384,7 @@ public final class CalendarContract {
 
     public final class SyncState implements android.provider.SyncStateContract.Columns {
 
-        public static final android.net.Uri CONTENT_URI = null;
+        public static final android.net.Uri CONTENT_URI = android.net.Uri.parse("content://com.android.calendar/syncstate");
 
         public SyncState() {
         }

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -270,7 +271,9 @@ class Heap {
   };
   std::unordered_map<const void*, ExternalResource> external_resources_;
   size_t alloc_count_ = 0;
-  std::unordered_map<size_t, std::vector<void*>> free_lists_;
+  // 按实际空闲块字节数索引（升序）：分配时 lower_bound 取最小可容纳块并切分，
+  // 避免精确尺寸匹配在长生命周期 App 下产生 128 个 region 仍几乎全空转的碎片。
+  std::map<size_t, std::vector<void*>> free_lists_;
   size_t free_block_total_ = 0;
   size_t capacity_;
   size_t used_ = 0;

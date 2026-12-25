@@ -254,6 +254,36 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
                        static_cast<float>(TouchViewInt(content, "mTop")) -
                        TouchViewFloat(content, "mTranslationY");
   const std::string status = DispatchTouchTo(state, content, event, root_x, root_y);
+  if (status != "handled" && action == 0) {
+    int child_count = TouchViewInt(content, "mChildrenCount", -1);
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "NestVmTouchDbg root=%s ptr=%p l=%d t=%d w=%d h=%d sx=%d sy=%d tr=%.1f,%.1f vis=%d kids=%d xy=%.1f,%.1f",
+        content->klass ? content->klass->descriptor.c_str() : "?",
+        (void*)content, TouchViewInt(content, "mLeft"), TouchViewInt(content, "mTop"),
+        TouchViewInt(content, "mRight") - TouchViewInt(content, "mLeft"),
+        TouchViewInt(content, "mBottom") - TouchViewInt(content, "mTop"),
+        TouchViewInt(content, "mScrollX"), TouchViewInt(content, "mScrollY"),
+        TouchViewFloat(content, "mTranslationX"), TouchViewFloat(content, "mTranslationY"),
+        TouchViewInt(content, "mVisibility", -1), child_count, root_x, root_y);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmTouchDbg", "%s", buf);
+    if (VField* f = FindInstanceField(content->klass, "mChildren")) {
+      VArray* arr = reinterpret_cast<VArray*>(GetRefField(content, f->offset));
+      if (arr != nullptr) {
+        for (int i = 0; i < arr->length && i < 8; ++i) {
+          VObject* c = reinterpret_cast<VObject*>(GetArrRef(arr, i));
+          if (c == nullptr || c->klass == nullptr) continue;
+          int lx = TouchViewInt(c, "mLeft"), ty = TouchViewInt(c, "mTop");
+          int r = TouchViewInt(c, "mRight"), b = TouchViewInt(c, "mBottom");
+          std::snprintf(buf, sizeof(buf),
+              "NestVmTouchDbg  child[%d] %s l=%d t=%d r=%d b=%d vis=%d click=%d",
+              i, c->klass->descriptor.c_str(), lx, ty, r, b,
+              TouchViewInt(c, "mVisibility", -1), TouchViewInt(c, "mClickable", -1));
+          __android_log_print(ANDROID_LOG_INFO, "NestVmTouchDbg", "%s", buf);
+        }
+      }
+    }
+  }
   if (action == 0) {
     state.guest.input.pointer_down_time = event.down_time;
     state.guest.input.pointer_handled = status == "handled";

@@ -1,6 +1,7 @@
 package android.media.session;
 
 import android.content.Context;
+import android.media.MediaDescription;
 import android.media.MediaMetadata;
 import android.os.Bundle;
 
@@ -17,8 +18,13 @@ public final class MediaSession {
     private MediaMetadata mMetadata;
     private PlaybackState mPlaybackState;
     private final List<MediaController> mControllers = new ArrayList<MediaController>();
+    private Queue mQueue;
 
     public MediaSession(Context context, String tag) {
+        this(context, tag, null);
+    }
+
+    public MediaSession(Context context, String tag, Bundle sessionInfo) {
         mContext = context;
         mTag = tag;
         mToken = new Token(this);
@@ -74,6 +80,40 @@ public final class MediaSession {
     }
 
     public void setSessionActivity(android.app.PendingIntent intent) {
+    }
+
+    public void setMediaButtonReceiver(android.app.PendingIntent receiver) {
+    }
+
+    public void setExtras(Bundle extras) {
+    }
+
+    public void sendSessionEvent(String event, Bundle extras) {
+    }
+
+    public void setQueueTitle(CharSequence title) {
+    }
+
+    public void setRatingType(int type) {
+    }
+
+    public void setPlaybackToLocal(android.media.AudioAttributes attributes) {
+    }
+
+    public void setPlaybackToRemote(android.media.VolumeProvider volumeProvider) {
+    }
+
+    public MediaSessionManager.RemoteUserInfo getCurrentControllerInfo() {
+        return new MediaSessionManager.RemoteUserInfo("com.netease.cloudmusic",
+                android.os.Process.myPid(), android.os.Process.myUid());
+    }
+
+    public void setQueue(List<QueueItem> queue) {
+        mQueue = queue == null ? null : new Queue(queue);
+    }
+
+    public Queue getQueue() {
+        return mQueue;
     }
 
     public void release() {
@@ -134,8 +174,61 @@ public final class MediaSession {
     public static final class QueueItem {
         public static final long UNKNOWN_ID = -1;
 
-        public int getQueueId() {
-            return 0;
+        private final MediaDescription mDescription;
+        private final long mId;
+
+        public QueueItem(MediaDescription description, long id) {
+            mDescription = description;
+            mId = id;
+        }
+
+        public MediaDescription getDescription() {
+            return mDescription;
+        }
+
+        public long getQueueId() {
+            return mId;
+        }
+
+        @Override
+        public String toString() {
+            return "MediaSession.QueueItem { Description=" + mDescription
+                    + ", Id=" + mId + " }";
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof QueueItem)) return false;
+            QueueItem other = (QueueItem) o;
+            return mId == other.mId && mDescription == other.mDescription;
+        }
+
+        @Override
+        public int hashCode() {
+            return (mDescription == null ? 0 : mDescription.hashCode())
+                    ^ (int) (mId ^ (mId >>> 32));
+        }
+    }
+
+    /** A queue of items, returned by getQueue(). */
+    public static final class Queue {
+        private final List<QueueItem> mItems;
+
+        public Queue(List<QueueItem> items) {
+            mItems = items == null ? new ArrayList<QueueItem>() : items;
+        }
+
+        public QueueItem getItemAt(int index) {
+            return mItems.get(index);
+        }
+
+        public int getSize() {
+            return mItems.size();
+        }
+
+        public boolean isEmpty() {
+            return mItems.isEmpty();
         }
     }
 

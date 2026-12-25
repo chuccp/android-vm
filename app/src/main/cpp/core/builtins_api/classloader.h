@@ -25,6 +25,7 @@ Value CLLoadClassWithResolve(VMState& state, VObject* self, const Value* args, s
 Value DexCloseDexFile(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexDefineClassNative(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexGetClassNameList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value DexGetClassNameListObject(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexLoadDex(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value DexOpenDexFile(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

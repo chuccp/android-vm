@@ -417,6 +417,13 @@ VObject* NewNetworkRequest(VMState& state) {
 // WifiManager / WifiInfo
 // ---------------------------------------------------------------------------
 
+Value WifiCreateLock(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.ref = Alloc(state, "Landroid/net/wifi/WifiManager$WifiLock;");
+  return r;
+}
+
 Value WifiGetConnectionInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
@@ -636,6 +643,23 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
     AddIntrinsicMethod(wifi, "isWifiEnabled", {}, "Z", kPub, WifiIsEnabled);
     AddIntrinsicMethod(wifi, "setWifiEnabled", {"Z"}, "Z", kPub, WifiIsEnabled);
     AddIntrinsicMethod(wifi, "getWifiState", {}, "I", kPub, WifiGetState);
+    AddIntrinsicMethod(wifi, "createWifiLock", {"I", "Ljava/lang/String;"},
+                       "Landroid/net/wifi/WifiManager$WifiLock;", kPub, WifiCreateLock);
+    AddIntrinsicMethod(wifi, "createWifiLock", {"Ljava/lang/String;"},
+                       "Landroid/net/wifi/WifiManager$WifiLock;", kPub, WifiCreateLock);
+  }
+  VClass* wifi_lock = MakeClass(linker, all, "Landroid/net/wifi/WifiManager$WifiLock;",
+                                object, 8, kPub);
+  if (wifi_lock != nullptr) {
+    AddIntrinsicMethod(wifi_lock, "<init>", {"Landroid/net/wifi/WifiManager;"}, "V",
+                       kPub | kCtor, NetNoOp);
+    AddIntrinsicMethod(wifi_lock, "<init>", {}, "V", kPub | kCtor, NetNoOp);
+    AddIntrinsicMethod(wifi_lock, "acquire", {}, "V", kPub, NetNoOp);
+    AddIntrinsicMethod(wifi_lock, "release", {}, "V", kPub, NetNoOp);
+    AddIntrinsicMethod(wifi_lock, "setReferenceCounted", {"Z"}, "V", kPub, NetNoOp);
+    AddIntrinsicMethod(wifi_lock, "isHeld", {}, "Z", kPub, NetZeroInt);
+    AddIntrinsicMethod(wifi_lock, "setWorkSource", {"Landroid/os/WorkSource;"}, "V", kPub,
+                       NetNoOp);
   }
 }
 

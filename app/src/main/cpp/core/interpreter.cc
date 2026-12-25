@@ -2648,6 +2648,110 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
       if (--(*depth) == 0) GuestThreadSetInGuest(false);
     }
   } guest_call_presence(t_guest_call_depth);
+#if defined(__ANDROID__)
+  static const bool rpctrace = [] {
+    char v[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.rpctrace", v) > 0 && v[0] == '1';
+  }();
+  if (__builtin_expect(rpctrace, 0) &&
+      method != nullptr && method->declaring != nullptr) {
+    const std::string& tdbg = method->declaring->descriptor;
+    const std::string& ndbg = method->name;
+    bool hit = tdbg.find("NativeRpcModule") != std::string::npos ||
+               tdbg.find("RpcInnerDispatcher") != std::string::npos ||
+               tdbg.find("module/reactnative/rpc/b;") != std::string::npos ||
+               tdbg.find("MsgUnpackUtils;") != std::string::npos ||
+               tdbg.find("sl1/d0") != std::string::npos ||
+               tdbg.find("Lee0/") != std::string::npos ||
+               (tdbg.find("core/jsbridge/b;") != std::string::npos &&
+                (ndbg == "getHandler" || ndbg == "dispatchRpcMessage" ||
+                 ndbg == "invokeThreadType"));
+    bool sfcdbg = tdbg.find("common/ServiceFacade;") != std::string::npos &&
+                  (ndbg == "get" || ndbg == "put" || ndbg == "putProvider");
+    if (sfcdbg && arg_count >= 1 && method->IsStatic() && args[0].ref != nullptr) {
+      VClass* kk = reinterpret_cast<VClass*>(args[0].ref);
+      if (kk->vclass_magic == VClass::kMagic) {
+        const std::string& kd = kk->descriptor;
+        if (ndbg != "get" || kd.find("INetworkService") != std::string::npos ||
+            kd.find("ICustomConfig") != std::string::npos ||
+            kd.find("monitor/Monitor;") != std::string::npos) hit = true;
+      }
+    }
+    if (tdbg.find("reactnative/w0;") != std::string::npos && ndbg == "<init>") hit = true;
+    if (tdbg.find("reactnative/d0;") != std::string::npos && ndbg == "h") hit = true;
+    auto task_name = [&](size_t ai) -> std::string {
+      if (ai >= arg_count || args[ai].ref == nullptr) return "null";
+      ObjHeader* o = args[ai].ref;
+      if (o->klass == nullptr) return "?";
+      VField* f = object_access::FindInstanceField(o->klass, "name");
+      if (f == nullptr) return "?";
+      ObjHeader* sn = object_access::GetRefField(reinterpret_cast<VObject*>(o), f->offset);
+      if (sn == nullptr) return "null";
+      if (sn->klass == nullptr || sn->klass->descriptor != "Ljava/lang/String;") return "?";
+      return GuestStringUtf8(sn);
+    };
+    const bool startup_dbg =
+        (tdbg.find("ei/g0;") != std::string::npos && (ndbg == "u" || ndbg == "t")) ||
+        (tdbg.find("ei/u;") != std::string::npos && ndbg == "n") ||
+        (tdbg.find("core/startup/StartupTask;") != std::string::npos &&
+         (ndbg == "run" || ndbg == "setDone"));
+    if (startup_dbg) {
+      if (tdbg.find("ei/u;") != std::string::npos && ndbg == "n") {
+        std::string ectx = "?";
+        if (arg_count > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr)
+          ectx = args[1].ref->klass->descriptor;
+        __android_log_print(ANDROID_LOG_INFO, "NestVmRpc",
+                            "StartupTask THROW task=%s ex=%s tid=%d",
+                            task_name(2).c_str(), ectx.c_str(), (int)syscall(SYS_gettid));
+      } else if (tdbg.find("ei/g0;") != std::string::npos && ndbg == "t") {
+        long ms = -1;
+        if (arg_count > 2) ms = static_cast<long>(args[2].l);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmRpc",
+                            "StartupTask DONE task=%s ms=%ld tid=%d",
+                            task_name(1).c_str(), ms, (int)syscall(SYS_gettid));
+      } else if (tdbg.find("ei/g0;") != std::string::npos && ndbg == "u") {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmRpc",
+                            "StartupTask START task=%s tid=%d",
+                            task_name(1).c_str(), (int)syscall(SYS_gettid));
+      } else {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmRpc",
+                            "StartupTask CALL %s task=%s tid=%d", ndbg.c_str(),
+                            task_name(1).c_str(), (int)syscall(SYS_gettid));
+      }
+    }
+    if (hit) {
+      auto describe_arg = [&](size_t ai) -> std::string {
+        if (ai >= arg_count) return "-";
+        if (!method->IsStatic() && ai == 0) return "this";
+        size_t pi = method->IsStatic() ? ai : ai - 1;
+        if (pi >= method->param_types.size()) return "-";
+        const std::string& pt = method->param_types[pi];
+        char c = pt.empty() ? '\0' : pt[0];
+        if (c != 'L' && c != '[') return "prim";
+        ObjHeader* o = args[ai].ref;
+        if (o == nullptr) return "null";
+        if (pt == "Ljava/lang/Class;") {
+          VClass* k = reinterpret_cast<VClass*>(o);
+          char buf[512];
+          std::snprintf(buf, sizeof(buf), "Class@%p(%s)%s", (void*)k,
+                        k->descriptor.empty() ? "?" : k->descriptor.c_str(),
+                        (k->vclass_magic == VClass::kMagic) ? "" : "?");
+          return std::string(buf);
+        }
+        std::string r = o->klass != nullptr ? o->klass->descriptor : std::string("?");
+        if (r == "Ljava/lang/String;") r += "(" + GuestStringUtf8(o) + ")";
+        return r;
+      };
+      const size_t dai1 = method->IsStatic() ? 0 : 1;
+      const size_t dai2 = method->IsStatic() ? 1 : 2;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmRpc",
+                          "call %s.%s argc=%zu a1=%s a2=%s tid=%d",
+                          tdbg.c_str(), ndbg.c_str(), arg_count,
+                          describe_arg(dai1).c_str(), describe_arg(dai2).c_str(),
+                          (int)syscall(SYS_gettid));
+    }
+  }
+#endif
   if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
       *t_guest_call_depth >= 400 && *t_guest_call_depth < 430 && method != nullptr) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmRecur", "depth=%d decl=%s name=%s sig=%s",

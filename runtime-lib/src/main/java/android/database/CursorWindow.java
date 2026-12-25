@@ -22,6 +22,7 @@ public class CursorWindow {
     public boolean allocRow() { return true; }
     public void freeLastRow() {}
     public void close() {}
+    public void clear() { mStartPosition = 0; mNumRows = 0; mNumColumns = 0; }
     public int getType(int row, int column) { return FIELD_TYPE_NULL; }
     public boolean putNull(int row, int column) { return true; }
     public boolean putLong(long value, int row, int column) { return true; }

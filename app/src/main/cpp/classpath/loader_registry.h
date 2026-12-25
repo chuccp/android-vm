@@ -40,7 +40,14 @@ inline std::string DescriptorToDot(std::string_view descriptor) {
 
 inline std::string DotToDescriptor(std::string_view dot) {
   if (dot.empty()) return std::string(dot);
-  if (dot.front() == 'L' || dot.front() == '[') return std::string(dot);  // 已是 descriptor
+  if (dot.front() == '[') {
+    // ObjectStreamClass / Class.forName 的数组名是点号形式（[Ljava.lang.String;），
+    // 内部描述符统一用斜杠；原样返回会让 FindClass 的数组分支剥离 '[' 后找不到元素类。
+    std::string desc(dot);
+    std::replace(desc.begin(), desc.end(), '.', '/');
+    return desc;
+  }
+  if (dot.front() == 'L') return std::string(dot);  // 已是 descriptor
   std::string desc = "L";
   for (char c : dot) desc.push_back(c == '.' ? '/' : c);
   desc.push_back(';');

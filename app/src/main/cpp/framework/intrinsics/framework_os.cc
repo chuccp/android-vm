@@ -43,6 +43,10 @@ constexpr int ANDROID_LOG_FATAL = 7;
 #include <sys/utsname.h>
 
 #include <atomic>
+
+// 仅标记「当前宿主线程正由消息泵驱动其 guest Looper」（per-thread：其他 guest 线程
+// 在消息派发期间启动时不得被误判为泵重入，否则新线程的 Looper.loop 会立即退出）。
+static thread_local bool g_looper_pumping_this_thread = false;
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -556,6 +560,13 @@ Value VmLooperWake(VMState&, VObject*, const Value*, size_t, bool* ok) {
   return Value{};
 }
 
+Value VmLooperIsPumping(VMState&, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value result{};
+  result.i = g_looper_pumping_this_thread ? 1 : 0;
+  return result;
+}
+
 namespace {
 
 // Handler 投递（AOSP sendMessageAtTime 收敛面）
@@ -792,6 +803,11 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched,
     }
 #endif
     if (!DispatchMessage(state, target, msg)) {
+      ObjHeader* pex = state.pending_exception;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmPumpErr",
+                          "dispatch failed target=%s pending=%s",
+                          target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
+                          pex != nullptr && pex->klass != nullptr ? pex->klass->descriptor.c_str() : "(none)");
       if (error != nullptr) {
         *error = std::string("message dispatch failed in pump: ") +
                  (state.HasPendingException() ? "(guest exception pending)" : "invoke failed");
@@ -810,6 +826,8 @@ bool PumpQueuesRealtimeBudget(VMState& state, std::string* error,
                               bool time_budget) {
   if (state.guest.looper.pumping) return true;
   state.guest.looper.pumping = true;
+  const bool prev_pumping_this_thread = g_looper_pumping_this_thread;
+  g_looper_pumping_this_thread = true;
   size_t dispatched = 0;
   VObject* thread = PumpCurrentThread(state);
   VObject* looper = nullptr;
@@ -825,6 +843,7 @@ bool PumpQueuesRealtimeBudget(VMState& state, std::string* error,
     }
   }
   state.guest.looper.pumping = false;
+  g_looper_pumping_this_thread = prev_pumping_this_thread;
   if (dispatched_out != nullptr) *dispatched_out = dispatched;
   return ok;
 }
@@ -1442,6 +1461,11 @@ Value LooperLoop(VMState& state, VObject* self, const Value* args, size_t n, boo
   (void)args;
   (void)n;
   *ok = true;
+  // 消息泵重入：当前线程已由 PumpQueuesRealtime* 驱动派发（state.guest.looper.pumping
+  // 为真），应用在处理消息时再次调用 Looper.loop()（如崩溃护栏把主循环包进
+  // Runnable 的常见写法）时，外层泵就是它的消息循环，直接返回让外层继续派发，
+  // 避免泵被嵌套循环永久占用、生命周期驱动拿不回控制权。
+  if (g_looper_pumping_this_thread) return Value{};
   Value ml = LooperMyLooper(state, nullptr, nullptr, 0, ok);
   if (!*ok) return Value{};
   VObject* looper = reinterpret_cast<VObject*>(ml.ref);

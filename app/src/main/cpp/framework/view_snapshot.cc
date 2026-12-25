@@ -1348,9 +1348,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         add(kPropTextColorHint, PropValue::Int(ViewI(view, "mHintTextColor")));
         add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
-        int32_t background_res = nestvm::runtime::GetViewBackgroundResource(state, view);
-        add(kPropBackgroundTint,
-            PropValue::Int(nestvm::runtime::GetViewBackgroundTint(state, view)));
+        // 背景资源/tint、nextFocus、scale 合并为单次辅助状态查找。
+        int32_t background_res = 0;
+        int32_t background_tint = 0;
+        int32_t next_focus_ids[4] = {0, 0, 0, 0};
+        float scale_x = 1.0f;
+        float scale_y = 1.0f;
+        if (!state.guest.view.view_aux.empty()) {
+          auto aux_it = state.guest.view.view_aux.find(view);
+          if (aux_it != state.guest.view.view_aux.end()) {
+            const auto &aux = aux_it->second;
+            background_res = aux.bg_resource;
+            background_tint = aux.bg_tint;
+            for (int i = 0; i < 4; ++i) next_focus_ids[i] = aux.next_focus[i];
+            scale_x = aux.scale_x;
+            scale_y = aux.scale_y;
+          }
+        }
+        add(kPropBackgroundTint, PropValue::Int(background_tint));
         add(kPropIsViewGroup, PropValue::Bool(IsViewGroupInstance(view)));
         add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
         add(kPropIsWebView, PropValue::Bool(IsWebViewInstance(view)));
@@ -1978,29 +1993,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                                 ? LocalGetIField(view, static_cast<uint32_t>(
                                                           cinfo.off_fits_system_windows)) != 0
                                 : GuestViewBool(state, view, "getFitsSystemWindows", false)));
-        int32_t next_focus_ids[4] = {0, 0, 0, 0};
-        if (!state.guest.view.view_next_focus.empty()) {
-          auto it = state.guest.view.view_next_focus.find(view);
-          if (it != state.guest.view.view_next_focus.end()) {
-            for (int i = 0; i < 4; ++i) {
-              next_focus_ids[i] = it->second[static_cast<size_t>(i)];
-            }
-          }
-        }
         add(kPropNextFocusUp, PropValue::Int(next_focus_ids[0]));
         add(kPropNextFocusDown, PropValue::Int(next_focus_ids[1]));
         add(kPropNextFocusLeft, PropValue::Int(next_focus_ids[2]));
         add(kPropNextFocusRight, PropValue::Int(next_focus_ids[3]));
-        float scale_x = 1.0f;
-        if (!state.guest.view.view_scale_x.empty()) {
-          auto it = state.guest.view.view_scale_x.find(view);
-          if (it != state.guest.view.view_scale_x.end()) scale_x = it->second;
-        }
-        float scale_y = 1.0f;
-        if (!state.guest.view.view_scale_y.empty()) {
-          auto it = state.guest.view.view_scale_y.find(view);
-          if (it != state.guest.view.view_scale_y.end()) scale_y = it->second;
-        }
         add(kPropScale,
             PropValue::Point(static_cast<int32_t>(scale_x * 4096.0f),
                              static_cast<int32_t>(scale_y * 4096.0f)));
@@ -2105,6 +2101,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         float a=1.0f, dim=-1.0f;
         std::string txt, desc;
         bool hasBgDrawable=false;
+        int clip=1;
         for (const Prop& pr : n.props) {
           if (pr.key == kPropBounds) { l=pr.value.rect[0]; t=pr.value.rect[1]; r=pr.value.rect[2]; b=pr.value.rect[3]; }
           else if (pr.key == kPropVisibility) vis = pr.value.i;
@@ -2116,14 +2113,15 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           else if (pr.key == kPropContentDescription) desc = pr.value.s;
           else if (pr.key == kPropWindowDim) dim = pr.value.f;
           else if (pr.key == kPropBackgroundDrawable) hasBgDrawable = true;
+          else if (pr.key == kPropClipChildren) clip = pr.value.i != 0 ? 1 : 0;
         }
         if (txt.size() > 32) txt.resize(32);
         std::string clean;
         for (char ch : txt) clean += (ch == '\n' ? ' ' : ch);
         __android_log_print(ANDROID_LOG_INFO, "NestVmVT",
-            "#%zu p=%u %s [%d,%d,%d,%d] vis=%d a=%.2f bg=%08x bgr=%08x bgd=%d tc=%08x t=%s%s%s dim=%.2f",
+            "#%zu p=%u %s [%d,%d,%d,%d] vis=%d a=%.2f clip=%d bg=%08x bgr=%08x bgd=%d tc=%08x t=%s%s%s dim=%.2f",
             i, n.parent_id, n.class_name.c_str(),
-            l,t,r,b, vis, a, (unsigned)bg, (unsigned)bgr, (int)hasBgDrawable, (unsigned)tc,
+            l,t,r,b, vis, a, clip, (unsigned)bg, (unsigned)bgr, (int)hasBgDrawable, (unsigned)tc,
             clean.c_str(), desc.empty() ? "" : " cd=", desc.empty() ? "" : desc.substr(0,24).c_str(), dim);
       }
     }

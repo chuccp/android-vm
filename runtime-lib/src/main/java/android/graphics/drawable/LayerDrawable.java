@@ -13,9 +13,12 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     public static final int PADDING_MODE_STACK = 1;
 
     private Drawable[] mDrawables;
+    private int[] mIds;
 
     public LayerDrawable(android.graphics.drawable.Drawable[] a0) {
         mDrawables = a0 == null ? new Drawable[0] : a0.clone();
+        mIds = new int[mDrawables.length];
+        java.util.Arrays.fill(mIds, -1);
         for (Drawable d : mDrawables) {
             if (d != null) d.setCallback(this);
         }
@@ -37,22 +40,30 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
 
     public int addLayer(android.graphics.drawable.Drawable a0) {
         Drawable[] next = new Drawable[mDrawables.length + 1];
+        int[] nextIds = new int[mDrawables.length + 1];
         System.arraycopy(mDrawables, 0, next, 0, mDrawables.length);
+        System.arraycopy(mIds, 0, nextIds, 0, mIds.length);
         next[mDrawables.length] = a0;
+        nextIds[mDrawables.length] = -1;
         if (a0 != null) a0.setCallback(this);
         mDrawables = next;
+        mIds = nextIds;
         return next.length - 1;
     }
 
     public android.graphics.drawable.Drawable findDrawableByLayerId(int a0) {
-        return null;
+        int idx = findIndexByLayerId(a0);
+        return idx < 0 ? null : mDrawables[idx];
     }
 
     public void setId(int a0, int a1) {
+        if (mIds == null || a0 < 0 || a0 >= mIds.length) return;
+        mIds[a0] = a1;
     }
 
     public int getId(int a0) {
-        return 0;
+        if (mIds == null || a0 < 0 || a0 >= mIds.length) return -1;
+        return mIds[a0];
     }
 
     public int getNumberOfLayers() {
@@ -60,17 +71,28 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public boolean setDrawableByLayerId(int a0, android.graphics.drawable.Drawable a1) {
-        return false;
+        int idx = findIndexByLayerId(a0);
+        if (idx < 0) return false;
+        setDrawable(idx, a1);
+        return true;
     }
 
     public int findIndexByLayerId(int a0) {
-        return 0;
+        if (mIds == null) return -1;
+        for (int i = 0; i < mIds.length; i++) {
+            if (mIds[i] == a0) return i;
+        }
+        return -1;
     }
 
     public void setDrawable(int a0, android.graphics.drawable.Drawable a1) {
         if (mDrawables == null || a0 < 0 || a0 >= mDrawables.length) return;
         mDrawables[a0] = a1;
-        if (a1 != null) a1.setCallback(this);
+        if (a1 != null) {
+            a1.setCallback(this);
+            a1.setBounds(getBounds());
+        }
+        invalidateSelf();
     }
 
     public android.graphics.drawable.Drawable getDrawable(int a0) {
@@ -158,12 +180,15 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public void invalidateDrawable(android.graphics.drawable.Drawable a0) {
+        invalidateSelf();
     }
 
     public void scheduleDrawable(android.graphics.drawable.Drawable a0, java.lang.Runnable a1, long a2) {
+        scheduleSelf(a1, a2);
     }
 
     public void unscheduleDrawable(android.graphics.drawable.Drawable a0, java.lang.Runnable a1) {
+        unscheduleSelf(a1);
     }
 
     public void draw(android.graphics.Canvas a0) {
@@ -237,13 +262,26 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public void setAlpha(int a0) {
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) d.setAlpha(a0);
+            }
+        }
+        invalidateSelf();
     }
 
     public int getAlpha() {
-        return 0;
+        return mDrawables != null && mDrawables.length > 0 && mDrawables[0] != null
+                ? mDrawables[0].getAlpha() : 255;
     }
 
     public void setColorFilter(android.graphics.ColorFilter a0) {
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) d.setColorFilter(a0);
+            }
+        }
+        invalidateSelf();
     }
 
     public void setTintList(android.content.res.ColorStateList a0) {
@@ -286,23 +324,62 @@ public class LayerDrawable extends android.graphics.drawable.Drawable implements
     }
 
     public void onBoundsChange(android.graphics.Rect a0) {
+        if (mDrawables != null && a0 != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) d.setBounds(a0);
+            }
+        }
     }
 
     public int getIntrinsicWidth() {
-        return 0;
+        int max = 0;
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) max = Math.max(max, d.getIntrinsicWidth());
+            }
+        }
+        return max;
     }
 
     public int getIntrinsicHeight() {
-        return 0;
+        int max = 0;
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) max = Math.max(max, d.getIntrinsicHeight());
+            }
+        }
+        return max;
     }
 
     public android.graphics.drawable.Drawable.ConstantState getConstantState() {
-        return null;
+        return new android.graphics.drawable.Drawable.ConstantState() {
+            @Override
+            public Drawable newDrawable() {
+                return LayerDrawable.this;
+            }
+        };
     }
 
     public android.graphics.drawable.Drawable mutate() {
-        return null;
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) d.mutate();
+            }
+        }
+        return this;
     }
+
+    @Override
+    public void setBounds(int left, int top, int right, int bottom) {
+        super.setBounds(left, top, right, bottom);
+        if (mDrawables != null) {
+            for (Drawable d : mDrawables) {
+                if (d != null) d.setBounds(left, top, right, bottom);
+            }
+        }
+    }
+
+
 
     public boolean onLayoutDirectionChanged(int a0) {
         return false;
