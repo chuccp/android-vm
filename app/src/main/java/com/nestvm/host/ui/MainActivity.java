@@ -1,9 +1,18 @@
 package com.nestvm.host.ui;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.bluetooth.BluetoothA2dp;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothHeadset;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.media.AudioManager;
+import android.os.Build;
 import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Handler;
@@ -59,6 +68,7 @@ public class MainActivity extends Activity {
     private static final String TAG = "NestVmExam";
     private static final String TAG_OPEN = "NestVmOpen";
     private static final int REQ_IMPORT = 7001;
+    private static final int REQ_BLUETOOTH_CONNECT = 7002;
     private static final String STATE_APK_PATH = "active_apk_path";
 
     // v1 桌面配色
@@ -72,6 +82,7 @@ public class MainActivity extends Activity {
     private static final int COLOR_DIAG_TEXT = HostTheme.DIAG_TEXT;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private BroadcastReceiver audioRouteReceiver;
     private List<ApkEntry> apps;
     ApkCatalog apkCatalog;
     ApkCatalogController catalogController;
@@ -254,8 +265,57 @@ public class MainActivity extends Activity {
         if (savedInstanceState != null) {
             activeApkPath = savedInstanceState.getString(STATE_APK_PATH);
         }
+        registerAudioRouteReceiver();
+        requestBluetoothConnectPermissionIfNeeded();
         restoreRunningSession();
         handleIntent(getIntent());
+    }
+
+    private void registerAudioRouteReceiver() {
+        if (audioRouteReceiver != null) return;
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        filter.addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED);
+        filter.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
+        filter.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
+        filter.addAction(AudioManager.ACTION_HEADSET_PLUG);
+        filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        filter.addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED);
+        audioRouteReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                pushHostSnapshotAsync();
+            }
+        };
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(audioRouteReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(audioRouteReceiver, filter);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG_OPEN, "audio route receiver register failed", error);
+            audioRouteReceiver = null;
+        }
+    }
+
+    private void requestBluetoothConnectPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < 31) return;
+        try {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    == PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            requestPermissions(new String[] { Manifest.permission.BLUETOOTH_CONNECT },
+                    REQ_BLUETOOTH_CONNECT);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void pushHostSnapshotAsync() {
+        final Context appContext = getApplicationContext();
+        new Thread(() -> HostServiceSnapshot.push(appContext),
+                "nestvm-audio-route-push").start();
     }
 
     @Override
@@ -269,6 +329,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (audioRouteReceiver != null) {
+            try {
+                unregisterReceiver(audioRouteReceiver);
+            } catch (Throwable ignored) {
+            }
+            audioRouteReceiver = null;
+        }
         if (apkCatalog != null) apkCatalog.removeChangeListener(catalogChangeListener);
         HostApplication.from(this).sessionCoordinator().detach(sessionGateway);
         stopProgressPoll();
@@ -555,6 +622,10 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                            int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_BLUETOOTH_CONNECT) {
+            pushHostSnapshotAsync();
+            return;
+        }
         if (hostShell != null) hostShell.handleSettingsPermissionResult(requestCode);
     }
 

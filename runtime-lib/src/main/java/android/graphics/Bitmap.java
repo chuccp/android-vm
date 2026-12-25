@@ -151,12 +151,24 @@ public final class Bitmap {
         return this.mDensity;
     }
 
+    private static int scaleFromDensity(int size, int sourceDensity, int targetDensity) {
+        if (size == 0) return 0;
+        if (sourceDensity == 0 || targetDensity == 0 ||
+                sourceDensity == targetDensity) {
+            return size;
+        }
+        final long scaled = ((long) size * targetDensity +
+                (sourceDensity >> 1)) / sourceDensity;
+        final int result = (int) scaled;
+        return result != 0 ? result : 1;
+    }
+
     public int getScaledWidth(int targetDensity) {
-        return this.mWidth;
+        return scaleFromDensity(this.mWidth, this.mDensity, targetDensity);
     }
 
     public int getScaledHeight(int targetDensity) {
-        return this.mHeight;
+        return scaleFromDensity(this.mHeight, this.mDensity, targetDensity);
     }
 
     public int getPixel(int x, int y) {

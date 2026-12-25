@@ -14,20 +14,49 @@ public class AudioDeviceInfo {
     public static final int TYPE_WIRED_HEADSET = 3;
     public static final int TYPE_WIRED_HEADPHONES = 4;
     public static final int TYPE_BLUETOOTH_SCO = 7;
+    public static final int TYPE_BLUETOOTH_A2DP = 8;
+    public static final int TYPE_HDMI = 9;
+    public static final int TYPE_HDMI_ARC = 10;
+    public static final int TYPE_USB_DEVICE = 11;
+    public static final int TYPE_USB_ACCESSORY = 12;
+    public static final int TYPE_DOCK = 13;
+    public static final int TYPE_FM = 14;
     public static final int TYPE_BUILTIN_MIC = 15;
+    public static final int TYPE_FM_TUNER = 16;
+    public static final int TYPE_TV_TUNER = 17;
+    public static final int TYPE_TELEPHONY = 18;
+    public static final int TYPE_AUX_LINE = 19;
+    public static final int TYPE_IP = 20;
+    public static final int TYPE_BUS = 21;
+    public static final int TYPE_USB_HEADSET = 22;
+    public static final int TYPE_HEARING_AID = 23;
+    public static final int TYPE_BUILTIN_SPEAKER_SAFE = 24;
+    public static final int TYPE_REMOTE_SUBMIX = 25;
+    public static final int TYPE_BLE_HEADSET = 26;
+    public static final int TYPE_BLE_SPEAKER = 27;
+    public static final int TYPE_ECHO_REFERENCE = 28;
+    public static final int TYPE_HDMI_EARC = 29;
+    public static final int TYPE_BLE_BROADCAST = 30;
 
     private final int mId;
     private final int mType;
     private final boolean mSource;
     private final boolean mSink;
     private final String mProductName;
+    private final String mAddress;
 
     public AudioDeviceInfo(int id, int type, boolean source, boolean sink, String productName) {
+        this(id, type, source, sink, productName, "");
+    }
+
+    public AudioDeviceInfo(int id, int type, boolean source, boolean sink, String productName,
+                           String address) {
         mId = id;
         mType = type;
         mSource = source;
         mSink = sink;
         mProductName = productName == null ? "" : productName;
+        mAddress = address == null ? "" : address;
     }
 
     public int getId() {
@@ -55,15 +84,19 @@ public class AudioDeviceInfo {
     }
 
     public String getAddress() {
-        return "";
+        return mAddress;
     }
 
     public int[] getChannelCounts() {
-        return new int[] {2};
+        return mSource ? new int[] {1, 2} : new int[] {2};
     }
 
     public int[] getSampleRates() {
         return new int[] {44100, 48000};
+    }
+
+    public int[] getEncodings() {
+        return new int[] {android.media.AudioFormat.ENCODING_PCM_16BIT};
     }
 
     @Override

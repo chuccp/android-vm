@@ -144,6 +144,15 @@ Value HostGet(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 // Context.getSystemService("sensor") 落点 + android.hardware.VmHostSensors 钩子。
 VObject* AllocSensorManager(VMState& state);
 Value VmHostFeaturesHas(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// android.hardware.VmHostAudio：AudioTrack -> 宿主 AAudio 输出桥。
+Value VmHostAudioOpen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioPlay(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioPause(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioStop(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioFlush(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioRelease(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostAudioSetVolume(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostSensorsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostSensorsPoll(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 // 宿主通知桥（framework/intrinsics/framework_notification.cc + hostbridge/notification_bridge.cc）：

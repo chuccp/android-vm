@@ -1190,8 +1190,14 @@ int EffectiveSessionMainNice(const void* state, int logical_nice) {
   // -20 会在单核模拟器上和宿主动画渲染线程一起把 nice 0 的 OkHttp/Rx/解析
   // 后台线程饿死（首页首屏请求被 10s 超时）。这里保留 guest 的显式请求，但
   // 限制在普通应用线程可用的最高优先级 -8（AOSP java_prio_to_nice 上界）。
-  (void)state;
   int nice = logical_nice;
+  // 前台可见应用的主线程是交互关键路径：单核模拟器上后台 JS/原生模块线程
+  // 会同时抢占 CPU，把前台主线程压到 nice -8（AOSP 应用线程上界）可避免
+  // 登录页动画/点击长时间拿不到时间片；主线程阻塞等网络时后台线程仍可
+  // 独占 CPU。后台会话保持应用请求的原始优先级。
+  if (state != nullptr && IsForegroundGuestState(state) && nice > -8) {
+    nice = -8;
+  }
   if (nice < -8) nice = -8;
   if (nice > 19) nice = 19;
   return nice;

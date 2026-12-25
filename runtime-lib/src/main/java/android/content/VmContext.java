@@ -132,6 +132,16 @@ public final class VmContext {
     public static native String localeLanguage();
     public static native String localeCountry();
 
+    /** 宿主音频/蓝牙等快照字段（HostServiceSnapshot 投影，键名如 audio.* / bluetooth.*）；缺省 null。 */
+    public static native String hostSnapshotString(String key);
+    /** 宿主快照整数字段；缺省返回 fallback。 */
+    public static native int hostSnapshotInt(String key, int fallback);
+
+    /** 宿主 Telephony 快照字段（HostServiceSnapshot 的 telephony.* 投影）；缺省返回 null。 */
+    public static native String hostTelephonyString(String key);
+    /** 宿主 Telephony 整数快照字段；缺省返回 fallback。 */
+    public static native int hostTelephonyInt(String key, int fallback);
+
     /** VM 网络信息（宿主设置/HostServiceSnapshot 经 hostbridge network.* 下发）。 */
     public static native String networkSsid();
     public static native String networkBssid();

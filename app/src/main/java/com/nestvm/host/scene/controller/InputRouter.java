@@ -161,6 +161,7 @@ public final class InputRouter {
         }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewObjectClick(objectId);
+        android.util.Log.i("NestVmImeDbg", "semanticClick id=" + objectId + " -> " + status);
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
                 SceneRoutedEvent.TYPE_CLICK, objectId, 0f, 0f, 0, ""));
         diagnostics.recordInputToGuest(System.nanoTime() - start);
@@ -798,6 +799,11 @@ public final class InputRouter {
             pressedNavObjectId = 0;
         }
         if (action == MotionEvent.ACTION_CANCEL) pressedNavObjectId = 0;
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            android.util.Log.i("NestVmImeDbg", "up action=" + action + " scroll="
+                    + scrollGestureConsumed + " cancelled=" + rawTouchCancelled
+                    + " suppressed=" + rawTouchSuppressed + " rawGuest=" + rawGuestGesture);
+        }
         if (!scrollGestureConsumed && !rawTouchCancelled
                 && !rawTouchSuppressed) {
             dispatchRawTouch(event);

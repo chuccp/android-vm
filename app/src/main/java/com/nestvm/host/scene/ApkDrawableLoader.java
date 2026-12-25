@@ -34,7 +34,7 @@ public final class ApkDrawableLoader {
     private Resources resources;
     private ParcelFileDescriptor pfd;
     private ResourcesProvider provider;
-    private final Map<Integer, Drawable> cache = new HashMap<>();
+    private final Map<Integer, Drawable.ConstantState> cache = new HashMap<>();
     private boolean failed;
 
     public ApkDrawableLoader(Context context, String apkPath) {
@@ -44,21 +44,39 @@ public final class ApkDrawableLoader {
 
     public Drawable load(int resId) {
         if (resId == 0 || failed) return null;
-        Drawable cached = cache.get(resId);
-        if (cached != null) return cached;
+        Drawable.ConstantState cached = cache.get(resId);
+        if (cached != null) {
+            try {
+                Drawable clone = cached.newDrawable(resources);
+                if (clone != null) return clone.mutate();
+            } catch (Throwable ignored) {
+            }
+        }
         ensureResources();
         if (resources == null) return null;
         try {
             Drawable d = resources.getDrawable(resId, context.getTheme());
             if (d != null) {
-                cache.put(resId, d);
+                // 与 Resources.getDrawable 语义一致：不同 View 不能共享同一个
+                // Drawable 实例（bounds/callback/state 会互相覆盖）；只缓存
+                // ConstantState，每个调用点克隆独立实例。
+                Drawable.ConstantState state = d.getConstantState();
+                if (state != null) cache.put(resId, state);
+                if (state != null) {
+                    try {
+                        Drawable copy = state.newDrawable(resources);
+                        if (copy != null) d = copy.mutate();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 if (cache.size() <= 24) {
                     Log.i(TAG, "load 0x" + Integer.toHexString(resId) + " -> "
                             + d.getClass().getSimpleName() + " "
                             + d.getIntrinsicWidth() + "x" + d.getIntrinsicHeight());
                 }
+                return d;
             }
-            return d;
+            return null;
         } catch (Throwable t) {
             Log.w(TAG, "load 0x" + Integer.toHexString(resId) + " failed: " + t);
             return null;

@@ -732,7 +732,13 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   }
 
   // 每步观测 + 失败即停（docs 11 章 S5：Guest 异常记录后终止启动）
-  auto phase = [this](const std::string& name, auto&& fn) -> bool {
+  // AOSP 启动事务语义：ActivityThread 在同一个 EXECUTE_TRANSACTION 消息里
+  // 连续跑完 onCreate→onStart→onPostCreate→onResume→onPostResume→addView，
+  // 期间 Handler.post 的任务排在事务之后；ViewRootImpl 通过 Choreographer
+  // 同步屏障优先完成首帧 traversal。因此 Activity 生命周期到首帧之间不能
+  // 每阶段清空主 Looper 队列（会把广告/RN/主题等重任务全跑完才出首画）。
+  bool defer_phase_pump = false;
+  auto phase = [this, &defer_phase_pump](const std::string& name, auto&& fn) -> bool {
     nestvm::runtime::GuestSafepointPoll();  // 阶段边界安全点
     PhaseRecord rec;
     rec.name = name;
@@ -759,23 +765,25 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     // dispatch 抛 guest 异常：记录 messagePump 缺口但**不中止**——真机语义是
     // 未捕获异常崩溃进程，本 VM 里这类异常多来自长尾 API 缺口，不应阻断与
     // 首个画面无关的主流程。
-    std::string pump_err;
-    auto pump_t0 = std::chrono::steady_clock::now();
-    if (!nestvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, nullptr)) {
-      PhaseRecord prec;
-      prec.name = "messagePump";
-      prec.ok = false;
-      prec.error = pump_err;
-      if (observer_) observer_("messagePump", true, nullptr);
-      phases_.push_back(prec);
-      if (observer_) observer_("messagePump", false, &phases_.back());
-      if (diagnostic_sink_) diagnostic_sink_("messagePump tolerated: " + pump_err);
-    }
-    auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now() - pump_t0)
-                       .count();
-    if (pump_ms >= 100 && diagnostic_sink_) {
-      diagnostic_sink_("pump after " + name + " took " + std::to_string(pump_ms) + " ms");
+    if (!defer_phase_pump) {
+      std::string pump_err;
+      auto pump_t0 = std::chrono::steady_clock::now();
+      if (!nestvm::runtime::PumpLooperQueuesRealtime(state_, &pump_err, nullptr)) {
+        PhaseRecord prec;
+        prec.name = "messagePump";
+        prec.ok = false;
+        prec.error = pump_err;
+        if (observer_) observer_("messagePump", true, nullptr);
+        phases_.push_back(prec);
+        if (observer_) observer_("messagePump", false, &phases_.back());
+        if (diagnostic_sink_) diagnostic_sink_("messagePump tolerated: " + pump_err);
+      }
+      auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - pump_t0)
+                         .count();
+      if (pump_ms >= 100 && diagnostic_sink_) {
+        diagnostic_sink_("pump after " + name + " took " + std::to_string(pump_ms) + " ms");
+      }
     }
     nestvm::runtime::GuestSafepointPoll();  // 阶段收尾安全点（pump 后锁已释放）
     // AOSP 语义：应用可通过 ContextImpl.mPackageInfo.mClassLoader 安装自定义
@@ -1155,6 +1163,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     // AOSP Activity 生命周期顺序：onCreate -> onStart -> onPostCreate ->
     // onResume -> onPostResume。onPostCreate 是 app 挂"一次性的建立动作"的
     // 标准点（Activity 生命周期 onPostCreate 后构建内容容器）。
+    defer_phase_pump = true;
     const Step kSteps[] = {
         {"activity.onCreate", "performCreate", true},
         {"activity.onStart", "performStart", false},
@@ -1236,6 +1245,8 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     }
   }
 
+  // 首帧已现：解除延迟，后续生命周期/会话阶段恢复正常消息泵。
+  defer_phase_pump = false;
   return true;
 }
 

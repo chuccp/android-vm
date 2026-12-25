@@ -41,6 +41,9 @@ public class AudioTrack implements android.media.AudioRouting {
     private int state = STATE_UNINITIALIZED;
     private int playState = PLAYSTATE_STOPPED;
     private int sessionId;
+    private int mode = MODE_STREAM;
+    private int hostHandle = 0;
+    private long mNativeTrackInJavaObj;
     private float volume = 1.0f;
     private float leftVolume = 1.0f;
     private float rightVolume = 1.0f;
@@ -69,7 +72,10 @@ public class AudioTrack implements android.media.AudioRouting {
         this.channelCount = channelCountFromMask(channelConfig);
         this.bufferSizeInBytes = bufferSizeInBytes > 0 ? bufferSizeInBytes : 8192;
         this.sessionId = sessionId;
+        this.mode = mode;
         this.state = STATE_INITIALIZED;
+        openHost();
+        mNativeTrackInJavaObj = hostHandle;
     }
 
     public AudioTrack(android.media.AudioAttributes attributes, android.media.AudioFormat format,
@@ -96,8 +102,28 @@ public class AudioTrack implements android.media.AudioRouting {
 
     private int bytesPerSample() {
         if (encoding == AudioFormat.ENCODING_PCM_8BIT) return 1;
+        if (encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED) return 3;
         if (encoding == AudioFormat.ENCODING_PCM_FLOAT || encoding == AudioFormat.ENCODING_PCM_32BIT) return 4;
         return 2;
+    }
+
+    private void openHost() {
+        try {
+            int h = android.hardware.VmHostAudio.open(sampleRate, channelCount, encoding,
+                    bufferSizeInBytes);
+            if (h > 0) hostHandle = h;
+        } catch (Throwable ignored) {
+            hostHandle = 0;
+        }
+    }
+
+    private void closeHost() {
+        int h = hostHandle;
+        hostHandle = 0;
+        mNativeTrackInJavaObj = 0;
+        if (h != 0) {
+            try { android.hardware.VmHostAudio.release(h); } catch (Throwable ignored) {}
+        }
     }
 
     private int frameSize() {
@@ -136,6 +162,7 @@ public class AudioTrack implements android.media.AudioRouting {
         state = STATE_UNINITIALIZED;
         playState = PLAYSTATE_STOPPED;
         playingClock = false;
+        closeHost();
     }
     public void finalize() { release(); }
     public static float getMinVolume() { return 0.0f; }
@@ -186,8 +213,27 @@ public class AudioTrack implements android.media.AudioRouting {
     public android.os.PersistableBundle getMetrics() { return null; }
     public void setPlaybackPositionUpdateListener(android.media.AudioTrack.OnPlaybackPositionUpdateListener listener) {}
     public void setPlaybackPositionUpdateListener(android.media.AudioTrack.OnPlaybackPositionUpdateListener listener, android.os.Handler handler) {}
-    public int setStereoVolume(float leftGain, float rightGain) { leftVolume = leftGain; rightVolume = rightGain; return 0; }
-    public int setVolume(float gain) { volume = gain; return 0; }
+    public int setStereoVolume(float leftGain, float rightGain) {
+        leftVolume = leftGain;
+        rightVolume = rightGain;
+        volume = 0.5f * (leftGain + rightGain);
+        syncHostVolume();
+        return 0;
+    }
+    public int setVolume(float gain) {
+        volume = gain;
+        leftVolume = gain;
+        rightVolume = gain;
+        syncHostVolume();
+        return 0;
+    }
+
+    private void syncHostVolume() {
+        int h = hostHandle;
+        if (h != 0) {
+            try { android.hardware.VmHostAudio.setVolume(h, volume); } catch (Throwable ignored) {}
+        }
+    }
     public android.media.VolumeShaper createVolumeShaper(android.media.VolumeShaper.Configuration configuration) { return null; }
     public int setPlaybackRate(int sampleRateInHz) { return 0; }
     public void setPlaybackParams(android.media.PlaybackParams params) {}
@@ -199,12 +245,17 @@ public class AudioTrack implements android.media.AudioRouting {
     public void setState(int state) { this.state = state; }
 
     public void play() {
+        android.util.Log.i("NestVmAudioJ", "AudioTrack.play state=" + state + " playState=" + playState + " host=" + hostHandle);
         if (state != STATE_INITIALIZED) return;
         if (playState != PLAYSTATE_PLAYING) {
             syncClock();
             playState = PLAYSTATE_PLAYING;
             playingClock = true;
             playStartNanos = System.nanoTime();
+            int h = hostHandle;
+            if (h != 0) {
+                try { android.hardware.VmHostAudio.play(h); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -212,12 +263,20 @@ public class AudioTrack implements android.media.AudioRouting {
         syncClock();
         playingClock = false;
         playState = PLAYSTATE_STOPPED;
+        int h = hostHandle;
+        if (h != 0) {
+            try { android.hardware.VmHostAudio.stop(h); } catch (Throwable ignored) {}
+        }
     }
 
     public void pause() {
         syncClock();
         playingClock = false;
         playState = PLAYSTATE_PAUSED;
+        int h = hostHandle;
+        if (h != 0) {
+            try { android.hardware.VmHostAudio.pause(h); } catch (Throwable ignored) {}
+        }
     }
 
     public void flush() {
@@ -225,55 +284,127 @@ public class AudioTrack implements android.media.AudioRouting {
         writtenFrames = 0;
         consumedAtPlayStart = 0;
         playStartNanos = 0;
+        int h = hostHandle;
+        if (h != 0) {
+            try { android.hardware.VmHostAudio.flush(h); } catch (Throwable ignored) {}
+        }
     }
 
     public int write(byte[] audioData, int offsetInBytes, int sizeInBytes) {
-        return writeInternal(null, 0, sizeInBytes, WRITE_BLOCKING);
+        return write(audioData, offsetInBytes, sizeInBytes, WRITE_BLOCKING);
     }
     public int write(byte[] audioData, int offsetInBytes, int sizeInBytes, int writeMode) {
-        return writeInternal(null, 0, sizeInBytes, WRITE_BLOCKING);
+        if (audioData == null) throw new NullPointerException("audioData");
+        if (offsetInBytes < 0 || sizeInBytes < 0 || offsetInBytes > audioData.length - sizeInBytes) {
+            throw new IllegalArgumentException("bad offset/size");
+        }
+        return writeBytes(audioData, offsetInBytes, sizeInBytes, writeMode);
     }
-    public int write(short[] audioData, int offsetInShorts, int sizeInShorts) { return sizeInShorts * 2; }
-    public int write(short[] audioData, int offsetInShorts, int sizeInShorts, int writeMode) { return sizeInShorts * 2; }
-    public int write(float[] audioData, int offsetInFloats, int sizeInFloats, int writeMode) { return sizeInFloats * 4; }
+    public int write(short[] audioData, int offsetInShorts, int sizeInShorts) {
+        return write(audioData, offsetInShorts, sizeInShorts, WRITE_BLOCKING);
+    }
+    public int write(short[] audioData, int offsetInShorts, int sizeInShorts, int writeMode) {
+        if (audioData == null) throw new NullPointerException("audioData");
+        if (offsetInShorts < 0 || sizeInShorts < 0 ||
+                offsetInShorts > audioData.length - sizeInShorts) {
+            throw new IllegalArgumentException("bad offset/size");
+        }
+        if (state != STATE_INITIALIZED || sizeInShorts <= 0) return 0;
+        byte[] bytes = new byte[sizeInShorts * 2];
+        for (int i = 0; i < sizeInShorts; i++) {
+            short v = audioData[offsetInShorts + i];
+            bytes[i * 2] = (byte) (v & 0xff);
+            bytes[i * 2 + 1] = (byte) ((v >>> 8) & 0xff);
+        }
+        return writeBytes(bytes, 0, bytes.length, writeMode);
+    }
+    public int write(float[] audioData, int offsetInFloats, int sizeInFloats) {
+        return write(audioData, offsetInFloats, sizeInFloats, WRITE_BLOCKING);
+    }
+    public int write(float[] audioData, int offsetInFloats, int sizeInFloats, int writeMode) {
+        if (audioData == null) throw new NullPointerException("audioData");
+        if (offsetInFloats < 0 || sizeInFloats < 0 ||
+                offsetInFloats > audioData.length - sizeInFloats) {
+            throw new IllegalArgumentException("bad offset/size");
+        }
+        if (state != STATE_INITIALIZED || sizeInFloats <= 0) return 0;
+        byte[] bytes = new byte[sizeInFloats * 4];
+        for (int i = 0; i < sizeInFloats; i++) {
+            int bits = Float.floatToIntBits(audioData[offsetInFloats + i]);
+            bytes[i * 4] = (byte) (bits & 0xff);
+            bytes[i * 4 + 1] = (byte) ((bits >>> 8) & 0xff);
+            bytes[i * 4 + 2] = (byte) ((bits >>> 16) & 0xff);
+            bytes[i * 4 + 3] = (byte) ((bits >>> 24) & 0xff);
+        }
+        return writeBytes(bytes, 0, bytes.length, writeMode);
+    }
     public int write(java.nio.ByteBuffer audioData, int sizeInBytes, int writeMode) {
         return write(audioData, sizeInBytes, writeMode, 0);
     }
     public int write(java.nio.ByteBuffer audioData, int sizeInBytes, int writeMode, long presentationTimeUs) {
-        if (audioData != null) return writeInternal(audioData, 0, sizeInBytes, writeMode);
-        return 0;
+        if (audioData == null) throw new NullPointerException("audioData");
+        if (sizeInBytes < 0) throw new IllegalArgumentException("negative size");
+        if (state != STATE_INITIALIZED || sizeInBytes == 0) return 0;
+        int available = audioData.remaining();
+        int toWrite = sizeInBytes < available ? sizeInBytes : available;
+        if (toWrite <= 0) return 0;
+        byte[] bytes = new byte[toWrite];
+        int startPos = audioData.position();
+        java.nio.ByteBuffer dup = audioData.duplicate();
+        dup.get(bytes, 0, toWrite);
+        int written = writeBytes(bytes, 0, toWrite, writeMode);
+        audioData.position(startPos + written);
+        return written;
     }
 
-    private int writeInternal(java.nio.ByteBuffer audioData, int offset, int sizeInBytes, int writeMode) {
+    private int writeBytes(byte[] data, int offset, int sizeInBytes, int writeMode) {
         if (state != STATE_INITIALIZED || sizeInBytes <= 0) return 0;
         int fs = frameSize();
+        if (fs <= 0) return 0;
         int frames = sizeInBytes / fs;
         if (frames <= 0) return 0;
         int capacityFrames = getBufferSizeInFrames();
         if (capacityFrames < 256) capacityFrames = 256;
         int remaining = frames;
-        int blockedIters = 0;
+        int offsetBytes = offset;
         while (remaining > 0) {
             long consumed = consumedFramesNow();
             long free = capacityFrames - (writtenFrames - consumed);
             if (free <= 0) {
                 if (writeMode == WRITE_NON_BLOCKING) break;
-                if ((blockedIters++ % 500) == 0) {
-                }
                 try { Thread.sleep(2); } catch (InterruptedException e) {}
                 continue;
             }
             int chunk = free < remaining ? (int) free : remaining;
-            writtenFrames += chunk;
-            remaining -= chunk;
+            int chunkBytes = chunk * fs;
+            int acceptedFrames = chunk;
+            int h = hostHandle;
+            if (h != 0) {
+                int n = -1;
+                try {
+                    n = android.hardware.VmHostAudio.write(h, data, offsetBytes, chunkBytes,
+                            writeMode);
+                } catch (Throwable ignored) {
+                    n = -1;
+                }
+                if (n < 0) {
+                    // 宿主输出流失效：关闭桥接，保留 guest 计时回退（不中断解码链）。
+                    closeHost();
+                } else {
+                    acceptedFrames = n / fs;
+                    if (acceptedFrames <= 0) {
+                        if (writeMode == WRITE_NON_BLOCKING) break;
+                        try { Thread.sleep(1); } catch (InterruptedException e) {}
+                        continue;
+                    }
+                }
+            }
+            writtenFrames += acceptedFrames;
+            remaining -= acceptedFrames;
+            offsetBytes += acceptedFrames * fs;
+            if (writeMode == WRITE_NON_BLOCKING && acceptedFrames < chunk) break;
         }
-        int writtenFramesCount = frames - remaining;
-        int writtenBytes = writtenFramesCount * fs;
-        if (audioData != null && writtenBytes > 0) {
-            int pos = audioData.position();
-            audioData.position(pos + writtenBytes);
-        }
-        return writtenBytes;
+        return (frames - remaining) * fs;
     }
 
     public int reloadStaticData() { return 0; }

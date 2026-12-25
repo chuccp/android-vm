@@ -7,6 +7,15 @@ public interface BluetoothProfile {
     int STATE_CONNECTED = 2;
     int STATE_DISCONNECTING = 3;
 
+    int HEADSET = 1;
+    int A2DP = 2;
+    int HEALTH = 3;
+    int GATT = 7;
+    int GATT_SERVER = 8;
+    int A2DP_SINK = 21;
+    int AVRCP_CONTROLLER = 12;
+    int AVRCP = 17;
+
     public interface ServiceListener {
 
 

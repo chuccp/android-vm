@@ -110,13 +110,39 @@ public class TelephonyManager {
         }
     }
 
+    /** 宿主 Telephony 能力投影（HostServiceSnapshot 的 telephony.* 字段）。 */
+    private static String hostString(String key) {
+        try {
+            return android.content.VmContext.hostTelephonyString(key);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String hostOr(String key, String fallback) {
+        String v = hostString(key);
+        return v == null ? fallback : v;
+    }
+
+    private static int hostInt(String key, int fallback) {
+        try {
+            return android.content.VmContext.hostTelephonyInt(key, fallback);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
     /**
-     * VM 能力边界：本 VM 无真实 SIM/基带，不存在 IMEI/MEID/IMSI/ICCID；
-     * 通过权限门后也只能返回 null，不伪造标识值。
+     * 设备/订户/SIM 标识：先执行 AOSP 权限门，再读取宿主同名 Telephony 字段；
+     * 宿主受限/无基带时返回 null，不伪造标识值。
      */
-    private static String cellularDeviceIdentifier(String method) {
+    private static String cellularDeviceIdentifier(String method, String hostKey) {
         enforceDeviceIdentifierAccess(method);
-        return null;
+        String value = hostString(hostKey);
+        if (value == null && "deviceId".equals(hostKey)) {
+            value = hostString("imei");
+        }
+        return value;
     }
 
     /** AOSP：getLine1Number 需要 READ_PHONE_NUMBERS 或 READ_SMS，否则抛 SecurityException。 */
@@ -127,42 +153,42 @@ public class TelephonyManager {
                     "getLine1Number: requires " + PERMISSION_READ_PHONE_NUMBERS
                     + " or " + PERMISSION_READ_SMS);
         }
-        // VM 能力边界：无 SIM/基带，无法提供本机号码；返回 null，不伪造。
-        return null;
+        return hostString("line1Number");
     }
 
-    public String getDeviceId() { return cellularDeviceIdentifier("getDeviceId"); }
-    public String getDeviceId(int slotIndex) { return cellularDeviceIdentifier("getDeviceId"); }
-    public String getImei() { return cellularDeviceIdentifier("getImei"); }
-    public String getImei(int slotIndex) { return cellularDeviceIdentifier("getImei"); }
-    public String getMeid() { return cellularDeviceIdentifier("getMeid"); }
-    public String getMeid(int slotIndex) { return cellularDeviceIdentifier("getMeid"); }
-    public String getSubscriberId() { return cellularDeviceIdentifier("getSubscriberId"); }
-    public String getSubscriberId(int slotIndex) { return cellularDeviceIdentifier("getSubscriberId"); }
-    public String getSimSerialNumber() { return cellularDeviceIdentifier("getSimSerialNumber"); }
-    public String getSimSerialNumber(int slotIndex) { return cellularDeviceIdentifier("getSimSerialNumber"); }
+    public String getDeviceId() { return cellularDeviceIdentifier("getDeviceId", "deviceId"); }
+    public String getDeviceId(int slotIndex) { return cellularDeviceIdentifier("getDeviceId", "deviceId"); }
+    public String getImei() { return cellularDeviceIdentifier("getImei", "imei"); }
+    public String getImei(int slotIndex) { return cellularDeviceIdentifier("getImei", "imei"); }
+    public String getMeid() { return cellularDeviceIdentifier("getMeid", "meid"); }
+    public String getMeid(int slotIndex) { return cellularDeviceIdentifier("getMeid", "meid"); }
+    public String getSubscriberId() { return cellularDeviceIdentifier("getSubscriberId", "subscriberId"); }
+    public String getSubscriberId(int slotIndex) { return cellularDeviceIdentifier("getSubscriberId", "subscriberId"); }
+    public String getSimSerialNumber() { return cellularDeviceIdentifier("getSimSerialNumber", "simSerialNumber"); }
+    public String getSimSerialNumber(int slotIndex) { return cellularDeviceIdentifier("getSimSerialNumber", "simSerialNumber"); }
     public String getLine1Number() { return line1Number(); }
     public String getLine1Number(int slotIndex) { return line1Number(); }
-    public String getVoiceMailNumber() { return null; }
-    public String getNetworkOperator() { return ""; }
-    public String getNetworkOperatorName() { return ""; }
-    public String getSimOperator() { return ""; }
-    public String getSimOperatorName() { return ""; }
-    public String getSimCountryIso() { return ""; }
-    public String getNetworkCountryIso() { return ""; }
-    public int getSimState() { return SIM_STATE_READY; }
-    public int getSimState(int slotIndex) { return SIM_STATE_READY; }
-    public int getPhoneType() { return PHONE_TYPE_NONE; }
-    public int getNetworkType() { return NETWORK_TYPE_UNKNOWN; }
+    public String getVoiceMailNumber() { return hostString("voiceMailNumber"); }
+    public String getDeviceSoftwareVersion() { return hostString("deviceSoftwareVersion"); }
+    public String getNetworkOperator() { return hostOr("networkOperator", ""); }
+    public String getNetworkOperatorName() { return hostOr("networkOperatorName", ""); }
+    public String getSimOperator() { return hostOr("simOperator", ""); }
+    public String getSimOperatorName() { return hostOr("simOperatorName", ""); }
+    public String getSimCountryIso() { return hostOr("simCountryIso", ""); }
+    public String getNetworkCountryIso() { return hostOr("networkCountryIso", ""); }
+    public int getSimState() { return hostInt("simState", SIM_STATE_READY); }
+    public int getSimState(int slotIndex) { return getSimState(); }
+    public int getPhoneType() { return hostInt("phoneType", PHONE_TYPE_NONE); }
+    public int getNetworkType() { return hostInt("networkType", NETWORK_TYPE_UNKNOWN); }
 
     public int getDataNetworkType() { return getNetworkType(); }
-    public int getDataState() { return DATA_DISCONNECTED; }
+    public int getDataState() { return hostInt("dataState", DATA_DISCONNECTED); }
     public int getCallState() { return CALL_STATE_IDLE; }
-    public boolean isDataEnabled() { return false; }
-    public boolean isDataEnabled(int subscriptionId) { return false; }
-    public boolean isNetworkRoaming() { return false; }
-    public boolean hasIccCard() { return false; }
-    public int getSimCount() { return 1; }
+    public boolean isDataEnabled() { return hostInt("dataEnabled", 0) != 0; }
+    public boolean isDataEnabled(int subscriptionId) { return isDataEnabled(); }
+    public boolean isNetworkRoaming() { return hostInt("networkRoaming", 0) != 0; }
+    public boolean hasIccCard() { return hostInt("iccCard", 0) != 0; }
+    public int getSimCount() { return Math.max(1, hostInt("simCount", 1)); }
     public static int getDefaultDataSubscriptionId() { return 0; }
     public static int getDefaultVoiceSubscriptionId() { return 0; }
     public static int getDefaultSmsSubscriptionId() { return 0; }
@@ -237,13 +263,13 @@ public class TelephonyManager {
         return null;
     }
 
-    /** AOSP：逻辑 modem 数量；VM 单基带投影，固定 1。 */
+    /** AOSP：逻辑 modem 数量；读取宿主 Telephony 投影，缺省 1。 */
     public int getPhoneCount() {
-        return 1;
+        return Math.max(1, hostInt("phoneCount", 1));
     }
 
     public int getActiveModemCount() {
-        return 1;
+        return getPhoneCount();
     }
 
     public class CellInfoCallback {

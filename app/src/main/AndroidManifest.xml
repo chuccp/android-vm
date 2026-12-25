@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- 设备考卷的 socket 面（AF_INET 创建受 INTERNET 权限门控） -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_PHONE_NUMBERS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 设置“网络信息”页读取宿主当前网络类型/IP/网关/DNS 与 Wi-Fi 信息 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />

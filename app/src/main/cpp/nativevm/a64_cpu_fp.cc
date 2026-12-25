@@ -616,23 +616,28 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true;
     return true;
   }
-  if ((instruction & 0xFF200000u) == 0x1F000000u) {
+  // 标量 fused multiply-add（FMADD/FMSUB/FNMADD/FNMSUB，S/D）：
+  // bits[31:23] 固定为 0001 1111 0；bit22 为精度，bit21 取反加数（以及整体结果
+  // 的符号），bit15 选择 addend - product 形式。旧掩码 0xFF200000 把 bit21 也锁
+  // 成 0，导致 FNMSUB/FNMADD 落到“unsupported A64 instruction”。
+  if ((instruction & 0xFF800000u) == 0x1F000000u) {
     const bool double_precision = (instruction & 0x00400000u) != 0;
-    const bool negate_product = (instruction & 0x00200000u) != 0;
-    const bool subtract = (instruction & 0x00008000u) != 0;
+    const bool negate_addend = (instruction & 0x00200000u) != 0;
+    const bool negate_product = (instruction & 0x00008000u) != 0;
     const int destination = static_cast<int>(instruction & 0x1Fu);
     const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
     const int addend = static_cast<int>((instruction >> 10) & 0x1Fu);
+    const bool flip_left = negate_product != negate_addend;
     if (double_precision) {
       const double a = ReadScalarDouble(context_, left);
-      const double b = negate_product ? -ReadScalarDouble(context_, right)
-                                      : ReadScalarDouble(context_, right);
-      const double c = subtract ? -ReadScalarDouble(context_, addend)
-                                : ReadScalarDouble(context_, addend);
-      const double result = std::fma(a, b, c);
+      const double b = ReadScalarDouble(context_, right);
+      const double c = ReadScalarDouble(context_, addend);
+      const double signed_a = flip_left ? -a : a;
+      const double signed_c = negate_addend ? -c : c;
+      const double result = std::fma(signed_a, b, signed_c);
       const uint32_t raised = ClassifyFpFma(
-          a, b, c, result, FpClassificationPrecision::kDouble);
+          signed_a, b, signed_c, result, FpClassificationPrecision::kDouble);
       SetFpFlags(context_, raised);
       if (FpExceptionTrapped(context_, raised)) {
         *handled = true;
@@ -641,13 +646,13 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
       WriteScalarDouble(context_, destination, result);
     } else {
       const float a = ReadScalarFloat(context_, left);
-      const float b = negate_product ? -ReadScalarFloat(context_, right)
-                                     : ReadScalarFloat(context_, right);
-      const float c = subtract ? -ReadScalarFloat(context_, addend)
-                               : ReadScalarFloat(context_, addend);
-      const float result = std::fma(a, b, c);
+      const float b = ReadScalarFloat(context_, right);
+      const float c = ReadScalarFloat(context_, addend);
+      const float signed_a = flip_left ? -a : a;
+      const float signed_c = negate_addend ? -c : c;
+      const float result = std::fma(signed_a, b, signed_c);
       const uint32_t raised = ClassifyFpFma(
-          a, b, c, result, FpClassificationPrecision::kSingle);
+          signed_a, b, signed_c, result, FpClassificationPrecision::kSingle);
       SetFpFlags(context_, raised);
       if (FpExceptionTrapped(context_, raised)) {
         *handled = true;
@@ -2051,6 +2056,21 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     *handled = true;
     return true;
   }
+  // 标量整数成对加法：ADDP Dd, Vn.2D（0x5EF1B800）。
+  if ((instruction & 0xFFFFFC00u) == 0x5EF1B800u) {
+    const int destination = static_cast<int>(instruction & 0x1Fu);
+    const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+    uint64_t left = 0;
+    uint64_t right = 0;
+    std::memcpy(&left, context_.vector[source], 8);
+    std::memcpy(&right, context_.vector[source] + 8, 8);
+    const uint64_t result = left + right;
+    std::memset(context_.vector[destination], 0, 16);
+    std::memcpy(context_.vector[destination], &result, 8);
+    context_.pc += 4;
+    *handled = true;
+    return true;
+  }
   const uint32_t vector_fp_reduce = instruction & 0xBFFFFC00u;
   const bool fp_reduce_max = vector_fp_reduce == 0x2E30F800u;
   const bool fp_reduce_min = vector_fp_reduce == 0x2EB0F800u;
@@ -3218,7 +3238,10 @@ bool A64Cpu::ExecuteFloatingPointSimd(uint32_t instruction,
     context_.pc += 4;
     *handled = true; return true;
   }
-  const uint32_t long_multiply_class = instruction & 0x7FE08000u;
+  // SMADDL/UMADDL/SMSUBL/UMSUBL：bit21=1 表示 32→64 widening，bit15=1 表示
+  // subtract。旧掩码 0x7FE08000 把 bit15 当成类固定位，导致 SMSUBL/UMSUBL
+  // 落到 unsupported A64 instruction。
+  const uint32_t long_multiply_class = instruction & 0x7FE00000u;
   if (long_multiply_class == 0x1B200000u ||
       long_multiply_class == 0x1BA00000u) {
     const bool subtract = (instruction & 0x00008000u) != 0;

@@ -3,6 +3,7 @@
 #include "runtime_lib/diag_log.h"
 
 #include <cstdio>
+#include <cstring>
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -227,6 +228,46 @@ GuestSyscallDispatcher::ResolvePath(uint64_t dirfd, const std::string &path,
         result.guest_path == "/dev/random" ||
         result.guest_path == "/dev/urandom") {
       host_path = result.guest_path;
+    } else if (result.guest_path == "/proc/self" ||
+               result.guest_path == "/proc/thread-self" ||
+               result.guest_path == "/proc/self/fd" ||
+               result.guest_path == "/proc/thread-self/fd" ||
+               result.guest_path == "/proc/self/task" ||
+               result.guest_path == "/proc/thread-self/task") {
+      // /proc/self* 的目录/静态节点投影到宿主同一路径，保证 stat/access
+      // 对目录本身也成立（目录枚举由 opendir 虚拟目录另行处理）。
+      host_path = result.guest_path == "/proc/thread-self"
+                      ? "/proc/self"
+                      : (result.guest_path.rfind("/proc/thread-self/", 0) == 0
+                             ? "/proc/self" + result.guest_path.substr(
+                                                   std::strlen("/proc/thread-self"))
+                             : result.guest_path);
+      read_only = true;
+    } else if (result.guest_path.rfind("/proc/self/fd/", 0) == 0 ||
+               result.guest_path.rfind("/proc/thread-self/fd/", 0) == 0) {
+      // /proc/self/fd/<guest_fd> 是 guest fd 的符号链接；映射到宿主同号
+      // /proc/self/fd/<host_fd>，让 readlink/stat/open 看到真实目标而不是 ENOENT。
+      const size_t prefix_len = result.guest_path.rfind("/proc/self/fd/", 0) == 0
+                                    ? std::strlen("/proc/self/fd/")
+                                    : std::strlen("/proc/thread-self/fd/");
+      const std::string fd_text = result.guest_path.substr(prefix_len);
+      bool valid_fd = !fd_text.empty() && fd_text.size() <= 10;
+      uint64_t guest_fd = 0;
+      for (char c : fd_text) {
+        if (c < '0' || c > '9') { valid_fd = false; break; }
+        guest_fd = guest_fd * 10 + static_cast<uint64_t>(c - '0');
+      }
+      const int host_fd = valid_fd ? HostFd(guest_fd) : -1;
+      if (host_fd >= 0) {
+        host_path = "/proc/self/fd/" + std::to_string(host_fd);
+        read_only = true;
+      } else {
+        result.error = ENOENT;
+        #if defined(__ANDROID__)
+        LogResolve(result, follow_final, write_access);
+        #endif
+        return result;
+      }
     } else if (result.guest_path.rfind("/proc/", 0) == 0 ||
                result.guest_path == "/proc") {
       result.error = ENOENT;

@@ -609,6 +609,21 @@ VClass* ClassLinker::FindClassImpl(VMState* state, VObject* loader, std::string_
   // app dex —— guest 自己的类只存在于 app 的 6 个 dex 里，若在回落处直接返回
   // 失败，com.* / androidx.* 将永远解析不到。
   const bool jdbg = desc == "Lcom/facebook/react/modules/core/JSTimers;";
+  // 4.0 标准 BaseDexClassLoader 家族（PathClassLoader/DexClassLoader）快速路径：
+  // 其 Java loadClass 语义就是双亲委派 + 自身 DexPathList 查找；直接沿
+  // LoaderState 链查 dex 定义即可，避免每个首次解析的 app 类都先回调 guest
+  // Java loadClass 并抛一次 CNFE（多 dex 大应用冷启动热点，异常栈日志开销极大）。
+  if (loader != nullptr && loader->klass != nullptr) {
+    const std::string& ld = loader->klass->descriptor;
+    if (ld == "Ldalvik/system/PathClassLoader;" ||
+        ld == "Ldalvik/system/DexClassLoader;" ||
+        ld == "Ldalvik/system/BaseDexClassLoader;") {
+      if (classpath::LoaderState* direct = loaders_.Lookup(loader)) {
+        if (VClass* k = FindClassInLoaderChain(direct, desc)) return k;
+        if (state != nullptr && state->HasPendingException()) return nullptr;
+      }
+    }
+  }
   if (loader != nullptr) {
     // 4a. Java loadClass 回落（docs 12 章 22.1）
     VClass* k4a = FindClassViaJavaLoadClass(state, loader, desc);

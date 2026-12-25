@@ -33,6 +33,7 @@ public class BitmapDrawable extends Drawable {
 
     public BitmapDrawable(Resources res, Bitmap bitmap) {
         mBitmap = bitmap;
+        if (res != null) setTargetDensity(res);
     }
 
     public Bitmap getBitmap() {
@@ -90,12 +91,12 @@ public class BitmapDrawable extends Drawable {
 
     @Override
     public int getIntrinsicWidth() {
-        return mBitmap != null ? mBitmap.getWidth() : -1;
+        return mBitmap != null ? mBitmap.getScaledWidth(mTargetDensity) : -1;
     }
 
     @Override
     public int getIntrinsicHeight() {
-        return mBitmap != null ? mBitmap.getHeight() : -1;
+        return mBitmap != null ? mBitmap.getScaledHeight(mTargetDensity) : -1;
     }
 
     @Override

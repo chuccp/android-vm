@@ -613,12 +613,43 @@ Value ClsDesiredAssertionStatus(VMState &state, VObject *self,
   r.i = 0; // Android 默认断言关闭
   return r;
 }
+static VObject *ForNameCallerClassLoader(VMState &state) {
+  // 跳过 Class/反射实现帧，取真正发起 Class.forName 的 guest 方法所在类。
+  for (auto it = state.frame_stack.rbegin(); it != state.frame_stack.rend();
+       ++it) {
+    Frame *f = *it;
+    if (f == nullptr || f->method == nullptr || f->method->declaring == nullptr)
+      continue;
+    VClass *d = f->method->declaring;
+    const std::string &desc = d->descriptor;
+    if (desc == "Ljava/lang/Class;" ||
+        desc.rfind("Ljava/lang/reflect/", 0) == 0 ||
+        desc.rfind("Lsun/reflect/", 0) == 0)
+      continue;
+    return d->class_loader;
+  }
+  return nullptr;
+}
+
 Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
                  bool *ok) {
   (void)self;
   std::string dot = (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
   std::string desc = classpath::DotToDescriptor(dot);
-  VObject *loader = (n > 2) ? static_cast<VObject *>(args[2].ref) : nullptr;
+  VObject *loader = nullptr;
+  if (n > 2) {
+    // Class.forName(name, initialize, loader)：显式 loader（可为 null = bootstrap）。
+    loader = static_cast<VObject *>(args[2].ref);
+  } else {
+    // AOSP Class.forName(String)：等价于 Class.forName(name, true,
+    // Reflection.getCallerClass().getClassLoader())。不能退化成 bootstrap，
+    // 否则应用代码 Class.forName 自己 dex 里的类（多 dex/可选依赖）全部 CNFE。
+    loader = ForNameCallerClassLoader(state);
+    if (loader == nullptr && state.linker != nullptr &&
+        state.linker->loaders().default_app() != nullptr) {
+      loader = state.linker->loaders().default_app()->loader_object;
+    }
+  }
   const bool dbgFor = (dot == "java.lang.String" || dot.find("BundleMetaInfo") != std::string::npos ||
                        dot.find("BundleVersionInfo") != std::string::npos);
   if (dbgFor) {

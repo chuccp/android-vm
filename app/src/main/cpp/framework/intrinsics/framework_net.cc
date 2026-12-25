@@ -23,8 +23,10 @@
 #include "core/lib_object_factory.h"
 #include "core/vm_types.h"
 #include "core/object_access.h"
+#include "hostbridge/host_values.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -200,11 +202,59 @@ VObject* NewConnectivityManager(VMState& state);
 // NetworkInfo host snapshot
 // ---------------------------------------------------------------------------
 
+int HostNetworkInt(const char* key, int fallback) {
+  std::string raw;
+  if (!nestvm::hostbridge::GetHostValue(key, &raw) || raw.empty()) return fallback;
+  return static_cast<int>(std::strtol(raw.c_str(), nullptr, 10));
+}
+
+std::string HostNetworkString(const char* key, const char* fallback) {
+  std::string raw;
+  if (!nestvm::hostbridge::GetHostValue(key, &raw)) return fallback;
+  return raw;
+}
+
+// 宿主当前默认网络的 AOSP ConnectivityManager.TYPE_*；缺省保持旧 WIFI 投影。
+int HostActiveTransportType() {
+  int type = HostNetworkInt("network.transportType", 1);
+  if (type != 0 && type != 1 && type != 9 && type != 17) type = 1;
+  return type;
+}
+
 VObject* NewNetworkInfo(VMState& state, int32_t type) {
   bool ok = true;
   Value arg{};
   arg.i = type;
-  return NewLibObject(state, "Landroid/net/NetworkInfo;", {"I"}, &arg, 1, &ok);
+  VObject* info = NewLibObject(state, "Landroid/net/NetworkInfo;", {"I"}, &arg, 1, &ok);
+  if (info == nullptr) return nullptr;
+  // 蜂窝网络子类型/漫游取宿主真实 Telephony（Emulator/真机的 LTE/NR 等），
+  // 让 ConnectivityManager.getNetworkInfo(TYPE_MOBILE).getSubtype() 与直装同口径。
+  if (type == 0) {
+    int subtype = HostNetworkInt("network.subtype", 0);
+    std::string subtypeName = HostNetworkString("network.subtypeName", "");
+    if (subtype > 0 || !subtypeName.empty()) {
+      Value a[2] = {};
+      a[0].i = subtype;
+      a[1].ref = subtypeName.empty()
+                     ? nullptr
+                     : reinterpret_cast<ObjHeader*>(
+                           state.linker->AllocString(std::u16string(
+                               subtypeName.begin(), subtypeName.end())));
+      Value out{};
+      if (InvokeVirtualNamed(state, info, "setSubtype",
+                             {"I", "Ljava/lang/String;"}, "V", a, 2, &out)) {
+        state.ClearException();
+      }
+    }
+    int roaming = HostNetworkInt("network.roaming", 0) != 0 ? 1 : 0;
+    Value rarg{};
+    rarg.i = roaming;
+    Value rout{};
+    if (InvokeVirtualNamed(state, info, "setRoaming", {"Z"}, "V", &rarg, 1, &rout)) {
+      state.ClearException();
+    }
+  }
+  return info;
 }
 
 // ---------------------------------------------------------------------------
@@ -222,7 +272,18 @@ VObject* NewNetworkCapabilities(VMState& state) {
   bool ok = true;
   VObject* caps = NewLibObject(state, "Landroid/net/NetworkCapabilities;", {}, nullptr, 0, &ok);
   if (caps != nullptr) {
-    // 宿主单逻辑网络：WIFI transport + 已验证/互联网/非受限/受信任/非VPN/非漫游/前台/非拥塞/非挂起/非计费
+    // 宿主真实默认网络传输类型映射为 NetworkCapabilities.TRANSPORT_*：
+    // TYPE_MOBILE(0)->CELLULAR(0)、TYPE_WIFI(1)->WIFI(1)、TYPE_ETHERNET(9)->ETHERNET(3)、
+    // TYPE_VPN(17)->VPN(4)。能力位按宿主事实给出：蜂窝为计费网络（不含 NOT_METERED），
+    // 漫游时不含 NOT_ROAMING。
+    int hostType = HostActiveTransportType();
+    int transport = 1;
+    if (hostType == 0) transport = 0;
+    else if (hostType == 1) transport = 1;
+    else if (hostType == 9) transport = 3;
+    else if (hostType == 17) transport = 4;
+    bool metered = hostType == 0;
+    bool roaming = HostNetworkInt("network.roaming", 0) != 0;
     auto call1 = [&](const char* method, int value) {
       Value a{};
       a.i = value;
@@ -230,9 +291,13 @@ VObject* NewNetworkCapabilities(VMState& state) {
       InvokeVirtualNamed(state, caps, method, {"I"}, "V", &a, 1, &out);
       state.ClearException();
     };
-    call1("addTransportType", 1);
+    call1("addTransportType", transport);
     static const int kCaps[] = {11, 12, 13, 14, 15, 16, 18, 19, 20, 21};
-    for (int c : kCaps) call1("addCapability", c);
+    for (int c : kCaps) {
+      if (c == 11 && metered) continue;       // NOT_METERED
+      if (c == 18 && roaming) continue;       // NOT_ROAMING
+      call1("addCapability", c);
+    }
   }
   return caps;
 }
@@ -284,7 +349,7 @@ Value CMGetActiveNetworkInfo(VMState& state, VObject*, const Value*, size_t, boo
   *ok = true;
   Value r{};
   if (BootNetworkOffline()) return r;  // 启动窗口期：无活动网络（AOSP 断网语义）
-  r.ref = NewNetworkInfo(state, 1);  // TYPE_WIFI
+  r.ref = NewNetworkInfo(state, HostActiveTransportType());
   return r;
 }
 
@@ -294,7 +359,7 @@ Value CMGetNetworkInfo(VMState& state, VObject*, const Value* args, size_t n, bo
   if (BootNetworkOffline()) return r;
   int32_t type = n > 0 ? args[0].i : 1;
   if (type != 0 && type != 1 && type != 9) return r;  // MOBILE/WIFI/ETHERNET 之外 null
-  r.ref = NewNetworkInfo(state, type == 0 ? 0 : 1);
+  r.ref = NewNetworkInfo(state, type);
   return r;
 }
 
@@ -347,7 +412,8 @@ Value CMIsMetered(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   (void)state;
   *ok = true;
   Value r{};
-  r.i = BootNetworkOffline() ? 1 : 0;  // 无默认网络时 AOSP 返回 true
+  // 无默认网络 / 蜂窝计费网络时 AOSP 返回 true；Wi-Fi/以太网返回 false。
+  r.i = (BootNetworkOffline() || HostActiveTransportType() == 0) ? 1 : 0;
   return r;
 }
 

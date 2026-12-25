@@ -903,8 +903,11 @@ bool IsNativeScalarFpToIntegerInstruction(uint32_t instruction) {
 }
 
 bool IsNativeScalarFpInstruction(uint32_t instruction) {
-  return (instruction & 0x5F000000u) == 0x1E000000u &&
-         !IsNativeScalarFpToIntegerInstruction(instruction);
+  // 标量 FP 指令（含浮点->整数转换）统一由宿主 AArch64 原生执行：宿主指令
+  // 与 A64 架构语义（饱和、NaN->0、FPSR 累计标志、舍入模式）一致，且块的
+  // prologue/epilogue 已保存/恢复 guest FPCR/FPSR；不再把高频的 FCVT*S/Z
+  // 退回解释器而造成每个转换一次块边界往返。
+  return (instruction & 0x5F000000u) == 0x1E000000u;
 }
 
 bool IsNativeSafeVectorFpInstruction(uint32_t instruction) {
@@ -1059,13 +1062,17 @@ bool IsNativeTrappingVectorFpInstruction(uint32_t instruction) {
 }
 #endif
 
+inline size_t NativeBlockCacheSlot(uint64_t pc) {
+  constexpr uint32_t bits = 14;  // 2^14 == A64Cpu::kNativeBlockCacheSize
+  const uint32_t hash =
+      static_cast<uint32_t>(pc >> 2) * 2654435761u;
+  return static_cast<size_t>(hash >> (32 - bits));
+}
+
 bool IsNativeRuntimeBoundary(uint32_t instruction) {
   const bool literal_load =
       (instruction & 0x3B000000u) == 0x18000000u;
   const uint32_t vector_class = instruction & 0x0E000000u;
-  // Keep FP-to-GPR conversions on the shared interpreter path so FPSR flag
-  // and saturation semantics stay consistent with that model.
-  if (IsNativeScalarFpToIntegerInstruction(instruction)) return true;
   if (!literal_load && !IsNativeIntegerVectorInstruction(instruction) &&
       !IsNativeSafeVectorFpInstruction(instruction) &&
       !IsNativeScalarFpInstruction(instruction) &&
@@ -1368,6 +1375,8 @@ bool ClassifyNativeInstructionGprFields(uint32_t instruction,
     } else if ((instruction & 0x7F3E7C00u) == 0x1E220000u &&
                (instruction & 0x00008000u) == 0) {
       plan->Add(5);  // SCVTF/UCVTF scalar integer -> FP: Rn
+    } else if (IsNativeScalarFpToIntegerInstruction(instruction)) {
+      plan->Add(0);  // FCVT* S/D -> W/X: 只有 Rd 是通用寄存器
     } else {
       // 其余标量 FP 编码理论上不引用 GPR；保持旧版保守回退：如果原始位段
       // 恰好可能被当作 GPR 18，交给解释器执行，避免误把宿主 x18 frame
@@ -1578,12 +1587,94 @@ void A64Cpu::PrivatizeJitCodeAfterForkChild() {
 #endif
 }
 
+void A64Cpu::ReleaseNativeCodeExtent(uint8_t* code, size_t size) {
+  if (code == nullptr || size == 0) return;
+  for (JitCodeChunk& chunk : native_code_chunks_) {
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(chunk.rx);
+    const uintptr_t end = begin + chunk.size;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(code);
+    if (address < begin || address >= end) continue;
+    const size_t offset = static_cast<size_t>(address - begin);
+    auto it = chunk.free_extents.begin();
+    while (it != chunk.free_extents.end() && it->first < offset) ++it;
+    it = chunk.free_extents.insert(it, {offset, size});
+    // 合并相邻空闲区间，避免变长块反复淘汰后碎片化。
+    if (it != chunk.free_extents.begin()) {
+      auto prev = it - 1;
+      if (prev->first + prev->second == it->first) {
+        prev->second += it->second;
+        it = chunk.free_extents.erase(it);
+        it = prev;
+      }
+    }
+    auto next = it + 1;
+    if (next != chunk.free_extents.end() &&
+        it->first + it->second == next->first) {
+      it->second += next->second;
+      chunk.free_extents.erase(next);
+    }
+    return;
+  }
+  if (size != 0) ::munmap(code, size);
+}
+
+bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size) {
+  while (!native_block_order_.empty()) {
+    const auto [oldest_pc, oldest_id] = native_block_order_.front();
+    native_block_order_.pop_front();
+    auto evicted = native_blocks_.find(oldest_pc);
+    if (evicted == native_blocks_.end() ||
+        evicted->second.compile_id != oldest_id) {
+      continue;
+    }
+    const uint64_t key = evicted->second.meta.block_pc;
+    const size_t index =
+        static_cast<size_t>((key ^ (key >> 15))) & (kChainCacheSize - 1);
+    ChainCacheEntry& entry = chain_cache_[index];
+    if (entry.meta == &evicted->second.meta) {
+      entry.key = 0;
+      entry.meta = nullptr;
+      entry.entry = 0;
+    }
+    ReleaseNativeCodeExtent(evicted->second.code, evicted->second.code_size);
+    A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+    native_blocks_.erase(evicted);
+    ++native_block_table_epoch_;
+    for (JitCodeChunk& chunk : native_code_chunks_) {
+      for (const auto& extent : chunk.free_extents) {
+        if (extent.second >= aligned_size) return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool A64Cpu::AllocateNativeCode(size_t code_size, uint8_t** code,
                                 uint8_t** code_rw, size_t* mapped_size,
                                 bool* dual_mapped, std::string* error) {
   const size_t aligned_size =
       std::max<size_t>(64, (code_size + 63) & ~size_t{63});
-  for (int attempt = 0; attempt < 2; ++attempt) {
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    // 1) 复用已淘汰块释放出的空闲区间，避免频繁整块清空 JIT 缓存。
+    for (JitCodeChunk& chunk : native_code_chunks_) {
+      for (auto it = chunk.free_extents.begin();
+           it != chunk.free_extents.end(); ++it) {
+        if (it->second < aligned_size) continue;
+        const size_t offset = it->first;
+        if (it->second == aligned_size) {
+          chunk.free_extents.erase(it);
+        } else {
+          it->first += aligned_size;
+          it->second -= aligned_size;
+        }
+        *code = chunk.rx + offset;
+        *code_rw = chunk.rw + offset;
+        *mapped_size = aligned_size;
+        *dual_mapped = true;
+        return true;
+      }
+    }
+    // 2) 在各代码页尾部顺序分配。
     for (JitCodeChunk& chunk : native_code_chunks_) {
       const size_t offset = (chunk.used + 63) & ~size_t{63};
       if (offset + aligned_size <= chunk.size) {
@@ -1596,7 +1687,11 @@ bool A64Cpu::AllocateNativeCode(size_t code_size, uint8_t** code,
       }
     }
 #if defined(__linux__) && defined(SYS_memfd_create)
-    if (native_code_chunks_.size() >= 4 && attempt == 0) {
+    constexpr size_t kMaxJitCodeChunks = 8;
+    if (native_code_chunks_.size() >= kMaxJitCodeChunks) {
+      // 所有代码页已满：只淘汰最老的块并把它们的代码区间放回空闲表，
+      // 取代过去一次性 PurgeNativeBlocks 清空全部热块与链缓存的做法。
+      if (EvictOldestNativeBlockForSpace(aligned_size)) continue;
       PurgeNativeBlocks();
       continue;
     }
@@ -1766,9 +1861,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(0x91000000u | (31u << 5) | 18u);  // mov x18, sp
   if (!uses_fp_or_vector) {
     // 帧槽 224 保存链式跳转预算：连续链式执行若干块后强制回到 C++ 做
-    // 边界/取消检查与统计，避免长时间脱离调度器。
-    emit(EncodeMovzX(2, 16, 0));
+    // 边界/取消检查与统计，避免长时间脱离调度器。帧槽 232 缓存链缓存
+    // 基址（线程内不变），避免每个链式块都用 movz/movk 重新拼 64 位地址。
+    emit(EncodeMovzX(2, 256, 0));
     emit(EncodeStrX(2, 18, 224));
+    emit_mov_wide(29, reinterpret_cast<uint64_t>(&chain_cache_[0]));
+    emit(EncodeStrX(29, 18, 232));
   }
   emit(EncodeMovX(30, 0));   // x30 initially holds A64ThreadContext*.
 
@@ -2230,11 +2328,11 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeCbz(29, 0, true, false));
     emit(EncodeLdrX(29, 18, 200));
     emit(EncodeStrX(29, 18, 208));
-    emit(EncodeLsrX(30, 29, 8));
+    emit(EncodeLsrX(30, 29, 15));
     emit(EncodeEorX(30, 30, 29));
-    emit(EncodeLslX(30, 30, 56));
-    emit(EncodeLsrX(30, 30, 56));
-    emit_mov_wide(29, reinterpret_cast<uint64_t>(&chain_cache_[0]));
+    emit(EncodeLslX(30, 30, 49));
+    emit(EncodeLsrX(30, 30, 49));
+    emit(EncodeLdrX(29, 18, 232));
     emit(EncodeAddXShifted(29, 29, 30, 5));
     emit(EncodeStrX(29, 18, 216));
     emit(EncodeLdrX(30, 29, 0));
@@ -2368,38 +2466,38 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     return false;
   }
   auto invalidate_chain_cache = [&](const A64JitBlockMeta* meta) {
-    for (ChainCacheEntry& entry : chain_cache_) {
-      if (entry.meta == meta) {
-        entry.key = 0;
-        entry.meta = nullptr;
-        entry.entry = 0;
-      }
+    // 每个块只可能插入以其 guest PC 哈希得到的唯一直接映射槽位，失效只需
+    // 检查该槽位；此前逐项扫描整个 32K 链缓存，在淘汰期会退化成二次复杂度。
+    const uint64_t key = meta->block_pc;
+    const size_t index =
+        static_cast<size_t>((key ^ (key >> 15))) & (kChainCacheSize - 1);
+    ChainCacheEntry& entry = chain_cache_[index];
+    if (entry.meta == meta) {
+      entry.key = 0;
+      entry.meta = nullptr;
+      entry.entry = 0;
     }
   };
   auto existing = native_blocks_.find(guest_pc);
   if (existing != native_blocks_.end() && existing->second.code != nullptr) {
     invalidate_chain_cache(&existing->second.meta);
-    if (!existing->second.dual_mapped) {
-      ::munmap(existing->second.code, existing->second.code_size);
-    }
+    ReleaseNativeCodeExtent(existing->second.code, existing->second.code_size);
     A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
     native_blocks_.erase(existing);
     ++native_block_table_epoch_;
-    std::erase(native_block_order_, guest_pc);
   }
   while (native_blocks_.size() >= kNativeBlockLimit &&
          !native_block_order_.empty()) {
-    const uint64_t oldest = native_block_order_.front();
+    const auto [oldest_pc, oldest_id] = native_block_order_.front();
     native_block_order_.pop_front();
-    auto evicted = native_blocks_.find(oldest);
-    if (evicted == native_blocks_.end()) continue;
-    invalidate_chain_cache(&evicted->second.meta);
-    if (evicted->second.code != nullptr) {
-      if (!evicted->second.dual_mapped) {
-        ::munmap(evicted->second.code, evicted->second.code_size);
-      }
-      A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+    auto evicted = native_blocks_.find(oldest_pc);
+    if (evicted == native_blocks_.end() ||
+        evicted->second.compile_id != oldest_id) {
+      continue;
     }
+    invalidate_chain_cache(&evicted->second.meta);
+    ReleaseNativeCodeExtent(evicted->second.code, evicted->second.code_size);
+    A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
     native_blocks_.erase(evicted);
     ++native_block_table_epoch_;
   }
@@ -2428,21 +2526,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   block.meta.instruction_count = block.instructions.size();
   block.meta.block_pc = guest_pc;
   block.meta.guest_x18_host_reg = guest_x18_alias;
-  auto inserted = native_blocks_.insert_or_assign(guest_pc, std::move(block));
-  if (!inserted.first->second.uses_fp_or_vector &&
-      inserted.first->second.meta.guest_x18_host_reg < 0) {
-    const uint64_t key = guest_pc;
-    const size_t index =
-        static_cast<size_t>((key ^ (key >> 8))) & (kChainCacheSize - 1);
-    ChainCacheEntry& slot = chain_cache_[index];
-    slot.key = key;
-    slot.meta = &inserted.first->second.meta;
-    slot.entry = reinterpret_cast<uintptr_t>(
-        inserted.first->second.code +
-        inserted.first->second.chain_entry_offset);
-  }
+  const uint64_t compile_id = ++native_block_compile_seq_;
+  auto inserted = native_blocks_.insert_or_assign(
+      guest_pc, std::move(block));
+  inserted.first->second.compile_id = compile_id;
   ++native_block_table_epoch_;
-  native_block_order_.push_back(guest_pc);
+  native_block_order_.push_back({guest_pc, compile_id});
   A64JitBlockCountStorage().fetch_add(1, std::memory_order_relaxed);
   return true;
 #endif
@@ -2495,6 +2584,9 @@ inline void NestVmBlockTraceRecord(uint64_t pc) {
 namespace {
 std::atomic<uint64_t> g_watch_base{0};
 std::atomic<uint32_t> g_watch_seq{0};
+inline bool NestVmWatchActive() {
+  return g_watch_base.load(std::memory_order_relaxed) != 0;
+}
 bool WatchOffset(uint64_t off, uint64_t* out) {
   switch (off) {
     case 0x55858: case 0x55ec0: case 0x55aa0: case 0x552d8:
@@ -2757,7 +2849,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     native_code_epoch_ = code_epoch;
   }
   auto& cache_slot =
-      native_block_cache_[(guest_pc >> 2) & (kNativeBlockCacheSize - 1)];
+      native_block_cache_[NativeBlockCacheSlot(guest_pc)];
   NativeBlock* block = nullptr;
   if (cache_slot.epoch == native_block_table_epoch_ &&
       cache_slot.pc == guest_pc && cache_slot.block != nullptr &&
@@ -2852,9 +2944,33 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     bool runtime_boundary = false;
     size_t total_ops = 0;
     constexpr size_t kMaxChainedBlocks = 128;
+    auto maybe_promote_chain = [this](NativeBlock* candidate) {
+      if (candidate->uses_fp_or_vector ||
+          candidate->meta.guest_x18_host_reg >= 0) {
+        return;
+      }
+      // 只把被 C++ 分派重复执行到的热块放进链缓存：一次性的冷块/初始化
+      // 代码不占直接映射槽位，避免把 Hermes 解释器循环等真正热点挤出。
+      if (candidate->chain_exec_count < 3) {
+        ++candidate->chain_exec_count;
+        if (candidate->chain_exec_count < 3) return;
+      }
+      const uint64_t key = candidate->meta.block_pc;
+      const size_t index =
+          static_cast<size_t>((key ^ (key >> 15))) & (kChainCacheSize - 1);
+      ChainCacheEntry& slot = chain_cache_[index];
+      if (slot.meta == &candidate->meta) return;
+      slot.key = key;
+      slot.meta = &candidate->meta;
+      slot.entry = reinterpret_cast<uintptr_t>(
+          candidate->code + candidate->chain_entry_offset);
+    };
     for (size_t chained = 0;; ++chained) {
+      maybe_promote_chain(current_block);
       NestVmBlockTraceRecord(current_block->meta.block_pc);
-      NestVmWatchBlockDump(current_block->meta.block_pc, context_);
+      if (__builtin_expect(NestVmWatchActive(), 0)) {
+        NestVmWatchBlockDump(current_block->meta.block_pc, context_);
+      }
 #if defined(__ANDROID__)
       if (g_probe_gray_raster != 0 &&
           current_block->meta.block_pc == g_probe_gray_raster) {
@@ -2883,15 +2999,19 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       }
       if (chained + 1 >= kMaxChainedBlocks) break;
       if (context_.pc == kReturnSentinel) break;
-      if (PollCancellation()) break;
-      if (boundary_check_ &&
-          !boundary_check_(boundary_check_ctx_, *this, error)) {
-        break;
+      // 高频短块链上每块一次的取消/边界/代码代际查询摊薄到每 8 块一次；
+      // 单次检查间隔仍只有约几百条 guest 指令，取消与 GC 安全点响应延迟可忽略。
+      if ((chained & 7u) == 7u) {
+        if (PollCancellation()) break;
+        if (boundary_check_ &&
+            !boundary_check_(boundary_check_ctx_, *this, error)) {
+          break;
+        }
+        if (address_space_.CodeEpoch() != code_epoch) break;
       }
-      if (address_space_.CodeEpoch() != code_epoch) break;
       const uint64_t next_pc = context_.pc;
       auto& next_slot =
-          native_block_cache_[(next_pc >> 2) & (kNativeBlockCacheSize - 1)];
+          native_block_cache_[NativeBlockCacheSlot(next_pc)];
       if (next_slot.epoch != native_block_table_epoch_ ||
           next_slot.pc != next_pc || next_slot.block == nullptr ||
           next_slot.block->code_epoch != code_epoch) {
@@ -3043,3 +3163,4 @@ extern "C" uint64_t NestVmDiagResolveJitGuestPc(uint64_t host_pc, uint32_t* out_
 }
 
 } // namespace nestvm::nativevm
+

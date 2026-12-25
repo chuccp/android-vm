@@ -254,6 +254,11 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
                        static_cast<float>(TouchViewInt(content, "mTop")) -
                        TouchViewFloat(content, "mTranslationY");
   const std::string status = DispatchTouchTo(state, content, event, root_x, root_y);
+  if (action == 0 || action == 1 || action == 3) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmTouch",
+                        "action=%d status=%s xy=%.1f,%.1f root=%s", action, status.c_str(),
+                        root_x, root_y, content->klass ? content->klass->descriptor.c_str() : "?");
+  }
   if (status != "handled" && action == 0) {
     int child_count = TouchViewInt(content, "mChildrenCount", -1);
     char buf[512];

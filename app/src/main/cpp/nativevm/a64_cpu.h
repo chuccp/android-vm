@@ -124,7 +124,7 @@ uint32_t A64JitHostCryptoFeatures();
 inline uint64_t A64JitCompiledBlockCount() {
   return A64JitBlockCountStorage().load(std::memory_order_relaxed);
 }
-inline constexpr size_t kA64JitNativeBlockLimit = 2048;
+inline constexpr size_t kA64JitNativeBlockLimit = 49152;
 
 struct A64CallResult {
   bool ok = false;
@@ -269,6 +269,8 @@ private:
     size_t native_instruction_count = 0;
     bool runtime_boundary = false;
     bool uses_fp_or_vector = false;
+    uint32_t chain_exec_count = 0;
+    uint64_t compile_id = 0;
     size_t chain_entry_offset = 0;
     size_t guest_code_offset = 0;
     size_t guest_code_size = 0;
@@ -353,21 +355,22 @@ private:
   bool exclusive_monitor_registered_ = false;
   std::unordered_map<uint64_t, DecodedBlock> block_cache_;
   std::unordered_map<uint64_t, NativeBlock> native_blocks_;
-  std::deque<uint64_t> native_block_order_;
+  std::deque<std::pair<uint64_t, uint64_t>> native_block_order_;
+  uint64_t native_block_compile_seq_ = 0;
   struct ChainCacheEntry {
     uint64_t key = 0;
     const A64JitBlockMeta* meta = nullptr;
     uintptr_t entry = 0;
     uint64_t padding = 0;
   };
-  static constexpr size_t kChainCacheSize = 256;
+  static constexpr size_t kChainCacheSize = 32768;
   alignas(64) ChainCacheEntry chain_cache_[kChainCacheSize] = {};
   struct NativeBlockCacheEntry {
     uint64_t epoch = 0;
     uint64_t pc = 0;
     NativeBlock* block = nullptr;
   };
-  static constexpr size_t kNativeBlockCacheSize = 64;
+  static constexpr size_t kNativeBlockCacheSize = 16384;
   std::array<NativeBlockCacheEntry, kNativeBlockCacheSize> native_block_cache_{};
   uint64_t native_block_table_epoch_ = 1;
   // 淘汰/失效 JIT 块时回收的可执行页，下一块编译按页大小复用，避免反复
@@ -377,11 +380,14 @@ private:
     uint8_t* rx = nullptr;
     size_t size = 0;
     size_t used = 0;
+    std::vector<std::pair<size_t, size_t>> free_extents;
   };
   std::vector<JitCodeChunk> native_code_chunks_;
   bool AllocateNativeCode(size_t size, uint8_t** code, uint8_t** code_rw,
                           size_t* mapped_size, bool* dual_mapped,
                           std::string* error);
+  void ReleaseNativeCodeExtent(uint8_t* code, size_t size);
+  bool EvictOldestNativeBlockForSpace(size_t aligned_size);
   bool GrowDualMappedChunk(size_t size, uint8_t** code, uint8_t** code_rw,
                            std::string* error);
   std::unordered_map<size_t, std::vector<uint8_t*>> native_code_pool_;

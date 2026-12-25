@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities;
 import android.net.RouteInfo;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
+import android.telephony.TelephonyManager;
 
 import com.nestvm.host.settings.VmSettings;
 
@@ -27,6 +28,12 @@ public final class NetworkInfoSnapshot {
 
     public final boolean connected;
     public final String transportLabel;
+    /** 宿主当前默认网络的 AOSP ConnectivityManager.TYPE_*（0=MOBILE、1=WIFI、9=ETHERNET）。 */
+    public final int transportType;
+    /** 宿主蜂窝数据网络子类型（TelephonyManager.NETWORK_TYPE_*），非蜂窝时为 0。 */
+    public final int subtype;
+    public final String subtypeName;
+    public final boolean roaming;
     public final String ssid;
     public final String bssid;
     public final String ipv4;
@@ -34,11 +41,17 @@ public final class NetworkInfoSnapshot {
     public final String dns;
     public final String mac;
 
-    private NetworkInfoSnapshot(boolean connected, String transportLabel, String ssid,
+    private NetworkInfoSnapshot(boolean connected, String transportLabel,
+                                int transportType, int subtype, String subtypeName,
+                                boolean roaming, String ssid,
                                 String bssid, String ipv4, String gateway, String dns,
                                 String mac) {
         this.connected = connected;
         this.transportLabel = transportLabel;
+        this.transportType = transportType;
+        this.subtype = subtype;
+        this.subtypeName = subtypeName;
+        this.roaming = roaming;
         this.ssid = ssid;
         this.bssid = bssid;
         this.ipv4 = ipv4;
@@ -57,6 +70,9 @@ public final class NetworkInfoSnapshot {
         String gateway = "不可用";
         String dns = "不可用";
         boolean wifiTransport = false;
+        int transportType = ConnectivityManager.TYPE_WIFI;
+        int subtype = 0;
+        String subtypeName = "";
 
         try {
             ConnectivityManager cm = (ConnectivityManager)
@@ -70,13 +86,17 @@ public final class NetworkInfoSnapshot {
                             || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                         transport = "Wi-Fi";
+                        transportType = ConnectivityManager.TYPE_WIFI;
                         wifiTransport = true;
                     } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
                         transport = "移动网络";
+                        transportType = ConnectivityManager.TYPE_MOBILE;
                     } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
                         transport = "以太网";
+                        transportType = ConnectivityManager.TYPE_ETHERNET;
                     } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                         transport = "VPN";
+                        transportType = ConnectivityManager.TYPE_VPN;
                     } else {
                         transport = "其他网络";
                     }
@@ -104,6 +124,36 @@ public final class NetworkInfoSnapshot {
                         }
                     }
                     if (servers.length() > 0) dns = servers.toString();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 蜂窝数据网络子类型投影：NetworkInfo.getSubtype()/TelephonyManager.getNetworkType()
+        // 的真实来源。宿主无蜂窝能力时保持 UNKNOWN(0)，不伪造。
+        boolean roaming = false;
+        try {
+            TelephonyManager tm = (TelephonyManager)
+                    app.getSystemService(Context.TELEPHONY_SERVICE);
+            if (tm != null) {
+                int networkType = 0;
+                try {
+                    networkType = tm.getDataNetworkType();
+                } catch (Throwable ignored) {
+                }
+                if (networkType == 0) {
+                    try {
+                        networkType = tm.getNetworkType();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                subtype = networkType;
+                if (networkType != 0) {
+                    subtypeName = networkTypeName(networkType);
+                }
+                try {
+                    roaming = tm.isNetworkRoaming();
+                } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable ignored) {
@@ -154,8 +204,35 @@ public final class NetworkInfoSnapshot {
         } catch (Throwable ignored) {
             mac = VmSettings.DEFAULT_VM_MAC;
         }
-        return new NetworkInfoSnapshot(connected, transport, ssid, bssid,
-                ipv4, gateway, dns, mac);
+        return new NetworkInfoSnapshot(connected, transport, transportType, subtype,
+                subtypeName, roaming, ssid, bssid, ipv4, gateway, dns, mac);
+    }
+
+
+    private static String networkTypeName(int type) {
+        switch (type) {
+            case TelephonyManager.NETWORK_TYPE_GPRS: return "GPRS";
+            case TelephonyManager.NETWORK_TYPE_EDGE: return "EDGE";
+            case TelephonyManager.NETWORK_TYPE_UMTS: return "UMTS";
+            case TelephonyManager.NETWORK_TYPE_CDMA: return "CDMA";
+            case TelephonyManager.NETWORK_TYPE_EVDO_0: return "EVDO_0";
+            case TelephonyManager.NETWORK_TYPE_EVDO_A: return "EVDO_A";
+            case TelephonyManager.NETWORK_TYPE_1xRTT: return "1xRTT";
+            case TelephonyManager.NETWORK_TYPE_HSDPA: return "HSDPA";
+            case TelephonyManager.NETWORK_TYPE_HSUPA: return "HSUPA";
+            case TelephonyManager.NETWORK_TYPE_HSPA: return "HSPA";
+            case TelephonyManager.NETWORK_TYPE_IDEN: return "IDEN";
+            case TelephonyManager.NETWORK_TYPE_EVDO_B: return "EVDO_B";
+            case TelephonyManager.NETWORK_TYPE_LTE: return "LTE";
+            case TelephonyManager.NETWORK_TYPE_EHRPD: return "EHRPD";
+            case TelephonyManager.NETWORK_TYPE_HSPAP: return "HSPAP";
+            case TelephonyManager.NETWORK_TYPE_GSM: return "GSM";
+            case TelephonyManager.NETWORK_TYPE_TD_SCDMA: return "TD_SCDMA";
+            case TelephonyManager.NETWORK_TYPE_IWLAN: return "IWLAN";
+            case 19: return "LTE_CA";
+            case 20: return "NR";
+            default: return "";
+        }
     }
 
     /**

@@ -40,6 +40,50 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
                             const Value* args, size_t n, bool* ok) {
   *ok = true;
   const std::string& name = method->name;
+  if (name == "hostSnapshotString" || name == "hostSnapshotInt") {
+    std::string raw;
+    bool found = false;
+    if (n >= 1 && args[0].ref != nullptr) {
+      std::string key = reinterpret_cast<VString*>(const_cast<ObjHeader*>(args[0].ref))->ToModifiedUtf8();
+      found = nestvm::hostbridge::GetHostValue(key, &raw);
+    }
+    if (name == "hostSnapshotInt") {
+      Value value{};
+      if (found && !raw.empty()) {
+        value.i = static_cast<int32_t>(std::strtol(raw.c_str(), nullptr, 10));
+      } else {
+        value.i = n >= 2 ? args[1].i : 0;
+      }
+      return value;
+    }
+    if (!found) return Value{};
+    std::u16string wide(raw.begin(), raw.end());
+    Value value{};
+    value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
+    return value;
+  }
+  if (name == "hostTelephonyString" || name == "hostTelephonyInt") {
+    std::string raw;
+    bool found = false;
+    if (n >= 1 && args[0].ref != nullptr) {
+      std::string key = reinterpret_cast<VString*>(const_cast<ObjHeader*>(args[0].ref))->ToModifiedUtf8();
+      found = nestvm::hostbridge::GetHostValue("telephony." + key, &raw);
+    }
+    if (name == "hostTelephonyInt") {
+      Value value{};
+      if (found && !raw.empty()) {
+        value.i = static_cast<int32_t>(std::strtol(raw.c_str(), nullptr, 10));
+      } else {
+        value.i = n >= 2 ? args[1].i : 0;
+      }
+      return value;
+    }
+    if (!found) return Value{};
+    std::u16string wide(raw.begin(), raw.end());
+    Value value{};
+    value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
+    return value;
+  }
   if (name == "density") {
     Value value{};
     value.f = GuestDensity();

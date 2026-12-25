@@ -467,6 +467,12 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(set_result(static_cast<uint64_t>(
         static_cast<int64_t>(value))));
   }
+  if (name == "setpriority") {
+    // guest 的 tid 与宿主 tid 不同，不能直接改宿主线程调度策略；bionic 语义上
+    // setpriority 成功返回 0。播放/解码线程会用它调整自身优先级，缺失会让整个
+    // guest pthread 以 external call failed 退出。
+    return finish(set_result(0));
+  }
   if (name == "nice") {
     // 不修改宿主线程优先级：guest 的 nice 只做成功返回（bionic 返回新 nice 值）。
     return finish(set_result(0));

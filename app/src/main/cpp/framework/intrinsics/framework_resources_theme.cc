@@ -1780,8 +1780,12 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
         if (res != 0 && seam->open_resource_file != nullptr &&
             seam->open_resource_file(apk, res, &entry, &bytes, &err) && !bytes.empty()) {
           if (!IsAxmlBytes(bytes)) {
+            // windowBackground 为整张位图：AOSP 启动窗取该 drawable 的单一
+            // 不透明底色（宿主按位图平均色计算），不是固定白色。
             info.bitmap = std::move(bytes);
+            info.color = 0;
           } else if (seam->parse_xml_events != nullptr) {
+            bool explicit_color = false;
             std::vector<apk::XmlResEvent> events;
             if (seam->parse_xml_events(bytes, &events, &err)) {
               for (const auto& e : events) {
@@ -1801,11 +1805,14 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
                         seam->lookup_value(apk, ref, &vt, &vd, &vs, &err) &&
                         vt >= 0x1c && vt <= 0x1f) {
                       info.color = vd;
+                      explicit_color = true;
                     } else {
                       std::vector<uint8_t> b2;
                       if (seam->open_resource_file != nullptr &&
                           seam->open_resource_file(apk, ref, &entry, &b2, &err) &&
-                          !b2.empty() && !IsAxmlBytes(b2)) {
+                          !b2.empty() && !IsAxmlBytes(b2) && info.bitmap.empty()) {
+                        // layer-list 可能含多层位图：启动窗底色取首层（铺底
+                        // 的全屏背景层），后续 logo/标语层不能覆盖它。
                         info.bitmap = std::move(b2);
                       }
                     }
@@ -1813,12 +1820,17 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
                     std::vector<uint8_t> b2;
                     if (seam->open_resource_file != nullptr &&
                         seam->open_resource_file(apk, ref, &entry, &b2, &err) &&
-                        !b2.empty() && !IsAxmlBytes(b2)) {
+                        !b2.empty() && !IsAxmlBytes(b2) && info.bitmap.empty()) {
                       info.bitmap = std::move(b2);
                     }
                   }
                 }
               }
+            }
+            if (!explicit_color && !info.bitmap.empty()) {
+              // 无显式纯色：标记 0 交宿主从底层位图提取平均底色（与系统
+              // Android 12+ 从 windowBackground drawable 取启动底色的口径一致）。
+              info.color = 0;
             }
           }
         }
@@ -4134,6 +4146,35 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
   if (bmp == nullptr) return false;
   if (VField* f = FindInstanceField(bmp_cls, "mWidth")) SetIField(bmp, f->offset, width);
   if (VField* f = FindInstanceField(bmp_cls, "mHeight")) SetIField(bmp, f->offset, height);
+  {
+    // AOSP BitmapFactory.decodeResource 语义：位图源密度来自命中的资源
+    // 密度桶（如 drawable-xxhdpi-v4 → 480dpi），BitmapDrawable 再按目标
+    // 显示密度缩放 intrinsic 尺寸（wrap_content ImageView 不可直接用原始 px）。
+    int32_t src_density = 160;
+    auto has = [&entry](const char* tag) {
+      return entry.find(tag) != std::string::npos;
+    };
+    if (has("-nodpi")) {
+      src_density = 0;
+    } else if (has("-anydpi")) {
+      src_density = 0xFFFF;
+    } else if (has("-xxxhdpi")) {
+      src_density = 640;
+    } else if (has("-xxhdpi")) {
+      src_density = 480;
+    } else if (has("-xhdpi")) {
+      src_density = 320;
+    } else if (has("-hdpi")) {
+      src_density = 240;
+    } else if (has("-ldpi")) {
+      src_density = 120;
+    } else if (has("-mdpi")) {
+      src_density = 160;
+    }
+    if (VField* f = FindInstanceField(bmp_cls, "mDensity")) {
+      SetIField(bmp, f->offset, src_density);
+    }
+  }
   if (VField* f = FindInstanceField(bmp_cls, "mEncodedBytes")) {
     VClass* ba = state.linker->FindClass("[B");
     VArray* arr = ba != nullptr

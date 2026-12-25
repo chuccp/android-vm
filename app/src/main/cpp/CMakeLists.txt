@@ -227,6 +227,7 @@ add_library(nestvm_framework STATIC
   framework/ui_dispatcher.cc
   framework/intrinsics/builtins_view_seams.cc
   framework/intrinsics/framework_sensor.cc
+  framework/intrinsics/framework_audio_host.cc
   framework/intrinsics/framework_notification.cc
   framework/intrinsics/framework_builtins.cc
   framework/intrinsics/framework_gles.cc

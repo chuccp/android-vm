@@ -3324,6 +3324,21 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        VmLinkedListNode);
   }
 
+  // android.hardware.VmHostAudio：guest AudioTrack PCM -> 宿主 AAudio 输出流。
+  VClass* vm_audio =
+      MakeClass(linker, &all, "Landroid/hardware/VmHostAudio;", object, 0, pub);
+  if (vm_audio != nullptr) {
+    AddIntrinsicMethod(vm_audio, "open", {"I", "I", "I", "I"}, "I", stat, VmHostAudioOpen);
+    AddIntrinsicMethod(vm_audio, "write", {"I", "[B", "I", "I", "I"}, "I", stat,
+                       VmHostAudioWrite);
+    AddIntrinsicMethod(vm_audio, "play", {"I"}, "V", stat, VmHostAudioPlay);
+    AddIntrinsicMethod(vm_audio, "pause", {"I"}, "V", stat, VmHostAudioPause);
+    AddIntrinsicMethod(vm_audio, "stop", {"I"}, "V", stat, VmHostAudioStop);
+    AddIntrinsicMethod(vm_audio, "flush", {"I"}, "V", stat, VmHostAudioFlush);
+    AddIntrinsicMethod(vm_audio, "release", {"I"}, "V", stat, VmHostAudioRelease);
+    AddIntrinsicMethod(vm_audio, "setVolume", {"I", "F"}, "V", stat, VmHostAudioSetVolume);
+  }
+
   // android.hardware.VmHostSensors：runtime-lib SensorManager 的宿主桥
   // （list() 描述表、pollEvent([F[J)I 事件轮询；宿主 SensorBridge.java 推送）。
   VClass* vm_sensors =

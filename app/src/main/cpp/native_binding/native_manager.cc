@@ -42,6 +42,7 @@
 #include "native_binding/native_search.h"
 #include "vm_jni/jni_env.h"
 #include "nativevm/elf_image.h"
+#include "nativevm/a64_cpu.h"
 #include "nativevm/library_paths.h"
 #include "nativevm/native_runtime.h"
 
@@ -1388,6 +1389,7 @@ struct NativeInflightSlot {
 constexpr int kNativeInflightSlots = 128;
 NativeInflightSlot g_native_inflight[kNativeInflightSlots];
 std::atomic<bool> g_native_watchdog_started{false};
+std::atomic<uint64_t> g_native_call_count{0};
 std::atomic<int> g_native_slot_cursor{0};
 
 long long NativeWatchNowMs() {
@@ -1413,8 +1415,14 @@ void NativeWatchdogLoop() {
       if (now - slot.start_ms >= 5000) {
         slot.logged = true;
         __android_log_print(ANDROID_LOG_INFO, "NestVmNativeStuck",
-                            "tid=%d in %s for %lldms", slot.tid,
-                            slot.name.c_str(), now - slot.start_ms);
+                            "tid=%d in %s for %lldms jit_execs=%llu jit_insns=%llu blocks=%llu fallbacks=%llu boundaries=%llu top=%s",
+                            slot.tid, slot.name.c_str(), now - slot.start_ms,
+                            (unsigned long long)nestvm::nativevm::A64JitExecutionCount(),
+                            (unsigned long long)nestvm::nativevm::A64JitInstructionCount(),
+                            (unsigned long long)nestvm::nativevm::A64JitCompiledBlockCount(),
+                            (unsigned long long)nestvm::nativevm::A64JitFallbackCount(),
+                            (unsigned long long)nestvm::nativevm::A64JitBoundaryCount(),
+                            nestvm::nativevm::A64JitFallbackTopString().c_str());
       }
     }
   }
@@ -1424,6 +1432,7 @@ int NativeWatchEnter(VMethod* method) {
   if (!g_native_watchdog_started.exchange(true)) {
     std::thread(NativeWatchdogLoop).detach();
   }
+  g_native_call_count.fetch_add(1, std::memory_order_relaxed);
   thread_local int my_slot = g_native_slot_cursor.fetch_add(1) % kNativeInflightSlots;
   NativeInflightSlot& slot = g_native_inflight[my_slot];
   {

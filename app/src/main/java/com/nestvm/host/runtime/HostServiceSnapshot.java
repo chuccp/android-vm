@@ -40,6 +40,7 @@ public final class HostServiceSnapshot {
             StringBuilder values = new StringBuilder();
             appendTelephony(context, values);
             appendBluetooth(context, values);
+            appendAudio(context, values);
             appendUiMode(context, values);
             appendWindowInsets(values);
             appendLocale(context, values);
@@ -128,38 +129,72 @@ public final class HostServiceSnapshot {
     }
 
     @SuppressLint("MissingPermission")
+    private static interface TelephonyGetter {
+        String get();
+    }
+
+    private static void appendTelephonyString(StringBuilder values, String key,
+                                              TelephonyGetter getter) {
+        try {
+            String v = getter.get();
+            if (v != null) {
+                values.append("telephony.").append(key).append('=')
+                        .append(sanitize(v)).append('\n');
+            }
+        } catch (Throwable ignored) {
+            // 单个字段因权限/设备能力受限不应影响其它 Telephony 字段投影。
+        }
+    }
+
+    private static void appendTelephonyInt(StringBuilder values, String key,
+                                           TelephonyGetter getter) {
+        try {
+            String v = getter.get();
+            if (v != null) {
+                values.append("telephony.").append(key).append('=').append(v).append('\n');
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // 宿主 Telephony 能力投影：guest TelephonyManager 据此返回宿主真实值
+    // （号码/运营商/SIM 状态/网络类型）。无权限或字段不可得时缺省，由 guest
+    // 按 AOSP 语义回退 null/默认值，不伪造。
     private static void appendTelephony(Context context, StringBuilder values) {
         try {
             android.telephony.TelephonyManager manager =
                     (android.telephony.TelephonyManager)
                             context.getSystemService(Context.TELEPHONY_SERVICE);
             if (manager == null) return;
-            String[][] strings = {
-                    {"telephony.networkOperator", manager.getNetworkOperator()},
-                    {"telephony.networkOperatorName", manager.getNetworkOperatorName()},
-                    {"telephony.simOperator", manager.getSimOperator()},
-                    {"telephony.simOperatorName", manager.getSimOperatorName()},
-                    {"telephony.simCountryIso", manager.getSimCountryIso()},
-                    {"telephony.networkCountryIso", manager.getNetworkCountryIso()},
-                    {"telephony.deviceSoftwareVersion", manager.getDeviceSoftwareVersion()},
-            };
-            for (String[] entry : strings) {
-                if (entry[1] != null) {
-                    values.append(entry[0]).append('=').append(entry[1]).append('\n');
-                }
-            }
-            values.append("telephony.phoneType=").append(manager.getPhoneType()).append('\n');
-            values.append("telephony.simState=").append(manager.getSimState()).append('\n');
-            values.append("telephony.networkType=").append(manager.getNetworkType()).append('\n');
-            values.append("telephony.dataState=").append(manager.getDataState()).append('\n');
-            values.append("telephony.networkRoaming=")
-                    .append(manager.isNetworkRoaming() ? 1 : 0).append('\n');
-            values.append("telephony.phoneCount=").append(manager.getPhoneCount()).append('\n');
+            appendTelephonyString(values, "networkOperator", manager::getNetworkOperator);
+            appendTelephonyString(values, "networkOperatorName", manager::getNetworkOperatorName);
+            appendTelephonyString(values, "simOperator", manager::getSimOperator);
+            appendTelephonyString(values, "simOperatorName", manager::getSimOperatorName);
+            appendTelephonyString(values, "simCountryIso", manager::getSimCountryIso);
+            appendTelephonyString(values, "networkCountryIso", manager::getNetworkCountryIso);
+            appendTelephonyString(values, "deviceSoftwareVersion", manager::getDeviceSoftwareVersion);
+            appendTelephonyString(values, "line1Number", manager::getLine1Number);
+            appendTelephonyString(values, "voiceMailNumber", manager::getVoiceMailNumber);
+            appendTelephonyString(values, "deviceId",
+                    () -> manager.getDeviceId());
+            appendTelephonyString(values, "imei", manager::getImei);
+            appendTelephonyString(values, "meid", manager::getMeid);
+            appendTelephonyString(values, "subscriberId", manager::getSubscriberId);
+            appendTelephonyString(values, "simSerialNumber", manager::getSimSerialNumber);
+            appendTelephonyInt(values, "phoneType", () -> String.valueOf(manager.getPhoneType()));
+            appendTelephonyInt(values, "simState", () -> String.valueOf(manager.getSimState()));
+            appendTelephonyInt(values, "networkType", () -> String.valueOf(manager.getNetworkType()));
+            appendTelephonyInt(values, "dataState", () -> String.valueOf(manager.getDataState()));
+            appendTelephonyInt(values, "networkRoaming",
+                    () -> manager.isNetworkRoaming() ? "1" : "0");
+            appendTelephonyInt(values, "phoneCount", () -> String.valueOf(manager.getPhoneCount()));
+            appendTelephonyInt(values, "simCount", () -> String.valueOf(manager.getPhoneCount()));
+            appendTelephonyInt(values, "dataEnabled", () -> manager.isDataEnabled() ? "1" : "0");
+            appendTelephonyInt(values, "iccCard", () -> manager.hasIccCard() ? "1" : "0");
         } catch (Throwable ignored) {
         }
     }
 
-    @SuppressLint("MissingPermission")
     private static void appendBluetooth(Context context, StringBuilder values) {
         try {
             android.bluetooth.BluetoothManager manager =
@@ -195,6 +230,69 @@ public final class HostServiceSnapshot {
             } catch (Throwable ignored) {
             }
             appendBondedDevices(adapter, values);
+            int headsetState = 0;
+            int a2dpState = 0;
+            try {
+                headsetState = adapter.getProfileConnectionState(
+                        android.bluetooth.BluetoothProfile.HEADSET);
+            } catch (Throwable ignored) {
+            }
+            try {
+                a2dpState = adapter.getProfileConnectionState(
+                        android.bluetooth.BluetoothProfile.A2DP);
+            } catch (Throwable ignored) {
+            }
+            values.append("bluetooth.headsetState=").append(headsetState).append('\n');
+            values.append("bluetooth.a2dpState=").append(a2dpState).append('\n');
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // 宿主音频路由/设备桥：guest AudioManager.getDevices / isBluetoothA2dpOn 等
+    // 直接读取宿主真实设备表（含蓝牙 A2DP/SCO、有线耳机、内置扬声器/麦克风），
+    // 输出仍由宿主 AAudio 按系统当前媒体路由发声。
+    @SuppressLint("MissingPermission")
+    private static void appendAudio(Context context, StringBuilder values) {
+        try {
+            android.media.AudioManager manager = (android.media.AudioManager)
+                    context.getSystemService(Context.AUDIO_SERVICE);
+            if (manager == null) return;
+            boolean a2dpOn = false;
+            boolean scoOn = false;
+            boolean wiredOn = false;
+            boolean speakerOn = false;
+            boolean musicActive = false;
+            try { a2dpOn = manager.isBluetoothA2dpOn(); } catch (Throwable ignored) {}
+            try { scoOn = manager.isBluetoothScoOn(); } catch (Throwable ignored) {}
+            try { wiredOn = manager.isWiredHeadsetOn(); } catch (Throwable ignored) {}
+            try { speakerOn = manager.isSpeakerphoneOn(); } catch (Throwable ignored) {}
+            try { musicActive = manager.isMusicActive(); } catch (Throwable ignored) {}
+            values.append("audio.bluetoothA2dpOn=").append(a2dpOn ? 1 : 0).append('\n');
+            values.append("audio.bluetoothScoOn=").append(scoOn ? 1 : 0).append('\n');
+            values.append("audio.wiredHeadsetOn=").append(wiredOn ? 1 : 0).append('\n');
+            values.append("audio.speakerphoneOn=").append(speakerOn ? 1 : 0).append('\n');
+            values.append("audio.musicActive=").append(musicActive ? 1 : 0).append('\n');
+            StringBuilder devices = new StringBuilder();
+            try {
+                android.media.AudioDeviceInfo[] list =
+                        manager.getDevices(android.media.AudioManager.GET_DEVICES_ALL);
+                if (list != null) {
+                    for (android.media.AudioDeviceInfo d : list) {
+                        if (d == null) continue;
+                        if (devices.length() > 0) devices.append(';');
+                        CharSequence name = d.getProductName();
+                        String address = d.getAddress();
+                        devices.append(d.getId()).append('|')
+                                .append(d.getType()).append('|')
+                                .append(d.isSource() ? 1 : 0).append('|')
+                                .append(d.isSink() ? 1 : 0).append('|')
+                                .append(sanitize(name == null ? "" : name.toString())).append('|')
+                                .append(sanitize(address == null ? "" : address));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            values.append("audio.devices=").append(devices).append('\n');
         } catch (Throwable ignored) {
         }
     }
@@ -272,6 +370,10 @@ public final class HostServiceSnapshot {
         }
         values.append("network.connected=").append(net.connected ? 1 : 0).append('\n');
         values.append("network.transport=").append(sanitize(net.transportLabel)).append('\n');
+        values.append("network.transportType=").append(net.transportType).append('\n');
+        values.append("network.subtype=").append(net.subtype).append('\n');
+        values.append("network.subtypeName=").append(sanitize(net.subtypeName)).append('\n');
+        values.append("network.roaming=").append(net.roaming ? 1 : 0).append('\n');
         values.append("network.ssid=").append(sanitize(net.ssid)).append('\n');
         values.append("network.bssid=").append(sanitize(net.bssid)).append('\n');
         values.append("network.mac=").append(sanitize(net.mac)).append('\n');

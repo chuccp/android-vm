@@ -68,7 +68,10 @@ void A64Cpu::PurgeNativeBlocks() {
   }
   native_blocks_.clear();
   native_block_order_.clear();
-  for (JitCodeChunk& chunk : native_code_chunks_) chunk.used = 0;
+  for (JitCodeChunk& chunk : native_code_chunks_) {
+    chunk.used = 0;
+    chunk.free_extents.clear();
+  }
   for (ChainCacheEntry& entry : chain_cache_) {
     entry.key = 0;
     entry.meta = nullptr;

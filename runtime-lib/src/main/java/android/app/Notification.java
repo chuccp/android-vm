@@ -2,6 +2,10 @@ package android.app;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.LocusId;
+import android.graphics.Bitmap;
+import android.media.AudioAttributes;
+import android.net.Uri;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
 import android.os.Parcel;
@@ -39,8 +43,13 @@ public class Notification implements Parcelable {
     public int ledARGB;
     public int ledOnMS;
     public int ledOffMS;
-    public int sound = 0;
+    public Uri sound;
+    public AudioAttributes audioAttributes;
     public int defaults;
+    /** AOSP Notification 公开字段：通知自定义/默认布局（androidx NotificationCompat 直接读写）。 */
+    public RemoteViews contentView;
+    public RemoteViews bigContentView;
+    public RemoteViews headsUpContentView;
     public int audioStreamType = -1;
     public boolean vibrateSet;
     public long[] vibrate;
@@ -131,7 +140,6 @@ public class Notification implements Parcelable {
         out.writeInt(ledARGB);
         out.writeInt(ledOnMS);
         out.writeInt(ledOffMS);
-        out.writeInt(sound);
         out.writeInt(defaults);
         out.writeInt(audioStreamType);
         out.writeInt(vibrateSet ? 1 : 0);
@@ -172,7 +180,6 @@ public class Notification implements Parcelable {
                     n.ledARGB = source.readInt();
                     n.ledOnMS = source.readInt();
                     n.ledOffMS = source.readInt();
-                    n.sound = source.readInt();
                     n.defaults = source.readInt();
                     n.audioStreamType = source.readInt();
                     n.vibrateSet = source.readInt() != 0;
@@ -693,6 +700,11 @@ public class Notification implements Parcelable {
             return this;
         }
 
+        public Builder setUsesChronometer(boolean b) {
+            this.mN.usesChronometer = b;
+            return this;
+        }
+
         public Builder setContentInfo(CharSequence info) {
             this.mN.contentInfo = info;
             return this;
@@ -794,15 +806,127 @@ public class Notification implements Parcelable {
             return this;
         }
 
+        public Builder setContent(RemoteViews contentView) {
+            this.mN.contentView = contentView;
+            return this;
+        }
+
+        public Builder setTicker(CharSequence tickerText, RemoteViews tickerView) {
+            this.mN.tickerText = tickerText;
+            if (tickerView != null) this.mN.contentView = tickerView;
+            return this;
+        }
+
+        public Builder setLargeIcon(Bitmap icon) {
+            return this;
+        }
+
+        public Builder setLargeIcon(Icon icon) {
+            return this;
+        }
+
+        public Builder setProgress(int max, int progress, boolean indeterminate) {
+            return this;
+        }
+
+        public Builder setLocalOnly(boolean localOnly) {
+            return this;
+        }
+
+        public Builder setGroup(String groupKey) {
+            if (this.mN.extras == null) this.mN.extras = new Bundle();
+            this.mN.extras.putString("android.group", groupKey);
+            return this;
+        }
+
+        public Builder setGroupSummary(boolean isGroupSummary) {
+            if (this.mN.extras == null) this.mN.extras = new Bundle();
+            this.mN.extras.putBoolean("android.groupSummary", isGroupSummary);
+            return this;
+        }
+
+        public Builder setSortKey(String sortKey) {
+            return this;
+        }
+
+        public Builder setCategory(String category) {
+            if (this.mN.extras == null) this.mN.extras = new Bundle();
+            this.mN.extras.putString("android.category", category);
+            return this;
+        }
+
+        public Builder setPublicVersion(Notification n) {
+            return this;
+        }
+
+        public Builder setSound(Uri sound) {
+            this.mN.sound = sound;
+            return this;
+        }
+
+        public Builder setSound(Uri sound, AudioAttributes audioAttributes) {
+            this.mN.sound = sound;
+            return this;
+        }
+
+        public Builder setColorized(boolean colorize) {
+            this.mN.colorized = colorize;
+            return this;
+        }
+
+        public Builder setGroupAlertBehavior(int groupAlertBehavior) {
+            return this;
+        }
+
+        public Builder setBadgeIconType(int icon) {
+            return this;
+        }
+
+        public Builder setSettingsText(CharSequence text) {
+            return this;
+        }
+
+        public Builder setShortcutId(String shortcutId) {
+            return this;
+        }
+
+        public Builder setTimeoutAfter(long durationMs) {
+            return this;
+        }
+
+        public Builder setRemoteInputHistory(CharSequence[] text) {
+            this.mN.remoteInputHistory = text;
+            return this;
+        }
+
+        public Builder setBubbleMetadata(BubbleMetadata metadata) {
+            return this;
+        }
+
+        public Builder setLocusId(LocusId locusId) {
+            return this;
+        }
+
+        public Builder setAllowSystemGeneratedContextualActions(boolean allowed) {
+            return this;
+        }
+
+        public Builder addPerson(String uri) {
+            return this;
+        }
+
         public Builder setCustomContentView(RemoteViews contentView) {
+            this.mN.contentView = contentView;
             return this;
         }
 
         public Builder setCustomBigContentView(RemoteViews contentView) {
+            this.mN.bigContentView = contentView;
             return this;
         }
 
         public Builder setCustomHeadsUpContentView(RemoteViews contentView) {
+            this.mN.headsUpContentView = contentView;
             return this;
         }
 

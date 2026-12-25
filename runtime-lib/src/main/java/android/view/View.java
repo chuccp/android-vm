@@ -1291,6 +1291,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean performClick() {
+        Log.i("NestTouchTrace", "performClick " + getClass().getName()
+                + " enabled=" + mEnabled + " listener=" + (mOnClickListener != null));
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
@@ -1467,6 +1469,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             }
             case MotionEvent.ACTION_UP: {
                 final boolean wasPressed = mPressed;
+                Log.i("NestTouchTrace", "UP " + getClass().getName() + " pressed=" + wasPressed
+                        + " long=" + mHasPerformedLongPress + " cancel=" + mCancelNextUpEvent
+                        + " clickable=" + clickable + " listener=" + (mOnClickListener != null));
                 boolean clickHandled = false;
                 if (wasPressed && !mHasPerformedLongPress && !mCancelNextUpEvent) {
                     if (clickable) {

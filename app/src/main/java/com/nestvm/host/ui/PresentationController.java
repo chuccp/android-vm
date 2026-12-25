@@ -259,7 +259,13 @@ final class PresentationController {
             iconFg = readSizedBytes(buffer);
         }
         FrameLayout splash = new FrameLayout(activity);
-        splash.setBackgroundColor(color);
+        // Android 12+ 启动窗底色可为 windowBackground drawable 提取的单一
+        // 不透明色（VM 用 0 表示「需宿主从底图计算」）；解析不到底色时兜底白。
+        int bgColor = color;
+        if ((bgColor & 0xFF000000) == 0 && bitmapLength > 0) {
+            bgColor = averageBitmapColor(bitmapBytes, 0xFFFFFFFF);
+        }
+        splash.setBackgroundColor(bgColor);
         boolean iconShown = false;
         if (iconKind != 0 && iconSizePx > 0) {
             Drawable iconDrawable = null;
@@ -312,6 +318,36 @@ final class PresentationController {
         }
         surfaceHost.showSurface(splash);
         startingWindowApplied = true;
+    }
+
+    private static int averageBitmapColor(byte[] bytes, int fallback) {
+        if (bytes == null || bytes.length == 0) return fallback;
+        try {
+            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            if (bmp == null) return fallback;
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            if (w <= 0 || h <= 0) return fallback;
+            int stepX = Math.max(1, w / 32);
+            int stepY = Math.max(1, h / 32);
+            long r = 0, g = 0, b = 0;
+            int n = 0;
+            for (int y = 0; y < h; y += stepY) {
+                for (int x = 0; x < w; x += stepX) {
+                    int px = bmp.getPixel(x, y);
+                    if ((px >>> 24) < 128) continue;
+                    r += (px >> 16) & 0xFF;
+                    g += (px >> 8) & 0xFF;
+                    b += px & 0xFF;
+                    n++;
+                }
+            }
+            bmp.recycle();
+            if (n == 0) return fallback;
+            return 0xFF000000 | ((int) (r / n) << 16) | ((int) (g / n) << 8) | (int) (b / n);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
     }
 
     private static byte[] readSizedBytes(ByteBuffer buffer) {

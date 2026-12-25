@@ -255,12 +255,14 @@ bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
 
   std::vector<GuestRange> updated_ranges;
   updated_ranges.reserve(ranges_.size() + 2);
+  bool removed_executable = false;
   for (const GuestRange& range : ranges_) {
     if (range.end <= begin || range.begin >= end) {
       updated_ranges.push_back(range);
       continue;
     }
     changed = true;
+    if ((range.protection & PROT_EXEC) != 0) removed_executable = true;
     if (range.begin < begin) {
       GuestRange left = range;
       left.end = begin;
@@ -273,7 +275,9 @@ bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
     }
   }
   if (!changed) return true;
-  TouchCodeLocked(begin, size);
+  // 只有解除可执行映射才可能让已编译 JIT 块失效；普通数据区 munmap
+  // 不应推进全局 code_epoch（否则每次堆/线程栈释放都会清空所有线程的 JIT）。
+  if (removed_executable) TouchCodeLocked(begin, size);
   range_generation_.fetch_add(1, std::memory_order_acq_rel);
   ranges_ = std::move(updated_ranges);
   range_generation_.fetch_add(1, std::memory_order_release);
@@ -305,8 +309,15 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
     if (error != nullptr) *error = "nativevm: mprotect failed";
     return false;
   }
-  TouchCodeLocked(begin, size);
   const uintptr_t end = begin + size;
+  bool code_affecting = (protection & PROT_EXEC) != 0;
+  bool protection_changed = false;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= begin || range.begin >= end) continue;
+    if ((range.protection & PROT_EXEC) != 0) code_affecting = true;
+    if (range.protection != protection) protection_changed = true;
+  }
+  if (code_affecting && protection_changed) TouchCodeLocked(begin, size);
   std::vector<GuestRange> updated;
   updated.reserve(ranges_.size() + 2);
   for (const GuestRange& range : ranges_) {

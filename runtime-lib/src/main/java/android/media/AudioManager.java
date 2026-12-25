@@ -24,6 +24,18 @@ public class AudioManager {
     public static final int RINGER_MODE_NORMAL = 2;
 
     public static final String ACTION_AUDIO_BECOMING_NOISY = "android.media.AUDIO_BECOMING_NOISY";
+    public static final String ACTION_HEADSET_PLUG = "android.intent.action.HEADSET_PLUG";
+    public static final String ACTION_SCO_AUDIO_STATE_UPDATED =
+            "android.media.ACTION_SCO_AUDIO_STATE_UPDATED";
+
+    public static final int GET_DEVICES_INPUTS = 0x0001;
+    public static final int GET_DEVICES_OUTPUTS = 0x0002;
+    public static final int GET_DEVICES_ALL = 0x0003;
+
+    public static final int MODE_NORMAL = 0;
+    public static final int MODE_RINGTONE = 1;
+    public static final int MODE_IN_CALL = 2;
+    public static final int MODE_IN_COMMUNICATION = 3;
 
     public static final int AUDIOFOCUS_GAIN = 1;
     public static final int AUDIOFOCUS_GAIN_TRANSIENT = 2;
@@ -53,14 +65,53 @@ public class AudioManager {
     /** API 1+：查询某流是否静音（本 VM 无真实音频流，仅维护 mute 状态位）。 */
     private final java.util.HashMap<Integer, Boolean> mMuteStates = new java.util.HashMap<>();
 
-    /** AOSP API 1+：蓝牙 SCO 是否开启（VM 无真实蓝牙音频通道）。 */
-    public boolean isBluetoothScoOn() {
-        return false;
+    private boolean mScoRequested;
+
+    private static String snapshotString(String key) {
+        try {
+            return android.content.VmContext.hostSnapshotString(key);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
-    /** AOSP API 1+：蓝牙 A2DP 是否开启（VM 无真实蓝牙音频通道）。 */
+    private static int snapshotInt(String key, int fallback) {
+        try {
+            return android.content.VmContext.hostSnapshotInt(key, fallback);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    /** AOSP API 1+：蓝牙 SCO 是否开启（宿主音频路由投影）。 */
+    public boolean isBluetoothScoOn() {
+        if (snapshotInt("audio.bluetoothScoOn", 0) != 0) return true;
+        return mScoRequested;
+    }
+
+    /** AOSP API 1+：蓝牙 A2DP 是否开启（宿主蓝牙耳机/音箱连接态投影）。 */
     public boolean isBluetoothA2dpOn() {
-        return false;
+        int on = snapshotInt("audio.bluetoothA2dpOn", -1);
+        if (on >= 0) return on != 0;
+        return snapshotInt("bluetooth.a2dpState", 0) == 2;
+    }
+
+    public boolean isBluetoothScoAvailableOffCall() {
+        return isBluetoothScoOn()
+                || snapshotInt("bluetooth.headsetState", 0) == 2
+                || snapshotInt("bluetooth.a2dpState", 0) == 2;
+    }
+
+    public void startBluetoothSco() {
+        mScoRequested = true;
+    }
+
+    public void stopBluetoothSco() {
+        mScoRequested = false;
+    }
+
+    public void setBluetoothScoOn(boolean on) {
+        mScoRequested = on;
     }
 
     public boolean isStreamMute(int streamType) {
@@ -102,15 +153,15 @@ public class AudioManager {
     }
 
     public boolean isMusicActive() {
-        return false;
+        return snapshotInt("audio.musicActive", 0) != 0;
     }
 
     public boolean isWiredHeadsetOn() {
-        return false;
+        return snapshotInt("audio.wiredHeadsetOn", 0) != 0;
     }
 
     public boolean isSpeakerphoneOn() {
-        return false;
+        return snapshotInt("audio.speakerphoneOn", 0) != 0;
     }
 
     public void setSpeakerphoneOn(boolean on) {
@@ -131,21 +182,62 @@ public class AudioManager {
     public void setMode(int mode) {
     }
 
-    /** AOSP 同形：按方向枚举音频设备（VM 无真实音频后端时返回已登记的内建设备）。 */
-    public AudioDeviceInfo[] getDevices(int flags) {
-        return new AudioDeviceInfo[] {
-            new AudioDeviceInfo(1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, false, true, "speaker"),
-            new AudioDeviceInfo(2, AudioDeviceInfo.TYPE_BUILTIN_MIC, true, false, "mic")
-        };
+    private static AudioDeviceInfo[] parseHostDevices(String raw) {
+        java.util.ArrayList<AudioDeviceInfo> out = new java.util.ArrayList<>();
+        if (raw == null || raw.isEmpty()) return out.toArray(new AudioDeviceInfo[0]);
+        for (String item : raw.split(";")) {
+            if (item.isEmpty()) continue;
+            String[] parts = item.split("\\|", -1);
+            if (parts.length < 6) continue;
+            try {
+                int id = Integer.parseInt(parts[0]);
+                int type = Integer.parseInt(parts[1]);
+                boolean source = "1".equals(parts[2]);
+                boolean sink = "1".equals(parts[3]);
+                out.add(new AudioDeviceInfo(id, type, source, sink, parts[4], parts[5]));
+            } catch (Throwable ignored) {
+            }
+        }
+        return out.toArray(new AudioDeviceInfo[0]);
     }
 
     /**
-     * API 31+：按音频属性查询匹配的输出设备（VM 无真实音频路由，返回空列表）。
-     * 调用方（音频路由观察/播放设备选择）以空列表作为“无匹配设备”的正常语义。
+     * AOSP 同形：按方向枚举音频设备。设备表来自宿主 AudioManager.getDevices
+     * （含蓝牙 A2DP/SCO 耳机、有线耳机、内置扬声器/麦克风）；宿主尚未提供
+     * 快照时退回内置扬声器 + 麦克风。
+     */
+    public AudioDeviceInfo[] getDevices(int flags) {
+        AudioDeviceInfo[] host = parseHostDevices(snapshotString("audio.devices"));
+        if (host.length == 0) {
+            host = new AudioDeviceInfo[] {
+                new AudioDeviceInfo(1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, false, true, "speaker"),
+                new AudioDeviceInfo(2, AudioDeviceInfo.TYPE_BUILTIN_MIC, true, false, "mic")
+            };
+        }
+        int mode = flags == 0 ? GET_DEVICES_ALL : flags;
+        java.util.ArrayList<AudioDeviceInfo> out = new java.util.ArrayList<>();
+        for (AudioDeviceInfo d : host) {
+            if ((d.isSource() && (mode & GET_DEVICES_INPUTS) != 0)
+                    || (d.isSink() && (mode & GET_DEVICES_OUTPUTS) != 0)) {
+                out.add(d);
+            }
+        }
+        return out.toArray(new AudioDeviceInfo[0]);
+    }
+
+    /**
+     * API 31+：按音频属性查询匹配的输出设备（当前返回宿主投影的全部输出设备）。
      */
     public java.util.List<android.media.AudioDeviceAttributes> getAudioDevicesForAttributes(
             android.media.AudioAttributes attributes) {
-        return new java.util.ArrayList<android.media.AudioDeviceAttributes>();
+        java.util.ArrayList<android.media.AudioDeviceAttributes> out =
+                new java.util.ArrayList<>();
+        for (AudioDeviceInfo d : getDevices(GET_DEVICES_OUTPUTS)) {
+            out.add(new android.media.AudioDeviceAttributes(
+                    android.media.AudioDeviceAttributes.ROLE_OUTPUT, d.getType(),
+                    String.valueOf(d.getProductName()), d.getAddress()));
+        }
+        return out;
     }
 
     public void registerAudioDeviceCallback(AudioDeviceCallback callback, android.os.Handler handler) {}
