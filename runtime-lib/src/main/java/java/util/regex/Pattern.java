@@ -17,9 +17,13 @@ public final class Pattern {
     public static final int CANON_EQ = 0x80;
     public static final int UNICODE_CHARACTER_CLASS = 0x100;
 
-    private final com.google.re2j.Pattern implementation;
+    // RE2J 编译产物按需构建：绝大多数 matches()/lookingAt()/find()/replace
+    // 已走宿主正则桥，不必在 Pattern.compile 时立即付出 RE2J Parser/Compiler
+    // 的解释执行成本。
+    private volatile com.google.re2j.Pattern implementation;
     private final String original;
-    // 编译期缓存：Pattern 本身不可变，重复 compile 同一表达式时直接复用不可变实现。
+    private final int vmFlags;
+    // 编译期缓存：Pattern 本身不可变，重复 compile 同一表达式时直接复用。
     // 解释执行下 RE2J 编译器（Parser/Compiler）成本极高，而大量通用库/网络栈会
     // 在每次请求/序列化时重复 compile 常量正则。限制容量避免无限增长。
     private static final HashMap<String, Pattern> COMPILE_CACHE = new HashMap<>();
@@ -27,6 +31,10 @@ public final class Pattern {
 
     private Pattern(String expression, int flags) {
         this.original = expression;
+        this.vmFlags = flags;
+    }
+
+    private static com.google.re2j.Pattern buildImplementation(String expression, int flags) {
         int translatedFlags = flags & (
             com.google.re2j.Pattern.CASE_INSENSITIVE |
                 com.google.re2j.Pattern.MULTILINE |
@@ -35,9 +43,8 @@ public final class Pattern {
         if ((flags & LITERAL) != 0) {
             source = quote(source);
         }
-        com.google.re2j.Pattern impl;
         try {
-            impl = com.google.re2j.Pattern.compile(source, translatedFlags);
+            return com.google.re2j.Pattern.compile(source, translatedFlags);
         } catch (com.google.re2j.PatternSyntaxException first) {
             // re2j 不支持 Java 的占有量词（?+/++/*+/{m,n}+）与部分 POSIX
             // 字符类（\p{Digit}/\p{XDigit} 等，Kotlin toFloatOrNull 的 float
@@ -49,13 +56,12 @@ public final class Pattern {
                     first.getDescription(), first.getPattern(), first.getIndex());
             }
             try {
-                impl = com.google.re2j.Pattern.compile(translated, translatedFlags);
+                return com.google.re2j.Pattern.compile(translated, translatedFlags);
             } catch (com.google.re2j.PatternSyntaxException second) {
                 throw new PatternSyntaxException(
                     second.getDescription(), second.getPattern(), second.getIndex());
             }
         }
-        this.implementation = impl;
     }
 
     public static Pattern compile(String expression) {
@@ -92,12 +98,16 @@ public final class Pattern {
         return original;
     }
 
+    int vmFlags() {
+        return vmFlags;
+    }
+
     public int flags() {
-        return implementation.flags();
+        return vmFlags;
     }
 
     public Matcher matcher(CharSequence input) {
-        return new Matcher(this, implementation.matcher(input), input);
+        return new Matcher(this, input);
     }
 
     public String[] split(CharSequence input) {
@@ -105,7 +115,7 @@ public final class Pattern {
     }
 
     public String[] split(CharSequence input, int limit) {
-        String[] values = implementation.split(
+        String[] values = implementation().split(
             input.toString(),
             limit
         );
@@ -120,15 +130,24 @@ public final class Pattern {
 
     @Override
     public String toString() {
-        return implementation.toString();
+        return original;
     }
 
     com.google.re2j.Pattern implementation() {
-        return implementation;
+        com.google.re2j.Pattern impl = implementation;
+        if (impl != null) return impl;
+        synchronized (this) {
+            impl = implementation;
+            if (impl == null) {
+                impl = buildImplementation(original, vmFlags);
+                implementation = impl;
+            }
+            return impl;
+        }
     }
 
     Map<String, Integer> namedGroups() {
-        return implementation.namedGroups();
+        return implementation().namedGroups();
     }
 
     /**

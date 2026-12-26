@@ -32,7 +32,7 @@ inline VField* FindInstanceField(VClass* klass, std::string_view name) {
     VField* field;
     uint32_t len;
   };
-  constexpr size_t kSets = 512;  // 2 的幂；每组 2 路（新项在路 0）
+  constexpr size_t kSets = 128;  // 2 的幂；每组 2 路（新项在路 0）
   static thread_local FieldLookupEntry cache[kSets * 2] = {};
   uint64_t h = 1469598103934665603ull;
   for (size_t i = 0; i < name.size(); ++i) {
@@ -70,7 +70,7 @@ inline VField* FindInstanceFieldLit(VClass* klass, const char* name) {
     const char* name_ptr;
     VField* field;
   };
-  constexpr size_t kSets = 8192;
+  constexpr size_t kSets = 1024;
   static thread_local LitEntry cache[kSets * 2] = {};
   uintptr_t bits = (reinterpret_cast<uintptr_t>(klass) >> 4) ^
                    (reinterpret_cast<uintptr_t>(name) * 0x9e3779b97f4a7c15ull >> 40);

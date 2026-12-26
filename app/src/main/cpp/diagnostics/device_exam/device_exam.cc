@@ -924,10 +924,11 @@ class CrashGuard {
     // 信号在已溢出的栈上投递 -> 处理器二次故障 -> sigchain 回落 SIG_DFL）。
     // 必须线程私有：进程级 static 缓冲被多个线程同时登记成各自的备用栈，
     // 并发故障时两个处理器会踩同一段内存。
-    static thread_local char altstack[64 * 1024];
+    static thread_local char* altstack = nullptr;
+    if (altstack == nullptr) altstack = new char[64 * 1024];
     stack_t ss{};
     ss.ss_sp = altstack;
-    ss.ss_size = sizeof(altstack);
+    ss.ss_size = 64 * 1024;
     ss.ss_flags = 0;
     ::sigaltstack(&ss, nullptr);
     {
@@ -4747,9 +4748,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                nestvm::runtime::HasPendingActivityFinish())) {
             ProgressAppend("session activity resume: starting");
             nestvm::bridge::ResetUiBridgeProtocol();
-            nestvm::runtime::SetGuestMethodProfile(true);
             bool resumed = run->driver->ResumePendingActivities();
-            nestvm::runtime::SetGuestMethodProfile(false);
             if (!resumed) {
               ProgressAppend("session activity resume failed: " + run->driver->error());
             } else {
@@ -5302,6 +5301,13 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   }
   rec.path = path;
   ProgressAppend("native load " + name + " -> " + path);
+  // AOSP System.loadLibrary 幂等：已加载 .so 直接复用，不重复提取依赖/解析 ELF。
+  if (ctx->vm->natives.FindLoadedGuestLibrary(path) != nullptr) {
+    rec.ok = true;
+    rec.detail = "already loaded";
+    ctx->log.push_back(std::move(rec));
+    return true;
+  }
   std::set<std::string> dependency_visiting;
   if (!ExtractNativeDependencies(ctx, path, &dependency_visiting, error)) {
     rec.detail = *error;

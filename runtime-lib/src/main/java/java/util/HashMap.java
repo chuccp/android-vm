@@ -46,10 +46,11 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
             throw new IllegalArgumentException();
         }
         this.loadFactor = loadFactor;
-        int length = tableSizeFor(capacity < 1 ? 1 : capacity);
-        table = newNodeArray(length);
-        threshold = (int) (length * loadFactor);
-        if (threshold < 1) threshold = 1;
+        // Lazy table allocation (AOSP/OpenJDK semantics): most JSON/fastjson
+        // maps are tiny, eagerly allocating Node[16] dominated parse cost.
+        // threshold holds the initial table length until the first put.
+        table = null;
+        threshold = tableSizeFor(capacity < 1 ? 1 : capacity);
     }
 
     public HashMap(Map<? extends K, ? extends V> source) {
@@ -100,6 +101,13 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     @SuppressWarnings("unchecked")
     private void rehash() {
         Node<K, V>[] oldTable = table;
+        if (oldTable == null) {
+            int length = tableSizeFor(threshold > 0 ? threshold : DEFAULT_CAPACITY);
+            table = newNodeArray(length);
+            threshold = (int) (length * loadFactor);
+            if (threshold < 1) threshold = 1;
+            return;
+        }
         Node<K, V>[] newTable = newNodeArray(oldTable.length * 2);
         int mask = newTable.length - 1;
         for (Node<K, V> node = head; node != null; node = node.after) {
@@ -499,7 +507,7 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     /** AOSP HashMap 串行化：defaultWriteObject + 桶容量 + size + 逐项键值。 */
     private void writeObject(ObjectOutputStream s) throws IOException {
         s.defaultWriteObject();
-        s.writeInt(table == null ? 0 : table.length);
+        s.writeInt(table == null ? threshold : table.length);
         s.writeInt(size);
         for (Node<K, V> node = head; node != null; node = node.after) {
             s.writeObject(node.key);
@@ -549,7 +557,12 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         try {
             @SuppressWarnings("unchecked")
             HashMap<K, V> copy = (HashMap<K, V>) super.clone();
-            copy.table = newNodeArray(table.length);
+            if (table == null) {
+                copy.table = null;
+                copy.threshold = threshold;
+            } else {
+                copy.table = newNodeArray(table.length);
+            }
             copy.head = null;
             copy.tail = null;
             copy.size = 0;

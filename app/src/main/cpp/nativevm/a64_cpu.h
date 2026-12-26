@@ -80,6 +80,13 @@ inline std::atomic<uint32_t>& A64JitUnsupportedInstructionStorage() {
   static std::atomic<uint32_t> instruction{0};
   return instruction;
 }
+inline std::atomic<uint64_t>& A64JitChainHitStorage() {
+  static std::atomic<uint64_t> hits{0};
+  return hits;
+}
+inline uint64_t A64JitChainHitCount() {
+  return A64JitChainHitStorage().load(std::memory_order_relaxed);
+}
 inline std::atomic<uint64_t>& A64JitBlockCountStorage() {
   static std::atomic<uint64_t> blocks{0};
   return blocks;
@@ -106,6 +113,7 @@ inline uint64_t A64JitLastUnsupportedPc() {
   return A64JitUnsupportedPcStorage().load(std::memory_order_relaxed);
 }
 std::string A64JitFallbackTopString();
+std::string A64JitBoundaryTopString();
 inline uint32_t A64JitLastUnsupportedInstruction() {
   return A64JitUnsupportedInstructionStorage().load(std::memory_order_relaxed);
 }
@@ -155,6 +163,9 @@ struct A64JitBlockMeta {
   // Host register holding guest x18 while this block executes; -1 when the
   // block never touches guest x18 and host x18 stays the JIT frame pointer.
   int guest_x18_host_reg = -1;
+  // Inline chain-cache key: block_pc | (uses_fp_or_vector ? 1 : 0)，用于区分
+  // 纯整数块与保留 SIMD/FP 状态的块，避免跨类型链式跳转破坏 FP 寄存器状态。
+  uint64_t chain_key = 0;
 };
 
 
@@ -341,9 +352,16 @@ private:
   uint64_t fault_address_ = 0;
   CancellationCheck cancellation_check_ = nullptr;
   void *cancellation_check_ctx_ = nullptr;
+  // 最近一次完整取消检查所见的全局取消代次；代次未变直接返回 false。
+  uint64_t cancel_poll_epoch_ = ~0ull;
   uint64_t pending_jit_execs_ = 0;
   uint64_t pending_jit_insns_ = 0;
   bool termination_requested_ = false;
+  // 每线程/JIT 热路径一次性状态：避免每个原生基本块都走 TLS descriptor /
+  // sigaction 回读 / sigaltstack 检查（dlopen 库的 thread_local 每次都要动态解析）。
+  bool jit_fault_handlers_ready_ = false;
+  bool thread_signal_stack_ready_ = false;
+  uint32_t jit_handler_drift_counter_ = 0;
   A64CallTermination requested_termination_ = A64CallTermination::kReturned;
   uint64_t requested_return_value_ = 0;
   uint64_t exclusive_address_ = 0;
@@ -363,7 +381,7 @@ private:
     uintptr_t entry = 0;
     uint64_t padding = 0;
   };
-  static constexpr size_t kChainCacheSize = 32768;
+  static constexpr size_t kChainCacheSize = 65536;
   alignas(64) ChainCacheEntry chain_cache_[kChainCacheSize] = {};
   struct NativeBlockCacheEntry {
     uint64_t epoch = 0;

@@ -47,6 +47,28 @@ bool IsPathWithin(const std::string &path, const std::string &root) {
           path[root.size()] == '/');
 }
 
+int CreateHostAnonymousFd(const std::string &data_root,
+                          const char *prefix) {
+  std::string dir = "/tmp";
+  if (!data_root.empty()) {
+    const std::string cache = data_root + "/cache";
+    const std::string tmp = cache + "/tmp";
+    if ((::mkdir(cache.c_str(), 0700) != 0 && errno != EEXIST) ||
+        (::mkdir(tmp.c_str(), 0700) != 0 && errno != EEXIST)) {
+      return -1;
+    }
+    dir = tmp;
+  }
+  std::string pattern = dir + "/" + prefix + "-XXXXXX";
+  std::vector<char> buffer(pattern.begin(), pattern.end());
+  buffer.push_back('\0');
+  const int fd = ::mkstemp(buffer.data());
+  if (fd < 0) return -1;
+  ::unlink(buffer.data());
+  ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
+}
+
 bool CanonicalizeHostPath(const std::string &path, bool follow_final,
                           std::string *canonical, int *error) {
   std::array<char, PATH_MAX> resolved{};
@@ -541,7 +563,8 @@ bool GuestSyscallDispatcher::ProjectProcessFile(const std::string &path,
   if (suffix == "statm") {
     size_t total = 0;
     size_t resident = 0;
-    for (const GuestRange &range : address_space_.ranges()) {
+    const std::vector<GuestRange> ranges = address_space_.SnapshotRanges();
+    for (const GuestRange &range : ranges) {
       if (range.begin >= range.end) continue;
       const size_t pages =
           (range.end - range.begin) / std::max<size_t>(1, guest_page_size_);
@@ -785,11 +808,9 @@ GuestSyscallResult GuestSyscallDispatcher::MemfdCreate(uint64_t name_address,
   for (char &ch : name) {
     if (ch == '/' || ch == '\n' || ch == '\0') ch = '_';
   }
-  char path[] = "/tmp/nestvm-memfd-XXXXXX";
-  const int host_fd = ::mkstemp(path);
+  const int host_fd = CreateHostAnonymousFd(path_data_root_, "nestvm-memfd");
   if (host_fd < 0)
-    return GuestSyscallResult::Error(errno);
-  ::unlink(path);
+    return GuestSyscallResult::Error(errno == 0 ? EIO : errno);
   if ((flags & kMfdCloexec) != 0) {
     ::fcntl(host_fd, F_SETFD, FD_CLOEXEC);
   }
@@ -811,10 +832,9 @@ GuestSyscallResult GuestSyscallDispatcher::MemfdCreate(uint64_t name_address,
 
 GuestSyscallResult
 GuestSyscallDispatcher::OpenAshmem(int flags) {
-  char path[] = "/tmp/nestvm-ashmem-XXXXXX";
-  const int host_fd = ::mkstemp(path);
-  if (host_fd < 0) return GuestSyscallResult::Error(errno);
-  ::unlink(path);
+  const int host_fd = CreateHostAnonymousFd(path_data_root_, "nestvm-ashmem");
+  if (host_fd < 0)
+    return GuestSyscallResult::Error(errno == 0 ? EIO : errno);
   const uint64_t guest_fd =
       AddGuestFd(host_fd, true, "/dev/ashmem", flags);
   {

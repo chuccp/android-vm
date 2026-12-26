@@ -178,6 +178,9 @@ std::string DispatchTouchTo(VMState& state, VObject* view, const session::TouchE
     }
   }
 
+  __android_log_print(ANDROID_LOG_INFO, "NestVmTouchPre",
+                      "dispatch local=%.1f,%.1f motionY0=%.1f viewptr=%p eventptr=%p",
+                      local_x, local_y, ys[0], (void*)view, (void*)event);
   Value event_arg{};
   event_arg.ref = reinterpret_cast<ObjHeader*>(event);
   Value handled{};
@@ -247,17 +250,27 @@ std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
   // 坐标使用窗口坐标系（content 位于窗口原点），与直装 ViewRootImpl 投递一致。
   // 根视图自身在窗口里的偏移（通常为 0）先换算到 content 本地坐标，
   // 之后由 ViewGroup.dispatchTouchEvent 逐层减去 child.mLeft/mScroll。
-  const float root_x = event.xs[0] -
-                       static_cast<float>(TouchViewInt(content, "mLeft")) -
-                       TouchViewFloat(content, "mTranslationX");
-  const float root_y = event.ys[0] -
-                       static_cast<float>(TouchViewInt(content, "mTop")) -
-                       TouchViewFloat(content, "mTranslationY");
+  const int pre_left = TouchViewInt(content, "mLeft");
+  const int pre_top = TouchViewInt(content, "mTop");
+  const float pre_tx = TouchViewFloat(content, "mTranslationX");
+  const float pre_ty = TouchViewFloat(content, "mTranslationY");
+  const float raw_x0 = event.xs[0];
+  const float raw_y0 = event.ys[0];
+  const float root_x = raw_x0 - static_cast<float>(pre_left) - pre_tx;
+  const float root_y = raw_y0 - static_cast<float>(pre_top) - pre_ty;
+  volatile float root_y_saved = root_y;
+  __android_log_print(ANDROID_LOG_INFO, "NestVmTouchPre",
+                      "raw=%.1f,%.1f left=%d top=%d tx=%.1f ty=%.1f root=%.1f,%.1f ptr=%p",
+                      raw_x0, raw_y0, pre_left, pre_top, pre_tx, pre_ty, root_x, root_y,
+                      (void*)content);
   const std::string status = DispatchTouchTo(state, content, event, root_x, root_y);
   if (action == 0 || action == 1 || action == 3) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmTouch",
-                        "action=%d status=%s xy=%.1f,%.1f root=%s", action, status.c_str(),
-                        root_x, root_y, content->klass ? content->klass->descriptor.c_str() : "?");
+                        "action=%d status=%s xy=%.1f,%.1f saved=%.1f raw=%.1f,%.1f top=%d tr=%.1f root=%s",
+                        action, status.c_str(), root_x, root_y, (float)root_y_saved,
+                        event.xs[0], event.ys[0], TouchViewInt(content, "mTop"),
+                        TouchViewFloat(content, "mTranslationY"),
+                        content->klass ? content->klass->descriptor.c_str() : "?");
   }
   if (status != "handled" && action == 0) {
     int child_count = TouchViewInt(content, "mChildrenCount", -1);

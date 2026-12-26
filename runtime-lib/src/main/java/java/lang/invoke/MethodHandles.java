@@ -47,6 +47,17 @@ public class MethodHandles {
         return new Lookup(targetClass);
     }
 
+    /**
+     * 反射句柄回映为 Field/Method/Constructor 镜像。VM 侧 intrinsic 会优先
+     * 读取 MethodHandle.vmArtToken（ART 兼容探测路径写入的元数据令牌），
+     * 否则按 MemberName 解析目标成员。
+     */
+    @SuppressWarnings("unchecked")
+    public static <T extends java.lang.reflect.Member> T reflectAs(Class<T> expected,
+            MethodHandle target) {
+        throw new UnsupportedOperationException("MethodHandles.reflectAs handled by VM");
+    }
+
     public static VarHandle arrayElementVarHandle(Class<?> arrayClass) {
         Objects.requireNonNull(arrayClass, "null arrayClass");
         if (!arrayClass.isArray()) {

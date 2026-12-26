@@ -22,6 +22,7 @@ int GuestThreadManager::Cancel(GuestThread *thread) {
   if (thread == nullptr)
     return ESRCH;
   thread->cancellation_requested_.store(true, std::memory_order_release);
+  BumpNativeCancellationEpoch();
   thread->completion_cv_.notify_all();
   futex_table_.Cancel(thread);
   NotifyCancellationWaiters();
@@ -44,6 +45,7 @@ int GuestThreadManager::SetCancelState(GuestThread *thread, int state,
   }
   thread->cancellation_enabled_.store(state == kCancelEnable,
                                       std::memory_order_release);
+  BumpNativeCancellationEpoch();
   return 0;
 }
 
@@ -59,6 +61,7 @@ int GuestThreadManager::SetCancelType(GuestThread *thread, int type,
   }
   thread->asynchronous_cancellation_.store(type == kCancelAsynchronous,
                                            std::memory_order_release);
+  BumpNativeCancellationEpoch();
   return 0;
 }
 

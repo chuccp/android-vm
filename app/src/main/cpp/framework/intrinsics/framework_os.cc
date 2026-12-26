@@ -802,7 +802,8 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched,
       }
     }
 #endif
-    if (!DispatchMessage(state, target, msg)) {
+    const bool dispatched_ok = DispatchMessage(state, target, msg);
+    if (!dispatched_ok) {
       ObjHeader* pex = state.pending_exception;
       __android_log_print(ANDROID_LOG_INFO, "NestVmPumpErr",
                           "dispatch failed target=%s pending=%s",

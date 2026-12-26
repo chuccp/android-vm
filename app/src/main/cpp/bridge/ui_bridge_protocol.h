@@ -187,6 +187,9 @@ enum PropKey : uint16_t {
   kPropForegroundDrawable = 114, // kBytes — View.mForeground Drawable 规格
   kPropForegroundDraw = 115,     // kBytes — View.mForeground 自绘命令流
   kPropIsSearchView = 116,       // kBool — guest 类继承自 android.widget.SearchView
+  kPropIsSeekBar = 117,          // kBool — guest 类继承自 android.widget.SeekBar
+  kPropIsProgressBar = 118,      // kBool — guest 类继承自 android.widget.ProgressBar
+  kPropIsRatingBar = 119,        // kBool — guest 类继承自 android.widget.RatingBar
 };
 
 struct PropValue {

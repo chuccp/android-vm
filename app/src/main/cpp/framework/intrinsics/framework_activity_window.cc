@@ -491,7 +491,7 @@ bool AddChildV(VMState& state, VObject* parent, VObject* child) {
   VMethod* m = parent->klass->FindInterfaceImpl(&probe);
   if (m == nullptr) {
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag", "AddChildV no method parent=%s",
+    NESTVM_VERBOSE_LOGI("NestVmWinDiag", "AddChildV no method parent=%s",
                         parent->klass ? parent->klass->descriptor.c_str() : "?");
 #endif
     return false;
@@ -502,7 +502,7 @@ bool AddChildV(VMState& state, VObject* parent, VObject* child) {
   Value r{};
   bool okv = InvokeMethod(state, m, av, 2, &r);
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag", "AddChildV parent=%p(%s) child=%p(%s) ok=%d pending=%d",
+  NESTVM_VERBOSE_LOGI("NestVmWinDiag", "AddChildV parent=%p(%s) child=%p(%s) ok=%d pending=%d",
                       (void*)parent, parent->klass ? parent->klass->descriptor.c_str() : "?",
                       (void*)child, child->klass ? child->klass->descriptor.c_str() : "?",
                       okv ? 1 : 0, state.HasPendingException() ? 1 : 0);
@@ -595,7 +595,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
         if (jm2 != nullptr) InvokeMethod(state, jm2, ja2, 2, &jr2);
         if (state.HasPendingException()) state.ClearException();
       }
-      __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag",
+      NESTVM_VERBOSE_LOGI("NestVmWinDiag",
                           "decor cache hit win=%p decor=%p(%s id=%d children=%d) child0=%p(%s id=%d) javaFind=%p",
                           (void*)self, (void*)d,
                           d && d->klass ? d->klass->descriptor.c_str() : "?", dec_id, dec_children,
@@ -640,7 +640,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
       for (VClass* k = decor->klass; k != nullptr; k = k->super_class) {
         if (k->descriptor == "Landroid/view/ViewGroup;") isvg = true;
       }
-      __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag",
+      NESTVM_VERBOSE_LOGI("NestVmWinDiag",
                           "decor=%p(%s isvg=%d id=%d children=%d) content=%p(%s id=%d) target=%d",
                           (void*)decor, decor->klass ? decor->klass->descriptor.c_str() : "?", isvg ? 1 : 0,
                           dec_id, dec_children, (void*)content,
@@ -650,7 +650,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
       qargs[0].i = kAndroidRIdContent;
       bool qok = true;
       Value qr = ViewFindViewById(state, decor, qargs, 1, &qok);
-      __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag", "ViewFindViewById(decor, content) = %p",
+      NESTVM_VERBOSE_LOGI("NestVmWinDiag", "ViewFindViewById(decor, content) = %p",
                           (void*)qr.ref);
       {
         VMethod jprobe;
@@ -664,7 +664,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
         Value jr{};
         bool jok = jm != nullptr && InvokeMethod(state, jm, ja, 2, &jr);
         int pend = state.HasPendingException() ? 1 : 0;
-        __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag",
+        NESTVM_VERBOSE_LOGI("NestVmWinDiag",
                             "java decor.findViewById -> %p (jm=%s@%s ok=%d pend=%d)",
                             (void*)jr.ref, jm ? jm->name.c_str() : "null",
                             (jm && jm->declaring) ? jm->declaring->descriptor.c_str() : "?", jok ? 1 : 0,
@@ -738,7 +738,7 @@ VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
     SetRefField(activity, cv_f->offset, reinterpret_cast<ObjHeader*>(container));
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmWinDiag",
+  NESTVM_VERBOSE_LOGI("NestVmWinDiag",
                       "ResolveActivityContentView act=%p(%s) -> content container=%p(%s) children=%d",
                       (void*)activity,
                       activity->klass ? activity->klass->descriptor.c_str() : "?",

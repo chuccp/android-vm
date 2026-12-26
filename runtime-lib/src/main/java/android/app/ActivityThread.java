@@ -2,6 +2,8 @@ package android.app;
 
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.ProviderInfo;
 import android.app.servertransaction.ClientTransaction;
 import android.app.servertransaction.LaunchActivityItem;
 import android.os.Handler;
@@ -10,11 +12,14 @@ import android.os.Message;
 import android.os.MessageQueue;
 
 import java.util.ArrayList;
+import java.util.List;
 
 /** Main process bookkeeping object populated by the lifecycle driver. */
 public final class ActivityThread {
     Application mInitialApplication;
     ArrayList<Application> mAllApplications;
+    /** AOSP 进程绑定信息：加固壳/运行库经 JNI 读取 mBoundApplication 的 info/appInfo。 */
+    public AppBindData mBoundApplication;
     Instrumentation mInstrumentation;
     /**
      * AOSP ActivityThread.mH：主线程 Handler。部分框架/安全组件会通过反射替换
@@ -27,6 +32,22 @@ public final class ActivityThread {
     /** 本次 attach 是否已由待处理 LAUNCH_ACTIVITY 消息覆盖（避免重复派发）。 */
     private boolean mPendingLaunchDispatchedForAttach;
     private static ActivityThread sCurrentActivityThread;
+
+    /** AOSP ActivityThread$AppBindData 的最小字段面（壳与框架绑定面）。 */
+    public static class AppBindData {
+        public LoadedApk info;
+        public ApplicationInfo appInfo;
+        public String processName;
+        public Instrumentation instrumentation;
+        public List<ProviderInfo> providers;
+        public int uid;
+        public int targetSdkVersion;
+        public boolean restrictedBackupMode;
+        public boolean persistent;
+
+        public AppBindData() {
+        }
+    }
 
     public ActivityThread() {
         mAllApplications = new ArrayList<>();

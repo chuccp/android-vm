@@ -109,6 +109,16 @@ void ClearGuestLayoutRequested(VMState &state, VObject *v) {
     state.guest.view.layout_requested_views.erase(v);
 }
 
+bool IsGuestLayoutRequested(VMState &state, VObject *v) {
+  return IsLayoutRequestedView(state, v);
+}
+
+bool TakeGuestLayoutRequestedView(VMState &state, VObject *v) {
+  if (!IsLayoutRequestedView(state, v)) return false;
+  state.guest.view.layout_requested_views.erase(v);
+  return true;
+}
+
 void RequestGuestLayout(VMState &state) {
   state.guest.view.layout_requested = true;
   static std::atomic<uint64_t> diag_req_count{0};
@@ -1671,7 +1681,10 @@ Value ViewRequestLayout(VMState &state, VObject *self, const Value *args,
   (void)n;
   *ok = true;
   // AOSP：标记树脏 -> 下一帧 traversal（异步 UI 的驱动面，不能是空实现）。
-  MarkLayoutRequestedChain(state, self);
+  // 已挂起时若该视图链已登记则跳过重复集合写入。
+  if (!state.guest.view.layout_requested || !IsLayoutRequestedView(state, self)) {
+    MarkLayoutRequestedChain(state, self);
+  }
   RequestGuestLayout(state);
   return Value{};
 }

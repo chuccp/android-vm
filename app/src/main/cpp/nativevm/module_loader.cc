@@ -143,7 +143,7 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     return 1;
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmDlopen", "dlopen path=%s flags=0x%x",
+  NESTVM_VERBOSE_LOGI("NestVmDlopen", "dlopen path=%s flags=0x%x",
                       path.c_str(), flags);
 #endif
   auto existing_handle = dl_handles_.find(path);
@@ -283,35 +283,10 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
   std::string name(length, '\0');
   if (length != 0)
     address_space_.Read(name_address, name.data(), length);
-  __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                      "call h=0x%llx name=%s",
-                      (unsigned long long)handle, name.c_str());
-  uint64_t dlsym_ret = 0;
   if (handle != 0 && handle != 1) {
     if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
       uint64_t external = 0;
-      if (FindExternalSymbol(name, &external)) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                            "platform hit %s=0x%llx", name.c_str(),
-                            (unsigned long long)external);
-#if defined(__ANDROID__)
-        if (name.find("OatVersion") != std::string::npos)
-          __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                              "hit %s=0x%llx", name.c_str(),
-                              static_cast<unsigned long long>(external));
-#endif
-        return external;
-      }
-#if defined(__ANDROID__)
-      if (name.find("art") != std::string::npos ||
-          name.find("Art") != std::string::npos ||
-          name.find("Dex") != std::string::npos ||
-          name.find("Oat") != std::string::npos)
-        __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym", "miss %s",
-                            name.c_str());
-#endif
-      __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                          "platform miss %s", name.c_str());
+      if (FindExternalSymbol(name, &external)) return external;
       dl_error_ = AllocateGuestString(
           "nativevm: Guest symbol not found: " + name, nullptr);
       return 0;
@@ -329,12 +304,7 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
         if (module->base() != base)
           continue;
         GuestSymbol symbol = module->FindSymbol(name);
-        if (symbol.address != 0) {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                              "module hit %s=0x%llx", name.c_str(),
-                              (unsigned long long)symbol.address);
-          return symbol.address;
-        }
+        if (symbol.address != 0) return symbol.address;
         break;
       }
     }
@@ -344,23 +314,11 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
         continue;
       }
       GuestSymbol symbol = module->FindSymbol(name);
-      if (symbol.address != 0) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                            "global module hit %s=0x%llx", name.c_str(),
-                            (unsigned long long)symbol.address);
-        return symbol.address;
-      }
+      if (symbol.address != 0) return symbol.address;
     }
   }
   uint64_t external = 0;
-  if (FindExternalSymbol(name, &external)) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                        "external hit %s=0x%llx", name.c_str(),
-                        (unsigned long long)external);
-    return external;
-  }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmDlsym",
-                      "overall miss %s", name.c_str());
+  if (FindExternalSymbol(name, &external)) return external;
   dl_error_ =
       AllocateGuestString("nativevm: Guest symbol not found: " + name, nullptr);
   return 0;
@@ -501,10 +459,6 @@ int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
       *error = "nativevm: dl_iterate_phdr null callback";
     return -1;
   }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmApi",
-                      "dl_iterate_phdr cb=0x%llx data=0x%llx mods=%zu",
-                      (unsigned long long)callback, (unsigned long long)data,
-                      modules_.size());
   for (const auto &module : modules_) {
     uint64_t info_address = dl_phdr_infos_[module->base()];
     if (info_address == 0) {
@@ -769,18 +723,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         if (platform != external_symbols_.end()) {
           *address = platform->second;
           if (is_ifunc != nullptr) *is_ifunc = false;
-          if (name.find("stack_chk") != std::string_view::npos) {
-            __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
-                                "resolve-platform name=%.*s addr=0x%llx",
-                                (int)name.size(), name.data(),
-                                (unsigned long long)*address);
-          }
           return true;
-        }
-        if (name.find("stack_chk") != std::string_view::npos) {
-          __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
-                              "resolve-FAIL name=%.*s",
-                              (int)name.size(), name.data());
         }
         return false;
       };
@@ -822,24 +765,12 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   dl_global_modules_.insert(loaded_base);
   modules_.push_back(std::move(image));
   ElfImage *loaded = modules_.back().get();
-#if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                      "loaded %s base=0x%llx bias=0x%llx size=0x%llx",
-                      guest_path.c_str(),
-                      (unsigned long long)loaded->base(),
-                      (unsigned long long)loaded->load_bias(),
-                      (unsigned long long)loaded->mapped_size());
-#endif
   if (guest_path.find("libnesec.so") != std::string::npos) {
 #if defined(__ANDROID__)
     char nj[8] = {0};
     if (__system_property_get("debug.nestvm.nojitnesec", nj) > 0 && nj[0] == '1') {
       g_debug_nojit_begin = loaded->base();
       g_debug_nojit_end = loaded->base() + loaded->mapped_size();
-      __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                          "nojitnesec begin=0x%llx end=0x%llx",
-                          (unsigned long long)g_debug_nojit_begin,
-                          (unsigned long long)g_debug_nojit_end);
     }
 #endif
   }
@@ -850,10 +781,6 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         guest_path.find(nojit_name) != std::string::npos) {
       g_debug_nojit_begin = loaded->base();
       g_debug_nojit_end = loaded->base() + loaded->mapped_size();
-      __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                          "nojitname=%s begin=0x%llx end=0x%llx", nojit_name,
-                          (unsigned long long)g_debug_nojit_begin,
-                          (unsigned long long)g_debug_nojit_end);
     }
   }
   if (guest_path.find("libpag.so") != std::string::npos) {
@@ -918,47 +845,6 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   }
   // 加固库可能在 init_array 里解密符号表（libnesec 等）；构造器跑完后
   // 从 guest 内存重读导出名，再做全局导出登记与 JNI_OnLoad 查找。
-#if defined(__ANDROID__)
-  if (guest_path.find("libnesec") != std::string::npos) {
-    uint64_t probe = 0;
-    address_space_.Read(loaded->base() + 0xc65d0, &probe, 8);
-    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                        "probe0 @init=0x%llx", (unsigned long long)probe);
-    for (uint64_t off : {0xc0000ull, 0xc4000ull, 0xc6600ull, 0xc7000ull, 0xd0000ull}) {
-      uint64_t v = 0;
-      address_space_.Read(loaded->base() + off, &v, 8);
-      __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                          "probe @0x%llx=0x%llx", (unsigned long long)off,
-                          (unsigned long long)v);
-    }
-    uint32_t code[4] = {};
-    address_space_.Read(loaded->base() + 0xbc600, code, 16);
-    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                        "code@bc600: %08x %08x %08x %08x", code[0], code[1],
-                        code[2], code[3]);
-    FILE *fp = fopen("/data/user/0/com.nestvm.host/files/nesec_dump.bin", "wb");
-    int dumped_pages = 0;
-    int failed_pages = 0;
-    if (fp != nullptr) {
-      std::vector<uint8_t> page(0x1000);
-      for (uint64_t off = 0; off < loaded->mapped_size(); off += 0x1000) {
-        size_t len = std::min<uint64_t>(0x1000, loaded->mapped_size() - off);
-        if (address_space_.Read(loaded->base() + off, page.data(), len)) {
-          fwrite(page.data(), 1, len, fp);
-          ++dumped_pages;
-        } else {
-          std::vector<uint8_t> zeros(len, 0);
-          fwrite(zeros.data(), 1, len, fp);
-          ++failed_pages;
-        }
-      }
-      fclose(fp);
-    }
-    __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                        "dump fp=%p pages=%d failed=%d", fp, dumped_pages,
-                        failed_pages);
-  }
-#endif
   loaded->RefreshSymbolsFromMemory(address_space_);
   // 部分加固库在 init_array 之后仍把内部 PLT/GOT 槽位留在未重定位的
   // PLT0 RVA 上（如 libnesec：槽位指向镜像内 0xbc600，而非 base+0xbc600）。
@@ -1083,11 +969,6 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
             }
           }
           (void)missing;
-#if defined(__ANDROID__)
-          __android_log_print(ANDROID_LOG_INFO, "NestVmModule",
-                              "inner plt bridge slot164 -> 0x%llx fixed=%d",
-                              (unsigned long long)(image_base + 0x96864), fixed);
-#endif
         }
       }
     }

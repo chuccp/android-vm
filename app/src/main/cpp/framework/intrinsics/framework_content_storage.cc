@@ -1,6 +1,10 @@
 // Content providers/resolvers, Context storage, files and preferences.
 
+#include "runtime_lib/diag_log.h"
 #include "framework/intrinsics/framework_app_common.h"
+#include "common/text_utf.h"
+#include <chrono>
+#include <android/log.h>
 
 // 【GMP 多 Carrier】本文件内的会话上下文全局量（PackageManager/ApplicationInfo
 // 单例、数据根、外部存储根）已由 thread_local 改为进程级共享：假定同一进程
@@ -47,6 +51,8 @@ VObject* ResolveProviderInstance(VMState& state, const std::string& display,
                                  const std::string& auth_utf8, bool* ok) {
   auto it = state.guest.services.provider_instances.find(auth_utf8);
   if (it != state.guest.services.provider_instances.end()) return it->second;
+  NESTVM_VERBOSE_LOGI("NestVmCR", "provider miss auth=%s uri=%s", auth_utf8.c_str(),
+                      display.c_str());
   state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Unknown URI " + display);
   *ok = false;
   return nullptr;
@@ -351,6 +357,28 @@ Value CRQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* 
                    "Landroid/database/Cursor;", args, 5, &r)) {
     *ok = false;
   }
+  if (n >= 1 && args[0].ref != nullptr) {
+    auto uri = UriSelfString(reinterpret_cast<VObject*>(
+        const_cast<ObjHeader*>(args[0].ref)));
+    NESTVM_VERBOSE_LOGI("NestVmCR", "query uri=%s provider=%s ok=%d out=%p",
+                        U16ToMutf8(uri).c_str(), provider->klass->descriptor.c_str(),
+                        (int)*ok, (void*)r.ref);
+    std::string uri8 = U16ToMutf8(uri);
+    if (*ok && r.ref != nullptr &&
+        uri8.find("treasurepreferences") != std::string::npos &&
+        uri8.find("appground.storage/1/get") != std::string::npos) {
+      Value idx{};
+      idx.i = 0;
+      Value cnt{};
+      int res = -999;
+      if (CallVirtual(state, reinterpret_cast<VObject*>(r.ref), "getInt", {"I"}, "I",
+                      &idx, 1, &cnt)) {
+        res = (int)cnt.i;
+      }
+      NESTVM_VERBOSE_LOGI("NestVmCR", "  cursor cls=%s getInt(0)=%d",
+                          reinterpret_cast<VObject*>(r.ref)->klass->descriptor.c_str(), res);
+    }
+  }
   return r;
 }
 
@@ -412,6 +440,25 @@ Value CRUpdate(VMState& state, VObject* self, const Value* args, size_t n, bool*
                     "[Ljava/lang/String;"},
                    "I", call, 4, &r)) {
     *ok = false;
+  }
+  if (n >= 1 && args[0].ref != nullptr) {
+    auto uri = UriSelfString(reinterpret_cast<VObject*>(
+        const_cast<ObjHeader*>(args[0].ref)));
+    NESTVM_VERBOSE_LOGI("NestVmCR", "update uri=%s provider=%s ok=%d ret=%d",
+                        U16ToMutf8(uri).c_str(), provider->klass->descriptor.c_str(),
+                        (int)*ok, r.i);
+    std::string uri8 = U16ToMutf8(uri);
+    if (*ok && args[1].ref != nullptr &&
+        uri8.find("appground.storage/1/update") != std::string::npos) {
+      Value sv{};
+      std::string cv8 = "<null>";
+      if (CallVirtual(state, reinterpret_cast<VObject*>(args[1].ref), "toString", {},
+                      "Ljava/lang/String;", nullptr, 0, &sv) && sv.ref != nullptr) {
+        auto* u = reinterpret_cast<VString*>(sv.ref);
+        cv8 = u->ToModifiedUtf8();
+      }
+      NESTVM_VERBOSE_LOGI("NestVmCR", "  values=%s", cv8.c_str());
+    }
   }
   return r;
 }
@@ -1556,8 +1603,8 @@ Value VmPrefsRead(VMState& state, VObject*, const Value* args, size_t n, bool* o
   std::ifstream in(PrefsStorePath(name), std::ios::binary);
   if (!in) return r;
   std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  // 内容为 ASCII 线格式（base64 编码键值），逐字节宽化即可
-  std::u16string u(data.begin(), data.end());
+  // v2 线格式直接保存 UTF-8 文本；按 UTF-8 解码为 UTF-16（同时兼容旧 ASCII/v1）。
+  std::u16string u = nestvm::common::Utf8ToUtf16(data);
   r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u));
   return r;
 }
@@ -1571,12 +1618,151 @@ Value VmPrefsWrite(VMState& state, VObject*, const Value* args, size_t n, bool* 
     return Value{};
   }
   EnsureDirPath(CtxDataRoot() + "/shared_prefs");
+  std::string data = Mutf8Arg(args[1]);
   std::ofstream out(PrefsStorePath(name), std::ios::binary | std::ios::trunc);
   if (out) {
-    std::string data = Mutf8Arg(args[1]);
     out.write(data.data(), static_cast<std::streamsize>(data.size()));
   }
+  NESTVM_VERBOSE_LOGI("NestVmPrefsWr", "%s bytes=%zu", name.c_str(), data.size());
   return Value{};
+}
+
+// SharedPreferences 大字段（CUSTOMCONFIG 等单行数百 KB~MB JSON）转义还原：
+// 纯 C++ UTF-16 单遍扫描，避免解释执行 Java 逐转义循环造成数百 ms 冷启动停顿。
+Value VmPrefsDecodeV2(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const VString* src = static_cast<const VString*>(args[0].ref);
+  const int32_t len = src->length;
+  const uint16_t* in = src->chars();
+  int32_t first = -1;
+  for (int32_t i = 0; i < len; ++i) {
+    if (in[i] == u'\\') {
+      first = i;
+      break;
+    }
+  }
+  if (first < 0) {
+    r.ref = reinterpret_cast<ObjHeader*>(const_cast<VString*>(src));
+    return r;
+  }
+  std::u16string out;
+  out.reserve(static_cast<size_t>(len));
+  int32_t i = 0;
+  while (i < len) {
+    const uint16_t ch = in[i];
+    if (ch != u'\\') {
+      const int32_t run = i + 1;
+      int32_t next = run;
+      while (next < len && in[next] != u'\\') ++next;
+      out.append(reinterpret_cast<const char16_t*>(in + i), static_cast<size_t>(next - i));
+      i = next;
+      continue;
+    }
+    if (i + 1 < len) {
+      const uint16_t nxt = in[i + 1];
+      if (nxt == u't') out.push_back(u'\t');
+      else if (nxt == u'n') out.push_back(u'\n');
+      else if (nxt == u'r') out.push_back(u'\r');
+      else out.push_back(nxt);
+      i += 2;
+    } else {
+      out.push_back(u'\\');
+      ++i;
+    }
+  }
+  VString* result = state.linker->AllocString(std::u16string_view(out));
+  r.ref = reinterpret_cast<ObjHeader*>(result);
+  return r;
+}
+
+namespace {
+inline int PrefsHexDigit(uint16_t c) {
+  if (c >= u'0' && c <= u'9') return c - u'0';
+  if (c >= u'a' && c <= u'f') return c - u'a' + 10;
+  if (c >= u'A' && c <= u'F') return c - u'A' + 10;
+  return 0;
+}
+}  // namespace
+
+Value VmPrefsDecodeV1(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) return r;
+  const VString* s = static_cast<const VString*>(args[0].ref);
+  const int32_t count = s->length / 4;
+  const uint16_t* src = s->chars();
+  std::u16string out;
+  out.resize(static_cast<size_t>(count));
+  for (int32_t i = 0; i < count; ++i) {
+    const uint16_t* p = src + i * 4;
+    out[static_cast<size_t>(i)] = static_cast<char16_t>(
+        (PrefsHexDigit(p[0]) << 12) | (PrefsHexDigit(p[1]) << 8) |
+        (PrefsHexDigit(p[2]) << 4) | PrefsHexDigit(p[3]));
+  }
+  if (state.linker != nullptr) {
+    VString* created = state.linker->AllocString(std::u16string_view(out));
+    r.ref = reinterpret_cast<ObjHeader*>(created);
+  }
+  return r;
+}
+
+Value VmPrefsEncodeV2(VMState& state, VObject*, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    r.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(u""));
+    return r;
+  }
+  const VString* src = static_cast<const VString*>(args[0].ref);
+  const int32_t len = src->length;
+  const uint16_t* in = src->chars();
+  bool needs_escape = false;
+  for (int32_t i = 0; i < len; ++i) {
+    const uint16_t ch = in[i];
+    if (ch == u'\\' || ch == u'\t' || ch == u'\n' || ch == u'\r' || ch == u',') {
+      needs_escape = true;
+      break;
+    }
+  }
+  if (!needs_escape) {
+    r.ref = reinterpret_cast<ObjHeader*>(const_cast<VString*>(src));
+    return r;
+  }
+  std::u16string out;
+  out.reserve(static_cast<size_t>(len) + 16);
+  for (int32_t i = 0; i < len; ++i) {
+    const uint16_t ch = in[i];
+    switch (ch) {
+      case u'\\':
+        out.push_back(u'\\');
+        out.push_back(u'\\');
+        break;
+      case u'\t':
+        out.push_back(u'\\');
+        out.push_back(u't');
+        break;
+      case u'\n':
+        out.push_back(u'\\');
+        out.push_back(u'n');
+        break;
+      case u'\r':
+        out.push_back(u'\\');
+        out.push_back(u'r');
+        break;
+      case u',':
+        out.push_back(u'\\');
+        out.push_back(u',');
+        break;
+      default:
+        out.push_back(static_cast<char16_t>(ch));
+        break;
+    }
+  }
+  VString* result = state.linker->AllocString(std::u16string_view(out));
+  r.ref = reinterpret_cast<ObjHeader*>(result);
+  return r;
 }
 
 namespace {

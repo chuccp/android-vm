@@ -595,19 +595,23 @@ bool NativeRuntime::ExternalCallContext::DispatchPthread(bool *handled) {
         set_result(static_cast<uint64_t>(threads_->SpinUnlock(cpu.ReadX(0)))));
   }
   if (name == "__futex_wait") {
+    // 旧版 bionic C 接口：timeout 是相对单调时钟时间。
     const uint64_t timeout = cpu.ReadX(2);
     return finish(set_negative_result(threads_->FutexWait(
         cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(1)), current_thread,
         timeout == 0 ? std::chrono::system_clock::time_point::max()
-                     : read_deadline(timeout),
+                     : read_relative_deadline(timeout),
         timeout != 0)));
   }
   if (name == "__futex_wait_ex") {
+    // 现代 bionic ABI：x2=期望值，x3=use_realtime_clock，x4=绝对超时。
     const uint64_t timeout = cpu.ReadX(4);
+    const bool use_realtime_clock = (cpu.ReadX(3) & 1ull) != 0;
     return finish(set_negative_result(threads_->FutexWait(
         cpu.ReadX(0), static_cast<uint32_t>(cpu.ReadX(2)), current_thread,
-        timeout == 0 ? std::chrono::system_clock::time_point::max()
-                     : read_deadline(timeout),
+        timeout == 0
+            ? std::chrono::system_clock::time_point::max()
+            : read_deadline_for_clock(timeout, use_realtime_clock ? 0 : 1),
         timeout != 0)));
   }
   if (name == "__futex_wake") {

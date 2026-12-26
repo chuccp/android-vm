@@ -1395,16 +1395,6 @@ std::string ThemeApkPath(VObject* theme) {
   return s != nullptr ? static_cast<VString*>(s)->ToModifiedUtf8() : "";
 }
 
-struct ThemeResolveDiag {
-  long long style_calls = 0;
-  long long style_ms = 0;
-  long long scan_items = 0;
-  long long value_calls = 0;
-  long long value_ms = 0;
-  long long attr_ref_calls = 0;
-};
-thread_local ThemeResolveDiag g_theme_diag;
-
 // AOSP ResTable 主题属性解析带引用深度/环路保护（reference loop），
 // 避免 ?attr 自引用或互引用导致宿主栈溢出。深度上限对齐框架常见 32 层。
 constexpr int kMaxThemeAttrResolveDepth = 32;
@@ -1431,7 +1421,6 @@ bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
     for (int depth = 0; depth < 32 && cur != 0; depth++) {
       std::string err;
       const apk::StyleLookup* style = nullptr;
-      auto t_style0 = std::chrono::steady_clock::now();
       if (seam->lookup_style_cached != nullptr) {
         style = seam->lookup_style_cached(apk, cur, &err);
       } else {
@@ -1444,14 +1433,9 @@ bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
           style = &fallback;
         }
       }
-      g_theme_diag.style_calls++;
-      g_theme_diag.style_ms += std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::steady_clock::now() - t_style0)
-                                   .count() / 1000;
       if (style == nullptr) break;
       const uint32_t parent = style->parent;
       for (const auto& it : style->items) {
-        g_theme_diag.scan_items++;
         if (it.name != attr_id) continue;
         uint8_t t = it.type;
         uint32_t d = it.data;
@@ -1462,13 +1446,8 @@ bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
           uint32_t rd = 0;
           std::string rs;
           std::string verr;
-          auto t_val0 = std::chrono::steady_clock::now();
-          g_theme_diag.value_calls++;
           bool vok = seam->lookup_value != nullptr &&
                      seam->lookup_value(apk, d, &rt, &rd, &rs, &verr);
-          g_theme_diag.value_ms += std::chrono::duration_cast<std::chrono::microseconds>(
-                                       std::chrono::steady_clock::now() - t_val0)
-                                       .count() / 1000;
           if (vok) {
             t = rt;
             d = rd;
@@ -1479,7 +1458,6 @@ bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
           uint32_t rd = 0;
           uint32_t rr = 0;
           std::string rs;
-          g_theme_diag.attr_ref_calls++;
           if (ResolveThemeItemRec(apk, chain, d, &rt, &rd, &rr, &rs,
                                   depth + 1, attr_stack)) {
             t = rt;
@@ -1542,8 +1520,6 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
   VArray* data = state.linker->AllocArray(int_arr, length * 6);
   if (data == nullptr) return nullptr;
   pins.add(data);
-  auto t_bt_total0 = std::chrono::steady_clock::now();
-  g_theme_diag = ThemeResolveDiag{};
   std::vector<std::string> strings;
   int32_t resolved = 0;
   auto set_i = [&](VArray* a, int32_t idx, int32_t v) {
@@ -1578,34 +1554,10 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
       set_i(data, i * 6 + 1, static_cast<int32_t>(value));
     }
   }
-#if defined(__ANDROID__)
-  {
-    int32_t a0 = 0, a1 = 0;
-    if (length > 0) a0 = static_cast<int32_t>(attrs->load_raw(0));
-    if (length > 1) a1 = static_cast<int32_t>(attrs->load_raw(1));
-    std::string chain_ids;
-    for (uint32_t id : chain) {
-      char b[16];
-      std::snprintf(b, sizeof(b), "0x%08x ", id);
-      chain_ids += b;
-    }
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
     NESTVM_VERBOSE_LOGI("NestVmTheme",
-                        "obtainStyledAttributes len=%d resolved=%d chain=[%s] a0=0x%08x a1=0x%08x",
-                        length, resolved, chain_ids.c_str(), a0, a1);
-    const long long bt_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t_bt_total0)
-            .count();
-    if (bt_ms >= 20) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmThemeSlow",
-          "bt ms=%lld len=%d resolved=%d chain0=0x%x style_calls=%lld style_ms=%lld "
-          "scan_items=%lld value_calls=%lld value_ms=%lld attr_ref=%lld",
-          bt_ms, length, resolved, chain.empty() ? 0u : chain[0],
-          g_theme_diag.style_calls, g_theme_diag.style_ms, g_theme_diag.scan_items,
-          g_theme_diag.value_calls, g_theme_diag.value_ms, g_theme_diag.attr_ref_calls);
-    }
+                        "obtainStyledAttributes len=%d resolved=%d", length, resolved);
   }
-#endif
   VObject* ta = state.linker->AllocObject(ta_cls);
   if (ta == nullptr) return nullptr;
   pins.add(ta);
@@ -3168,7 +3120,7 @@ namespace {
 // 线程局部世代戳访问集合：对象图遍历（Drawable/持有者解析等）visited 集。
 // 固定开放寻址表，调用开始时递增世代戳即可复用——零堆分配、零清理，
 // 替代原先每次调用构造 std::set（每个节点一次红黑树节点分配）。
-constexpr size_t kGraphWalkSlots = 8192;
+constexpr size_t kGraphWalkSlots = 2048;
 constexpr size_t kGraphWalkMask = kGraphWalkSlots - 1;
 thread_local ObjHeader* tls_graph_walk_keys[kGraphWalkSlots];
 thread_local uint32_t tls_graph_walk_stamps[kGraphWalkSlots];
@@ -3325,7 +3277,7 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
     ObjHeader* root = nullptr;
     uint64_t epoch = 0;
   };
-  static thread_local NegativeCacheEntry negative_cache[1024];
+  static thread_local NegativeCacheEntry negative_cache[256];
   constexpr size_t kNegativeCacheMask = 1023;
   const size_t neg_slot = (reinterpret_cast<uintptr_t>(root) >> 4) & kNegativeCacheMask;
   const uint64_t epoch = g_drawable_res_epoch.load(std::memory_order_acquire);
@@ -4731,9 +4683,6 @@ Value ResGetColor(VMState& state, VObject* self, const Value* args, size_t n, bo
     *ok = false;
     return r;
   }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmResDbg",
-                      "Res.getColor res=0x%08x -> 0x%08x apk=%s",
-                      (unsigned)args[0].i, (unsigned)color, apk.c_str());
   r.i = color;
   return r;
 }

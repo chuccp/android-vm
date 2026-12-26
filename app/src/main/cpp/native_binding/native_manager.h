@@ -85,6 +85,8 @@ class NativeManager {
                                size_t size);
 
   SharedLibrary* Find(const std::string& path);
+  // 按 guest System.loadLibrary 相同的解析规则查询是否已加载（幂等短路用）。
+  SharedLibrary* FindLoadedGuestLibrary(const std::string& path);
   const std::vector<std::unique_ptr<SharedLibrary>>& libraries() const { return libraries_; }
   bool GuestNativeActive() const { return guest_runtime_ != nullptr; }
   void SetGuestProcessIdentity(const std::string& package_name,
@@ -219,6 +221,12 @@ void NativeDiagEnd(bool entered);
 // 当前线程最内层 guest native 方法的描述符.name（无则空串；全量 native，不限加固）。
 std::string NativeDiagCurrentNative();
 const std::string& NativeCurrentGuestMethod();
+// 当前 guest native 方法的轻量标志位（避免热路径构造/查找描述符字符串）。
+inline constexpr uint32_t kNativeCurrentDoCommand = 1u << 0;
+inline constexpr uint32_t kNativeCurrentSecurityTrace = 1u << 1;
+inline constexpr uint32_t kNativeCurrentSgOnLoad = 1u << 2;
+inline constexpr uint32_t kNativeCurrentOnLoad = 1u << 3;
+uint32_t NativeCurrentGuestMethodFlags();
 // 内存环形记录（不写 logcat，避免同步 I/O 拖慢 guest）；仅在失败点一次性转储。
 int NativeDiagDepth();
 void NativeDiagRecord(const std::string& entry);

@@ -145,7 +145,7 @@ void AttachSessionProgressObserver(nestvm::framework::LifecycleDriver& driver,
             ",\"jit_blocks\":" + std::to_string(nestvm::nativevm::A64JitCompiledBlockCount()) +
             ",\"jit_fallbacks\":" + std::to_string(nestvm::nativevm::A64JitFallbackCount()) +
             ",\"jit_boundaries\":" + std::to_string(nestvm::nativevm::A64JitBoundaryCount()) +
-            ",\"jit_fb_top\":\"" + nestvm::nativevm::A64JitFallbackTopString() + "\"}";
+            ",\"jit_fb_top\":\"" + nestvm::nativevm::A64JitFallbackTopString() + "\",\"jit_b_top\":\"" + nestvm::nativevm::A64JitBoundaryTopString() + "\"}";
     nestvm::runtime::AppendSessionProgress(json);
     if (phase == "firstFrame.marked") {
     }
@@ -578,7 +578,6 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
       // 首帧已出现：恢复网络。启动期的离线快失败只服务于“先出基础界面”；
       // 会话 tick 里 app 的重试/配置请求正常走宿主网络。
       nestvm::runtime::SetBootNetworkOffline(false);
-      nestvm::runtime::SetGuestMethodProfile(false);
       return ok;
     });
     // 生命周期全链 + 首帧：main GuestTask 上跑（semface Context 单例装配 +
@@ -587,7 +586,6 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
       // 常驻会话使用真实宿主网络状态。Android 应用在首帧前同样可以访问网络；
       // 不能为了缩短首帧把在线宿主投影成断网。
       nestvm::runtime::SetBootNetworkOffline(false);
-      nestvm::runtime::SetGuestMethodProfile(true);
       nestvm::session::SessionRun run;
       run.state = &state;
       run.linker = &linker;
@@ -659,7 +657,6 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
 
   // 异常/提前退出兜底：不让离线/采样开关泄漏到后续会话或宿主线程。
   nestvm::runtime::SetBootNetworkOffline(false);
-  nestvm::runtime::SetGuestMethodProfile(false);
   return result;
 }
 

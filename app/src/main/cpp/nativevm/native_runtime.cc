@@ -1398,14 +1398,6 @@ uint64_t self_ptr = 0;
   for (int i = 0; i < 5; ++i) {
     address_space_.ReadU32(self_ptr + i * 4, &ptr_words[i]);
   }
-#if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmJniOnLoad",
-                      "addr=0x%llx words=%08x %08x %08x %08x %08x selfptr=0x%llx pwords=%08x %08x %08x %08x %08x",
-                      static_cast<unsigned long long>(symbol.address), words[0],
-                      words[1], words[2], words[3], words[4],
-                      static_cast<unsigned long long>(self_ptr), ptr_words[0],
-                      ptr_words[1], ptr_words[2], ptr_words[3], ptr_words[4]);
-#endif
   return CallInternal(symbol.address, {guest_java_vm_, 0});
 }
 
@@ -1584,8 +1576,27 @@ namespace {
 thread_local const std::string* g_native_external_trace[128];
 thread_local size_t g_native_external_trace_next = 0;
 thread_local size_t g_native_external_trace_count = 0;
+bool NativeExternalTraceEnabled() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.nestvm.exttrace", value) > 0 &&
+        value[0] == '1') {
+      return true;
+    }
+    char verbose[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.verbose", verbose) > 0 &&
+           verbose[0] == '1';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
 }  // namespace
 void NativeExternalTraceRecord(const std::string& name) {
+  // 外部调用热路径：未开启 exttrace/verbose 时直接返回，不触碰任何 TLS。
+  if (!NativeExternalTraceEnabled()) return;
   g_native_external_trace[g_native_external_trace_next] = &name;
   g_native_external_trace_next =
       (g_native_external_trace_next + 1) % 128;

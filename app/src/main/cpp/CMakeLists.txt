@@ -95,6 +95,7 @@ target_link_libraries(nestvm_runtime_primitives PUBLIC Threads::Threads nestvm_m
 
 add_library(nestvm_hostbridge STATIC
   hostbridge/host_vm.cc
+  hostbridge/host_regex.cc
   hostbridge/notification_bridge.cc
   hostbridge/toast_bridge.cc
   hostbridge/popup_bridge.cc
@@ -118,12 +119,17 @@ add_library(nestvm_runtime STATIC
   core/builtins.cc
   core/builtins_string.cc
   core/builtins_hot.cc
+  core/builtins_invoke.cc
   core/builtins_crypto.cc
-  core/builtins_regex.cc
   core/builtins_character.cc
   core/builtins_buffers.cc
   core/builtins_stream.cc
   core/builtins_collections.cc
+  core/builtins_string_utf16.cc
+  core/builtins_runtime_numbers.cc
+  core/builtins_runtime_thread.cc
+  core/builtins_runtime_prefs.cc
+  core/builtins_runtime_json.cc
   core/builtins_arrays.cc
   core/builtins_codec.cc
   core/builtins_system.cc
@@ -249,6 +255,8 @@ add_library(nestvm_framework STATIC
   framework/intrinsics/framework_intent_identity.cc
   framework/intrinsics/framework_uri.cc
   framework/intrinsics/framework_content_storage.cc
+  framework/intrinsics/framework_json.cc
+  framework/intrinsics/framework_regex.cc
   framework/intrinsics/framework_resources_theme.cc
   framework/intrinsics/framework_view.cc
   framework/intrinsics/framework_view_bridge.cc

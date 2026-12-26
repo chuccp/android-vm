@@ -218,9 +218,20 @@ bool A64Cpu::HandleExternal(uint64_t token, std::string* error) {
   return true;
 }
 
+extern "C" __attribute__((weak)) uint64_t NestVmNativeCancelEpoch();
+
 bool A64Cpu::PollCancellation() {
-  if (termination_requested_ || cancellation_check_ == nullptr ||
-      !cancellation_check_(cancellation_check_ctx_)) {
+  if (termination_requested_ || cancellation_check_ == nullptr) {
+    return false;
+  }
+  if (NestVmNativeCancelEpoch != nullptr) {
+    const uint64_t epoch = NestVmNativeCancelEpoch();
+    if (epoch == cancel_poll_epoch_) {
+      return false;
+    }
+    cancel_poll_epoch_ = epoch;
+  }
+  if (!cancellation_check_(cancellation_check_ctx_)) {
     return false;
   }
   RequestCancellation();

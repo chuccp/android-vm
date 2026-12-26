@@ -629,27 +629,44 @@ _Unwind_Reason_Code UnwindLogCb(_Unwind_Context* ctx, void* arg) {
 }
 }
 
+static bool MyJniTraceOn() {
+  static thread_local int cached = -1;
+  // dynamic check (cheap enough for diagnostics)
+  return NativeCurrentGuestMethod().find("MyJni") != std::string::npos;
+}
+#define MYJNI_TRACE(fmt, ...) do { if (MyJniTraceOn()) __android_log_print(ANDROID_LOG_INFO, "NestVmMyJni", fmt, ##__VA_ARGS__); } while (0)
+
 // ---- 调用（docs 15.8：validate receiver -> EnsureInitialized -> invoke）----
 // do_virtual=false：CallNonvirtual 语义（methodID 本体直调，跳过覆盖实现）。
 // native_fn 已登记：走 native trampoline（SetEntryPointFromJni 等价桩）。
 
 static constexpr size_t kSecCallRingCap = 512;
-static thread_local std::string g_jni_call_ring[kSecCallRingCap];
+static thread_local std::string* g_jni_call_ring = nullptr;
 static thread_local size_t g_jni_call_ring_i = 0;
+static void EnsureJniCallRing() {
+  if (!g_jni_call_ring) g_jni_call_ring = new std::string[kSecCallRingCap];
+}
 static bool SecTraceRingActive() {
-  return NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos;
+  return (NativeCurrentGuestMethodFlags() & kNativeCurrentDoCommand) != 0;
 }
 static constexpr size_t kSecOpRingCap = 1024;
-static thread_local std::string g_jni_op_ring[kSecOpRingCap];
+static thread_local std::string* g_jni_op_ring = nullptr;
 static thread_local size_t g_jni_op_ring_i = 0;
 static bool SecTraceRingActiveForOps() {
-  return NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos;
+  return (NativeCurrentGuestMethodFlags() & kNativeCurrentDoCommand) != 0;
 }
-static void RecordJniOp(const std::string& op) {
-  const std::string& cm = NativeCurrentGuestMethod();
-  if (cm.find("cL") == std::string::npos && cm.find("doCommandNative") == std::string::npos) return;
+static void RecordJniOpSlow(const std::string& op) {
+  if (!g_jni_op_ring) g_jni_op_ring = new std::string[kSecOpRingCap];
   g_jni_op_ring[g_jni_op_ring_i++ % kSecOpRingCap] = op;
 }
+// 安全跟踪环仅在当前 guest native 方法属于 cL/doCommandNative 时记录；
+// 用宏先判断标志再求值参数字符串，避免普通 JNI 调用白白拼接诊断文本。
+#define RecordJniOp(op) \
+  do { \
+    if (NativeCurrentGuestMethodFlags() & kNativeCurrentSecurityTrace) { \
+      RecordJniOpSlow(op); \
+    } \
+  } while (0)
 
 bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* args,
                size_t argc, Value* result, bool do_virtual) {
@@ -657,6 +674,9 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
   // CallCore 任何失败/空返回路径不得残留旧值——上一次调用的 result.l 残留
   // 会让 RetObject 把陈旧 ObjHeader* 编码成"新句柄指向错对象"。
   if (result != nullptr) result->l = 0;
+  if (target != nullptr) {
+    MYJNI_TRACE("invoke %s.%s recv=%p", target->declaring ? target->declaring->descriptor.c_str() : "?", target->name.c_str(), (void*)receiver);
+  }
   VMState& st = *e->vmstate;
   if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
     char rb[180];
@@ -671,6 +691,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
                     target->declaring != nullptr ? target->declaring->descriptor.c_str() : "?",
                     target->name.c_str(), reinterpret_cast<void*>(receiver));
     }
+    EnsureJniCallRing();
     g_jni_call_ring[g_jni_call_ring_i++ % kSecCallRingCap] = rb;
   }
   if (target == nullptr) {
@@ -722,10 +743,12 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
                             target->declaring != nullptr ? target->declaring->descriptor.c_str() : "?",
                             target->name.c_str(), reinterpret_cast<void*>(receiver),
                             NativeCurrentGuestMethod().c_str());
-        for (int ri = 0; ri < 12; ++ri) {
-          const std::string& rs = g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1 - ri) % kSecCallRingCap];
-          if (!rs.empty()) {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "  jni_prev[%d] %s", ri, rs.c_str());
+        if (g_jni_call_ring != nullptr) {
+          for (int ri = 0; ri < 12; ++ri) {
+            const std::string& rs = g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1 - ri) % kSecCallRingCap];
+            if (!rs.empty()) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "  jni_prev[%d] %s", ri, rs.c_str());
+            }
           }
         }
         {
@@ -738,10 +761,12 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
             pos = nl + 1;
           }
         }
-        for (int ri = 0; ri < 32; ++ri) {
-          const std::string& rs = g_jni_op_ring[(g_jni_op_ring_i + kSecOpRingCap - 1 - ri) % kSecOpRingCap];
-          if (!rs.empty()) {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "  jop_prev[%d] %s", ri, rs.c_str());
+        if (g_jni_op_ring != nullptr) {
+          for (int ri = 0; ri < 32; ++ri) {
+            const std::string& rs = g_jni_op_ring[(g_jni_op_ring_i + kSecOpRingCap - 1 - ri) % kSecOpRingCap];
+            if (!rs.empty()) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "  jop_prev[%d] %s", ri, rs.c_str());
+            }
           }
         }
         UnwindLog ul{};
@@ -859,7 +884,9 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
       } else {
         tail += "val=" + std::to_string(result->l);
       }
-      g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
+      EnsureJniCallRing();
+      EnsureJniCallRing();
+    g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
     }
     if (log_jackson) {
       __android_log_print(ANDROID_LOG_INFO, "NestVmJackson", "ret %s ok=%d res=%p cls=%s pending=%s msg=%s",
@@ -1079,6 +1106,7 @@ jclass JniDefineClass(JNIEnv* env, const char*, jobject, const jbyte*, jsize) {
 }
 
 jclass JniFindClass(JNIEnv* env, const char* name) {
+  MYJNI_TRACE("FindClass %s", name ? name : "null");
   JNIEnvExt* e = Ext(env);
   if (name == nullptr) return nullptr;
   // docs 15.6 / jni_internal.cc:712-729：NormalizeJniClassDescriptor +
@@ -1605,6 +1633,7 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const Value* args,
     } else {
       tail += "val=" + std::to_string(result->l);
     }
+    EnsureJniCallRing();
     g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
   }
 #if NESTVM_CALL_DIAGNOSTICS
@@ -1796,6 +1825,7 @@ DEFINE_ALL_CALL_FAMILIES(CallStatic, DEFINE_CALL_STATIC_FAMILY)
 // ---- 字段 ----
 
 jfieldID JniGetFieldID(JNIEnv* env, jclass clazz, const char* name, const char* sig) {
+  MYJNI_TRACE("GetFieldID %s %s", name ? name : "null", sig ? sig : "null");
   JNIEnvExt* e = Ext(env);
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
@@ -1837,6 +1867,7 @@ jfieldID JniGetFieldID(JNIEnv* env, jclass clazz, const char* name, const char* 
 
 // 对象字段（引用 = 完整指针）
 jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
+  MYJNI_TRACE("GetObjectField obj=%p fid=%p", (void*)obj, (void*)fid);
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
@@ -1880,6 +1911,7 @@ jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
 }
 
 void JniSetObjectField(JNIEnv* env, jobject obj, jfieldID fid, jobject value) {
+  MYJNI_TRACE("SetObjectField obj=%p fid=%p val=%p", (void*)obj, (void*)fid, (void*)value);
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
@@ -2060,6 +2092,7 @@ jobject JniGetStaticObjectField(JNIEnv* env, jclass, jfieldID fid) {
   return h;
 }
 void JniSetStaticObjectField(JNIEnv* env, jclass, jfieldID fid, jobject value) {
+  MYJNI_TRACE("SetStaticObjectField fid=%p val=%p", (void*)fid, (void*)value);
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   if (f == nullptr) return;
@@ -2127,12 +2160,6 @@ jint JniGetStaticIntField(JNIEnv* env, jclass, jfieldID fid) {
   JNIEnvExt* e = Ext(env);
   VField* f = DecodeFieldId(fid);
   Value* slot = (f != nullptr) ? StaticSlot(e, f) : nullptr;
-  __android_log_print(ANDROID_LOG_INFO, "NestVmJniField",
-                      "GetStaticIntField %s.%s slot=%p val=%d caller=%s",
-                      f && f->declaring ? f->declaring->descriptor.c_str() : "?",
-                      f ? f->name.c_str() : "?", (void*)slot,
-                      slot == nullptr ? -999 : static_cast<jint>(slot->l),
-                      NativeCurrentGuestMethod().c_str());
   return slot == nullptr ? 0 : static_cast<jint>(slot->l);
 }
 void JniSetStaticIntField(JNIEnv* env, jclass, jfieldID fid, jint v) {
@@ -2199,6 +2226,7 @@ void JniSetStaticDoubleField(JNIEnv* env, jclass, jfieldID fid, jdouble v) {
 }
 
 jfieldID JniGetStaticFieldID(JNIEnv* env, jclass clazz, const char* name, const char* sig) {
+  MYJNI_TRACE("GetStaticFieldID %s %s", name ? name : "null", sig ? sig : "null");
   JNIEnvExt* e = Ext(env);
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
@@ -3061,6 +3089,7 @@ const JNIInvokeInterface kVmTable = {
 
 std::string DumpJniCallRing() {
   std::string out;
+  if (g_jni_call_ring == nullptr) return out;
   for (int i = 0; i < static_cast<int>(kSecCallRingCap); ++i) {
     const std::string& rs =
         g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1 - i) % kSecCallRingCap];
@@ -3071,6 +3100,7 @@ std::string DumpJniCallRing() {
 
 std::string DumpJniOpRing() {
   std::string out;
+  if (g_jni_op_ring == nullptr) return out;
   for (int i = 0; i < static_cast<int>(kSecOpRingCap); ++i) {
     const std::string& rs =
         g_jni_op_ring[(g_jni_op_ring_i + kSecOpRingCap - 1 - i) % kSecOpRingCap];

@@ -294,6 +294,22 @@ bool IsSearchViewWidget(const ViewNode& node) {
   return IntProp(node, kPropIsSearchView, 0) != 0;
 }
 
+bool IsSeekBarWidget(const ViewNode& node) {
+  return IntProp(node, kPropIsSeekBar, 0) != 0 ||
+         ClassNameEndsWith(node, "SeekBar");
+}
+
+bool IsRatingBarWidget(const ViewNode& node) {
+  return IntProp(node, kPropIsRatingBar, 0) != 0 ||
+         ClassNameEndsWith(node, "RatingBar");
+}
+
+bool IsProgressBarWidget(const ViewNode& node) {
+  if (IsSeekBarWidget(node) || IsRatingBarWidget(node)) return false;
+  return IntProp(node, kPropIsProgressBar, 0) != 0 ||
+         ClassNameEndsWith(node, "ProgressBar");
+}
+
 bool IsButtonView(const ViewNode& node) {
   // Custom ViewGroups often end with "Button" (e.g. PassProButton extends
   // LinearLayout); they are containers even if clickable, not leaf Buttons.
@@ -326,9 +342,9 @@ render::SceneSemanticRole SemanticRoleForView(const ViewNode& node) {
       ClassNameEndsWith(node, "CheckedTextView")) {
     return Role::kToggle;
   }
-  if (ClassNameEndsWith(node, "SeekBar") ||
-      ClassNameEndsWith(node, "ProgressBar") ||
-      ClassNameEndsWith(node, "RatingBar") ||
+  if (IsSeekBarWidget(node) ||
+      IsProgressBarWidget(node) ||
+      IsRatingBarWidget(node) ||
       ClassNameEndsWith(node, "NumberPicker") ||
       ClassNameEndsWith(node, "DatePicker") ||
       ClassNameEndsWith(node, "CalendarView") ||
@@ -396,9 +412,9 @@ render::ScenePlatformWidget PlatformWidgetForView(const ViewNode& node) {
   if (ClassNameEndsWith(node, "SwitchCompat")) return Widget::kSwitch;
   if (ClassNameEndsWith(node, "ToggleButton")) return Widget::kToggleButton;
   if (ClassNameEndsWith(node, "CheckedTextView")) return Widget::kCheckedTextView;
-  if (ClassNameEndsWith(node, "SeekBar")) return Widget::kSeekBar;
-  if (ClassNameEndsWith(node, "ProgressBar")) return Widget::kProgressBar;
-  if (ClassNameEndsWith(node, "RatingBar")) return Widget::kRatingBar;
+  if (IsSeekBarWidget(node)) return Widget::kSeekBar;
+  if (IsRatingBarWidget(node)) return Widget::kRatingBar;
+  if (IsProgressBarWidget(node)) return Widget::kProgressBar;
   if (ClassNameEndsWith(node, "DatePicker")) return Widget::kDatePicker;
   if (ClassNameEndsWith(node, "CalendarView")) return Widget::kCalendarView;
   if (ClassNameEndsWith(node, "TimePicker")) return Widget::kTimePicker;
@@ -461,8 +477,8 @@ void AddPlatformWidgetProperty(render::SceneNode* node,
 render::SceneAccessibilityRole AccessibilityRoleForView(const ViewNode& node) {
   using render::SceneAccessibilityRole;
   if (IsEditableView(node)) return SceneAccessibilityRole::kEditText;
-  if (ClassNameEndsWith(node, "SeekBar")) return SceneAccessibilityRole::kSeekBar;
-  if (ClassNameEndsWith(node, "RatingBar")) return SceneAccessibilityRole::kRatingBar;
+  if (IsSeekBarWidget(node)) return SceneAccessibilityRole::kSeekBar;
+  if (IsRatingBarWidget(node)) return SceneAccessibilityRole::kRatingBar;
   if (ClassNameEndsWith(node, "CheckBox")) return SceneAccessibilityRole::kCheckBox;
   if (ClassNameEndsWith(node, "RadioButton")) return SceneAccessibilityRole::kRadioButton;
   if (ClassNameEndsWith(node, "Switch") || ClassNameEndsWith(node, "SwitchCompat")) {
@@ -470,7 +486,7 @@ render::SceneAccessibilityRole AccessibilityRoleForView(const ViewNode& node) {
   }
   if (IsButtonView(node)) return SceneAccessibilityRole::kButton;
   if (ClassNameEndsWith(node, "ImageView")) return SceneAccessibilityRole::kImage;
-  if (ClassNameEndsWith(node, "ProgressBar")) {
+  if (IsProgressBarWidget(node)) {
     return SceneAccessibilityRole::kProgressBar;
   }
   if (ClassNameEndsWith(node, "RecyclerView") ||

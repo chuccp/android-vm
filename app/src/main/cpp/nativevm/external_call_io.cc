@@ -682,101 +682,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
         ResolveDlopen(cpu.ReadX(0), static_cast<int>(cpu.ReadX(1)))));
   }
   if (name == "dlsym") {
-#if defined(__ANDROID__)
-    {
-      static bool dumped = false;
-      const uint64_t sp = cpu.ReadStackPointer();
-      uint64_t s20 = 0, s28 = 0, s30 = 0, s50 = 0, s60 = 0;
-      address_space_.ReadU64(sp + 0x20, &s20);
-      address_space_.ReadU64(sp + 0x28, &s28);
-      address_space_.ReadU64(sp + 0x30, &s30);
-      address_space_.ReadU64(sp + 0x50, &s50);
-      address_space_.ReadU64(sp + 0x60, &s60);
-      __android_log_print(ANDROID_LOG_INFO, "NestVmDlDbg",
-                          "sp=0x%llx s28=0x%llx s30=0x%llx s60=0x%llx x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx x23=0x%llx x24=0x%llx",
-                          (unsigned long long)sp, (unsigned long long)s28,
-                          (unsigned long long)s30, (unsigned long long)s60,
-                          (unsigned long long)cpu.ReadX(19),
-                          (unsigned long long)cpu.ReadX(20),
-                          (unsigned long long)cpu.ReadX(21),
-                          (unsigned long long)cpu.ReadX(22),
-                          (unsigned long long)cpu.ReadX(23),
-                          (unsigned long long)cpu.ReadX(24));
-      std::string dbg_name;
-      const uint64_t name_ptr = cpu.ReadX(1);
-      if (name_ptr != 0 && address_space_.ReadCString(name_ptr, 64, &dbg_name) ==
-                                GuestAddressSpace::CStringReadResult::kOk) {
-      } else {
-        dbg_name.clear();
-      }
-      const uint64_t desc = cpu.ReadX(24);
-      if (!dumped && dbg_name == "malloc" && desc > 0x100000000ULL) {
-        dumped = true;
-        FILE *fp = fopen("/data/user/0/com.nestvm.host/files/nesec_dbg.bin", "wb");
-        if (fp != nullptr) {
-          auto dump = [&](uint64_t addr, size_t len) {
-            std::vector<uint8_t> buf(len, 0);
-            if (addr != 0) address_space_.Read(addr, buf.data(), len);
-            fwrite(buf.data(), 1, len, fp);
-          };
-          uint64_t hdr[4] = {sp, desc, s28, s60};
-          fwrite(hdr, 8, 4, fp);
-          dump(sp - 0x200, 0x200);
-          dump(desc, 0x400);
-          dump(s28, 0x400);
-          uint64_t sym = 0, str = 0;
-          address_space_.ReadU64(s28 + 0x20, &sym);
-          address_space_.ReadU64(s28 + 0x30, &str);
-          __android_log_print(ANDROID_LOG_INFO, "NestVmDlDbg",
-                              "inner=0x%llx sym=0x%llx str=0x%llx",
-                              (unsigned long long)s28, (unsigned long long)sym,
-                              (unsigned long long)str);
-          uint64_t rel = 0;
-          address_space_.ReadU64(s28 + 0x90, &rel);
-          __android_log_print(ANDROID_LOG_INFO, "NestVmDlDbg",
-                              "sym=0x%llx rel=0x%llx", (unsigned long long)sym,
-                              (unsigned long long)rel);
-          if (sym > 0x100000000ULL) dump(sym, 0x8000);
-          if (str > 0x100000000ULL) dump(str, 0x2000);
-          if (rel > 0x100000000ULL) dump(rel, 0xe000);
-          uint64_t arr = 0, cnt = 0;
-          if (address_space_.ReadU64(desc + 0x178, &arr)) {
-            address_space_.ReadU32(desc + 0x15c, reinterpret_cast<uint32_t*>(&cnt));
-            __android_log_print(ANDROID_LOG_INFO, "NestVmDlDbg",
-                                "desc count=%llu arr=0x%llx",
-                                (unsigned long long)cnt, (unsigned long long)arr);
-            if (arr != 0 && cnt > 0 && cnt < 1000) {
-              dump(arr, cnt * 0x98);
-            }
-          } else {
-            // maybe descriptor is our own layout; dump pointers at first 32 slots
-            for (int i = 0; i < 32; ++i) {
-              uint64_t ptr = 0;
-              if (address_space_.ReadU64(desc + i * 8, &ptr) && ptr > 0x100000000ULL) {
-                dump(ptr, 0x400);
-              }
-            }
-          }
-          fclose(fp);
-          __android_log_print(ANDROID_LOG_INFO, "NestVmDlDbg",
-                              "dumped sp=0x%llx desc=0x%llx ret=0x%llx",
-                              (unsigned long long)sp, (unsigned long long)desc,
-                              (unsigned long long)s60);
-        }
-      }
-    }
-#endif
     const uint64_t dlsym_ret = ResolveDlsym(cpu.ReadX(0), cpu.ReadX(1));
-#if defined(__ANDROID__)
-    {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmDlRet",
-                          "ret=0x%llx lr=0x%llx x16=0x%llx x19=0x%llx",
-                          (unsigned long long)dlsym_ret,
-                          (unsigned long long)cpu.ReadX(30),
-                          (unsigned long long)cpu.ReadX(16),
-                          (unsigned long long)cpu.ReadX(19));
-    }
-#endif
     return finish(set_result(dlsym_ret));
   }
   if (name == "dlclose") {
@@ -847,10 +753,6 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
       }
     }
     if (owner == nullptr) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmApi",
-                          "dladdr addr=0x%llx begin=0x%llx no_owner",
-                          (unsigned long long)address,
-                          (unsigned long long)begin);
       return finish(set_result(0));
     }
     auto existing = path_strings_.find(begin);
@@ -869,10 +771,6 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
         *error = "nativevm: dladdr output fault";
       return finish(false);
     }
-    __android_log_print(ANDROID_LOG_INFO, "NestVmApi",
-                        "dladdr addr=0x%llx begin=0x%llx ok",
-                        (unsigned long long)address,
-                        (unsigned long long)begin);
     return finish(set_result(1));
   }
 

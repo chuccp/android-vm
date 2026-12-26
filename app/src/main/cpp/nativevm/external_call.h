@@ -359,6 +359,21 @@ struct NativeRuntime::ExternalCallContext {
         std::chrono::duration_cast<std::chrono::system_clock::duration>(
             duration));
   }
+  std::chrono::system_clock::time_point read_relative_deadline(
+      uint64_t timespec_address) {
+    uint64_t seconds = 0;
+    uint64_t nanoseconds = 0;
+    if (!address_space_.ReadU64(timespec_address, &seconds) ||
+        !address_space_.ReadU64(timespec_address + 8, &nanoseconds)) {
+      return std::chrono::system_clock::time_point::max();
+    }
+    const auto duration =
+        std::chrono::seconds(static_cast<int64_t>(seconds)) +
+        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds));
+    return std::chrono::system_clock::now() +
+           std::chrono::duration_cast<std::chrono::system_clock::duration>(
+               duration);
+  }
   std::chrono::system_clock::time_point read_deadline_for_clock(
       uint64_t timespec_address, int clock_id) {
     if (clock_id == 0) return read_deadline(timespec_address);

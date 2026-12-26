@@ -1499,31 +1499,6 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
     }
     if (!clinit_ok) {
       // <clinit> 异常：包装留给调用方（docs 03 章 12），这里记录 erroneous 语义
-#if defined(__ANDROID__)
-      {
-        ObjHeader* pe = state != nullptr ? static_cast<ObjHeader*>(state->pending_exception) : nullptr;
-        std::string pdesc = "(null)";
-        if (pe != nullptr && pe->klass != nullptr) pdesc = pe->klass->descriptor;
-        __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
-                            "clinit invoke failed %s hasExc=%d exc=%s",
-                            klass->descriptor.c_str(),
-                            state != nullptr && state->HasPendingException() ? 1 : 0,
-                            pdesc.c_str());
-        if (state != nullptr) {
-          int nfr = 0;
-          for (auto it = state->frame_stack.rbegin();
-               it != state->frame_stack.rend() && nfr < 12; ++it, ++nfr) {
-            const Frame* ff = *it;
-            if (ff == nullptr || ff->method == nullptr) continue;
-            const VMethod* fm = ff->method;
-            __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
-                                "  frame[%d] %s.%s pc=%u", nfr,
-                                fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
-                                fm->name.c_str(), ff->dex_pc);
-          }
-        }
-      }
-#endif
       FinishClinit(klass, ClassStatus::kResolved);
       return false;
     }

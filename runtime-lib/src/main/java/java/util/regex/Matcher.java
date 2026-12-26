@@ -2,18 +2,114 @@ package java.util.regex;
 
 public final class Matcher {
     private Pattern pattern;
+    // RE2J matcher 延迟创建：宿主正则桥成功处理 matches/lookingAt/find/replace
+    // 时无需构造/编译 RE2J 状态机。
     private com.google.re2j.Matcher implementation;
     private CharSequence input;
     private int regionStart = 0;
     private int regionEnd = -1;  // <0 = input.length()
+    private int findFrom = -1;   // 下一次宿主 find() 的起点（绝对下标）
+    private boolean fallbackFind = false;
 
-    Matcher(
-            Pattern pattern,
-            com.google.re2j.Matcher implementation,
-            CharSequence input) {
+    // 最近一次 match/find 走宿主正则桥的结果缓存；nativeActive=false 时
+    // 所有查询继续委托 RE2J 实现。
+    private boolean nativeActive;
+    private boolean nativeMatched;
+    private int nativeMode = -1;
+    private int nativeGroupCount = -1;
+    private String[] nativeGroups;
+    private int[] nativeStarts;
+    private int[] nativeEnds;
+
+    Matcher(Pattern pattern, CharSequence input) {
         this.pattern = pattern;
-        this.implementation = implementation;
         this.input = input;
+    }
+
+    private com.google.re2j.Matcher impl() {
+        com.google.re2j.Matcher m = implementation;
+        if (m != null) return m;
+        CharSequence window;
+        if (input == null) {
+            window = "";
+        } else if (regionEnd >= 0) {
+            window = input.subSequence(regionStart, regionEnd);
+        } else {
+            window = input;
+        }
+        m = pattern.implementation().matcher(window);
+        implementation = m;
+        return m;
+    }
+
+    private void dropImplementation() {
+        implementation = null;
+    }
+
+    private void clearNative() {
+        nativeActive = false;
+        nativeMatched = false;
+        nativeMode = -1;
+        nativeGroupCount = -1;
+        nativeGroups = null;
+        nativeStarts = null;
+        nativeEnds = null;
+    }
+
+    private int inputLength() {
+        return input == null ? 0 : input.length();
+    }
+
+    /**
+     * 宿主桥匹配。返回是否匹配；nativeActive 表示桥调用成功（false 表示应回退
+     * RE2J，包括无宿主/宿主异常/非常规 bounds 设置）。
+     * mode=0/1 时 arg0/arg1 为 region；mode=2 时 arg0 为 find 起点，arg1 为上限。
+     */
+    private boolean nativeMatch(int mode, int arg0, int arg1) {
+        clearNative();
+        if (!anchoringBounds || transparentBounds) return false;
+        String text = input == null ? "" : input.toString();
+        Object[] result = VmRegex.match(
+            pattern.pattern(), pattern.vmFlags(), text, mode, arg0, arg1);
+        if (result == null || result.length < 4) return false;
+        String[] groups = (String[]) result[0];
+        int[] starts = (int[]) result[1];
+        int[] ends = (int[]) result[2];
+        int[] meta = (int[]) result[3];
+        if (meta == null || meta.length < 1) return false;
+        nativeActive = true;
+        nativeMatched = groups != null;
+        nativeMode = mode;
+        nativeGroupCount = meta[0];
+        nativeGroups = groups;
+        nativeStarts = starts;
+        nativeEnds = ends;
+        dropImplementation();
+        return nativeMatched;
+    }
+
+    /** 在使用 RE2J 的 group(name)/替换等 API 前，把最近一次宿主匹配状态回放到
+     *  RE2J，保持后续 find/group 语义连贯（低频路径，允许重新跑一次 RE2J）。 */
+    private void syncImplementation() {
+        if (!nativeActive) return;
+        int mode = nativeMode;
+        int matchStart = nativeStarts != null && nativeStarts.length > 0
+            ? nativeStarts[0] : -1;
+        clearNative();
+        if (mode == 0) {
+            impl().matches();
+        } else if (mode == 1) {
+            impl().lookingAt();
+        } else if (mode == 2) {
+            dropImplementation();
+            if (matchStart >= 0) {
+                com.google.re2j.Matcher m = impl();
+                while (m.find()) {
+                    int start = m.start() + regionStart;
+                    if (start >= matchStart) break;
+                }
+            }
+        }
     }
 
     public Pattern pattern() {
@@ -21,35 +117,102 @@ public final class Matcher {
     }
 
     public Matcher reset() {
+        clearNative();
+        dropImplementation();
+        findFrom = -1;
+        fallbackFind = false;
         regionStart = 0;
         regionEnd = -1;
-        implementation.reset(input == null ? "" : input);
         return this;
     }
 
     public Matcher reset(CharSequence input) {
+        clearNative();
+        dropImplementation();
+        findFrom = -1;
+        fallbackFind = false;
         this.input = input;
         regionStart = 0;
         regionEnd = -1;
-        implementation.reset(input == null ? "" : input);
         return this;
     }
 
     public boolean matches() {
-        return implementation.matches();
+        boolean matched = nativeMatch(0, regionStart, regionEnd());
+        if (nativeActive) return matched;
+        clearNative();
+        return impl().matches();
     }
 
     public boolean find() {
-        return implementation.find();
+        // 先前的 matches()/lookingAt() 走宿主桥时，回放到 RE2J 后沿用既有 find 语义。
+        if (nativeActive && nativeMode != 2) {
+            syncImplementation();
+            fallbackFind = true;
+            return impl().find();
+        }
+        if (!fallbackFind && regionStart == 0 && regionEnd() == inputLength() &&
+            anchoringBounds && !transparentBounds) {
+            int limit = inputLength();
+            int from = findFrom < 0 ? 0 : findFrom;
+            if (from > limit) {
+                // 保留上一次失败 find 的 groupCount 语义，但清掉 matched 状态。
+                if (nativeActive) {
+                    nativeMatched = false;
+                    nativeGroups = null;
+                    nativeStarts = null;
+                    nativeEnds = null;
+                }
+                return false;
+            }
+            boolean matched = nativeMatch(2, from, limit);
+            if (nativeActive) {
+                if (matched) {
+                    int s = nativeStarts[0];
+                    int e = nativeEnds[0];
+                    findFrom = (s >= 0 && e == s) ? e + 1 : e;
+                } else {
+                    findFrom = limit + 1;
+                }
+                return matched;
+            }
+        }
+        fallbackFind = true;
+        clearNative();
+        findFrom = -1;
+        return impl().find();
     }
 
     public boolean find(int start) {
+        if (regionStart == 0 && regionEnd() == inputLength() &&
+            anchoringBounds && !transparentBounds) {
+            int limit = inputLength();
+            if (start < 0 || start > limit) {
+                throw new IndexOutOfBoundsException("start=" + start + ", length=" + limit);
+            }
+            boolean matched = nativeMatch(2, start, limit);
+            if (nativeActive) {
+                if (matched) {
+                    int s = nativeStarts[0];
+                    int e = nativeEnds[0];
+                    findFrom = (s >= 0 && e == s) ? e + 1 : e;
+                } else {
+                    findFrom = limit + 1;
+                }
+                fallbackFind = false;
+                return matched;
+            }
+        }
         region(start, regionEnd());
-        return implementation.find();
+        fallbackFind = true;
+        return impl().find();
     }
 
     public boolean lookingAt() {
-        return implementation.lookingAt();
+        boolean matched = nativeMatch(1, regionStart, regionEnd());
+        if (nativeActive) return matched;
+        clearNative();
+        return impl().lookingAt();
     }
 
     public boolean hitEnd() {
@@ -57,51 +220,104 @@ public final class Matcher {
     }
 
     public int groupCount() {
-        return implementation.groupCount();
+        if (nativeActive && nativeGroupCount >= 0) return nativeGroupCount;
+        return impl().groupCount();
     }
 
     public String group() {
-        return implementation.group();
+        return group(0);
     }
 
     public String group(int group) {
-        return implementation.group(group);
+        if (nativeActive) {
+            if (!nativeMatched) throw new IllegalStateException("No match found");
+            if (group < 0 || group > nativeGroupCount) {
+                throw new IndexOutOfBoundsException("No group " + group);
+            }
+            return nativeGroups[group];
+        }
+        return impl().group(group);
     }
 
     public String group(String name) {
-        return implementation.group(name);
+        syncImplementation();
+        return impl().group(name);
     }
 
     public int start() {
-        return absolute(implementation.start());
+        return start(0);
     }
 
     public int start(int group) {
-        return absolute(implementation.start(group));
+        if (nativeActive) {
+            if (!nativeMatched) throw new IllegalStateException("No match found");
+            if (group < 0 || group > nativeGroupCount) {
+                throw new IndexOutOfBoundsException("No group " + group);
+            }
+            return nativeStarts[group];
+        }
+        return absolute(impl().start(group));
     }
 
     public int start(String name) {
-        return absolute(implementation.start(name));
+        syncImplementation();
+        return absolute(impl().start(name));
     }
 
     public int end() {
-        return absolute(implementation.end());
+        return end(0);
     }
 
     public int end(int group) {
-        return absolute(implementation.end(group));
+        if (nativeActive) {
+            if (!nativeMatched) throw new IllegalStateException("No match found");
+            if (group < 0 || group > nativeGroupCount) {
+                throw new IndexOutOfBoundsException("No group " + group);
+            }
+            return nativeEnds[group];
+        }
+        return absolute(impl().end(group));
     }
 
     public int end(String name) {
-        return absolute(implementation.end(name));
+        syncImplementation();
+        return absolute(impl().end(name));
     }
 
     public String replaceAll(String replacement) {
-        return implementation.replaceAll(replacement);
+        String text = input == null ? "" : input.toString();
+        String result = VmRegex.replace(
+            pattern.pattern(), pattern.vmFlags(), text, replacement, true);
+        if (result != null) {
+            clearNative();
+            dropImplementation();
+            findFrom = -1;
+            fallbackFind = false;
+            regionStart = 0;
+            regionEnd = -1;
+            return result;
+        }
+        clearNative();
+        dropImplementation();
+        return impl().replaceAll(replacement);
     }
 
     public String replaceFirst(String replacement) {
-        return implementation.replaceFirst(replacement);
+        String text = input == null ? "" : input.toString();
+        String result = VmRegex.replace(
+            pattern.pattern(), pattern.vmFlags(), text, replacement, false);
+        if (result != null) {
+            clearNative();
+            dropImplementation();
+            findFrom = -1;
+            fallbackFind = false;
+            regionStart = 0;
+            regionEnd = -1;
+            return result;
+        }
+        clearNative();
+        dropImplementation();
+        return impl().replaceFirst(replacement);
     }
 
     public static String quoteReplacement(String value) {
@@ -111,29 +327,33 @@ public final class Matcher {
     public Matcher appendReplacement(
             StringBuffer target,
             String replacement) {
-        implementation.appendReplacement(target, replacement);
+        syncImplementation();
+        impl().appendReplacement(target, replacement);
         return this;
     }
 
     public Matcher appendReplacement(
             StringBuilder target,
             String replacement) {
-        implementation.appendReplacement(target, replacement);
+        syncImplementation();
+        impl().appendReplacement(target, replacement);
         return this;
     }
 
     public StringBuffer appendTail(StringBuffer target) {
-        return implementation.appendTail(target);
+        syncImplementation();
+        return impl().appendTail(target);
     }
 
     public StringBuilder appendTail(StringBuilder target) {
-        return implementation.appendTail(target);
+        syncImplementation();
+        return impl().appendTail(target);
     }
 
     @Override
     public String toString() {
         return "java.util.regex.Matcher[pattern=" +
-            pattern.pattern() + " region=0," + input.length() + "]";
+            pattern.pattern() + " region=0," + inputLength() + "]";
     }
 
     // ---- overlay：region/usePattern/requireEnd/toMatchResult API 补全 ----
@@ -150,10 +370,13 @@ public final class Matcher {
      * 绝对下标（group 文本不受影响）。
      */
     public Matcher region(int start, int end) {
+        clearNative();
+        dropImplementation();
+        findFrom = -1;
+        fallbackFind = false;
         if (input == null) {
             regionStart = 0;
             regionEnd = 0;
-            implementation.reset("");
             return this;
         }
         if (start < 0 || start > input.length()) {
@@ -164,7 +387,6 @@ public final class Matcher {
         }
         regionStart = start;
         regionEnd = end;
-        implementation.reset(input.subSequence(start, end));
         return this;
     }
 
@@ -173,7 +395,7 @@ public final class Matcher {
     }
 
     public int regionEnd() {
-        return regionEnd < 0 ? (input == null ? 0 : input.length()) : regionEnd;
+        return regionEnd < 0 ? inputLength() : regionEnd;
     }
 
     private int absolute(int relative) {
@@ -194,16 +416,11 @@ public final class Matcher {
         if (newPattern == null) {
             throw new IllegalArgumentException("newPattern is null");
         }
+        clearNative();
+        dropImplementation();
+        findFrom = -1;
+        fallbackFind = false;
         this.pattern = newPattern;
-        CharSequence window;
-        if (input == null) {
-            window = "";
-        } else if (regionEnd >= 0) {
-            window = input.subSequence(regionStart, regionEnd);
-        } else {
-            window = input;
-        }
-        this.implementation = newPattern.implementation().matcher(window);
         return this;
     }
 

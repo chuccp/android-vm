@@ -119,6 +119,13 @@ class GuestAddressSpace {
 
   const std::vector<GuestMapping>& mappings() const { return mappings_; }
   const std::vector<GuestRange>& ranges() const { return ranges_; }
+  // 跨线程读取 /proc/self/maps 等材料化路径需要稳定快照：ranges_ 会随其他线程
+  // 加载 native 库 / mmap / munmap 重建，直接持引用遍历会踩到 vector 重分配后的
+  // 失效 std::string 导致长度垃圾和巨量分配崩溃。
+  std::vector<GuestRange> SnapshotRanges() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return ranges_;
+  }
   void ResetMutexesAfterForkChild() { ResetMutexAfterForkChild(mutex_); }
 
  private:

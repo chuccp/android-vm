@@ -250,7 +250,9 @@ class Heap {
 
   std::array<Region, kMaxRegions> regions_;
   // 1MB 桶直接映射到 Region，加速 IsHeapStart 的热路径（桶冲突时回退扫描）。
-  static constexpr size_t kRegionBucketBits = 8;
+  // 256 桶在 128 个 region 下几乎必然冲突：被覆盖的 region 每次地址判定都
+  // 退化为 O(regions) 线性扫描；放大到 16384 桶（128KB/堆）基本消除冲突。
+  static constexpr size_t kRegionBucketBits = 14;
   static constexpr size_t kRegionBucketCount = 1u << kRegionBucketBits;
   std::array<std::atomic<Region*>, kRegionBucketCount> region_buckets_{};
   void IndexRegionLocked(Region* region, uint8_t* base, size_t size);

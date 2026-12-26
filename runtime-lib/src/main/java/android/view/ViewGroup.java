@@ -1258,88 +1258,6 @@ public abstract class ViewGroup extends View implements ViewParent {
             final boolean disallowIntercept = (mGroupFlags & FLAG_DISALLOW_INTERCEPT) != 0;
             if (!disallowIntercept) {
                 intercepted = onInterceptTouchEvent(ev);
-                if (getClass().getName().contains("RootView")) {
-                    String extra = "";
-                    try {
-                        java.lang.reflect.Method im = getClass().getMethod("onInterceptTouchEvent", MotionEvent.class);
-                        extra += " decl=" + im.getDeclaringClass().getName();
-                    } catch (Throwable t) { extra += " mErr=" + t; }
-                    for (String fn : new String[]{"mIsAttachedToInstance", "mJSTouchDispatcher", "mReactInstanceManager", "mCommonDispatchTouchListener"}) {
-                        try {
-                            java.lang.reflect.Field f = null;
-                            for (Class<?> c = getClass(); c != null && f == null; c = c.getSuperclass()) {
-                                try { f = c.getDeclaredField(fn); } catch (NoSuchFieldException e) {}
-                            }
-                            if (f != null) {
-                                f.setAccessible(true);
-                                Object v = f.get(this);
-                                extra += " " + fn + "=" + (v == null ? "null" : (v instanceof Boolean ? v : v.getClass().getName()));
-                            } else extra += " " + fn + "=NOFIELD";
-                        } catch (Throwable t) { extra += " " + fn + "=ERR:" + t; }
-                    }
-                    try {
-                        Object rim = null;
-                        java.lang.reflect.Field frim = null;
-                        for (Class<?> c = getClass(); c != null && frim == null; c = c.getSuperclass()) {
-                            try { frim = c.getDeclaredField("mReactInstanceManager"); } catch (NoSuchFieldException e) {}
-                        }
-                        if (frim != null) { frim.setAccessible(true); rim = frim.get(this); }
-                        Object ctx = null;
-                        if (rim != null) {
-                            java.lang.reflect.Method gm = rim.getClass().getMethod("getCurrentReactContext");
-                            ctx = gm.invoke(rim);
-                        }
-                        extra += " curCtx=" + (ctx == null ? "null" : ctx.getClass().getName());
-                        Object uiType = null;
-                        try {
-                            java.lang.reflect.Method gumt = null;
-                            for (java.lang.reflect.Method mm : getClass().getMethods()) {
-                                if (mm.getName().equals("getUIManagerType")) { gumt = mm; break; }
-                            }
-                            if (gumt != null) uiType = gumt.invoke(this);
-                        } catch (Throwable tt) { extra += " uiTypeErr=" + tt; }
-                        extra += " uiType=" + uiType;
-                        if (ctx != null) {
-                            Class<?> uh = Class.forName("com.facebook.react.uimanager.UIManagerHelper");
-                            for (java.lang.reflect.Method mm : uh.getMethods()) {
-                                if (mm.getName().equals("getUIManager") && mm.getParameterCount() == 2) {
-                                    Object um = mm.invoke(null, ctx, uiType);
-                                    extra += " uiMgr=" + (um == null ? "null" : um.getClass().getName());
-                                    if (um != null) {
-                                        Object ed = null;
-                                        try { ed = um.getClass().getMethod("getEventDispatcher").invoke(um); } catch (Throwable tt) { extra += " edErr=" + tt; }
-                                        extra += " ed=" + (ed == null ? "null" : ed.getClass().getName());
-                                        if (ed != null) {
-                                            for (String fn : new String[]{"mHasDispatchScheduled", "mEventsToDispatchSize", "mIsPosted"}) {
-                                                try {
-                                                    java.lang.reflect.Field ff = ed.getClass().getDeclaredField(fn);
-                                                    ff.setAccessible(true);
-                                                    extra += " " + fn + "=" + ff.get(ed);
-                                                } catch (Throwable tt) { extra += " " + fn + "=NA"; }
-                                            }
-                                            try {
-                                                java.lang.reflect.Field fc = ed.getClass().getDeclaredField("mCurrentFrameCallback");
-                                                fc.setAccessible(true);
-                                                Object cb = fc.get(ed);
-                                                java.lang.reflect.Field fp = cb.getClass().getDeclaredField("mIsPosted");
-                                                fp.setAccessible(true);
-                                                extra += " cbPosted=" + fp.get(cb);
-                                            } catch (Throwable tt) { extra += " cbPosted=NA"; }
-                                            try {
-                                                java.lang.reflect.Field fs = ed.getClass().getDeclaredField("mEventStaging");
-                                                fs.setAccessible(true);
-                                                Object st = fs.get(ed);
-                                                extra += " staging=" + (((java.util.List<?>) st).size());
-                                            } catch (Throwable tt) { extra += " staging=NA"; }
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    } catch (Throwable tt) { extra += " ctxErr=" + tt; }
-                    android.util.Log.i("NestTouchTrace", "RootView.intercept " + getClass().getName() + " -> " + intercepted + extra);
-                }
                 ev.setAction(action); // restore action in case it was changed
             } else {
                 intercepted = false;
@@ -1369,18 +1287,20 @@ public abstract class ViewGroup extends View implements ViewParent {
                 if (newTouchTarget != null) {
                     continue; // 已有目标的 child 不重复抢
                 }
+                android.util.Log.i("NestVmTouchRoute", "down " + getClass().getName() + " xy=" + ev.getX() + "," + ev.getY() + " hit=" + child.getClass().getName() + " bounds=" + child.mLeft + "," + child.mTop + "," + child.mRight + "," + child.mBottom + " click=" + child.mClickable + " vis=" + child.mVisibility + " scroll=" + mScrollX + "," + mScrollY);
                 if (dispatchTransformedTouchEvent(ev, false, child)) {
-                    android.util.Log.i("NestTouchTrace", "Group.hit " + getClass().getName()
-                            + " -> " + child.getClass().getName());
+                    android.util.Log.i("NestVmTouchRoute", "handled by " + child.getClass().getName());
                     addTouchTarget(child, ALL_POINTER_ID_BITS);
                     alreadyDispatchedToNewTouchTarget = true;
                     handled = true;
                     break;
                 }
+                android.util.Log.i("NestVmTouchRoute", "not handled by " + child.getClass().getName());
             }
         }
 
         if (mFirstTouchTarget == null) {
+            if (actionMasked == MotionEvent.ACTION_DOWN) android.util.Log.i("NestVmTouchRoute", "down-self " + getClass().getName() + " intercepted=" + intercepted + " click=" + mClickable + " bounds=" + mLeft + "," + mTop + "," + mRight + "," + mBottom);
             // No touch targets so treat this as an ordinary view.
             handled = dispatchTransformedTouchEvent(ev, canceled, null) || handled;
         } else {

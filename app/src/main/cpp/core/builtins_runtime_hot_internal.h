@@ -24,6 +24,9 @@ inline void ThrowNpe(VMState& state, const char* msg) {
   state.ThrowNew("Ljava/lang/NullPointerException;", msg);
 }
 
+// 直接向 lib HashMap 实例插入键值（走同一 HashMap.put native 快路径）。
+bool HashMapPutRef(VMState& state, ObjHeader* map, ObjHeader* key, ObjHeader* value);
+
 // FindClass 每次要拿类表读锁并做哈希查找；缓存当前 ClassLinker 的 [B 类指针。
 inline VClass* CachedByteArrayClass(VMState& state) {
   static thread_local ClassLinker* cached_linker = nullptr;

@@ -170,6 +170,15 @@ VObject* AllocNotificationManager(VMState& state);
 // android.content.VmPrefsStore.{read,write}
 Value VmPrefsRead(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmPrefsWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmPrefsDecodeV2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmJsonScanClean(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmJsonScanString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmJsonScanTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmJsonUnescapeString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmRegexMatch(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmRegexReplace(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmPrefsDecodeV1(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmPrefsEncodeV2(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AudioManagerGetDevices(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value AudioDeviceGetType(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MediaCodecCreateByCodecName(VMState& state, VObject* self, const Value* args,
@@ -276,6 +285,8 @@ bool TakeGuestDrawRequest(VMState& state);
 bool GuestDrawRequestPending(VMState& state);
 bool DispatchWindowFocusChanged(VMState& state, VObject* view, bool focused);
 void ClearGuestLayoutRequested(VMState& state, VObject* v);
+bool IsGuestLayoutRequested(VMState& state, VObject* v);
+bool TakeGuestLayoutRequestedView(VMState& state, VObject* v);
 // =====================================================================
 // 会话级 framework 上下文（多 AppProcess 常驻：按 VMState 隔离，见
 // framework/intrinsics/framework_session.h）。以下标识符保留原名，宏展开到当前会话的字段，

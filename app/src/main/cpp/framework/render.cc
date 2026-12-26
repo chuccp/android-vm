@@ -51,6 +51,7 @@
 // 登记（viewId -> guest listener 注入面，framework/input/ui_bridge_input.h 契约）。
 namespace nestvm::runtime {
 void ClearGuestLayoutRequested(VMState& state, VObject* v);
+bool IsGuestLayoutRequested(VMState& state, VObject* v);
 // Drawable 资源侧表（framework/intrinsics/framework_resources_theme.cc）：每 VM 引导清表。
 void ResetGuestDrawableResources();
 Value ViewSetOnClickListener
@@ -197,7 +198,8 @@ Value ViewMeasure(VMState& state, VObject* self, const Value* args, size_t n, bo
   }
   const int32_t width_spec = args[0].i;
   const int32_t height_spec = args[1].i;
-  const bool force_layout = ViewI(self, "mLayoutRequested") != 0;
+  const bool force_layout =
+      ViewI(self, "mLayoutRequested") != 0 || IsGuestLayoutRequested(state, self);
   const bool spec_changed = width_spec != ViewI(self, "mOldWidthMeasureSpec") ||
                             height_spec != ViewI(self, "mOldHeightMeasureSpec");
   const bool spec_exactly = GetSpecMode(width_spec) == kExactly &&
@@ -5096,7 +5098,7 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
     const long long site_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - site_t0)
                                   .count();
-    if (site_ms >= 6) {
+    if (site_ms >= 6 && nestvm::runtime::PerfDiagnosticsEnabled()) {
       __android_log_print(ANDROID_LOG_INFO, "NestVmDrawSite", "%s %lldms w=%d h=%d origin=(%d,%d)",
                           site.view->klass != nullptr ? site.view->klass->descriptor.c_str() : "?",
                           site_ms, ViewI(site.view, "mRight") - ViewI(site.view, "mLeft"),
@@ -5147,7 +5149,7 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
   const long long cap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - cap_t0)
                                .count();
-  if (cap_ms >= 15) {
+  if (cap_ms >= 15 && nestvm::runtime::PerfDiagnosticsEnabled()) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmDraw",
                         "sites=%zu captured=%d capture=%lldms force=%d",
                         sites.size(), captured_count, cap_ms, (int)force_all);
@@ -5255,29 +5257,12 @@ bool PerformTraversals(VMState& state, VObject* content_view, int32_t width, int
     };
     long long mt = ms(trav_t0, trav_t1), lt = ms(trav_t1, trav_t2),
               dt = ms(do_layout ? trav_t2 : trav_d0, trav_t3);
-    if (mt + lt + dt >= 30) {
+    if (mt + lt + dt >= 30 && nestvm::runtime::PerfDiagnosticsEnabled()) {
       __android_log_print(ANDROID_LOG_INFO, "NestVmTrav",
                           "layout=%d measure=%lld layout=%lld draw=%lld ms",
                           (int)do_layout, mt, lt, dt);
     }
   }
-#if defined(__ANDROID__)
-  if (content_view != nullptr) {
-    static std::atomic<int> trav_diag_count{0};
-    if (trav_diag_count.fetch_add(1) < 40) {
-      VObject* ms = FindViewByClass(content_view, "MainSearchEntranceLayout", 0);
-      if (ms != nullptr) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmDiag",
-                            "trav layout=%d ms vis=%d b=%d,%d,%d,%d m=%dx%d lp=%d,%d req=%d",
-                            (int)do_layout, ViewI(ms, "mVisibility"),
-                            ViewI(ms, "mLeft"), ViewI(ms, "mTop"), ViewI(ms, "mRight"), ViewI(ms, "mBottom"),
-                            ViewI(ms, "mMeasuredWidth"), ViewI(ms, "mMeasuredHeight"),
-                            ReadChildLp(ms).width, ReadChildLp(ms).height,
-                            (int)state.guest.view.layout_requested_views.count(ms));
-      }
-    }
-  }
-#endif
   return true;
 }
 

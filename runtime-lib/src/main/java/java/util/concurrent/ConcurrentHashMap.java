@@ -171,25 +171,19 @@ public class ConcurrentHashMap<K, V>
 
     @Override
     public synchronized Set<K> keySet() {
-        HashSet<K> result = new HashSet<K>(map.size() * 2);
-        for (K key : map.keySet()) result.add(key);
-        return result;
+        // 与 Android ConcurrentHashMap 一致返回实时视图，避免每次请求复制+重哈希。
+        return map.keySet();
     }
 
     @Override
     public synchronized Collection<V> values() {
-        HashSet<V> result = new HashSet<V>(map.size() * 2);
-        for (V value : map.values()) result.add(value);
-        return result;
+        return map.values();
     }
 
     @Override
     public synchronized Set<Entry<K, V>> entrySet() {
-        HashSet<Entry<K, V>> result = new HashSet<Entry<K, V>>(map.size() * 2);
-        for (Entry<K, V> entry : map.entrySet()) {
-            result.add(new EntryImpl<K, V>(entry.getKey(), entry.getValue()));
-        }
-        return result;
+        // 实时视图：迭代不再对每个 Entry 计算 Cookie/K/V hashCode（Android 同语义）。
+        return map.entrySet();
     }
 
     public synchronized long mappingCount() {

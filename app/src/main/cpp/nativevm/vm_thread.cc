@@ -17,6 +17,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 // 必须声明在文件作用域：放进匿名命名空间会变成内部链接实体，链接不到
@@ -28,6 +29,18 @@ extern "C" __attribute__((weak)) void NestVmGuestThreadCarrierExit();
 
 namespace nestvm::nativevm {
 std::string NativeExternalTraceDump();
+namespace {
+std::atomic<uint64_t> g_native_cancel_epoch{1};
+}
+void BumpNativeCancellationEpoch() {
+  g_native_cancel_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+extern "C" uint64_t NestVmNativeCancelEpoch() {
+  return g_native_cancel_epoch.load(std::memory_order_acquire);
+}
+extern "C" void NestVmBumpNativeCancelEpoch() {
+  BumpNativeCancellationEpoch();
+}
 namespace {
 
 // guest 宿主线程必须能收到同步故障信号。std::thread 继承创建者的信号掩码，被屏蔽的
@@ -109,9 +122,9 @@ GuestThread::GuestThread(uint32_t tid, bool main, uint64_t stack_base,
 
 bool GuestThread::CancellationCheckThunk(void* ctx) {
   auto* self = static_cast<GuestThread*>(ctx);
-  GuestExecutionCancellationCheck external =
-      g_guest_execution_cancellation_check.load(std::memory_order_acquire);
-  return (external != nullptr && external()) || self->should_cancel_at_point();
+  // should_cancel_at_point 已包含 GuestExecutionCancellationRequested()
+  // 的全局判断，这里不再重复查一次（原实现每次回调做两次外部检查/TLS）。
+  return self->should_cancel_at_point();
 }
 
 GuestThread::~GuestThread() {
@@ -139,6 +152,7 @@ bool GuestExecutionCancellationRequested() {
 }
 
 void NotifyGuestExecutionCancellation() {
+  BumpNativeCancellationEpoch();
   std::vector<GuestThreadManager*> managers;
   {
     std::lock_guard<std::mutex> lock(g_managers_mutex);
@@ -427,6 +441,51 @@ GuestThreadManager::Run(GuestThread *thread, uint64_t pc,
   return result;
 }
 
+void GuestThreadManager::DumpRunningThreadsPcDiag() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shutting_down_) return;
+  for (const auto &entry : threads_) {
+    GuestThread *thread = entry.second.get();
+    if (thread == nullptr || !thread->started_ || thread->completed_ ||
+        thread->state() != GuestThreadState::kRunning) {
+      continue;
+    }
+    const A64ThreadContext &context = thread->context();
+    NESTVM_VERBOSE_LOGI(
+        "NestVmThreadPc",
+        "tid=%u host=%d name=%s pc=0x%llx lr=0x%llx sp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x8=0x%llx x29=0x%llx",
+        thread->tid(), thread->host_tid(), thread->name().c_str(),
+        static_cast<unsigned long long>(context.pc),
+        static_cast<unsigned long long>(context.x[30]),
+        static_cast<unsigned long long>(context.sp),
+        static_cast<unsigned long long>(context.x[0]),
+        static_cast<unsigned long long>(context.x[1]),
+        static_cast<unsigned long long>(context.x[2]),
+        static_cast<unsigned long long>(context.x[3]),
+        static_cast<unsigned long long>(context.x[8]),
+        static_cast<unsigned long long>(context.x[29]));
+  }
+}
+
+void GuestThreadManager::StartThreadPcDiagIfRequested() {
+#if defined(__ANDROID__)
+  static std::atomic<bool> started{false};
+  char value[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.nestvm.threadpc", value) <= 0 ||
+      value[0] != '1') {
+    return;
+  }
+  bool expected = false;
+  if (!started.compare_exchange_strong(expected, true)) return;
+  std::thread([this] {
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      DumpRunningThreadsPcDiag();
+    }
+  }).detach();
+#endif
+}
+
 bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
                                const std::vector<uint64_t> &arguments,
                                std::string *error) {
@@ -452,11 +511,13 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     }
     thread->started_ = true;
   }
+  StartThreadPcDiagIfRequested();
   thread->carrier_ = std::thread([this, thread, pc, arguments] {
     // guest 原生 pthread 默认继承创建者调度属性；VM 会把前台会话主线程提升到
     // nice -20，这里必须恢复默认 nice 0，否则后台原生线程会继承最高优先级
     // 反过来与 UI 主线程争抢单核 CPU。
     ::setpriority(PRIO_PROCESS, 0, 0);
+    thread->set_host_tid(static_cast<int>(::gettid()));
     // 每个 guest 宿主线程都要能跑故障处理器：解除继承来的崩溃信号屏蔽，并装好
     // 备用信号栈（SA_ONSTACK）。缺任何一项，guest 原生故障都会静默带走宿主进程。
     UnblockCrashSignalsForCarrier();
@@ -542,6 +603,7 @@ void GuestThreadManager::Shutdown() {
     futex_table_.Cancel(thread);
     thread->NotifyCancellation();
   }
+  if (!active.empty()) BumpNativeCancellationEpoch();
   if (!active.empty())
     NotifyCancellationWaiters();
   std::unique_lock<std::mutex> lock(mutex_);

@@ -190,14 +190,7 @@ public class Resources {
     }
 
     public int getColor(int id) {
-        try {
-            int r = VmResources.getColor(this, id);
-            android.util.Log.i("NestVmResDbg", "getColor(0x" + Integer.toHexString(id) + ")=" + Integer.toHexString(r) + " res=" + this);
-            return r;
-        } catch (Throwable t) {
-            android.util.Log.i("NestVmResDbg", "getColor FAIL 0x" + Integer.toHexString(id) + " res=" + this, t);
-            throw t;
-        }
+        return VmResources.getColor(this, id);
     }
 
     public int getInteger(int id) {

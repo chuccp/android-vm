@@ -303,6 +303,216 @@ Value BaoWriteBytes(VMState& state, VObject* self, const Value* args, size_t n, 
   return Value{};
 }
 
+// ---- java.io.ByteArrayInputStream 热路径 ----
+// 解析器（JSON/protobuf 等）逐字节读取时频繁调用 read()/read([BII)；原 Java
+// 实现每次经解释器多帧。字段 buf/pos/count 直接快路径，语义与源码一致。
+struct BaisShape {
+  VClass* klass = nullptr;
+  VField* buf = nullptr;
+  VField* pos = nullptr;
+  VField* count = nullptr;
+};
+
+const BaisShape* BaisShapeFor(VClass* klass) {
+  static thread_local BaisShape cache[4];
+  static size_t cursor = 0;
+  for (auto& entry : cache) {
+    if (entry.klass == klass) return &entry;
+  }
+  VField* buf = object_access::FindInstanceFieldLit(klass, "buf");
+  VField* pos = object_access::FindInstanceFieldLit(klass, "pos");
+  VField* count = object_access::FindInstanceFieldLit(klass, "count");
+  if (buf == nullptr || pos == nullptr || count == nullptr) return nullptr;
+  BaisShape& slot = cache[cursor++ % 4];
+  slot.klass = klass;
+  slot.buf = buf;
+  slot.pos = pos;
+  slot.count = count;
+  return &slot;
+}
+
+Value BaisRead(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state; (void)args; (void)n;
+  if (ok != nullptr) *ok = true;
+  if (self == nullptr) return Value{};
+  const BaisShape* shape = BaisShapeFor(self->klass);
+  if (shape == nullptr) { if (ok != nullptr) *ok = false; return Value{}; }
+  const int32_t pos = object_access::GetIField(self, shape->pos->offset);
+  const int32_t count = object_access::GetIField(self, shape->count->offset);
+  VArray* buf = reinterpret_cast<VArray*>(
+      object_access::GetRefField(self, shape->buf->offset));
+  Value r{};
+  if (pos < count && buf != nullptr && pos >= 0 && pos < buf->length) {
+    const uint8_t* data = buf->data();
+    r.i = static_cast<int32_t>(data[pos]) & 0xff;
+    object_access::SetIField(self, shape->pos->offset, pos + 1);
+  } else {
+    r.i = -1;
+  }
+  return r;
+}
+
+Value BaisReadBytes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  if (ok != nullptr) *ok = true;
+  if (self == nullptr) return Value{};
+  if (n < 3) { if (ok != nullptr) *ok = false; return Value{}; }
+  VArray* dst = reinterpret_cast<VArray*>(args[0].ref);
+  const int32_t off = args[1].i;
+  int32_t len = args[2].i;
+  if (dst == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "b == null");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  if (off < 0 || len < 0 || off > dst->length || len > dst->length - off) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;", "ByteArrayInputStream.read");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  const BaisShape* shape = BaisShapeFor(self->klass);
+  if (shape == nullptr) { if (ok != nullptr) *ok = false; return Value{}; }
+  int32_t pos = object_access::GetIField(self, shape->pos->offset);
+  const int32_t count = object_access::GetIField(self, shape->count->offset);
+  Value r{};
+  if (pos >= count) {
+    r.i = -1;
+    return r;
+  }
+  int32_t avail = count - pos;
+  if (len > avail) len = avail;
+  if (len <= 0) {
+    r.i = 0;
+    return r;
+  }
+  VArray* src = reinterpret_cast<VArray*>(
+      object_access::GetRefField(self, shape->buf->offset));
+  if (src == nullptr || pos < 0 || pos + len > src->length) {
+    state.ThrowNew("Ljava/lang/InternalError;", "ByteArrayInputStream buffer");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  std::memcpy(dst->data() + off, src->data() + pos, static_cast<size_t>(len));
+  object_access::SetIField(self, shape->pos->offset, pos + len);
+  r.i = len;
+  return r;
+}
+
+Value BaisAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state; (void)args; (void)n;
+  if (ok != nullptr) *ok = true;
+  if (self == nullptr) return Value{};
+  const BaisShape* shape = BaisShapeFor(self->klass);
+  if (shape == nullptr) { if (ok != nullptr) *ok = false; return Value{}; }
+  Value r{};
+  r.i = object_access::GetIField(self, shape->count->offset) -
+        object_access::GetIField(self, shape->pos->offset);
+  return r;
+}
+
+Value BaisSkip(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)state;
+  if (ok != nullptr) *ok = true;
+  if (self == nullptr || n < 1) return Value{};
+  const BaisShape* shape = BaisShapeFor(self->klass);
+  if (shape == nullptr) { if (ok != nullptr) *ok = false; return Value{}; }
+  int64_t k = static_cast<int64_t>(object_access::GetIField(self, shape->count->offset)) -
+              static_cast<int64_t>(object_access::GetIField(self, shape->pos->offset));
+  const int64_t req = args[0].l;
+  if (req < k) k = req < 0 ? 0 : req;
+  const int32_t pos = object_access::GetIField(self, shape->pos->offset);
+  object_access::SetIField(self, shape->pos->offset, static_cast<int32_t>(pos + k));
+  Value r{};
+  r.l = k;
+  return r;
+}
+
+// ---- java.io.FileReader 热路径 ----
+// FileReader 作为文本资源/配置读取入口，read([CII) 原实现先整文件缓存再逐字节
+// 转 char 的 Java 循环，解释执行下每字符多帧且字段频繁读写。这里按字段布局
+// 直接批量转换；首次调用仍复用原 load() 以保持 FileInputStream/异常语义一致。
+struct FileReaderShape {
+  VClass* klass = nullptr;
+  VField* bytes = nullptr;
+  VField* position = nullptr;
+};
+
+const FileReaderShape* FileReaderShapeFor(VClass* klass) {
+  static thread_local FileReaderShape cache[4];
+  static size_t cursor = 0;
+  for (auto& entry : cache) {
+    if (entry.klass == klass) return &entry;
+  }
+  VField* bytes = object_access::FindInstanceFieldLit(klass, "bytes");
+  VField* position = object_access::FindInstanceFieldLit(klass, "position");
+  if (bytes == nullptr || position == nullptr) return nullptr;
+  FileReaderShape& slot = cache[cursor++ % 4];
+  slot.klass = klass;
+  slot.bytes = bytes;
+  slot.position = position;
+  return &slot;
+}
+
+bool CallFileReaderLoad(VMState& state, VObject* self) {
+  for (VClass* k = self->klass; k != nullptr; k = k->super_class) {
+    for (VMethod& m : k->direct_methods) {
+      if (m.name == "load" && m.return_type == "V" && m.param_types.empty()) {
+        Value self_arg{};
+        self_arg.ref = reinterpret_cast<ObjHeader*>(self);
+        Value ignored{};
+        return InvokeMethod(state, &m, &self_arg, 1, &ignored);
+      }
+    }
+  }
+  state.ThrowNew("Ljava/lang/InternalError;", "FileReader.load missing");
+  return false;
+}
+
+Value FileReaderReadChars(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  if (ok != nullptr) *ok = true;
+  if (self == nullptr) return Value{};
+  const FileReaderShape* shape = FileReaderShapeFor(self->klass);
+  if (shape == nullptr) { if (ok != nullptr) *ok = false; return Value{}; }
+  if (object_access::GetRefField(self, shape->bytes->offset) == nullptr) {
+    if (!CallFileReaderLoad(state, self)) {
+      if (ok != nullptr) *ok = false;
+      return Value{};
+    }
+  }
+  VArray* target = n >= 1 ? reinterpret_cast<VArray*>(args[0].ref) : nullptr;
+  const int32_t offset = n >= 2 ? args[1].i : 0;
+  const int32_t length = n >= 3 ? args[2].i : 0;
+  if (target == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "target == null");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  if (offset < 0 || length < 0 || offset > target->length - length) {
+    state.ThrowNew("Ljava/lang/IndexOutOfBoundsException;", "FileReader.read");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  VArray* bytes = reinterpret_cast<VArray*>(
+      object_access::GetRefField(self, shape->bytes->offset));
+  const int32_t position = object_access::GetIField(self, shape->position->offset);
+  const int32_t total = bytes != nullptr ? bytes->length : 0;
+  if (position >= total) {
+    Value r{};
+    r.i = -1;
+    return r;
+  }
+  int32_t count = total - position;
+  if (count > length) count = length;
+  if (count > 0) {
+    const uint8_t* src = bytes->data() + position;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(target->data()) + offset;
+    for (int32_t i = 0; i < count; ++i) dst[i] = static_cast<uint16_t>(src[i]);
+    object_access::SetIField(self, shape->position->offset, position + count);
+  }
+  Value r{};
+  r.i = count;
+  return r;
+}
+
 }  // namespace
 
 bool BindRuntimeStreamIntrinsics(VClass* klass, const std::string& desc) {
@@ -310,9 +520,20 @@ bool BindRuntimeStreamIntrinsics(VClass* klass, const std::string& desc) {
     BindMethod(klass, "decodeUtf8", {}, "V", IsrDecodeUtf8);
     return true;
   }
+  if (desc == "Ljava/io/FileReader;") {
+    BindMethod(klass, "read", {"[C", "I", "I"}, "I", FileReaderReadChars);
+    return true;
+  }
   if (desc == "Ljava/io/ByteArrayOutputStream;") {
     BindMethod(klass, "write", {"I"}, "V", BaoWriteInt);
     BindMethod(klass, "write", {"[B", "I", "I"}, "V", BaoWriteBytes);
+    return true;
+  }
+  if (desc == "Ljava/io/ByteArrayInputStream;") {
+    BindMethod(klass, "read", {}, "I", BaisRead);
+    BindMethod(klass, "read", {"[B", "I", "I"}, "I", BaisReadBytes);
+    BindMethod(klass, "available", {}, "I", BaisAvailable);
+    BindMethod(klass, "skip", {"J"}, "J", BaisSkip);
     return true;
   }
   return false;

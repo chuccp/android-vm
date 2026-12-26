@@ -68,6 +68,7 @@ void DumpJavaStackForDiag(const char* tag);
 namespace {
 void DiagThrowableCtor(VObject* self, ObjHeader* msg_obj) {
 #if defined(__ANDROID__)
+  if (!::nestvm::runtime::VerboseDiagnosticsEnabled()) return;
   std::string message;
   if (msg_obj != nullptr && msg_obj->klass != nullptr) {
     VString* vs = reinterpret_cast<VString*>(msg_obj);

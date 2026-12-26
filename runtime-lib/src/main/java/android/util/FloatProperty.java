@@ -1,24 +1,21 @@
 package android.util;
 
 /**
- * Guest 侧 android.util.FloatProperty（AOSP 公开面补齐）。
+ * Guest 侧 android.util.FloatProperty（AOSP 公开面语义）。
  *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
+ * <p>子类只需实现 {@link #setValue(Object, float)} 与继承的
+ * {@link #get(Object)}；值对象 set 直接拆箱委托到 float 写法，避免反射。
  */
-public class FloatProperty<T> extends android.util.Property<T, java.lang.Float> {
+public abstract class FloatProperty<T> extends Property<T, Float> {
 
-    public FloatProperty(java.lang.String a0) {
-        super((Class<T>) null, a0);
+    public FloatProperty(String name) {
+        super(null, name);
     }
 
-    public void setValue(T a0, float a1) {
-    }
+    public abstract void setValue(T object, float value);
 
-    public void set(T a0, java.lang.Float a1) {
-    }
-
-    public java.lang.Float get(T a0) {
-        return null;
+    @Override
+    public final void set(T object, Float value) {
+        setValue(object, value == null ? 0f : value.floatValue());
     }
 }

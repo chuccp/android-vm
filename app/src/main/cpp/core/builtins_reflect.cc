@@ -274,6 +274,9 @@ VMethod *MirrorMethod(VObject *o) {
 VObject *MakeMethodMirror(VMState &state, VMethod *m) {
   return MakeMethodMirrorImpl(state, m);
 }
+VObject *MakeFieldMirrorForIntrinsic(VMState &state, VField *f) {
+  return MakeFieldMirror(state, f);
+}
 VField *MirrorField(VObject *o) {
   return reinterpret_cast<VField *>(
       static_cast<uintptr_t>(MirrorGet(o, kMirrorArt)));
@@ -1328,14 +1331,6 @@ Value ClsGetTypeParameters(VMState &state, VObject *self, const Value *args,
   if (ReadClassSignatureText(k, &sig))
     have_sig = ParseClassSignature(sig, &csig);
   size_t count = have_sig ? csig.formal_names.size() : 0u;
-  if (k != nullptr && k->descriptor.find("ApiResult;") != std::string::npos) {
-    std::string names;
-    for (auto &nm : csig.formal_names) names += nm + ",";
-    __android_log_print(ANDROID_LOG_INFO, "NestVmGenDbg",
-                        "ClsTypeParams %s sig=[%s] have=%d count=%zu names=%s",
-                        k->descriptor.c_str(), sig.c_str(), (int)have_sig, count,
-                        names.c_str());
-  }
   VArray *arr = state.linker->AllocArray(state.linker->FindArrayClass(tv_cls),
                                          static_cast<int32_t>(count));
   if (arr == nullptr) {
@@ -1749,13 +1744,6 @@ Value MethodGetTypeParameters(VMState &state, VObject *self,
                   ReadMethodSignatureText(m, &sig) &&
                   ParseMethodSignature(sig, &msig);
   size_t count = have_sig ? msig.formal_names.size() : 0u;
-  if (m != nullptr && m->declaring != nullptr &&
-      m->declaring->descriptor.find("ApiResult;") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmGenDbg",
-                        "MethodTypeParams %s.%s sig=[%s] have=%d count=%zu",
-                        m->declaring->descriptor.c_str(), m->name.c_str(),
-                        sig.c_str(), (int)have_sig, count);
-  }
   VArray *arr = state.linker->AllocArray(state.linker->FindArrayClass(tv_cls),
                                          static_cast<int32_t>(count));
   if (arr == nullptr) {

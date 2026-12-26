@@ -45,8 +45,24 @@ struct ExecutionContext {
   bool is_main_guest_context = false;
   // 诊断计数按线程归属（类加载耗时采样）。
   int find_class_depth = 0;
+  // guest Java 调用进入深度（顶层 0->1 才置 in_guest 标志）。放上下文里，
+  // 避免每次 InvokeMethodWithContext 都走动态 TLS resolver。
+  int guest_call_depth = 0;
+  int cancellation_delivered = 0;
+  // native 阻塞段栈（原 thread_local）：随执行上下文保存，热路径零 TLS。
+  struct NativeBlockEntry {
+    ExecutionContext* ec;
+    bool prev;
+  };
+  static constexpr int kMaxNativeBlockDepth = 64;
+  NativeBlockEntry native_block_stack[kMaxNativeBlockDepth] = {};
+  int native_block_depth = 0;
+  int native_block_overflow = 0;
   // 解释器执行深度：>0 表示本线程正在跑 Java 字节码（GC STW 需要它到安全点）。
   std::atomic<int> interpreter_depth{0};
+  // 本线程当前嵌套的解释器帧数（仅执行线程读写）。只有 0->1 / 1->0 才更新
+  // interpreter_depth 原子变量，避免每次 Java 方法调用都做两次原子 RMW。
+  int interpreter_nesting = 0;
   // 阻塞等待（sleep/wait/join/park）期间为 true，GC 视为已到安全点。
   std::atomic<bool> blocked_at_safepoint{false};
   // GC STW：本线程已停在安全点。

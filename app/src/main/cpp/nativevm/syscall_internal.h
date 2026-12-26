@@ -273,7 +273,8 @@ inline std::string GuestMappingLabel(const GuestRange &range) {
 inline std::string GuestMapsDocument(const GuestAddressSpace &space,
                                      bool smaps = false) {
   std::ostringstream output;
-  for (const GuestRange &range : space.ranges()) {
+  const std::vector<GuestRange> ranges = space.SnapshotRanges();
+  for (const GuestRange &range : ranges) {
     if (range.begin >= range.end) continue;
     char permissions[5] = {(range.protection & PROT_READ) != 0 ? 'r' : '-',
                            (range.protection & PROT_WRITE) != 0 ? 'w' : '-',

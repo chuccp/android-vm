@@ -650,23 +650,7 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
       loader = state.linker->loaders().default_app()->loader_object;
     }
   }
-  const bool dbgFor = (dot == "java.lang.String" || dot.find("BundleMetaInfo") != std::string::npos ||
-                       dot.find("BundleVersionInfo") != std::string::npos);
-  if (dbgFor) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmForDbg",
-                        "pre dot=%s desc=%s n=%zu loader=%p pending=%d caller_pending_before=1",
-                        dot.c_str(), desc.c_str(), n, (void*)loader,
-                        (int)state.HasPendingException());
-  }
   VClass *k = state.linker->FindClass(&state, loader, desc);
-  if (dbgFor) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmForDbg",
-                        "post dot=%s found=%d pending=%d", dot.c_str(), k ? 1 : 0,
-                        (int)state.HasPendingException());
-  }
-  if (dot.find("servertransaction") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmDiag", "forName %s -> %s pending=%d", dot.c_str(), k ? "ok" : "null", (int)state.HasPendingException());
-  }
   if (k == nullptr) {
     if (!state.HasPendingException()) {
       // 诊断面：查无类名/链上错误随消息带出（被包装异常时可见根因）

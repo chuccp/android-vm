@@ -21,4 +21,18 @@ public final class VmPrefsStore {
     public static void write(String name, String content) {
         throw new UnsupportedOperationException("VmPrefsStore.write: VM intrinsic");
     }
+
+    /** v2 线格式反转义（纯 native 单遍扫描，避免大字段逐字符解释执行）。 */
+    public static String decodeV2(String s) {
+        throw new UnsupportedOperationException("VmPrefsStore.decodeV2: VM intrinsic");
+    }
+
+    /** v2 线格式转义。 */
+    public static String encodeV2(String s) {
+        throw new UnsupportedOperationException("VmPrefsStore.encodeV2: VM intrinsic");
+    }
+
+    public static String decodeV1(String s) {
+        throw new UnsupportedOperationException("VmPrefsStore.decodeV1: VM intrinsic");
+    }
 }

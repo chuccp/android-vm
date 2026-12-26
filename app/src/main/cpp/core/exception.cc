@@ -169,14 +169,9 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
     key.append(std::to_string(top->dex_pc));
   }
   const auto& backtrace = state.last_throw_backtrace.get();
-  bool force_report = false;
-  for (size_t i = 0; i < backtrace.size() && i < 12; i++) {
-    if (backtrace[i].find("okhttp3") != std::string::npos) { force_report = true; break; }
-  }
   {
     std::lock_guard<std::mutex> lock(seen_mutex);
-    if (!force_report && !seen.insert(key).second) return;
-    if (force_report && seen.size() < kThrowProbeCap) seen.insert(key);
+    if (!seen.insert(key).second) return;
     // 上限只做内存兜底：真实 app 冷启动的 distinct 异常数远超几百条，
     // 过小的上限会让后段（弹框/引导等）异常被整体静默——命中上限必须留痕。
     if (seen.size() > kThrowProbeCap) {
@@ -305,7 +300,8 @@ void VMState::Throw(ObjHeader* exception) {
 
 void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
 #if defined(__ANDROID__)
-  if (descriptor.find("NoSuchMethodError") != std::string_view::npos) {
+  if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      descriptor.find("NoSuchMethodError") != std::string_view::npos) {
     void* pc = __builtin_return_address(0);
     Dl_info info{};
     size_t off = 0;
@@ -320,9 +316,10 @@ void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
 #endif
   CaptureThrowBacktrace(*this);
 #if defined(__ANDROID__)
-  if (descriptor.find("NullPointerException") != std::string_view::npos ||
+  if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      (descriptor.find("NullPointerException") != std::string_view::npos ||
       descriptor.find("ExceptionInInitializerError") != std::string_view::npos ||
-      descriptor.find("NoClassDefFoundError") != std::string_view::npos) {
+      descriptor.find("NoClassDefFoundError") != std::string_view::npos)) {
     static int coro_throw_n = 0;
     bool in_coro = false;
     for (const Frame* f : frame_stack) {

@@ -3147,22 +3147,11 @@ std::vector<FailedClinitEntry> g_failed_clinit;
 void NoteClinitFailure(VMState* state, VClass* klass) {
   if (klass == nullptr) return;
   const uint64_t generation = state != nullptr ? state->session_generation : 0;
-#if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmClinitPush",
-                      "note failure %s ptr=%p gen=%llu", klass->descriptor.c_str(),
-                      static_cast<void*>(klass), static_cast<unsigned long long>(generation));
-#endif
   std::lock_guard<std::mutex> lock(g_failed_clinit_mu);
   for (const auto& e : g_failed_clinit) {
     if (e.generation == generation && e.klass == klass) return;
   }
   g_failed_clinit.push_back({generation, klass});
-#if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmClinitPush",
-                      "push %s ptr=%p gen=%llu size=%zu", klass->descriptor.c_str(),
-                      static_cast<void*>(klass), static_cast<unsigned long long>(generation),
-                      g_failed_clinit.size());
-#endif
 }
 
 bool IsClinitFailed(const VMState* state, const VClass* klass) {
@@ -3171,23 +3160,9 @@ bool IsClinitFailed(const VMState* state, const VClass* klass) {
   std::lock_guard<std::mutex> lock(g_failed_clinit_mu);
   for (const auto& e : g_failed_clinit) {
     if (e.generation == generation && e.klass == klass) {
-#if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
-                          "failed-hit %s gen=%llu size=%zu entry_gen=%llu entry_ptr=%p",
-                          klass->descriptor.c_str(), static_cast<unsigned long long>(generation),
-                          g_failed_clinit.size(), static_cast<unsigned long long>(e.generation),
-                          static_cast<const void*>(e.klass));
-#endif
       return true;
     }
   }
-#if defined(__ANDROID__)
-  if (!g_failed_clinit.empty()) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
-                        "failed-miss %s gen=%llu size=%zu", klass->descriptor.c_str(),
-                        static_cast<unsigned long long>(generation), g_failed_clinit.size());
-  }
-#endif
   return false;
 }
 

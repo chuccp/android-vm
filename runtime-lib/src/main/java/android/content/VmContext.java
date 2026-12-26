@@ -161,6 +161,13 @@ public final class VmContext {
 
     public static native void requestLayout(View view);
 
+    /**
+     * 消费宿主侧挂起的 requestLayout 脏标记（沿 ViewParent 链登记），
+     * 供 View.measure 在 Java 侧 FORCE_LAYOUT 被陈旧标记吞掉时仍能进入
+     * onMeasure；查询后清除该视图的登记。
+     */
+    public static native boolean takeLayoutRequested(View view);
+
     public static native void invalidate(View view);
 
     /**

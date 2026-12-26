@@ -186,8 +186,8 @@ public interface WindowManager extends ViewManager {
             }
         }
 
-        public void copyFrom(LayoutParams o) {
-            if (o == null) return;
+        public int copyFrom(LayoutParams o) {
+            if (o == null) return 0;
             x = o.x; y = o.y; type = o.type; flags = o.flags; gravity = o.gravity;
             format = o.format; windowAnimations = o.windowAnimations; alpha = o.alpha;
             dimAmount = o.dimAmount; screenBrightness = o.screenBrightness;
@@ -202,6 +202,7 @@ public interface WindowManager extends ViewManager {
             token = o.token; packageName = o.packageName;
             screenOrientation = o.screenOrientation;
             systemUiVisibility = o.systemUiVisibility;
+            return 0;
         }
 
         public String debug(String prefix) {

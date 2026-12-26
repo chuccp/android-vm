@@ -255,6 +255,15 @@ void RequestGuestExecutionCancelForState(void* state);
 void SetCurrentVMStateForExecution(VMState* state);
 void ResetGuestExecutionCancel();
 bool GuestExecutionCancelled();
+// 取消 epoch 标记：core/nativevm 可能运行在不同静态库，借弱符号通知
+// nativevm 递增全局取消代次；nativevm 每个 A64Cpu 缓存已检查代次，
+// 未发生新的取消请求时热路径无需回调 CurrentVMState（零 TLS/零原子读）。
+extern "C" __attribute__((weak)) void NestVmBumpNativeCancelEpoch();
+inline void MarkGuestExecutionCancelPending() {
+  if (NestVmBumpNativeCancelEpoch != nullptr) {
+    NestVmBumpNativeCancelEpoch();
+  }
+}
 
 // JNI NewObject(String, ...) 承接面：ART 中 String.<init> 是真实构造器，JNI
 // 与解释器同语义；本 VM 的 String 为 VString 布局、<init> 是骨架，JNI 直调

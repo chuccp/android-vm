@@ -970,6 +970,34 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
         state_.guest.services.initial_application = application_;
         VField* app_f = FindInstanceField(activity_thread_->klass, "mInitialApplication");
         if (app_f != nullptr) SetRefField(activity_thread_, app_f->offset, application_);
+        // AOSP ActivityThread.mBoundApplication：绑定信息（LoadedApk/ApplicationInfo）。
+        // 加固壳（如 MyJni.run/cp/ip）通过 JNI 读 mBoundApplication 完成 Application
+        // 替换；缺字段会导致 NoSuchFieldError 使替换静默失败。
+        if (VField* bound_f = FindInstanceField(activity_thread_->klass, "mBoundApplication")) {
+          if (VClass* bind_cls = state_.linker->FindClass(
+                  "Landroid/app/ActivityThread$AppBindData;")) {
+            if (VObject* bind = state_.linker->AllocObject(bind_cls)) {
+              auto set_ref = [&](const char* name, ObjHeader* v) {
+                if (v == nullptr) return;
+                if (VField* f = FindInstanceField(bind_cls, name)) {
+                  SetRefField(bind, f->offset, v);
+                }
+              };
+              if (base_context_ != nullptr) {
+                if (VField* pkg_f = FindInstanceField(base_context_->klass, "mPackageInfo")) {
+                  set_ref("info", GetRefField(base_context_, pkg_f->offset));
+                }
+              }
+              set_ref("appInfo", nestvm::runtime::GetContextApplicationInfo());
+              if (VString* proc = AllocUtf8String(state_, config.package_name)) {
+                set_ref("processName", reinterpret_cast<ObjHeader*>(proc));
+              }
+              set_ref("instrumentation", reinterpret_cast<ObjHeader*>(instrumentation_));
+              SetRefField(activity_thread_, bound_f->offset,
+                          reinterpret_cast<ObjHeader*>(bind));
+            }
+          }
+        }
         // AOSP：ContextImpl.mOuterContext 指向 Application（setOuterContext 语义）
         if (base_context_ != nullptr) {
           if (VField* outer_f = FindInstanceField(base_context_->klass, "mOuterContext")) {
@@ -1445,6 +1473,11 @@ bool LifecycleDriver::ResumePendingActivities() {
           nestvm::runtime::NoteActivityFinished(finishing);
           CallVirtualOn(finishing, "performDestroy", {}, "V", nullptr, 0, nullptr);
           activity_stack_.erase(it);
+          // New top activity may have been launched synchronously during the old
+          // activity's lifecycle; even though the finished activity was not on
+          // top, the foreground Activity binding changed and needs a fresh
+          // first frame / content refresh.
+          transitioned = true;
           break;
         }
       }

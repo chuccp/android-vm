@@ -56,6 +56,9 @@ void SetGuestExecutionCancellationCheck(
     GuestExecutionCancellationCheck check);
 bool GuestExecutionCancellationRequested();
 void NotifyGuestExecutionCancellation();
+// 全局取消代次：全局会话取消或任一 GuestThread 本地取消位变化时递增。
+// A64Cpu 缓存已检查代次，避免每个指令/基本块都回调 CurrentVMState/TLS。
+void BumpNativeCancellationEpoch();
 
 inline constexpr size_t kGuestCpuSetSize = 128;
 
@@ -120,6 +123,8 @@ class GuestThread {
   uint64_t stack_base() const { return stack_base_; }
   uint64_t stack_size() const { return stack_size_; }
   uint32_t carrier_id() const { return carrier_id_; }
+  int host_tid() const { return host_tid_.load(std::memory_order_acquire); }
+  void set_host_tid(int tid) { host_tid_.store(tid, std::memory_order_release); }
   uint64_t java_thread_peer() const {
     return java_thread_peer_.load(std::memory_order_acquire);
   }
@@ -179,6 +184,7 @@ class GuestThread {
   uint64_t stack_base_ = 0;
   uint64_t stack_size_ = 0;
   uint32_t carrier_id_ = 0;
+  std::atomic<int> host_tid_{-1};
   GuestThreadAttributes attributes_;
   mutable std::mutex metadata_mutex_;
   std::string name_;
@@ -381,6 +387,8 @@ class GuestThreadManager {
   void StopAll() { Shutdown(); }
   void NotifyCancellationAll();
   void ResetMutexesAfterForkChild();
+  void DumpRunningThreadsPcDiag();
+  void StartThreadPcDiagIfRequested();
 
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,

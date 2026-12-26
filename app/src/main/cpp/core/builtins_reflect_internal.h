@@ -44,6 +44,7 @@ std::string MethodSigStr(const VMethod *method);
 bool BoxValue(VMState &state, char type, const Value &input,
               ObjHeader **output);
 VObject *MakeMethodMirror(VMState &state, VMethod *method);
+VObject *MakeFieldMirrorForIntrinsic(VMState &state, VField *field);
 bool LoadClassAnnotations(VObject *self, std::vector<DexAnnoItem> *annotations,
                           dex::DexFile **dex_out);
 

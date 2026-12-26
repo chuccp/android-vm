@@ -170,13 +170,6 @@ VMethod* VClass::FindInterfaceImpl(VMethod* interface_method) const {
 bool VClass::IsAssignableFrom(VClass* other) const {
   if (other == this) return true;
   if (other == nullptr) return false;
-  if (this->descriptor == "Ljava/lang/reflect/TypeVariable;" &&
-      other->descriptor.find("TypeVariable") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmTvDbg",
-                        "TypeVariable assign other=%s iface=%zu super=%s",
-                        other->descriptor.c_str(), other->interfaces.size(),
-                        other->super_class ? other->super_class->descriptor.c_str() : "null");
-  }
   if (IsInterface()) {
     // Iterative traversal with a visited set: interface graphs loaded from
     // shared/obfuscated dex can contain duplicate or cyclic links, and deep

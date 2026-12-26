@@ -1,5 +1,7 @@
 package android.content;
 
+import android.os.Handler;
+import android.os.Looper;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -34,19 +36,29 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         }
     }
 
+    /** 后台落盘队列：apply() 只入队并合并，由单个 daemon 线程顺序写盘。 */
+    private static final Object sQueueLock = new Object();
+    private static final Object sDiskLock = new Object();
+    private static final ArrayList<SharedPreferencesImpl> sPending =
+            new ArrayList<>();
+    private static boolean sWriterStarted = false;
+
     private final String mName;
     private final HashMap<String, Object> mMap = new HashMap<>();
+    /** 内存版本号；每次提交修改递增，用于跳过被更新版本覆盖的旧落盘。 */
+    private volatile long mVersion = 0;
+    private long mWrittenVersion = 0;
+    private boolean mInQueue = false;
     private final ArrayList<SharedPreferences$OnSharedPreferenceChangeListener> mListeners =
             new ArrayList<>();
-    /** apply 后置回调键队列（去重保序）。 */
-    private final ArrayList<String> mPendingNotify = new ArrayList<>();
+
 
     private SharedPreferencesImpl(String name) {
         mName = name;
         load();
     }
 
-    /** 从 <guestDataRoot>/shared_prefs/<name>.xml 装载（ASCII 线格式；容错）。 */
+    /** 从 <guestDataRoot>/shared_prefs/<name>.xml 装载（v2 紧凑线格式；容错）。 */
     private void load() {
         String raw;
         try {
@@ -54,60 +66,169 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         } catch (Throwable t) {
             return;
         }
-        if (raw == null || raw.isEmpty()) {
+        if (raw == null || raw.isEmpty()) return;
+        final boolean v2 = raw.startsWith("v2\n");
+        final int len = raw.length();
+        synchronized (this) {
+            int lineStart = raw.indexOf('\n');
+            lineStart = lineStart < 0 ? len : lineStart + 1;
+            while (lineStart < len) {
+                int nl = raw.indexOf('\n', lineStart);
+                int lineEnd = nl < 0 ? len : nl;
+                if (lineEnd > lineStart) {
+                    int t1 = raw.indexOf('\t', lineStart);
+                    if (t1 > lineStart && t1 < lineEnd) {
+                        int t2 = raw.indexOf('\t', t1 + 1);
+                        if (t2 > t1 && t2 < lineEnd) {
+                            String type = raw.substring(lineStart, t1);
+                            String key = v2 ? decodeV2(raw.substring(t1 + 1, t2))
+                                    : decodeV1(raw.substring(t1 + 1, t2));
+                            String val = raw.substring(t2 + 1, lineEnd);
+                            try {
+                                if ("s".equals(type)) {
+                                    mMap.put(key, v2 ? decodeV2(val) : decodeV1(val));
+                                } else if ("i".equals(type)) {
+                                    mMap.put(key, Integer.valueOf(val));
+                                } else if ("l".equals(type)) {
+                                    mMap.put(key, Long.valueOf(val));
+                                } else if ("f".equals(type)) {
+                                    mMap.put(key, Float.valueOf(val));
+                                } else if ("b".equals(type)) {
+                                    mMap.put(key, Boolean.valueOf("1".equals(val)));
+                                } else if ("S".equals(type)) {
+                                    Set<String> set = new HashSet<String>();
+                                    if (!val.isEmpty()) {
+                                        if (v2) {
+                                            int start = 0;
+                                            int vlen = val.length();
+                                            for (int pos = 0; pos <= vlen; ++pos) {
+                                                if (pos == vlen || val.charAt(pos) == ',') {
+                                                    if (pos > start) {
+                                                        set.add(decodeV2(val.substring(start, pos)));
+                                                    }
+                                                    start = pos + 1;
+                                                } else if (val.charAt(pos) == '\\') {
+                                                    ++pos;
+                                                }
+                                            }
+                                        } else {
+                                            int start = 0;
+                                            int vlen = val.length();
+                                            while (start <= vlen) {
+                                                int comma = val.indexOf(',', start);
+                                                int end = comma < 0 ? vlen : comma;
+                                                if (end > start) {
+                                                    set.add(decodeV1(val.substring(start, end)));
+                                                }
+                                                if (comma < 0) break;
+                                                start = comma + 1;
+                                            }
+                                        }
+                                    }
+                                    mMap.put(key, set);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+                if (nl < 0) break;
+                lineStart = nl + 1;
+            }
+        }
+    }
+
+    /** 后台顺序落盘：按版本号避免旧快照覆盖新提交。 */
+    private void writeSnapshot() {
+        long version;
+        HashMap<String, Object> snapshot;
+        synchronized (this) {
+            version = mVersion;
+            snapshot = new HashMap<String, Object>(mMap);
+        }
+        synchronized (sDiskLock) {
+            synchronized (this) {
+                if (version <= mWrittenVersion) return;
+            }
+            String content = serialize(snapshot);
             try {
+                VmPrefsStore.write(mName, content);
             } catch (Throwable ignored) {
             }
-            return;
+            synchronized (this) {
+                if (version > mWrittenVersion) mWrittenVersion = version;
+            }
         }
-        try {
-        } catch (Throwable ignored) {
+    }
+
+    /** apply() 入队：同一实例多次更新合并成一次最新快照写盘。 */
+    private void requestPersist() {
+        synchronized (sQueueLock) {
+            if (!mInQueue) {
+                mInQueue = true;
+                sPending.add(this);
+            }
+            if (!sWriterStarted) {
+                sWriterStarted = true;
+                Thread writer = new Thread(new PrefsWriter());
+                writer.setName("NestVmPrefsWriter");
+                writer.setDaemon(true);
+                writer.start();
+            }
+            sQueueLock.notifyAll();
         }
-        synchronized (this) {
-            String[] lines = raw.split("\n");
-            for (int i = 0; i < lines.length; i++) {
-                String line = lines[i];
-                if (line.isEmpty() || "v1".equals(line)) continue;
-                String[] f = line.split("\t", -1);
-                if (f.length < 3) continue;
-                try {
-                    String key = decode(f[1]);
-                    if ("s".equals(f[0])) {
-                        mMap.put(key, decode(f[2]));
-                    } else if ("i".equals(f[0])) {
-                        mMap.put(key, Integer.valueOf(f[2]));
-                    } else if ("l".equals(f[0])) {
-                        mMap.put(key, Long.valueOf(f[2]));
-                    } else if ("f".equals(f[0])) {
-                        mMap.put(key, Float.valueOf(f[2]));
-                    } else if ("b".equals(f[0])) {
-                        mMap.put(key, Boolean.valueOf("1".equals(f[2])));
-                    } else if ("S".equals(f[0])) {
-                        Set<String> set = new HashSet<String>();
-                        if (!f[2].isEmpty()) {
-                            String[] items = f[2].split(",");
-                            for (int j = 0; j < items.length; j++) set.add(decode(items[j]));
+    }
+
+    private static final class PrefsWriter implements Runnable {
+        @Override
+        public void run() {
+            ArrayList<SharedPreferencesImpl> batch = new ArrayList<>();
+            for (;;) {
+                batch.clear();
+                synchronized (sQueueLock) {
+                    while (sPending.isEmpty()) {
+                        try {
+                            // 无超时等待：apply() 在 sQueueLock 下 notifyAll，不会漏唤醒；
+                            // 避免超时轮询在 guest wait 语义下空转抢占 UI 单核。
+                            sQueueLock.wait();
+                        } catch (InterruptedException ignored) {
                         }
-                        mMap.put(key, set);
                     }
-                } catch (Throwable ignored) {
+                }
+                // 合并窗口：启动期 apply 往往成串到达；在锁外真正睡眠一小段，
+                // 让 notifyAll 无法立即打断，窗口内多次 apply 合并为一次最新快照。
+                try {
+                    Thread.sleep(120);
+                } catch (InterruptedException ignored) {
+                }
+                synchronized (sQueueLock) {
+                    // 一次取走当前所有脏实例，连续 apply 合并为每实例一次最新快照。
+                    for (int i = 0; i < sPending.size(); i++) {
+                        SharedPreferencesImpl target = sPending.get(i);
+                        target.mInQueue = false;
+                        batch.add(target);
+                    }
+                    sPending.clear();
+                }
+                for (int i = 0; i < batch.size(); i++) {
+                    try {
+                        batch.get(i).writeSnapshot();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
     }
 
-    /** 全量落盘（快照后序列化；失败静默——内存语义仍生效）。 */
-    private void persist() {
-        HashMap<String, Object> snapshot;
-        synchronized (this) {
-            snapshot = new HashMap<String, Object>(mMap);
-        }
-        StringBuilder sb = new StringBuilder("v1\n");
+    /** 序列化为 v2 紧凑线格式；仅转义分隔符/反斜杠，普通字符原样写入。 */
+    private static String serialize(HashMap<String, Object> snapshot) {
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("v2\n");
         for (Map.Entry<String, Object> e : snapshot.entrySet()) {
-            String key = encode(e.getKey());
+            String key = encodeV2(e.getKey());
             Object v = e.getValue();
             if (v instanceof String) {
-                sb.append("s\t").append(key).append('\t').append(encode((String) v));
+                sb.append("s\t").append(key).append('\t').append(encodeV2((String) v));
             } else if (v instanceof Integer) {
                 sb.append("i\t").append(key).append('\t').append(v);
             } else if (v instanceof Long) {
@@ -123,59 +244,32 @@ public final class SharedPreferencesImpl implements SharedPreferences {
                 for (Object item : (Set<?>) v) {
                     if (!first) sb.append(',');
                     first = false;
-                    sb.append(encode(String.valueOf(item)));
+                    sb.append(encodeV2(String.valueOf(item)));
                 }
             } else {
                 continue;
             }
             sb.append('\n');
         }
-        try {
-        } catch (Throwable ignored) {
-        }
-        try {
-            VmPrefsStore.write(mName, sb.toString());
-        } catch (Throwable ignored) {
-        }
+        return sb.toString();
+    }
+
+    /** v2 编码：委托 native 单遍扫描（避开解释执行大字段替换循环）。 */
+    private static String encodeV2(String s) {
+        if (s == null) return "";
+        return VmPrefsStore.encodeV2(s);
+    }
+
+    /** v2 解码：委托 native 单遍扫描。 */
+    private static String decodeV2(String s) {
+        return VmPrefsStore.decodeV2(s);
     }
 
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
-    /** 十六进制编码（ASCII 安全；不依赖 Base64 的内部 String(byte[],int,int,int)）。 */
-    private static String encode(String s) {
-        // Store UTF-16 code units as four hex digits. This keeps the on-disk
-        // line format ASCII without depending on the VM's optional Charset
-        // implementation (tvClaw initializes SharedPreferences from
-        // Application.onCreate, before any charset provider is needed).
-        StringBuilder sb = new StringBuilder(s.length() * 4);
-        for (int i = 0; i < s.length(); i++) {
-            int v = s.charAt(i);
-            sb.append(HEX[(v >>> 12) & 0x0f])
-                    .append(HEX[(v >>> 8) & 0x0f])
-                    .append(HEX[(v >>> 4) & 0x0f])
-                    .append(HEX[v & 0x0f]);
-        }
-        return sb.toString();
-    }
-
-    private static String decode(String s) {
-        int n = s.length() / 4;
-        char[] chars = new char[n];
-        for (int i = 0; i < n; i++) {
-            int base = i * 4;
-            chars[i] = (char) ((hexDigit(s.charAt(base)) << 12)
-                    | (hexDigit(s.charAt(base + 1)) << 8)
-                    | (hexDigit(s.charAt(base + 2)) << 4)
-                    | hexDigit(s.charAt(base + 3)));
-        }
-        return new String(chars);
-    }
-
-    private static int hexDigit(char c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return 0;
+    /** v1 十六进制编码（仅兼容读取旧文件）：native 单遍解码。 */
+    private static String decodeV1(String s) {
+        return VmPrefsStore.decodeV1(s);
     }
 
     @Override
@@ -206,11 +300,7 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public int getInt(String key, int defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            int r = (v == null) ? defValue : ((Integer) v).intValue();
-            if ("current_theme".equals(key)) {
-                android.util.Log.d("NestVmPrefDbg", "getInt current_theme=" + r + " def=" + defValue + " name=" + mName);
-            }
-            return r;
+            return (v == null) ? defValue : ((Integer) v).intValue();
         }
     }
 
@@ -241,12 +331,7 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     @Override
     public boolean contains(String key) {
         synchronized (this) {
-            boolean r = mMap.containsKey(key);
-            try {
-                // TEMP DIAG: 隐私态探测键名/结果（CloudIDRequestProxy h() 链；事后移除）
-            } catch (Throwable ignored) {
-            }
-            return r;
+            return mMap.containsKey(key);
         }
     }
 
@@ -273,50 +358,56 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         }
     }
 
-    /** listener 通知（变更键序；回调面异常不扩散——骨架原则可执行不崩）。 */
-    private void notifyListeners(ArrayList<String> keys) {
+    /**
+     * listener 通知（AOSP 语义：主线程同步回调，其它线程 post 到主线程）。
+     * 后台线程同步回调应用 listener 容易触发「保存 prefs -> listener 回写 prefs」的
+     * 紧递归/风暴，且违背 Android 回调线程约定。
+     */
+    private void notifyListeners(final ArrayList<String> keys) {
         if (keys.isEmpty()) return;
-        ArrayList<SharedPreferences$OnSharedPreferenceChangeListener> ls;
+        final ArrayList<SharedPreferences$OnSharedPreferenceChangeListener> ls;
         synchronized (this) {
+            if (mListeners.isEmpty()) return;
             ls = new ArrayList<>(mListeners);
         }
-        for (int i = 0; i < keys.size(); i++) {
-            String key = keys.get(i);
-            for (int j = 0; j < ls.size(); j++) {
-                try {
-                    ls.get(j).onSharedPreferenceChanged(this, key);
-                } catch (RuntimeException ignored) {
-                    // 回调异常不阻断后续通知（考试链优先连续性）
+        Runnable deliver = new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < keys.size(); i++) {
+                    String key = keys.get(i);
+                    for (int j = 0; j < ls.size(); j++) {
+                        try {
+                            ls.get(j).onSharedPreferenceChanged(SharedPreferencesImpl.this, key);
+                        } catch (RuntimeException ignored) {
+                            // 回调异常不扩散（骨架原则可执行不崩）
+                        }
+                    }
                 }
             }
+        };
+        try {
+            Looper main = Looper.getMainLooper();
+            if (main == null || Looper.myLooper() == main) {
+                deliver.run();
+            } else {
+                new Handler(main).post(deliver);
+            }
+        } catch (Throwable ignored) {
+            // 主线程 Looper 尚未就绪时退化为同步投递，避免丢失通知。
+            deliver.run();
         }
-    }
-
-    /** apply 后置回调落点（下次 commit/apply 前）。 */
-    private void flushPendingNotifications() {
-        ArrayList<String> keys;
-        synchronized (this) {
-            if (mPendingNotify.isEmpty()) return;
-            keys = new ArrayList<>(mPendingNotify);
-            mPendingNotify.clear();
-        }
-        notifyListeners(keys);
     }
 
     /** 编辑器（AOSP EditorImpl.mModified 同语义）。 */
     private final class EditorImpl implements SharedPreferences$Editor {
         private final HashMap<String, Object> mModified = new HashMap<>();
-        private final ArrayList<String> mOrder = new ArrayList<>();
         private boolean mClear = false;
 
         private SharedPreferences$Editor record(String key, Object value) {
-            synchronized (SharedPreferencesImpl.this) {
-                mModified.put(key, value);  // null = remove（AOSP 语义）
-                if (!mOrder.contains(key)) {
-                    mOrder.add(key);
-                }
-                return this;
-            }
+            // Editor 非线程安全（AOSP 语义）：单次 edit() 生命周期内只在调用线程使用。
+            // 不再维护 mOrder + ArrayList.contains：大批量 put 时那是 O(n^2)。
+            mModified.put(key, value);  // null = remove（AOSP 语义）
+            return this;
         }
 
         @Override
@@ -356,70 +447,67 @@ public final class SharedPreferencesImpl implements SharedPreferences {
 
         @Override
         public SharedPreferences$Editor clear() {
-            synchronized (SharedPreferencesImpl.this) {
-                mClear = true;
-                return this;
-            }
+            mClear = true;
+            return this;
         }
 
         /** 待提交 -> 内存 Map；返回受影响键（去重保序，通知序）。 */
         private ArrayList<String> commitToMemory() {
             ArrayList<String> changed = new ArrayList<>();
+            HashSet<String> seen = new HashSet<>();
             synchronized (SharedPreferencesImpl.this) {
+                final boolean modified = mClear || !mModified.isEmpty();
                 if (mClear) {
                     for (String k : mMap.keySet()) {
-                        if (!changed.contains(k)) {
+                        if (seen.add(k)) {
                             changed.add(k);
                         }
                     }
                     mMap.clear();
                     mClear = false;
                 }
-                for (int i = 0; i < mOrder.size(); i++) {
-                    String k = mOrder.get(i);
-                    Object v = mModified.get(k);
+                for (Map.Entry<String, Object> e : mModified.entrySet()) {
+                    String k = e.getKey();
+                    Object v = e.getValue();
                     if (v == null) {
                         if (mMap.containsKey(k)) {
                             mMap.remove(k);
-                            if (!changed.contains(k)) {
+                            if (seen.add(k)) {
                                 changed.add(k);
                             }
                         }
                     } else {
                         mMap.put(k, v);
-                        if (!changed.contains(k)) {
+                        if (seen.add(k)) {
                             changed.add(k);
                         }
                     }
                 }
                 mModified.clear();
-                mOrder.clear();
+                if (modified) {
+                    mVersion++;
+                }
             }
             return changed;
         }
 
         @Override
         public boolean commit() {
-            flushPendingNotifications();  // 先落之前 apply 的后置回调
             ArrayList<String> changed = commitToMemory();
-            persist();
-            notifyListeners(changed);
+            if (!changed.isEmpty()) {
+                writeSnapshot();
+                notifyListeners(changed);
+            }
             return true;
         }
 
         @Override
         public void apply() {
-            flushPendingNotifications();
+            if (!mClear && mModified.isEmpty()) return;
             ArrayList<String> changed = commitToMemory();
-            persist();
             if (!changed.isEmpty()) {
-                synchronized (SharedPreferencesImpl.this) {
-                    for (String k : changed) {
-                        if (!mPendingNotify.contains(k)) {
-                            mPendingNotify.add(k);
-                        }
-                    }
-                }
+                requestPersist();
+                notifyListeners(changed);
             }
         }
     }

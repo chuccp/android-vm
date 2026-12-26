@@ -54,6 +54,8 @@
 
 namespace nestvm::runtime {
 extern "C" void NestVmGuestNativeBlockBegin();
+void NestVmGuestNativeBlockBeginFor(ExecutionContext* ec);
+void NestVmGuestNativeBlockEndFor(ExecutionContext* ec);
 extern "C" void NestVmGuestNativeBlockEnd();
 extern "C" void NestVmGuestSafepointPollIfNeeded();
 namespace {
@@ -62,8 +64,11 @@ namespace {
 // 原生库初始化等）把 STW 拖满 5s 兜底后并发 GC 踩堆。若 native 回调重入
 // guest Java，ExecuteFrameWithSlots 会临时清除该标志并恢复。
 struct GuestNativeBlockScope {
-  GuestNativeBlockScope() { NestVmGuestNativeBlockBegin(); }
-  ~GuestNativeBlockScope() { NestVmGuestNativeBlockEnd(); }
+  ExecutionContext* ec;
+  explicit GuestNativeBlockScope(ExecutionContext* context) : ec(context) {
+    NestVmGuestNativeBlockBeginFor(ec);
+  }
+  ~GuestNativeBlockScope() { NestVmGuestNativeBlockEndFor(ec); }
 };
 }  // namespace
 
@@ -533,7 +538,7 @@ void StoreSlotVolatile(void* p, uint64_t v) {
 
 // ---- 类初始化（<clinit> 失败包装 ExceptionInInitializerError）----
 
-bool EnsureClassInitialized(VMState& state, VClass* klass) {
+__attribute__((noinline)) bool EnsureClassInitialized(VMState& state, VClass* klass) {
   if (klass == nullptr) {
     ThrowUnsupportedOperationException(state, "null class");
     return false;
@@ -545,12 +550,6 @@ bool EnsureClassInitialized(VMState& state, VClass* klass) {
   // 重跑——每次重跑把该类的静态字面量解密清单原地重走一遍（"循环不推进"
   // 周期打转的机制来源）。
   if (IsClinitFailed(&state, klass)) {
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmClinitDiag",
-                        "erroneous short-circuit %s ptr=%p status=%d",
-                        klass->descriptor.c_str(), static_cast<void*>(klass),
-                        static_cast<int>(klass->status));
-#endif
     state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
                    klass->descriptor + " (erroneous: <clinit> previously failed)");
     return false;
@@ -920,7 +919,8 @@ bool CharsetObjectName(VMState& state, VObject* charset, std::string* name_out) 
   return true;
 }
 
-bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const CallSite& cs) {
+bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const CallSite& cs,
+                     ObjHeader*& pending_exception) {
   // 丢 this：参数自 word 1 起（对照 DoCallCommon string_init 重写 + vregC 修正）
   std::u16string chars;
   const std::vector<std::string>& pt = resolved->param_types;
@@ -1056,7 +1056,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
     std::string name;
     if (!CharsetObjectName(state, charset, &name) || !DecodeByCharsetName(bytes, name, &chars)) {
       // 未知字符集：保守回落 UTF-8（JSON 响应实际字符集恒 UTF-8）
-      if (state.HasPendingException()) state.ClearException();
+      if (pending_exception != nullptr) pending_exception = nullptr;
       chars.clear();
       Utf8ToChars(bytes, &chars);
     }
@@ -1198,7 +1198,7 @@ struct MethodProfileGuard {
 
 bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
             VMethod* resolved, InvokeKind kind, const CallSite& cs,
-            Value* result) {
+            Value* result, ObjHeader*& pending_exception) {
   // String.<init> -> StringFactory 重写（跳过真实构造）
   VClass* string_class =
       state.linker != nullptr ? state.linker->StringClass() : nullptr;
@@ -1209,7 +1209,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
         resolved->declaring->descriptor == "Ljava/lang/String;")) &&
       resolved->name == "<init>";
   if (string_init) {
-    if (!DoStringFactory(state, frame, resolved, cs)) return false;
+    if (!DoStringFactory(state, frame, resolved, cs, pending_exception)) return false;
     result->l = 0;
     return true;
   }
@@ -1273,8 +1273,10 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
             static_cast<unsigned long long>(recv_bits), where.c_str(),
             frame.dex_pc, MethodSigStr(resolved).c_str());
         off = std::min(off, static_cast<int>(sizeof(buf)));
-        for (auto it = state.frame_stack.rbegin();
-             it != state.frame_stack.rend() && off + 64 < (int)sizeof(buf); ++it) {
+        std::vector<Frame*>& fstack = context != nullptr ? context->frame_stack
+                                                         : state.frame_stack.Fallback();
+        for (auto it = fstack.rbegin();
+             it != fstack.rend() && off + 64 < (int)sizeof(buf); ++it) {
           Frame* f = *it;
           if (f == nullptr || f->method == nullptr) continue;
           const std::string& d = f->method->declaring != nullptr
@@ -1463,8 +1465,6 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
     state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodSigStr(resolved));
     return false;
   }
-  MethodProfileGuard profile_guard(target);
-
   // 参数铺陈（对照 DoCallCommon：receiver 首参槽、J/D 占两连续 vreg）。
   // 8 槽内栈缓冲（调用面绝大多数 ≤8 参）——避免每次方法调用一次 std::vector
   // 堆分配（ART 用连续托管栈，这里做最小对齐）。
@@ -1753,7 +1753,7 @@ bool VarHandleShapeMatchesField(std::string_view desc, char field_kind) {
 }
 
 // 返回：0=不适用（回落 guard 路径），1=已执行，-1=已抛异常。
-int TryVarHandleInstanceFieldFast(VMState& state, Frame& frame, const CallSite& cs,
+__attribute__((noinline)) int TryVarHandleInstanceFieldFast(VMState& state, Frame& frame, const CallSite& cs,
                                   uint16_t proto_idx, const std::string& name,
                                   ObjHeader* handle, Value* result) {
   const int mode = VarHandleAccessModeFromName(name);
@@ -2622,30 +2622,32 @@ bool InvokeMethod(VMState& state, VMethod* method, const Value* args,
 bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                              VMethod* method, const Value* args,
                              size_t arg_count, Value* result) {
-  // 热路径：进入时一次性解析线程局部热结构，本次调用内所有字段直接按偏移读，
-  // 不再每次访问都过动态 TLS resolver。
-  GuestHotTls& hot = g_guest_hot_tls;
-  // 任何 OS 线程进入 Java 代码前必须有 guest 线程上下文：原生 pthread 回调
-  // JNI 时若缺失，会出现 monitor owner 为 null / GC 安全点与栈根漏登记 /
-  // 多线程共用 fallback frame_stack。宿主桥接线程的 TLS 可能残留上一会话
-  // 的 context/ctx（state 不匹配），此时也必须重新按需挂接。
-  if (__builtin_expect(!GuestThreadContextMatchesCtx(&state, hot.exec_ctx, hot.current_ctx), 0)) {
-    NESTVM_VERBOSE_LOGI("NestVmAttachDbg", "Ensure from invoke method=%s cur=%p ctx=%p state=%p tid=%d",
-                       method ? method->name.c_str() : "(null)",
-                       CurrentGuestThreadHandle(), hot.exec_ctx, &state,
-                       (int)syscall(SYS_gettid));
-    EnsureGuestThreadForJava(&state);
+  // 热路径：嵌套调用直接复用调用方传入的 ExecutionContext，所有状态直接从
+  // 上下文读取，不再每次 Java 调用都做一次动态 TLS resolver + 匹配校验。
+  // 只有 context 缺失/会话代次不匹配（JNI 懒挂接等冷路径）才读 TLS 并 ensure。
+  bool context_valid = context != nullptr && context->state == &state &&
+                       context->session_generation == state.session_generation;
+  if (__builtin_expect(!context_valid, 0)) {
+    GuestHotTls& hot = g_guest_hot_tls;
+    if (!GuestThreadContextMatchesCtx(&state, hot.exec_ctx, hot.current_ctx)) {
+      NESTVM_VERBOSE_LOGI("NestVmAttachDbg", "Ensure from invoke method=%s cur=%p ctx=%p state=%p tid=%d",
+                         method ? method->name.c_str() : "(null)",
+                         CurrentGuestThreadHandle(), hot.exec_ctx, &state,
+                         (int)syscall(SYS_gettid));
+      EnsureGuestThreadForJava(&state);
+    }
+    context = g_guest_hot_tls.exec_ctx;
+    if (context == nullptr) context = hot.exec_ctx;
   }
-  context = hot.exec_ctx;
   // 记录本线程当前处于 guest Java 调用栈内（顶层 0->1 才写原子标志）。
-  int* t_guest_call_depth = &hot.guest_call_depth;
+  int* t_guest_call_depth = context != nullptr ? &context->guest_call_depth : nullptr;
   struct GuestCallPresence {
     int* depth;
     explicit GuestCallPresence(int* d) : depth(d) {
-      if ((*depth)++ == 0) GuestThreadSetInGuest(true);
+      if (depth != nullptr && (*depth)++ == 0) GuestThreadSetInGuest(true);
     }
     ~GuestCallPresence() {
-      if (--(*depth) == 0) GuestThreadSetInGuest(false);
+      if (depth != nullptr && --(*depth) == 0) GuestThreadSetInGuest(false);
     }
   } guest_call_presence(t_guest_call_depth);
 #if defined(__ANDROID__)
@@ -2653,6 +2655,84 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     char v[PROP_VALUE_MAX] = {0};
     return __system_property_get("debug.nestvm.rpctrace", v) > 0 && v[0] == '1';
   }();
+  static const bool mtrace = [] {
+    char v[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.mtrace", v) > 0 && v[0] == '1';
+  }();
+  if (__builtin_expect(mtrace, 0) && method != nullptr && method->declaring != nullptr) {
+    char pat[PROP_VALUE_MAX] = {0};
+    __system_property_get("debug.nestvm.mtrace.pat", pat);
+    const std::string sig = MethodSigStr(method);
+    bool hit = pat[0] == 0;
+    if (!hit) {
+      std::string pats(pat);
+      size_t p0 = 0;
+      while (p0 <= pats.size()) {
+        size_t p1 = pats.find('|', p0);
+        std::string part = pats.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0);
+        if (!part.empty() && sig.find(part) != std::string::npos) { hit = true; break; }
+        if (p1 == std::string::npos) break;
+        p0 = p1 + 1;
+      }
+    }
+    if (hit) {
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmMT", "%s", sig.c_str());
+      static const bool mtrace_args = [] {
+        char v[PROP_VALUE_MAX] = {0};
+        return __system_property_get("debug.nestvm.mtrace.args", v) > 0 && v[0] == '1';
+      }();
+      if (mtrace_args) {
+        std::string av = "  args=";
+        const size_t limit = arg_count < 8 ? static_cast<size_t>(arg_count) : 8;
+        for (size_t ai = 0; ai < limit; ai++) {
+          if (ai != 0) av += ",";
+          if (!method->IsStatic() && ai == 0) {
+            av += "this";
+            continue;
+          }
+          const size_t pi = method->IsStatic() ? ai : ai - 1;
+          if (pi >= method->param_types.size()) {
+            av += "?";
+            continue;
+          }
+          const std::string& pt = method->param_types[pi];
+          const char c = pt.empty() ? '\0' : pt[0];
+          char buf[192];
+          if (c == 'Z' || c == 'I' || c == 'S' || c == 'B' || c == 'C') {
+            std::snprintf(buf, sizeof(buf), "%d", args[ai].i);
+          } else if (c == 'J') {
+            std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(args[ai].l));
+          } else if (c == 'F') {
+            std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(args[ai].f));
+          } else if (c == 'D') {
+            std::snprintf(buf, sizeof(buf), "%g", args[ai].d);
+          } else {
+            ObjHeader* o = args[ai].ref;
+            if (o == nullptr) {
+              std::snprintf(buf, sizeof(buf), "null");
+            } else {
+              const char* kd = (o->klass != nullptr) ? o->klass->descriptor.c_str() : "?";
+              if (pt == "Ljava/lang/String;") {
+                std::snprintf(buf, sizeof(buf), "String(%s)", GuestStringUtf8(o).c_str());
+              } else if (pt == "Ljava/lang/Boolean;") {
+                int v = -1;
+                if (o->klass != nullptr) {
+                  VField* f = object_access::FindInstanceField(o->klass, "value");
+                  if (f != nullptr)
+                    v = object_access::GetIField(reinterpret_cast<VObject*>(o), f->offset) & 0xff;
+                }
+                std::snprintf(buf, sizeof(buf), "Boolean(%d)", v);
+              } else {
+                std::snprintf(buf, sizeof(buf), "%p(%s)", static_cast<void*>(o), kd);
+              }
+            }
+          }
+          av += buf;
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmMT", "%s", av.c_str());
+      }
+    }
+  }
   if (__builtin_expect(rpctrace, 0) &&
       method != nullptr && method->declaring != nullptr) {
     const std::string& tdbg = method->declaring->descriptor;
@@ -2752,7 +2832,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     }
   }
 #endif
-  if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
+  if (::nestvm::runtime::VerboseDiagnosticsEnabled() && t_guest_call_depth != nullptr &&
       *t_guest_call_depth >= 400 && *t_guest_call_depth < 430 && method != nullptr) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmRecur", "depth=%d decl=%s name=%s sig=%s",
                         *t_guest_call_depth,
@@ -2763,7 +2843,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   // 长调用链没有回边，只在回边 poll 会让 GC STW 等满兜底超时后并发踩堆。
   // 快路径直接读已解析的 hot 结构 + 全局 atomic，仅 STW/挂起时才进慢路径。
   {
-    VMState* st = hot.exec_ctx != nullptr ? hot.exec_ctx->state : &state;
+    VMState* st = context != nullptr ? context->state : &state;
     const bool suspended = st != nullptr && st->session_suspended.load(std::memory_order_relaxed);
     if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) || suspended, 0)) {
       NestVmGuestSafepointPollIfNeeded();
@@ -2777,8 +2857,10 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   ObjHeader*& pending_exception =
       context != nullptr ? context->pending_exception
                          : state.pending_exception.Fallback();
-  int* cancellation_delivered = &hot.cancellation_delivered;
-  bool cancelled = (hot.exec_ctx != nullptr && hot.exec_ctx->state == &state)
+  int local_cancel_delivered = 0;
+  int* cancellation_delivered = context != nullptr
+      ? &context->cancellation_delivered : &local_cancel_delivered;
+  bool cancelled = context != nullptr
                        ? state.execution_cancel_requested.load(std::memory_order_relaxed)
                        : GuestExecutionCancelled();
   if (__builtin_expect(!cancelled, 1)) {
@@ -2792,7 +2874,9 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     // 分配异常形成 GC 风暴/死循环。
     if (!*cancellation_delivered) {
       *cancellation_delivered = 1;
-      if (!state.HasPendingException()) {
+      ObjHeader*& pend = context != nullptr ? context->pending_exception
+                                            : state.pending_exception.Fallback();
+      if (pend == nullptr) {
         state.ThrowNew("Ljava/lang/ThreadDeath;", "VM shutdown");
       }
     }
@@ -2873,7 +2957,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     bool bridge_ok = true;
     Value bridge_result;
     {
-      GuestNativeBlockScope native_block;
+      GuestNativeBlockScope native_block(context);
       bridge_result = fn(state, method, bridge_self, bridge_args,
                          bridge_arg_count, &bridge_ok);
     }
@@ -2922,7 +3006,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     bool ok = true;
     Value r;
     {
-      GuestNativeBlockScope native_block;
+      GuestNativeBlockScope native_block(context);
       r = fn(state, self, params, n, &ok);
     }
     if (!ok) return false;
@@ -2997,7 +3081,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
       // trampoline 抛 UnsatisfiedLinkError，诊断保真）；JNI 模块未装时直接抛。
       NativeMethodDispatch dispatch = state.native_method_dispatch;
       if (dispatch != nullptr) {
-        GuestNativeBlockScope native_block;
+        GuestNativeBlockScope native_block(context);
         return dispatch(&state, method, args, arg_count, result);
       }
       state.ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
@@ -3318,8 +3402,17 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
 
   struct InterpreterDepthGuard {
     ExecutionContext* context;
+    explicit InterpreterDepthGuard(ExecutionContext* c) : context(c) {
+      if (context == nullptr) return;
+      // 热点路径：嵌套 Java 帧只需维护执行线程私有的 nesting，不再每帧做
+      // 两次原子 RMW；外层进入/退出时才更新 GC 可见的 interpreter_depth。
+      if (context->interpreter_nesting++ == 0) {
+        context->interpreter_depth.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
     ~InterpreterDepthGuard() {
       if (context == nullptr) return;
+      if (--context->interpreter_nesting != 0) return;
       const int prev =
           context->interpreter_depth.fetch_sub(1, std::memory_order_release);
       if (__builtin_expect(prev <= 1, 0)) {
@@ -3328,11 +3421,6 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       }
     }
   } depth_guard{context};
-  if (context != nullptr) {
-    // 嵌套 Java 帧只要让 GC 观察到 depth>0 即可；退出路径用 release 保证
-    // 线程离开解释器对 STW 握手可见。只有 depth 归零才进入通知慢路径。
-    context->interpreter_depth.fetch_add(1, std::memory_order_relaxed);
-  }
   // 从 JNI/原生回调重入解释器：本线程重新开始执行 guest 字节码，必须让 GC
   // STW 等待本线程到达安全点；返回 native 时恢复进入前的 blocked 状态。
   // 常规 Java→Java 调用 prev=false，只做一次 relaxed load，避免每个 Java
@@ -3570,7 +3658,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
             __android_log_print(ANDROID_LOG_INFO, "NestVmK0Dbg",
                 "const-class %s desc=%s cached=%d k=%p kdesc=%s pending=%d",
                 method->name.c_str(), kd.c_str(), (int)kc_cached, (void*)k,
-                k ? k->descriptor.c_str() : "-", (int)state.HasPendingException());
+                k ? k->descriptor.c_str() : "-", (int)(pending_exception != nullptr));
           }
         }
 #endif
@@ -4212,7 +4300,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           continue;
         }
         Value call_result{};
-        if (!DoCall(state, context, frame, resolved, kind, cs, &call_result)) {
+        if (!DoCall(state, context, frame, resolved, kind, cs, &call_result, pending_exception)) {
           // 异常驱动控制流：DoCall 失败必须挂 pending exception（否则本 pc 无前进
           // 无限重试——intrinsic 裸 *ok=false 挂死根因防御）。无异常按内部错误兜底。
           // 收卷时 InvokeMethodWithContext 挂 ThreadDeath，同样走这里分发到

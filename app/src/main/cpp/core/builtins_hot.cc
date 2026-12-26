@@ -15,13 +15,18 @@ void BindRuntimeDexIntrinsicsForClass(VClass* klass) {
   if (klass == nullptr || klass->dex_file == nullptr) return;
   const std::string& desc = klass->descriptor;
   if (BindRuntimeCryptoIntrinsics(klass, desc)) return;
-  if (BindRuntimeRegexIntrinsics(klass, desc)) return;
   if (BindRuntimeCharacterIntrinsics(klass, desc)) return;
   if (BindRuntimeBufferIntrinsics(klass, desc)) return;
   if (BindRuntimeStreamIntrinsics(klass, desc)) return;
   if (BindRuntimeCollectionIntrinsics(klass, desc)) return;
   if (BindRuntimeArrayIntrinsics(klass, desc)) return;
   if (BindRuntimeCodecIntrinsics(klass, desc)) return;
+  if (BindRuntimeStringUtf16Intrinsics(klass, desc)) return;
+  if (BindRuntimeNumberIntrinsics(klass, desc)) return;
+  if (BindRuntimeThreadIntrinsics(klass, desc)) return;
+  if (BindRuntimePrefsIntrinsics(klass, desc)) return;
+  if (BindRuntimeJsonIntrinsics(klass, desc)) return;
+  if (BindRuntimeInvokeIntrinsics(klass, desc)) return;
 }
 
 }  // namespace nestvm::runtime

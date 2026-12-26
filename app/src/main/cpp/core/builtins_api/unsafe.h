@@ -136,5 +136,9 @@ Value UnsafeShouldBeInitialized(VMState& state, VObject* self, const Value* args
 Value UnsafeStaticFieldBase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UnsafeStaticFieldOffset(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value UnsafeThrowException(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// ART Class/MethodHandle 元数据兼容层（MethodHandles.reflectAs intrinsic 使用）
+bool ResolveMethodHandleMemberForArt(VObject* handle, VField** field, VMethod** method);
+bool ResolveArtMemberTokenForReflect(uintptr_t token, VField** field, VMethod** method);
+Value ReflectAsMember(VMState& state, VObject* expected_class, VObject* handle, bool* ok);
 
 }  // namespace nestvm::runtime

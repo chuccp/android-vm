@@ -59,7 +59,6 @@ public class GradientDrawable extends Drawable {
 
     /** AOSP 同形：纯色填充。 */
     public void setColor(int argb) {
-        android.util.Log.i("NestVmBgDbg", "GradientDrawable.setColor(0x" + Integer.toHexString(argb) + ")");
         mColor = argb;
         mColorStateList = null;
         mColors = null;

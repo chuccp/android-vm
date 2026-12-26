@@ -1,3 +1,4 @@
+#include <android/log.h>
 #include "core/thread_runtime.h"
 #include "contract/host_jni/runtime_control_jni.h"
 
@@ -113,6 +114,7 @@ void NativeDispatchTouch(JNIEnv* env, jclass, jint action, jint pointer_count,
   event.flags = flags;
   env->functions->GetFloatArrayRegion(env, xs, 0, count, event.xs);
   env->functions->GetFloatArrayRegion(env, ys, 0, count, event.ys);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmTouchJni", "action=%d x=%.1f y=%.1f", (int)action, event.xs[0], event.ys[0]);
   env->functions->GetIntArrayRegion(env, pointer_ids, 0, count, event.pointer_ids);
   nestvm::session::SessionState& session =
       nestvm::session::CurrentSessionState();

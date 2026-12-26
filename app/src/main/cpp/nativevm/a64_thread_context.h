@@ -19,6 +19,8 @@ struct A64ThreadContext {
   uint64_t stack_top = 0;
   uint8_t vector[32][16] = {};
   const A64JitBlockMeta* active_jit_meta = nullptr;
+  // 诊断统计：本线程内联链式跳转累计命中次数（只在 JIT 公共 epilogue 回写）。
+  uint64_t inline_chain_hits = 0;
 };
 
 }  // namespace nestvm::nativevm

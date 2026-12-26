@@ -35,6 +35,7 @@
 #include <android/log.h>
 #include <atomic>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #endif
 #if defined(__aarch64__) && defined(__APPLE__)
@@ -60,6 +61,19 @@ static uint64_t g_probe_last_scale_dst = 0;
 static int g_probe_last_scale_count = 0;
 namespace {
 
+#if defined(__ANDROID__)
+bool JitOverlapCheckEnabled() {
+  static std::atomic<int> cached{-1};
+  int v = cached.load(std::memory_order_relaxed);
+  if (v < 0) {
+    char buf[PROP_VALUE_MAX] = {};
+    v = (__system_property_get("debug.nestvm.jitcheck", buf) > 0 &&
+         std::strcmp(buf, "1") == 0) ? 1 : 0;
+    cached.store(v, std::memory_order_relaxed);
+  }
+  return v == 1;
+}
+#endif
 
 #if defined(__aarch64__)
 constexpr size_t kNativeBlockLimit = kA64JitNativeBlockLimit;
@@ -319,6 +333,18 @@ bool TryRecoverJitFault(int signal_number, siginfo_t* info, void* raw_context,
   const uint64_t host_pc = JitHostPc(context);
   const A64JitBlockMeta* active_meta =
       scope->cpu != nullptr ? scope->cpu->context().active_jit_meta : nullptr;
+#if defined(__aarch64__)
+  // 链式执行时 x18 指向当前 JIT 帧；帧槽 208 保存链内当前块 meta 指针
+  // （C++ 直接进入块时 prologue 清零，回退到 context_.active_jit_meta）。
+  {
+    const uint64_t frame = static_cast<uint64_t>(context->uc_mcontext.regs[18]);
+    if (frame != 0) {
+      const auto* frame_meta = reinterpret_cast<const A64JitBlockMeta*>(
+          reinterpret_cast<const uint64_t*>(frame)[208 / sizeof(uint64_t)]);
+      if (frame_meta != nullptr) active_meta = frame_meta;
+    }
+  }
+#endif
   const uintptr_t code_begin =
       active_meta != nullptr ? active_meta->code_begin : scope->code_begin;
   const uintptr_t code_end =
@@ -459,8 +485,6 @@ bool JitSigchainHandler(int signal_number, siginfo_t* info, void* raw_context) {
 // 每 65536 个块回读一次实际处理器，发现不是 ours 就落轨迹——否则只能看到「信号以
 // 默认动作结束、没有任何处理器跑过」。
 void NoteJitHandlerDrift() {
-  static thread_local uint32_t counter = 0;
-  if ((++counter & 0xFFFFu) != 0) return;
   for (size_t index = 0; index < kHostJitFaultSignals.size(); ++index) {
     const int signal_number = kHostJitFaultSignals[index];
     struct sigaction current = {};
@@ -481,12 +505,17 @@ void NoteJitHandlerDrift() {
 
 // 每个执行 JIT 的宿主线程都要有备用信号栈，配合处理器的 SA_ONSTACK 使用。
 void EnsureThreadSignalStack() {
+  struct SignalStackHolder {
+    char* data = nullptr;
+    ~SignalStackHolder() { delete[] data; }
+  };
   static thread_local bool installed = false;
   if (installed) return;
-  static thread_local char altstack[64 * 1024];
+  static thread_local SignalStackHolder altstack;
+  if (altstack.data == nullptr) altstack.data = new char[64 * 1024];
   stack_t ss{};
-  ss.ss_sp = altstack;
-  ss.ss_size = sizeof(altstack);
+  ss.ss_sp = altstack.data;
+  ss.ss_size = 64 * 1024;
   ss.ss_flags = 0;
   sigaltstack(&ss, nullptr);
   installed = true;
@@ -945,6 +974,23 @@ bool IsNativeSafeVectorFpInstruction(uint32_t instruction) {
   return (instruction & 0x3F20FC00u) == 0x0E20CC00u;
 }
 
+bool IsNativeGeneralVectorFpInstruction(uint32_t instruction) {
+  // AArch64 宿主与 guest 同构：寄存器型 SIMD/FP 指令可直接由宿主执行。
+  // 排除需要 GPR 字段分类/重写（guest x18 别名）的向量-通用寄存器传输。
+  if ((instruction & 0x80000000u) != 0 ||
+      (instruction & 0x0E000000u) != 0x0E000000u) {
+    return false;
+  }
+  const uint32_t op = instruction & 0xBFE0FC00u;
+  if (op == 0x0E000C00u ||  // DUP (general)
+      op == 0x0E001C00u ||  // MOV/INS (general)
+      op == 0x0E003C00u ||  // UMOV/MOV (vector element -> general)
+      op == 0x0E002C00u) {  // SMOV
+    return false;
+  }
+  return true;
+}
+
 uint32_t HostCryptoFeatures() {
 #if defined(__aarch64__)
   static const uint32_t features = [] {
@@ -1075,6 +1121,7 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
   const uint32_t vector_class = instruction & 0x0E000000u;
   if (!literal_load && !IsNativeIntegerVectorInstruction(instruction) &&
       !IsNativeSafeVectorFpInstruction(instruction) &&
+      !IsNativeGeneralVectorFpInstruction(instruction) &&
       !IsNativeScalarFpInstruction(instruction) &&
       !IsNativeCryptoInstruction(instruction) &&
       (instruction & 0x80000000u) == 0 &&
@@ -1096,11 +1143,6 @@ bool IsNativeRuntimeBoundary(uint32_t instruction) {
         static_cast<uint16_t>((instruction >> 5) & 0xFFFFu);
     return system_register == 0xDA11 || system_register == 0xDA20 ||
            system_register == 0xDA21;
-  }
-  if ((instruction & 0x3F200C00u) == 0x08000C00u ||
-      (instruction & 0x3F200C00u) == 0x08200C00u ||
-      (instruction & 0x3B200C00u) == 0x38200000u) {
-    return true;
   }
   if ((instruction & 0xFFFFFFE0u) == 0xD50B7420u ||
       (instruction & 0xFFFFFFE0u) == 0xD50B7520u ||
@@ -1290,9 +1332,14 @@ bool ClassifyNativeInstructionGprFields(uint32_t instruction,
       (instruction & 0x3B200000u) == 0x38000000u;
   const bool scalar_memory =
       scalar_pair || scalar_unsigned || scalar_register || scalar_unscaled;
+  const bool load_store_atomic =
+      (instruction & 0x3F000000u) == 0x08000000u ||
+      (instruction & 0x3B200C00u) == 0x38200000u;
   const bool scalar_fp = IsNativeScalarFpInstruction(instruction);
   const bool integer_vector = IsNativeIntegerVectorInstruction(instruction);
   const bool safe_vector_fp = IsNativeSafeVectorFpInstruction(instruction);
+  const bool general_vector_fp =
+      IsNativeGeneralVectorFpInstruction(instruction);
   const bool crypto = IsNativeCryptoInstruction(instruction);
   const bool vector_memory = (instruction & 0x0E000000u) == 0x0C000000u;
 
@@ -1366,6 +1413,17 @@ bool ClassifyNativeInstructionGprFields(uint32_t instruction,
     }
     matched = true;
   }
+  if (load_store_atomic) {
+    // 独占访存 / acquire-release / LSE 原子：字段与普通访存一致，
+    // Rt(bits 0)、Rn(bits 5)、Rt2(bits 10)、Rs(bits 16) 均可映射 guest GPR。
+    // 这些指令在 ARM64 宿主上与 guest 同构，JIT 直接发射即可，避免逐条
+    // 回退到 C++ interpreter（自旋锁/引用计数热路径会因此损失数十倍性能）。
+    plan->Add(0);   // Rt
+    plan->Add(5);   // Rn
+    plan->Add(10);  // Rt2 / LSE reserved(0/31)
+    plan->Add(16);  // Rs
+    matched = true;
+  }
   if (scalar_fp) {
     const uint32_t fp_base = instruction & 0xFFFFFC00u;
     if (fp_base == 0x1E260000u || fp_base == 0x9E660000u) {
@@ -1377,16 +1435,11 @@ bool ClassifyNativeInstructionGprFields(uint32_t instruction,
       plan->Add(5);  // SCVTF/UCVTF scalar integer -> FP: Rn
     } else if (IsNativeScalarFpToIntegerInstruction(instruction)) {
       plan->Add(0);  // FCVT* S/D -> W/X: 只有 Rd 是通用寄存器
+    } else if ((instruction & 0xFFFFFC00u) == 0x1E7E0000u) {
+      plan->Add(0);  // FJCVTZS Wd, Dn: 只有 Rd 是通用寄存器
     } else {
-      // 其余标量 FP 编码理论上不引用 GPR；保持旧版保守回退：如果原始位段
-      // 恰好可能被当作 GPR 18，交给解释器执行，避免误把宿主 x18 frame
-      // pointer 当 guest 寄存器改写或直接写坏。
-      NativeGprPlan conservative;
-      conservative.Add(0);
-      conservative.Add(5);
-      conservative.Add(10);
-      conservative.Add(16);
-      if (conservative.AnyFieldIs18(instruction)) return false;
+      // 其余标量 FP 编码只操作 FP 寄存器，不引用 GPR；此前用通用位段
+      // 检查 guest x18 会把 opcode 位误判为 GPR18 而退回 fallback。
     }
     matched = true;
   }
@@ -1400,7 +1453,7 @@ bool ClassifyNativeInstructionGprFields(uint32_t instruction,
     }
     matched = true;
   }
-  if (safe_vector_fp || crypto) {
+  if (safe_vector_fp || general_vector_fp || crypto) {
     matched = true;
   }
   if (vector_memory) {
@@ -1439,12 +1492,34 @@ uint32_t RewriteNativeInstructionGprs(uint32_t instruction, int alias) {
 
 
 namespace {
+size_t ChainCacheIndex(uint64_t key) {
+  // 必须与 A64Cpu::kChainCacheSize(65536) 及生成链式出口的 ubfx 位宽一致。
+  return static_cast<size_t>(((key ^ (key >> 15)) >> 2)) & 65535u;
+}
 constexpr size_t kFallbackHistogramSlots = 2048;
 struct FallbackHistogramEntry {
   std::atomic<uint32_t> key{0};
   std::atomic<uint64_t> count{0};
 };
 FallbackHistogramEntry g_fallback_histogram[kFallbackHistogramSlots];
+FallbackHistogramEntry g_boundary_histogram[kFallbackHistogramSlots];
+
+void RecordBoundaryInstruction(uint32_t instruction) {
+  if (instruction == 0) return;
+  size_t index = ((static_cast<uint64_t>(instruction) * 2654435761ull) >>
+                  (64 - 11)) & (kFallbackHistogramSlots - 1);
+  for (size_t probe = 0; probe < 4; ++probe) {
+    auto& entry = g_boundary_histogram[(index + probe) &
+                                       (kFallbackHistogramSlots - 1)];
+    uint32_t key = entry.key.load(std::memory_order_relaxed);
+    if (key == instruction ||
+        (key == 0 && entry.key.compare_exchange_strong(
+                         key, instruction, std::memory_order_relaxed))) {
+      entry.count.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
 
 void RecordUnsupportedInstruction(uint32_t instruction) {
   if (instruction == 0) return;
@@ -1469,6 +1544,29 @@ std::string A64JitFallbackTopString() {
   std::vector<Pair> entries;
   entries.reserve(64);
   for (const auto& entry : g_fallback_histogram) {
+    uint64_t count = entry.count.load(std::memory_order_relaxed);
+    if (count == 0) continue;
+    entries.push_back({count, entry.key.load(std::memory_order_relaxed)});
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const Pair& a, const Pair& b) { return a.count > b.count; });
+  std::string out;
+  const size_t limit = std::min<size_t>(entries.size(), 12);
+  char buf[64];
+  for (size_t i = 0; i < limit; ++i) {
+    if (i != 0) out += ",";
+    std::snprintf(buf, sizeof(buf), "0x%08x:%llu", entries[i].key,
+                  static_cast<unsigned long long>(entries[i].count));
+    out += buf;
+  }
+  return out;
+}
+
+std::string A64JitBoundaryTopString() {
+  struct Pair { uint64_t count; uint32_t key; };
+  std::vector<Pair> entries;
+  entries.reserve(64);
+  for (const auto& entry : g_boundary_histogram) {
     uint64_t count = entry.count.load(std::memory_order_relaxed);
     if (count == 0) continue;
     entries.push_back({count, entry.key.load(std::memory_order_relaxed)});
@@ -1627,9 +1725,8 @@ bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size) {
         evicted->second.compile_id != oldest_id) {
       continue;
     }
-    const uint64_t key = evicted->second.meta.block_pc;
-    const size_t index =
-        static_cast<size_t>((key ^ (key >> 15))) & (kChainCacheSize - 1);
+    const uint64_t key = evicted->second.meta.chain_key;
+    const size_t index = ChainCacheIndex(key);
     ChainCacheEntry& entry = chain_cache_[index];
     if (entry.meta == &evicted->second.meta) {
       entry.key = 0;
@@ -1859,15 +1956,24 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeStrW(2, 31, 196));
   }
   emit(0x91000000u | (31u << 5) | 18u);  // mov x18, sp
-  if (!uses_fp_or_vector) {
-    // 帧槽 224 保存链式跳转预算：连续链式执行若干块后强制回到 C++ 做
-    // 边界/取消检查与统计，避免长时间脱离调度器。帧槽 232 缓存链缓存
-    // 基址（线程内不变），避免每个链式块都用 movz/movk 重新拼 64 位地址。
-    emit(EncodeMovzX(2, 256, 0));
-    emit(EncodeStrX(2, 18, 224));
-    emit_mov_wide(29, reinterpret_cast<uint64_t>(&chain_cache_[0]));
-    emit(EncodeStrX(29, 18, 232));
-  }
+  // 帧槽 224 保存链式跳转预算：连续链式执行若干块后强制回到 C++ 做
+  // 边界/取消检查与统计，避免长时间脱离调度器。帧槽 232 缓存链缓存
+  // 基址（线程内不变），避免每个链式块都用 movz/movk 重新拼 64 位地址。
+  // 含 FP/向量状态的块也走同一内联链式出口，因此同样需要初始化这两个槽。
+  emit(EncodeMovzX(2, 256, 0));
+  emit(EncodeStrX(2, 18, 224));
+  emit_mov_wide(29, reinterpret_cast<uint64_t>(&chain_cache_[0]));
+  emit(EncodeStrX(29, 18, 232));
+  emit(EncodeMovzX(2, 0, 0));
+  emit(EncodeStrX(2, 18, 208));  // 帧槽 208：链内当前块 meta 指针（0=用 context 默认）
+  // 帧槽 216 保存本块 epilogue 地址，供链式进入 FP 块时发现 guest FPCR
+  // 陷阱位已置位后直接跳回当前块 epilogue 退出 C++（地址稍后回填）。
+  const size_t epilogue_adr_index = code.size();
+  emit(0);  // adr x2, <epilogue>
+  emit(EncodeStrX(2, 18, 216));
+  // 帧槽 248：链内宿主 FP/向量状态是否已装载（1=已装载 guest q/FPCR/FPSR）。
+  emit(EncodeMovzX(2, uses_fp_or_vector ? 1 : 0, 0));
+  emit(EncodeStrX(2, 18, 248));
   emit(EncodeMovX(30, 0));   // x30 initially holds A64ThreadContext*.
 
   emit(EncodeLdrW(2, 30, kThreadNzcvOffset));
@@ -1914,6 +2020,60 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   const size_t skip_chain_entry_index = code.size();
   emit(EncodeB(0));
   const size_t chain_entry_index = code.size();
+  if (uses_fp_or_vector) {
+    // FP/向量块的链式入口先看宿主 FP 状态是否已装载（帧槽 248）。
+    // 从纯整数块链入时（flag=0）在此一次性保存宿主 q8-q15/FPCR/FPSR、装载
+    // guest q0-q31/FPCR/FPSR 并置位；此后链内任意 FP/整数块混跑都保持
+    // guest FP 状态常驻，不再重复整组载入。若 guest FPCR 陷阱位已置位，
+    // 则不装载，直接跳回上一块 epilogue 返回 C++ 交给解释器逐条执行。
+    emit(EncodeLdrX(29, 18, 248));
+    const size_t fp_loaded_cbnz_index = code.size();
+    emit(EncodeCbz(29, 0, true, true));  // cbnz x29, normal chain entry
+    emit(EncodeStrX(30, 18, 208));       // 暂存入口地址（216 已被上一块占）
+    emit(EncodeLdrX(29, 18, 104));       // x29 = context
+    emit(EncodeLdrW(30, 29, kThreadFpcrOffset));
+    // ubfx w30, w30, #8, #5  测试 guest FPCR 陷阱位
+    emit(0x53000000u | (8u << 16) | (12u << 10) | (30u << 5) | 30u);
+    const size_t fp_trap_abort_cbnz = code.size();
+    emit(EncodeCbz(30, 0, true, true));  // cbnz w30 -> abort stub
+    // 保存宿主 q8-q15 与 FPCR/FPSR 到当前帧（上一块可能是整数块，尚未保存）。
+    emit(EncodeStpQ(8, 9, 18, 128));
+    emit(EncodeStpQ(10, 11, 18, 144));
+    emit(EncodeStpQ(12, 13, 18, 160));
+    emit(EncodeStpQ(14, 15, 18, 176));
+    emit(EncodeMrsX(0xDA20, 30));
+    emit(EncodeStrW(30, 18, 192));
+    emit(EncodeMrsX(0xDA21, 30));
+    emit(EncodeStrW(30, 18, 196));
+    emit(EncodeMovzX(30, 1, 0));
+    emit(EncodeStrX(30, 18, 248));
+    emit(EncodeLdrX(29, 18, 104));       // context
+    emit(EncodeLdrW(30, 29, kThreadFpcrOffset));
+    emit(EncodeMsrX(0xDA20, 30));
+    emit(EncodeLdrW(30, 29, kThreadFpsrOffset));
+    emit(EncodeMsrX(0xDA21, 30));
+    for (int reg = 0; reg < 32; ++reg) {
+      emit(EncodeLdrQ(reg, 29, kThreadVectorOffset + reg * 16));
+    }
+    emit(EncodeLdrX(30, 18, 208));       // 取回入口地址
+    const size_t fp_skip_abort_branch = code.size();
+    emit(EncodeB(0));                    // b normal chain entry (patched)
+    const size_t fp_abort_insn_index = code.size();
+    emit(EncodeLdrX(30, 18, 216));       // 当前块 epilogue
+    emit(0xD61F03C0u);                   // br x30
+    const size_t fp_normal_entry_index = code.size();
+    code[fp_skip_abort_branch] = EncodeB(
+        static_cast<int32_t>((fp_normal_entry_index -
+                              fp_skip_abort_branch) * 4));
+    code[fp_loaded_cbnz_index] = EncodeCbz(
+        29, static_cast<int32_t>((fp_normal_entry_index -
+                                  fp_loaded_cbnz_index) * 4),
+        true, true);
+    code[fp_trap_abort_cbnz] = EncodeCbz(
+        30, static_cast<int32_t>((fp_abort_insn_index -
+                                  fp_trap_abort_cbnz) * 4),
+        true, true);
+  }
   emit(EncodeLdrX(29, 18, 112));
   emit(EncodeLdrX(30, 18, 120));
   const size_t guest_body_index = code.size();
@@ -2315,37 +2475,45 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     }
   }
 
-  if (!uses_fp_or_vector && guest_x18_alias < 0) {
-    // 整数块公共链式出口：按目标 guest PC 查直接映射块缓存，命中则更新
-    // 当前块元数据（供故障 PC 解析）后直接进入目标块指令体，省掉一轮
-    // C++ 分派和整组寄存器 prologue/epilogue；预算耗尽或未命中则落入
-    // 下面的公共 epilogue 返回 C++。全程不写标志位以保留 guest NZCV。
-    const size_t chain_check_index = code.size();
+  if (guest_x18_alias < 0) {
+    // 公共链式出口：按目标 guest PC 查直接映射块缓存，命中则把目标块 meta
+    // 指针写入帧槽 208（故障恢复用）后直接进入目标块指令体，省掉一轮 C++
+    // 分派和整组寄存器 prologue/epilogue；预算耗尽/未命中落入 epilogue。
+    // 全程不写 NZCV 以保留 guest 标志位。
+    // 哈希：index = ((pc ^ (pc >> 15)) >> 2) & (kChainCacheSize-1)，
+    // 对应生成指令为 eor(shifted) + ubfx，2 条指令完成。
+    size_t fp_trap_guard_index = 0;
+    if (uses_fp_or_vector) {
+      // guest FPCR 陷阱位(0x1F00)置位时不得继续原生链式执行 FP 指令。
+      emit(EncodeMrsX(0xDA20, 29));  // mrs x29, fpcr
+      emit(0x53000000u | (8u << 16) | (12u << 10) | (29u << 5) | 30u);
+      fp_trap_guard_index = code.size();
+      emit(EncodeCbz(30, 0, true, true));
+    }
     emit(EncodeLdrX(29, 18, 224));
     emit(EncodeSubXImm(29, 29, 1));
     emit(EncodeStrX(29, 18, 224));
     const size_t budget_cbz_index = code.size();
     emit(EncodeCbz(29, 0, true, false));
-    emit(EncodeLdrX(29, 18, 200));
-    emit(EncodeStrX(29, 18, 208));
-    emit(EncodeLsrX(30, 29, 15));
-    emit(EncodeEorX(30, 30, 29));
-    emit(EncodeLslX(30, 30, 49));
-    emit(EncodeLsrX(30, 30, 49));
-    emit(EncodeLdrX(29, 18, 232));
+    emit(EncodeLdrX(29, 18, 200));  // guest.next pc (key)
+    // eor x30, x29, x29, lsr #15  (shift type LSR = 0b01 at bit22)
+    emit(0xCA000000u | (1u << 22) | (29u << 16) | (15u << 10) | (29u << 5) |
+         30u);
+    // ubfx x30, x30, #2, #16  (kChainCacheSize=65536 -> 16 bits)
+    // 64-bit UBFM 基址 0xD3400000，imms = lsb + width - 1 = 17。
+    emit(0xD3400000u | (2u << 16) | (17u << 10) | (30u << 5) | 30u);
+    emit(EncodeLdrX(29, 18, 232));  // chain cache base
     emit(EncodeAddXShifted(29, 29, 30, 5));
-    emit(EncodeStrX(29, 18, 216));
-    emit(EncodeLdrX(30, 29, 0));
-    emit(EncodeLdrX(29, 18, 208));
+    emit(EncodeStrX(29, 18, 208));  // 帧槽 208 暂存 slot 指针
+    emit(EncodeLdrX(30, 29, 0));    // slot.key
+    emit(EncodeLdrX(29, 18, 200));  // pc
     emit(EncodeEorX(30, 30, 29));
     const size_t key_cbnz_index = code.size();
     emit(EncodeCbz(30, 0, true, true));
-    emit(EncodeLdrX(29, 18, 216));
-    emit(EncodeLdrX(30, 29, 8));
-    emit(EncodeLdrX(29, 18, 104));
-    emit(EncodeStrX(30, 29, kThreadActiveMetaOffset));
-    emit(EncodeLdrX(29, 18, 216));
-    emit(EncodeLdrX(30, 29, 16));
+    emit(EncodeLdrX(29, 18, 208));  // slot
+    emit(EncodeLdrX(30, 29, 16));   // entry
+    emit(EncodeLdrX(29, 29, 8));    // meta
+    emit(EncodeStrX(29, 18, 208));  // 当前块 meta（覆盖 slot 指针）
     emit(0xD61F03C0u);  // br x30
     const size_t epilogue_index = code.size();
     code[budget_cbz_index] = EncodeCbz(
@@ -2354,7 +2522,11 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     code[key_cbnz_index] = EncodeCbz(
         30, static_cast<int32_t>((epilogue_index - key_cbnz_index) * 4), true,
         true);
-    (void)chain_check_index;
+    if (fp_trap_guard_index != 0) {
+      code[fp_trap_guard_index] = EncodeCbz(
+          30, static_cast<int32_t>((epilogue_index - fp_trap_guard_index) * 4),
+          true, true);
+    }
   }
   const size_t guest_code_start =
       instruction_locations.empty()
@@ -2386,36 +2558,50 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(EncodeStrX(29, 30, 29 * 8));
   emit(EncodeLdrX(29, 18, 120));
   emit(EncodeStrX(29, 30, 30 * 8));
-  if (uses_fp_or_vector) {
-    for (int reg = 0; reg < 32; ++reg) {
-      emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
-    }
-  }
   emit(EncodeMrsX(0xDA10, 29));
   emit(EncodeLsrW(29, 29, 28));
   emit(EncodeStrW(29, 30, kThreadNzcvOffset));
-  if (uses_fp_or_vector) {
-    emit(EncodeMrsX(0xDA20, 29));
-    emit(EncodeStrW(29, 30, kThreadFpcrOffset));
-    emit(EncodeMrsX(0xDA21, 29));
-    emit(EncodeStrW(29, 30, kThreadFpsrOffset));
-  }
   emit(EncodeLdrX(29, 18, 200));
   emit(EncodeStrX(29, 30, kThreadPcOffset));
-
-  if (uses_fp_or_vector) {
-    emit(EncodeLdrW(2, 18, 192));
-    emit(EncodeMsrX(0xDA20, 2));
-    emit(EncodeLdrW(2, 18, 196));
-    emit(EncodeMsrX(0xDA21, 2));
+  // 动态判断链内是否装载过 guest FP/向量状态（帧槽 248）。
+  // x29 作为标志寄存器一直保持到恢复宿主 q 寄存器之前；仅用 w2 做临时。
+  emit(EncodeLdrX(29, 18, 248));
+  const size_t epilogue_fp_save_skip = code.size();
+  emit(EncodeCbz(29, 0, true, false));
+  for (int reg = 0; reg < 32; ++reg) {
+    emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
   }
+  emit(EncodeMrsX(0xDA20, 2));
+  emit(EncodeStrW(2, 30, kThreadFpcrOffset));
+  emit(EncodeMrsX(0xDA21, 2));
+  emit(EncodeStrW(2, 30, kThreadFpsrOffset));
+  const size_t epilogue_hostfp_skip = code.size();
+  code[epilogue_fp_save_skip] = EncodeCbz(
+      29, static_cast<int32_t>((epilogue_hostfp_skip -
+                                epilogue_fp_save_skip) * 4),
+      true, false);
+  emit(EncodeCbz(29, 0, true, false));
+  emit(EncodeLdrW(2, 18, 192));
+  emit(EncodeMsrX(0xDA20, 2));
+  emit(EncodeLdrW(2, 18, 196));
+  emit(EncodeMsrX(0xDA21, 2));
+  const size_t epilogue_sp_restore_index = code.size();
+  code[epilogue_hostfp_skip] = EncodeCbz(
+      29, static_cast<int32_t>((epilogue_sp_restore_index -
+                                epilogue_hostfp_skip) * 4),
+      true, false);
   emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
-  if (uses_fp_or_vector) {
-    emit(EncodeLdpQ(14, 15, 31, 176));
-    emit(EncodeLdpQ(12, 13, 31, 160));
-    emit(EncodeLdpQ(10, 11, 31, 144));
-    emit(EncodeLdpQ(8, 9, 31, 128));
-  }
+  const size_t epilogue_q_skip = code.size();
+  emit(EncodeCbz(29, 0, true, false));
+  emit(EncodeLdpQ(14, 15, 31, 176));
+  emit(EncodeLdpQ(12, 13, 31, 160));
+  emit(EncodeLdpQ(10, 11, 31, 144));
+  emit(EncodeLdpQ(8, 9, 31, 128));
+  const size_t epilogue_finish_index = code.size();
+  code[epilogue_q_skip] = EncodeCbz(
+      29, static_cast<int32_t>((epilogue_finish_index -
+                                epilogue_q_skip) * 4),
+      true, false);
   emit(EncodeLdpX(28, 29, 31, 80));
   emit(EncodeLdpX(26, 27, 31, 64));
   emit(EncodeLdpX(24, 25, 31, 48));
@@ -2425,6 +2611,15 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(EncodeLdrX(30, 31, 96));
   emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
   emit(0xD65F03C0u);                                     // ret
+
+  {
+    // 回填 prologue 里 adr x2, <epilogue> 的 PC 相对偏移。
+    const int64_t delta_bytes =
+        static_cast<int64_t>(epilogue_finish_index - epilogue_adr_index) * 4;
+    const uint32_t imm = static_cast<uint32_t>(delta_bytes) & 0x1FFFFFu;
+    code[epilogue_adr_index] = 0x10000000u | ((imm & 3u) << 29) |
+                               (((imm >> 2) & 0x7FFFFu) << 5) | 2u;
+  }
 
   const size_t code_size = code.size() * sizeof(uint32_t);
   uint8_t* code_ptr = nullptr;
@@ -2436,7 +2631,10 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     return false;
   }
 #if defined(__ANDROID__)
-  {
+  // 线上诊断：仅在 debug.nestvm.jitcheck=1 时全表校验代码区间重叠。
+  // 之前每次编译都对 native_blocks_ 做 O(n) 扫描，在 4~5 万个块的热 native
+  // 库路径上单次编译退化到百万级比较，实测占宿主总 CPU 约 25%+。
+  if (JitOverlapCheckEnabled()) {
     uintptr_t nb = reinterpret_cast<uintptr_t>(code_ptr);
     uintptr_t ne = nb + mapped_size;
     for (const auto& kv : native_blocks_) {
@@ -2468,9 +2666,8 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   auto invalidate_chain_cache = [&](const A64JitBlockMeta* meta) {
     // 每个块只可能插入以其 guest PC 哈希得到的唯一直接映射槽位，失效只需
     // 检查该槽位；此前逐项扫描整个 32K 链缓存，在淘汰期会退化成二次复杂度。
-    const uint64_t key = meta->block_pc;
-    const size_t index =
-        static_cast<size_t>((key ^ (key >> 15))) & (kChainCacheSize - 1);
+    const uint64_t key = meta->chain_key;
+    const size_t index = ChainCacheIndex(key);
     ChainCacheEntry& entry = chain_cache_[index];
     if (entry.meta == meta) {
       entry.key = 0;
@@ -2526,6 +2723,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   block.meta.instruction_count = block.instructions.size();
   block.meta.block_pc = guest_pc;
   block.meta.guest_x18_host_reg = guest_x18_alias;
+  block.meta.chain_key = guest_pc;
   const uint64_t compile_id = ++native_block_compile_seq_;
   auto inserted = native_blocks_.insert_or_assign(
       guest_pc, std::move(block));
@@ -2538,21 +2736,24 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
 }
 
 namespace {
-thread_local bool g_block_trace_on = false;
-thread_local uint64_t g_block_trace[4096];
+// 跟踪开关用全局原子：每个 JIT 基本块都会检查它，不能走 TLS descriptor。
+std::atomic<bool> g_block_trace_on{false};
+thread_local uint64_t* g_block_trace = nullptr;
 thread_local size_t g_block_trace_count = 0;
 }
 extern "C" void NestVmBlockTraceBegin() {
-  g_block_trace_on = true;
+  if (g_block_trace == nullptr) g_block_trace = new uint64_t[4096];
+  g_block_trace_on.store(true, std::memory_order_release);
   g_block_trace_count = 0;
 }
 extern "C" void NestVmBlockTraceEnd() {
-  g_block_trace_on = false;
+  g_block_trace_on.store(false, std::memory_order_release);
   g_block_trace_count = 0;
 }
 extern "C" void NestVmBlockTraceDump() {
-  g_block_trace_on = false;
+  g_block_trace_on.store(false, std::memory_order_release);
 #if defined(__ANDROID__)
+  if (g_block_trace == nullptr) return;
   char line[512];
   size_t count = g_block_trace_count;
   size_t start = count > 512 ? count - 512 : 0;
@@ -2572,7 +2773,7 @@ extern "C" void NestVmBlockTraceDump() {
   g_block_trace_count = 0;
 }
 inline void NestVmBlockTraceRecord(uint64_t pc) {
-  if (!g_block_trace_on) return;
+  if (!g_block_trace_on.load(std::memory_order_relaxed)) return;
   g_block_trace[g_block_trace_count % 2048] = pc;
   ++g_block_trace_count;
   if (g_block_trace_count > 4096) {
@@ -2867,6 +3068,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       }
       if (IsNativeRuntimeBoundary(entry_instruction)) {
         A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+        RecordBoundaryInstruction(entry_instruction);
         return BlockRunResult::kRuntimeBoundary;
       }
       // 入口指令本身不被 JIT 支持时直接回退，避免每次执行都进入
@@ -2893,21 +3095,29 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     cache_slot.pc = guest_pc;
     cache_slot.block = block;
   }
-  if ((context_.fpcr & 0x1F00u) != 0) {
-    for (const NativeInstructionLocation& location : block->instructions) {
-      if (IsNativeTrappingVectorFpInstruction(location.instruction) ||
-          IsNativeScalarFpInstruction(location.instruction)) {
-        A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
-        return BlockRunResult::kRuntimeBoundary;
-      }
-    }
+  if ((context_.fpcr & 0x1F00u) != 0 && block->uses_fp_or_vector) {
+    // 启用通用 SIMD/FP 指令原生执行后，只要 guest FPCR 的异常陷阱位被置位，
+    // 就把含 FP/向量状态的块交回解释器逐条执行，保证 IEEE 陷阱语义一致。
+    A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+    RecordBoundaryInstruction(block->instructions.empty()
+                                  ? 0
+                                  : block->instructions.front().instruction);
+    return BlockRunResult::kRuntimeBoundary;
   }
   auto make_entry = [](NativeBlock* b) {
     return reinterpret_cast<void (*)(A64ThreadContext*)>(b->code);
   };
-  EnsureJitFaultHandlers();
-  EnsureThreadSignalStack();
-  NoteJitHandlerDrift();
+  if (__builtin_expect(!jit_fault_handlers_ready_, 0)) {
+    EnsureJitFaultHandlers();
+    jit_fault_handlers_ready_ = true;
+  }
+  if (__builtin_expect(!thread_signal_stack_ready_, 0)) {
+    EnsureThreadSignalStack();
+    thread_signal_stack_ready_ = true;
+  }
+  if (__builtin_expect((++jit_handler_drift_counter_ & 0xFFFFu) == 0, 0)) {
+    NoteJitHandlerDrift();
+  }
   JitFaultScope fault_scope;
   fault_scope.previous = current_jit_fault_scope;
   fault_scope.cpu = this;
@@ -2945,21 +3155,15 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     size_t total_ops = 0;
     constexpr size_t kMaxChainedBlocks = 128;
     auto maybe_promote_chain = [this](NativeBlock* candidate) {
-      if (candidate->uses_fp_or_vector ||
-          candidate->meta.guest_x18_host_reg >= 0) {
+      if (candidate->meta.guest_x18_host_reg >= 0) {
         return;
       }
-      // 只把被 C++ 分派重复执行到的热块放进链缓存：一次性的冷块/初始化
-      // 代码不占直接映射槽位，避免把 Hermes 解释器循环等真正热点挤出。
-      if (candidate->chain_exec_count < 3) {
-        ++candidate->chain_exec_count;
-        if (candidate->chain_exec_count < 3) return;
-      }
-      const uint64_t key = candidate->meta.block_pc;
-      const size_t index =
-          static_cast<size_t>((key ^ (key >> 15))) & (kChainCacheSize - 1);
+      const uint64_t key = candidate->meta.chain_key;
+      const size_t index = ChainCacheIndex(key);
       ChainCacheEntry& slot = chain_cache_[index];
       if (slot.meta == &candidate->meta) return;
+      // 链缓存是直接映射：C++ 每次分派都机会式写入当前块，使冷代码尽快接入
+      // 链式执行；若槽位被热点占用则由后续热点重新填回，避免冷热互相饿死。
       slot.key = key;
       slot.meta = &candidate->meta;
       slot.entry = reinterpret_cast<uintptr_t>(
@@ -3019,16 +3223,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       }
       NativeBlock* next_block = next_slot.block;
       if (next_block->uses_fp_or_vector && (context_.fpcr & 0x1F00u) != 0) {
-        bool traps = false;
-        for (const NativeInstructionLocation& location :
-             next_block->instructions) {
-          if (IsNativeTrappingVectorFpInstruction(location.instruction) ||
-              IsNativeScalarFpInstruction(location.instruction)) {
-            traps = true;
-            break;
-          }
-        }
-        if (traps) break;
+        break;
       }
       current_block = next_block;
       prepare_block(current_block);
@@ -3039,6 +3234,10 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     *executed = total_ops;
     if (runtime_boundary) {
       A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+      uint32_t boundary_instruction = 0;
+      if (address_space_.ReadU32(context_.pc, &boundary_instruction)) {
+        RecordBoundaryInstruction(boundary_instruction);
+      }
       return BlockRunResult::kRuntimeBoundary;
     }
     return BlockRunResult::kExecuted;

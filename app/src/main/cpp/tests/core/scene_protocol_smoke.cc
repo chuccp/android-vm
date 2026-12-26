@@ -597,6 +597,43 @@ int main() {
         "builder fills visual traits");
 
   {
+    bridge::ViewSnapshotBuilder subclass_snapshot;
+    subclass_snapshot.revision = 10;
+    bridge::ViewNode custom_seek;
+    custom_seek.handle.object_id = 351;
+    custom_seek.parent_id = bridge::kNoObject;
+    custom_seek.class_name = "com.example.PlayerSeekBarNew";
+    {
+      bridge::Prop prop;
+      prop.key = bridge::kPropBounds;
+      prop.value.type = bridge::PropType::kRect;
+      prop.value.rect[2] = 200;
+      prop.value.rect[3] = 34;
+      custom_seek.props.push_back(prop);
+    }
+    custom_seek.props.push_back(MakeIntProp(bridge::kPropIsSeekBar, 1));
+    custom_seek.props.push_back(MakeIntProp(bridge::kPropProgress, 42));
+    custom_seek.props.push_back(MakeIntProp(bridge::kPropProgressMax, 180000));
+    subclass_snapshot.nodes.push_back(custom_seek);
+
+    render::SceneFrame subclass_frame =
+        bridge::BuildSceneFrame(subclass_snapshot.Build(), 720, 1280);
+    Check(subclass_frame.nodes.size() == 1, "subclass snapshot exports node");
+    Check(subclass_frame.nodes[0].semantic_role ==
+              render::SceneSemanticRole::kRange,
+          "seekbar subclass inherits range role");
+    Check(subclass_frame.nodes[0].render_path ==
+              render::SceneRenderPath::kHostView,
+          "seekbar subclass uses host view path");
+    Check(PropertyU32(subclass_frame.nodes[0], 1) == static_cast<uint32_t>(
+              render::ScenePlatformWidget::kSeekBar),
+          "seekbar subclass keeps platform widget hint");
+    Check(subclass_frame.nodes[0].progress == 42 &&
+              subclass_frame.nodes[0].progress_max == 180000,
+          "seekbar subclass carries progress");
+  }
+
+  {
     bridge::ViewSnapshotBuilder scroll_match;
     bridge::ViewNode scroll;
     scroll.handle.object_id = 401;

@@ -21,6 +21,8 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Parcelable;
 import android.util.AttributeSet;
+import android.util.FloatProperty;
+import android.util.Property;
 import android.util.SparseArray;
 import android.util.SparseIntArray;
 import android.view.accessibility.AccessibilityEvent;
@@ -59,6 +61,63 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public static final int TEXT_DIRECTION_LTR = 3;
     public static final int TEXT_DIRECTION_RTL = 4;
     public static final int TEXT_DIRECTION_LOCALE = 5;
+
+    /** AOSP View 公开的 Property<View, Float> 常量，供 ObjectAnimator 使用。 */
+    public static final Property<View, Float> ALPHA =
+            new FloatProperty<View>("alpha") {
+                @Override public void setValue(View view, float value) { view.setAlpha(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getAlpha()); }
+            };
+    public static final Property<View, Float> TRANSLATION_X =
+            new FloatProperty<View>("translationX") {
+                @Override public void setValue(View view, float value) { view.setTranslationX(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getTranslationX()); }
+            };
+    public static final Property<View, Float> TRANSLATION_Y =
+            new FloatProperty<View>("translationY") {
+                @Override public void setValue(View view, float value) { view.setTranslationY(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getTranslationY()); }
+            };
+    public static final Property<View, Float> TRANSLATION_Z =
+            new FloatProperty<View>("translationZ") {
+                @Override public void setValue(View view, float value) { view.setTranslationZ(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getTranslationZ()); }
+            };
+    public static final Property<View, Float> SCALE_X =
+            new FloatProperty<View>("scaleX") {
+                @Override public void setValue(View view, float value) { view.setScaleX(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getScaleX()); }
+            };
+    public static final Property<View, Float> SCALE_Y =
+            new FloatProperty<View>("scaleY") {
+                @Override public void setValue(View view, float value) { view.setScaleY(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getScaleY()); }
+            };
+    public static final Property<View, Float> ROTATION =
+            new FloatProperty<View>("rotation") {
+                @Override public void setValue(View view, float value) { view.setRotation(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getRotation()); }
+            };
+    public static final Property<View, Float> ROTATION_X =
+            new FloatProperty<View>("rotationX") {
+                @Override public void setValue(View view, float value) { view.setRotationX(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getRotationX()); }
+            };
+    public static final Property<View, Float> ROTATION_Y =
+            new FloatProperty<View>("rotationY") {
+                @Override public void setValue(View view, float value) { view.setRotationY(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getRotationY()); }
+            };
+    public static final Property<View, Float> X =
+            new FloatProperty<View>("x") {
+                @Override public void setValue(View view, float value) { view.setX(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getX()); }
+            };
+    public static final Property<View, Float> Y =
+            new FloatProperty<View>("y") {
+                @Override public void setValue(View view, float value) { view.setY(value); }
+                @Override public Float get(View view) { return Float.valueOf(view.getY()); }
+            };
 
     public static final int TEXT_ALIGNMENT_INHERIT = 0;
     public static final int TEXT_ALIGNMENT_GRAVITY = 1;
@@ -498,7 +557,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         //  - 两个 spec 都是 EXACTLY 且与当前 measured size 一致时无需重测
         //  - 非 forceLayout 时命中上次 measure cache 可直接复用尺寸
         //  - 真正执行过 measure 才置 PFLAG_LAYOUT_REQUIRED
-        final boolean forceLayout = mLayoutRequested;
+        boolean hostLayoutRequested = false;
+        try {
+            hostLayoutRequested = VmContext.takeLayoutRequested(this);
+        } catch (Throwable ignored) {
+        }
+        final boolean forceLayout = mLayoutRequested || hostLayoutRequested;
         final boolean specChanged =
                 widthMeasureSpec != mOldWidthMeasureSpec
                 || heightMeasureSpec != mOldHeightMeasureSpec;
@@ -854,6 +918,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
                 } catch (Throwable ignored) {
                 }
             }
+        } else {
+            // 祖先已残留 FORCE_LAYOUT 时，按 AOSP 语义本应已存在一次待执行
+            // traversal；但宿主的 layout 请求可能在叠加窗口/前一次遍历中被
+            // 消费而丢失，之后所有 requestLayout 都会被这个陈旧标记拦住，
+            // 导致可见性切换（GONE→VISIBLE）等永远不再 measure/layout。
+            // 这里仍通知宿主并沿祖先链登记本视图（宿主侧脏集合会被
+            // View.measure 通过 takeLayoutRequested 消费并强制进入 onMeasure），
+            // 避免布局更新被永久吞掉。
+            try {
+                VmContext.requestLayout(this);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -1018,22 +1094,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (alpha < 0f) alpha = 0f;
         if (alpha > 1f) alpha = 1f;
         if (mAlpha != alpha) {
-            Log.i("NestAlpha", getClass().getName() + "@"
-                    + System.identityHashCode(this) + " " + mAlpha + "->" + alpha);
-            if (alpha == 0f || (alpha > 0f && alpha < 1.0E-30f)) {
-                try {
-                    StackTraceElement[] st = Thread.currentThread().getStackTrace();
-                    StringBuilder sb = new StringBuilder("ST ");
-                    for (int i = 0; i < st.length && i < 16; i++) {
-                        sb.append(st[i].getClassName()).append('.')
-                          .append(st[i].getMethodName()).append('@')
-                          .append(st[i].getLineNumber()).append(" <- ");
-                    }
-                    Log.i("NestAlphaST", sb.toString());
-                } catch (Throwable t) {
-                    Log.i("NestAlphaST", "err " + t);
-                }
-            }
             mAlpha = alpha;
             invalidate();
         }
@@ -1291,8 +1351,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean performClick() {
-        Log.i("NestTouchTrace", "performClick " + getClass().getName()
-                + " enabled=" + mEnabled + " listener=" + (mOnClickListener != null));
+        android.util.Log.i("NestVmTouchRoute", "performClick " + getClass().getName() + " enabled=" + mEnabled + " listener=" + (mOnClickListener == null ? "null" : mOnClickListener.getClass().getName()));
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
@@ -1403,10 +1462,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         if (!result && onTouchEvent(event)) {
             result = true;
         }
-        if (result && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-            Log.i("NestTouchTrace", "View.hit " + getClass().getName()
-                    + " clickable=" + isClickable() + " listener=" + (mOnTouchListener != null));
-        }
         return result;
     }
 
@@ -1469,9 +1524,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             }
             case MotionEvent.ACTION_UP: {
                 final boolean wasPressed = mPressed;
-                Log.i("NestTouchTrace", "UP " + getClass().getName() + " pressed=" + wasPressed
-                        + " long=" + mHasPerformedLongPress + " cancel=" + mCancelNextUpEvent
-                        + " clickable=" + clickable + " listener=" + (mOnClickListener != null));
+                if (mClickable) android.util.Log.i("NestVmTouchRoute", "up " + getClass().getName() + " pressed=" + wasPressed + " long=" + mHasPerformedLongPress + " cancelNext=" + mCancelNextUpEvent + " xy=" + event.getX() + "," + event.getY());
                 boolean clickHandled = false;
                 if (wasPressed && !mHasPerformedLongPress && !mCancelNextUpEvent) {
                     if (clickable) {
@@ -1928,11 +1981,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             mBackground.unscheduleSelf(null);
         }
         mBackground = background;
-        if (background != null && background.getClass().getName().contains("GradientDrawable")) {
-            android.util.Log.i("NestVmBgDbg", "View.setBackgroundDrawable " + getClass().getName() + " bg=0x"
-                    + Integer.toHexString(((android.graphics.drawable.GradientDrawable) background).getColor().getDefaultColor())
-                    + " mBackgroundColor=0x" + Integer.toHexString(mBackgroundColor));
-        }
         if (background != null) {
             background.setCallback(mDrawableCallback);
             background.setBounds(0, 0, getWidth(), getHeight());

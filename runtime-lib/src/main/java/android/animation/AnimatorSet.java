@@ -34,6 +34,8 @@ public class AnimatorSet extends Animator {
     private final ArrayList<AnimatorListener> mListeners =
             new ArrayList<AnimatorListener>();
     private TimeInterpolator mInterpolator;
+    private boolean mDurationSet;
+    private long mSetDuration;
     private Handler mTimer;
     private float mTimeScale = 1f;
     private long mCurrentPlayTime;
@@ -78,9 +80,16 @@ public class AnimatorSet extends Animator {
         }
     }
 
+    private void applySetOptions(Animator animator) {
+        if (animator == null) return;
+        if (mDurationSet) animator.setDuration(mSetDuration);
+        if (mInterpolator != null) animator.setInterpolator(mInterpolator);
+    }
+
     private void addChild(Animator animator) {
         if (animator != null && !mChildren.contains(animator)) {
             mChildren.add(animator);
+            applySetOptions(animator);
         }
     }
 
@@ -175,6 +184,7 @@ public class AnimatorSet extends Animator {
         for (int i = 0; i < mChildren.size(); i++) {
             Animator child = mChildren.get(i);
             if (child == null) continue;
+            applySetOptions(child);
             child.setStartDelay(starts[i]);
             child.setTimeScale(mTimeScale);
             long childEnd = starts[i] + scaledDurationFor(child);
@@ -286,8 +296,23 @@ public class AnimatorSet extends Animator {
     }
 
     @Override
+    public AnimatorSet setDuration(long duration) {
+        mDurationSet = true;
+        mSetDuration = Math.max(1L, duration);
+        for (int i = 0; i < mChildren.size(); i++) {
+            Animator child = mChildren.get(i);
+            if (child != null) child.setDuration(mSetDuration);
+        }
+        return this;
+    }
+
+    @Override
     public void setInterpolator(TimeInterpolator value) {
         mInterpolator = value;
+        for (int i = 0; i < mChildren.size(); i++) {
+            Animator child = mChildren.get(i);
+            if (child != null) child.setInterpolator(value);
+        }
     }
 
     @Override

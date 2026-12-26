@@ -114,6 +114,16 @@ public class JSONTokener {
     }
 
     private int nextCleanInternal() throws JSONException {
+        long scan = VmJson.scanClean(in, pos);
+        int c = (int) scan;
+        pos = (int) (scan >> 32);
+        if (c == -2) {
+            throw syntaxError("Unterminated comment");
+        }
+        return c;
+    }
+
+    private int nextCleanInternalFallback() throws JSONException {
         while (pos < in.length()) {
             int c = in.charAt(pos++);
             switch (c) {
@@ -191,6 +201,17 @@ public class JSONTokener {
      * @param quote either ' or ".
      */
     public String nextString(char quote) throws JSONException {
+        long scan = VmJson.scanString(in, pos, quote);
+        int kind = (int) scan;
+        if (kind == 0 || kind == 1) {
+            int end = (int) (scan >> 32);
+            int start = pos;
+            pos = end;
+            if (kind == 0) {
+                return new String(in.substring(start, end - 1));
+            }
+            return VmJson.unescapeString(in, start, end - 1);
+        }
         /*
          * For strings that are free of escape sequences, we can just extract
          * the result as a substring of the input. But if we encounter an escape
@@ -334,13 +355,8 @@ public class JSONTokener {
      */
     private String nextToInternal(String excluded) {
         int start = pos;
-        for (; pos < in.length(); pos++) {
-            char c = in.charAt(pos);
-            if (c == '\r' || c == '\n' || excluded.indexOf(c) != -1) {
-                return in.substring(start, pos);
-            }
-        }
-        return in.substring(start);
+        pos = VmJson.scanTo(in, pos, excluded);
+        return in.substring(start, pos);
     }
 
     /**

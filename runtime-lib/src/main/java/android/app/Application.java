@@ -2,6 +2,7 @@ package android.app;
 
 import android.content.ComponentCallbacks;
 import android.content.Context;
+import android.util.Log;
 import android.content.ContextWrapper;
 import android.content.res.Configuration;
 
@@ -96,6 +97,9 @@ public class Application extends ContextWrapper {
         if (callback == null) throw new NullPointerException("callback == null");
         synchronized (mActivityLifecycleCallbacks) {
             mActivityLifecycleCallbacks.add(callback);
+            Log.i("NestVmAppDiag", "register app=" + getClass().getName() + "@"
+                    + System.identityHashCode(this) + " cb=" + callback.getClass().getName()
+                    + " count=" + mActivityLifecycleCallbacks.size());
         }
     }
 
@@ -183,6 +187,9 @@ public class Application extends ContextWrapper {
 
     public void dispatchActivityResumed(Activity activity) {
         ActivityLifecycleCallbacks[] callbacks = collectActivityLifecycleCallbacks();
+        Log.i("NestVmAppDiag", "resume app=" + getClass().getName() + "@"
+                + System.identityHashCode(this) + " cbs=" + (callbacks == null ? 0 : callbacks.length)
+                + " act=" + (activity == null ? "null" : activity.getClass().getName()));
         if (callbacks != null) {
             for (ActivityLifecycleCallbacks cb : callbacks) cb.onActivityResumed(activity);
         }

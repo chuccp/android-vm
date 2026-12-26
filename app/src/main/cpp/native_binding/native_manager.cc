@@ -1003,7 +1003,32 @@ void NativeManager::AddGuestNativeSearchPath(const std::string& path) {
   }
 }
 
-static thread_local std::string g_cur_guest_native_desc;
+// 热路径只保存当前 guest native 方法的指针与轻量标志；完整描述符字符串
+// 只在诊断日志/转储真正需要时懒构造，避免每次 native 调用复制+拼接分配。
+static thread_local const VMethod* g_cur_guest_native_method = nullptr;
+static thread_local std::string g_cur_guest_native_override;
+static thread_local std::string g_cur_guest_native_desc_cache;
+static thread_local bool g_cur_guest_native_desc_valid = false;
+static thread_local uint32_t g_cur_guest_native_flags = 0;
+static void InvalidateCurrentGuestNativeDesc() {
+  g_cur_guest_native_desc_valid = false;
+}
+static uint32_t ComputeCurrentGuestNativeFlags(const VMethod* m) {
+  if (m == nullptr) return 0;
+  uint32_t flags = 0;
+  const std::string& name = m->name;
+  const std::string* desc =
+      m->declaring != nullptr ? &m->declaring->descriptor : nullptr;
+  auto contains = [&](const char* needle) {
+    if (name.find(needle) != std::string::npos) return true;
+    return desc != nullptr && desc->find(needle) != std::string::npos;
+  };
+  if (contains("doCommandNative")) {
+    flags |= kNativeCurrentDoCommand | kNativeCurrentSecurityTrace;
+  }
+  if (contains("cL")) flags |= kNativeCurrentSecurityTrace;
+  return flags;
+}
 bool NativeManager::LoadGuestNativeLibrary(
     JNIEnvExt* env, const std::string& path, VObject* class_loader,
     std::string* error_msg) {
@@ -1295,20 +1320,32 @@ bool NativeManager::LoadGuestNativeLibrary(
   VObject* old_override = env->class_loader;
   env->class_loader = class_loader;
   const auto onload_started = std::chrono::steady_clock::now();
-  std::string saved_diag_desc = g_cur_guest_native_desc;
+  const VMethod* saved_method = g_cur_guest_native_method;
+  std::string saved_override = std::move(g_cur_guest_native_override);
+  uint32_t saved_flags = g_cur_guest_native_flags;
+  g_cur_guest_native_override.clear();
   if (library_path.find("libsgmainso") != std::string::npos) {
     NestVmWatchSetBase(loaded.module_base);
   }
   if (nestvm::runtime::VerboseDiagnosticsEnabled() ||
       library_path.find("libsgmainso") != std::string::npos) {
     const size_t slash_pos = guest_virtual_path.find_last_of('/');
-    g_cur_guest_native_desc =
+    g_cur_guest_native_method = nullptr;
+    g_cur_guest_native_override =
         "JNI_OnLoad:" +
         guest_virtual_path.substr(slash_pos == std::string::npos ? 0 : slash_pos + 1);
+    g_cur_guest_native_flags = kNativeCurrentOnLoad;
+    if (g_cur_guest_native_override.find("libsgmainso") != std::string::npos) {
+      g_cur_guest_native_flags |= kNativeCurrentSgOnLoad;
+    }
   }
+  InvalidateCurrentGuestNativeDesc();
   nativevm::NativeCallResult on_load =
       guest_runtime_->CallJniOnLoadForModule(loaded.module_generation);
-  g_cur_guest_native_desc = std::move(saved_diag_desc);
+  g_cur_guest_native_method = saved_method;
+  g_cur_guest_native_override = std::move(saved_override);
+  g_cur_guest_native_flags = saved_flags;
+  InvalidateCurrentGuestNativeDesc();
   const auto onload_finished = std::chrono::steady_clock::now();
   env->class_loader = old_override;
 #if defined(__ANDROID__)
@@ -1374,7 +1411,27 @@ bool NativeManager::ResolveGuestNative(VMethod* method) {
 }
 
 
-const std::string& NativeCurrentGuestMethod() { return g_cur_guest_native_desc; }
+uint32_t NativeCurrentGuestMethodFlags() { return g_cur_guest_native_flags; }
+
+const std::string& NativeCurrentGuestMethod() {
+  if (!g_cur_guest_native_desc_valid) {
+    if (!g_cur_guest_native_override.empty()) {
+      g_cur_guest_native_desc_cache = g_cur_guest_native_override;
+    } else if (g_cur_guest_native_method != nullptr) {
+      const VMethod* m = g_cur_guest_native_method;
+      g_cur_guest_native_desc_cache.clear();
+      if (m->declaring != nullptr) {
+        g_cur_guest_native_desc_cache += m->declaring->descriptor;
+        g_cur_guest_native_desc_cache += '.';
+      }
+      g_cur_guest_native_desc_cache += m->name;
+    } else {
+      g_cur_guest_native_desc_cache.clear();
+    }
+    g_cur_guest_native_desc_valid = true;
+  }
+  return g_cur_guest_native_desc_cache;
+}
 
 #if defined(__ANDROID__)
 // 临时诊断：记录正在执行的 guest native 调用，>5s 未返回则由看门狗打印，定位卡死点。
@@ -1408,6 +1465,33 @@ void NativeWatchdogLoop() {
     // 保留槽位卡死日志即可。
     ++diag_ticks;
     const long long now = NativeWatchNowMs();
+#if defined(__ANDROID__)
+    if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+      static uint64_t last_exec = 0, last_insns = 0, last_blocks = 0,
+                      last_fallback = 0, last_boundary = 0;
+      const uint64_t exec = nestvm::nativevm::A64JitExecutionCount();
+      const uint64_t insns = nestvm::nativevm::A64JitInstructionCount();
+      const uint64_t blocks = nestvm::nativevm::A64JitCompiledBlockCount();
+      const uint64_t fallback = nestvm::nativevm::A64JitFallbackCount();
+      const uint64_t boundary = nestvm::nativevm::A64JitBoundaryCount();
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmJitStats",
+          "d_exec=%llu d_insns=%llu d_blocks=%llu "
+          "d_fallback=%llu d_boundary=%llu top_fallback=%s top_boundary=%s",
+          (unsigned long long)(exec - last_exec),
+          (unsigned long long)(insns - last_insns),
+          (unsigned long long)(blocks - last_blocks),
+          (unsigned long long)(fallback - last_fallback),
+          (unsigned long long)(boundary - last_boundary),
+          nestvm::nativevm::A64JitFallbackTopString().c_str(),
+          nestvm::nativevm::A64JitBoundaryTopString().c_str());
+      last_exec = exec;
+      last_insns = insns;
+      last_blocks = blocks;
+      last_fallback = fallback;
+      last_boundary = boundary;
+    }
+#endif
     for (int i = 0; i < kNativeInflightSlots; ++i) {
       NativeInflightSlot& slot = g_native_inflight[i];
       std::lock_guard<std::mutex> lock(slot.mu);
@@ -1415,14 +1499,15 @@ void NativeWatchdogLoop() {
       if (now - slot.start_ms >= 5000) {
         slot.logged = true;
         __android_log_print(ANDROID_LOG_INFO, "NestVmNativeStuck",
-                            "tid=%d in %s for %lldms jit_execs=%llu jit_insns=%llu blocks=%llu fallbacks=%llu boundaries=%llu top=%s",
+                            "tid=%d in %s for %lldms jit_execs=%llu jit_insns=%llu blocks=%llu fallbacks=%llu boundaries=%llu top=%s btop=%s",
                             slot.tid, slot.name.c_str(), now - slot.start_ms,
                             (unsigned long long)nestvm::nativevm::A64JitExecutionCount(),
                             (unsigned long long)nestvm::nativevm::A64JitInstructionCount(),
                             (unsigned long long)nestvm::nativevm::A64JitCompiledBlockCount(),
                             (unsigned long long)nestvm::nativevm::A64JitFallbackCount(),
                             (unsigned long long)nestvm::nativevm::A64JitBoundaryCount(),
-                            nestvm::nativevm::A64JitFallbackTopString().c_str());
+                            nestvm::nativevm::A64JitFallbackTopString().c_str(),
+                            nestvm::nativevm::A64JitBoundaryTopString().c_str());
       }
     }
   }
@@ -1525,12 +1610,21 @@ bool NativeManager::InvokeGuestNative(
 #endif
   const bool diag_entered = NativeDiagBegin(method);
   struct CurGuestMethodGuard {
-    std::string prev;
-    ~CurGuestMethodGuard() { g_cur_guest_native_desc = std::move(prev); }
-  } cur_guest_guard{g_cur_guest_native_desc};
-  g_cur_guest_native_desc =
-      (method->declaring != nullptr ? method->declaring->descriptor + "." : std::string()) +
-      method->name;
+    const VMethod* prev_method;
+    std::string prev_override;
+    uint32_t prev_flags;
+    ~CurGuestMethodGuard() {
+      g_cur_guest_native_method = prev_method;
+      g_cur_guest_native_override = std::move(prev_override);
+      g_cur_guest_native_flags = prev_flags;
+      InvalidateCurrentGuestNativeDesc();
+    }
+  } cur_guest_guard{g_cur_guest_native_method, std::move(g_cur_guest_native_override),
+                    g_cur_guest_native_flags};
+  g_cur_guest_native_method = method;
+  g_cur_guest_native_override.clear();
+  g_cur_guest_native_flags = ComputeCurrentGuestNativeFlags(method);
+  InvalidateCurrentGuestNativeDesc();
   const bool native_verbose = nestvm::runtime::VerboseDiagnosticsEnabled();
 #if defined(__ANDROID__)
   if (nestvm::runtime::ThrowProbeAllEnabled() && method->name == "cL" && arg_count > 0 &&
@@ -1562,11 +1656,11 @@ bool NativeManager::InvokeGuestNative(
 #endif
   if (native_verbose && method->name == "nativeSetOsmssFunctionBridge") {
     __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "InvokeGuestNative enter %s desc=%s",
-                        g_cur_guest_native_desc.c_str(), (method->access_flags & 0x100) ? "native" : "nonnative");
+                        NativeCurrentGuestMethod().c_str(), (method->access_flags & 0x100) ? "native" : "nonnative");
   }
   if (native_verbose && (method->name == "doCommandNative" || method->name == "cL")) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "InvokeGuestNative enter %s",
-                        g_cur_guest_native_desc.c_str());
+                        NativeCurrentGuestMethod().c_str());
     if (method->name == "doCommandNative") {
       __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "enter cmd=%d argc=%zu a1=%p",
                           arg_count > 0 ? args[0].i : -999, arg_count,
@@ -1638,7 +1732,7 @@ bool NativeManager::InvokeGuestNative(
   if (native_verbose && (method->name == "doCommandNative" || method->name == "cL" ||
       method->name == "nativeSetOsmssFunctionBridge")) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni", "InvokeGuestNative leave %s ok=%d err=%s",
-                        g_cur_guest_native_desc.c_str(), guest.ok ? 1 : 0, guest.error.c_str());
+                        NativeCurrentGuestMethod().c_str(), guest.ok ? 1 : 0, guest.error.c_str());
   }
 #if defined(__ANDROID__)
   NativeWatchExit(watch_slot);
@@ -1910,6 +2004,18 @@ uint64_t NativeManager::MapGuestNamedMemory(const std::string& name,
 SharedLibrary* NativeManager::Find(const std::string& path) {
   std::lock_guard<std::mutex> lock(library_mutex_);
   return FindLocked(path);
+}
+
+SharedLibrary* NativeManager::FindLoadedGuestLibrary(const std::string& path) {
+  if (IsPlatformLibraryName(path)) return Find(path);
+  std::string library_path;
+  std::string resolve_error;
+  std::lock_guard<std::mutex> lock(library_mutex_);
+  if (!ResolveGuestNativeLibraryPath(path, guest_native_search_paths_, &library_path,
+                                     &resolve_error)) {
+    return nullptr;
+  }
+  return FindLocked(library_path);
 }
 
 bool NativeManager::LoadNativeLibrary(JNIEnvExt* env, const std::string& path,

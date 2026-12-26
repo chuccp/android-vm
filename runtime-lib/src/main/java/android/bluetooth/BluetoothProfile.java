@@ -16,6 +16,18 @@ public interface BluetoothProfile {
     int AVRCP_CONTROLLER = 12;
     int AVRCP = 17;
 
+    default java.util.List<BluetoothDevice> getConnectedDevices() {
+        return new java.util.ArrayList<>();
+    }
+
+    default java.util.List<BluetoothDevice> getDevicesMatchingConnectionStates(int[] states) {
+        return new java.util.ArrayList<>();
+    }
+
+    default int getConnectionState(BluetoothDevice device) {
+        return STATE_DISCONNECTED;
+    }
+
     public interface ServiceListener {
 
 

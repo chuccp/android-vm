@@ -9,6 +9,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.widget.EditText;
+import java.util.ArrayList;
 
 /**
  * The single host IME proxy for Guest editable nodes. It is created only for
@@ -25,6 +26,10 @@ public final class EditorView extends EditText {
     private final Listener listener;
     private int objectId;
     private boolean syncing;
+    private int lastInputType = -1;
+    /** 最近通过 IME 发布给 guest 的文本（含历史前缀），用于识别场景快照回显的陈旧文本，
+     *  避免 user 连续输入时被上一帧 GPU/guest 快照回写截断（输入丢字）。 */
+    private final ArrayList<String> recentPublished = new ArrayList<>();
 
     public EditorView(Context context, Listener listener) {
         super(context);
@@ -51,17 +56,30 @@ public final class EditorView extends EditText {
 
     public void bind(int objectId, String text, int inputType, boolean focused) {
         boolean sameNode = this.objectId == objectId;
+        if (!sameNode) recentPublished.clear();
         this.objectId = objectId;
+        String value = text == null ? "" : text;
         syncing = true;
         try {
-            String value = text == null ? "" : text;
             if (!value.contentEquals(getText())) {
-                setText(value);
-                setSelection(value.length());
+                // 同一可编辑节点仍有焦点时，场景快照可能落后于宿主 IME 刚输入的文本。
+                // 若快照文本正是我们此前发布过的旧值（前缀），保留宿主文本和光标；
+                // 其他差异才视为 guest 侧程序化改值（如清空/格式化）。
+                boolean staleOwnEcho = sameNode && isFocused()
+                        && recentPublished.contains(value);
+                if (!staleOwnEcho) {
+                    setText(value);
+                    setSelection(value.length());
+                    recentPublished.clear();
+                }
             } else if (!sameNode) {
                 setSelection(value.length());
             }
-            setInputType(normalizeInputType(inputType));
+            int normalizedType = normalizeInputType(inputType);
+            if (normalizedType != lastInputType) {
+                setInputType(normalizedType);
+                lastInputType = normalizedType;
+            }
         } finally {
             syncing = false;
         }
@@ -72,6 +90,8 @@ public final class EditorView extends EditText {
 
     public void clearBinding() {
         objectId = 0;
+        lastInputType = -1;
+        recentPublished.clear();
     }
 
     public int boundObjectId() {
@@ -82,7 +102,14 @@ public final class EditorView extends EditText {
         if (syncing || objectId == 0) return;
         int start = Math.max(0, getSelectionStart());
         int end = Math.max(0, getSelectionEnd());
-        listener.onTextChanged(objectId, getText().toString(), start, end, kind);
+        String text = getText().toString();
+        if (text != null && !text.isEmpty()
+                && (recentPublished.isEmpty()
+                    || !recentPublished.get(recentPublished.size() - 1).equals(text))) {
+            recentPublished.add(text);
+            if (recentPublished.size() > 32) recentPublished.remove(0);
+        }
+        listener.onTextChanged(objectId, text, start, end, kind);
     }
 
     @Override

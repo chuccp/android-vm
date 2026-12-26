@@ -53,9 +53,11 @@ void RequestGuestExecutionCancel() {
   VMState* s = scope::CurrentVMState();
   if (s != nullptr) {
     s->execution_cancel_requested.store(true, std::memory_order_release);
+    MarkGuestExecutionCancelPending();
     NotifySessionWaiting(s);
   } else {
     g_guest_execution_cancelled.store(true, std::memory_order_release);
+    MarkGuestExecutionCancelPending();
     GuestRuntimeNotifyAll();
     GuestEventLoopWake();
   }
@@ -65,9 +67,11 @@ void RequestGuestExecutionCancelForState(void* state) {
   VMState* s = static_cast<VMState*>(state);
   if (s != nullptr) {
     s->execution_cancel_requested.store(true, std::memory_order_release);
+    MarkGuestExecutionCancelPending();
     NotifySessionWaiting(s);
   } else {
     g_guest_execution_cancelled.store(true, std::memory_order_release);
+    MarkGuestExecutionCancelPending();
     GuestRuntimeNotifyAll();
     GuestEventLoopWake();
   }

@@ -158,7 +158,7 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
     entry.virtual_data = std::move(projected);
     entry.guest_path = guest_path;
 #if defined(__ANDROID__)
-    if (guest_path == "/proc/self/status") {
+    if (nestvm::runtime::VerboseDiagnosticsEnabled() && guest_path == "/proc/self/status") {
       static std::atomic<int> status_open_logs{0};
       if (status_open_logs.fetch_add(1) < 6) {
         __android_log_print(ANDROID_LOG_INFO, "NestVmStatLog",
@@ -411,7 +411,8 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
       return GuestSyscallResult::Error(EFAULT);
     }
 #if defined(__ANDROID__)
-    if (virtual_data.rfind("Name:\tcom.sinyee", 0) == 0) {
+    if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
+        virtual_data.rfind("Name:\tcom.sinyee", 0) == 0) {
       static std::atomic<int> status_read_logs{0};
       if (status_read_logs.fetch_add(1) < 12) {
         __android_log_print(ANDROID_LOG_INFO, "NestVmStatLog",

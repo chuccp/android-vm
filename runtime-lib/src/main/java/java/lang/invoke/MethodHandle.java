@@ -24,6 +24,9 @@ public abstract class MethodHandle {
     // VM dispatch 读取面（按字段名取；勿改名）
     final MemberName member;
     final MethodType type;
+    // 兼容 Unsafe 探测 ART MethodHandle::artFieldOrMethod 的 VM 侧令牌槽
+    //（HiddenApiBypass 等会 putLong(this, offset0, token) 后 reflectAs）。
+    long vmArtToken;
 
     protected MethodHandle(MemberName member, MethodType type) {
         this.member = Objects.requireNonNull(member, "null member");

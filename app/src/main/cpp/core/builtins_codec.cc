@@ -5,6 +5,8 @@
 #include "core/interpreter.h"
 #include "core/intrinsic.h"
 #include "core/object_access.h"
+#include "core/virtual_invoke.h"
+#include "core/class_linker.h"
 #include "core/vm_types.h"
 #include "core/builtins_api/unsafe.h"
 
@@ -241,11 +243,112 @@ Value Base64DecodeString(VMState& state, VObject*, const Value* args, size_t n, 
   return r;
 }
 
+// ---- org.json.JSONStringer.string(String) 原生转义 ----
+// JSON 序列化启动期高频：原实现逐字符 append 多次经解释器。这里一次构造
+// 转义后的 UTF-16 字符串并调用 StringBuilder.append(String) intrinsic。
+struct JsonStringerShape {
+  VClass* klass = nullptr;
+  VField* out = nullptr;
+};
+
+const JsonStringerShape* JsonStringerShapeFor(VClass* klass) {
+  static thread_local JsonStringerShape cache[4];
+  static size_t cursor = 0;
+  for (auto& entry : cache) {
+    if (entry.klass == klass) return &entry;
+  }
+  VField* out = object_access::FindInstanceFieldLit(klass, "out");
+  if (out == nullptr) return nullptr;
+  JsonStringerShape& slot = cache[cursor++ % 4];
+  slot.klass = klass;
+  slot.out = out;
+  return &slot;
+}
+
+Value JsonStringerString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  if (ok != nullptr) *ok = true;
+  if (self == nullptr || n < 1) return Value{};
+  VObject* value = reinterpret_cast<VObject*>(args[0].ref);
+  if (value == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "JSONStringer.string null");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  VClass* string_klass = state.linker != nullptr ? state.linker->StringClass() : nullptr;
+  if (string_klass == nullptr || value->klass != string_klass) {
+    state.ThrowNew("Ljava/lang/ClassCastException;", "not a String");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  VString* src = reinterpret_cast<VString*>(value);
+  const int32_t len = src->length;
+  const uint16_t* chars = src->chars();
+  std::u16string escaped;
+  escaped.reserve(static_cast<size_t>(len) + 10);
+  escaped.push_back(u'"');
+  for (int32_t i = 0; i < len; ++i) {
+    const uint16_t c = chars[i];
+    switch (c) {
+      case '"': escaped += u"\\\""; break;
+      case '\\': escaped += u"\\\\"; break;
+      case '/': escaped += u"\\/"; break;
+      case '\t': escaped += u"\\t"; break;
+      case '\b': escaped += u"\\b"; break;
+      case '\n': escaped += u"\\n"; break;
+      case '\r': escaped += u"\\r"; break;
+      case '\f': escaped += u"\\f"; break;
+      default:
+        if (c <= 0x1f) {
+          static const char16_t kHex[] = u"0123456789abcdef";
+          escaped += u"\\u00";
+          escaped += kHex[(c >> 4) & 0xf];
+          escaped += kHex[c & 0xf];
+        } else {
+          escaped += static_cast<char16_t>(c);
+        }
+        break;
+    }
+  }
+  escaped.push_back(u'"');
+  const JsonStringerShape* shape = JsonStringerShapeFor(self->klass);
+  if (shape == nullptr) {
+    state.ThrowNew("Ljava/lang/InternalError;", "JSONStringer.out missing");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  VObject* out = reinterpret_cast<VObject*>(
+      object_access::GetRefField(self, shape->out->offset));
+  if (out == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "JSONStringer.out null");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  VString* piece = state.linker->AllocString(escaped);
+  if (piece == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "JSONStringer string");
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  Value arg{};
+  arg.ref = reinterpret_cast<ObjHeader*>(piece);
+  Value result{};
+  if (!InvokeVirtualByName(state, out, "append", {"Ljava/lang/String;"},
+                           "Ljava/lang/StringBuilder;", &arg, 1, &result)) {
+    if (ok != nullptr) *ok = false;
+    return Value{};
+  }
+  return Value{};
+}
+
 }  // namespace
 
 bool BindRuntimeCodecIntrinsics(VClass* klass, const std::string& desc) {
   if (desc == "Landroid/util/Base64;") {
     BindMethod(klass, "decode", {"Ljava/lang/String;", "I"}, "[B", Base64DecodeString);
+    return true;
+  }
+  if (desc == "Lorg/json/JSONStringer;") {
+    BindMethod(klass, "string", {"Ljava/lang/String;"}, "V", JsonStringerString);
     return true;
   }
   return false;

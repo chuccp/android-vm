@@ -76,7 +76,7 @@ inline bool InvokeVirtualByName(VMState& state, VObject* receiver, const char* n
     uint16_t len;
     char key[kKeyCap];
   };
-  constexpr size_t kResolveSlots = 512;
+  constexpr size_t kResolveSlots = 128;
   static thread_local ResolveCacheEntry resolve_cache[kResolveSlots] = {};
   const uint64_t epoch = state.session_generation;
   ResolveCacheEntry* cache_slot = nullptr;

@@ -795,6 +795,62 @@ const ResPkg* FindPkg(const ResTableData& t, uint32_t id, const std::string& nam
 }
 }  // namespace
 
+
+// ---- 解压后 dex 的跨进程磁盘缓存 ----
+// 大 APK（如 19 dex ≈170MB）的 classesN.dex 以 deflate 存放，若每次进程冷启动都
+// 从 zip 重新 inflate，会固定占用 1s+ 的单核时间。ART 直装不会做这次解压
+// （设备上 dex 通常是 stored/映射后的 oat）；这里把 inflate 结果落到 APK 旁的
+// .dex_cache 目录，用 APK size/mtime + 每个 entry 原始大小校验版本，命中时直接
+// 读回未压缩字节。首次仍正常解压并写入缓存，不改变任何字节语义。
+std::string DexCacheDir(const std::string& apk_path) {
+  return apk_path + ".dex_cache";
+}
+
+bool ReadWholeFile(const std::string& path, std::vector<uint8_t>* out) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    ::close(fd);
+    return false;
+  }
+  out->resize(static_cast<size_t>(st.st_size));
+  size_t done = 0;
+  while (done < out->size()) {
+    ssize_t n = ::read(fd, out->data() + done, out->size() - done);
+    if (n <= 0) {
+      ::close(fd);
+      out->clear();
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  return true;
+}
+
+bool WriteWholeFileAtomic(const std::string& path, const uint8_t* data, size_t size) {
+  std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  size_t done = 0;
+  while (done < size) {
+    ssize_t n = ::write(fd, data + done, size - done);
+    if (n <= 0) {
+      ::close(fd);
+      ::unlink(tmp.c_str());
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
 bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) {
   // 从尾部找 EOCD（注释最长 64K）
   if (zip_size < 22) {
@@ -895,46 +951,102 @@ bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) 
                           e.method});
   }
 
-  // multidex 的各 classesN.dex 互相独立：按可用核心并行解压（APK 内 dex 通常
-  // 是 deflate），最后按既有 multidex 顺序装配，保持与 Android DexPathList 一致。
+  // multidex 的各 classesN.dex 互相独立：优先读跨进程未压缩缓存；未命中时
+  // 按可用核心并行解压（APK 内 dex 通常是 deflate），并落盘供下次冷启动复用。
   std::vector<std::vector<uint8_t>> results(jobs.size());
   if (!jobs.empty()) {
-    std::atomic<size_t> next{0};
-    std::atomic<bool> failed{false};
-    std::mutex error_mutex;
-    std::string first_error;
-    auto worker = [&]() {
-      for (;;) {
-        const size_t index = next.fetch_add(1, std::memory_order_relaxed);
-        if (index >= jobs.size()) return;
-        if (failed.load(std::memory_order_relaxed)) return;
-        const DexJob& job = jobs[index];
-        bool ok = true;
-        if (job.method == kMethodStored) {
-          results[index].assign(job.src, job.src + job.compressed_size);
-        } else {
-          ok = Inflate(job.src, job.compressed_size, job.uncompressed_size,
-                       &results[index]);
-        }
-        if (!ok) {
-          std::lock_guard<std::mutex> lock(error_mutex);
-          if (first_error.empty()) first_error = "inflate failed: " + job.name;
-          failed.store(true, std::memory_order_relaxed);
-          return;
+    uint64_t total_uncompressed = 0;
+    for (const auto& job : jobs) total_uncompressed += job.uncompressed_size;
+    bool cache_enabled = !path_.empty() && total_uncompressed >= (8ull << 20);
+    struct stat apk_st {};
+    const bool apk_stat_ok = cache_enabled && ::stat(path_.c_str(), &apk_st) == 0;
+    if (!apk_stat_ok) cache_enabled = false;
+    const std::string cache_dir = DexCacheDir(path_);
+    std::string cache_meta;
+    if (cache_enabled) {
+      cache_meta = "v1\t" + std::to_string(static_cast<long long>(apk_st.st_size)) +
+                   "\t" + std::to_string(static_cast<long long>(apk_st.st_mtime)) +
+                   "\t" + std::to_string(static_cast<long long>(apk_st.st_mtim.tv_nsec)) +
+                   "\t" + std::to_string(jobs.size()) + "\n";
+      for (const auto& job : jobs) {
+        cache_meta += job.name + "\t" + std::to_string(job.uncompressed_size) + "\n";
+      }
+    }
+    // 命中缓存：校验 meta 与全部 dex 文件长度/魔数；任一失败则回退正常解压。
+    bool cache_hit = false;
+    if (cache_enabled) {
+      int mfd = ::open((cache_dir + "/meta.txt").c_str(), O_RDONLY | O_CLOEXEC);
+      if (mfd >= 0) {
+        std::string got(2048, '\0');
+        ssize_t gn = ::read(mfd, &got[0], got.size());
+        ::close(mfd);
+        if (gn > 0) {
+          got.resize(static_cast<size_t>(gn));
+          if (got == cache_meta) {
+            cache_hit = true;
+            for (size_t i = 0; i < jobs.size(); ++i) {
+              std::vector<uint8_t> bytes;
+              if (!ReadWholeFile(cache_dir + "/" + std::to_string(i) + ".bin", &bytes) ||
+                  bytes.size() != jobs[i].uncompressed_size ||
+                  bytes.size() < 4 || std::memcmp(bytes.data(), "dex\n", 4) != 0) {
+                cache_hit = false;
+                break;
+              }
+              results[i] = std::move(bytes);
+            }
+          }
         }
       }
-    };
-    unsigned workers = std::min<unsigned>(
-        static_cast<unsigned>(jobs.size()),
-        std::max(1u, std::thread::hardware_concurrency()));
-    std::vector<std::thread> threads;
-    threads.reserve(workers > 0 ? workers - 1 : 0);
-    for (unsigned i = 1; i < workers; ++i) threads.emplace_back(worker);
-    worker();
-    for (auto& thread : threads) thread.join();
-    if (failed.load()) {
-      *error = first_error.empty() ? "inflate failed" : first_error;
-      return false;
+    }
+    if (!cache_hit) {
+      if (cache_enabled) (void)::mkdir(cache_dir.c_str(), 0700);
+      std::atomic<size_t> next{0};
+      std::atomic<bool> failed{false};
+      std::mutex error_mutex;
+      std::string first_error;
+      auto worker = [&]() {
+        for (;;) {
+          const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+          if (index >= jobs.size()) return;
+          if (failed.load(std::memory_order_relaxed)) return;
+          const DexJob& job = jobs[index];
+          bool ok = true;
+          if (job.method == kMethodStored) {
+            results[index].assign(job.src, job.src + job.compressed_size);
+          } else {
+            ok = Inflate(job.src, job.compressed_size, job.uncompressed_size,
+                         &results[index]);
+          }
+          if (!ok) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (first_error.empty()) first_error = "inflate failed: " + job.name;
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          if (cache_enabled) {
+            (void)WriteWholeFileAtomic(
+                cache_dir + "/" + std::to_string(index) + ".bin",
+                results[index].data(), results[index].size());
+          }
+        }
+      };
+      unsigned workers = std::min<unsigned>(
+          static_cast<unsigned>(jobs.size()),
+          std::max(1u, std::thread::hardware_concurrency()));
+      std::vector<std::thread> threads;
+      threads.reserve(workers > 0 ? workers - 1 : 0);
+      for (unsigned i = 1; i < workers; ++i) threads.emplace_back(worker);
+      worker();
+      for (auto& thread : threads) thread.join();
+      if (failed.load()) {
+        *error = first_error.empty() ? "inflate failed" : first_error;
+        return false;
+      }
+      if (cache_enabled) {
+        (void)WriteWholeFileAtomic(cache_dir + "/meta.txt",
+                                   reinterpret_cast<const uint8_t*>(cache_meta.data()),
+                                   cache_meta.size());
+      }
     }
     for (size_t i = 0; i < jobs.size(); ++i) {
       DexBlob blob;

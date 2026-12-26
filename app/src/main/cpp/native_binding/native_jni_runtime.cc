@@ -574,9 +574,9 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
   }
   const size_t offset = static_cast<size_t>(target);
 #if defined(__ANDROID__)
-  const std::string& cur_method = NativeCurrentGuestMethod();
-  const bool sec_cmd = cur_method.find("doCommandNative") != std::string::npos;
-  const bool sg_onload = cur_method.find("libsgmainso") != std::string::npos;
+  const uint32_t cur_flags = NativeCurrentGuestMethodFlags();
+  const bool sec_cmd = (cur_flags & kNativeCurrentDoCommand) != 0;
+  const bool sg_onload = (cur_flags & kNativeCurrentSgOnLoad) != 0;
   const bool sec_verbose = nestvm::runtime::VerboseDiagnosticsEnabled();
   struct OnLoadCallTrace {
     bool active;
@@ -590,7 +590,7 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
                           static_cast<unsigned long long>(cpu.ReadX(0)),
                           static_cast<int>(env->functions->ExceptionCheck(env)));
     }
-  } trace{sec_verbose && cur_method.rfind("JNI_OnLoad:", 0) == 0,
+  } trace{sec_verbose && (cur_flags & kNativeCurrentOnLoad) != 0,
           offset, cpu, Env()};
   (void)trace;
   if (sec_verbose && (sec_cmd || sg_onload)) {
@@ -611,6 +611,8 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       std::snprintf(extra, sizeof(extra), " name=%.80s sig=%.120s",
                     name.c_str(), sig.c_str());
     }
+    const std::string cur_method =
+        sg_onload ? NativeCurrentGuestMethod() : std::string();
     __android_log_print(ANDROID_LOG_INFO,
                         sg_onload ? "NestVmSecOnLoad" : "NestVmSecJniCall",
                         "off=%zu a1=%llx a2=%llx a3=%llx a4=%llx%s%s",

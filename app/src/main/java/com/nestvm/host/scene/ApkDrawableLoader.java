@@ -69,11 +69,6 @@ public final class ApkDrawableLoader {
                     } catch (Throwable ignored) {
                     }
                 }
-                if (cache.size() <= 24) {
-                    Log.i(TAG, "load 0x" + Integer.toHexString(resId) + " -> "
-                            + d.getClass().getSimpleName() + " "
-                            + d.getIntrinsicWidth() + "x" + d.getIntrinsicHeight());
-                }
                 return d;
             }
             return null;
@@ -89,7 +84,17 @@ public final class ApkDrawableLoader {
         DisplayMetrics dm = new DisplayMetrics();
         dm.setTo(hostRes.getDisplayMetrics());
         Configuration cfg = new Configuration(hostRes.getConfiguration());
-        // 首选公开 API：ResourcesProvider 直接挂 guest APK 资源表。
+        // 先走隐藏 API addAssetPath：guest APK 是完整安装包，AssetManager 直接挂表
+        // 最稳且不会产生 ResourcesProvider.loadFromTable 的失败异常/堆栈。
+        try {
+            Resources amResources = resourcesFromAddAssetPath(dm, cfg);
+            if (amResources != null) {
+                resources = amResources;
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        // 兜底公开 API：ResourcesProvider 直接挂 guest APK 资源表。
         try {
             pfd = ParcelFileDescriptor.open(new File(apkPath),
                     ParcelFileDescriptor.MODE_READ_ONLY);
@@ -100,27 +105,35 @@ public final class ApkDrawableLoader {
             resources.addLoaders(loader);
             return;
         } catch (Throwable t) {
-            Log.w(TAG, "ResourcesProvider load failed", t);
+            Log.w(TAG, "ResourcesProvider load failed: " + t);
             closeQuietly();
         }
-        // 兜底：隐藏 API addAssetPath（未打包 resources 的 APK/怪表结构面）。
+        failed = true;
+    }
+
+    private Resources resourcesFromAddAssetPath(DisplayMetrics dm, Configuration cfg) {
+        Class<?> amc;
+        java.lang.reflect.Constructor<?> ctor;
+        java.lang.reflect.Method add;
         try {
-            Class<?> amc = Class.forName("android.content.res.AssetManager");
-            java.lang.reflect.Constructor<?> ctor = amc.getDeclaredConstructor();
+            amc = Class.forName("android.content.res.AssetManager");
+            ctor = amc.getDeclaredConstructor();
             ctor.setAccessible(true);
+            add = amc.getDeclaredMethod("addAssetPath", String.class);
+            add.setAccessible(true);
+        } catch (Throwable t) {
+            return null;
+        }
+        try {
             android.content.res.AssetManager am =
                     (android.content.res.AssetManager) ctor.newInstance();
-            java.lang.reflect.Method add = amc.getDeclaredMethod("addAssetPath", String.class);
-            add.setAccessible(true);
             Object cookie = add.invoke(am, apkPath);
             if (cookie instanceof Integer && (Integer) cookie == 0) {
-                throw new IllegalStateException("addAssetPath cookie=0");
+                return null;
             }
-            resources = new Resources(am, dm, cfg);
-            Log.i(TAG, "guest resource table via addAssetPath");
+            return new Resources(am, dm, cfg);
         } catch (Throwable t) {
-            failed = true;
-            Log.w(TAG, "guest resource table unavailable", t);
+            return null;
         }
     }
 

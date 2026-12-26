@@ -7,6 +7,8 @@
 // 锁内不调用会回调 VM/调度器的函数，需要时先取快照再解锁。
 
 #include "core/builtins.h"
+#if defined(__ANDROID__)
+#endif
 #include "core/session_data.h"
 
 #include <algorithm>
@@ -59,6 +61,10 @@
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/virtual_invoke.h"
+#include "core/object_access.h"
+#include "core/builtins_reflect_internal.h"
+#include <map>
+#include <memory>
 
 namespace nestvm::runtime {
 using namespace object_access;
@@ -104,6 +110,362 @@ std::mutex& UnsafeAtomicMu() {
   static std::mutex mu;
   return mu;
 }
+
+// ---- ART Class / MethodHandle 元数据布局兼容层 ----------------------------
+// HiddenApiBypass 等框架按 ART java.lang.Class 的原始内存布局读取
+// iFields/sFields/methods 数组指针，并用 ART MethodHandle::artFieldOrMethod
+// 临时令牌 + MethodHandles.reflectAs 回映成员镜像。VM 的 Class 对象实际是
+// host VClass*，直接按 ART 偏移做 Unsafe.getLong 会把 VClass 内部 host
+// 指针误当 guest 数组（曾触发 new Object[16亿] 巨型分配）。这里在通用
+// Unsafe 对象槽读写层提供 ART 兼容 shim：
+//   1) 通过 objectFieldOffset(Field) 学习包装类的元数据字段偏移；
+//   2) 对 Class 对象的这些偏移返回可控 fake LengthPrefixedArray 内存块
+//      （仅存 count + 令牌表，getInt(address) 读取首个 count）；
+//   3) 对 MethodHandle 的 artFieldOrMethod 偏移读写改走真实 VM 字段
+//      `MethodHandle.vmArtToken`（避免把 guest 引用槽写成非对象指针）；
+//   4) MethodHandles.reflectAs intrinsic 用令牌表或 MemberName 解析回真实
+//      Field/Method 镜像。
+// 仅当目标类具备相应包装结构并且工程代码实际调用了 objectFieldOffset 才启用，
+// 普通 Unsafe 热路径只有一次 relaxed atomic 检查，无额外分配。
+namespace {
+constexpr int64_t kNoArtOffset = -1;
+constexpr size_t kArtFieldStride = 16;
+constexpr size_t kArtMethodStride = 32;
+
+std::atomic<int64_t> g_art_off_ifields{kNoArtOffset};
+std::atomic<int64_t> g_art_off_sfields{kNoArtOffset};
+std::atomic<int64_t> g_art_off_methods{kNoArtOffset};
+std::atomic<int64_t> g_art_off_mh_art{kNoArtOffset};
+
+enum ArtMetaKind {
+  kArtMetaInstanceFields = 0,
+  kArtMetaStaticFields = 1,
+  kArtMetaMethods = 2,
+};
+
+struct FakeArtBlock {
+  VClass* declaring = nullptr;
+  int kind = 0;
+  int count = 0;
+  uint8_t* mem = nullptr;
+  std::vector<VField*> fields;
+  std::vector<VMethod*> methods;
+};
+
+std::mutex& ArtMetaMu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::map<std::pair<VClass*, int>, std::unique_ptr<FakeArtBlock>>& ArtMetaBlocks() {
+  static std::map<std::pair<VClass*, int>, std::unique_ptr<FakeArtBlock>> blocks;
+  return blocks;
+}
+
+std::unordered_map<uintptr_t, VField*>& FakeFieldTokens() {
+  static std::unordered_map<uintptr_t, VField*> tokens;
+  return tokens;
+}
+
+std::unordered_map<uintptr_t, VMethod*>& FakeMethodTokens() {
+  static std::unordered_map<uintptr_t, VMethod*> tokens;
+  return tokens;
+}
+
+bool ArtShimActive() {
+  return g_art_off_ifields.load(std::memory_order_relaxed) != kNoArtOffset ||
+         g_art_off_sfields.load(std::memory_order_relaxed) != kNoArtOffset ||
+         g_art_off_methods.load(std::memory_order_relaxed) != kNoArtOffset ||
+         g_art_off_mh_art.load(std::memory_order_relaxed) != kNoArtOffset;
+}
+
+VObject* ReadRefField(VObject* obj, const char* name) {
+  if (obj == nullptr) return nullptr;
+  VField* f = FindInstanceField(obj->klass, name);
+  if (f == nullptr) return nullptr;
+  ObjHeader* value = nullptr;
+  std::memcpy(&value, obj->field_data() + f->offset, sizeof(value));
+  return reinterpret_cast<VObject*>(value);
+}
+
+bool ReadStringField(VObject* obj, const char* name, std::string* out) {
+  VObject* str = ReadRefField(obj, name);
+  if (str == nullptr) return false;
+  *out = static_cast<VString*>(reinterpret_cast<ObjHeader*>(str))->ToModifiedUtf8();
+  return true;
+}
+
+bool ReadIntField(VObject* obj, const char* name, int32_t* out) {
+  if (obj == nullptr) return false;
+  VField* f = FindInstanceField(obj->klass, name);
+  if (f == nullptr) return false;
+  std::memcpy(out, obj->field_data() + f->offset, sizeof(int32_t));
+  return true;
+}
+
+VField* FindVFieldByDesc(VClass* decl, const std::string& name, const std::string& desc,
+                         bool is_static) {
+  for (VClass* k = decl; k != nullptr; k = k->super_class) {
+    auto& fields = is_static ? k->static_fields : k->instance_fields;
+    for (VField& f : fields) {
+      if (f.name == name && f.type_descriptor == desc) return &f;
+    }
+  }
+  return nullptr;
+}
+
+bool MethodMatches(VMethod* m, const std::string& name, const std::string& desc) {
+  if (m == nullptr || m->name != name) return false;
+  std::string sig = "(";
+  for (const auto& p : m->param_types) sig += p;
+  sig += ")";
+  sig += m->return_type;
+  return sig == desc;
+}
+
+VMethod* FindVMethodByDesc(VClass* decl, const std::string& name, const std::string& desc) {
+  for (VClass* k = decl; k != nullptr; k = k->super_class) {
+    for (VMethod& m : k->direct_methods) {
+      if (MethodMatches(&m, name, desc)) return &m;
+    }
+    for (VMethod& m : k->virtual_methods) {
+      if (MethodMatches(&m, name, desc)) return &m;
+    }
+  }
+  return nullptr;
+}
+
+bool ReadHandleMember(VObject* handle, VClass** declaring, std::string* name,
+                      std::string* descriptor, int32_t* ref_kind) {
+  VObject* mn = ReadRefField(handle, "member");
+  if (mn == nullptr) return false;
+  VObject* decl_obj = ReadRefField(mn, "declaringClass");
+  if (decl_obj == nullptr) return false;
+  *declaring = reinterpret_cast<VClass*>(reinterpret_cast<ObjHeader*>(decl_obj));
+  if (!ReadStringField(mn, "name", name)) return false;
+  if (!ReadStringField(mn, "descriptor", descriptor)) return false;
+  if (!ReadIntField(mn, "refKind", ref_kind)) return false;
+  return true;
+}
+
+bool LooksLikeClassMetaWrapper(VClass* k) {
+  if (k == nullptr) return false;
+  return FindInstanceField(k, "iFields") != nullptr &&
+         FindInstanceField(k, "sFields") != nullptr &&
+         FindInstanceField(k, "methods") != nullptr;
+}
+
+void LearnArtMetaOffset(VField* f) {
+  if (f == nullptr || f->declaring == nullptr) return;
+  if (LooksLikeClassMetaWrapper(f->declaring)) {
+    if (f->name == "iFields" ||
+        (f->name == "fields" && FindInstanceField(f->declaring, "iFields") == nullptr)) {
+      int64_t expected = kNoArtOffset;
+      g_art_off_ifields.compare_exchange_strong(expected, f->offset);
+    } else if (f->name == "sFields") {
+      int64_t expected = kNoArtOffset;
+      g_art_off_sfields.compare_exchange_strong(expected, f->offset);
+    } else if (f->name == "methods") {
+      int64_t expected = kNoArtOffset;
+      g_art_off_methods.compare_exchange_strong(expected, f->offset);
+    }
+  }
+  if (f->name == "artFieldOrMethod" && FindInstanceField(f->declaring, "type") != nullptr &&
+      (FindInstanceField(f->declaring, "handleKind") != nullptr ||
+       FindInstanceField(f->declaring, "nominalType") != nullptr)) {
+    int64_t expected = kNoArtOffset;
+    g_art_off_mh_art.compare_exchange_strong(expected, f->offset);
+  }
+}
+
+FakeArtBlock* GetOrCreateBlockLocked(VClass* decl, int kind) {
+  auto key = std::make_pair(decl, kind);
+  auto& blocks = ArtMetaBlocks();
+  auto it = blocks.find(key);
+  if (it != blocks.end()) return it->second.get();
+  auto block = std::make_unique<FakeArtBlock>();
+  block->declaring = decl;
+  block->kind = kind;
+  if (kind == kArtMetaInstanceFields) {
+    for (VField& f : decl->instance_fields) block->fields.push_back(&f);
+  } else if (kind == kArtMetaStaticFields) {
+    for (VField& f : decl->static_fields) block->fields.push_back(&f);
+  } else {
+    for (VMethod& m : decl->direct_methods) block->methods.push_back(&m);
+    for (VMethod& m : decl->virtual_methods) block->methods.push_back(&m);
+  }
+  const int count = kind == kArtMetaMethods ? static_cast<int>(block->methods.size())
+                                            : static_cast<int>(block->fields.size());
+  block->count = count;
+  FakeArtBlock* raw = block.get();
+  blocks.emplace(key, std::move(block));
+  if (count == 0) return raw;  // mem == nullptr 表示空数组
+  const size_t stride = kind == kArtMetaMethods ? kArtMethodStride : kArtFieldStride;
+  const size_t bytes = 64 + stride * static_cast<size_t>(count);
+  raw->mem = new uint8_t[bytes]();
+  int32_t count32 = count;
+  std::memcpy(raw->mem, &count32, sizeof(count32));
+  uintptr_t base = reinterpret_cast<uintptr_t>(raw->mem);
+  if (kind == kArtMetaMethods) {
+    for (size_t i = 0; i < raw->methods.size(); ++i) {
+      FakeMethodTokens()[base + i * stride] = raw->methods[i];
+    }
+  } else {
+    for (size_t i = 0; i < raw->fields.size(); ++i) {
+      FakeFieldTokens()[base + i * stride] = raw->fields[i];
+    }
+  }
+  return raw;
+}
+
+FakeArtBlock* GetArtMetaBlock(VClass* decl, int kind) {
+  if (decl == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lock(ArtMetaMu());
+  FakeArtBlock* block = GetOrCreateBlockLocked(decl, kind);
+  if (block == nullptr || block->count == 0) return nullptr;
+  return block;
+}
+
+uint64_t ArtBlockBase(VClass* decl, int kind) {
+  FakeArtBlock* block = GetArtMetaBlock(decl, kind);
+  return block != nullptr ? reinterpret_cast<uint64_t>(block->mem) : 0;
+}
+
+uint64_t MethodHandlePointerForField(VClass* decl, VField* field) {
+  if (decl == nullptr || field == nullptr) return 0;
+  const int kind = field->is_static ? kArtMetaStaticFields : kArtMetaInstanceFields;
+  std::lock_guard<std::mutex> lock(ArtMetaMu());
+  FakeArtBlock* block = GetOrCreateBlockLocked(decl, kind);
+  if (block == nullptr || block->mem == nullptr) return 0;
+  for (size_t i = 0; i < block->fields.size(); ++i) {
+    if (block->fields[i] == field) {
+      uintptr_t base = reinterpret_cast<uintptr_t>(block->mem);
+      return base + (i + 1) * kArtFieldStride;
+    }
+  }
+  return 0;
+}
+
+uint64_t MethodHandlePointerForMethod(VClass* decl, VMethod* method) {
+  if (decl == nullptr || method == nullptr) return 0;
+  std::lock_guard<std::mutex> lock(ArtMetaMu());
+  FakeArtBlock* block = GetOrCreateBlockLocked(decl, kArtMetaMethods);
+  if (block == nullptr || block->mem == nullptr) return 0;
+  size_t ordinal = 0;
+  for (VMethod* m : block->methods) {
+    if (m->name.empty() || m->name[0] == '<') {
+      if (m == method) return 0;  // 构造器/类初始化器不走 ART 方法数组探测
+      continue;
+    }
+    if (m == method) {
+      uintptr_t base = reinterpret_cast<uintptr_t>(block->mem);
+      return base + (ordinal + 1) * kArtMethodStride;
+    }
+    ++ordinal;
+  }
+  return 0;
+}
+
+bool MethodHandlePointerFromMember(VObject* handle, uint64_t* out) {
+  VClass* decl = nullptr;
+  std::string name;
+  std::string desc;
+  int32_t ref_kind = 0;
+  if (!ReadHandleMember(handle, &decl, &name, &desc, &ref_kind)) return false;
+  if (ref_kind >= 1 && ref_kind <= 4) {
+    const bool is_static = (ref_kind == 2 || ref_kind == 4);
+    VField* field = FindVFieldByDesc(decl, name, desc, is_static);
+    if (field == nullptr) return false;
+    uint64_t p = MethodHandlePointerForField(decl, field);
+    if (p == 0) return false;
+    *out = p;
+    return true;
+  }
+  if (ref_kind >= 5 && ref_kind <= 9) {
+    VMethod* method = FindVMethodByDesc(decl, name, desc);
+    if (method == nullptr) return false;
+    uint64_t p = MethodHandlePointerForMethod(decl, method);
+    if (p == 0) return false;
+    *out = p;
+    return true;
+  }
+  return false;
+}
+
+bool IsClassObject(ObjHeader* h) {
+  return h != nullptr && h->klass != nullptr && h->klass->descriptor == "Ljava/lang/Class;";
+}
+
+bool IsMethodHandleObject(ObjHeader* h) {
+  if (h == nullptr || h->klass == nullptr) return false;
+  const std::string& d = h->klass->descriptor;
+  return d.rfind("Ljava/lang/invoke/MethodHandle", 0) == 0;
+}
+
+bool ArtShimRead(VMState& state, const Value* args, size_t n, uint64_t* out, bool* handled) {
+  (void)state;
+  *handled = false;
+  if (n < 2 || args[0].ref == nullptr || !ArtShimActive()) return true;
+  ObjHeader* h = args[0].ref;
+  const int64_t off = args[1].l;
+  if (off >= 0 && off < (1ll << 60)) {
+    const int64_t ifields = g_art_off_ifields.load(std::memory_order_relaxed);
+    const int64_t sfields = g_art_off_sfields.load(std::memory_order_relaxed);
+    const int64_t methods = g_art_off_methods.load(std::memory_order_relaxed);
+    const int64_t mh_art = g_art_off_mh_art.load(std::memory_order_relaxed);
+    const bool class_match = IsClassObject(h) &&
+                             ((ifields != kNoArtOffset && off == ifields) ||
+                              (sfields != kNoArtOffset && off == sfields) ||
+                              (methods != kNoArtOffset && off == methods));
+    if (class_match) {
+      VClass* target = reinterpret_cast<VClass*>(h);
+      int kind = kArtMetaInstanceFields;
+      if (sfields != kNoArtOffset && off == sfields) kind = kArtMetaStaticFields;
+      if (methods != kNoArtOffset && off == methods) kind = kArtMetaMethods;
+      *out = ArtBlockBase(target, kind);
+      *handled = true;
+      return true;
+    }
+    if (mh_art != kNoArtOffset && off == mh_art && IsMethodHandleObject(h)) {
+      VObject* handle = reinterpret_cast<VObject*>(h);
+      VField* token_field = FindInstanceField(handle->klass, "vmArtToken");
+      if (token_field != nullptr) {
+        uint64_t token = 0;
+        std::memcpy(&token, handle->field_data() + token_field->offset, sizeof(token));
+        if (token != 0) {
+          *out = token;
+          *handled = true;
+          return true;
+        }
+      }
+      uint64_t ptr = 0;
+      if (MethodHandlePointerFromMember(handle, &ptr)) {
+        *out = ptr;
+        *handled = true;
+        return true;
+      }
+    }
+  }
+  return true;
+}
+
+bool ArtShimWrite(VMState& state, const Value* args, size_t n, uint64_t value, bool* handled) {
+  (void)state;
+  *handled = false;
+  if (n < 3 || args[0].ref == nullptr || !ArtShimActive()) return true;
+  ObjHeader* h = args[0].ref;
+  const int64_t off = args[1].l;
+  const int64_t mh_art = g_art_off_mh_art.load(std::memory_order_relaxed);
+  if (mh_art == kNoArtOffset || off != mh_art || !IsMethodHandleObject(h)) return true;
+  VObject* handle = reinterpret_cast<VObject*>(h);
+  VField* token_field = FindInstanceField(handle->klass, "vmArtToken");
+  if (token_field == nullptr) return true;
+  std::memcpy(handle->field_data() + token_field->offset, &value, sizeof(value));
+  *handled = true;
+  return true;
+}
+
+}  // namespace
 
 int32_t UnsafeLoadInt(void* slot) {
   uint64_t v = 0;
@@ -196,6 +558,110 @@ void UnsafeArrayWrite(const UnsafeArrayRef& a, int64_t byte_off, uint64_t v, siz
 }
 
 }  // namespace
+
+bool ResolveMethodHandleMemberForArt(VObject* handle, VField** field, VMethod** method) {
+  if (field != nullptr) *field = nullptr;
+  if (method != nullptr) *method = nullptr;
+  if (handle == nullptr) return false;
+  VClass* decl = nullptr;
+  std::string name;
+  std::string desc;
+  int32_t ref_kind = 0;
+  if (!ReadHandleMember(handle, &decl, &name, &desc, &ref_kind)) return false;
+  if (ref_kind >= 1 && ref_kind <= 4) {
+    const bool is_static = (ref_kind == 2 || ref_kind == 4);
+    VField* f = FindVFieldByDesc(decl, name, desc, is_static);
+    if (f == nullptr) return false;
+    if (field != nullptr) *field = f;
+    return true;
+  }
+  if (ref_kind >= 5 && ref_kind <= 9) {
+    VMethod* m = FindVMethodByDesc(decl, name, desc);
+    if (m == nullptr) return false;
+    if (method != nullptr) *method = m;
+    return true;
+  }
+  return false;
+}
+
+bool ResolveArtMemberTokenForReflect(uintptr_t token, VField** field, VMethod** method) {
+  if (field != nullptr) *field = nullptr;
+  if (method != nullptr) *method = nullptr;
+  if (token == 0) return false;
+  std::lock_guard<std::mutex> lock(ArtMetaMu());
+  auto fit = FakeFieldTokens().find(token);
+  if (fit != FakeFieldTokens().end()) {
+    if (field != nullptr) *field = fit->second;
+    return true;
+  }
+  auto mit = FakeMethodTokens().find(token);
+  if (mit != FakeMethodTokens().end()) {
+    if (method != nullptr) *method = mit->second;
+    return true;
+  }
+  return false;
+}
+
+Value ReflectAsMember(VMState& state, VObject* expected_class, VObject* handle, bool* ok) {
+  if (expected_class == nullptr || handle == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "reflectAs null");
+    *ok = false;
+    return Value{};
+  }
+  VClass* expected = reinterpret_cast<VClass*>(reinterpret_cast<ObjHeader*>(expected_class));
+  VField* field = nullptr;
+  VMethod* method = nullptr;
+  VField* token_field = FindInstanceField(handle->klass, "vmArtToken");
+  if (token_field != nullptr) {
+    uint64_t token = 0;
+    std::memcpy(&token, handle->field_data() + token_field->offset, sizeof(token));
+    if (token != 0) ResolveArtMemberTokenForReflect(static_cast<uintptr_t>(token), &field, &method);
+  }
+  if (field == nullptr && method == nullptr) {
+    ResolveMethodHandleMemberForArt(handle, &field, &method);
+  }
+  if (field == nullptr && method == nullptr) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "reflectAs: unresolved member");
+    *ok = false;
+    return Value{};
+  }
+  const std::string& exp = expected != nullptr ? expected->descriptor : std::string();
+  VObject* mirror = nullptr;
+  if (exp == "Ljava/lang/reflect/Field;") {
+    if (field == nullptr) {
+      state.ThrowNew("Ljava/lang/ClassCastException;", "reflectAs: not a field");
+      *ok = false;
+      return Value{};
+    }
+    mirror = MakeFieldMirrorForIntrinsic(state, field);
+  } else if (exp == "Ljava/lang/reflect/Executable;" ||
+             exp == "Ljava/lang/reflect/Method;" ||
+             exp == "Ljava/lang/reflect/Constructor;") {
+    if (method == nullptr) {
+      state.ThrowNew("Ljava/lang/ClassCastException;", "reflectAs: not an executable");
+      *ok = false;
+      return Value{};
+    }
+    mirror = MakeMethodMirror(state, method);
+  } else if (exp == "Ljava/lang/reflect/Member;") {
+    mirror = field != nullptr ? MakeFieldMirrorForIntrinsic(state, field) : MakeMethodMirror(state, method);
+  } else {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "reflectAs: bad expected type");
+    *ok = false;
+    return Value{};
+  }
+  if (mirror == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "reflectAs mirror");
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = mirror;
+  return r;
+}
+
+
+
 Value UnsafeGetUnsafe(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)args; (void)n;
   VClass* k = state.linker->FindClass("Ljdk/internal/misc/Unsafe;");
@@ -234,6 +700,7 @@ Value UnsafeObjectFieldOffset(VMState& state, VObject* self, const Value* args, 
     *ok = false;
     return Value{};
   }
+  LearnArtMetaOffset(f);
   Value r{};
   r.l = static_cast<int64_t>(f->offset);
   return r;
@@ -256,6 +723,7 @@ Value UnsafeObjectFieldOffsetF(VMState& state, VObject* self, const Value* args,
     *ok = false;
     return Value{};
   }
+  LearnArtMetaOffset(f);
   Value r{};
   r.l = static_cast<int64_t>(f->offset);
   return r;
@@ -271,6 +739,11 @@ bool UnsafeReadBits(VMState& state, const Value* args, size_t n, size_t width, u
     if (!UnsafeArrayRange(state, a, off, width, ok)) return false;
     *out = UnsafeArrayRead(a, off, width);
     return true;
+  }
+  if (width == 8) {
+    bool handled = false;
+    ArtShimRead(state, args, n, out, &handled);
+    if (handled) return true;
   }
   void* slot = UnsafeSlot(state, args, n, ok);
   if (!*ok) return false;
@@ -290,6 +763,11 @@ bool UnsafeWriteBits(VMState& state, const Value* args, size_t n, uint64_t slot_
     if (!UnsafeArrayRange(state, a, off, width, ok)) return false;
     UnsafeArrayWrite(a, off, slot_image, width);
     return true;
+  }
+  if (width == 8) {
+    bool handled = false;
+    ArtShimWrite(state, args, n, slot_image, &handled);
+    if (handled) return true;
   }
   void* slot = UnsafeSlot(state, args, n, ok);
   if (!*ok) return false;

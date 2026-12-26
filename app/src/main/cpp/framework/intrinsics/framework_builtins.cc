@@ -972,8 +972,10 @@ bool InvokeServiceLifecycle(VMState& state, runtime::GuestServiceRecord& record,
                             const char* name, std::vector<std::string> params, const char* ret,
                             const Value* args, size_t arg_count, Value* result) {
   record.dispatch_depth = true;
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "lifecycle enter %s", name);
   bool invoked = CallVirtual(state, record.instance, name, std::move(params), ret, args,
                              arg_count, result);
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "lifecycle exit %s invoked=%d pending=%d", name, invoked ? 1 : 0, state.HasPendingException() ? 1 : 0);
   record.dispatch_depth = false;
   return invoked;
 }
@@ -994,12 +996,14 @@ bool EnsureServiceInstance(VMState& state, VObject* context, VClass* klass,
   Value constructor_args[1];
   constructor_args[0].ref = service;
   Value ignored{};
-  if (!InvokeMethod(state, constructor, constructor_args, 1, &ignored)) return false;
+  if (!InvokeMethod(state, constructor, constructor_args, 1, &ignored)) { __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "ctor FAILED"); return false; }
   AttachServiceContext(service, klass, context);
   record.instance = service;
   Value lifecycle_result{};
-  return InvokeServiceLifecycle(state, record, "onCreate", {}, "V", nullptr, 0,
+  bool oc = InvokeServiceLifecycle(state, record, "onCreate", {}, "V", nullptr, 0,
                                 &lifecycle_result);
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "onCreate result=%d", oc ? 1 : 0);
+  return oc;
 }
 
 runtime::GuestServiceRecord* FindServiceRecord(VMState& state, VObject* instance) {
@@ -1072,10 +1076,11 @@ bool EnqueueDeferredServiceOp(VMState& state, runtime::DeferredServiceOp op) {
 }
 
 void DispatchStartServiceOp(VMState& state, const runtime::DeferredServiceOp& op) {
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchStart %s", op.descriptor.c_str());
   auto it = state.guest.services.service_records.find(op.descriptor);
-  if (it == state.guest.services.service_records.end()) return;
+  if (it == state.guest.services.service_records.end()) { __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchStart no record"); return; }
   runtime::GuestServiceRecord& record = it->second;
-  if (!record.started) return;
+  if (!record.started) { __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchStart not started"); return; }
   VClass* klass = nullptr;
   if (!ResolveServiceClass(state, op.descriptor, &klass)) {
     record.started = false;
@@ -1104,6 +1109,7 @@ void DispatchStartServiceOp(VMState& state, const runtime::DeferredServiceOp& op
 }
 
 void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op) {
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchBind %s", op.descriptor.c_str());
   auto it = state.guest.services.service_records.find(op.descriptor);
   if (it == state.guest.services.service_records.end()) return;
   runtime::GuestServiceRecord& record = it->second;
@@ -3821,6 +3827,37 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                          VmPrefsRead);
       AddIntrinsicMethod(vm_prefs, "write", {"Ljava/lang/String;", "Ljava/lang/String;"}, "V",
                          stat, VmPrefsWrite);
+      AddIntrinsicMethod(vm_prefs, "decodeV2", {"Ljava/lang/String;"}, "Ljava/lang/String;",
+                         stat, VmPrefsDecodeV2);
+      AddIntrinsicMethod(vm_prefs, "encodeV2", {"Ljava/lang/String;"}, "Ljava/lang/String;",
+                         stat, VmPrefsEncodeV2);
+      AddIntrinsicMethod(vm_prefs, "decodeV1", {"Ljava/lang/String;"}, "Ljava/lang/String;",
+                         stat, VmPrefsDecodeV1);
+    }
+    // org.json.VmJson：JSONTokener 字符扫描/转义快路径（纯 native，避免逐字符解释执行）。
+    VClass* vm_json =
+        MakeClass(linker, &all, "Lorg/json/VmJson;", object, 0, pub);
+    if (vm_json != nullptr) {
+      AddIntrinsicMethod(vm_json, "scanClean", {"Ljava/lang/String;", "I"}, "J", stat,
+                         VmJsonScanClean);
+      AddIntrinsicMethod(vm_json, "scanString", {"Ljava/lang/String;", "I", "I"}, "J", stat,
+                         VmJsonScanString);
+      AddIntrinsicMethod(vm_json, "scanTo", {"Ljava/lang/String;", "I", "Ljava/lang/String;"},
+                         "I", stat, VmJsonScanTo);
+      AddIntrinsicMethod(vm_json, "unescapeString", {"Ljava/lang/String;", "I", "I"},
+                         "Ljava/lang/String;", stat, VmJsonUnescapeString);
+    }
+    // java.util.regex.VmRegex：宿主正则桥（匹配/分组委托宿主 ART Pattern）。
+    VClass* vm_regex =
+        MakeClass(linker, &all, "Ljava/util/regex/VmRegex;", object, 0, pub);
+    if (vm_regex != nullptr) {
+      AddIntrinsicMethod(vm_regex, "match",
+                         {"Ljava/lang/String;", "I", "Ljava/lang/String;", "I", "I", "I"},
+                         "[Ljava/lang/Object;", stat, VmRegexMatch);
+      AddIntrinsicMethod(vm_regex, "replace",
+                         {"Ljava/lang/String;", "I", "Ljava/lang/String;",
+                          "Ljava/lang/String;", "Z"},
+                         "Ljava/lang/String;", stat, VmRegexReplace);
     }
     // Context.getDrawable(int) = getResources().getDrawable(id)（AOSP ContextImpl）
     AddIntrinsicMethod(ctx, "getDrawable", {"I"}, "Landroid/graphics/drawable/Drawable;", pub,

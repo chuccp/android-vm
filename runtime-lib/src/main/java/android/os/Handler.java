@@ -148,6 +148,15 @@ public class Handler {
     }
 
     public void dispatchMessage(Message message) {
+        if (mLooper != null && mLooper.getThread() != null && String.valueOf(mLooper.getThread().getName()).contains("Player")) {
+            android.util.Log.e("NestVmHQ", "dispatch what=" + message.what + " on=" + mLooper.getThread().getName());
+        }
+        if (message.target != null) {
+            String tn = message.target.getClass().getName();
+            if (tn.contains("q7$e") || tn.contains("MainProgress") || tn.contains("q7$")) {
+                android.util.Log.e("NestVmMainHQ", "target=" + tn + " what=" + message.what + " a1=" + message.arg1 + " a2=" + message.arg2 + " obj=" + (message.obj == null ? "null" : message.obj.getClass().getName()));
+            }
+        }
         if (message.callback != null) {
             message.callback.run();
             return;

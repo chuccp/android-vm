@@ -2,8 +2,10 @@
 #include "nativevm/syscall_runtime.h"
 
 #include <atomic>
+#include <cstdint>
 #if defined(__ANDROID__)
 namespace nestvm::jni { const std::string& NativeCurrentGuestMethod(); }
+namespace nestvm::jni { uint32_t NativeCurrentGuestMethodFlags(); }
 #endif
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -68,7 +70,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     }
   }
   if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
-      nestvm::jni::NativeCurrentGuestMethod().find("doCommandNative") != std::string::npos) {
+      (nestvm::jni::NativeCurrentGuestMethodFlags() & 1u) != 0) {
     __android_log_print(ANDROID_LOG_INFO, "NestVmSecSys",
                         "nr=%llu a0=%llx a1=%llx a2=%llx a3=%llx a4=%llx",
                         static_cast<unsigned long long>(number),
@@ -382,13 +384,6 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
   case kMremap:
     return Mremap(arguments);
   case kMprotect: {
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmApi",
-                        "mprotect addr=0x%llx len=0x%llx prot=0x%llx",
-                        (unsigned long long)arguments[0],
-                        (unsigned long long)arguments[1],
-                        (unsigned long long)arguments[2]);
-#endif
     return Mprotect(arguments[0], arguments[1], static_cast<int>(arguments[2]));
   }
   case kMsync:
@@ -620,30 +615,61 @@ GuestSyscallDispatcher::DispatchFutex(const Arguments &arguments, A64Cpu &cpu,
   constexpr unsigned kFutexWakeOp = 5;
   constexpr unsigned kFutexWaitBitset = 9;
   constexpr unsigned kFutexWakeBitset = 10;
+  const bool clock_realtime =
+      (arguments[1] & kFutexClockRealtime) != 0;
   const unsigned operation = static_cast<unsigned>(
       arguments[1] & ~(kFutexPrivate | kFutexClockRealtime));
-  auto read_deadline = [&](uint64_t address) {
-    uint64_t seconds = 0;
-    uint64_t nanoseconds = 0;
-    if (!address_space_.ReadU64(address, &seconds) ||
-        !address_space_.ReadU64(address + 8, &nanoseconds)) {
-      return std::chrono::system_clock::time_point::max();
-    }
-    return std::chrono::system_clock::time_point(
-        std::chrono::duration_cast<std::chrono::system_clock::duration>(
-            std::chrono::seconds(static_cast<int64_t>(seconds)) +
-            std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds))));
-  };
   if (operation == kFutexWait || operation == kFutexWaitBitset) {
     const uint32_t bitset = operation == kFutexWaitBitset
                                 ? static_cast<uint32_t>(arguments[5])
                                 : UINT32_MAX;
     if (bitset == 0) return GuestSyscallResult::Error(EINVAL);
     const uint64_t timeout = arguments[3];
+    std::chrono::system_clock::time_point deadline =
+        std::chrono::system_clock::time_point::max();
+    if (timeout != 0) {
+      uint64_t seconds_bits = 0;
+      uint64_t nanoseconds_bits = 0;
+      if (!address_space_.ReadU64(timeout, &seconds_bits) ||
+          !address_space_.ReadU64(timeout + 8, &nanoseconds_bits)) {
+        return GuestSyscallResult::Error(EFAULT);
+      }
+      const int64_t seconds = static_cast<int64_t>(seconds_bits);
+      const int64_t nanoseconds = static_cast<int64_t>(nanoseconds_bits);
+      if (seconds < 0 || nanoseconds < 0 || nanoseconds >= 1000000000LL) {
+        return GuestSyscallResult::Error(EINVAL);
+      }
+      const auto duration = std::chrono::seconds(seconds) +
+                            std::chrono::nanoseconds(nanoseconds);
+      if (operation == kFutexWait) {
+        // Linux ABI：FUTEX_WAIT 的 timeout 是相对时间（默认单调时钟）。
+        deadline = std::chrono::system_clock::now() +
+                   std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                       duration);
+      } else if (clock_realtime) {
+        // FUTEX_WAIT_BITSET 是绝对时间；带 FUTEX_CLOCK_REALTIME 用实时钟。
+        deadline = std::chrono::system_clock::time_point(
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                duration));
+      } else {
+        // 默认 CLOCK_MONOTONIC 绝对时间，换算成宿主 steady_clock 间隔。
+        const auto target = std::chrono::steady_clock::time_point(
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                duration));
+        const auto now = std::chrono::steady_clock::now();
+        if (target <= now) {
+          deadline = std::chrono::system_clock::now() -
+                     std::chrono::seconds(1);
+        } else {
+          deadline =
+              std::chrono::system_clock::now() +
+              std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                  target - now);
+        }
+      }
+    }
     const int status = threads_.FutexWait(
-        arguments[0], static_cast<uint32_t>(arguments[2]), thread,
-        timeout == 0 ? std::chrono::system_clock::time_point::max()
-                     : read_deadline(timeout),
+        arguments[0], static_cast<uint32_t>(arguments[2]), thread, deadline,
         timeout != 0, bitset);
     return status == 0 ? GuestSyscallResult::Ok()
                        : GuestSyscallResult::Error(status);

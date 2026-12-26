@@ -131,6 +131,14 @@ struct VmThreadContext {
   std::atomic<bool> park_permit{false};
   std::atomic<int> wait_state{0};
   std::atomic<bool> wait_notified{false};
+  // 是否进入过 Java monitor 表（owner/waiter）。线程结束时只有置位才需要
+  // 全表清理 g_monitors；绝大多数纯计算/1-vCPU 池线程从未碰过 monitor，
+  // 避免每次线程退出都 O(monitors) 扫描并阻塞 g_thread_mu。
+  std::atomic<bool> used_monitors{false};
+  // 本线程参与过的 monitor 键（g_thread_mu 保护）。线程退出只清理这些键，
+  // 不再全表扫描 g_monitors（monitor 表按对象只增不减，线程池频繁创建销毁
+  // 时全表扫描会叠加成 O(threads × monitors) 热点）。
+  std::vector<ObjHeader*> monitor_keys;
   // 宿主 OS tid：GC STW 超时诊断要能直接对应到 debuggerd 线程栈里的那个线程。
   std::atomic<int> host_tid{0};
   // 原生上下文（GuestThread/JNIEnv）生命周期 token
@@ -171,6 +179,9 @@ int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms);
 
 // GC STW 屏障（跨 TU 供解释器热路径内联查询，见 interpreter.h extern）。
 std::atomic<bool> g_stw_requested{false};
+// 当前处于 session_suspended 的会话数：为 0 时安全点轮询快路径无需触碰
+// 线程 TLS 查当前 ExecutionContext，native JIT 块边界可直接返回。
+std::atomic<int> g_suspended_session_count{0};
 
 namespace {
 
@@ -318,7 +329,20 @@ void RecordStackBounds(VmThreadContext* ctx) {
   }
 }
 
-__attribute__((noinline)) void RecordCurrentGuestStackTopForGcImpl() {
+__attribute__((noinline)) __attribute__((noinline)) void RecordCurrentGuestStackTopForEc(ExecutionContext* ec) {
+  if (ec == nullptr) return;
+  VmThreadContext* me = static_cast<VmThreadContext*>(ec->owner);
+  if (me == nullptr) return;
+  volatile char anchor = 0;
+  uintptr_t sp = (reinterpret_cast<uintptr_t>(&anchor) + 7u) & ~static_cast<uintptr_t>(7u);
+  uintptr_t lo = ec->stack_low != 0 ? ec->stack_low : me->stack_low.load(std::memory_order_acquire);
+  uintptr_t hi = ec->stack_high != 0 ? ec->stack_high : me->stack_high.load(std::memory_order_acquire);
+  if (hi > lo && sp > lo && sp < hi) {
+    me->stack_scan_low.store(sp, std::memory_order_release);
+  }
+}
+
+void RecordCurrentGuestStackTopForGcImpl() {
   VmThreadContext* me = g_current_ctx;
   if (me == nullptr) return;
   volatile char anchor = 0;
@@ -555,9 +579,19 @@ VmThreadContext* GrantEntryWaiterLocked(MonitorRec& rec) {
   return nullptr;
 }
 
+void TrackMonitorKeyLocked(VmThreadContext* ctx, ObjHeader* obj) {
+  if (ctx == nullptr || obj == nullptr) return;
+  auto& keys = ctx->monitor_keys;
+  if (std::find(keys.begin(), keys.end(), obj) == keys.end()) {
+    keys.push_back(obj);
+  }
+}
+
 void ClearMonitorForThreadLocked(VmThreadContext* ctx) {
-  for (auto& entry : g_monitors) {
-    MonitorRec& rec = entry.second;
+  for (ObjHeader* obj : ctx->monitor_keys) {
+    auto it = g_monitors.find(obj);
+    if (it == g_monitors.end()) continue;
+    MonitorRec& rec = it->second;
     auto& ew = rec.entry_waiters;
     ew.erase(std::remove(ew.begin(), ew.end(), ctx), ew.end());
     auto& ww = rec.wait_waiters;
@@ -569,6 +603,7 @@ void ClearMonitorForThreadLocked(VmThreadContext* ctx) {
       if (granted != nullptr) granted->cv.notify_all();
     }
   }
+  ctx->monitor_keys.clear();
 }
 
 // 线程入口/主入口完成后的收尾（g_thread_mu 内调用后唤醒锁外做）。
@@ -577,7 +612,9 @@ void FinishThreadCommon(VmThreadContext* ctx, bool notify_main) {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     ctx->completed.store(true, std::memory_order_release);
     ctx->interrupted.store(false, std::memory_order_release);
-    ClearMonitorForThreadLocked(ctx);
+    if (ctx->used_monitors.load(std::memory_order_relaxed)) {
+      ClearMonitorForThreadLocked(ctx);
+    }
     for (VmThreadContext* joiner : ctx->joiners) {
       if (joiner != nullptr) joiner->cv.notify_all();
     }
@@ -1035,6 +1072,7 @@ void* MainThreadEntry(void* raw) {
       state.execution_cancel_requested.load(std::memory_order_acquire)) {
     // 收卷/取消：残留线程在解释器与阻塞原语中观察到取消后自行退出。
     state.execution_cancel_requested.store(true, std::memory_order_release);
+    ::nestvm::runtime::MarkGuestExecutionCancelPending();
     {
       std::lock_guard<std::mutex> lock(g_thread_mu);
       for (VmThreadContext* c : g_all_ctxs) {
@@ -1186,18 +1224,14 @@ bool IsForegroundGuestState(const void* state) {
 }
 
 int EffectiveSessionMainNice(const void* state, int logical_nice) {
-  // 对齐 AOSP 前台语义：主线程默认 nice 0，不是实时优先级。之前无条件压到
-  // -20 会在单核模拟器上和宿主动画渲染线程一起把 nice 0 的 OkHttp/Rx/解析
-  // 后台线程饿死（首页首屏请求被 10s 超时）。这里保留 guest 的显式请求，但
-  // 限制在普通应用线程可用的最高优先级 -8（AOSP java_prio_to_nice 上界）。
+  // 对齐 AOSP 语义：主线程默认 nice 0，只有应用显式调用
+  // Process.setThreadPriority / Thread.setPriority 时才改变。不能在前台把
+  // 主线程强行压到 -8：单 vCPU 模拟器上主线程的 Choreographer/动画循环
+  // 会以约 9 倍权重抢占 CPU，把 nice 0 的 React Native JS 线程、OkHttp/
+  // 图片解码等后台线程压到几乎跑不动，表现为“多线程像单线程、甚至饿死”。
+  // 主线程和后台线程保持同一调度权重，由 CFS 公平分配时间片即可。
+  (void)state;
   int nice = logical_nice;
-  // 前台可见应用的主线程是交互关键路径：单核模拟器上后台 JS/原生模块线程
-  // 会同时抢占 CPU，把前台主线程压到 nice -8（AOSP 应用线程上界）可避免
-  // 登录页动画/点击长时间拿不到时间片；主线程阻塞等网络时后台线程仍可
-  // 独占 CPU。后台会话保持应用请求的原始优先级。
-  if (state != nullptr && IsForegroundGuestState(state) && nice > -8) {
-    nice = -8;
-  }
   if (nice < -8) nice = -8;
   if (nice > 19) nice = 19;
   return nice;
@@ -1330,10 +1364,11 @@ void GuestSafepointPoll() {
 // nativevm 在每个块边界调用；仅当 GC 正在请求 STW 或本会话被挂起时才会进入
 // 条件变量等待，非 GC/非后台期间只是一条 relaxed load，不改变热路径成本。
 extern "C" void NestVmGuestSafepointPollIfNeeded() {
-  ExecutionContext* ec = CurrentExecutionContext();
-  VMState* st = ec != nullptr && ec->state != nullptr ? ec->state : scope::CurrentVMState();
-  const bool suspended = st != nullptr && st->session_suspended.load(std::memory_order_relaxed);
-  if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) || suspended, 0)) {
+  // 全局快路径：没有 GC STW 且没有会话被挂起时直接返回，不读 TLS 解析当前
+  // ExecutionContext（native JIT 每个块边界都会调用这里）。
+  if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) ||
+                           g_suspended_session_count.load(std::memory_order_relaxed) != 0,
+                       0)) {
     GuestSafepointPoll();
   }
 }
@@ -1429,54 +1464,46 @@ void DumpMainGuestThreadDiag() {
   }
 }
 
-namespace {
-struct NativeBlockFrame {
-  ExecutionContext* ec;
-  bool prev;
-};
-constexpr int kMaxNativeBlockDepth = 64;
-thread_local NativeBlockFrame g_native_block_stack[kMaxNativeBlockDepth];
-thread_local int g_native_block_depth = 0;
-thread_local int g_native_block_overflow = 0;
-}  // namespace
-
 // nativevm 提供：执行取消时唤醒阻塞中的 guest 原生线程（poll/read/futex 等）。
 extern "C" __attribute__((weak)) void NestVmGuestExecutionCancelNotify();
 
-extern "C" void NestVmGuestNativeBlockBegin() {
-  ExecutionContext* ec = CurrentExecutionContext();
-  if (ec == nullptr) {
-    if (g_native_block_depth < kMaxNativeBlockDepth) {
-      g_native_block_stack[g_native_block_depth++] = {nullptr, false};
-    } else {
-      g_native_block_overflow++;
-    }
-    return;
-  }
+// 显式携带 ExecutionContext 的入口：解释器内层 intrinsic 调用不需要任何 TLS。
+void NestVmGuestNativeBlockBeginFor(ExecutionContext* ec) {
+  if (ec == nullptr) return;
   // 逐层保存/恢复：native 回调重入 guest Java 时 ExecuteFrame 会把 blocked
   // 清回 false；回调里再次进入 native 必须重新置 true，不能因外层 depth>0
   // 而跳过（否则 GC STW 会把这个长阻塞 native 线程当活跃线程等满超时）。
-  RecordCurrentGuestStackTopForGcImpl();
+  RecordCurrentGuestStackTopForEc(ec);
   SaveGcRegisters(ec);
   bool prev = ec->blocked_at_safepoint.exchange(true, std::memory_order_acq_rel);
-  if (g_native_block_depth < kMaxNativeBlockDepth) {
-    g_native_block_stack[g_native_block_depth++] = {ec, prev};
+  if (ec->native_block_depth < ExecutionContext::kMaxNativeBlockDepth) {
+    ec->native_block_stack[ec->native_block_depth++] = {ec, prev};
   } else {
     // 栈满时保持 blocked=true，由对应的 End 先递减 overflow 再恢复下面帧。
-    g_native_block_overflow++;
+    ec->native_block_overflow++;
   }
 }
 
-extern "C" void NestVmGuestNativeBlockEnd() {
-  if (g_native_block_depth > 0) {
-    NativeBlockFrame frame = g_native_block_stack[--g_native_block_depth];
+void NestVmGuestNativeBlockEndFor(ExecutionContext* ec) {
+  if (ec == nullptr) return;
+  if (ec->native_block_depth > 0) {
+    ExecutionContext::NativeBlockEntry frame =
+        ec->native_block_stack[--ec->native_block_depth];
     if (frame.ec != nullptr) {
       frame.ec->blocked_at_safepoint.store(frame.prev, std::memory_order_release);
       if (!frame.prev) ClearGcRegisters(frame.ec);
     }
     return;
   }
-  if (g_native_block_overflow > 0) g_native_block_overflow--;
+  if (ec->native_block_overflow > 0) ec->native_block_overflow--;
+}
+
+extern "C" void NestVmGuestNativeBlockBegin() {
+  NestVmGuestNativeBlockBeginFor(CurrentExecutionContext());
+}
+
+extern "C" void NestVmGuestNativeBlockEnd() {
+  NestVmGuestNativeBlockEndFor(CurrentExecutionContext());
 }
 
 void GuestRuntimeNotifyAll() {
@@ -1924,9 +1951,22 @@ void RequestGuestSessionStop() {
   RequestGuestSessionStopForState(scope::CurrentVMState());
 }
 
+namespace {
+void SetSessionSuspendedFlag(VMState* state, bool suspended) {
+  if (state == nullptr) return;
+  const bool was = state->session_suspended.exchange(suspended, std::memory_order_acq_rel);
+  if (was == suspended) return;
+  if (suspended) {
+    g_suspended_session_count.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_suspended_session_count.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+}  // namespace
+
 void GuestSessionSuspend(VMState* state) {
   if (state == nullptr) return;
-  state->session_suspended.store(true, std::memory_order_release);
+  SetSessionSuspendedFlag(state, true);
   // 唤醒正在阻塞原语中等待的本会话线程，让它们在 WaitCtxLocked 内观察到
   // session_suspended 并进入挂起（事件驱动等待不再依赖 20ms 轮询）。
   {
@@ -1963,7 +2003,7 @@ void GuestSessionSuspend(VMState* state) {
 
 void GuestSessionResume(VMState* state) {
   if (state == nullptr) return;
-  state->session_suspended.store(false, std::memory_order_release);
+  SetSessionSuspendedFlag(state, false);
   g_suspend_cv.notify_all();
   GuestEventLoopWakeForState(state);
 }
@@ -2228,6 +2268,7 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   if (nanos > 0 && millis < INT64_MAX) millis++;
   VmThreadContext* me = RequireGuestThread(state, ok);
   if (me == nullptr) return Value{};
+  me->used_monitors.store(true, std::memory_order_relaxed);
   uint32_t saved = 0;
   VmThreadContext* granted = nullptr;
   {
@@ -2242,6 +2283,7 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
       granted = GrantEntryWaiterLocked(rec);
       me->wait_notified.store(false, std::memory_order_release);
       rec.wait_waiters.push_back(me);
+      TrackMonitorKeyLocked(me, self);
     }
   }
   if (saved == UINT32_MAX) {
@@ -2271,8 +2313,10 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     } else if (rec.owner == nullptr) {
       rec.owner = me;
       rec.count = saved;
+      TrackMonitorKeyLocked(me, self);
     } else {
       rec.entry_waiters.push_back(me);
+      TrackMonitorKeyLocked(me, self);
       me->wait_state.store(1, std::memory_order_release);
       auto reacquire_pred = [](void* raw) -> bool {
         auto* pair = static_cast<std::pair<MonitorRec*, VmThreadContext*>*>(raw);
@@ -2413,6 +2457,7 @@ Value UnsafeUnpark(VMState& state, VObject* self, const Value* args, size_t n, b
 // ---- 线程状态查询 / 栈回溯 ----
 
 void DumpJavaStackForDiag(const char* tag) {
+  if (!::nestvm::runtime::VerboseDiagnosticsEnabled()) return;
   VmThreadContext* me = CurrentCtx();
   if (me == nullptr || me->exec_ctx == nullptr) return;
   const std::vector<Frame*>& frames = me->exec_ctx->frame_stack;
@@ -2429,6 +2474,7 @@ void DumpJavaStackForDiag(const char* tag) {
 
 void DumpAllGuestThreadStacksForDiag(const char* tag) {
 #if defined(__ANDROID__)
+  if (!::nestvm::runtime::VerboseDiagnosticsEnabled()) return;
   std::vector<VmThreadContext*> snapshot;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
@@ -2442,8 +2488,27 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
                         "%s tid=%lld host_tid=%d wait=%d depth=%d completed=%d", tag,
                         static_cast<long long>(c->tid), c->host_tid.load(), wait, depth,
                         c->completed.load() ? 1 : 0);
-    // 仅读取处于阻塞/等待状态线程的栈：其栈帧不会再变更，避免并发修改
-    // vector 导致诊断本身崩溃；运行中的线程只打印头部状态。
+    // 运行中的线程通过解释器维护的无锁 sample_methods 快照打印调用栈，
+    // 不直接读可变的 frame_stack。
+    const uint32_t sample_depth =
+        c->exec_ctx->sample_depth.load(std::memory_order_acquire);
+    if (wait == 0 && sample_depth > 0) {
+      const uint32_t depth_clamped =
+          sample_depth > ExecutionContext::kSampleStackMax
+              ? ExecutionContext::kSampleStackMax
+              : sample_depth;
+      const uint32_t shown = depth_clamped > 18 ? 18 : depth_clamped;
+      for (uint32_t i = 0; i < shown; ++i) {
+        const VMethod* m = c->exec_ctx->sample_methods[depth_clamped - 1 - i].load(
+            std::memory_order_acquire);
+        if (m == nullptr) continue;
+        __android_log_print(
+            ANDROID_LOG_INFO, "NestVmStack", "%s   #%u %s.%s", tag, i,
+            m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
+            m->name.c_str());
+      }
+    }
+    // 阻塞/等待线程的栈帧不会再变更，可直接读取 frame_stack。
     if (wait == 0) continue;
     const std::vector<Frame*>& frames = c->exec_ctx->frame_stack;
     int idx = 0;
@@ -2520,6 +2585,7 @@ Value ThreadGetStackTrace(VMState& state, VObject* self, const Value* args, size
 
 void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
   VmThreadContext* me = CurrentCtx();
+  if (me != nullptr) me->used_monitors.store(true, std::memory_order_relaxed);
   std::unique_lock<std::mutex> lock(g_thread_mu);
   for (;;) {
     MonitorRec& rec = GetMonitorLocked(obj);
@@ -2532,6 +2598,7 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
     if (rec.owner == nullptr && rec.count == 0) {
       rec.owner = me;
       rec.count = 1;
+      TrackMonitorKeyLocked(me, obj);
       return;
     }
     if (me == nullptr) {
@@ -2544,6 +2611,7 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
       continue;
     }
     rec.entry_waiters.push_back(me);
+    TrackMonitorKeyLocked(me, obj);
     me->wait_state.store(1, std::memory_order_release);
     // Java 语义：monitor-enter 不可被 interrupt/取消跳过；必须拿到锁才返回，
     // 与字节码里配对的 monitor-exit 保持平衡。取消由解释器回边检查处理。
@@ -2654,7 +2722,7 @@ void FinalizeSessionState(VMState& state, SessionThreadState* session) {
   nestvm::runtime::ResetHostSqliteSession();
   state.frame_stack.clear();
   state.last_throw_backtrace.clear();
-  state.session_suspended.store(false, std::memory_order_release);
+  SetSessionSuspendedFlag(&state, false);
   state.session_stop_requested.store(false, std::memory_order_release);
   if (session != nullptr) {
     session->in_guest_main.store(false, std::memory_order_release);
@@ -2695,7 +2763,7 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
     g_legacy_run_error.clear();
   }
   state.session_generation = g_generation_counter.fetch_add(1, std::memory_order_acq_rel) + 1;
-  state.session_suspended.store(false, std::memory_order_release);
+  SetSessionSuspendedFlag(&state, false);
   state.session_stop_requested.store(false, std::memory_order_release);
   EnsureOomReserve(state);
   TlsResetWaiters();
@@ -2734,6 +2802,7 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
   bool ok = finished && payload->ok;
   if (!finished) {
     state.execution_cancel_requested.store(true, std::memory_order_release);
+    ::nestvm::runtime::MarkGuestExecutionCancelPending();
     NotifySessionWaiting(&state);
     // 给被取消的线程一点时间退出解释器；随后仍按超时归因返回。
     {
@@ -2760,6 +2829,7 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
   {
     const bool prev_cancel =
         state.execution_cancel_requested.exchange(true, std::memory_order_acq_rel);
+        ::nestvm::runtime::MarkGuestExecutionCancelPending();
     NotifySessionWaiting(&state);
     std::unique_lock<std::mutex> drain_lock(g_thread_mu);
     for (;;) {
@@ -2868,7 +2938,7 @@ void GuestRuntimeReset(VMState* state) {
       }
     }
     state->guest.looper.main_thread = nullptr;
-    state->session_suspended.store(false, std::memory_order_release);
+    SetSessionSuspendedFlag(state, false);
     state->session_stop_requested.store(false, std::memory_order_release);
     nestvm::runtime::ResetFrameworkSessionState(state);
     nestvm::runtime::ResetFieldUpdaterSessionCache();

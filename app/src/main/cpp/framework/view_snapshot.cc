@@ -176,6 +176,9 @@ struct QuickClassInfo {
   bool is_grid_layout = false;
   bool is_stack_view = false;
   bool is_edit_text_like = false;
+  bool is_seek_bar = false;
+  bool is_progress_bar = false;
+  bool is_rating_bar = false;
 };
 
 // 判定 Android 框架 View 的无参 getter 在 receiver 类上是否仍解析到
@@ -205,8 +208,11 @@ bool BaseViewGetterFieldOffset(VClass* klass, const char* method_name,
 }
 
 QuickClassInfo& ClassInfoFor(VClass* klass) {
-  constexpr size_t kSlots = 2048;
-  static thread_local QuickClassInfo cache[kSlots] = {};
+  // 缓存表按线程懒分配在堆上：避免 245KB 的 thread_local 数组进入动态
+  // TLS 段模板（dlopen 库每个新线程都要零拷贝整段 TLS）。
+  constexpr size_t kSlots = 512;
+  static thread_local QuickClassInfo* cache = nullptr;
+  if (cache == nullptr) cache = new QuickClassInfo[kSlots];
   uint64_t h = (reinterpret_cast<uintptr_t>(klass) >> 4) * 11400714819323198485ull;
   QuickClassInfo& slot = cache[((h >> 32) ^ (h >> 47) ^ (h >> 55)) & (kSlots - 1)];
   if (slot.klass == klass && klass != nullptr && slot.desc == klass->descriptor) return slot;
@@ -239,6 +245,9 @@ QuickClassInfo& ClassInfoFor(VClass* klass) {
           d == "Landroid/widget/AutoCompleteTextView;") {
         fresh.is_edit_text_like = true;
       }
+      if (d == "Landroid/widget/SeekBar;") fresh.is_seek_bar = true;
+      if (d == "Landroid/widget/ProgressBar;") fresh.is_progress_bar = true;
+      if (d == "Landroid/widget/RatingBar;") fresh.is_rating_bar = true;
       if (fresh.layout_kind == 0) {
         if (d == "Landroid/widget/LinearLayout;" ||
             d == "Landroidx/appcompat/widget/LinearLayoutCompat;") {
@@ -362,6 +371,21 @@ bool IsWebViewInstance(VObject* view) {
 bool IsSearchViewInstance(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return false;
   return ClassInfoFor(view->klass).is_search_view;
+}
+
+bool IsSeekBarInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  return ClassInfoFor(view->klass).is_seek_bar;
+}
+
+bool IsProgressBarInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  return ClassInfoFor(view->klass).is_progress_bar;
+}
+
+bool IsRatingBarInstance(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  return ClassInfoFor(view->klass).is_rating_bar;
 }
 
 int32_t ViewI(VObject* v, const char* name) {
@@ -1370,6 +1394,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
         add(kPropIsWebView, PropValue::Bool(IsWebViewInstance(view)));
         add(kPropIsSearchView, PropValue::Bool(IsSearchViewInstance(view)));
+        add(kPropIsSeekBar, PropValue::Bool(IsSeekBarInstance(view)));
+        add(kPropIsProgressBar, PropValue::Bool(IsProgressBarInstance(view)));
+        add(kPropIsRatingBar, PropValue::Bool(IsRatingBarInstance(view)));
         if (IsWebViewInstance(view)) {
           VObject* web_settings =
               reinterpret_cast<VObject*>(ViewRef(view, "mSettings"));

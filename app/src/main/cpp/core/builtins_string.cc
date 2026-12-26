@@ -112,11 +112,22 @@ bool ObjectToString(VMState& state, ObjHeader* obj, std::u16string* out) {
     return true;
   }
   if (obj->klass == nullptr) return false;
-  VMethod probe;
-  probe.name = "toString";
-  probe.param_types = {};
-  probe.return_type = "Ljava/lang/String;";
-  VMethod* m = obj->klass->FindInterfaceImpl(&probe);
+  // 热路径：String.valueOf(Object)/StringBuilder.append(Object) 等大量传入
+  // String。String.toString() 就是自身，直接取 chars，省去一次临时 VMethod
+  // probe 构造、接口查找和 guest 虚拟调用。
+  if (state.linker != nullptr && obj->klass == state.linker->StringClass()) {
+    VString* s = static_cast<VString*>(obj);
+    out->assign(s->chars(), s->chars() + s->length);
+    return true;
+  }
+  static VMethod kToStringProbe = [] {
+    VMethod probe;
+    probe.name = "toString";
+    probe.param_types = {};
+    probe.return_type = "Ljava/lang/String;";
+    return probe;
+  }();
+  VMethod* m = obj->klass->FindInterfaceImpl(&kToStringProbe);
   if (m == nullptr) return false;
   Value args[1] = {};
   args[0].ref = obj;

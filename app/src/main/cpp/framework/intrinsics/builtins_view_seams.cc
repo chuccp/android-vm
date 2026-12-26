@@ -226,6 +226,11 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     if (name == "requestLayout") {
       return ViewRequestLayout(state, target_view, args + 1, n - 1, ok);
     }
+    if (name == "takeLayoutRequested") {
+      Value r{};
+      r.i = TakeGuestLayoutRequestedView(state, target_view) ? 1 : 0;
+      return r;
+    }
     if (name == "invalidate") {
       return ViewInvalidate(state, target_view, args + 1, n - 1, ok);
     }
