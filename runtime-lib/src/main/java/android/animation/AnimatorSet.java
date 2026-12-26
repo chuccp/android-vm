@@ -5,6 +5,7 @@ import android.os.Looper;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 
 /**
  * Guest AnimatorSet with the play/before/after/with dependency model.
@@ -96,6 +97,18 @@ public class AnimatorSet extends Animator {
     public void playTogether(Animator... items) {
         if (items == null) return;
         for (int i = 0; i < items.length; i++) addChild(items[i]);
+    }
+
+    public void playSequentially(List<Animator> items) {
+        if (items == null || items.isEmpty()) return;
+        Animator previous = null;
+        for (Animator current : items) {
+            addChild(current);
+            if (previous != null && current != null) {
+                mRules.add(new Rule(previous, current, RULE_BEFORE));
+            }
+            if (current != null) previous = current;
+        }
     }
 
     public void playTogether(Collection<Animator> items) {

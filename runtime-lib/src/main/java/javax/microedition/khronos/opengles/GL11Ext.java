@@ -1,0 +1,41 @@
+package javax.microedition.khronos.opengles;
+
+public interface GL11Ext extends javax.microedition.khronos.opengles.GL {
+    int GL_MATRIX_INDEX_ARRAY_BUFFER_BINDING_OES = 35742;
+    int GL_MATRIX_INDEX_ARRAY_OES = 34884;
+    int GL_MATRIX_INDEX_ARRAY_POINTER_OES = 34889;
+    int GL_MATRIX_INDEX_ARRAY_SIZE_OES = 34886;
+    int GL_MATRIX_INDEX_ARRAY_STRIDE_OES = 34888;
+    int GL_MATRIX_INDEX_ARRAY_TYPE_OES = 34887;
+    int GL_MATRIX_PALETTE_OES = 34880;
+    int GL_MAX_PALETTE_MATRICES_OES = 34882;
+    int GL_MAX_VERTEX_UNITS_OES = 34468;
+    int GL_TEXTURE_CROP_RECT_OES = 35741;
+    int GL_WEIGHT_ARRAY_BUFFER_BINDING_OES = 34974;
+    int GL_WEIGHT_ARRAY_OES = 34477;
+    int GL_WEIGHT_ARRAY_POINTER_OES = 34476;
+    int GL_WEIGHT_ARRAY_SIZE_OES = 34475;
+    int GL_WEIGHT_ARRAY_STRIDE_OES = 34474;
+    int GL_WEIGHT_ARRAY_TYPE_OES = 34473;
+    public abstract void glTexParameterfv(int p0, int p1, float[] p2, int p3);
+    public abstract void glCurrentPaletteMatrixOES(int p0);
+    public abstract void glDrawTexfOES(float p0, float p1, float p2, float p3, float p4);
+    public abstract void glDrawTexfvOES(float[] p0, int p1);
+    public abstract void glDrawTexfvOES(java.nio.FloatBuffer p0);
+    public abstract void glDrawTexiOES(int p0, int p1, int p2, int p3, int p4);
+    public abstract void glDrawTexivOES(int[] p0, int p1);
+    public abstract void glDrawTexivOES(java.nio.IntBuffer p0);
+    public abstract void glDrawTexsOES(short p0, short p1, short p2, short p3, short p4);
+    public abstract void glDrawTexsvOES(short[] p0, int p1);
+    public abstract void glDrawTexsvOES(java.nio.ShortBuffer p0);
+    public abstract void glDrawTexxOES(int p0, int p1, int p2, int p3, int p4);
+    public abstract void glDrawTexxvOES(int[] p0, int p1);
+    public abstract void glDrawTexxvOES(java.nio.IntBuffer p0);
+    public abstract void glEnable(int p0);
+    public abstract void glEnableClientState(int p0);
+    public abstract void glLoadPaletteFromModelViewMatrixOES();
+    public abstract void glMatrixIndexPointerOES(int p0, int p1, int p2, java.nio.Buffer p3);
+    public abstract void glMatrixIndexPointerOES(int p0, int p1, int p2, int p3);
+    public abstract void glWeightPointerOES(int p0, int p1, int p2, java.nio.Buffer p3);
+    public abstract void glWeightPointerOES(int p0, int p1, int p2, int p3);
+}

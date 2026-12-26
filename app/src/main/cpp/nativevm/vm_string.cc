@@ -65,7 +65,7 @@ void VisitGuestStringSymbols(const GuestStringSymbolVisitor& visitor) {
       "strnlen",     "strlcpy",     "strlcat",    "strsep",
       "strtok_r",    "memmem",      "stpncpy",
       "__strcat_chk", "strncat",     "__strncat_chk",
-      "__strlcpy_chk",
+      "__strlcpy_chk", "__strlcat_chk",
       "strchr",       "strchrnul",   "strrchr",
       "__strchr_chk", "__strlen_chk", "__strrchr_chk",
       "strstr",      "strcasecmp",  "strncasecmp", "strspn",
@@ -301,7 +301,7 @@ bool HandleGuestStringSymbol(const std::string& name, A64Cpu& cpu,
     cpu.SetReturnValue(source.size());
     return true;
   }
-  if (name == "strlcat") {
+  if (name == "strlcat" || name == "__strlcat_chk") {
     std::string destination;
     std::string source;
     if (!ReadString(address_space, cpu.ReadX(0), &destination, error) ||

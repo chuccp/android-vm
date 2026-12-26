@@ -40,7 +40,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
       name == "gettimeofday" || name == "nanosleep" || name == "memfd_create" ||
       name == "ftruncate" || name == "ftruncate64" ||
       name == "sched_yield" || name == "uname" ||
-      name == "umask" || name == "getppid" || name == "getuid" ||
+      name == "umask" || name == "__umask_chk" || name == "getppid" || name == "getuid" ||
       name == "geteuid" || name == "getgid" || name == "getegid" ||
       name == "prctl" || name == "ptrace" || name == "setregid" ||
       name == "setgid" || name == "setreuid" || name == "setuid" ||
@@ -144,7 +144,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
       number = syscall_numbers::kSchedYield;
     if (name == "uname")
       number = syscall_numbers::kUname;
-    if (name == "umask")
+    if (name == "umask" || name == "__umask_chk")
       number = syscall_numbers::kUmask;
     if (name == "getppid")
       number = syscall_numbers::kGetppid;
@@ -267,6 +267,19 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
         ::mkdir(host_path.c_str(), static_cast<mode_t>(cpu.ReadX(1))) == 0
             ? set_result(0)
             : set_syscall_error(errno));
+  }
+  if (name == "mkfifo" || name == "mkfifoat") {
+    const uint64_t path_arg = cpu.ReadX(name == "mkfifo" ? 0 : 1);
+    const uint64_t mode_arg = cpu.ReadX(name == "mkfifo" ? 1 : 2);
+    std::string host_path;
+    const int path_error = ResolveHostPath(
+        name == "mkfifo" ? kGuestAtFdcwd : cpu.ReadX(0),
+        read_string(path_arg), false, true, &host_path);
+    if (path_error != 0)
+      return finish(set_syscall_error(path_error));
+    return finish(::mkfifo(host_path.c_str(), static_cast<mode_t>(mode_arg)) == 0
+                      ? set_result(0)
+                      : set_syscall_error(errno));
   }
   if (name == "mknod" || name == "mknodat") {
     GuestSyscallDispatcher::Arguments arguments{
@@ -704,34 +717,39 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
     uint64_t begin = 0;
     uint64_t end = 0;
     if (!ResolveGuestRam(address, &begin, &end)) {
-      // 外部 thunk / 宿主平台符号：尽量还原真实 bionic dladdr 语义，
-      // 否则壳的 dladdr 反调试/归属校验会把它当成已 hook 而提前失败。
-      uint64_t host_address = address;
+      // 外部 thunk / 平台符号：必须完全停留在 guest 地址域，绝不能把宿主
+      // libc/libart 的 dladdr 结果（宿主 fbase/saddr）回传给 guest，否则
+      // 壳会把它当作可调用宿主函数指针并跳进宿主 libc 触发崩溃。
+      // 这里汇报 guest 侧平台投影库路径，saddr 保持为 guest 可调用的外部
+      // thunk 地址；fbase 取 guest 投影库基址（未投影时退回 thunk 所在页）。
       std::string thunk_name;
-      if (owner.ExternalNameForToken(address, &thunk_name) &&
-          thunk_name.find(':') == std::string::npos) {
-        void *resolved = ::dlsym(RTLD_DEFAULT, thunk_name.c_str());
-        if (resolved != nullptr) host_address = reinterpret_cast<uint64_t>(resolved);
-      }
-      Dl_info host_info{};
-      std::string fname;
-      std::string sname;
-      uint64_t fbase = 0;
-      uint64_t saddr = host_address;
-      if (::dladdr(reinterpret_cast<void *>(host_address), &host_info) != 0 &&
-          host_info.dli_fname != nullptr) {
-        fname = host_info.dli_fname;
-        fbase = reinterpret_cast<uint64_t>(host_info.dli_fbase);
-        if (host_info.dli_sname != nullptr) sname = host_info.dli_sname;
-        saddr = reinterpret_cast<uint64_t>(host_info.dli_saddr);
-      } else if (!thunk_name.empty()) {
-        fname = thunk_name.find(':') != std::string::npos
-                    ? "/apex/com.android.art/lib64/libart.so"
-                    : "/apex/com.android.runtime/lib64/bionic/libc.so";
-        sname = thunk_name;
-      } else {
+      if (!owner.ExternalNameForToken(address, &thunk_name)) {
         return finish(set_result(0));
       }
+      const bool is_jni = thunk_name.find(':') != std::string::npos;
+      const std::string fname =
+          is_jni ? "/apex/com.android.art/lib64/libart.so"
+                 : "/apex/com.android.runtime/lib64/bionic/libc.so";
+      const std::string sname =
+          is_jni && thunk_name.size() > 4 ? thunk_name.substr(4) : thunk_name;
+      uint64_t fbase = 0;
+      if (!is_jni) {
+        for (const GuestMapping &mapping : address_space_.mappings()) {
+          if (mapping.name == fname) {
+            fbase = reinterpret_cast<uint64_t>(mapping.base);
+            break;
+          }
+        }
+      }
+      const uint64_t saddr = address;
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDladdr",
+                          "thunk=%s addr=0x%llx fbase=0x%llx saddr=0x%llx",
+                          thunk_name.c_str(),
+                          static_cast<unsigned long long>(address),
+                          static_cast<unsigned long long>(fbase),
+                          static_cast<unsigned long long>(saddr));
+#endif
       const uint64_t fname_guest = AllocateGuestString(fname, error);
       if (fname_guest == 0) return finish(false);
       const uint64_t sname_guest =

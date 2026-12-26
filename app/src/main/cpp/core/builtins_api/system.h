@@ -68,6 +68,7 @@ Value SysArraycopy(VMState& state, VObject* self, const Value* args, size_t n, b
 Value SysClearProperty(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysCurrentTimeMillis(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysGc(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value SysExit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysGetProperty(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysGetProperties(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value SysGetSecurityManager(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

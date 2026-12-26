@@ -161,4 +161,27 @@ public class BluetoothAdapter {
 
     public void closeProfileProxy(int profile, BluetoothProfile proxy) {
     }
+
+    public android.bluetooth.le.BluetoothLeScanner getBluetoothLeScanner() {
+        return isEnabled() ? new android.bluetooth.le.BluetoothLeScanner() : null;
+    }
+
+    public android.bluetooth.le.BluetoothLeAdvertiser getBluetoothLeAdvertiser() {
+        return isEnabled() ? new android.bluetooth.le.BluetoothLeAdvertiser() : null;
+    }
+
+    public interface LeScanCallback {
+        void onLeScan(BluetoothDevice device, int rssi, byte[] scanRecord);
+    }
+
+    public boolean startLeScan(LeScanCallback callback) {
+        return false;
+    }
+
+    public boolean startLeScan(java.util.UUID[] serviceUuids, LeScanCallback callback) {
+        return false;
+    }
+
+    public void stopLeScan(LeScanCallback callback) {
+    }
 }

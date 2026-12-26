@@ -8,7 +8,12 @@ package android.graphics;
  */
 public class BlurMaskFilter extends android.graphics.MaskFilter {
 
-    public BlurMaskFilter(float a0, android.graphics.BlurMaskFilter.Blur a1) {
+    float mRadius;
+    Blur mBlur = Blur.NORMAL;
+
+    public BlurMaskFilter(float radius, Blur blur) {
+        this.mRadius = radius;
+        this.mBlur = blur != null ? blur : Blur.NORMAL;
     }
 
     public enum Blur {

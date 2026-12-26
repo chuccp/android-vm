@@ -467,10 +467,127 @@ void Canvas::DrawPathCommandsShader(
   }
 }
 
+namespace {
+
+// 非预乘 ARGB 的 PorterDuff 合成（0-11 为标准 Mode 序号；-1/SRC_OVER=3）。
+uint32_t BlendArgbPorterDuff(uint32_t dst, uint32_t src, int32_t mode) {
+  if (mode < 0) mode = 3;
+  const uint32_t sa = (src >> 24) & 0xff;
+  const uint32_t da = (dst >> 24) & 0xff;
+  if (mode == 3) {  // SRC_OVER 快速路径
+    if (sa == 255) return src;
+    if (sa == 0) return dst;
+    if (da == 0) return src;
+    uint32_t inv = 255 - sa;
+    uint32_t out_a = sa + (da * inv + 127) / 255;
+    auto blend = [&](uint32_t sc, uint32_t dc) -> uint32_t {
+      uint32_t num = sc * sa * 255 + dc * da * inv;
+      return (num / out_a + 127) / 255;
+    };
+    uint32_t r = blend((src >> 16) & 0xff, (dst >> 16) & 0xff);
+    uint32_t g = blend((src >> 8) & 0xff, (dst >> 8) & 0xff);
+    uint32_t b = blend(src & 0xff, dst & 0xff);
+    return (out_a << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff);
+  }
+  if (mode == 1) return src;  // SRC
+  if (mode == 2) return dst;  // DST
+  if (mode == 0) return 0;    // CLEAR
+  if (mode == 8) {            // DST_OUT：只按源 alpha 擦除目标
+    if (sa == 0) return dst;
+    if (sa == 255) return 0;
+    uint32_t out_a = (da * (255 - sa) + 127) / 255;
+    if (out_a == 0) return 0;
+    return (out_a << 24) | (dst & 0x00ffffff);
+  }
+  const float s_a = sa / 255.0f;
+  const float d_a = da / 255.0f;
+  float sc[3] = {
+      ((src >> 16) & 0xff) / 255.0f * s_a,
+      ((src >> 8) & 0xff) / 255.0f * s_a,
+      (src & 0xff) / 255.0f * s_a};
+  float dc[3] = {
+      ((dst >> 16) & 0xff) / 255.0f * d_a,
+      ((dst >> 8) & 0xff) / 255.0f * d_a,
+      (dst & 0xff) / 255.0f * d_a};
+  float out_c[3] = {0, 0, 0};
+  float out_a = 0.0f;
+  for (int i = 0; i < 3; i++) {
+    float v = 0.0f;
+    switch (mode) {
+      case 4:  // DST_OVER
+        v = dc[i] + sc[i] * (1.0f - d_a);
+        break;
+      case 5:  // SRC_IN
+        v = sc[i] * d_a;
+        break;
+      case 6:  // DST_IN
+        v = dc[i] * s_a;
+        break;
+      case 7:  // SRC_OUT
+        v = sc[i] * (1.0f - d_a);
+        break;
+      case 9:  // SRC_ATOP
+        v = sc[i] * d_a + dc[i] * (1.0f - s_a);
+        break;
+      case 10:  // DST_ATOP
+        v = dc[i] * s_a + sc[i] * (1.0f - d_a);
+        break;
+      case 11:  // XOR
+        v = sc[i] * (1.0f - d_a) + dc[i] * (1.0f - s_a);
+        break;
+      case 16:  // ADD
+        v = sc[i] + dc[i];
+        break;
+      default:
+        v = sc[i] + dc[i] * (1.0f - s_a);
+        break;
+    }
+    out_c[i] = std::max(0.0f, std::min(1.0f, v));
+  }
+  switch (mode) {
+    case 4:
+      out_a = d_a + s_a * (1.0f - d_a);
+      break;
+    case 5:
+      out_a = s_a * d_a;
+      break;
+    case 6:
+      out_a = d_a * s_a;
+      break;
+    case 7:
+      out_a = s_a * (1.0f - d_a);
+      break;
+    case 9:
+    case 10:
+      out_a = s_a * d_a + d_a * s_a;
+      if (out_a > 1.0f) out_a = 1.0f;
+      break;
+    case 11:
+      out_a = s_a * (1.0f - d_a) + d_a * (1.0f - s_a);
+      break;
+    case 16:
+      out_a = std::min(1.0f, s_a + d_a);
+      break;
+    default:
+      out_a = s_a + d_a * (1.0f - s_a);
+      break;
+  }
+  if (out_a <= 0.0f) return 0;
+  auto ch = [&](int i) -> uint32_t {
+    float v = out_c[i] / out_a;
+    return static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, v)) * 255.0f + 0.5f);
+  };
+  uint32_t oa = static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, out_a)) * 255.0f + 0.5f);
+  return (oa << 24) | ((ch(0) & 0xff) << 16) | ((ch(1) & 0xff) << 8) | (ch(2) & 0xff);
+}
+
+}  // namespace
+
 void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
                              int32_t sl, int32_t st, int32_t sr, int32_t sb,
                              float dl, float dt, float dr, float db,
-                             const std::shared_ptr<const std::vector<uint32_t>>& shared_bits) {
+                             const std::shared_ptr<const std::vector<uint32_t>>& shared_bits,
+                             int32_t blend_mode) {
   if (src == nullptr && shared_bits == nullptr)
     return;
   if (sr <= sl || sb <= st || dr <= dl || db <= dt)
@@ -519,8 +636,9 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
       if (sx >= sw)
         sx = sw - 1;
       uint32_t c = src_px(sx, sy);
-      if ((c >> 24) != 0)
-        row[static_cast<size_t>(x)] = c;
+      if ((c >> 24) == 0 && (blend_mode < 0 || blend_mode == 3)) continue;
+      row[static_cast<size_t>(x)] =
+          BlendArgbPorterDuff(row[static_cast<size_t>(x)], c, blend_mode);
     }
   }
 }

@@ -37,6 +37,8 @@
 #include <arpa/inet.h>
 
 #include "core/exception.h"
+#include "core/session_hooks.h"
+#include "core/thread_runtime.h"
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -508,6 +510,14 @@ Value SysLoad(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 Value SysGc(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)args; (void)n; (void)ok;
   return Value{};  // GC 由 VM 自主调度（docs 02 章）
+}
+Value SysExit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self; (void)args; (void)n;
+  *ok = true;
+  // AOSP System.exit：终止当前 guest 进程（VM 内等同 Process.killProcess(self)）。
+  nestvm::runtime::NotifyGuestProcessExit(&state, false);
+  nestvm::runtime::RequestGuestSessionStopForState(&state);
+  return Value{};
 }
 
 // ---- java.lang.Runtime ----

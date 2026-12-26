@@ -23,6 +23,46 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     *handled = true;
     return value;
   };
+  auto funopen_call_read = [&](GuestFileState *file, uint64_t buffer,
+                               uint64_t length) -> int64_t {
+    if (file == nullptr || file->funopen_read == 0) return -1;
+    A64CallResult result = cpu.CallNested(
+        file->funopen_read,
+        {file->funopen_cookie, buffer, length});
+    if (!result.ok) {
+      file->error = true;
+      return -1;
+    }
+    const int32_t n =
+        static_cast<int32_t>(static_cast<uint32_t>(result.value));
+    if (n < 0) file->error = true;
+    return n;
+  };
+  auto funopen_call_write = [&](GuestFileState *file, uint64_t buffer,
+                                uint64_t length) -> int64_t {
+    if (file == nullptr || file->funopen_write == 0) return -1;
+    A64CallResult result = cpu.CallNested(
+        file->funopen_write,
+        {file->funopen_cookie, buffer, length});
+    if (!result.ok) {
+      file->error = true;
+      return -1;
+    }
+    const int32_t n =
+        static_cast<int32_t>(static_cast<uint32_t>(result.value));
+    if (n < 0) file->error = true;
+    return n;
+  };
+  auto funopen_call_seek = [&](GuestFileState *file, int64_t offset,
+                                int whence) -> int64_t {
+    if (file == nullptr || file->funopen_seek == 0) return -1;
+    A64CallResult result = cpu.CallNested(
+        file->funopen_seek,
+        {file->funopen_cookie, static_cast<uint64_t>(offset),
+         static_cast<uint64_t>(whence)});
+    if (!result.ok) return -1;
+    return static_cast<int64_t>(result.value);
+  };
   if (name == "strlen")
     return finish(set_result(GuestCStringLength(cpu.ReadX(0))));
   if (name == "memset" || name == "__memset_chk") {
@@ -426,6 +466,31 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         static_cast<size_t>(cpu.ReadX(1)), static_cast<size_t>(cpu.ReadX(0)),
         error)));
   }
+  if (name == "funopen") {
+    const uint64_t cookie = cpu.ReadX(0);
+    const uint64_t read_fn = cpu.ReadX(1);
+    const uint64_t write_fn = cpu.ReadX(2);
+    const uint64_t seek_fn = cpu.ReadX(3);
+    const uint64_t close_fn = cpu.ReadX(4);
+    if ((read_fn == 0 && write_fn == 0) ||
+        (read_fn != 0 && write_fn != 0)) {
+      errno = EINVAL;
+      set_syscall_error(EINVAL);
+      return finish(set_result(0));
+    }
+    auto file = std::make_unique<GuestFileState>();
+    file->funopen_file = true;
+    file->owned = true;
+    file->funopen_cookie = cookie;
+    file->funopen_read = read_fn;
+    file->funopen_write = write_fn;
+    file->funopen_seek = seek_fn;
+    file->funopen_close = close_fn;
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    const uint64_t handle = next_file_handle_++;
+    guest_files_[handle] = std::move(file);
+    return finish(set_result(handle));
+  }
   if (name == "fopen") {
     const std::string path = read_string(cpu.ReadX(0));
     const std::string mode = read_string(cpu.ReadX(1));
@@ -554,7 +619,19 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     size_t written = 0;
     while (written + 1 < static_cast<size_t>(count)) {
       char byte = 0;
-      if (file->virtual_file) {
+      if (file->funopen_file) {
+        uint64_t scratch = AllocateGuest(1, 1, error);
+        if (scratch == 0) break;
+        const int64_t got = funopen_call_read(file, scratch, 1);
+        uint8_t value = 0;
+        if (got == 1) address_space_.ReadU8(scratch, &value);
+        owner.guest_heap_->Free(scratch);
+        if (got <= 0) {
+          if (got == 0) file->eof = true;
+          break;
+        }
+        byte = static_cast<char>(value);
+      } else if (file->virtual_file) {
         if (file->offset >= file->bytes.size()) {
           file->eof = true;
           break;
@@ -628,7 +705,17 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (file == nullptr)
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     int status = 0;
-    if (!file->virtual_file && file->owned) {
+    if (file->funopen_file) {
+      if (file->funopen_close != 0) {
+        A64CallResult result =
+            cpu.CallNested(file->funopen_close, {file->funopen_cookie});
+        if (result.ok) {
+          status = static_cast<int32_t>(static_cast<uint32_t>(result.value));
+        } else {
+          status = -1;
+        }
+      }
+    } else if (!file->virtual_file && file->owned) {
       if (file->close_with_pclose && file->stream != nullptr) {
         status = ::pclose(file->stream);
       } else if (file->stream != nullptr) {
@@ -692,7 +779,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     const int origin =
         name == "rewind" ? SEEK_SET : static_cast<int>(cpu.ReadX(2));
     int status = -1;
-    if (file->virtual_file) {
+    if (file->funopen_file) {
+      const int64_t position = funopen_call_seek(file, offset, origin);
+      status = position < 0 ? -1 : 0;
+    } else if (file->virtual_file) {
       int64_t position = 0;
       if (origin == SEEK_SET) {
         position = offset;
@@ -727,6 +817,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     GuestFileState *file = guest_file(cpu.ReadX(0));
     if (file == nullptr)
       return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->funopen_file) {
+      const int64_t position = funopen_call_seek(file, 0, SEEK_CUR);
+      return finish(set_result(static_cast<uint64_t>(position)));
+    }
     if (file->virtual_file)
       return finish(set_result(file->offset));
     if (file->stream != nullptr) {
@@ -967,11 +1061,22 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     GuestFileState *file = guest_file(cpu.ReadX(3));
     if (file == nullptr)
       return finish(set_result(0));
-    if (file->virtual_file || cpu.ReadX(1) == 0) {
+    if (cpu.ReadX(1) == 0) return finish(set_result(0));
+    const size_t bytes = cpu.ReadX(1) * cpu.ReadX(2);
+    if (file->funopen_file) {
+      if (file->funopen_write == 0) {
+        file->error = true;
+        return finish(set_result(0));
+      }
+      const int64_t written =
+          funopen_call_write(file, cpu.ReadX(0), bytes);
+      return finish(set_result(
+          written <= 0 ? 0 : static_cast<uint64_t>(written) / cpu.ReadX(1)));
+    }
+    if (file->virtual_file) {
       file->error = true;
       return finish(set_result(0));
     }
-    const size_t bytes = cpu.ReadX(1) * cpu.ReadX(2);
     if (file->stream != nullptr) {
       const size_t written =
           std::fwrite(reinterpret_cast<const void *>(cpu.ReadX(0)),
@@ -1003,7 +1108,19 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(0));
     const size_t requested = std::min<uint64_t>(size * count, buffer_capacity);
     size_t read = 0;
-    if (file->virtual_file) {
+    if (file->funopen_file) {
+      if (file->funopen_read == 0) {
+        file->error = true;
+      } else {
+        const int64_t got = funopen_call_read(file, buffer, requested);
+        if (got > 0) {
+          read = std::min(static_cast<uint64_t>(got), requested);
+          file->eof = false;
+        } else {
+          file->eof = got == 0;
+        }
+      }
+    } else if (file->virtual_file) {
       const size_t available =
           file->bytes.size() - std::min(file->offset, file->bytes.size());
       read = std::min(requested, available);
@@ -1068,6 +1185,21 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     GuestFileState *file = guest_file(cpu.ReadX(0));
     if (file == nullptr)
       return finish(set_result(static_cast<uint64_t>(-1LL)));
+    if (file->funopen_file) {
+      uint64_t scratch = AllocateGuest(1, 1, error);
+      if (scratch == 0)
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      const int64_t got = funopen_call_read(file, scratch, 1);
+      uint8_t value = 0;
+      if (got == 1) address_space_.ReadU8(scratch, &value);
+      owner.guest_heap_->Free(scratch);
+      if (got <= 0) {
+        if (got == 0) file->eof = true;
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      }
+      file->eof = false;
+      return finish(set_result(value));
+    }
     if (file->virtual_file) {
       if (file->offset >= file->bytes.size()) {
         file->eof = true;
@@ -1111,6 +1243,16 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
     const unsigned char byte = static_cast<unsigned char>(cpu.ReadX(0));
+    if (file->funopen_file) {
+      uint64_t scratch = AllocateGuest(1, 1, error);
+      if (scratch == 0)
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      address_space_.WriteU8(scratch, byte);
+      const int64_t written = funopen_call_write(file, scratch, 1);
+      owner.guest_heap_->Free(scratch);
+      return finish(set_result(written == 1 ? static_cast<uint64_t>(byte)
+                                            : static_cast<uint64_t>(-1LL)));
+    }
     const int result = file->stream != nullptr ? std::fputc(byte, file->stream)
                                                : ::write(file->fd, &byte, 1);
     return finish(set_result(result < 0 ? static_cast<uint64_t>(-1LL)
@@ -1124,6 +1266,12 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     if (file->virtual_file) {
       file->error = true;
       return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    if (file->funopen_file) {
+      const int64_t count =
+          funopen_call_write(file, cpu.ReadX(0), value.size());
+      return finish(set_result(count < 0 ? static_cast<uint64_t>(-1LL)
+                                         : static_cast<uint64_t>(count)));
     }
     const ssize_t written =
         file->stream != nullptr
@@ -1176,6 +1324,39 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         ::write(STDOUT_FILENO, formatted.data(), formatted.size());
     return finish(set_result(written < 0 ? static_cast<uint64_t>(-1LL)
                                          : static_cast<uint64_t>(written)));
+  }
+  if (name == "setbuf" || name == "setlinebuf" || name == "setvbuf") {
+    GuestFileState *file = guest_file(cpu.ReadX(0));
+    if (file != nullptr && file->stream != nullptr) {
+      if (name == "setbuf") {
+        std::setbuf(file->stream, nullptr);
+      } else if (name == "setlinebuf") {
+        ::setlinebuf(file->stream);
+      } else {
+        // setvbuf(stream, buf, mode, size)：guest buf 不直接交给宿主 stdio，
+        // 使用宿主内部缓冲，保留 mode 语义。
+        std::setvbuf(file->stream, nullptr, static_cast<int>(cpu.ReadX(2)),
+                     static_cast<size_t>(cpu.ReadX(3)));
+      }
+    }
+    return finish(set_result(0));
+  }
+  if (name == "getentropy") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const uint64_t length = cpu.ReadX(1);
+    if (length > 256)
+      return finish(set_syscall_error(EIO));
+    if (!writable(buffer, length))
+      return finish(set_syscall_error(EFAULT));
+    GuestSyscallDispatcher::Arguments arguments{buffer, length, 0, 0, 0, 0};
+    const GuestSyscallResult result =
+        syscalls_->Dispatch(syscall_numbers::kGetrandom, arguments, cpu,
+                            current_thread);
+    if (result.error != 0)
+      return finish(set_syscall_error(result.error));
+    if (result.value != length)
+      return finish(set_syscall_error(EIO));
+    return finish(set_result(0));
   }
   if (name == "fflush") {
     const uint64_t address = cpu.ReadX(0);

@@ -118,10 +118,16 @@ struct NativeRuntime::GuestFileState {
   bool close_with_pclose = false;
   bool owned = true;
   bool virtual_file = false;
+  bool funopen_file = false;
   bool error = false;
   bool eof = false;
   size_t offset = 0;
   std::string bytes;
+  uint64_t funopen_cookie = 0;
+  uint64_t funopen_read = 0;
+  uint64_t funopen_write = 0;
+  uint64_t funopen_seek = 0;
+  uint64_t funopen_close = 0;
 };
 
 struct NativeRuntime::ExternalCallContext {

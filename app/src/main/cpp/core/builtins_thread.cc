@@ -2474,7 +2474,6 @@ void DumpJavaStackForDiag(const char* tag) {
 
 void DumpAllGuestThreadStacksForDiag(const char* tag) {
 #if defined(__ANDROID__)
-  if (!::nestvm::runtime::VerboseDiagnosticsEnabled()) return;
   std::vector<VmThreadContext*> snapshot;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);

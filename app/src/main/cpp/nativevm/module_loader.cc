@@ -725,6 +725,25 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
           if (is_ifunc != nullptr) *is_ifunc = false;
           return true;
         }
+        // GLES/EGL 平台符号集合随设备/API 扩展变化：静态白名单未列出的
+        // 公开图形符号如果宿主 libGLES/libEGL 可用，也按通用外部 thunk 注册。
+        const bool graphics_name =
+            name.size() >= 2 &&
+            ((name[0] == 'g' && name[1] == 'l') ||
+             (name.size() >= 3 && name[0] == 'e' && name[1] == 'g' &&
+              name[2] == 'l') ||
+             (name.size() >= 13 && name.substr(0, 13) == "ANativeWindow_"));
+        if (graphics_name) {
+          std::string symbol_name(name);
+          if (HostGraphicsSymbolAvailable(symbol_name)) {
+            uint64_t token = 0;
+            if (RegisterExternalSymbolIfMissing(symbol_name, &token)) {
+              *address = token;
+              if (is_ifunc != nullptr) *is_ifunc = false;
+              return true;
+            }
+          }
+        }
         return false;
       };
   std::unique_ptr<ElfImage> image = ElfImage::LoadWithResolver(

@@ -4,6 +4,8 @@ import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.Bitmap;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -60,6 +62,26 @@ public final class SceneDrawableDecoder {
             drawable.setCornerRadius(cornerRadius);
             if (radiusCount == 8) drawable.setCornerRadii(radii);
             if (strokeWidth > 0) drawable.setStroke(strokeWidth, strokeColor);
+            return drawable;
+        }
+        if (kind == 5) {
+            if (in.remaining() < 8) return null;
+            int width = in.getInt();
+            int height = in.getInt();
+            long countL = (long) width * height;
+            if (width <= 0 || height <= 0 || countL > 16_777_216L
+                    || in.remaining() < countL * 4L) {
+                return null;
+            }
+            int count = (int) countL;
+            int[] pixels = new int[count];
+            in.asIntBuffer().get(pixels);
+            Bitmap bitmap = Bitmap.createBitmap(width, height,
+                    Bitmap.Config.ARGB_8888);
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+            BitmapDrawable drawable = new BitmapDrawable(bitmap);
+            drawable.setGravity(android.view.Gravity.FILL);
+            drawable.setFilterBitmap(true);
             return drawable;
         }
         if (kind == 4) {

@@ -24,6 +24,8 @@
 
 namespace nestvm::nativevm {
 
+bool HostGraphicsSymbolAvailable(const std::string &name);
+
 struct NativeLoadResult {
   bool ok = false;
   std::string error;

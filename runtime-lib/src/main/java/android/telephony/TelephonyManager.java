@@ -263,6 +263,41 @@ public class TelephonyManager {
         return null;
     }
 
+    /** API 1+：当前小区位置；VM 无基带，返回 null（AOSP 取不到时同样返回 null）。 */
+    public CellLocation getCellLocation() {
+        return null;
+    }
+
+    /** API 1+：所有已知小区信息；VM 无基带，返回空列表（不伪造小区）。 */
+    public java.util.List<android.telephony.CellInfo> getAllCellInfo() {
+        return java.util.Collections.emptyList();
+    }
+
+    /** API 29+：异步查询小区信息；VM 无基带，回空列表完成回调。 */
+    public void requestCellInfoUpdate(java.util.concurrent.Executor executor,
+                                      CellInfoCallback callback) {
+        requestCellInfoUpdate(executor, callback, 0);
+    }
+
+    public void requestCellInfoUpdate(java.util.concurrent.Executor executor,
+                                      final CellInfoCallback callback,
+                                      int workSource) {
+        if (callback == null) {
+            throw new NullPointerException("callback must not be null");
+        }
+        final java.util.List<android.telephony.CellInfo> empty =
+                java.util.Collections.emptyList();
+        if (executor != null) {
+            executor.execute(new Runnable() {
+                @Override public void run() {
+                    callback.onCellInfo(empty);
+                }
+            });
+        } else {
+            callback.onCellInfo(empty);
+        }
+    }
+
     /** AOSP：逻辑 modem 数量；读取宿主 Telephony 投影，缺省 1。 */
     public int getPhoneCount() {
         return Math.max(1, hostInt("phoneCount", 1));

@@ -394,6 +394,11 @@ public class Intent implements Cloneable, Parcelable {
         return this;
     }
 
+    public Intent putExtra(String name, byte[] value) {
+        extras().putByteArray(name, value);
+        return this;
+    }
+
     public Intent putExtra(String name, String[] value) {
         extras().putStringArray(name, value);
         return this;
@@ -495,6 +500,10 @@ public class Intent implements Cloneable, Parcelable {
 
     public String[] getStringArrayExtra(String name) {
         return mExtras == null ? null : mExtras.getStringArray(name);
+    }
+
+    public byte[] getByteArrayExtra(String name) {
+        return mExtras == null ? null : mExtras.getByteArray(name);
     }
 
     public int[] getIntArrayExtra(String name) {

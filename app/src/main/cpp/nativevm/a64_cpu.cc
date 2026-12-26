@@ -29,6 +29,7 @@
 #endif
 
 #include "nativevm/native_types.h"
+#include "nativevm/native_runtime.h"
 
 
 namespace nestvm::nativevm {
@@ -839,6 +840,24 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
               (unsigned long long)slots[4], (unsigned long long)slots[5],
               (unsigned long long)slots[6], (unsigned long long)slots[7]);
         }
+      }
+      if (boundary_check_ != nullptr && boundary_check_ctx_ != nullptr) {
+        const auto *rt = static_cast<const NativeRuntime *>(boundary_check_ctx_);
+        const uint64_t x22v = context_.x[22];
+        const uint64_t lrv = context_.x[30];
+        __android_log_print(
+            ANDROID_LOG_INFO, "NestVmFaultDiag",
+            "mod x22=0x%llx:%s+0x%llx lr=0x%llx:%s+0x%llx x1=0x%llx:%s+0x%llx x19=0x%llx:%s+0x%llx",
+            (unsigned long long)x22v, rt->FindModulePathAt(x22v).c_str(),
+            (unsigned long long)(x22v - rt->FindModuleBaseAt(x22v)),
+            (unsigned long long)lrv, rt->FindModulePathAt(lrv).c_str(),
+            (unsigned long long)(lrv - rt->FindModuleBaseAt(lrv)),
+            (unsigned long long)context_.x[1],
+            rt->FindModulePathAt(context_.x[1]).c_str(),
+            (unsigned long long)(context_.x[1] - rt->FindModuleBaseAt(context_.x[1])),
+            (unsigned long long)context_.x[19],
+            rt->FindModulePathAt(context_.x[19]).c_str(),
+            (unsigned long long)(context_.x[19] - rt->FindModuleBaseAt(context_.x[19])));
       }
       __android_log_print(
           ANDROID_LOG_INFO, "NestVmFaultDiag",

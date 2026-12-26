@@ -226,6 +226,11 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         return shutdown && workerCount == 0;
     }
 
+    /** AOSP/OpenJDK：已 shutdown 但尚有 worker 在执行任务。 */
+    public synchronized boolean isTerminating() {
+        return shutdown && workerCount > 0;
+    }
+
     @Override
     public synchronized boolean awaitTermination(long timeout, TimeUnit unit)
             throws InterruptedException {

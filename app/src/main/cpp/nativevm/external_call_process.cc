@@ -1,6 +1,11 @@
 // External ABI dispatch: DispatchProcessFilesystem.
 #include "nativevm/external_call.h"
 
+#include <fts.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 
 extern "C" void nestvm_mark_fork_child_logging_suppressed();
 
@@ -98,6 +103,39 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
   if (name == "__assert2") {
     EmitGuestLog(7, "GuestAssert", read_string(cpu.ReadX(0)));
     return finish(raise_guest_abort());
+  }
+  if (name == "mktemp") {
+    const uint64_t path_address = cpu.ReadX(0);
+    const std::string guest_template = read_string(path_address);
+    if (guest_template.size() < 6 ||
+        guest_template.compare(guest_template.size() - 6, 6, "XXXXXX") !=
+            0) {
+      return finish(set_syscall_error(EINVAL));
+    }
+    std::string host_path;
+    const int path_error = ResolveHostPath(kGuestAtFdcwd, guest_template,
+                                           false, true, &host_path);
+    if (path_error != 0)
+      return finish(set_syscall_error(path_error));
+    std::vector<char> buffer(host_path.begin(), host_path.end());
+    buffer.push_back('\0');
+    errno = 0;
+    const int host_fd = ::mkstemp(buffer.data());
+    if (host_fd < 0) {
+      return finish(set_syscall_error(errno == 0 ? EIO : errno));
+    }
+    ::close(host_fd);
+    ::unlink(buffer.data());
+    const std::string generated_host(buffer.data());
+    const std::string suffix =
+        generated_host.substr(generated_host.size() - 6, 6);
+    if (!address_space_.IsWritable(path_address + guest_template.size() - 6,
+                                   6) ||
+        !address_space_.Write(path_address + guest_template.size() - 6,
+                              suffix.data(), 6)) {
+      return finish(set_syscall_error(EFAULT));
+    }
+    return finish(set_result(path_address));
   }
   if (name == "mkstemp") {
     const uint64_t path_address = cpu.ReadX(0);
@@ -223,6 +261,19 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       guest_directories_[handle] = std::move(state);
     }
     return finish(set_result(handle));
+  }
+  if (name == "rewinddir") {
+    GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
+    if (directory == nullptr) {
+      set_syscall_error(EBADF);
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    if (directory->stream == nullptr) {
+      directory->virtual_index = 0;
+    } else {
+      ::rewinddir(directory->stream);
+    }
+    return finish(set_result(0));
   }
   if (name == "readdir" || name == "readdir64") {
     GuestDirectoryState *directory = guest_directory(cpu.ReadX(0));
@@ -471,6 +522,210 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     }
     return finish(set_result(static_cast<uint64_t>(entries.size())));
   }
+  if (name == "fts_open" || name == "fts_read" || name == "fts_close" ||
+      name == "fts_set" || name == "fts_children") {
+    struct GuestFtsState {
+      FTS *host = nullptr;
+      uint64_t handle = 0;
+      uint64_t entry_buffer = 0;
+      std::vector<std::pair<std::string, std::string>> roots;  // host -> guest
+      FTSENT *last_host_entry = nullptr;
+    };
+    auto load_state = [&](uint64_t handle) -> GuestFtsState * {
+      uint64_t raw = 0;
+      if (handle == 0 || !address_space_.ReadU64(handle, &raw)) return nullptr;
+      return reinterpret_cast<GuestFtsState *>(raw);
+    };
+    if (name == "fts_open") {
+      const uint64_t argv_address = cpu.ReadX(0);
+      const int options = static_cast<int>(cpu.ReadX(1));
+      std::vector<std::string> guest_paths;
+      std::vector<std::string> host_paths;
+      for (uint64_t index = 0; index < 256; ++index) {
+        uint64_t path_pointer = 0;
+        if (!address_space_.ReadU64(argv_address + index * 8,
+                                    &path_pointer) ||
+            path_pointer == 0) {
+          break;
+        }
+        std::string guest_path = read_string(path_pointer);
+        std::string host_path;
+        std::string resolved_guest;
+        const int error_code = ResolveHostPath(kGuestAtFdcwd, guest_path,
+                                               false, false, &host_path,
+                                               &resolved_guest);
+        if (error_code != 0) {
+          // fts_open 对不存在路径通常仍成功，由 fts_read 报 FTS_NS；
+          // 仅记录原始路径映射，交给宿主 fts 生成对应错误条目。
+          host_path = guest_path;
+          resolved_guest = guest_path;
+        }
+        guest_paths.push_back(resolved_guest.empty() ? guest_path
+                                                      : resolved_guest);
+        host_paths.push_back(host_path);
+      }
+      if (host_paths.empty()) {
+        set_syscall_error(EINVAL);
+        return finish(set_result(0));
+      }
+      std::vector<char *> host_argv;
+      host_argv.reserve(host_paths.size() + 1);
+      for (auto &value : host_paths) host_argv.push_back(value.data());
+      host_argv.push_back(nullptr);
+      errno = 0;
+      FTS *host = ::fts_open(host_argv.data(), options | FTS_NOCHDIR, nullptr);
+      if (host == nullptr) {
+        set_syscall_error(errno == 0 ? EIO : errno);
+        return finish(set_result(0));
+      }
+      const uint64_t handle = AllocateGuest(8, 8, error);
+      const uint64_t entry_buffer = AllocateGuest(8192, 8, error);
+      if (handle == 0 || entry_buffer == 0) {
+        if (handle != 0) ReleaseGuestAllocation(handle);
+        if (entry_buffer != 0) ReleaseGuestAllocation(entry_buffer);
+        ::fts_close(host);
+        set_syscall_error(ENOMEM);
+        return finish(set_result(0));
+      }
+      auto *state = new GuestFtsState();
+      state->host = host;
+      state->handle = handle;
+      state->entry_buffer = entry_buffer;
+      for (size_t i = 0; i < host_paths.size() && i < guest_paths.size(); ++i) {
+        state->roots.emplace_back(host_paths[i], guest_paths[i]);
+      }
+      if (!address_space_.WriteU64(handle,
+                                   reinterpret_cast<uint64_t>(state))) {
+        ReleaseGuestAllocation(handle);
+        ReleaseGuestAllocation(entry_buffer);
+        ::fts_close(host);
+        delete state;
+        set_syscall_error(EFAULT);
+        return finish(set_result(0));
+      }
+      return finish(set_result(handle));
+    }
+    if (name == "fts_read") {
+      GuestFtsState *state = load_state(cpu.ReadX(0));
+      if (state == nullptr || state->host == nullptr) {
+        set_syscall_error(EBADF);
+        return finish(set_result(0));
+      }
+      errno = 0;
+      FTSENT *entry = ::fts_read(state->host);
+      if (entry == nullptr) {
+        if (errno != 0) set_syscall_error(errno);
+        return finish(set_result(0));
+      }
+      state->last_host_entry = entry;
+      std::string host_path =
+          entry->fts_path != nullptr ? std::string(entry->fts_path) : "";
+      std::string guest_path = host_path;
+      size_t best_match = 0;
+      for (const auto &root : state->roots) {
+        if (root.first.size() > best_match &&
+            host_path.compare(0, root.first.size(), root.first) == 0) {
+          best_match = root.first.size();
+          guest_path = root.second + host_path.substr(root.first.size());
+        }
+      }
+      std::string guest_name =
+          entry->fts_name != nullptr ? std::string(entry->fts_name) : "";
+      if (guest_name.empty() && !guest_path.empty()) {
+        const size_t slash = guest_path.find_last_of('/');
+        guest_name = slash == std::string::npos
+                         ? guest_path
+                         : guest_path.substr(slash + 1);
+      }
+      const size_t path_length = guest_path.size();
+      const size_t name_length = guest_name.size();
+      const size_t entry_size = 128 + path_length + 1 + name_length + 1 +
+                                sizeof(struct stat);
+      if (entry_size > 8192) {
+        set_syscall_error(ENAMETOOLONG);
+        return finish(set_result(0));
+      }
+      std::vector<uint8_t> raw(8192, 0);
+      auto put64 = [&](size_t off, uint64_t value) {
+        std::memcpy(raw.data() + off, &value, sizeof(value));
+      };
+      auto put32 = [&](size_t off, uint32_t value) {
+        std::memcpy(raw.data() + off, &value, sizeof(value));
+      };
+      auto put16 = [&](size_t off, uint16_t value) {
+        std::memcpy(raw.data() + off, &value, sizeof(value));
+      };
+      const uint64_t path_address = state->entry_buffer + 128;
+      const uint64_t name_address = path_address + path_length + 1;
+      const uint64_t stat_address = (name_address + name_length + 1 + 7) & ~7ULL;
+      put64(24, static_cast<uint64_t>(static_cast<int64_t>(entry->fts_number)));
+      put64(32, reinterpret_cast<uint64_t>(entry->fts_pointer));
+      put64(40, path_address);
+      put64(48, path_address);
+      put32(56, static_cast<uint32_t>(entry->fts_errno));
+      put32(60, static_cast<uint32_t>(entry->fts_symfd));
+      put64(64, path_length);
+      put64(72, name_length);
+      put64(80, static_cast<uint64_t>(entry->fts_ino));
+      put64(88, static_cast<uint64_t>(entry->fts_dev));
+      put32(96, static_cast<uint32_t>(entry->fts_nlink));
+      put16(100, static_cast<uint16_t>(entry->fts_level));
+      put16(102, static_cast<uint16_t>(entry->fts_info));
+      put16(104, static_cast<uint16_t>(entry->fts_flags));
+      put16(106, static_cast<uint16_t>(entry->fts_instr));
+      put64(112, entry->fts_statp != nullptr ? stat_address : 0);
+      std::memcpy(raw.data() + (path_address - state->entry_buffer),
+                  guest_path.c_str(), path_length + 1);
+      std::memcpy(raw.data() + (name_address - state->entry_buffer),
+                  guest_name.c_str(), name_length + 1);
+      if (entry->fts_statp != nullptr) {
+        std::memcpy(raw.data() + (stat_address - state->entry_buffer),
+                    entry->fts_statp, sizeof(struct stat));
+      }
+      if (!address_space_.Write(state->entry_buffer, raw.data(), raw.size())) {
+        set_syscall_error(EFAULT);
+        return finish(set_result(0));
+      }
+      return finish(set_result(state->entry_buffer));
+    }
+    if (name == "fts_set") {
+      GuestFtsState *state = load_state(cpu.ReadX(0));
+      if (state == nullptr || state->host == nullptr) {
+        set_syscall_error(EBADF);
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      }
+      if (state->last_host_entry != nullptr) {
+        ::fts_set(state->host, state->last_host_entry,
+                  static_cast<int>(cpu.ReadX(2)));
+      }
+      return finish(set_result(0));
+    }
+    if (name == "fts_children") {
+      GuestFtsState *state = load_state(cpu.ReadX(0));
+      if (state == nullptr || state->host == nullptr) {
+        set_syscall_error(EBADF);
+        return finish(set_result(0));
+      }
+      return finish(set_result(0));
+    }
+    // fts_close
+    GuestFtsState *state = load_state(cpu.ReadX(0));
+    if (state == nullptr || state->host == nullptr) {
+      set_syscall_error(EBADF);
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    errno = 0;
+    const int closed = ::fts_close(state->host);
+    const int saved_errno = errno;
+    ReleaseGuestAllocation(state->entry_buffer);
+    ReleaseGuestAllocation(state->handle);
+    delete state;
+    if (closed < 0) {
+      set_syscall_error(saved_errno == 0 ? EIO : saved_errno);
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
+    }
+    return finish(set_result(0));
+  }
   if (name == "closedir") {
     const uint64_t handle = cpu.ReadX(0);
     std::unique_ptr<GuestDirectoryState> directory;
@@ -610,8 +865,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       number = syscall_numbers::kAccept;
     if (name == "accept4")
       number = syscall_numbers::kAccept4;
-    if (name == "connect")
+    if (name == "connect") {
       number = syscall_numbers::kConnect;
+    }
     if (name == "getsockname")
       number = syscall_numbers::kGetsockname;
     return finish(dispatch_syscall(number, arguments, true));
@@ -1030,6 +1286,11 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     }
     return finish(true);
   }
+  if (name == "ffs") {
+    const uint32_t value = static_cast<uint32_t>(cpu.ReadX(0));
+    const int index = value == 0 ? 0 : (__builtin_ctz(value) + 1);
+    return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(index))));
+  }
   if (name == "wcslen") {
     uint64_t length = 0;
     uint32_t value = 1;
@@ -1042,6 +1303,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
   }
   if (name == "wmemcmp" || name == "wmemchr") {
     const uint64_t count = cpu.ReadX(2);
+    // C 标准：n == 0 时 wmemchr 直接返回空指针、wmemcmp 返回 0，且不要求
+    // 起始指针可解引用（空 vector/空 wstring 的 data() 为 null 很常见）。
+    if (count == 0) return finish(set_result(0));
     if (count > (1u << 20) ||
         !address_space_.IsReadable(cpu.ReadX(0), count * 4) ||
         (name == "wmemcmp" &&

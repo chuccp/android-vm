@@ -457,6 +457,32 @@ int32_t EnumOrdinal(ObjHeader* value) {
 
 // 解析 Drawable 当前生效的 guest 资源 id：StateListDrawable 先按 AOSP
 // 状态选择语义取 current（mCurrentDrawable 或 mDrawables[mCurrentIndex]），
+// 位图像素快照（定义在文件后段；Drawable/BitmapDrawable 背景编码会复用）。
+std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(
+    ObjHeader* bitmap_ref);
+
+// 通用位图 Drawable 兜底：在 Drawable 本体及其父类字段里寻找直接持有的
+// android.graphics.Bitmap。AOSP BitmapDrawable/NinePatchDrawable 以及各类
+// 自定义包装 Drawable（如 ShapeDrawable 子类、AImage 图片壳）通常把解码后
+// 的位图直接存成 Bitmap 字段；宿主按真实像素投影，不再依赖具体子类名。
+ObjHeader* FindDirectBitmapInDrawable(ObjHeader* drawable) {
+  if (drawable == nullptr || drawable->klass == nullptr) return nullptr;
+  VObject* obj = reinterpret_cast<VObject*>(drawable);
+  for (VClass* k = obj->klass; k != nullptr; k = k->super_class) {
+    for (const VField& f : k->instance_fields) {
+      if (f.is_static || f.type_descriptor != "Landroid/graphics/Bitmap;") {
+        continue;
+      }
+      ObjHeader* ref = GetRefField(obj, f.offset);
+      if (ref != nullptr && ref->klass != nullptr &&
+          ref->klass->descriptor == "Landroid/graphics/Bitmap;") {
+        return ref;
+      }
+    }
+  }
+  return nullptr;
+}
+
 // 再让 ResolveGuestDrawableResource 在对象图中找已登记资源（如
 // VectorDrawableCompat 占位）。避免直接把整个状态列表交给图遍历时
 // 命中非当前分支。
@@ -622,6 +648,27 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     EncodeDrawableSpec(ViewRef(d, "pickedLayer"), out, depth + 1);
     EncodeDrawableSpec(ViewRef(d, "pickedFocusLayer"), out, depth + 1);
     return;
+  }
+  // 位图背景：BitmapDrawable / NinePatchDrawable 以及持有 Bitmap 字段的
+  // 自定义 Drawable 包装器，统一下发真实像素（kind=5），宿主用
+  // BitmapDrawable 按 bounds 拉伸绘制。
+  if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
+    auto pixels = EncodeBitmapPixels(bitmap_ref);
+    if (pixels != nullptr && !pixels->empty()) {
+      static std::set<std::string> logged_bg_descs;
+      std::string key = desc + "|" + std::to_string(pixels->size());
+      if (logged_bg_descs.insert(key).second) {
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "NestVmBgDesc",
+                            "desc=%s bytes=%zu", desc.c_str(), pixels->size());
+#endif
+      }
+    }
+    if (pixels != nullptr && !pixels->empty()) {
+      PutU8(out, 5);
+      out->insert(out->end(), pixels->begin(), pixels->end());
+      return;
+    }
   }
   // 其他自定义 Drawable 交给宿主保留原背景，而不是错误地画一块黑底。
   PutU8(out, 0);
@@ -2117,7 +2164,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
     static long long last_vt_dump_ms = 0;
     long long vt_now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (vt_dump_on && snap.nodes.size() >= 15 && vt_now - last_vt_dump_ms >= 1000) {
+    if (vt_dump_on && snap.nodes.size() >= 1 && vt_now - last_vt_dump_ms >= 500) {
       last_vt_dump_ms = vt_now;
       __android_log_print(ANDROID_LOG_INFO, "NestVmVT",
                           "=== BEGIN present nodes=%zu ===", snap.nodes.size());

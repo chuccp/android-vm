@@ -2564,6 +2564,7 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(sys, "load", {"Ljava/lang/String;"}, "V", stat, SysLoad);
       AddIntrinsicMethod(sys, "loadLibrary", {"Ljava/lang/String;"}, "V", stat, SysLoadLibrary);
       AddIntrinsicMethod(sys, "gc", {}, "V", stat, SysGc);
+      AddIntrinsicMethod(sys, "exit", {"I"}, "V", stat, SysExit);
       // AOSP System.setIn/setOut/setErr：重定向内建静态槽（第三方库接管 stdout/stderr）。
       AddIntrinsicMethod(sys, "setIn", {"Ljava/io/InputStream;"}, "V", stat, SysSetIn);
       AddIntrinsicMethod(sys, "setOut", {"Ljava/io/PrintStream;"}, "V", stat, SysSetOut);

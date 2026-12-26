@@ -138,7 +138,13 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
   // 运行时把门：未显式开启诊断时直接返回——生产路径零去重锁/字符串/日志开销。
   // 开启后全量记录（按 descriptor+message 去重 + 600 条上限）：不做类型白名单，
   // 任何被应用吞掉的异常面都能归因。
-  const bool probe_all = g_throw_probe_all.load() || ::nestvm::runtime::VerboseDiagnosticsEnabled();
+  static const bool throw_probe_prop = [] {
+    char value[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.throwprobe", value) > 0 &&
+           value[0] == '1';
+  }();
+  const bool probe_all = g_throw_probe_all.load() || throw_probe_prop ||
+                         ::nestvm::runtime::VerboseDiagnosticsEnabled();
   if (!probe_all) return;
   // 抛点指令坐标（method + dex_pc + opcode）：区分 guest athrow 与 VM 指令路径。
   // 按当前任务取 innermost 帧（intrinsic 内抛异常时无新 guest 帧，top 即调用方

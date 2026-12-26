@@ -51,6 +51,11 @@ Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 Value OsMyGid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsLseek(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsSocket(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsConnect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsClose(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsDup(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsChmod(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsUname(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

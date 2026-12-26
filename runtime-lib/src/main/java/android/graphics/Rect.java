@@ -129,7 +129,11 @@ public final class Rect {
     }
 
     public void inset(Rect inset) {
-        if (inset != null) inset(inset.left, inset.top, -inset.right, -inset.bottom);
+        if (inset != null) inset(inset.left, inset.top, inset.right, inset.bottom);
+    }
+
+    public void inset(Insets insets) {
+        if (insets != null) inset(insets.left, insets.top, insets.right, insets.bottom);
     }
 
     public boolean intersect(int left, int top, int right, int bottom) {

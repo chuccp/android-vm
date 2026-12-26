@@ -52,6 +52,26 @@ public class AudioManager {
         void onAudioFocusChange(int focusChange);
     }
 
+    /** API 31+：音频模式（MODE_NORMAL/MODE_IN_COMMUNICATION 等）变化回调。 */
+    public interface OnModeChangedListener {
+        void onModeChanged(int mode);
+    }
+
+    private static final class ModeListenerRegistration {
+        final java.util.concurrent.Executor executor;
+        final OnModeChangedListener listener;
+
+        ModeListenerRegistration(java.util.concurrent.Executor executor,
+                                 OnModeChangedListener listener) {
+            this.executor = executor;
+            this.listener = listener;
+        }
+    }
+
+    private final java.util.ArrayList<ModeListenerRegistration> mModeListeners =
+            new java.util.ArrayList<>();
+    private int mMode = MODE_NORMAL;
+
     private int mMusicVolume = 8;
     private int mRingerMode = RINGER_MODE_NORMAL;
     private static final java.util.concurrent.atomic.AtomicInteger sNextSessionId =
@@ -176,10 +196,50 @@ public class AudioManager {
     }
 
     public int getMode() {
-        return 0;
+        return mMode;
     }
 
     public void setMode(int mode) {
+        java.util.ArrayList<ModeListenerRegistration> snapshot;
+        synchronized (mModeListeners) {
+            if (mMode == mode) return;
+            mMode = mode;
+            snapshot = new java.util.ArrayList<>(mModeListeners);
+        }
+        for (final ModeListenerRegistration registration : snapshot) {
+            if (registration.listener == null) continue;
+            if (registration.executor != null) {
+                registration.executor.execute(() -> {
+                    if (registration.listener != null) {
+                        registration.listener.onModeChanged(mode);
+                    }
+                });
+            } else {
+                registration.listener.onModeChanged(mode);
+            }
+        }
+    }
+
+    /** API 31+：注册音频模式变化监听（AOSP 语义：先立即回调一次当前模式）。 */
+    public void addOnModeChangedListener(java.util.concurrent.Executor executor,
+                                         OnModeChangedListener listener) {
+        if (executor == null || listener == null) return;
+        synchronized (mModeListeners) {
+            mModeListeners.add(new ModeListenerRegistration(executor, listener));
+        }
+        final int current = getMode();
+        executor.execute(() -> listener.onModeChanged(current));
+    }
+
+    public void removeOnModeChangedListener(OnModeChangedListener listener) {
+        if (listener == null) return;
+        synchronized (mModeListeners) {
+            for (int i = mModeListeners.size() - 1; i >= 0; i--) {
+                if (mModeListeners.get(i).listener == listener) {
+                    mModeListeners.remove(i);
+                }
+            }
+        }
     }
 
     private static AudioDeviceInfo[] parseHostDevices(String raw) {

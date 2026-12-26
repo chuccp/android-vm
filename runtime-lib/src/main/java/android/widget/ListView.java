@@ -10,7 +10,7 @@ import java.util.List;
  * <p>只为让真实布局 inflate 出与直装一致的视图树：测量/布局复用
  * {@link FrameLayout} 的既有语义，绘制仍由宿主按场景节点完成。
  */
-public class ListView extends AdapterView<ListAdapter> {
+public class ListView extends AbsListView {
 
     public ListView(Context context) {
         super(context);
@@ -25,16 +25,173 @@ public class ListView extends AdapterView<ListAdapter> {
     }
 
     public ListView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
+        super(context, attrs, defStyleAttr);
     }
 
     private android.widget.ListAdapter mAdapter;
     private Context mContext;
     private final List<android.view.View> mRows = new ArrayList<>();
     private final List<android.view.View> mDividers = new ArrayList<>();
+    private final List<android.view.View> mHeaderViews = new ArrayList<>();
+    private final List<android.view.View> mFooterViews = new ArrayList<>();
+    private int mDividerHeight = -1;
+    private android.graphics.drawable.Drawable mDivider;
+    private android.graphics.drawable.Drawable mOverscrollHeader;
+    private android.graphics.drawable.Drawable mOverscrollFooter;
+    private boolean mHeaderDividersEnabled = true;
+    private boolean mFooterDividersEnabled = true;
+    private boolean mItemsCanFocus;
+    private int mCacheColorHint;
+
+    public android.widget.ListAdapter getAdapter() {
+        return mAdapter;
+    }
+
+    public void addHeaderView(android.view.View v) {
+        addHeaderView(v, null, true);
+    }
+
+    public void addHeaderView(android.view.View v, Object data, boolean isSelectable) {
+        if (v != null) mHeaderViews.add(v);
+    }
+
+    public void addFooterView(android.view.View v) {
+        addFooterView(v, null, true);
+    }
+
+    public void addFooterView(android.view.View v, Object data, boolean isSelectable) {
+        if (v != null) mFooterViews.add(v);
+    }
+
+    public boolean removeHeaderView(android.view.View v) {
+        return mHeaderViews.remove(v);
+    }
+
+    public boolean removeFooterView(android.view.View v) {
+        return mFooterViews.remove(v);
+    }
+
+    public int getHeaderViewsCount() {
+        return mHeaderViews.size();
+    }
+
+    public int getFooterViewsCount() {
+        return mFooterViews.size();
+    }
+
+    public android.graphics.drawable.Drawable getDivider() {
+        return mDivider;
+    }
+
+    public void setDivider(android.graphics.drawable.Drawable divider) {
+        mDivider = divider;
+        requestLayout();
+        invalidate();
+    }
+
+    public int getDividerHeight() {
+        return mDividerHeight;
+    }
+
+    public void setDividerHeight(int height) {
+        mDividerHeight = height;
+        requestLayout();
+        invalidate();
+    }
+
+    public android.graphics.drawable.Drawable getOverscrollHeader() {
+        return mOverscrollHeader;
+    }
+
+    public void setOverscrollHeader(android.graphics.drawable.Drawable header) {
+        mOverscrollHeader = header;
+    }
+
+    public android.graphics.drawable.Drawable getOverscrollFooter() {
+        return mOverscrollFooter;
+    }
+
+    public void setOverscrollFooter(android.graphics.drawable.Drawable footer) {
+        mOverscrollFooter = footer;
+    }
+
+    public void setHeaderDividersEnabled(boolean headerDividersEnabled) {
+        mHeaderDividersEnabled = headerDividersEnabled;
+    }
+
+    public boolean areHeaderDividersEnabled() {
+        return mHeaderDividersEnabled;
+    }
+
+    public void setFooterDividersEnabled(boolean footerDividersEnabled) {
+        mFooterDividersEnabled = footerDividersEnabled;
+    }
+
+    public boolean areFooterDividersEnabled() {
+        return mFooterDividersEnabled;
+    }
+
+    public boolean getItemsCanFocus() {
+        return mItemsCanFocus;
+    }
+
+    public void setItemsCanFocus(boolean itemsCanFocus) {
+        mItemsCanFocus = itemsCanFocus;
+    }
+
+    public void setCacheColorHint(int color) {
+        mCacheColorHint = color;
+    }
+
+    public void setSelection(int position) {
+    }
+
+    public void setSelectionAfterHeaderView() {
+    }
+
+    public void smoothScrollToPosition(int position) {
+    }
+
+    public void smoothScrollByOffset(int offset) {
+    }
+
+    public void setRemoteViewsAdapter(android.content.Intent intent) {
+    }
+
+    public long[] getCheckItemIds() {
+        return new long[0];
+    }
+
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        return super.dispatchKeyEvent(event);
+    }
+
+    public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        return false;
+    }
+
+    public boolean onKeyUp(int keyCode, android.view.KeyEvent event) {
+        return false;
+    }
+
+    public boolean onKeyMultiple(int keyCode, int repeatCount, android.view.KeyEvent event) {
+        return false;
+    }
+
+    protected boolean canAnimate() {
+        return false;
+    }
+
+    public int getMaxScrollAmount() {
+        return 0;
+    }
+
+    public boolean isOpaque() {
+        return false;
+    }
 
     /** AOSP 同形：数据适配器。 */
-    public <T extends android.widget.ListAdapter> void setAdapter(T adapter) {
+    public void setAdapter(android.widget.ListAdapter adapter) {
         mAdapter = adapter;
         mContext = getContext();
         rebuildItemViews();
@@ -69,6 +226,7 @@ public class ListView extends AdapterView<ListAdapter> {
     }
 
     private int dividerHeight() {
+        if (mDividerHeight >= 0) return mDividerHeight;
         return Math.max(1, Math.round(density() * 1f));
     }
 
@@ -81,7 +239,7 @@ public class ListView extends AdapterView<ListAdapter> {
     }
 
     @Override
-    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+    public void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         final int widthSize = MeasureSpec.getSize(widthMeasureSpec);
         final int heightMode = MeasureSpec.getMode(heightMeasureSpec);
         final int heightSize = MeasureSpec.getSize(heightMeasureSpec);
@@ -135,7 +293,7 @@ public class ListView extends AdapterView<ListAdapter> {
     }
 
     @Override
-    protected void onLayout(boolean changed, int l, int t, int r, int b) {
+    public void onLayout(boolean changed, int l, int t, int r, int b) {
         final int padLeft = getPaddingLeft();
         final int padTop = getPaddingTop();
         final int listWidth = Math.max(0, getMeasuredWidth() - padLeft - getPaddingRight());

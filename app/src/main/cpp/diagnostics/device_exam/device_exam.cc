@@ -5284,6 +5284,11 @@ std::string DescribeGuestException(nestvm::runtime::ObjHeader* ex) {
 
 // LibraryLoader 实装（docs 07 章 16.2 设备端）：真 loader，不伪造。
 bool DeviceLibraryLoader(const std::string& name, std::string* error) {
+  // System.loadLibrary 可能被多个 guest 线程并发调用（如 provider 初始化期与
+  // 启动工作线程同时触发）。AOSP linker 对 dlopen 串行化并支持同线程重入；
+  // 这里同样串行化整段解析/提取/加载，避免并发修改已加载库表与 ELF 重定位。
+  static std::recursive_mutex load_mutex;
+  std::lock_guard<std::recursive_mutex> load_lock(load_mutex);
   ExamDeviceContext* ctx = CurrentExam();
   LibLoadRecord rec;
   rec.name = name;

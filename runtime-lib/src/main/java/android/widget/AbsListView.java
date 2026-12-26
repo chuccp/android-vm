@@ -21,15 +21,15 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     }
 
     public AbsListView(android.content.Context a0, android.util.AttributeSet a1) {
-        super(a0);
+        super(a0, a1);
     }
 
     public AbsListView(android.content.Context a0, android.util.AttributeSet a1, int a2) {
-        super(a0);
+        super(a0, a1, a2);
     }
 
     public AbsListView(android.content.Context a0, android.util.AttributeSet a1, int a2, int a3) {
-        super(a0);
+        super(a0, a1, a2, a3);
     }
 
     public void setAdapter(android.widget.ListAdapter a0) {

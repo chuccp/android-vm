@@ -2118,13 +2118,48 @@ bool ReadPaintShader(VObject* paint, nestvm::runtime::SkiaShaderSpec* shader) {
           reinterpret_cast<VObject*>(GetRefField(filter, mode_field->offset)));
     }
   }
+  {
+    static int logged_xfer = 0;
+    VObject* xo = object_field("mXfermode");
+    if (xo != nullptr && logged_xfer++ < 20) {
+      VField* mf = FindInstanceField(xo->klass, "mode");
+      int ord = -1;
+      if (mf != nullptr) {
+        VObject* mo = reinterpret_cast<VObject*>(GetRefField(xo, mf->offset));
+        if (mo != nullptr && mo->klass != nullptr) {
+          VField* of = FindInstanceField(mo->klass, "ordinal");
+          if (of != nullptr) ord = GetIField(mo, of->offset);
+        }
+      }
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
+                          "READ cls=%s mf=%p ord=%d blend=%d", xo->klass->descriptor.c_str(),
+                          (void*)mf, ord, shader->blend_mode);
+    }
+  }
+  VObject* mask = object_field("mMaskFilter");
+  if (mask != nullptr && mask->klass != nullptr &&
+      mask->klass->descriptor == "Landroid/graphics/BlurMaskFilter;") {
+    VField* radius = FindInstanceField(mask->klass, "mRadius");
+    if (radius != nullptr) {
+      shader->mask_blur_radius = std::max(0.0f, GetFField(mask, radius->offset));
+    }
+    VField* blur = FindInstanceField(mask->klass, "mBlur");
+    if (blur != nullptr) {
+      shader->mask_blur_style = enum_ordinal(
+          reinterpret_cast<VObject*>(GetRefField(mask, blur->offset)));
+    }
+  }
+  auto has_extra = [&]() {
+    return shader->blend_mode >= 0 || shader->filter_mode >= 0 ||
+           shader->mask_blur_radius > 0.0f;
+  };
   VField* field = FindInstanceField(paint->klass, "mShader");
   if (field == nullptr) {
-    return shader->blend_mode >= 0 || shader->filter_mode >= 0;
+    return has_extra();
   }
   VObject* value = reinterpret_cast<VObject*>(GetRefField(paint, field->offset));
   if (value == nullptr || value->klass == nullptr) {
-    return shader->blend_mode >= 0 || shader->filter_mode >= 0;
+    return has_extra();
   }
   const std::string& descriptor = value->klass->descriptor;
   std::vector<float> positions;
@@ -2189,15 +2224,13 @@ bool ReadPaintShader(VObject* paint, nestvm::runtime::SkiaShaderSpec* shader) {
       VObject* matrix = reinterpret_cast<VObject*>(GetRefField(value, lm->offset));
       if (matrix != nullptr) MatrixRead6(matrix, shader->bitmap_matrix);
     }
-    return !shader->bitmap_pixels.empty() || shader->blend_mode >= 0 ||
-           shader->filter_mode >= 0;
+    return !shader->bitmap_pixels.empty() || has_extra();
   } else {
-    return shader->blend_mode >= 0 || shader->filter_mode >= 0;
+    return has_extra();
   }
   VField* tile = FindInstanceField(value->klass, "tileMode");
   shader->tile_mode = tile == nullptr ? 0 : GetIField(value, tile->offset);
-  return !shader->colors.empty() || shader->blend_mode >= 0 ||
-         shader->filter_mode >= 0;
+  return !shader->colors.empty() || has_extra();
 }
 
 bool PaintAntiAlias(VObject* paint) {
@@ -2331,7 +2364,8 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
   if (min_x > max_x || min_y > max_y) return false;
   const int32_t style = PaintStyleOrdinal(paint);
   const float stroke = std::max(0.0f, PaintStrokeWidth(paint));
-  const float padding = std::max(2.0f, stroke + 2.0f);
+  const float padding =
+      std::max(2.0f, stroke + 2.0f) + shader.mask_blur_radius * 3.0f;
   const int32_t left = static_cast<int32_t>(std::floor(min_x - padding));
   const int32_t top = static_cast<int32_t>(std::floor(min_y - padding));
   const int32_t width =
@@ -2342,19 +2376,25 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
       static_cast<int64_t>(width) * height > 16 * 1024 * 1024) {
     return false;
   }
+  nestvm::runtime::SkiaShaderSpec host_shader = shader;
+  int32_t blend_mode = -1;
+  if (canvas->has_external_pixels()) {
+    blend_mode = shader.blend_mode;
+    host_shader.blend_mode = -1;
+  }
   std::vector<int32_t> pixels;
   if (!nestvm::runtime::RequestSkiaPathRaster(
           commands, fill_type, left, top, width, height, PaintColor(paint),
           stroke, style, PaintStrokeCapOrdinal(paint),
           PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
-          &shader)) {
+          &host_shader)) {
     return false;
   }
   canvas->DrawBitmapBlock(pixels.data(), width, height, 0, 0, width,
                           height, static_cast<float>(left),
                           static_cast<float>(top),
                           static_cast<float>(left + width),
-                          static_cast<float>(top + height));
+                          static_cast<float>(top + height), {}, blend_mode);
   return true;
 }
 
@@ -3652,7 +3692,7 @@ Value CanvasDrawLine(VMState& state, VObject* self, const Value* args, size_t n,
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
   nestvm::runtime::SkiaShaderSpec shader;
-  if (ReadPaintShader(paint, &shader)) {
+  if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
     std::vector<float> commands;
     commands.push_back(0);
     commands.push_back(args[0].f);
@@ -3741,7 +3781,7 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
   if (n < 5) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[4].ref);
   nestvm::runtime::SkiaShaderSpec shader;
-  if (ReadPaintShader(paint, &shader) ||
+  if (ReadPaintShader(paint, &shader) || cx->has_external_pixels() ||
       PaintStyleOrdinal(paint) != 0 || PaintStrokeWidth(paint) > 0.0f) {
     if (TryRecordGradientRect(cx, args[0].f, args[1].f, args[2].f, args[3].f,
                               paint, shader)) {
@@ -3769,6 +3809,7 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
   float fr[4];
   nestvm::runtime::SkiaShaderSpec shader;
   const bool complexPaint = ReadPaintShader(paint, &shader) ||
+                            cx->has_external_pixels() ||
                             PaintStyleOrdinal(paint) != 0 ||
                             PaintStrokeWidth(paint) > 0.0f;
   if (RectReadI(reinterpret_cast<VObject*>(args[0].ref), ir)) {
@@ -3805,7 +3846,7 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
   if (n < 4) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   nestvm::runtime::SkiaShaderSpec shader;
-  if (ReadPaintShader(paint, &shader)) {
+  if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
     RasterizePathCommands(
         cx, CirclePathCommands(args[0].f, args[1].f, args[2].f), 0, paint,
         shader);
@@ -3895,7 +3936,7 @@ Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, siz
   if (n < 6) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
   nestvm::runtime::SkiaShaderSpec shader;
-  if (ReadPaintShader(paint, &shader)) {
+  if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
     RasterizePathCommands(
         cx, RoundedRectPathCommands(args[0].f, args[1].f, args[2].f,
                                     args[3].f, args[4].f, args[4].f),
@@ -3922,7 +3963,7 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   if (!RectReadF(reinterpret_cast<VObject*>(args[0].ref), rect)) return Value{};
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   nestvm::runtime::SkiaShaderSpec shader;
-  if (ReadPaintShader(paint, &shader)) {
+  if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
     RasterizePathCommands(
         cx, RoundedRectPathCommands(rect[0], rect[1], rect[2], rect[3],
                                     args[1].f, args[2].f),
@@ -4020,6 +4061,15 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   }
   nestvm::runtime::SkiaShaderSpec shader;
   const bool has_shader = ReadPaintShader(paint, &shader);
+  {
+    static int dbg_draw = 0;
+    if (cx->has_external_pixels() && dbg_draw++ < 40) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
+                          "PATH#%d cmd=%zu style=%d color=%08x blur=%.2f blend=%d",
+                          dbg_draw, command_data.size(), style, color,
+                          shader.mask_blur_radius, shader.blend_mode);
+    }
+  }
   // AOSP HWUI 语义：Canvas.drawPath 只把矢量 Path 记进显示列表（RenderNode），
   // 栅格化由宿主 GPU 完成。VM 之前在这里用 Skia 软件光栅化整条路径，再把
   // 位图块拷进命令流 —— 圆角图片（Fresco RoundedBitmapDrawable）这类 drawPath
@@ -4088,7 +4138,7 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
       max_y = std::max(max_y, point.second);
     }
   }
-  float padding = std::max(2.0f, stroke + 2.0f);
+  float padding = std::max(2.0f, stroke + 2.0f) + shader.mask_blur_radius * 3.0f;
   int raster_left = static_cast<int32_t>(std::floor(min_x - padding));
   int raster_top = static_cast<int32_t>(std::floor(min_y - padding));
   int raster_width =
@@ -4097,18 +4147,33 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
       static_cast<int32_t>(std::ceil(max_y + padding)) - raster_top;
   if (!command_data.empty() && raster_width > 0 && raster_height > 0 &&
       static_cast<int64_t>(raster_width) * raster_height <= 16 * 1024 * 1024) {
+    nestvm::runtime::SkiaShaderSpec host_shader = shader;
+    int32_t blend_mode = -1;
+    if (cx->has_external_pixels()) {
+      blend_mode = shader.blend_mode;
+      host_shader.blend_mode = -1;
+    }
+    {
+      static int dbg_count = 0;
+      if (blend_mode >= 0 && dbg_count++ < 8) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
+                            "drawPath ext blend=%d blur=%.2f", blend_mode,
+                            shader.mask_blur_radius);
+      }
+    }
     std::vector<int32_t> pixels;
     if (nestvm::runtime::RequestSkiaPathRaster(
             command_data, fill_type, raster_left, raster_top,
             raster_width, raster_height, static_cast<int32_t>(color), stroke,
             style, cap, PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
-            &pixels, &shader)) {
+            &pixels, &host_shader)) {
       cx->DrawBitmapBlock(pixels.data(), raster_width, raster_height, 0, 0,
                           raster_width, raster_height,
                           static_cast<float>(raster_left),
                           static_cast<float>(raster_top),
                           static_cast<float>(raster_left + raster_width),
-                          static_cast<float>(raster_top + raster_height));
+                          static_cast<float>(raster_top + raster_height), {},
+                          blend_mode);
 #if NESTVM_VIEW_DIAG
       if (nestvm::runtime::ViewDiagBump("drawpath:skia-bitmap") <= 20) {
         NESTVM_VIEW_LOG("drawPath SKIA-BITMAP w=%d h=%d style=%d stroke=%.2f", raster_width,

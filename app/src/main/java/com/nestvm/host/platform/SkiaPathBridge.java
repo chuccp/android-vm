@@ -58,6 +58,7 @@ public final class SkiaPathBridge {
                 byte[] response = handleRequest(request);
                 NativeBridge.nativeSkiaPathComplete(id, response);
             } catch (Throwable error) {
+                android.util.Log.e("NestVmSkia", "worker died", error);
                 return;
             }
         }
@@ -183,6 +184,8 @@ public final class SkiaPathBridge {
                 for (int i = 0; i < localMatrixValues.length; i++) {
                     localMatrixValues[i] = input.readFloat();
                 }
+                float maskBlurRadius = input.readFloat();
+                int maskBlurStyle = input.readInt();
                 Path path = decode(pathA, fillA);
                 Bitmap textureToRecycle = null;
                 Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -248,6 +251,14 @@ public final class SkiaPathBridge {
                     paint.setColorFilter(new PorterDuffColorFilter(
                             filterColor, porterModes[filterMode]));
                 }
+                if (maskBlurRadius > 0f) {
+                    android.graphics.BlurMaskFilter.Blur[] blurModes =
+                            android.graphics.BlurMaskFilter.Blur.values();
+                    paint.setMaskFilter(new android.graphics.BlurMaskFilter(
+                            maskBlurRadius,
+                            blurModes[Math.max(0,
+                                    Math.min(maskBlurStyle, blurModes.length - 1))]));
+                }
                 canvas.translate(-left, -top);
                 canvas.drawPath(path, paint);
                 int[] pixels = new int[width * height];
@@ -273,6 +284,7 @@ public final class SkiaPathBridge {
                 writeFloats(response, new float[0]);
             }
         } catch (Throwable error) {
+            android.util.Log.e("NestVmSkia", "handle failed", error);
             try {
                 output.reset();
                 response.writeByte(0);

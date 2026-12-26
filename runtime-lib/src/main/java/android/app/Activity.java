@@ -350,6 +350,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         VmHostActivity.finish(this);
     }
 
+    /** AOSP：把任务移到后台；VM 以会话根 Activity 为任务根，无宿主任务栈可迁移。 */
+    public boolean moveTaskToBack(boolean nonRoot) {
+        return false;
+    }
+
     public void finishAffinity() {
     }
 

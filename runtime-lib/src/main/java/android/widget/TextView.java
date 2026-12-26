@@ -993,6 +993,7 @@ public class TextView extends View {
     private int mHyphenationFrequency;
     private boolean mShowSoftInputOnFocus = true;
     private boolean mSelectAllOnFocus;
+    private boolean mCursorVisible = true;
     private int mAutoSizeTextType;
     private int mAutoSizeMinTextSize;
     private int mAutoSizeMaxTextSize;
@@ -1006,6 +1007,8 @@ public class TextView extends View {
     public void setHyphenationFrequency(int hyphenationFrequency) { mHyphenationFrequency = hyphenationFrequency; }
     public boolean getShowSoftInputOnFocus() { return mShowSoftInputOnFocus; }
     public void setShowSoftInputOnFocus(boolean show) { mShowSoftInputOnFocus = show; }
+    public void setCursorVisible(boolean visible) { mCursorVisible = visible; }
+    public boolean isCursorVisible() { return mCursorVisible; }
     public void setSelectAllOnFocus(boolean selectAllOnFocus) { mSelectAllOnFocus = selectAllOnFocus; }
     public boolean getSelectAllOnFocus() { return mSelectAllOnFocus; }
     public void setAutoSizeTextTypeWithDefaults(int autoSizeTextType) { mAutoSizeTextType = autoSizeTextType; }

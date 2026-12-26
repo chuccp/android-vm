@@ -29,6 +29,8 @@
 #include <sys/socket.h>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#include <sys/eventfd.h>
+#include <pwd.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <EGL/egl.h>
@@ -163,6 +165,8 @@ struct GuestMediaCodecEntry {
   void *host = nullptr;
   uint64_t guest_buffer = 0;
   size_t guest_buffer_size = 0;
+  uint64_t output_buffer = 0;
+  size_t output_buffer_size = 0;
   std::unordered_map<uint64_t, std::pair<void *, size_t>> input_buffers;
 };
 
@@ -187,6 +191,19 @@ struct HostMediaApi {
   int64_t (*codec_dequeueInputBuffer)(void *, int64_t) = nullptr;
   int64_t (*codec_dequeueOutputBuffer)(void *, void *, int64_t) = nullptr;
   int (*codec_releaseOutputBuffer)(void *, uint64_t, uint32_t) = nullptr;
+  uint8_t *(*codec_getOutputBuffer)(void *, uint64_t, size_t *) = nullptr;
+  void *(*codec_getOutputFormat)(void *) = nullptr;
+  bool (*format_getInt32)(void *, const char *, int32_t *) = nullptr;
+  bool (*format_getString)(void *, const char *, const char **) = nullptr;
+  void *(*extractor_new)() = nullptr;
+  int (*extractor_delete)(void *) = nullptr;
+  int (*extractor_setDataSourceFd)(void *, int, int64_t, int64_t) = nullptr;
+  uint64_t (*extractor_getTrackCount)(void *) = nullptr;
+  void *(*extractor_getTrackFormat)(void *, uint64_t) = nullptr;
+  int (*extractor_selectTrack)(void *, uint64_t) = nullptr;
+  int64_t (*extractor_readSampleData)(void *, uint8_t *, uint64_t) = nullptr;
+  int64_t (*extractor_getSampleTime)(void *) = nullptr;
+  bool (*extractor_advance)(void *) = nullptr;
 };
 
 HostMediaApi &HostMedia() {
@@ -219,6 +236,24 @@ HostMediaApi &HostMedia() {
                      "AMediaCodec_dequeueOutputBuffer");
     NESTVM_LOAD_MEDIA(codec_releaseOutputBuffer,
                      "AMediaCodec_releaseOutputBuffer");
+    NESTVM_LOAD_MEDIA(codec_getOutputBuffer, "AMediaCodec_getOutputBuffer");
+    NESTVM_LOAD_MEDIA(codec_getOutputFormat, "AMediaCodec_getOutputFormat");
+    NESTVM_LOAD_MEDIA(format_getInt32, "AMediaFormat_getInt32");
+    NESTVM_LOAD_MEDIA(format_getString, "AMediaFormat_getString");
+    NESTVM_LOAD_MEDIA(extractor_new, "AMediaExtractor_new");
+    NESTVM_LOAD_MEDIA(extractor_delete, "AMediaExtractor_delete");
+    NESTVM_LOAD_MEDIA(extractor_setDataSourceFd,
+                     "AMediaExtractor_setDataSourceFd");
+    NESTVM_LOAD_MEDIA(extractor_getTrackCount,
+                     "AMediaExtractor_getTrackCount");
+    NESTVM_LOAD_MEDIA(extractor_getTrackFormat,
+                     "AMediaExtractor_getTrackFormat");
+    NESTVM_LOAD_MEDIA(extractor_selectTrack, "AMediaExtractor_selectTrack");
+    NESTVM_LOAD_MEDIA(extractor_readSampleData,
+                     "AMediaExtractor_readSampleData");
+    NESTVM_LOAD_MEDIA(extractor_getSampleTime,
+                     "AMediaExtractor_getSampleTime");
+    NESTVM_LOAD_MEDIA(extractor_advance, "AMediaExtractor_advance");
 #undef NESTVM_LOAD_MEDIA
     return a;
   }();
@@ -238,6 +273,11 @@ std::unordered_map<uint64_t, void *> &GuestMediaFormats() {
 std::unordered_map<uint64_t, GuestMediaCodecEntry> &GuestMediaCodecs() {
   static std::unordered_map<uint64_t, GuestMediaCodecEntry> codecs;
   return codecs;
+}
+
+std::unordered_map<uint64_t, void *> &GuestMediaExtractors() {
+  static std::unordered_map<uint64_t, void *> extractors;
+  return extractors;
 }
 
 uint64_t &NextMediaHandle() {
@@ -301,19 +341,31 @@ ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
   ANativeWindow *window = nullptr;
   nestvm::runtime::VObject *texture = nullptr;
   if (desc == "Landroid/view/Surface;") {
+    const uint32_t surface_id = StableGuestObjectId(state, object);
     window = static_cast<ANativeWindow *>(
-        nestvm::bridge::FindExternalNativeWindow(
-            StableGuestObjectId(state, object)));
+        nestvm::bridge::FindExternalNativeWindow(surface_id));
     texture = GuestFieldObject(object, "mSurfaceTexture");
     if (window == nullptr && texture != nullptr) {
+      const uint32_t texture_id = StableGuestObjectId(state, texture);
       window = static_cast<ANativeWindow *>(
-          nestvm::bridge::FindExternalNativeWindow(
-              StableGuestObjectId(state, texture)));
+          nestvm::bridge::FindExternalNativeWindow(texture_id));
+      if (window == nullptr) {
+        window = static_cast<ANativeWindow *>(
+            nestvm::bridge::WaitExternalNativeWindow(texture_id, 350));
+      }
+    }
+    if (window == nullptr) {
+      window = static_cast<ANativeWindow *>(
+          nestvm::bridge::WaitExternalNativeWindow(surface_id, 350));
     }
   } else if (desc == "Landroid/graphics/SurfaceTexture;") {
+    const uint32_t texture_id = StableGuestObjectId(state, object);
     window = static_cast<ANativeWindow *>(
-        nestvm::bridge::FindExternalNativeWindow(
-            StableGuestObjectId(state, object)));
+        nestvm::bridge::FindExternalNativeWindow(texture_id));
+    if (window == nullptr) {
+      window = static_cast<ANativeWindow *>(
+          nestvm::bridge::WaitExternalNativeWindow(texture_id, 350));
+    }
   }
   if (window == nullptr) return nullptr;
   state->guest.render.egl_external_surface_objects.insert(object);
@@ -345,6 +397,53 @@ void *ResolveHostGraphicsSymbol(const std::string &name) {
   }
   cache.emplace(name, fn);
   return fn;
+}
+
+// GLES buffer mapping bridge:
+// Host GL drivers return pointers into driver-owned memory for glMapBuffer[Range],
+// which are not inside the guest A64 address space (guest native code writes to
+// them through the guest memory model). Emulate mapped buffers with a guest
+// allocation and upload the written bytes on glUnmapBuffer/glFlushMappedBufferRange.
+struct GuestGlBufferMapping {
+  uint32_t target = 0;
+  int64_t offset = 0;
+  size_t length = 0;
+  uint64_t guest_address = 0;
+  uint32_t access = 0;
+};
+
+std::mutex &GuestGlMapMutex() {
+  static std::mutex mu;
+  return mu;
+}
+std::map<std::pair<uintptr_t, uint32_t>, uint32_t> &GuestGlBoundBuffers() {
+  static std::map<std::pair<uintptr_t, uint32_t>, uint32_t> bound;
+  return bound;
+}
+std::map<std::pair<uintptr_t, uint32_t>, GuestGlBufferMapping> &
+GuestGlBufferMappings() {
+  static std::map<std::pair<uintptr_t, uint32_t>, GuestGlBufferMapping> maps;
+  return maps;
+}
+
+uintptr_t CurrentHostEgLContext() {
+  using GetCurrentFn = void *(*)();
+  auto fn = reinterpret_cast<GetCurrentFn>(
+      ResolveHostGraphicsSymbol("eglGetCurrentContext"));
+  return fn == nullptr ? 0 : reinterpret_cast<uintptr_t>(fn());
+}
+
+void UploadGuestGlMapping(const GuestGlBufferMapping &mapping) {
+  if (mapping.guest_address == 0 || mapping.length == 0) return;
+  // Skip read-only mappings (GL_MAP_READ_BIT only / GL_READ_ONLY).
+  if (mapping.access == 0x88B8u || (mapping.access & 0x2u) == 0) return;
+  using BufferSubDataFn = void (*)(uint32_t, intptr_t, intptr_t, const void *);
+  auto fn = reinterpret_cast<BufferSubDataFn>(
+      ResolveHostGraphicsSymbol("glBufferSubData"));
+  if (fn == nullptr) return;
+  fn(mapping.target, static_cast<intptr_t>(mapping.offset),
+     static_cast<intptr_t>(mapping.length),
+     reinterpret_cast<const void *>(static_cast<uintptr_t>(mapping.guest_address)));
 }
 
 float ReadVectorFloat(nestvm::nativevm::A64Cpu &cpu, int reg) {
@@ -387,6 +486,15 @@ uint64_t CopyHostStringToGuest(nestvm::nativevm::GuestAddressSpace &space,
 #endif
 
 } // namespace
+
+bool HostGraphicsSymbolAvailable(const std::string &name) {
+#if defined(__ANDROID__)
+  return ResolveHostGraphicsSymbol(name) != nullptr;
+#else
+  (void)name;
+  return false;
+#endif
+}
 
 bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     bool *handled) {
@@ -568,6 +676,42 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   // AAssetManager_fromJava 拿到宿主 Android AssetManager 句柄后按名读取
   // APK assets（libzcachecore 等对 assets 模板/配置做原生缓存）。资产字节
   // 从当前 guest 应用的宿主 APK 读取（与 Java AssetManager.open 同源）。
+  // NDK Sensor API：宿主无通用 sensor 桥接时按“设备无传感器”语义返回，
+  // 与真实 Android 设备可能返回 null/0 个 sensor 的行为一致。
+  if (name == "ASensorManager_getInstance" ||
+      name == "ASensorManager_getInstanceForPackage") {
+    return finish(set_result(0x7a0000101ull));
+  }
+  if (name == "ASensorManager_getDefaultSensor") {
+    return finish(set_result(0));
+  }
+  if (name == "ASensorManager_getSensorList") {
+    const uint64_t list = cpu.ReadX(1);
+    if (list != 0 && address_space_.IsWritable(list, 8)) {
+      address_space_.WriteU64(list, 0);
+    }
+    return finish(set_result(0));
+  }
+  if (name == "ASensorManager_createEventQueue") {
+    return finish(set_result(0x7a0000102ull));
+  }
+  if (name == "ASensorManager_destroyEventQueue") {
+    return finish(set_result(0));
+  }
+  if (name == "ASensorEventQueue_enableSensor" ||
+      name == "ASensorEventQueue_disableSensor" ||
+      name == "ASensorEventQueue_setEventRate") {
+    return finish(set_result(0));
+  }
+  if (name == "ASensorEventQueue_getEvents") {
+    return finish(set_result(0));
+  }
+  if (name == "ASensor_getName" || name == "ASensor_getVendor") {
+    return finish(set_result(0));
+  }
+  if (name == "ASensor_getType") {
+    return finish(set_result(0));
+  }
   if (name == "AAssetManager_fromJava") {
     return finish(set_result(kAssetManagerToken));
   }
@@ -853,6 +997,8 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       if (it != GuestMediaCodecs().end()) {
         if (it->second.guest_buffer != 0)
           ReleaseGuestAllocation(it->second.guest_buffer);
+        if (it->second.output_buffer != 0)
+          ReleaseGuestAllocation(it->second.output_buffer);
         if (api.codec_delete != nullptr) api.codec_delete(it->second.host);
         GuestMediaCodecs().erase(it);
       }
@@ -971,6 +1117,181 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       return finish(
           set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
     }
+    if (name == "AMediaFormat_getInt32") {
+      auto it = GuestMediaFormats().find(cpu.ReadX(0));
+      if (it == GuestMediaFormats().end() || api.format_getInt32 == nullptr)
+        return finish(set_result(0));
+      const std::string key = read_string(cpu.ReadX(1));
+      int32_t value = 0;
+      const bool ok = api.format_getInt32(it->second, key.c_str(), &value);
+      if (ok && cpu.ReadX(2) != 0)
+        address_space_.WriteU32(cpu.ReadX(2), static_cast<uint32_t>(value));
+      return finish(set_result(ok ? 1 : 0));
+    }
+    if (name == "AMediaFormat_getString") {
+      auto it = GuestMediaFormats().find(cpu.ReadX(0));
+      if (it == GuestMediaFormats().end() || api.format_getString == nullptr)
+        return finish(set_result(0));
+      const std::string key = read_string(cpu.ReadX(1));
+      const char *value = nullptr;
+      const bool ok =
+          api.format_getString(it->second, key.c_str(), &value) && value != nullptr;
+      if (ok && cpu.ReadX(2) != 0) {
+        std::string alloc_error;
+        const uint64_t text = AllocateGuestString(value, &alloc_error);
+        if (text != 0) address_space_.WriteU64(cpu.ReadX(2), text);
+        else return finish(set_result(0));
+      }
+      return finish(set_result(ok ? 1 : 0));
+    }
+    if (name == "AMediaCodec_getOutputBuffer") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      const uint64_t index = cpu.ReadX(1);
+      const uint64_t out_size_ptr = cpu.ReadX(2);
+      if (it == GuestMediaCodecs().end() ||
+          api.codec_getOutputBuffer == nullptr) {
+        if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, 0);
+        return finish(set_result(0));
+      }
+      size_t host_size = 0;
+      uint8_t *host_buffer =
+          api.codec_getOutputBuffer(it->second.host, index, &host_size);
+      if (host_buffer == nullptr || host_size == 0) {
+        if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, 0);
+        return finish(set_result(0));
+      }
+      if (it->second.output_buffer == 0 ||
+          it->second.output_buffer_size < host_size) {
+        if (it->second.output_buffer != 0)
+          ReleaseGuestAllocation(it->second.output_buffer);
+        std::string alloc_error;
+        const uint64_t buffer = AllocateGuest(host_size, 16, &alloc_error);
+        if (buffer == 0) {
+          if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, 0);
+          return finish(set_result(0));
+        }
+        it->second.output_buffer = buffer;
+        it->second.output_buffer_size = host_size;
+      }
+      address_space_.Write(it->second.output_buffer, host_buffer, host_size);
+      if (out_size_ptr != 0) address_space_.WriteU64(out_size_ptr, host_size);
+      return finish(set_result(it->second.output_buffer));
+    }
+    if (name == "AMediaCodec_getOutputFormat") {
+      auto it = GuestMediaCodecs().find(cpu.ReadX(0));
+      uint64_t result = 0;
+      if (it != GuestMediaCodecs().end() &&
+          api.codec_getOutputFormat != nullptr) {
+        void *format = api.codec_getOutputFormat(it->second.host);
+        if (format != nullptr) {
+          result = NextMediaHandle()++;
+          GuestMediaFormats()[result] = format;
+        }
+      }
+      return finish(set_result(result));
+    }
+    if (name == "AMediaExtractor_new") {
+      uint64_t result = 0;
+      if (api.extractor_new != nullptr) {
+        void *extractor = api.extractor_new();
+        if (extractor != nullptr) {
+          result = NextMediaHandle()++;
+          GuestMediaExtractors()[result] = extractor;
+        }
+      }
+      return finish(set_result(result));
+    }
+    if (name == "AMediaExtractor_delete") {
+      const uint64_t handle = cpu.ReadX(0);
+      auto it = GuestMediaExtractors().find(handle);
+      if (it != GuestMediaExtractors().end()) {
+        if (api.extractor_delete != nullptr)
+          api.extractor_delete(it->second);
+        GuestMediaExtractors().erase(it);
+      }
+      return finish(set_result(0));
+    }
+    if (name == "AMediaExtractor_setDataSourceFd") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      if (it == GuestMediaExtractors().end() ||
+          api.extractor_setDataSourceFd == nullptr)
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      const GuestSyscallResult duplicate =
+          syscalls_->DuplicateHostFd(cpu.ReadX(1));
+      if (duplicate.error != 0)
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      const int host_fd = static_cast<int>(duplicate.value);
+      const int status = api.extractor_setDataSourceFd(
+          it->second, host_fd, static_cast<int64_t>(cpu.ReadX(2)),
+          static_cast<int64_t>(cpu.ReadX(3)));
+      ::close(host_fd);
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
+    }
+    if (name == "AMediaExtractor_getTrackCount") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      if (it == GuestMediaExtractors().end() ||
+          api.extractor_getTrackCount == nullptr)
+        return finish(set_result(0));
+      return finish(set_result(api.extractor_getTrackCount(it->second)));
+    }
+    if (name == "AMediaExtractor_getTrackFormat") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      uint64_t result = 0;
+      if (it != GuestMediaExtractors().end() &&
+          api.extractor_getTrackFormat != nullptr) {
+        void *format =
+            api.extractor_getTrackFormat(it->second, cpu.ReadX(1));
+        if (format != nullptr) {
+          result = NextMediaHandle()++;
+          GuestMediaFormats()[result] = format;
+        }
+      }
+      return finish(set_result(result));
+    }
+    if (name == "AMediaExtractor_selectTrack") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      if (it == GuestMediaExtractors().end() ||
+          api.extractor_selectTrack == nullptr)
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      const int status =
+          api.extractor_selectTrack(it->second, cpu.ReadX(1));
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(status))));
+    }
+    if (name == "AMediaExtractor_readSampleData") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      const uint64_t guest_buffer = cpu.ReadX(1);
+      const uint64_t capacity = cpu.ReadX(2);
+      if (it == GuestMediaExtractors().end() ||
+          api.extractor_readSampleData == nullptr ||
+          capacity > (1ull << 26))
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      std::vector<uint8_t> temp(static_cast<size_t>(capacity));
+      const int64_t read = api.extractor_readSampleData(
+          it->second, temp.data(), capacity);
+      if (read > 0 && guest_buffer != 0) {
+        address_space_.Write(guest_buffer, temp.data(),
+                             static_cast<size_t>(read));
+      }
+      return finish(
+          set_result(static_cast<uint64_t>(static_cast<int64_t>(read))));
+    }
+    if (name == "AMediaExtractor_getSampleTime") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      if (it == GuestMediaExtractors().end() ||
+          api.extractor_getSampleTime == nullptr)
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(
+          api.extractor_getSampleTime(it->second)))));
+    }
+    if (name == "AMediaExtractor_advance") {
+      auto it = GuestMediaExtractors().find(cpu.ReadX(0));
+      if (it == GuestMediaExtractors().end() ||
+          api.extractor_advance == nullptr)
+        return finish(set_result(0));
+      return finish(set_result(api.extractor_advance(it->second) ? 1 : 0));
+    }
     return finish(set_result(0));
   }
   // 图形/Windowing 平台符号：把 guest 原生库（libpag / EGL / GLES）的调用
@@ -1052,6 +1373,159 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     }
     const std::string &symbol = name;
     auto is = [&](const char *candidate) { return symbol == candidate; };
+    if (is("glBindBuffer")) {
+      const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
+      const uint32_t buffer = static_cast<uint32_t>(cpu.ReadX(1));
+      {
+        std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+        GuestGlBoundBuffers()[{CurrentHostEgLContext(), target}] = buffer;
+      }
+      using BindBufferFn = void (*)(uint32_t, uint32_t);
+      auto fn = reinterpret_cast<BindBufferFn>(
+          ResolveHostGraphicsSymbol("glBindBuffer"));
+      if (fn != nullptr) fn(target, buffer);
+      return finish(set_result(0));
+    }
+    if (is("glMapBufferRange")) {
+      const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
+      const int64_t offset = static_cast<int64_t>(cpu.ReadX(1));
+      const uint64_t length = cpu.ReadX(2);
+      const uint32_t access = static_cast<uint32_t>(cpu.ReadX(3));
+      if (length == 0 || length > (1ull << 30)) return finish(set_result(0));
+      std::string alloc_error;
+      const uint64_t guest_address =
+          AllocateGuest(static_cast<size_t>(length), 16, &alloc_error);
+      if (guest_address == 0) return finish(set_result(0));
+      if ((access & 0x1u) != 0 && (access & 0x8u) == 0) {
+        using GetBufferSubDataFn =
+            void (*)(uint32_t, intptr_t, intptr_t, void *);
+        auto get = reinterpret_cast<GetBufferSubDataFn>(
+            ResolveHostGraphicsSymbol("glGetBufferSubData"));
+        if (get != nullptr) {
+          get(target, static_cast<intptr_t>(offset),
+              static_cast<intptr_t>(length),
+              reinterpret_cast<void *>(
+                  static_cast<uintptr_t>(guest_address)));
+        }
+      }
+      const uintptr_t context = CurrentHostEgLContext();
+      {
+        std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+        GuestGlBufferMapping &mapping =
+            GuestGlBufferMappings()[{context, target}];
+        if (mapping.guest_address != 0 && mapping.guest_address != guest_address) {
+          UploadGuestGlMapping(mapping);
+          ReleaseGuestAllocation(mapping.guest_address);
+        }
+        mapping.target = target;
+        mapping.offset = offset;
+        mapping.length = static_cast<size_t>(length);
+        mapping.guest_address = guest_address;
+        mapping.access = access;
+      }
+      return finish(set_result(guest_address));
+    }
+    if (is("glMapBuffer")) {
+      const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
+      const uint32_t access_raw = static_cast<uint32_t>(cpu.ReadX(1));
+      int32_t buffer_size = 0;
+      using GetBufferParameterivFn =
+          void (*)(uint32_t, uint32_t, int32_t *);
+      auto get_param = reinterpret_cast<GetBufferParameterivFn>(
+          ResolveHostGraphicsSymbol("glGetBufferParameteriv"));
+      if (get_param != nullptr) {
+        get_param(target, 0x8764u /* GL_BUFFER_SIZE */, &buffer_size);
+      }
+      if (buffer_size <= 0) return finish(set_result(0));
+      std::string alloc_error;
+      const uint64_t guest_address = AllocateGuest(
+          static_cast<size_t>(buffer_size), 16, &alloc_error);
+      if (guest_address == 0) return finish(set_result(0));
+      if (access_raw != 0x88B9u /* GL_WRITE_ONLY */) {
+        using GetBufferSubDataFn =
+            void (*)(uint32_t, intptr_t, intptr_t, void *);
+        auto get = reinterpret_cast<GetBufferSubDataFn>(
+            ResolveHostGraphicsSymbol("glGetBufferSubData"));
+        if (get != nullptr) {
+          get(target, 0, static_cast<intptr_t>(buffer_size),
+              reinterpret_cast<void *>(
+                  static_cast<uintptr_t>(guest_address)));
+        }
+      }
+      uint32_t access = 2u;  // GL_MAP_WRITE_BIT
+      if (access_raw == 0x88B8u) access = 1u;         // GL_READ_ONLY
+      else if (access_raw == 0x88BAu) access = 3u;    // GL_READ_WRITE
+      const uintptr_t context = CurrentHostEgLContext();
+      {
+        std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+        GuestGlBufferMapping &mapping =
+            GuestGlBufferMappings()[{context, target}];
+        if (mapping.guest_address != 0 && mapping.guest_address != guest_address) {
+          UploadGuestGlMapping(mapping);
+          ReleaseGuestAllocation(mapping.guest_address);
+        }
+        mapping.target = target;
+        mapping.offset = 0;
+        mapping.length = static_cast<size_t>(buffer_size);
+        mapping.guest_address = guest_address;
+        mapping.access = access;
+      }
+      return finish(set_result(guest_address));
+    }
+    if (is("glFlushMappedBufferRange")) {
+      const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
+      const int64_t range_offset = static_cast<int64_t>(cpu.ReadX(1));
+      const uint64_t range_length = cpu.ReadX(2);
+      const uintptr_t context = CurrentHostEgLContext();
+      GuestGlBufferMapping partial;
+      bool has_mapping = false;
+      {
+        std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+        auto found = GuestGlBufferMappings().find({context, target});
+        if (found != GuestGlBufferMappings().end()) {
+          const GuestGlBufferMapping &m = found->second;
+          if (range_offset >= 0 &&
+              static_cast<uint64_t>(range_offset) <= m.length) {
+            const uint64_t available = m.length - range_offset;
+            partial = m;
+            partial.offset = m.offset + range_offset;
+            partial.length = static_cast<size_t>(
+                std::min<uint64_t>(range_length, available));
+            has_mapping = true;
+          }
+        }
+      }
+      if (has_mapping) {
+        std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+        UploadGuestGlMapping(partial);
+      }
+      return finish(set_result(0));
+    }
+    if (is("glUnmapBuffer")) {
+      const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
+      const uintptr_t context = CurrentHostEgLContext();
+      GuestGlBufferMapping mapping;
+      bool found_mapping = false;
+      {
+        std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+        auto found = GuestGlBufferMappings().find({context, target});
+        if (found != GuestGlBufferMappings().end()) {
+          mapping = found->second;
+          GuestGlBufferMappings().erase(found);
+          found_mapping = true;
+        }
+      }
+      if (found_mapping) {
+        if ((mapping.access & 0x2u) != 0) {
+          std::lock_guard<std::mutex> lock(GuestGlMapMutex());
+          UploadGuestGlMapping(mapping);
+        }
+        if (mapping.guest_address != 0) {
+          ReleaseGuestAllocation(mapping.guest_address);
+        }
+      }
+      return finish(set_result(1));
+    }
     if (is("glClearColor") || is("glBlendColor")) {
       auto fn = reinterpret_cast<void (*)(float, float, float, float)>(
           ResolveHostGraphicsSymbol(symbol));
@@ -1115,6 +1589,14 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       __android_log_print(ANDROID_LOG_INFO, "NestVmGfxUni", "loc=%lld cnt=%lld v=%.3f,%.3f,%.3f,%.3f",
                           (long long)cpu.ReadX(0), (long long)cpu.ReadX(1),
                           f ? f[0] : -1.f, f ? f[1] : -1.f, f ? f[2] : -1.f, f ? f[3] : -1.f);
+    }
+    if (is("glPolygonOffset")) {
+      auto fn = reinterpret_cast<void (*)(float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1));
+      }
+      return finish(set_result(0));
     }
     if (is("glVertexAttrib1f")) {
       auto fn = reinterpret_cast<void (*)(uint32_t, float)>(
@@ -2116,6 +2598,12 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(
         dispatch_syscall(syscall_numbers::kSymlinkAt, arguments, true));
   }
+  if (name == "renameat") {
+    GuestSyscallDispatcher::Arguments arguments{
+        cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
+    return finish(
+        dispatch_syscall(syscall_numbers::kRenameAt, arguments, true));
+  }
   if (name == "rename") {
     std::string source;
     std::string destination;
@@ -2471,6 +2959,170 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                             address_list);
     return finish(set_result(hostent_address));
   }
+  if (name == "gethostbyname_r") {
+    const std::string host_name = read_string(cpu.ReadX(0));
+    const uint64_t ret_address = cpu.ReadX(1);
+    const uint64_t result_out = cpu.ReadX(4);
+    const uint64_t herrno_out = cpu.ReadX(5);
+    struct ::hostent host_result {};
+    struct ::hostent *host = nullptr;
+    char host_buffer[4096] = {};
+    int host_error = 0;
+    const int rc = ::gethostbyname_r(host_name.c_str(), &host_result,
+                                     host_buffer, sizeof(host_buffer),
+                                     &host, &host_error);
+    if (herrno_out != 0)
+      address_space_.WriteU32(herrno_out, static_cast<uint32_t>(host_error));
+    if (rc != 0 || host == nullptr) {
+      if (result_out != 0) address_space_.WriteU64(result_out, 0);
+      return finish(set_result(static_cast<uint64_t>(rc)));
+    }
+    const uint64_t name_address = AllocateGuestString(host->h_name, error);
+    const uint64_t aliases_address =
+        AllocateGuest(sizeof(void *) * 2, sizeof(void *), error);
+    uint64_t address_count = 0;
+    if (host->h_addr_list != nullptr) {
+      while (host->h_addr_list[address_count] != nullptr) ++address_count;
+    }
+    const size_t entry_size =
+        host->h_length > 0 ? static_cast<size_t>(host->h_length) : 4;
+    const uint64_t address_block =
+        AllocateGuest(std::max<size_t>(entry_size * address_count, 1), 4, error);
+    const uint64_t address_list =
+        AllocateGuest((address_count + 1) * sizeof(void *), sizeof(void *), error);
+    if (name_address == 0 || aliases_address == 0 || address_block == 0 ||
+        address_list == 0 || ret_address == 0) {
+      if (result_out != 0) address_space_.WriteU64(result_out, 0);
+      return finish(set_syscall_error(ENOMEM));
+    }
+    address_space_.WriteU64(aliases_address, 0);
+    for (uint64_t index = 0; index < address_count; ++index) {
+      address_space_.Write(address_block + index * entry_size,
+                           host->h_addr_list[index], entry_size);
+      address_space_.WriteU64(address_list + index * sizeof(void *),
+                              address_block + index * entry_size);
+    }
+    address_space_.WriteU64(address_list + address_count * sizeof(void *), 0);
+    address_space_.WriteU64(ret_address + offsetof(::hostent, h_name),
+                            name_address);
+    address_space_.WriteU64(ret_address + offsetof(::hostent, h_aliases),
+                            aliases_address);
+    address_space_.WriteU32(ret_address + offsetof(::hostent, h_addrtype),
+                            static_cast<uint32_t>(host->h_addrtype));
+    address_space_.WriteU32(ret_address + offsetof(::hostent, h_length),
+                            static_cast<uint32_t>(host->h_length));
+    address_space_.WriteU64(ret_address + offsetof(::hostent, h_addr_list),
+                            address_list);
+    if (result_out != 0) address_space_.WriteU64(result_out, ret_address);
+    return finish(set_result(0));
+  }
+  if (name == "gethostname") {
+    const uint64_t buffer = cpu.ReadX(0);
+    const uint64_t length = cpu.ReadX(1);
+    if (length == 0) return finish(set_syscall_error(EINVAL));
+    if (buffer == 0 || !address_space_.IsWritable(buffer, length))
+      return finish(set_syscall_error(EFAULT));
+    char host_name[256] = {};
+    if (::gethostname(host_name, sizeof(host_name)) != 0)
+      return finish(set_syscall_error(errno == 0 ? EIO : errno));
+    host_name[sizeof(host_name) - 1] = '\0';
+    const size_t copied = std::min<size_t>(std::strlen(host_name) + 1, length);
+    address_space_.Write(buffer, host_name, copied);
+    return finish(set_result(0));
+  }
+  if (name == "asctime_r") {
+    const uint64_t tm_address = cpu.ReadX(0);
+    const uint64_t buffer = cpu.ReadX(1);
+    if (tm_address == 0 || buffer == 0 ||
+        !address_space_.IsWritable(buffer, 26))
+      return finish(set_result(0));
+    struct tm guest_tm {};
+    if (!address_space_.Read(tm_address, &guest_tm, sizeof(guest_tm)))
+      return finish(set_result(0));
+    char text[64] = {};
+    if (::asctime_r(&guest_tm, text) == nullptr)
+      return finish(set_result(0));
+    const size_t length = std::strlen(text) + 1;
+    if (!address_space_.Write(buffer, text, length))
+      return finish(set_result(0));
+    return finish(set_result(buffer));
+  }
+  if (name == "getpwuid_r") {
+    const uid_t uid = static_cast<uid_t>(cpu.ReadX(0));
+    const uint64_t pwd_address = cpu.ReadX(1);
+    const uint64_t result_out = cpu.ReadX(4);
+    struct ::passwd pwd_result {};
+    struct ::passwd *pwd = nullptr;
+    std::vector<char> buffer(1024);
+    const int rc = ::getpwuid_r(uid, &pwd_result, buffer.data(), buffer.size(),
+                                &pwd);
+    if (rc != 0 || pwd == nullptr) {
+      if (result_out != 0) address_space_.WriteU64(result_out, 0);
+      return finish(set_result(static_cast<uint64_t>(rc)));
+    }
+    const uint64_t name_address =
+        AllocateGuestString(pwd->pw_name != nullptr ? pwd->pw_name : "", error);
+    const uint64_t passwd_address = AllocateGuestString(
+        pwd->pw_passwd != nullptr ? pwd->pw_passwd : "", error);
+    const uint64_t gecos_address =
+        AllocateGuestString(pwd->pw_gecos != nullptr ? pwd->pw_gecos : "", error);
+    const uint64_t dir_address =
+        AllocateGuestString(pwd->pw_dir != nullptr ? pwd->pw_dir : "", error);
+    const uint64_t shell_address = AllocateGuestString(
+        pwd->pw_shell != nullptr ? pwd->pw_shell : "", error);
+    if (name_address == 0 || passwd_address == 0 || gecos_address == 0 ||
+        dir_address == 0 || shell_address == 0 || pwd_address == 0) {
+      if (result_out != 0) address_space_.WriteU64(result_out, 0);
+      return finish(set_syscall_error(ENOMEM));
+    }
+    address_space_.WriteU64(pwd_address + offsetof(struct ::passwd, pw_name),
+                            name_address);
+    address_space_.WriteU64(pwd_address + offsetof(struct ::passwd, pw_passwd),
+                            passwd_address);
+    address_space_.WriteU32(pwd_address + offsetof(struct ::passwd, pw_uid),
+                            static_cast<uint32_t>(pwd->pw_uid));
+    address_space_.WriteU32(pwd_address + offsetof(struct ::passwd, pw_gid),
+                            static_cast<uint32_t>(pwd->pw_gid));
+    address_space_.WriteU64(pwd_address + offsetof(struct ::passwd, pw_gecos),
+                            gecos_address);
+    address_space_.WriteU64(pwd_address + offsetof(struct ::passwd, pw_dir),
+                            dir_address);
+    address_space_.WriteU64(pwd_address + offsetof(struct ::passwd, pw_shell),
+                            shell_address);
+    if (result_out != 0) address_space_.WriteU64(result_out, pwd_address);
+    return finish(set_result(0));
+  }
+  if (name == "eventfd_read") {
+    const uint64_t guest_fd = cpu.ReadX(0);
+    const uint64_t value_out = cpu.ReadX(1);
+    const GuestSyscallResult duplicated = syscalls_->DuplicateHostFd(guest_fd);
+    if (duplicated.error != 0)
+      return finish(set_syscall_error(duplicated.error));
+    errno = 0;
+    eventfd_t value = 0;
+    const int rc = ::eventfd_read(static_cast<int>(duplicated.value), &value);
+    const int saved_errno = errno;
+    ::close(static_cast<int>(duplicated.value));
+    if (rc != 0)
+      return finish(set_syscall_error(saved_errno == 0 ? EIO : saved_errno));
+    if (value_out != 0) address_space_.WriteU64(value_out, value);
+    return finish(set_result(0));
+  }
+  if (name == "eventfd_write") {
+    const uint64_t guest_fd = cpu.ReadX(0);
+    const uint64_t value = cpu.ReadX(1);
+    const GuestSyscallResult duplicated = syscalls_->DuplicateHostFd(guest_fd);
+    if (duplicated.error != 0)
+      return finish(set_syscall_error(duplicated.error));
+    errno = 0;
+    const int rc =
+        ::eventfd_write(static_cast<int>(duplicated.value), value);
+    const int saved_errno = errno;
+    ::close(static_cast<int>(duplicated.value));
+    if (rc != 0)
+      return finish(set_syscall_error(saved_errno == 0 ? EIO : saved_errno));
+    return finish(set_result(0));
+  }
   if (name == "getprotobynumber" || name == "getprotobyname") {
     struct GuestProtoEntry {
       const char* name;
@@ -2692,6 +3344,111 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     }
     return finish(set_result(static_cast<int64_t>(result)));
   }
+  if (name == "gzopen" || name == "gzclose" || name == "gzread" ||
+      name == "gzgets" || name == "gzputs" || name == "gzeof" ||
+      name == "gzrewind") {
+    // zlib gzip 文件 API：gzFile 是宿主不透明句柄，返回 guest 侧递增 token，
+    // 避免把宿主地址泄漏给 guest；读写缓冲区经 address_space_ 拷贝。
+    static std::mutex gz_mutex;
+    static std::map<uint64_t, ::gzFile> gz_handles;
+    static uint64_t next_gz_token = 0x7a0000001ull;
+    auto lookup_gz = [&](uint64_t token) -> ::gzFile {
+      auto it = gz_handles.find(token);
+      return it == gz_handles.end() ? nullptr : it->second;
+    };
+    if (name == "gzopen") {
+      const std::string guest_path = read_string(cpu.ReadX(0));
+      const std::string mode = read_string(cpu.ReadX(1));
+      std::string host_path;
+      const bool write_access =
+          mode.find_first_of("wa+") != std::string::npos;
+      const int path_error =
+          ResolveHostPath(kGuestAtFdcwd, guest_path, true, write_access,
+                          &host_path);
+      if (path_error != 0) {
+        set_syscall_error(path_error);
+        return finish(set_result(0));
+      }
+      errno = 0;
+      ::gzFile gz = ::gzopen(host_path.c_str(), mode.c_str());
+      if (gz == nullptr) {
+        const int saved_errno = errno == 0 ? EIO : errno;
+        set_syscall_error(saved_errno);
+        return finish(set_result(0));
+      }
+      std::lock_guard<std::mutex> lock(gz_mutex);
+      const uint64_t token = next_gz_token++;
+      gz_handles[token] = gz;
+      return finish(set_result(token));
+    }
+    if (name == "gzclose") {
+      const uint64_t token = cpu.ReadX(0);
+      std::lock_guard<std::mutex> lock(gz_mutex);
+      ::gzFile gz = lookup_gz(token);
+      if (gz == nullptr) return finish(set_result(static_cast<uint64_t>(-1)));
+      const int result = ::gzclose(gz);
+      gz_handles.erase(token);
+      return finish(set_result(static_cast<int64_t>(result)));
+    }
+    if (name == "gzread") {
+      const uint64_t token = cpu.ReadX(0);
+      const uint64_t guest_buffer = cpu.ReadX(1);
+      const uint64_t length = cpu.ReadX(2);
+      if (length == 0) return finish(set_result(0));
+      if (length > (1ull << 30) || guest_buffer == 0)
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      std::lock_guard<std::mutex> lock(gz_mutex);
+      ::gzFile gz = lookup_gz(token);
+      if (gz == nullptr) return finish(set_result(static_cast<uint64_t>(-1)));
+      std::vector<uint8_t> buffer(static_cast<size_t>(length));
+      const int n = ::gzread(gz, buffer.data(),
+                             static_cast<unsigned int>(length));
+      if (n > 0 &&
+          !address_space_.Write(guest_buffer, buffer.data(),
+                                static_cast<size_t>(n))) {
+        return finish(set_result(static_cast<uint64_t>(-1)));
+      }
+      return finish(set_result(static_cast<int64_t>(n)));
+    }
+    if (name == "gzgets") {
+      const uint64_t token = cpu.ReadX(0);
+      const uint64_t guest_buffer = cpu.ReadX(1);
+      const int length = static_cast<int>(cpu.ReadX(2));
+      if (length <= 0 || guest_buffer == 0)
+        return finish(set_result(0));
+      std::lock_guard<std::mutex> lock(gz_mutex);
+      ::gzFile gz = lookup_gz(token);
+      if (gz == nullptr) return finish(set_result(0));
+      std::vector<char> buffer(static_cast<size_t>(length));
+      char *result = ::gzgets(gz, buffer.data(), length);
+      if (result == nullptr) return finish(set_result(0));
+      const size_t n = ::strnlen(buffer.data(), static_cast<size_t>(length));
+      if (!address_space_.Write(guest_buffer, buffer.data(), n + 1))
+        return finish(set_result(0));
+      return finish(set_result(guest_buffer));
+    }
+    if (name == "gzputs") {
+      const uint64_t token = cpu.ReadX(0);
+      const std::string text = read_string(cpu.ReadX(1));
+      std::lock_guard<std::mutex> lock(gz_mutex);
+      ::gzFile gz = lookup_gz(token);
+      if (gz == nullptr) return finish(set_result(static_cast<uint64_t>(-1)));
+      return finish(set_result(static_cast<int64_t>(::gzputs(gz, text.c_str()))));
+    }
+    if (name == "gzeof") {
+      const uint64_t token = cpu.ReadX(0);
+      std::lock_guard<std::mutex> lock(gz_mutex);
+      ::gzFile gz = lookup_gz(token);
+      if (gz == nullptr) return finish(set_result(0));
+      return finish(set_result(static_cast<int64_t>(::gzeof(gz))));
+    }
+    // gzrewind
+    const uint64_t token = cpu.ReadX(0);
+    std::lock_guard<std::mutex> lock(gz_mutex);
+    ::gzFile gz = lookup_gz(token);
+    if (gz == nullptr) return finish(set_result(static_cast<uint64_t>(-1)));
+    return finish(set_result(static_cast<int64_t>(::gzrewind(gz))));
+  }
   {
     struct GuestZlibState {
       ::z_stream stream {};
@@ -2779,14 +3536,23 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           reinterpret_cast<const Bytef*>(dictionary), length);
       return finish(set_result(static_cast<int64_t>(result)));
     }
-    if (name == "inflateReset" || name == "deflateReset") {
+    if (name == "inflateReset" || name == "deflateReset" ||
+        name == "inflateReset2" || name == "deflateReset2") {
       const uint64_t stream_address = cpu.ReadX(0);
+      const int window_bits = static_cast<int>(cpu.ReadX(1));
       std::lock_guard<std::mutex> lock(zlib_mutex);
       auto entry = zlib_states.find({&owner, stream_address});
       if (entry == zlib_states.end()) return finish(set_result(Z_DATA_ERROR));
-      const int result = name == "inflateReset"
-                             ? ::inflateReset(&entry->second->stream)
-                             : ::deflateReset(&entry->second->stream);
+      int result = Z_DATA_ERROR;
+      if (name == "inflateReset") {
+        result = ::inflateReset(&entry->second->stream);
+      } else if (name == "deflateReset") {
+        result = ::deflateReset(&entry->second->stream);
+      } else if (name == "inflateReset2") {
+        result = ::inflateReset2(&entry->second->stream, window_bits);
+      } else {
+        result = ::deflateReset(&entry->second->stream);
+      }
       if (result == Z_OK) {
         address_space_.WriteU64(stream_address + 16, 0);
         address_space_.WriteU64(stream_address + 40, 0);
@@ -2897,6 +3663,74 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       return finish(set_result(static_cast<int64_t>(result)));
     }
   }
+  if (name == "__system_property_set") {
+    const std::string key = read_string(cpu.ReadX(0));
+    const std::string value = read_string(cpu.ReadX(1));
+#if defined(__ANDROID__)
+    errno = 0;
+    const int result = ::__system_property_set(key.c_str(), value.c_str());
+    if (result != 0) {
+      const int saved_errno = errno;
+      if (saved_errno != 0)
+        return finish(set_syscall_error(saved_errno));
+      return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(result))));
+    }
+    return finish(set_result(0));
+#else
+    return finish(set_result(static_cast<uint64_t>(-1LL)));
+#endif
+  }
+  if (name == "__system_property_foreach") {
+    const uint64_t guest_callback = cpu.ReadX(0);
+    const uint64_t cookie = cpu.ReadX(1);
+    if (guest_callback == 0) {
+      errno = EINVAL;
+      return finish(set_syscall_error(EINVAL));
+    }
+#if defined(__ANDROID__)
+    static thread_local std::vector<std::pair<std::string, std::string>>
+        *collector = nullptr;
+    std::vector<std::pair<std::string, std::string>> properties;
+    collector = &properties;
+    auto collect = [](const prop_info *pi, void *) {
+      if (pi == nullptr || collector == nullptr) return;
+      ::__system_property_read_callback(
+          pi,
+          [](void *, const char *name, const char *value, uint32_t) {
+            if (collector != nullptr && name != nullptr && value != nullptr) {
+              collector->emplace_back(name, value);
+            }
+          },
+          nullptr);
+    };
+    ::__system_property_foreach(collect, nullptr);
+    collector = nullptr;
+    for (const auto &entry : properties) {
+      const uint64_t info = AllocateGuest(32, 8, error);
+      const uint64_t name_address = AllocateGuestString(entry.first, error);
+      const uint64_t value_address = AllocateGuestString(entry.second, error);
+      if (info == 0 || name_address == 0 || value_address == 0 ||
+          !address_space_.WriteU64(info, name_address) ||
+          !address_space_.WriteU64(info + 8, value_address)) {
+        if (error != nullptr)
+          *error = "nativevm: __system_property_foreach allocation failed";
+        return finish(false);
+      }
+      A64CallResult result =
+          cpu.CallNested(guest_callback, {info, cookie});
+      if (!result.ok) {
+        if (error != nullptr) {
+          *error = "nativevm: __system_property_foreach callback failed";
+          if (!result.error.empty()) *error += ": " + result.error;
+        }
+        return finish(false);
+      }
+    }
+    return finish(set_result(0));
+#else
+    return finish(set_result(static_cast<uint64_t>(-1LL)));
+#endif
+  }
   if (name == "__system_property_find") {
     const std::string key = read_string(cpu.ReadX(0));
     uint64_t result = 0;
@@ -2973,6 +3807,23 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       return finish(set_result(static_cast<uint64_t>(-1)));
     }
     return finish(set_result(prop_value.size()));
+  }
+  if (name == "ALooper_pollOnce") {
+    const int timeout_ms = static_cast<int>(cpu.ReadX(0));
+    const uint64_t out_fd_addr = cpu.ReadX(1);
+    const uint64_t out_events_addr = cpu.ReadX(2);
+    const uint64_t out_data_addr = cpu.ReadX(3);
+    int out_fd = -1;
+    int out_events = 0;
+    void *out_data = nullptr;
+    const int result = ::ALooper_pollOnce(timeout_ms, &out_fd, &out_events, &out_data);
+    if (out_fd_addr != 0 && address_space_.IsWritable(out_fd_addr, 4))
+      address_space_.WriteU32(out_fd_addr, static_cast<uint32_t>(out_fd));
+    if (out_events_addr != 0 && address_space_.IsWritable(out_events_addr, 4))
+      address_space_.WriteU32(out_events_addr, static_cast<uint32_t>(out_events));
+    if (out_data_addr != 0 && address_space_.IsWritable(out_data_addr, 8))
+      address_space_.WriteU64(out_data_addr, reinterpret_cast<uint64_t>(out_data));
+    return finish(set_result(static_cast<int64_t>(result)));
   }
   if (name == "ALooper_prepare") {
     return finish(set_result(reinterpret_cast<uint64_t>(

@@ -79,4 +79,52 @@ public abstract class AdapterView<T extends Adapter> extends FrameLayout {
     public int getPositionForView(android.view.View view) {
         return -1;
     }
+
+    public int getFirstVisiblePosition() {
+        return 0;
+    }
+
+    public int getLastVisiblePosition() {
+        int count = getCount();
+        return count > 0 ? count - 1 : 0;
+    }
+
+    public android.view.View getSelectedView() {
+        return null;
+    }
+
+    public Object getSelectedItem() {
+        return null;
+    }
+
+    public long getSelectedItemId() {
+        return -1L;
+    }
+
+    public void setSelection(int position) {
+        mSelectedPosition = position;
+    }
+
+    public void setSelectionFromTop(int position, int y) {
+        mSelectedPosition = position;
+    }
+
+    public void setEmptyView(android.view.View emptyView) {
+    }
+
+    public android.view.View getEmptyView() {
+        return null;
+    }
+
+    public boolean performItemClick(android.view.View view, int position, long id) {
+        if (mOnItemClickListener != null) {
+            mOnItemClickListener.onItemClick(this, view, position, id);
+            return true;
+        }
+        return false;
+    }
+
+    public OnItemLongClickListener getOnItemLongClickListener() {
+        return mOnItemLongClickListener;
+    }
 }

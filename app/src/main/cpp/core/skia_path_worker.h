@@ -37,6 +37,9 @@ struct SkiaShaderSpec {
   // Shader.setLocalMatrix 的 3x2 {a,b,c,d,e,f}（linear/radial 通用）。
   float local_matrix[6] = {1, 0, 0, 1, 0, 0};
   bool has_local_matrix = false;
+  // Paint.setMaskFilter(BlurMaskFilter)：radius 与 Blur 枚举序号。
+  float mask_blur_radius = 0.0f;
+  int32_t mask_blur_style = 0;
 };
 
 bool RequestSkiaPathBoolean(const std::vector<float>& path_a, int fill_a,

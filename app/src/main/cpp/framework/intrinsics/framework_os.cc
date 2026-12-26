@@ -72,6 +72,11 @@ static thread_local bool g_looper_pumping_this_thread = false;
 #include "core/builtins_api/string.h"
 #include "core/builtins_api/builtins.h"
 #include "core/builtins_api/unsafe.h"
+#include "core/builtins_io_internal.h"
+#include "core/builtins_api/io.h"
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 namespace nestvm::runtime {
 using object_access::FindInstanceField;
@@ -2213,6 +2218,212 @@ Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, boo
   std::u16string u(out.begin(), out.end());
   r.ref = state.linker->AllocString(u);
   return r;
+}
+
+namespace {
+void OsThrowErrno(VMState& state, const char* function, int err) {
+  VClass* ee = state.linker->FindClass("Landroid/system/ErrnoException;");
+  VObject* ex = ee != nullptr ? state.linker->AllocObject(ee) : nullptr;
+  if (ex == nullptr) {
+    state.ThrowNew("Ljava/lang/RuntimeException;",
+                   std::string("Os.") + function + " failed");
+    return;
+  }
+  if (VField* fn_f = FindInstanceField(ee, "functionName")) {
+    SetRefField(ex, fn_f->offset,
+                reinterpret_cast<ObjHeader*>(state.linker->AllocString(
+                    std::u16string(function, function + std::strlen(function)))));
+  }
+  if (VField* en_f = FindInstanceField(ee, "errno")) {
+    SetIField(ex, en_f->offset, err);
+  }
+  if (VField* msg_f = FindInstanceField(ee, "detailMessage")) {
+    std::string m = std::string(function) + " failed: errno " + std::to_string(err);
+    std::u16string u(m.begin(), m.end());
+    SetRefField(ex, msg_f->offset,
+                reinterpret_cast<ObjHeader*>(state.linker->AllocString(u)));
+  }
+  state.Throw(ex);
+}
+
+VObject* OsNewFileDescriptor(VMState& state, int hostfd) {
+  VClass* fd_class = state.linker->FindClass("Ljava/io/FileDescriptor;");
+  VObject* fdobj = fd_class != nullptr ? state.linker->AllocObject(fd_class) : nullptr;
+  if (fdobj == nullptr) return nullptr;
+  FDSetHostFd(fdobj, hostfd);
+  return fdobj;
+}
+
+bool OsCallNoArg(VMState& state, VObject* target, const char* name,
+                 const char* ret, Value* out, bool* ok) {
+  VMethod probe;
+  probe.name = name;
+  probe.return_type = ret;
+  VMethod* method = target != nullptr ? target->klass->FindInterfaceImpl(&probe) : nullptr;
+  if (method == nullptr) return false;
+  Value args[1] = {};
+  args[0].ref = target;
+  return InvokeMethod(state, method, args, 1, out) && *ok;
+}
+}  // namespace
+
+Value OsSocket(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.socket: missing arguments");
+    *ok = false;
+    return result;
+  }
+  int fd;
+  do {
+    fd = ::socket(args[0].i, args[1].i, args[2].i);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    OsThrowErrno(state, "socket", errno);
+    *ok = false;
+    return result;
+  }
+  VObject* fdobj = OsNewFileDescriptor(state, fd);
+  if (fdobj == nullptr) {
+    ::close(fd);
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Os.socket FileDescriptor");
+    *ok = false;
+    return result;
+  }
+  result.ref = fdobj;
+  return result;
+}
+
+Value OsConnect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.connect: null argument");
+    *ok = false;
+    return result;
+  }
+  VObject* fdobj = static_cast<VObject*>(args[0].ref);
+  VObject* address = static_cast<VObject*>(args[1].ref);
+  const int fd = FDHostFd(fdobj);
+  if (fd < 0) {
+    OsThrowErrno(state, "connect", EBADF);
+    *ok = false;
+    return result;
+  }
+  Value inet{};
+  Value port{};
+  if (!OsCallNoArg(state, address, "getAddress", "Ljava/net/InetAddress;", &inet, ok)) {
+    if (*ok) {
+      state.ThrowNew("Ljava/net/SocketException;", "Unsupported socket address");
+      *ok = false;
+    }
+    return result;
+  }
+  if (!OsCallNoArg(state, address, "getPort", "I", &port, ok)) {
+    if (*ok) {
+      state.ThrowNew("Ljava/net/SocketException;", "Unsupported socket address");
+      *ok = false;
+    }
+    return result;
+  }
+  if (inet.ref == nullptr) {
+    state.ThrowNew("Ljava/net/SocketException;", "Unresolved address");
+    *ok = false;
+    return result;
+  }
+  sockaddr_storage ss{};
+  socklen_t slen = 0;
+  if (!InetToSockaddr(state, static_cast<VObject*>(inet.ref), port.i, &ss, &slen, ok)) {
+    return result;
+  }
+  std::string adapt_error;
+  if (!AdaptSockaddrForSocket(fd, &ss, &slen, &adapt_error)) {
+    state.ThrowNew("Ljava/net/SocketException;", adapt_error);
+    *ok = false;
+    return result;
+  }
+  int rc;
+  do {
+    rc = ::connect(fd, reinterpret_cast<sockaddr*>(&ss), slen);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) {
+    OsThrowErrno(state, "connect", errno);
+    *ok = false;
+  }
+  return result;
+}
+
+Value OsClose(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.close: null FileDescriptor");
+    *ok = false;
+    return Value{};
+  }
+  VObject* fdobj = static_cast<VObject*>(args[0].ref);
+  const int fd = FDHostFd(fdobj);
+  if (fd < 0) return Value{};
+  FDSetHostFd(fdobj, -1);
+  if (::close(fd) != 0) {
+    OsThrowErrno(state, "close", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsDup(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value result{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.dup: null FileDescriptor");
+    *ok = false;
+    return result;
+  }
+  const int fd = FDHostFd(static_cast<VObject*>(args[0].ref));
+  if (fd < 0) {
+    OsThrowErrno(state, "dup", EBADF);
+    *ok = false;
+    return result;
+  }
+  int dupfd;
+  do {
+    dupfd = ::dup(fd);
+  } while (dupfd < 0 && errno == EINTR);
+  if (dupfd < 0) {
+    OsThrowErrno(state, "dup", errno);
+    *ok = false;
+    return result;
+  }
+  VObject* fdobj = OsNewFileDescriptor(state, dupfd);
+  if (fdobj == nullptr) {
+    ::close(dupfd);
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Os.dup FileDescriptor");
+    *ok = false;
+    return result;
+  }
+  result.ref = fdobj;
+  return result;
+}
+
+Value OsChmod(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.chmod: path == null");
+    *ok = false;
+    return Value{};
+  }
+  const std::string path = ProjectVmPath(Mutf8Arg(args[0]));
+  if (::chmod(path.c_str(), static_cast<mode_t>(args[1].i)) != 0) {
+    OsThrowErrno(state, "chmod", errno);
+    *ok = false;
+  }
+  return Value{};
 }
 
 Value OsLstat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

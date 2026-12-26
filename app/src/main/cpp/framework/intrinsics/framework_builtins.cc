@@ -2343,6 +2343,17 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsGetPpid);
     AddIntrinsicMethod(os_cls, "lseek",
                        {"Ljava/io/FileDescriptor;", "J", "I"}, "J", stat, OsLseek);
+    AddIntrinsicMethod(os_cls, "socket", {"I", "I", "I"},
+                       "Ljava/io/FileDescriptor;", stat, OsSocket);
+    AddIntrinsicMethod(os_cls, "connect",
+                       {"Ljava/io/FileDescriptor;", "Ljava/net/SocketAddress;"},
+                       "V", stat, OsConnect);
+    AddIntrinsicMethod(os_cls, "close", {"Ljava/io/FileDescriptor;"}, "V", stat,
+                       OsClose);
+    AddIntrinsicMethod(os_cls, "dup", {"Ljava/io/FileDescriptor;"},
+                       "Ljava/io/FileDescriptor;", stat, OsDup);
+    AddIntrinsicMethod(os_cls, "chmod", {"Ljava/lang/String;", "I"}, "V", stat,
+                       OsChmod);
     AddIntrinsicMethod(os_cls, "setenv",
                        {"Ljava/lang/String;", "Ljava/lang/String;", "Z"}, "V", stat,
                        OsSetenv);
@@ -3067,6 +3078,72 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
   // 等身份面由 semface/宿主测试按需补（方法骨架不预置防重复登记）。
   VClass* pm_cls = MakeClass(linker, &all, "Landroid/content/pm/PackageManager;", object, 0, pub);
   if (pm_cls != nullptr) {
+    static const struct { const char* name; int32_t value; } kPmInts[] = {
+        {"CERT_INPUT_RAW_X509", 0},
+        {"CERT_INPUT_SHA256", 1},
+        {"COMPONENT_ENABLED_STATE_DEFAULT", 0},
+        {"COMPONENT_ENABLED_STATE_ENABLED", 1},
+        {"COMPONENT_ENABLED_STATE_DISABLED", 2},
+        {"COMPONENT_ENABLED_STATE_DISABLED_USER", 3},
+        {"COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED", 4},
+        {"DONT_KILL_APP", 1},
+        {"DELETE_ARCHIVE", 16},
+        {"FLAG_PERMISSION_WHITELIST_SYSTEM", 1},
+        {"FLAG_PERMISSION_WHITELIST_INSTALLER", 2},
+        {"FLAG_PERMISSION_WHITELIST_UPGRADE", 4},
+        {"GET_ACTIVITIES", 1},
+        {"GET_RECEIVERS", 2},
+        {"GET_SERVICES", 4},
+        {"GET_PROVIDERS", 8},
+        {"GET_INSTRUMENTATION", 16},
+        {"GET_INTENT_FILTERS", 32},
+        {"GET_RESOLVED_FILTER", 64},
+        {"GET_SIGNATURES", 64},
+        {"GET_META_DATA", 128},
+        {"GET_GIDS", 256},
+        {"GET_DISABLED_COMPONENTS", 512},
+        {"GET_SHARED_LIBRARY_FILES", 1024},
+        {"GET_URI_PERMISSION_PATTERNS", 2048},
+        {"GET_PERMISSIONS", 4096},
+        {"GET_UNINSTALLED_PACKAGES", 8192},
+        {"GET_CONFIGURATIONS", 16384},
+        {"GET_DISABLED_UNTIL_USED_COMPONENTS", 32768},
+        {"GET_SIGNING_CERTIFICATES", 134217728},
+        {"GET_ATTRIBUTIONS", -2147483648},
+        {"INSTALL_REASON_UNKNOWN", 0},
+        {"INSTALL_REASON_POLICY", 1},
+        {"INSTALL_REASON_DEVICE_RESTORE", 2},
+        {"INSTALL_REASON_DEVICE_SETUP", 3},
+        {"INSTALL_REASON_USER", 4},
+        {"INSTALL_SCENARIO_DEFAULT", 0},
+        {"INSTALL_SCENARIO_FAST", 1},
+        {"INSTALL_SCENARIO_BULK", 2},
+        {"INSTALL_SCENARIO_BULK_SECONDARY", 3},
+        {"MATCH_DEFAULT_ONLY", 65536},
+        {"MATCH_ALL", 131072},
+        {"MATCH_DISABLED_COMPONENTS", 512},
+        {"MATCH_DISABLED_UNTIL_USED_COMPONENTS", 32768},
+        {"MATCH_DIRECT_BOOT_UNAWARE", 262144},
+        {"MATCH_DIRECT_BOOT_AWARE", 524288},
+        {"MATCH_DIRECT_BOOT_AUTO", 268435456},
+        {"MATCH_SYSTEM_ONLY", 1048576},
+        {"MATCH_UNINSTALLED_PACKAGES", 8192},
+        {"MATCH_APEX", 1073741824},
+        {"PERMISSION_DENIED", -1},
+        {"PERMISSION_GRANTED", 0},
+        {"SIGNATURE_FIRST_NOT_SIGNED", -1},
+        {"SIGNATURE_SECOND_NOT_SIGNED", -2},
+        {"SIGNATURE_NO_MATCH", -3},
+        {"SIGNATURE_UNKNOWN_PACKAGE", -4},
+        {"SIGNATURE_MATCH", 0},
+        {"SIGNATURE_NEITHER_SIGNED", 1},
+        {"SYNCHRONOUS", 2},
+        {"VERIFICATION_ALLOW", 1},
+    };
+    for (const auto& c : kPmInts) {
+      AddStaticField(pm_cls, c.name, "I");
+      pm_cls->static_storage.back().i = c.value;
+    }
     AddMethodSkeleton(pm_cls, "<init>", {}, "V", ctor);
     AddIntrinsicMethod(pm_cls, "resolveContentProvider", {"Ljava/lang/String;", "I"},
                        "Landroid/content/pm/ProviderInfo;", pub, PMResolveContentProvider);

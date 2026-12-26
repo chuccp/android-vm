@@ -480,6 +480,8 @@ public final class SceneCanvasRenderer {
         foregroundDrawCache.remove(key);
     }
 
+    private static final java.util.HashSet<Integer> BG_LOGGED = new java.util.HashSet<>();
+
     private void drawBackground(Canvas canvas, SceneNode node,
                                 int width, int height) {
         Drawable background = null;
@@ -511,6 +513,24 @@ public final class SceneCanvasRenderer {
             markError(node, "canvas background resource failed");
         }
         if (background != null) {
+            if (background instanceof android.graphics.drawable.BitmapDrawable
+                    && BG_LOGGED.add(node.objectId)) {
+                android.graphics.Bitmap lb = ((android.graphics.drawable.BitmapDrawable) background).getBitmap();
+                android.util.Log.i("NestVmBgDraw", "node=" + node.objectId + " cls=" + node.className
+                        + " b=" + width + "x" + height + " bmp=" + (lb == null ? 0 : lb.getWidth()) + "x" + (lb == null ? 0 : lb.getHeight())
+                        + " alpha=" + node.alpha);
+                if (lb != null && (node.className.equals("AjxTemplateListView") || node.objectId == 209)) {
+                    try {
+                        java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                                "/data/data/com.nestvm.host/files/bg_" + node.objectId + ".png");
+                        lb.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
+                        fo.close();
+                        int p0 = lb.getPixel(lb.getWidth() / 2, lb.getHeight() / 2);
+                        int p1 = lb.getPixel(0, 0);
+                        android.util.Log.i("NestVmBgDraw", "pix " + node.objectId + " center=" + Integer.toHexString(p0) + " corner=" + Integer.toHexString(p1));
+                    } catch (Throwable t) {}
+                }
+            }
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
             applyGuestDrawableState(background, node);
             background.setBounds(0, 0, width, height);

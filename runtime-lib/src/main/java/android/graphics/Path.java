@@ -275,6 +275,7 @@ public class Path {
 
     public void addOval(RectF oval, float startAngle, float sweepAngle, Direction dir) {
         if (oval == null) return;
+        if (dir == Direction.CCW && sweepAngle > 0f) sweepAngle = -sweepAngle;
         arcTo(oval, startAngle, sweepAngle, true);
         close();
     }
@@ -289,21 +290,8 @@ public class Path {
             addRect(rect, dir);
             return;
         }
-        boolean ccw = dir == Direction.CCW;
-        moveTo(rect.left + rx, rect.top);
-        lineTo(rect.right - rx, rect.top);
-        arcTo(new RectF(rect.right - 2 * rx, rect.top, rect.right, rect.top + 2 * ry),
-                -90, ccw ? -90 : 90, false);
-        lineTo(rect.right, rect.bottom - ry);
-        arcTo(new RectF(rect.right - 2 * rx, rect.bottom - 2 * ry, rect.right, rect.bottom),
-                0, ccw ? -90 : 90, false);
-        lineTo(rect.left + rx, rect.bottom);
-        arcTo(new RectF(rect.left, rect.bottom - 2 * ry, rect.left + 2 * rx, rect.bottom),
-                90, ccw ? -90 : 90, false);
-        lineTo(rect.left, rect.top + ry);
-        arcTo(new RectF(rect.left, rect.top, rect.left + 2 * rx, rect.top + 2 * ry),
-                180, ccw ? -90 : 90, false);
-        close();
+        float[] radii = new float[] {rx, ry, rx, ry, rx, ry, rx, ry};
+        addRoundRect(rect, radii, dir);
     }
 
     public void addRoundRect(RectF rect, float[] radii, Direction dir) {
@@ -320,27 +308,49 @@ public class Path {
             r[i + 1] = Math.max(0f, Math.min(r[i + 1], h * 0.5f));
         }
         boolean ccw = dir == Direction.CCW;
-        float sx = ccw ? -1f : 1f;
-        moveTo(rect.left + r[0], rect.top);
-        lineTo(rect.right - r[2], rect.top);
-        if (r[2] > 0f && r[3] > 0f) {
-            arcTo(new RectF(rect.right - 2 * r[2], rect.top,
-                    rect.right, rect.top + 2 * r[3]), -90, sx * 90, false);
-        }
-        lineTo(rect.right, rect.bottom - r[5]);
-        if (r[4] > 0f && r[5] > 0f) {
-            arcTo(new RectF(rect.right - 2 * r[4], rect.bottom - 2 * r[5],
-                    rect.right, rect.bottom), 0, sx * 90, false);
-        }
-        lineTo(rect.left + r[6], rect.bottom);
-        if (r[6] > 0f && r[7] > 0f) {
-            arcTo(new RectF(rect.left, rect.bottom - 2 * r[7],
-                    rect.left + 2 * r[6], rect.bottom), 90, sx * 90, false);
-        }
-        lineTo(rect.left, rect.top + r[1]);
-        if (r[0] > 0f && r[1] > 0f) {
-            arcTo(new RectF(rect.left, rect.top,
-                    rect.left + 2 * r[0], rect.top + 2 * r[1]), 180, sx * 90, false);
+        if (!ccw) {
+            moveTo(rect.left + r[0], rect.top);
+            lineTo(rect.right - r[2], rect.top);
+            if (r[2] > 0f && r[3] > 0f) {
+                arcTo(new RectF(rect.right - 2 * r[2], rect.top,
+                        rect.right, rect.top + 2 * r[3]), -90, 90, false);
+            }
+            lineTo(rect.right, rect.bottom - r[5]);
+            if (r[4] > 0f && r[5] > 0f) {
+                arcTo(new RectF(rect.right - 2 * r[4], rect.bottom - 2 * r[5],
+                        rect.right, rect.bottom), 0, 90, false);
+            }
+            lineTo(rect.left + r[6], rect.bottom);
+            if (r[6] > 0f && r[7] > 0f) {
+                arcTo(new RectF(rect.left, rect.bottom - 2 * r[7],
+                        rect.left + 2 * r[6], rect.bottom), 90, 90, false);
+            }
+            lineTo(rect.left, rect.top + r[1]);
+            if (r[0] > 0f && r[1] > 0f) {
+                arcTo(new RectF(rect.left, rect.top,
+                        rect.left + 2 * r[0], rect.top + 2 * r[1]), 180, 90, false);
+            }
+        } else {
+            moveTo(rect.left + r[0], rect.top);
+            if (r[0] > 0f && r[1] > 0f) {
+                arcTo(new RectF(rect.left, rect.top,
+                        rect.left + 2 * r[0], rect.top + 2 * r[1]), -90, -90, false);
+            }
+            lineTo(rect.left, rect.bottom - r[7]);
+            if (r[6] > 0f && r[7] > 0f) {
+                arcTo(new RectF(rect.left, rect.bottom - 2 * r[7],
+                        rect.left + 2 * r[6], rect.bottom), 180, -90, false);
+            }
+            lineTo(rect.right - r[4], rect.bottom);
+            if (r[4] > 0f && r[5] > 0f) {
+                arcTo(new RectF(rect.right - 2 * r[4], rect.bottom - 2 * r[5],
+                        rect.right, rect.bottom), 90, -90, false);
+            }
+            lineTo(rect.right, rect.top + r[3]);
+            if (r[2] > 0f && r[3] > 0f) {
+                arcTo(new RectF(rect.right - 2 * r[2], rect.top,
+                        rect.right, rect.top + 2 * r[3]), 0, -90, false);
+            }
         }
         close();
     }
