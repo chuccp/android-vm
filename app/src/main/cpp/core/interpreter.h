@@ -243,6 +243,7 @@ VMethod* CurrentGuestMethod();
 // 生命周期与会话 linker 绑定；直接返回裸指针跨线程解引用不安全）。
 bool FormatCurrentGuestMethod(std::string* out);
 void DumpActiveGuestThreadsDiag();
+void DumpNativeSpinSampleDiag();
 void DumpMainGuestThreadDiag();
 
 bool InvokeMethod(VMState& state, VMethod* method, const Value* args, size_t arg_count,

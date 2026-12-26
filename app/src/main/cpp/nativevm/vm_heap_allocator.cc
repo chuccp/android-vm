@@ -97,8 +97,13 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
         return header_address + sizeof(Header);
       }
       uint64_t payload_address = free_heads_[class_index];
-      free_heads_[class_index] =
-          *reinterpret_cast<uint64_t *>(payload_address);
+      auto next_it = free_next_.find(payload_address);
+      if (next_it != free_next_.end()) {
+        free_heads_[class_index] = next_it->second;
+        free_next_.erase(next_it);
+      } else {
+        free_heads_[class_index] = 0;
+      }
       Header *header = reinterpret_cast<Header *>(payload_address -
                                                   sizeof(Header));
       header->magic = kMagic;
@@ -176,7 +181,7 @@ void GuestHeapAllocator::FreeLocked(uint64_t address) {
     return;
   }
   header->magic = 0;
-  *reinterpret_cast<uint64_t *>(address) = free_heads_[header->class_index];
+  free_next_[address] = free_heads_[header->class_index];
   free_heads_[header->class_index] = address;
 }
 

@@ -42,7 +42,8 @@ enum class DrawOp : uint8_t {
   kDrawImageResource = 19,
   kDrawArc = 20,
   // 矢量路径绘制：i[0]=style i[1]=stroke*4096 i[2]=cap i[3]=join i[4]=antialias
-  // i[5]=fill_type，bits 为路径动词流（float 位形）。
+  // i[5]=fill_type i[6]=blur_style i[7]=PorterDuff ordinal(-1=SRC_OVER)，
+  // f[0]=BlurMaskFilter radius；bits 为路径动词流（float 位形）。
   kDrawPath = 21,
   // 矢量路径 + Paint BitmapShader（圆角图片等）：
   // f[0]=位图宽 f[1]=位图高 f[2]=tileModeX f[3]=tileModeY，
@@ -257,14 +258,16 @@ class DrawCommandRecorder final : public DrawSink {
     }
     OnDrawBitmapShared(source_width, source_height, source_left, source_top,
                        source_right, source_bottom, dest_left, dest_top,
-                       dest_right, dest_bottom, shared);
+                       dest_right, dest_bottom, shared, 255, 0, -1, -1);
   }
 
   void OnDrawBitmapShared(
       int32_t source_width, int32_t source_height, int32_t source_left,
       int32_t source_top, int32_t source_right, int32_t source_bottom,
       float dest_left, float dest_top, float dest_right, float dest_bottom,
-      const std::shared_ptr<const std::vector<uint32_t>>& pixels) override {
+      const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+      int32_t paint_alpha, uint32_t color_filter, int32_t filter_mode,
+      int32_t blend_mode) override {
     DrawCommand command;
     command.op = DrawOp::kDrawBitmap;
     command.i[0] = source_width;
@@ -277,6 +280,16 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[1] = dest_top;
     command.f[2] = dest_right;
     command.f[3] = dest_bottom;
+    // i[6] 保留给 kDrawImageResource 化时的资源 token；i[7] 打包
+    // Paint 对 drawBitmap 生效的 alpha / PorterDuffColorFilter / xfermode：
+    // bit20=1 表示新编码，bits0..7=alpha，bits8..12=filterMode+1，
+    // bits13..17=blendMode+1。
+    const int32_t flags =
+        0x100000 | (paint_alpha & 0xff) |
+        (((filter_mode + 1) & 0x1f) << 8) |
+        (((blend_mode + 1) & 0x1f) << 13);
+    command.i[7] = flags;
+    command.color = color_filter;
     command.image_bits = pixels;
     stream_.push_back(std::move(command));
   }
@@ -330,15 +343,27 @@ class DrawCommandRecorder final : public DrawSink {
   void OnDrawPath(const float* commands, int32_t count, int32_t fill_type,
                   int32_t style, float stroke, uint32_t argb, int32_t cap,
                   int32_t join, bool antialias) override {
+    OnDrawPathStyled(commands, count, fill_type, style, stroke, argb, cap, join,
+                     antialias, 0.0f, 0, -1);
+  }
+
+  void OnDrawPathStyled(const float* commands, int32_t count,
+                        int32_t fill_type, int32_t style, float stroke,
+                        uint32_t argb, int32_t cap, int32_t join,
+                        bool antialias, float blur_radius,
+                        int32_t blur_style, int32_t blend_mode) override {
     if (commands == nullptr || count <= 0) return;
     DrawCommand command;
     command.op = DrawOp::kDrawPath;
+    command.f[0] = blur_radius;
     command.i[0] = style;
     command.i[1] = static_cast<int32_t>(stroke * 4096.0f);
     command.i[2] = cap;
     command.i[3] = join;
     command.i[4] = antialias ? 1 : 0;
     command.i[5] = fill_type;
+    command.i[6] = blur_style;
+    command.i[7] = blend_mode;
     command.color = argb;
     command.bits.resize(static_cast<size_t>(count));
     std::memcpy(command.bits.data(), commands,

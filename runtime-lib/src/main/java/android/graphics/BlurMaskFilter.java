@@ -18,6 +18,6 @@ public class BlurMaskFilter extends android.graphics.MaskFilter {
 
     public enum Blur {
 
-        NORMAL, SOLID, OUTER, INNER;
+        INNER, NORMAL, OUTER, SOLID;
     }
 }

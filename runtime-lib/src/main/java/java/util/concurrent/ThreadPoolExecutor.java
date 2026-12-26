@@ -285,7 +285,8 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
     }
 
     public synchronized void setCorePoolSize(int size) {
-        if (size < 0 || size > maximumPoolSize) {
+        // Android libcore 基于 JDK 8：允许先调大 core 再调大 max（JDK-7153400）。
+        if (size < 0) {
             throw new IllegalArgumentException("invalid core pool size");
         }
         corePoolSize = size;

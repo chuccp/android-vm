@@ -445,11 +445,13 @@ void Canvas::DrawArcF(float l, float t, float r, float b, float start_angle,
 void Canvas::DrawPathCommands(const float* commands, int32_t count,
                               int32_t fill_type, int32_t style,
                               float stroke_w, uint32_t argb, int32_t cap,
-                              int32_t join, bool antialias) {
+                              int32_t join, bool antialias, float blur_radius,
+                              int32_t blur_style, int32_t blend_mode) {
   if (commands == nullptr || count <= 0) return;
   if (sink_ != nullptr && !record_suppress_) {
-    sink_->OnDrawPath(commands, count, fill_type, style, stroke_w, argb, cap,
-                      join, antialias);
+    sink_->OnDrawPathStyled(commands, count, fill_type, style, stroke_w, argb,
+                            cap, join, antialias, blur_radius, blur_style,
+                            blend_mode);
   }
 }
 
@@ -587,7 +589,8 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
                              int32_t sl, int32_t st, int32_t sr, int32_t sb,
                              float dl, float dt, float dr, float db,
                              const std::shared_ptr<const std::vector<uint32_t>>& shared_bits,
-                             int32_t blend_mode) {
+                             int32_t blend_mode, int32_t paint_alpha,
+                             uint32_t color_filter, int32_t filter_mode) {
   if (src == nullptr && shared_bits == nullptr)
     return;
   if (sr <= sl || sb <= st || dr <= dl || db <= dt)
@@ -595,7 +598,9 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
   // 缝A：drawBitmap 进协议流（AOSP DisplayList 语义：优先记录共享位图引用）。
   if (sink_ != nullptr && !record_suppress_) {
     if (shared_bits != nullptr) {
-      sink_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, shared_bits);
+      sink_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db,
+                                shared_bits, paint_alpha, color_filter,
+                                filter_mode, blend_mode);
     } else {
       sink_->OnDrawBitmap(sw, sh, sl, st, sr, sb, dl, dt, dr, db, src);
     }
@@ -636,6 +641,13 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
       if (sx >= sw)
         sx = sw - 1;
       uint32_t c = src_px(sx, sy);
+      if (filter_mode >= 0 && (c >> 24) != 0) {
+        c = BlendArgbPorterDuff(c, color_filter, filter_mode);
+      }
+      if (paint_alpha < 255) {
+        uint32_t a = (((c >> 24) & 0xff) * static_cast<uint32_t>(paint_alpha) + 127) / 255;
+        c = (c & 0x00ffffffu) | (a << 24);
+      }
       if ((c >> 24) == 0 && (blend_mode < 0 || blend_mode == 3)) continue;
       row[static_cast<size_t>(x)] =
           BlendArgbPorterDuff(row[static_cast<size_t>(x)], c, blend_mode);

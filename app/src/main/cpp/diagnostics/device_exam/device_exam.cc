@@ -4278,6 +4278,18 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           }
         }
         ProgressAppend("session: live (first frame ready)");
+        {
+          char dth[8] = {0};
+          if (__system_property_get("debug.nestvm.threaddiag", dth) > 0 && dth[0] == '1') {
+            std::thread([]() {
+              for (int i = 0; i < 12; ++i) {
+                sleep(5);
+                nestvm::runtime::DumpActiveGuestThreadsDiag();
+                nestvm::runtime::DumpNativeSpinSampleDiag();
+              }
+            }).detach();
+          }
+        }
         int64_t session_loops = 0;
         int64_t session_presented = session_snap_exported ? 1 : 0;
         nestvm::bridge::ViewSnapshot last_snap = session_snap_exported
@@ -4784,6 +4796,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             nestvm::framework::DumpGuestViewTreeForDiag(content, "tick80", 2500);
           }
           if (session_loops % 40 == 0) {
+            char diag_buf[8] = {0};
+            if (__system_property_get("debug.nestvm.threaddiag", diag_buf) > 0 &&
+                diag_buf[0] == '1') {
+              nestvm::runtime::DumpActiveGuestThreadsDiag();
+            }
             ProgressAppend("session loop " + std::to_string(session_loops) + " pump=" +
                            std::to_string(pump_ms) + "ms msgs=" + std::to_string(pumped) +
                            " idle=" + std::to_string(nestvm::runtime::IdleHandlerRuns(s)) +

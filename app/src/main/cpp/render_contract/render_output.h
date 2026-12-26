@@ -95,7 +95,13 @@ class DrawSink {
       int32_t source_width, int32_t source_height, int32_t source_left,
       int32_t source_top, int32_t source_right, int32_t source_bottom,
       float dest_left, float dest_top, float dest_right, float dest_bottom,
-      const std::shared_ptr<const std::vector<uint32_t>>& pixels) {
+      const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+      int32_t paint_alpha = 255, uint32_t color_filter = 0,
+      int32_t filter_mode = -1, int32_t blend_mode = -1) {
+    (void)paint_alpha;
+    (void)color_filter;
+    (void)filter_mode;
+    (void)blend_mode;
     OnDrawBitmap(source_width, source_height, source_left, source_top,
                  source_right, source_bottom, dest_left, dest_top, dest_right,
                  dest_bottom,
@@ -128,6 +134,21 @@ class DrawSink {
     (void)cap;
     (void)join;
     (void)antialias;
+  }
+  // Canvas.drawPath + Paint.maskFilter(BlurMaskFilter) / xfermode(PorterDuff)：
+  // blur_radius>0 时宿主需按 blur_style 模糊路径遮罩；blend_mode>=0 为
+  // PorterDuff.Mode ordinal（-1 = SRC_OVER）。默认退化为不带样式。
+  virtual void OnDrawPathStyled(const float* commands, int32_t count,
+                                int32_t fill_type, int32_t style,
+                                float stroke, uint32_t argb, int32_t cap,
+                                int32_t join, bool antialias,
+                                float blur_radius, int32_t blur_style,
+                                int32_t blend_mode) {
+    (void)blur_radius;
+    (void)blur_style;
+    (void)blend_mode;
+    OnDrawPath(commands, count, fill_type, style, stroke, argb, cap, join,
+               antialias);
   }
   // AOSP Canvas.drawPath + Paint.shader(BitmapShader)（圆角图片等）：
   // 与 OnDrawPath 同参，附带 BitmapShader 的位图引用/平铺/局部矩阵。

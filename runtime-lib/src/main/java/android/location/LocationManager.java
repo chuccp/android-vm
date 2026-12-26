@@ -39,6 +39,7 @@ public class LocationManager {
 
     private static final LocationManager INSTANCE = new LocationManager();
     private final Map<LocationListener, Runnable> mUpdates = new HashMap<>();
+    private final Map<OnNmeaMessageListener, Handler> mNmeaListeners = new HashMap<>();
 
     public LocationManager() {
     }
@@ -232,10 +233,17 @@ public class LocationManager {
     }
 
     public boolean addNmeaListener(OnNmeaMessageListener listener) {
+        return addNmeaListener(listener, null);
+    }
+
+    public boolean addNmeaListener(OnNmeaMessageListener listener, Handler handler) {
+        if (listener == null) return false;
+        mNmeaListeners.put(listener, handler);
         return false;
     }
 
     public void removeNmeaListener(OnNmeaMessageListener listener) {
+        if (listener != null) mNmeaListeners.remove(listener);
     }
 
     public GpsStatus getGpsStatus(GpsStatus status) {

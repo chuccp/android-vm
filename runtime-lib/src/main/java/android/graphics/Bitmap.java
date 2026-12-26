@@ -46,6 +46,13 @@ public final class Bitmap {
         this.mHeight = Math.max(0, height);
         this.mConfig = config != null ? config : Config.ARGB_8888;
         this.mPixelCount = this.mWidth * this.mHeight;
+        if (this.mWidth == 80 && (this.mHeight == 132 || this.mHeight == 134)) {
+            try {
+                android.util.Log.i("NestVmBmpCreate", this.mWidth + "x" + this.mHeight
+                        + "\n" + android.util.Log.getStackTraceString(new Throwable()));
+            } catch (Throwable ignored) {
+            }
+        }
         nativeAllocPixels(this.mPixelCount);
     }
 

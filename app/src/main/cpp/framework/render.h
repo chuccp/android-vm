@@ -123,7 +123,8 @@ class Canvas {
                       float stroke_w, uint32_t argb, int32_t style);
   void DrawPathCommands(const float* commands, int32_t count, int32_t fill_type,
                         int32_t style, float stroke_w, uint32_t argb, int32_t cap,
-                        int32_t join, bool antialias);
+                        int32_t join, bool antialias, float blur_radius = 0.0f,
+                        int32_t blur_style = 0, int32_t blend_mode = -1);
   void DrawPathCommandsShader(
       const float* commands, int32_t count, int32_t fill_type, int32_t style,
       float stroke_w, uint32_t argb, int32_t cap, int32_t join, bool antialias,
@@ -138,7 +139,8 @@ class Canvas {
   void DrawBitmapBlock(const int32_t* src, int32_t sw, int32_t sh, int32_t sl, int32_t st,
                        int32_t sr, int32_t sb, float dl, float dt, float dr, float db,
                        const std::shared_ptr<const std::vector<uint32_t>>& shared_bits = {},
-                       int32_t blend_mode = -1);
+                       int32_t blend_mode = -1, int32_t paint_alpha = 255,
+                       uint32_t color_filter = 0, int32_t filter_mode = -1);
   void FillRectF(float l, float t, float r, float b, uint32_t argb);
 
   int32_t origin_x() const { return origin_x_; }

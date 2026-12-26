@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <cstdio>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -506,7 +507,120 @@ uint32_t ResolveCurrentDrawableResource(ObjHeader* drawable) {
   return nestvm::runtime::ResolveGuestDrawableResource(d);
 }
 
-void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int depth) {
+uint64_t CustomDrawableStateSignature(ObjHeader* drawable) {
+  VObject* d = reinterpret_cast<VObject*>(drawable);
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  mix(static_cast<uint64_t>(ViewI(d, "mAlpha")));
+  mix(static_cast<uint64_t>(ViewI(d, "mLevel")));
+  mix(static_cast<uint64_t>(ViewI(d, "mTintColor")));
+  mix(static_cast<uint64_t>(ViewI(d, "mColorFilterColor")));
+  VArray* states = reinterpret_cast<VArray*>(ViewRef(d, "mStateSet"));
+  if (states != nullptr) {
+    mix(static_cast<uint64_t>(states->length));
+    for (int32_t i = 0; i < states->length && i < 16; i++) {
+      mix(static_cast<uint64_t>(ArrayI(states, i)));
+    }
+  }
+  return h;
+}
+
+// 自定义 Drawable（持有 Bitmap 作为阴影/遮罩等中间资源）不能把内部 Bitmap
+// 直接当成最终背景像素；按其 draw(Canvas) 语义由 guest 自身光栅化到
+// width×height，完整复现 Paint alpha/ColorFilter/xfermode/clip 等效果。
+std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawablePixels(
+    VMState& state, ObjHeader* drawable, int32_t width, int32_t height) {
+  if (drawable == nullptr || drawable->klass == nullptr || width <= 0 ||
+      height <= 0) {
+    return nullptr;
+  }
+  if (static_cast<int64_t>(width) * height > 16777216) return nullptr;
+  struct RasterKey {
+    ObjHeader* drawable;
+    uint64_t session;
+    int32_t width;
+    int32_t height;
+    uint64_t sig;
+  };
+  struct RasterKeyHash {
+    size_t operator()(const RasterKey& k) const {
+      uint64_t x = reinterpret_cast<uintptr_t>(k.drawable) >> 4;
+      x ^= static_cast<uint64_t>(k.session) * 0x9e3779b97f4a7c15ull;
+      x ^= (static_cast<uint64_t>(k.width) << 32) ^ static_cast<uint32_t>(k.height);
+      x ^= k.sig;
+      x ^= x >> 33;
+      x *= 0xff51afd7ed558ccdull;
+      x ^= x >> 33;
+      return static_cast<size_t>(x);
+    }
+  };
+  struct RasterKeyEq {
+    bool operator()(const RasterKey& a, const RasterKey& b) const {
+      return a.drawable == b.drawable && a.session == b.session &&
+             a.width == b.width && a.height == b.height && a.sig == b.sig;
+    }
+  };
+  const RasterKey key{drawable, state.session_generation, width, height,
+                      CustomDrawableStateSignature(drawable)};
+  static std::mutex mu;
+  static std::unordered_map<RasterKey, std::shared_ptr<const std::vector<uint8_t>>,
+                            RasterKeyHash, RasterKeyEq>
+      cache;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+  }
+  nestvm::runtime::Value args[2];
+  args[0] = nestvm::runtime::Value{};
+  args[1] = nestvm::runtime::Value{};
+  args[0].i = width;
+  args[1].i = height;
+  nestvm::runtime::Value result{};
+  std::shared_ptr<const std::vector<uint8_t>> encoded;
+  if (InvokeVirtualByName(state, reinterpret_cast<VObject*>(drawable),
+                          "__nestvmRasterize", {"I", "I"},
+                          "Landroid/graphics/Bitmap;", args, 2, &result,
+                          kGuestRead) &&
+      result.ref != nullptr) {
+    encoded = EncodeBitmapPixels(result.ref);
+  } else {
+    state.ClearException();
+  }
+  {
+    static std::set<std::string> logged_custom;
+    std::string desc = drawable->klass ? drawable->klass->descriptor : "?";
+    if (logged_custom.insert(desc).second) {
+      int max_a = 0;
+      int opaque = 0;
+      if (encoded != nullptr && encoded->size() > 8) {
+        const uint8_t* p = encoded->data() + 8;
+        const size_t n = (encoded->size() - 8) / 4;
+        for (size_t i = 0; i < n; i++) {
+          int a = p[i * 4 + 3];
+          if (a > max_a) max_a = a;
+          if (a == 255) opaque++;
+        }
+      }
+      __android_log_print(ANDROID_LOG_INFO, "NestVmBgRaster",
+                          "desc=%s size=%dx%d bytes=%zu maxA=%d opaque=%d",
+                          desc.c_str(), width, height,
+                          encoded != nullptr ? encoded->size() : 0, max_a,
+                          opaque);
+    }
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  if (cache.size() > 128) cache.clear();
+  cache[key] = encoded;
+  return encoded;
+}
+
+void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
+                        std::vector<uint8_t>* out, int depth, int32_t width,
+                        int32_t height) {
   if (drawable == nullptr || out == nullptr || depth > 3) {
     PutU8(out, 0);
     return;
@@ -555,7 +669,7 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
                     sizeof(current));
       }
     }
-    EncodeDrawableSpec(current, out, depth + 1);
+    EncodeDrawableSpec(state, current, out, depth + 1, width, height);
     return;
   }
   if (desc == "Landroid/graphics/drawable/LayerDrawable;") {
@@ -569,7 +683,7 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
       ObjHeader* child = nullptr;
       std::memcpy(&child, layers->data() + static_cast<size_t>(i) * 8,
                   sizeof(child));
-      EncodeDrawableSpec(child, out, depth + 1);
+      EncodeDrawableSpec(state, child, out, depth + 1, width, height);
     }
     return;
   }
@@ -643,15 +757,27 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
     PutU8(out, static_cast<uint8_t>((focused ? 1 : 0) | (picked ? 2 : 0) |
                                     (pressed ? 4 : 0)));
     ObjHeader* base = ViewRef(d, "base");
-    EncodeDrawableSpec(base, out, depth + 1);
-    EncodeDrawableSpec(ViewRef(d, "focusLayer"), out, depth + 1);
-    EncodeDrawableSpec(ViewRef(d, "pickedLayer"), out, depth + 1);
-    EncodeDrawableSpec(ViewRef(d, "pickedFocusLayer"), out, depth + 1);
+    EncodeDrawableSpec(state, base, out, depth + 1, width, height);
+    EncodeDrawableSpec(state, ViewRef(d, "focusLayer"), out, depth + 1, width, height);
+    EncodeDrawableSpec(state, ViewRef(d, "pickedLayer"), out, depth + 1, width, height);
+    EncodeDrawableSpec(state, ViewRef(d, "pickedFocusLayer"), out, depth + 1, width, height);
     return;
   }
-  // 位图背景：BitmapDrawable / NinePatchDrawable 以及持有 Bitmap 字段的
-  // 自定义 Drawable 包装器，统一下发真实像素（kind=5），宿主用
-  // BitmapDrawable 按 bounds 拉伸绘制。
+  const bool standard_bitmap_drawable =
+      desc == "Landroid/graphics/drawable/BitmapDrawable;" ||
+      desc == "Landroid/graphics/drawable/NinePatchDrawable;";
+  if (!standard_bitmap_drawable && width > 0 && height > 0) {
+    // 自定义 Drawable：若实现了自己的 draw() 语义（阴影/遮罩/着色等），
+    // 走 guest 真实绘制结果；避免把内部遮罩 Bitmap 原样当成最终背景。
+    auto rendered = RasterizeCustomDrawablePixels(state, drawable, width, height);
+    if (rendered != nullptr && !rendered->empty()) {
+      PutU8(out, 5);
+      out->insert(out->end(), rendered->begin(), rendered->end());
+      return;
+    }
+  }
+  // 位图背景：标准 BitmapDrawable / NinePatchDrawable 以及兜底自定义
+  // Drawable 包装器，统一下发真实像素（kind=5），宿主按 bounds 拉伸绘制。
   if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
     auto pixels = EncodeBitmapPixels(bitmap_ref);
     if (pixels != nullptr && !pixels->empty()) {
@@ -659,8 +785,35 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
       std::string key = desc + "|" + std::to_string(pixels->size());
       if (logged_bg_descs.insert(key).second) {
 #if defined(__ANDROID__)
+        int min_a = 255, max_a = 0, semi = 0, zero_a = 0;
+        int darkest = 255;
+        if (pixels->size() > 8) {
+          const uint8_t* p = pixels->data() + 8;
+          const size_t n = (pixels->size() - 8) / 4;
+          for (size_t i = 0; i < n; i++) {
+            int a = p[i * 4 + 3];
+            if (a < min_a) min_a = a;
+            if (a > max_a) max_a = a;
+            if (a == 0) zero_a++;
+            else if (a < 255) semi++;
+            if (a > 128) {
+              int lum = (p[i * 4] + p[i * 4 + 1] + p[i * 4 + 2]) / 3;
+              if (lum < darkest) darkest = lum;
+            }
+          }
+        }
         __android_log_print(ANDROID_LOG_INFO, "NestVmBgDesc",
-                            "desc=%s bytes=%zu", desc.c_str(), pixels->size());
+                            "desc=%s bytes=%zu minA=%d maxA=%d semi=%d zero=%d dark=%d",
+                            desc.c_str(), pixels->size(), min_a, max_a, semi,
+                            zero_a, darkest);
+        if (pixels->size() == 8 + 80 * 134 * 4 || pixels->size() == 8 + 80 * 132 * 4) {
+          std::string path = std::string("/data/data/com.nestvm.host/files/bg_") +
+                             std::to_string(pixels->size() - 8) + ".bin";
+          if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(pixels->data() + 8, 1, pixels->size() - 8, f);
+            std::fclose(f);
+          }
+        }
 #endif
       }
     }
@@ -675,7 +828,7 @@ void EncodeDrawableSpec(ObjHeader* drawable, std::vector<uint8_t>* out, int dept
 }
 
 std::shared_ptr<const std::vector<uint8_t>> EncodeDrawableSpecShared(
-    ObjHeader* drawable) {
+    VMState& state, ObjHeader* drawable, int32_t width, int32_t height) {
   // 背景/前景 Drawable 的投影规格每帧都会重建；内容不变的视图占绝大多数。
   // 对同一 Drawable 复用不可变字节（shared_ptr 身份一致），下游 Scene 资源分配
   // 可直接走指针相等与已缓存哈希，避免每帧对数百份规格重复哈希/比较。
@@ -684,7 +837,7 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeDrawableSpecShared(
       cache;
   if (scratch.capacity() < 256) scratch.reserve(256);
   scratch.clear();
-  EncodeDrawableSpec(drawable, &scratch, 0);
+  EncodeDrawableSpec(state, drawable, &scratch, 0, width, height);
   if (scratch.empty() || (scratch.size() == 1 && scratch[0] == 0)) {
     return nullptr;
   }
@@ -1490,11 +1643,15 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
               ResolveCurrentDrawableResource(bg_drawable));
         }
         add(kPropBackgroundResource, PropValue::Int(background_res));
+        const int32_t view_w =
+            std::max(0, ViewI(view, "mRight") - ViewI(view, "mLeft"));
+        const int32_t view_h =
+            std::max(0, ViewI(view, "mBottom") - ViewI(view, "mTop"));
         if (bg_drawable != nullptr) {
           nestvm::runtime::RefreshViewDrawableState(state, view);
           // kind=0 表示 guest Drawable 暂无可编码规格；不要下发空规格，
           // 否则宿主会把它当成"背景资源解码失败"并覆盖真实背景/画红框。
-          auto encoded = EncodeDrawableSpecShared(bg_drawable);
+          auto encoded = EncodeDrawableSpecShared(state, bg_drawable, view_w, view_h);
           if (encoded != nullptr) {
             add(kPropBackgroundDrawable, PropValue::SharedBytes(std::move(encoded)));
           }
@@ -1504,7 +1661,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         ObjHeader* fg_drawable = ViewRef(view, "mForeground");
         if (fg_drawable != nullptr) {
           nestvm::runtime::RefreshViewDrawableState(state, view);
-          auto encoded = EncodeDrawableSpecShared(fg_drawable);
+          auto encoded = EncodeDrawableSpecShared(state, fg_drawable, view_w, view_h);
           if (encoded != nullptr) {
             add(kPropForegroundDrawable, PropValue::SharedBytes(std::move(encoded)));
           }

@@ -1,5 +1,6 @@
 package android.graphics.drawable;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.PorterDuff;
@@ -65,6 +66,29 @@ public abstract class Drawable {
 
     public Drawable getCurrent() {
         return this;
+    }
+
+    /**
+     * 投影快照辅助：按该 Drawable 自身的 draw(Canvas) 语义光栅化到 width×height
+     * ARGB 位图。宿主渲染自定义 Drawable 背景时用它复现真实的 Paint alpha/
+     * ColorFilter/xfermode/clip 等效果，而不是直接拿内部遮罩 Bitmap 当结果。
+     */
+    public Bitmap __nestvmRasterize(int width, int height) {
+        if (width <= 0 || height <= 0) return null;
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        int l = mBounds.left;
+        int t = mBounds.top;
+        int r = mBounds.right;
+        int b = mBounds.bottom;
+        boolean changed = l != 0 || t != 0 || r != width || b != height;
+        if (changed) setBounds(0, 0, width, height);
+        try {
+            draw(canvas);
+        } finally {
+            if (changed) setBounds(l, t, r, b);
+        }
+        return bitmap;
     }
 
     /**

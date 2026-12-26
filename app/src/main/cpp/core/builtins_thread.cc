@@ -29,6 +29,9 @@
 #include <mutex>
 #include <new>
 #include <pthread.h>
+#include <ucontext.h>
+#include <dirent.h>
+#include <unistd.h>
 #include <set>
 #include <string>
 #include <thread>
@@ -1379,33 +1382,138 @@ extern "C" void NestVmGuestSafepointPollIfNeeded() {
 // 看到根。漏登记的话 BeginGcStw 会把它当成「没到安全点」，每轮 GC 都白等满 5 秒
 // 兜底——一个卡在 sem_wait 的线程就能把整机拖成每 5 秒一次 GC。
 // 临时诊断：枚举活跃 guest Java 线程的解释器帧栈顶，定位启动期 CPU 热点调用链。
+static constexpr int kSpinExecMax = 256;
+static uintptr_t g_spin_exec_lo[kSpinExecMax];
+static uintptr_t g_spin_exec_hi[kSpinExecMax];
+static std::atomic<int> g_spin_exec_n{0};
+static std::atomic<int> g_spin_target_tid{0};
+static std::atomic<uintptr_t> g_spin_stack_lo{0};
+static std::atomic<uintptr_t> g_spin_stack_hi{0};
+
+static void NativeSpinSampleHandler(int sig, siginfo_t* info, void* raw) {
+  (void)sig; (void)info;
+#if defined(__aarch64__)
+  auto* uc = static_cast<ucontext_t*>(raw);
+  if (uc == nullptr) return;
+  int tid = static_cast<int>(::gettid());
+  uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+  uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+  uintptr_t fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+  uintptr_t lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+  long x0 = static_cast<long>(uc->uc_mcontext.regs[0]);
+  long x1 = static_cast<long>(uc->uc_mcontext.regs[1]);
+  long x8 = static_cast<long>(uc->uc_mcontext.regs[8]);
+  uintptr_t x2 = static_cast<uintptr_t>(uc->uc_mcontext.regs[2]);
+  uintptr_t x19 = static_cast<uintptr_t>(uc->uc_mcontext.regs[19]);
+  uintptr_t x21 = static_cast<uintptr_t>(uc->uc_mcontext.regs[21]);
+  long x22 = static_cast<long>(uc->uc_mcontext.regs[22]);
+  long ts0 = -7, ts1 = -7;
+  int fd0 = -7, ev0 = -7, rev0 = -7;
+  if (x2 >= 0x1000000000ULL && x2 < 0x8000000000ULL) {
+    const volatile long* tp = reinterpret_cast<const volatile long*>(x2);
+    ts0 = tp[0]; ts1 = tp[1];
+  }
+  if (x21 >= 0x1000000000ULL && x21 < 0x8000000000ULL) {
+    const volatile int* fp2 = reinterpret_cast<const volatile int*>(x21);
+    fd0 = fp2[0];
+    ev0 = static_cast<short>(fp2[1]);
+    rev0 = static_cast<short>(fp2[1] >> 16);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmNativeSpin",
+                      "tid=%d pc=%p lr=%p x0=%ld x1=%ld x8=%ld ts=%ld.%ld fd=%d ev=%d rev=%d", tid,
+                      reinterpret_cast<void*>(pc), reinterpret_cast<void*>(lr),
+                      x0, x1, x8, ts0, ts1, fd0, ev0, rev0);
+  if (g_spin_target_tid.load(std::memory_order_relaxed) == tid) {
+    uintptr_t lo = g_spin_stack_lo.load(std::memory_order_relaxed);
+    uintptr_t hi = g_spin_stack_hi.load(std::memory_order_relaxed);
+    if (lo != 0 && hi > lo && sp >= lo && sp < hi) {
+      int en = g_spin_exec_n.load(std::memory_order_relaxed);
+      char buf[1400];
+      int pos = 0;
+      uintptr_t end = hi - 16;
+      if (end > sp + 6144) end = sp + 6144;
+      for (uintptr_t q = (sp + 15) & ~static_cast<uintptr_t>(15); q + 8 <= end && pos < 1300; q += 8) {
+        uintptr_t v = *reinterpret_cast<const volatile uintptr_t*>(q);
+        for (int i = 0; i < en; ++i) {
+          if (v >= g_spin_exec_lo[i] && v < g_spin_exec_hi[i]) {
+            pos += snprintf(buf + pos, sizeof(buf) - pos, " %p", reinterpret_cast<void*>(v));
+            break;
+          }
+        }
+      }
+      buf[pos] = 0;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNativeSpinStack", "tid=%d sp=%p stack:%s",
+                          tid, reinterpret_cast<void*>(sp), buf);
+    }
+  }
+#else
+  (void)raw;
+#endif
+}
+
+void DumpNativeSpinSampleDiag() {
+  static std::atomic<bool> handler_installed{false};
+  if (!handler_installed.exchange(true)) {
+    struct sigaction sa = {};
+    sa.sa_sigaction = NativeSpinSampleHandler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR2, &sa, nullptr);
+  }
+  char spin_buf[32] = {};
+  int spin_tid = 0;
+  if (__system_property_get("debug.nestvm.spintid", spin_buf) > 0) spin_tid = atoi(spin_buf);
+  if (spin_tid <= 0) return;
+  // 解析 maps：可执行区间 + 目标线程栈范围。
+  int en = 0;
+  uintptr_t slo = 0, shi = 0;
+  FILE* mf = fopen("/proc/self/maps", "r");
+  if (mf != nullptr) {
+    char line[512];
+    char needle[64];
+    snprintf(needle, sizeof(needle), "[anon:stack_and_tls:%d]", spin_tid);
+    while (fgets(line, sizeof(line), mf) != nullptr) {
+      uintptr_t a = 0, b = 0;
+      char perms[8] = {};
+      if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3) {
+        if (strchr(perms, 'x') != nullptr && en < kSpinExecMax && strstr(line, "libc.so") == nullptr) {
+          g_spin_exec_lo[en] = a; g_spin_exec_hi[en] = b; ++en;
+        }
+        if (strstr(line, needle) != nullptr) { slo = a; shi = b; }
+      }
+    }
+    fclose(mf);
+  }
+  g_spin_exec_n.store(en, std::memory_order_relaxed);
+  g_spin_stack_lo.store(slo, std::memory_order_relaxed);
+  g_spin_stack_hi.store(shi, std::memory_order_relaxed);
+  g_spin_target_tid.store(spin_tid, std::memory_order_relaxed);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmNativeSpin", "sample tid=%d exec=%d stack=%p-%p",
+                      spin_tid, en, reinterpret_cast<void*>(slo), reinterpret_cast<void*>(shi));
+  for (int round = 0; round < 3; ++round) {
+    syscall(SYS_tgkill, getpid(), spin_tid, SIGUSR2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  }
+  g_spin_target_tid.store(0, std::memory_order_relaxed);
+}
+
 void DumpActiveGuestThreadsDiag() {
   std::vector<VmThreadContext*> ctxs;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     ctxs = g_all_ctxs;
   }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDiag", "dump total=%zu", ctxs.size());
   int emitted = 0;
   for (VmThreadContext* c : ctxs) {
-    if (c == nullptr || c->exec_ctx == nullptr || emitted >= 24) continue;
+    if (c == nullptr || c->exec_ctx == nullptr || emitted >= 400) continue;
+    if (c->is_main || c->tid == 1) continue;
     ExecutionContext* ec = c->exec_ctx;
     int depth = ec->interpreter_depth.load(std::memory_order_relaxed);
-    if (depth <= 0) continue;
     std::vector<Frame*>& fs = ec->frame_stack;
-    if (fs.empty()) continue;
-    Frame* top = fs.back();
-    const char* top_name = (top != nullptr && top->method != nullptr)
-                               ? top->method->name.c_str() : "";
-    std::string top_nm = top_name;
-    if (top_nm == "nextBlocking" || top_nm == "take" || top_nm == "parkNanos" ||
-        top_nm == "park" || top_nm == "sleep" || top_nm == "timedWait" ||
-        top_nm == "await" || top_nm == "wait" || top_nm == "poll" ||
-        top_nm == "select") {
-      continue;
-    }
     std::string chain;
     int shown = 0;
-    for (auto it = fs.rbegin(); it != fs.rend() && shown < 8; ++it, ++shown) {
+    for (auto it = fs.rbegin(); it != fs.rend() && shown < 14; ++it, ++shown) {
       Frame* f = *it;
       if (f == nullptr || f->method == nullptr) continue;
       if (!chain.empty()) chain += " <- ";
@@ -1416,11 +1524,23 @@ void DumpActiveGuestThreadsDiag() {
       chain += "@";
       chain += std::to_string(f->dex_pc);
     }
+    if (false) continue;
+    int htid = ec->host_tid.load(std::memory_order_relaxed);
+    if (htid == 0) htid = c->host_tid.load(std::memory_order_relaxed);
+    char oscomm[32] = {};
+    if (htid > 0) {
+      char pth[64];
+      snprintf(pth, sizeof(pth), "/proc/self/task/%d/comm", htid);
+      FILE* fp = fopen(pth, "r");
+      if (fp) { if (fgets(oscomm, sizeof(oscomm), fp)) { size_t n = strlen(oscomm); while (n && (oscomm[n-1]=='\n'||oscomm[n-1]=='\r')) oscomm[--n]=0; } fclose(fp); }
+    }
     __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDiag",
-                        "host_tid=%d guest_tid=%lld main=%d depth=%d blocked=%d chain=%s",
-                        c->host_tid.load(std::memory_order_relaxed),
-                        (long long)c->tid, (int)c->is_main, depth,
+                        "host_tid=%d guest_tid=%lld oscomm=%s name=%s main=%d depth=%d blocked=%d nblock=%d natt=%d chain=%s",
+                        htid,
+                        (long long)c->tid, oscomm, c->java_name.c_str(), (int)c->is_main, depth,
                         (int)ec->blocked_at_safepoint.load(std::memory_order_relaxed),
+                        (int)ec->native_block_depth,
+                        (int)c->native_attached.load(std::memory_order_relaxed),
                         chain.c_str());
     emitted++;
   }

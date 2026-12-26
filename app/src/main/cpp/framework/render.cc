@@ -654,12 +654,16 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
   void OnDrawBitmapShared(
       int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr, int32_t sb,
       float dl, float dt, float dr, float db,
-      const std::shared_ptr<const std::vector<uint32_t>>& pixels) override {
+      const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+      int32_t paint_alpha, uint32_t color_filter, int32_t filter_mode,
+      int32_t blend_mode) override {
     if (outer_ != nullptr) {
-      outer_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
+      outer_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels,
+                                 paint_alpha, color_filter, filter_mode, blend_mode);
     }
     if (local_ != nullptr && !muted_) {
-      local_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels);
+      local_->OnDrawBitmapShared(sw, sh, sl, st, sr, sb, dl, dt, dr, db, pixels,
+                                 paint_alpha, color_filter, filter_mode, blend_mode);
     }
   }
   void OnDrawLine(float x0, float y0, float x1, float y1, float stroke, uint32_t argb,
@@ -692,13 +696,23 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
   void OnDrawPath(const float* commands, int32_t count, int32_t fill_type,
                   int32_t style, float stroke, uint32_t argb, int32_t cap,
                   int32_t join, bool antialias) override {
+    OnDrawPathStyled(commands, count, fill_type, style, stroke, argb, cap, join,
+                     antialias, 0.0f, 0, -1);
+  }
+  void OnDrawPathStyled(const float* commands, int32_t count,
+                        int32_t fill_type, int32_t style, float stroke,
+                        uint32_t argb, int32_t cap, int32_t join,
+                        bool antialias, float blur_radius,
+                        int32_t blur_style, int32_t blend_mode) override {
     if (outer_ != nullptr) {
-      outer_->OnDrawPath(commands, count, fill_type, style, stroke, argb, cap,
-                         join, antialias);
+      outer_->OnDrawPathStyled(commands, count, fill_type, style, stroke, argb,
+                               cap, join, antialias, blur_radius, blur_style,
+                               blend_mode);
     }
     if (local_ != nullptr && !muted_) {
-      local_->OnDrawPath(commands, count, fill_type, style, stroke, argb, cap,
-                         join, antialias);
+      local_->OnDrawPathStyled(commands, count, fill_type, style, stroke, argb,
+                               cap, join, antialias, blur_radius, blur_style,
+                               blend_mode);
     }
   }
   void OnDrawPathShader(
@@ -2383,13 +2397,31 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
     host_shader.blend_mode = -1;
   }
   std::vector<int32_t> pixels;
-  if (!nestvm::runtime::RequestSkiaPathRaster(
-          commands, fill_type, left, top, width, height, PaintColor(paint),
-          stroke, style, PaintStrokeCapOrdinal(paint),
-          PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
-          &host_shader)) {
-    return false;
+  const bool skia_ok = nestvm::runtime::RequestSkiaPathRaster(
+      commands, fill_type, left, top, width, height, PaintColor(paint),
+      stroke, style, PaintStrokeCapOrdinal(paint),
+      PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
+      &host_shader);
+  {
+    static int dbg_r = 0;
+    if (dbg_r++ < 40) {
+      int amin = 255, amax = 0, nonzero = 0, opaque = 0;
+      for (size_t i = 0; i < pixels.size(); i++) {
+        int a = (static_cast<uint32_t>(pixels[i]) >> 24) & 255;
+        amin = std::min(amin, a); amax = std::max(amax, a);
+        if (pixels[i] != 0) nonzero++;
+        if (a == 255) opaque++;
+      }
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
+                          "RAST ok=%d %dx%d color=%08x blur=%.2f bstyle=%d blend=%d hblend=%d ext=%d px=%zu amin=%d amax=%d nz=%d opaque=%d",
+                          skia_ok ? 1 : 0, width, height, PaintColor(paint),
+                          shader.mask_blur_radius, shader.mask_blur_style,
+                          blend_mode, host_shader.blend_mode,
+                          canvas->has_external_pixels() ? 1 : 0, pixels.size(),
+                          amin, amax, nonzero, opaque);
+    }
   }
+  if (!skia_ok) return false;
   canvas->DrawBitmapBlock(pixels.data(), width, height, 0, 0, width,
                           height, static_cast<float>(left),
                           static_cast<float>(top),
@@ -2937,9 +2969,21 @@ void ReplayRenderNodeCommands(const std::vector<nestvm::render::DrawCommand>& st
       }
       case DrawOp::kDrawBitmap: {
         if (cmd.image_bits != nullptr) {
+          int32_t paint_alpha = 255;
+          int32_t filter_mode = -1;
+          int32_t blend_mode = -1;
+          uint32_t filter_color = cmd.color;
+          if ((cmd.i[7] & 0x100000) != 0) {
+            paint_alpha = cmd.i[7] & 0xff;
+            filter_mode = ((cmd.i[7] >> 8) & 0x1f) - 1;
+            blend_mode = ((cmd.i[7] >> 13) & 0x1f) - 1;
+          } else {
+            filter_color = 0;
+          }
           sink->OnDrawBitmapShared(cmd.i[0], cmd.i[1], cmd.i[2], cmd.i[3], cmd.i[4],
                                    cmd.i[5], cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3],
-                                   cmd.image_bits);
+                                   cmd.image_bits, paint_alpha, filter_color,
+                                   filter_mode, blend_mode);
           break;
         }
         const int32_t* pixels =
@@ -2973,9 +3017,10 @@ void ReplayRenderNodeCommands(const std::vector<nestvm::render::DrawCommand>& st
           std::vector<float> path_cmds(cmd.bits.size());
           std::memcpy(path_cmds.data(), cmd.bits.data(),
                       cmd.bits.size() * sizeof(float));
-          sink->OnDrawPath(path_cmds.data(), static_cast<int32_t>(path_cmds.size()),
+          sink->OnDrawPathStyled(path_cmds.data(), static_cast<int32_t>(path_cmds.size()),
                            cmd.i[5], cmd.i[0], static_cast<float>(cmd.i[1]) / 4096.0f,
-                           cmd.color, cmd.i[2], cmd.i[3], cmd.i[4] != 0);
+                           cmd.color, cmd.i[2], cmd.i[3], cmd.i[4] != 0,
+                           cmd.f[0], cmd.i[6], cmd.i[7]);
         }
         break;
       }
@@ -3964,6 +4009,11 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
+    if (std::fabs(rect[2] - rect[0] - 80.0f) < 1.0f && std::fabs(rect[3] - rect[1] - 134.0f) < 1.0f) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDraw",
+                          "RR 80x134 color=%08x alpha=%d blur=%.2f",
+                          PaintColor(paint), PaintAlpha(paint), shader.mask_blur_radius);
+    }
     RasterizePathCommands(
         cx, RoundedRectPathCommands(rect[0], rect[1], rect[2], rect[3],
                                     args[1].f, args[2].f),
@@ -4063,11 +4113,13 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   const bool has_shader = ReadPaintShader(paint, &shader);
   {
     static int dbg_draw = 0;
-    if (cx->has_external_pixels() && dbg_draw++ < 40) {
+    if (dbg_draw++ < 80) {
       __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
-                          "PATH#%d cmd=%zu style=%d color=%08x blur=%.2f blend=%d",
-                          dbg_draw, command_data.size(), style, color,
-                          shader.mask_blur_radius, shader.blend_mode);
+                          "PATH#%d ext=%d hs=%d cmd=%zu style=%d color=%08x blur=%.2f bstyle=%d blend=%d",
+                          dbg_draw, cx->has_external_pixels() ? 1 : 0,
+                          has_shader ? 1 : 0, command_data.size(), style, color,
+                          shader.mask_blur_radius, shader.mask_blur_style,
+                          shader.blend_mode);
     }
   }
   // AOSP HWUI 语义：Canvas.drawPath 只把矢量 Path 记进显示列表（RenderNode），
@@ -4080,7 +4132,9 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
       cx->DrawPathCommands(command_data.data(),
                            static_cast<int32_t>(command_data.size()),
                            fill_type, style, stroke, color, cap,
-                           PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint));
+                           PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
+                           shader.mask_blur_radius, shader.mask_blur_style,
+                           shader.blend_mode);
       return Value{};
     }
     PaintBitmapShaderInfo bitmap_shader;
@@ -4221,6 +4275,28 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   return Value{};
 }
 
+namespace {
+struct BitmapPaintParams {
+  int32_t alpha = 255;
+  uint32_t color_filter = 0;
+  int32_t filter_mode = -1;
+  int32_t blend_mode = -1;
+};
+
+BitmapPaintParams ReadBitmapPaint(VObject* paint) {
+  BitmapPaintParams out;
+  if (paint == nullptr) return out;
+  out.alpha = PaintAlpha(paint);
+  nestvm::runtime::SkiaShaderSpec shader;
+  if (ReadPaintShader(paint, &shader)) {
+    out.color_filter = shader.filter_color;
+    out.filter_mode = shader.filter_mode;
+    out.blend_mode = shader.blend_mode;
+  }
+  return out;
+}
+}  // namespace
+
 Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Canvas* cx = UnwrapCanvas(state, self);
@@ -4238,8 +4314,20 @@ Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t
     return Value{};
   }
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
+  VObject* paint = n >= 4 ? reinterpret_cast<VObject*>(args[3].ref) : nullptr;
+  BitmapPaintParams pp = ReadBitmapPaint(paint);
+  if (w == 80 && (h == 132 || h == 134)) {
+    static int dbg_bm = 0;
+    if (dbg_bm++ < 20) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDraw",
+                          "80x%d paint=%p alpha=%d color=%08x maxA=%d",
+                          h, (void*)paint, pp.alpha, PaintColor(paint),
+                          buf != nullptr ? (static_cast<uint32_t>(buf[40 + 40 * w]) >> 24) : -1);
+    }
+  }
   cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, args[1].f, args[2].f, args[1].f + w,
-                      args[2].f + h, ShareGuestBitmapPixels(bo, buf, w, h));
+                      args[2].f + h, ShareGuestBitmapPixels(bo, buf, w, h),
+                      pp.blend_mode, pp.alpha, pp.color_filter, pp.filter_mode);
   return Value{};
 }
 
@@ -4263,10 +4351,13 @@ Value CanvasDrawBitmapMatrix(VMState& state, VObject* self, const Value* args, s
   auto shared_bits = ShareGuestBitmapPixels(bo, buf, w, h);
   float m[6];
   MatrixRead6(reinterpret_cast<VObject*>(args[1].ref), m);
+  VObject* paint = n >= 3 ? reinterpret_cast<VObject*>(args[2].ref) : nullptr;
+  BitmapPaintParams pp = ReadBitmapPaint(paint);
   int32_t save = cx->Save();
   cx->Concat(m);
   cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, 0, 0, static_cast<float>(w),
-                      static_cast<float>(h), shared_bits);
+                      static_cast<float>(h), shared_bits, pp.blend_mode,
+                      pp.alpha, pp.color_filter, pp.filter_mode);
   cx->RestoreToCount(save);
   return Value{};
 }
@@ -4315,8 +4406,11 @@ Value CanvasDrawBitmapRect(VMState& state, VObject* self, const Value* args, siz
     }
     for (int i = 0; i < 4; i++) dr[i] = static_cast<float>(dri[i]);
   }
+  VObject* paint = n >= 4 ? reinterpret_cast<VObject*>(args[3].ref) : nullptr;
+  BitmapPaintParams pp = ReadBitmapPaint(paint);
   cx->DrawBitmapBlock(buf, w, h, sr[0], sr[1], sr[2], sr[3], dr[0], dr[1], dr[2], dr[3],
-                      shared_bits);
+                      shared_bits, pp.blend_mode, pp.alpha, pp.color_filter,
+                      pp.filter_mode);
   return Value{};
 }
 

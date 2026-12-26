@@ -48,6 +48,10 @@ class GuestHeapAllocator {
   GuestAddressSpace &address_space_;
   mutable std::mutex mutex_;
   std::vector<uint64_t> free_heads_;
+  // 空闲链表 next 指针外置：guest native 代码对已释放块的使用后写入
+  // 不应破坏分配器元数据（对齐 scudo/ART 将 freelist 元数据与 payload
+  // 隔离的语义，避免一次 UAF 写就让下一次 malloc 读到垃圾地址崩溃）。
+  std::unordered_map<uint64_t, uint64_t> free_next_;
   std::vector<size_t> class_sizes_;
   struct Slab {
     uint64_t base;
