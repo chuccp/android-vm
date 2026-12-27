@@ -637,6 +637,10 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
   std::string dot = (n > 0 && args[0].ref != nullptr) ? Mutf8Arg(args[0]) : "";
   std::string desc = classpath::DotToDescriptor(dot);
   VObject *loader = nullptr;
+  bool initialize = true;  // Class.forName(String) 默认 initialize=true。
+  if (n > 1) {
+    initialize = args[1].i != 0;
+  }
   if (n > 2) {
     // Class.forName(name, initialize, loader)：显式 loader（可为 null = bootstrap）。
     loader = static_cast<VObject *>(args[2].ref);
@@ -661,6 +665,11 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
       std::fprintf(stderr, "nestvm: Class.forName not found: %s\n", msg.c_str());
       state.ThrowNew("Ljava/lang/ClassNotFoundException;", msg);
     }
+    *ok = false;
+    return Value{};
+  }
+  if (initialize && !state.linker->InitializeClass(k, &state)) {
+    // <clinit> 抛出的异常保持挂在 state 上，按 Class.forName 语义上抛。
     *ok = false;
     return Value{};
   }

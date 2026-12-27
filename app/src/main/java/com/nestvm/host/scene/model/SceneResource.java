@@ -15,6 +15,9 @@ public final class SceneResource {
     public byte[] bytes;
     public int bytesOffset;
     public int bytesLength;
+    // 句柄型负载：native 侧对 >= 256KB 的资源只下发 8 字节句柄，宿主按句柄回取
+    // 一次后缓存在 SceneResourcePayloads；0 表示负载内联在本资源里。
+    public long handle;
 
     public boolean hasBytes() {
         return bytes != null && bytesLength > 0;

@@ -24,6 +24,7 @@ android {
                 arguments += "-DNESTVM_VIEW_DIAG=" + nestvmFlag("nestvmViewDiag").toString().uppercase()
                 arguments += "-DNESTVM_CALL_DIAGNOSTICS=" + nestvmFlag("nestvmCallDiagnostics").toString().uppercase()
                 arguments += "-DNESTVM_ALLOW_HOST_ABI_GUEST=" + nestvmFlag("nestvmAllowHostAbiGuest").toString().uppercase()
+                arguments += "-DNESTVM_BIG_ALLOC_LOG=" + nestvmFlag("nestvmBigAllocLog").toString().uppercase()
             }
         }
     }

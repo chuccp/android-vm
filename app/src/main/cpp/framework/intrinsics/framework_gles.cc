@@ -1,4 +1,5 @@
 #include "framework/intrinsics/framework_gles.h"
+#include "framework/intrinsics/framework_api/misc.h"
 
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
@@ -503,7 +504,7 @@ Value EglSwapBuffers(VMState &state, VObject *, const Value *args, size_t n,
           pixels[static_cast<size_t>(y) * width + x] = argb;
         }
       }
-      state.guest.view.layout_requested = true;
+      RequestGuestLayout(state);
     }
   }
   return result;

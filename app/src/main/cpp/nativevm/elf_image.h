@@ -12,6 +12,7 @@
 
 #include "nativevm/vm_address_space.h"
 #include "nativevm/native_types.h"
+#include "core/vm_types.h"
 
 namespace nestvm::nativevm {
 
@@ -28,8 +29,13 @@ struct TransparentStringHash {
   size_t operator()(const char* value) const noexcept {
     return std::hash<std::string_view>{}(value);
   }
+  size_t operator()(const nestvm::runtime::VmString& value) const noexcept {
+    return std::hash<std::string_view>{}(value.view());
+  }
 };
-using GuestSymbolMap = std::unordered_map<std::string, GuestSymbol,
+// 符号名改为 16B 的 VmString（进程级去重池，dex/ELF 符号共用），
+// 相比 std::string 键去掉 16B/节点的键体与每条独立堆字符串。
+using GuestSymbolMap = std::unordered_map<nestvm::runtime::VmString, GuestSymbol,
                                          TransparentStringHash,
                                          std::equal_to<>>;
 
@@ -81,7 +87,11 @@ class ElfImage {
       std::string* error,
       const std::set<std::string>& external_ifunc_symbols = {},
       TlsOffsetAllocator tls_offset_allocator = {},
-      bool allow_unresolved_symbols = false);
+      bool allow_unresolved_symbols = false,
+      // 可选：宿主侧真实 ELF 文件路径。命中且字节数一致时，PT_LOAD 的文件
+      // 部分直接用 MAP_PRIVATE 文件映射承接（按需缺页 + 写时 COW），不再把
+      // 整库（含从未执行的代码页）提前拷进匿名脏页。
+      const std::string* host_image_path = nullptr);
 
   static std::unique_ptr<ElfImage> LoadWithResolver(
       GuestAddressSpace& address_space,
@@ -91,7 +101,8 @@ class ElfImage {
       uint32_t generation,
       std::string* error,
       TlsOffsetAllocator tls_offset_allocator = {},
-      bool allow_unresolved_symbols = false);
+      bool allow_unresolved_symbols = false,
+      const std::string* host_image_path = nullptr);
 
   bool ResolvePendingRelocations(
       GuestAddressSpace& address_space,

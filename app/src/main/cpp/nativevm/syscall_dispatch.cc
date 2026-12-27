@@ -17,6 +17,42 @@ namespace nestvm::jni { uint32_t NativeCurrentGuestMethodFlags(); }
 namespace nestvm::nativevm {
 using namespace syscall_internal;
 
+namespace {
+// 可取消睡眠：以 <=100ms 片轮询线程取消唤醒 fd，会话停止时立即返回 EINTR。
+// 之前 nanosleep/clock_nanosleep 直接 sleep_for/sleep_until，残留 native 线程
+// 会永远卡在睡眠里，RunGuestMain 收尾等不到线程退出 → 整份 RuntimeContext 泄漏。
+int GuestSleepInterruptible(GuestThread* thread,
+                            std::chrono::steady_clock::time_point deadline) {
+  const int wake_fd =
+      thread != nullptr ? thread->cancellation_wake_fd() : -1;
+  for (;;) {
+    if (thread != nullptr && thread->should_cancel_at_point()) return EINTR;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    const long long left_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    int timeout_ms = left_ms > 100 ? 100 : static_cast<int>(left_ms);
+    if (timeout_ms < 1) timeout_ms = 1;
+    if (wake_fd >= 0) {
+      pollfd pfd{wake_fd, POLLIN, 0};
+      const int r = ::poll(&pfd, 1, timeout_ms);
+      if (r > 0) {
+        char buf[64];
+        while (::read(wake_fd, buf, sizeof(buf)) > 0) {
+        }
+        continue;
+      }
+      if (r < 0 && errno != EINTR) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+      }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    }
+  }
+}
+}  // namespace
+
 GuestSyscallDispatcher::GuestSyscallDispatcher(GuestAddressSpace &address_space,
                                                GuestThreadManager &threads,
                                                uint32_t guest_page_size)
@@ -224,8 +260,25 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     if (arguments[1] != 0 && !address_space_.IsWritable(arguments[1], 16)) {
       return GuestSyscallResult::Error(EFAULT);
     }
-    std::this_thread::sleep_for(std::chrono::seconds(seconds) +
-                                std::chrono::nanoseconds(nanoseconds));
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::seconds(static_cast<int64_t>(seconds)) +
+        std::chrono::nanoseconds(static_cast<int64_t>(nanoseconds));
+    if (GuestSleepInterruptible(thread, deadline) != 0) {
+      // 会话停止/取消：按 Linux 语义写剩余时间并返回 EINTR，让残留 native
+      // 线程回到解释器安全点后自行退出（否则 RunGuestMain 收尾永久阻塞）。
+      if (arguments[1] != 0) {
+        auto rem = deadline - std::chrono::steady_clock::now();
+        if (rem < std::chrono::steady_clock::duration::zero()) rem = {};
+        const auto rem_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
+        address_space_.WriteU64(arguments[1],
+                                static_cast<uint64_t>(rem_ns / 1000000000LL));
+        address_space_.WriteU64(arguments[1] + 8,
+                                static_cast<uint64_t>(rem_ns % 1000000000LL));
+      }
+      return GuestSyscallResult::Error(EINTR);
+    }
     if (arguments[1] != 0) {
       address_space_.WriteU64(arguments[1], 0);
       address_space_.WriteU64(arguments[1] + 8, 0);
@@ -458,7 +511,7 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
   case kClockNanosleep:
     return ClockNanosleep(static_cast<int>(arguments[0]),
                           static_cast<int>(arguments[1]), arguments[2],
-                          arguments[3]);
+                          arguments[3], thread);
   case kSchedSetAffinity:
     return SchedSetAffinity(arguments[0], arguments[1], arguments[2]);
   case kSchedGetAffinity:
@@ -759,7 +812,8 @@ GuestSyscallResult GuestSyscallDispatcher::ClockGetres(int clock_id,
 }
 
 GuestSyscallResult GuestSyscallDispatcher::ClockNanosleep(
-    int clock_id, int flags, uint64_t request, uint64_t remain) {
+    int clock_id, int flags, uint64_t request, uint64_t remain,
+    GuestThread *thread) {
   if (clock_id != 0 && clock_id != 1 && clock_id != 4) {
     return GuestSyscallResult::Error(EINVAL);
   }
@@ -778,25 +832,35 @@ GuestSyscallResult GuestSyscallDispatcher::ClockNanosleep(
   const auto duration = std::chrono::seconds(static_cast<int64_t>(seconds)) +
                         std::chrono::nanoseconds(
                             static_cast<int64_t>(nanoseconds));
+  auto deadline = std::chrono::steady_clock::now();
   if ((flags & 1) != 0) {
-    if (clock_id == 0) {
-      const auto deadline =
-          std::chrono::system_clock::time_point(
-              std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                  duration));
-      if (deadline > std::chrono::system_clock::now()) {
-        std::this_thread::sleep_until(deadline);
-      }
-    } else {
-      const auto deadline = std::chrono::steady_clock::time_point(
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-              duration));
-      if (deadline > std::chrono::steady_clock::now()) {
-        std::this_thread::sleep_until(deadline);
-      }
+    // 绝对时间：换算成距当前时刻的相对量，再做可取消等待（不再直接睡死）。
+    struct timespec now_ts {};
+    if (::clock_gettime(clock_id, &now_ts) != 0) {
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    const int64_t req_ns = static_cast<int64_t>(seconds) * 1000000000LL +
+                           static_cast<int64_t>(nanoseconds);
+    const int64_t now_ns =
+        static_cast<int64_t>(now_ts.tv_sec) * 1000000000LL + now_ts.tv_nsec;
+    if (req_ns > now_ns) {
+      deadline += std::chrono::nanoseconds(req_ns - now_ns);
     }
   } else {
-    std::this_thread::sleep_for(duration);
+    deadline += duration;
+  }
+  if (GuestSleepInterruptible(thread, deadline) != 0) {
+    if (remain != 0) {
+      auto rem = deadline - std::chrono::steady_clock::now();
+      if (rem < std::chrono::steady_clock::duration::zero()) rem = {};
+      const auto rem_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
+      address_space_.WriteU64(remain,
+                              static_cast<uint64_t>(rem_ns / 1000000000LL));
+      address_space_.WriteU64(remain + 8,
+                              static_cast<uint64_t>(rem_ns % 1000000000LL));
+    }
+    return GuestSyscallResult::Error(EINTR);
   }
   if (remain != 0) {
     address_space_.WriteU64(remain, 0);

@@ -143,6 +143,7 @@ public final class NativeBridge {
 
     public static native void nativeRequestAppProcessSnapshot(int processId);
 
+
     public static native void nativeSetAppProcessWindowSize(
             int processId, int width, int height);
 
@@ -162,6 +163,12 @@ public final class NativeBridge {
      */
     public static native byte[] nativeGetStartingWindow();
 
+    /**
+     * 宿主 vsync 帧边界信号：frameTimeNanos 取 Choreographer 帧时间。Guest 帧
+     * 循环把它当作帧边界（每边界至多出一帧），从而与显示刷新相位锁定。
+     */
+    public static native void nativeBeginFrame(int processId, long frameTimeNanos);
+
     /** 请求结束当前会话。 */
     public static native void nativeSessionStop();
 
@@ -179,6 +186,18 @@ public final class NativeBridge {
      * SceneCodec/SceneStore/SceneView 消费。
      */
     public static native byte[] nativeGetViewSnapshot();
+
+    /** 把宿主 native allocator 空闲页归还内核（后台线程调用，不能放在 guest 挂起路径）。 */
+    public static native void nativePurgeHostAllocator();
+
+    /**
+     * 按句柄取整屏像素型 Drawable 规格（[kind=5][w][h][pixels]）。宿主只在首次
+     * 见到 [kind=6][id] 时取一次并缓存；句柄未命中（从未下发/已淘汰）返回 null。
+     */
+    public static native byte[] nativeGetDrawableSpec(long id);
+
+    /** 按句柄回取场景资源负载（整屏像素型资源不再每帧内嵌）。句柄已淘汰返回 null。 */
+    public static native byte[] nativeGetSceneResourcePayload(long handle);
 
     /**
      * UI 桥接：按快照 handle.object_id 的点击回灌（推荐路径）。object_id 是

@@ -34,7 +34,7 @@ int main() {
         params += m.param_types[i];
       }
       // 第三段标记：N = intrinsic/native 实现（VM 缝），C = dex 代码实现
-      const char* impl = m.native_fn != nullptr || m.jni_native_fn != nullptr ? "N" : "C";
+      const char* impl = m.NativeFn() != nullptr || m.JniNativeFn() != nullptr ? "N" : "C";
       std::printf("  %s %s %s(%s)%s\n", m.IsStatic() ? "S" : "I", impl, m.name.c_str(),
                   params.c_str(), m.return_type.c_str());
     };

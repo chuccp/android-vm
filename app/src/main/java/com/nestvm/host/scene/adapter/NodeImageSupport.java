@@ -34,8 +34,14 @@ final class NodeImageSupport {
         }
         if (node.imageResourceId != 0) {
             SceneResource resource = env.resource(node.imageResourceId);
-            Bitmap bitmap = SceneBitmapCodec.decode(resource);
-            if (bitmap != null) return bitmap;
+            if (com.nestvm.host.scene.codec.SceneResourcePayloads.ensure(resource)) {
+                try {
+                    Bitmap bitmap = SceneBitmapCodec.decode(resource);
+                    if (bitmap != null) return bitmap;
+                } finally {
+                    com.nestvm.host.scene.codec.SceneResourcePayloads.releaseTransient(resource);
+                }
+            }
         }
         return null;
     }

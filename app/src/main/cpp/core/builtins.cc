@@ -127,7 +127,6 @@ void AddMethodSkeleton(VClass* klass, const char* name, std::vector<std::string>
   for (const auto& p : m.param_types) {
     shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
   }
-  m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
   klass->direct_methods.push_back(std::move(m));
@@ -137,7 +136,7 @@ void AddMethodSkeleton(VClass* klass, const char* name, std::vector<std::string>
 void AddIntrinsicMethod(VClass* klass, const char* name, std::vector<std::string> param_types,
                         const char* return_type, uint32_t access, IntrinsicFn fn) {
   AddMethodSkeleton(klass, name, std::move(param_types), return_type, access);
-  klass->direct_methods.back().native_fn = ToIntrinsicSlot(fn);
+  klass->direct_methods.back().SetNativeFn(ToIntrinsicSlot(fn));
 }
 
 // ---- intrinsic 参数辅助 ----
@@ -697,6 +696,8 @@ void BindWellKnownNatives(VClass* klass) {
        BitmapNativeGetPixelValue},
       {"Landroid/graphics/Bitmap;", "nativeSetPixelValue", {"I", "I"}, "V",
        BitmapNativeSetPixelValue},
+      {"Landroid/graphics/Bitmap;", "nativeCompress", {"I", "I"}, "[B",
+       BitmapNativeCompressToBytes},
       {"Landroid/graphics/Bitmap;", "nativeReadPixels",
        {"[I", "I", "I", "I", "I", "I", "I"}, "V", BitmapNativeReadPixels},
       {"Landroid/graphics/Bitmap;", "nativeWritePixels",
@@ -1108,12 +1109,12 @@ void BindWellKnownNatives(VClass* klass) {
        VmUnpark}
   };
   auto bind = [&](VMethod& m) {
-    if (m.code != nullptr || m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
+    if (m.code != nullptr || m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
     if ((m.access_flags & 0x100) == 0) return;  // 仅 native 方法
     for (const Known& k : kKnown) {
       if (klass->descriptor != k.cls || m.name != k.name || m.return_type != k.ret) continue;
       if (m.param_types != k.params) continue;
-      m.native_fn = ToIntrinsicSlot(k.fn);
+      m.SetNativeFn(ToIntrinsicSlot(k.fn));
       return;
     }
   };
@@ -1135,7 +1136,7 @@ void BindWellKnownNatives(VClass* klass) {
   // ③ LazyClassPathLookupIterator.parse：资源读取 IO 接缝（URL→session zip 抽取）。
   // ④ URL.toExternalForm：handler 查找面后置（MakeURL 字段约定还原）。
   auto override_bind = [&](VMethod& m) {
-    if (m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
+    if (m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
     const std::string& d = klass->descriptor;
     IntrinsicFn fn = nullptr;
     if (d == "Ljava/net/URL;") {
@@ -1223,7 +1224,7 @@ void BindWellKnownNatives(VClass* klass) {
         fn = AtomicArrCompareAndExchange;
       }
     }
-    if (fn != nullptr) m.native_fn = ToIntrinsicSlot(fn);
+    if (fn != nullptr) m.SetNativeFn(ToIntrinsicSlot(fn));
   };
   for (VMethod& m : klass->direct_methods) override_bind(m);
   for (VMethod& m : klass->virtual_methods) override_bind(m);

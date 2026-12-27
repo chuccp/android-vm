@@ -209,6 +209,9 @@ class GuestThread {
   GuestThreadResult result_;
 };
 
+// 当前 OS 线程绑定的 GuestThread（无线程挂接时为 nullptr）。
+GuestThread* CurrentGuestThread();
+
 class GuestThreadManager {
  public:
   using ExitCallback =
@@ -385,6 +388,10 @@ class GuestThreadManager {
   void SetBoundaryCheck(A64Cpu::BoundaryCheck check, void* ctx = nullptr);
   void SetFaultHandler(A64Cpu::FaultHandler handler);
   void StopAll() { Shutdown(); }
+  // 仅取消本管理器的全部 guest 线程（单会话收卷/停止），不影响同进程内
+  // 其它 AppProcess 会话的线程。置每线程持久取消标志并唤醒所有阻塞原语，
+  // 不依赖 CurrentVMState()/TLS，因此纯 native carrier 线程也能观察到取消。
+  void RequestSessionCancel();
   void NotifyCancellationAll();
   void ResetMutexesAfterForkChild();
   void DumpRunningThreadsPcDiag();

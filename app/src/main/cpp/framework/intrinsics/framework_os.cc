@@ -2057,6 +2057,7 @@ Value ProcessKillProcess(VMState& state, VObject* self, const Value* args, size_
                              : static_cast<int32_t>(::getpid());
   if (pid != my_pid) return r;  // 单进程 VM：无权限/不存在的外部 pid 忽略
   const bool pending_launch = nestvm::runtime::HasPendingActivityLaunch();
+  nestvm::runtime::LogGuestExitStack(&state, "Process.killProcess", pid, pending_launch);
   nestvm::runtime::NotifyGuestProcessExit(&state, pending_launch);
   nestvm::runtime::RequestGuestSessionStopForState(&state);
   return r;

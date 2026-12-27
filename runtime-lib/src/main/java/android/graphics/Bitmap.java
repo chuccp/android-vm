@@ -46,13 +46,6 @@ public final class Bitmap {
         this.mHeight = Math.max(0, height);
         this.mConfig = config != null ? config : Config.ARGB_8888;
         this.mPixelCount = this.mWidth * this.mHeight;
-        if (this.mWidth == 80 && (this.mHeight == 132 || this.mHeight == 134)) {
-            try {
-                android.util.Log.i("NestVmBmpCreate", this.mWidth + "x" + this.mHeight
-                        + "\n" + android.util.Log.getStackTraceString(new Throwable()));
-            } catch (Throwable ignored) {
-            }
-        }
         nativeAllocPixels(this.mPixelCount);
     }
 
@@ -227,8 +220,19 @@ public final class Bitmap {
 
     public boolean compress(CompressFormat format, int quality, OutputStream stream) {
         checkRecycled();
-        // 编码缝后置：语义骨架不产码流。
-        return false;
+        if (format == null) throw new NullPointerException("format == null");
+        if (stream == null) throw new NullPointerException("stream == null");
+        if (quality < 0 || quality > 100) {
+            throw new IllegalArgumentException("quality must be 0..100");
+        }
+        byte[] encoded = nativeCompress(format.ordinal(), quality);
+        if (encoded == null) return false;
+        try {
+            stream.write(encoded);
+        } catch (java.io.IOException e) {
+            return false;
+        }
+        return true;
     }
 
     public Bitmap extractAlpha() {
@@ -357,6 +361,7 @@ public final class Bitmap {
     }
 
     // ---- native 像素存储缝（core/bitmap_pixels + builtins Bitmap 绑定）----
+    private native byte[] nativeCompress(int format, int quality);
     private native void nativeAllocPixels(int count);
     private native void nativeAdopt(long pixels, int count);
     private native void nativeReleasePixels();

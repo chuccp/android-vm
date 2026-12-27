@@ -20,6 +20,10 @@ import java.util.List;
  * node when the whole layer contains no interactive target.</p>
  */
 public final class SceneHitTester {
+    /** 命中测试调试日志开关：setprop log.tag.NestVmImeDbg DEBUG 打开，默认关闭。 */
+    private static final boolean IME_DBG =
+            android.util.Log.isLoggable("NestVmImeDbg", android.util.Log.DEBUG);
+
     private final SceneStore store;
     private final SceneGeometry geometry;
 
@@ -63,7 +67,7 @@ public final class SceneHitTester {
         final int width = Math.max(0, node.bounds[2] - node.bounds[0]);
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         boolean inBounds = !(point[0] < 0 || point[1] < 0 || point[0] >= width || point[1] >= height);
-        if (node.className != null && node.className.contains("Edit")) {
+        if (IME_DBG && node.className != null && node.className.contains("Edit")) {
             android.util.Log.i("NestVmImeDbg", "hitT node=" + node.objectId
                     + " cls=" + node.className + " flags=" + node.flags
                     + " role=" + node.semanticRole + " rp=" + node.renderPath

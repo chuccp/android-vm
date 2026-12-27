@@ -30,13 +30,28 @@ public final class Locale implements java.io.Serializable {
     private static volatile Locale cachedHostLocale;
 
     private final String language;
+    private final String script;
     private final String country;
     private final String variant;
+    /** BCP47 扩展串（如 "u-ca-chinese"）；无扩展为空串。 */
+    private final String extensions;
 
     public Locale(String language, String country, String variant) {
+        this(language, "", country, variant, "");
+    }
+
+    /** AOSP 同形：带 script 的四参构造（API 21+）。 */
+    public Locale(String language, String script, String country, String variant) {
+        this(language, script, country, variant, "");
+    }
+
+    private Locale(String language, String script, String country, String variant,
+                   String extensions) {
         this.language = normalizeLanguage(language);
+        this.script = normalizeScript(script);
         this.country = normalizeCountry(country);
         this.variant = variant == null ? "" : variant;
+        this.extensions = extensions == null ? "" : extensions;
     }
 
     public Locale(String language, String country) {
@@ -132,12 +147,17 @@ public final class Locale implements java.io.Serializable {
             if (language == null || language.isEmpty()) return null;
             String country = android.content.VmContext.localeCountry();
             if (country == null) country = "";
+            String script = android.content.VmContext.localeScript();
+            if (script == null) script = "";
             Locale cached = cachedHostLocale;
             if (cached != null && cached.language.equals(language)
-                    && cached.country.equals(country)) {
+                    && cached.country.equals(country) && cached.script.equals(script)) {
                 return cached;
             }
-            cached = new Locale(language, country);
+            // 直装设备的系统 locale 是 ICU 解析后的标签（zh-CN -> zh-Hans-CN），
+            // 宿主没带 script 时按 likely subtags 补全，否则繁简等流程会与直装分叉。
+            if (script.isEmpty()) script = likelyScript(language, country);
+            cached = new Locale(language, script, country, "");
             cachedHostLocale = cached;
             return cached;
         } catch (Throwable ignored) {
@@ -145,36 +165,149 @@ public final class Locale implements java.io.Serializable {
         }
     }
 
+    /**
+     * ICU likely subtags 子集：只在系统 locale 需要 script 才能消歧的语言上补全，
+     * 其余语言保持无 script（与直装 persist.sys.locale 的形态一致）。
+     */
+    private static String likelyScript(String language, String country) {
+        if (language.equals("zh")) {
+            return (country.equals("TW") || country.equals("HK") || country.equals("MO"))
+                    ? "Hant" : "Hans";
+        }
+        if (language.equals("sr") || language.equals("bs") || language.equals("mn")
+                || language.equals("kk") || language.equals("tg")) return "Cyrl";
+        if (language.equals("az") || language.equals("uz") || language.equals("ms")) return "Latn";
+        if (language.equals("pa")) return country.equals("PK") ? "Arab" : "Guru";
+        if (language.equals("sd")) return country.equals("PK") ? "Arab" : "Deva";
+        if (language.equals("ku") || language.equals("ug")) return "Arab";
+        if (language.equals("yi")) return "Hebr";
+        return "";
+    }
+
     public static void setDefault(Locale locale) {
         if (locale == null) throw new NullPointerException("locale");
         defaultLocale = locale;
         defaultOverridden = true;
+        // 应用级语言选择：通知 VM 资源查找（部分 Resources 的 Configuration 仍是
+        // 设备 locale 时按应用语言匹配 config，避免高德工具箱等界面漏成英文）。
+        try {
+            android.content.VmContext.setAppLocale(
+                    locale.getLanguage(), locale.getScript(), locale.getCountry());
+        } catch (Throwable ignored) {
+        }
     }
 
+    /**
+     * BCP47 语言标签解析（AOSP 口径）：language[-extlang][-script][-region]
+     * [-variant]*[-extension]*[-x-privateuse]；整串不合法时返回 ROOT。
+     * 旧实现把 4 字母 script 当成 variant 丢弃，zh-Hans/zh-Hant 因此全部退化成
+     * 仅有语言+地区，繁简判断与直装分叉。
+     */
     public static Locale forLanguageTag(String tag) {
         if (tag == null) throw new NullPointerException("languageTag");
-        String normalized = tag.replace('_', '-');
-        String[] parts = normalized.split("-", -1);
-        String language = parts.length > 0 ? parts[0] : "";
+        String trimmed = tag.trim();
+        if (trimmed.isEmpty()) return ROOT;
+        String[] parts = trimmed.split("-", -1);
+        int index = 0;
+        String language = "";
+        String script = "";
         String country = "";
-        String variant = "";
-        if (parts.length > 1) {
-            if (parts[1].length() == 2 ||
-                    parts[1].length() == 3) {
-                country = parts[1];
-            } else {
-                variant = parts[1];
+        StringBuilder variants = new StringBuilder();
+        StringBuilder extensions = new StringBuilder();
+
+        if (index < parts.length && isAlpha(parts[index])
+                && parts[index].length() >= 2 && parts[index].length() <= 8) {
+            language = parts[index].toLowerCase(ROOT);
+            index++;
+            // extlang：最多 3 个 3 字母子标签，AOSP 不并入 Locale。
+            int extlang = 0;
+            while (index < parts.length && extlang < 3 && parts[index].length() == 3
+                    && isAlpha(parts[index])) {
+                index++;
+                extlang++;
             }
+        } else {
+            return ROOT;
         }
-        if (parts.length > 2) {
-            StringBuilder remaining = new StringBuilder();
-            for (int index = 2; index < parts.length; index++) {
-                if (remaining.length() > 0) remaining.append('_');
-                remaining.append(parts[index]);
+
+        if (index < parts.length && parts[index].length() == 4 && isAlpha(parts[index])) {
+            script = titleCase(parts[index]);
+            index++;
+        }
+        if (index < parts.length
+                && ((parts[index].length() == 2 && isAlpha(parts[index]))
+                    || (parts[index].length() == 3 && isDigit(parts[index])))) {
+            country = parts[index].toUpperCase(ROOT);
+            index++;
+        }
+        while (index < parts.length && isVariantSubtag(parts[index])) {
+            if (variants.length() > 0) variants.append('_');
+            variants.append(parts[index]);
+            index++;
+        }
+        while (index < parts.length) {
+            String singleton = parts[index];
+            if (singleton.length() != 1 || !isAlnum(singleton)) return ROOT;
+            char key = Character.toLowerCase(singleton.charAt(0));
+            StringBuilder extension = new StringBuilder().append(key);
+            index++;
+            while (index < parts.length && parts[index].length() >= 2
+                    && parts[index].length() <= 8 && isAlnum(parts[index])) {
+                extension.append('-').append(parts[index].toLowerCase(ROOT));
+                index++;
             }
-            variant = remaining.toString();
+            if (extension.length() == 1) return ROOT;
+            if (extensions.length() > 0) extensions.append('-');
+            extensions.append(extension);
+            if (key == 'x' && index < parts.length) return ROOT;
         }
-        return new Locale(language, country, variant);
+        if (language.equals("und")) language = "";
+        return new Locale(language, script, country, variants.toString(),
+                extensions.toString());
+    }
+
+    private static boolean isAlpha(String value) {
+        if (value.isEmpty()) return false;
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            boolean alpha = (character >= 'a' && character <= 'z')
+                    || (character >= 'A' && character <= 'Z');
+            if (!alpha) return false;
+        }
+        return true;
+    }
+
+    private static boolean isDigit(String value) {
+        if (value.isEmpty()) return false;
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character < '0' || character > '9') return false;
+        }
+        return true;
+    }
+
+    private static boolean isAlnum(String value) {
+        if (value.isEmpty()) return false;
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            boolean alnum = (character >= 'a' && character <= 'z')
+                    || (character >= 'A' && character <= 'Z')
+                    || (character >= '0' && character <= '9');
+            if (!alnum) return false;
+        }
+        return true;
+    }
+
+    private static boolean isVariantSubtag(String value) {
+        if (!isAlnum(value)) return false;
+        if (value.length() >= 5 && value.length() <= 8) return true;
+        return value.length() == 4 && value.charAt(0) >= '0' && value.charAt(0) <= '9';
+    }
+
+    private static String titleCase(String value) {
+        if (value.isEmpty()) return value;
+        return Character.toUpperCase(value.charAt(0))
+                + value.substring(1).toLowerCase(ROOT);
     }
 
     private static final String[][] ISO3_LANG = {
@@ -241,8 +374,17 @@ public final class Locale implements java.io.Serializable {
     }
 
     public String toLanguageTag() {
-        if (language.isEmpty()) return "und";
-        return country.isEmpty() ? language : language + "-" + country;
+        StringBuilder buffer = new StringBuilder(language.isEmpty() ? "und" : language);
+        if (!script.isEmpty()) buffer.append('-').append(script);
+        if (!country.isEmpty()) buffer.append('-').append(country);
+        if (!variant.isEmpty()) {
+            String[] parts = variant.split("_", -1);
+            for (int index = 0; index < parts.length; index++) {
+                if (!parts[index].isEmpty()) buffer.append('-').append(parts[index]);
+            }
+        }
+        if (!extensions.isEmpty()) buffer.append('-').append(extensions);
+        return buffer.toString();
     }
 
     public String getDisplayName() {
@@ -259,9 +401,18 @@ public final class Locale implements java.io.Serializable {
 
     @Override
     public String toString() {
+        boolean hasVariant = !variant.isEmpty();
         StringBuilder result = new StringBuilder(language);
+        if (!script.isEmpty()) result.append('_').append(script);
         if (!country.isEmpty()) result.append('_').append(country);
-        if (!variant.isEmpty()) result.append('_').append(variant);
+        if (hasVariant || !extensions.isEmpty()) {
+            result.append('_');
+            if (hasVariant) result.append(variant);
+            if (!extensions.isEmpty()) {
+                if (hasVariant) result.append('_');
+                result.append(extensions);
+            }
+        }
         return result.length() == 0 ? "" : result.toString();
     }
 
@@ -271,13 +422,16 @@ public final class Locale implements java.io.Serializable {
         if (!(other instanceof Locale)) return false;
         Locale locale = (Locale) other;
         return language.equals(locale.language) &&
+            script.equals(locale.script) &&
             country.equals(locale.country) &&
-            variant.equals(locale.variant);
+            variant.equals(locale.variant) &&
+            extensions.equals(locale.extensions);
     }
 
     @Override
     public int hashCode() {
-        return javaHash(language) ^ javaHash(country) ^ javaHash(variant);
+        return javaHash(language) ^ javaHash(script) ^ javaHash(country)
+                ^ javaHash(variant) ^ javaHash(extensions);
     }
 
     private static int javaHash(String value) {
@@ -294,6 +448,13 @@ public final class Locale implements java.io.Serializable {
 
     private static String normalizeCountry(String value) {
         return normalize(value, true);
+    }
+
+    private static String normalizeScript(String value) {
+        if (value == null) return "";
+        String trimmed = value.trim();
+        if (trimmed.length() == 4 && isAlpha(trimmed)) return titleCase(trimmed);
+        return trimmed;
     }
 
     private static String normalize(String value, boolean upper) {
@@ -325,19 +486,70 @@ public final class Locale implements java.io.Serializable {
     }
 
     public String getScript() {
-        return "";
+        return script;
     }
 
+    public boolean hasExtensions() {
+        return !extensions.isEmpty();
+    }
+
+    /** AOSP 同形：返回指定 singleton 扩展（不含 key 本身），没有则返回 null。 */
+    public String getExtension(char key) {
+        if (extensions.isEmpty()) return null;
+        String wanted = String.valueOf(Character.toLowerCase(key));
+        String[] parts = extensions.split("-", -1);
+        for (int index = 0; index < parts.length; index++) {
+            if (!parts[index].equals(wanted)) continue;
+            StringBuilder value = new StringBuilder();
+            for (int next = index + 1; next < parts.length && parts[next].length() > 1; next++) {
+                if (value.length() > 0) value.append('-');
+                value.append(parts[next]);
+            }
+            return value.length() == 0 ? null : value.toString();
+        }
+        return null;
+    }
+
+    public java.util.Set<String> getExtensionKeys() {
+        java.util.Set<String> keys = new java.util.LinkedHashSet<String>();
+        if (extensions.isEmpty()) return keys;
+        String[] parts = extensions.split("-", -1);
+        for (int index = 0; index < parts.length; index++) {
+            if (parts[index].length() == 1) keys.add(parts[index]);
+        }
+        return keys;
+    }
+
+    /** AOSP 同形：u 扩展里 key（2 字母）对应的 type；没有该 key 返回 null。 */
     public String getUnicodeLocaleType(String key) {
+        if (key == null || key.length() != 2 || extensions.isEmpty()) return null;
+        String wanted = key.toLowerCase(ROOT);
+        String[] parts = extensions.split("-", -1);
+        for (int index = 0; index < parts.length; index++) {
+            if (!parts[index].equals("u")) continue;
+            for (int scan = index + 1; scan < parts.length; scan++) {
+                if (parts[scan].length() == 1) return null;
+                if (parts[scan].length() != 2 || !parts[scan].equals(wanted)) continue;
+                StringBuilder type = new StringBuilder();
+                for (int next = scan + 1; next < parts.length; next++) {
+                    if (parts[next].length() < 3 || parts[next].length() > 8) break;
+                    if (type.length() > 0) type.append('-');
+                    type.append(parts[next]);
+                }
+                return type.length() == 0 ? "" : type.toString();
+            }
+            return null;
+        }
         return null;
     }
 
     public Locale stripExtensions() {
-        return this;
+        return extensions.isEmpty() ? this
+                : new Locale(language, script, country, variant, "");
     }
 
     public sun.util.locale.BaseLocale getBaseLocale() {
-        return sun.util.locale.BaseLocale.getInstance(language, "", country, variant);
+        return sun.util.locale.BaseLocale.getInstance(language, script, country, variant);
     }
 
     public static Locale getInstance(String language, String country, String variant) {
@@ -346,7 +558,15 @@ public final class Locale implements java.io.Serializable {
 
     public static Locale getInstance(String language, String script, String country,
                                      String variant, java.util.Set<String> extensions) {
-        return new Locale(language, country, variant);
+        StringBuilder joined = new StringBuilder();
+        if (extensions != null) {
+            for (String extension : extensions) {
+                if (extension == null || extension.isEmpty()) continue;
+                if (joined.length() > 0) joined.append('-');
+                joined.append(extension);
+            }
+        }
+        return new Locale(language, script, country, variant, joined.toString());
     }
 
 }

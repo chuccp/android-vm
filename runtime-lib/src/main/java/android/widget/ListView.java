@@ -30,6 +30,18 @@ public class ListView extends AbsListView {
 
     private android.widget.ListAdapter mAdapter;
     private Context mContext;
+    private final android.database.DataSetObserver mDataSetObserver =
+            new android.database.DataSetObserver() {
+                @Override
+                public void onChanged() {
+                    rebuildItemViews();
+                }
+
+                @Override
+                public void onInvalidated() {
+                    rebuildItemViews();
+                }
+            };
     private final List<android.view.View> mRows = new ArrayList<>();
     private final List<android.view.View> mDividers = new ArrayList<>();
     private final List<android.view.View> mHeaderViews = new ArrayList<>();
@@ -192,8 +204,20 @@ public class ListView extends AbsListView {
 
     /** AOSP 同形：数据适配器。 */
     public void setAdapter(android.widget.ListAdapter adapter) {
+        if (mAdapter != null) {
+            try {
+                mAdapter.unregisterDataSetObserver(mDataSetObserver);
+            } catch (RuntimeException ignored) {
+            }
+        }
         mAdapter = adapter;
         mContext = getContext();
+        if (mAdapter != null) {
+            try {
+                mAdapter.registerDataSetObserver(mDataSetObserver);
+            } catch (RuntimeException ignored) {
+            }
+        }
         rebuildItemViews();
     }
 

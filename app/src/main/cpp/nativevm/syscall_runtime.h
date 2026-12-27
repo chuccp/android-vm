@@ -350,7 +350,8 @@ private:
   GuestSyscallResult ClockGettime(int clock_id, uint64_t output);
   GuestSyscallResult ClockGetres(int clock_id, uint64_t output);
   GuestSyscallResult ClockNanosleep(int clock_id, int flags,
-                                    uint64_t request, uint64_t remain);
+                                    uint64_t request, uint64_t remain,
+                                    GuestThread *thread);
   GuestSyscallResult SchedSetAffinity(uint64_t pid, uint64_t size,
                                       uint64_t mask);
   GuestSyscallResult SchedGetAffinity(uint64_t pid, uint64_t size,

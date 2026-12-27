@@ -149,7 +149,7 @@ VClass* MakeListenerClass(ClassLinker* linker) {
   m.shorty = "VLL";
   m.access_flags = 0x1;
   m.code = nullptr;
-  m.native_fn = ToIntrinsicSlot(RecordOnChanged);
+  m.SetNativeFn(ToIntrinsicSlot(RecordOnChanged));
   k->direct_methods.push_back(std::move(m));
   k->klass = linker->FindClass("Ljava/lang/Class;");
   return k;

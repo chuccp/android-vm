@@ -42,7 +42,9 @@ bool ReadDexPathBytes(const std::string& path, std::vector<std::vector<uint8_t>>
     __android_log_print(ANDROID_LOG_INFO, "NestVmLoader", "open OK path=%s host=%s dex=%zu",
                         path.c_str(), host_path.c_str(), s->dex_blobs().size());
   }
-  for (const apk::DexBlob& blob : s->dex_blobs()) out->push_back(blob.bytes);
+  for (const apk::DexBlob& blob : s->dex_blobs()) {
+    out->emplace_back(blob.data(), blob.data() + blob.size());
+  }
   return !out->empty();
 }
 

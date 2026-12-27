@@ -1747,6 +1747,13 @@ int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
                                                     std::string* error) {
   VClass* klass = reinterpret_cast<VClass*>(
       DecodeJObject(Env(), reinterpret_cast<jobject>(cpu.ReadX(1))));
+  __android_log_print(ANDROID_LOG_INFO, "NestVmRegNative",
+                      "entry classarg=0x%llx klass=%p count=%d methods=0x%llx desc=%s",
+                      static_cast<unsigned long long>(cpu.ReadX(1)),
+                      static_cast<void*>(klass),
+                      static_cast<int>(cpu.ReadX(3)),
+                      static_cast<unsigned long long>(cpu.ReadX(2)),
+                      klass != nullptr ? klass->descriptor.c_str() : "?");
   if (klass == nullptr) {
     if (error != nullptr) *error = "nativevm: RegisterNatives null class";
     return JNI_ERR;
@@ -1777,20 +1784,37 @@ int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
       }
       return JNI_ERR;
     }
-    method->guest_native_pc = fn_address;
-    method->guest_native_generation = 1;
+    method->SetGuestNativePc(fn_address);
+    method->SetGuestNativeGeneration(1);
+    if (klass->descriptor.find("LocusModule") != std::string::npos ||
+        klass->descriptor.find("BadgeModule") != std::string::npos ||
+        name.find("nativeCreate") != std::string::npos) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmRegNative",
+                          "klass=%p desc=%s name=%s sig=%s method=%p fn=0x%llx",
+                          static_cast<void*>(klass), klass->descriptor.c_str(),
+                          name.c_str(), signature.c_str(),
+                          static_cast<void*>(method),
+                          static_cast<unsigned long long>(fn_address));
+    }
+  }
+  if (klass->descriptor.find("LocusModule") != std::string::npos ||
+      klass->descriptor.find("BadgeModule") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmRegNative",
+                        "done klass=%p desc=%s count=%d", static_cast<void*>(klass),
+                        klass->descriptor.c_str(), count);
   }
   return JNI_OK;
 }
 
 nativevm::NativeLoadResult GuestNativeJniRuntime::Load(
-    const std::vector<uint8_t>& elf, const std::string& guest_path) {
+    const std::vector<uint8_t>& elf, const std::string& guest_path,
+    const std::string* host_image_path) {
   nativevm::NativeLoadResult result;
   if (runtime_ == nullptr) {
     result.error = "nativevm: JNI runtime not initialized";
     return result;
   }
-  return runtime_->Load(elf, guest_path, true, false);
+  return runtime_->Load(elf, guest_path, true, false, false, host_image_path);
 }
 
 nativevm::NativeCallResult GuestNativeJniRuntime::CallJniOnLoad() {
@@ -1850,8 +1874,8 @@ bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
   }
   nativevm::GuestSymbol guest;
   if (runtime_->FindExport(symbol, &guest)) {
-    method->guest_native_pc = guest.address;
-    method->guest_native_generation = guest.module.value;
+    method->SetGuestNativePc(guest.address);
+    method->SetGuestNativeGeneration(guest.module.value);
     return true;
   }
   // JNI 规范：短名未命中时按参数签名查找长名（重载函数）。
@@ -1888,8 +1912,8 @@ bool GuestNativeJniRuntime::BindDirectSymbol(VMethod* method) {
     long_symbol += mangle_type(type);
   }
   if (!runtime_->FindExport(long_symbol, &guest)) return false;
-  method->guest_native_pc = guest.address;
-  method->guest_native_generation = guest.module.value;
+  method->SetGuestNativePc(guest.address);
+  method->SetGuestNativeGeneration(guest.module.value);
   return true;
 }
 
@@ -1898,7 +1922,7 @@ bool GuestNativeJniRuntime::BindDirectSymbols(VClass* klass) {
   bool bound = false;
   for (auto* list : {&klass->direct_methods, &klass->virtual_methods}) {
     for (VMethod& method : *list) {
-      if ((method.access_flags & 0x100u) != 0 && method.guest_native_pc == 0) {
+      if ((method.access_flags & 0x100u) != 0 && method.GuestNativePc() == 0) {
         bound = BindDirectSymbol(&method) || bound;
       }
     }
@@ -1913,7 +1937,7 @@ nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
 
 nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
     VMethod* method, const uint64_t* arguments, size_t count) {
-  if (runtime_ == nullptr || method == nullptr || method->guest_native_pc == 0) {
+  if (runtime_ == nullptr || method == nullptr || method->GuestNativePc() == 0) {
     nativevm::NativeCallResult result;
     result.error = "nativevm: native method has no guest binding";
     return result;
@@ -1961,7 +1985,7 @@ nativevm::NativeCallResult GuestNativeJniRuntime::CallNative(
     }
   }
   return runtime_->CallInternalAbi(
-      method->guest_native_pc, gp_regs, gp_count, fp_regs, fp_count,
+      method->GuestNativePc(), gp_regs, gp_count, fp_regs, fp_count,
       stack_slots.empty() ? nullptr : stack_slots.data(), stack_slots.size());
 }
 

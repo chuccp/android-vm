@@ -48,18 +48,17 @@ inline void AddSyntheticVirtualMethod(VClass* klass, const char* name,
                                const char* shorty, IntrinsicFn fn) {
   for (VMethod& m : klass->virtual_methods) {
     if (m.name == name && m.return_type == ret && m.param_types == params) {
-      if (m.native_fn == nullptr) m.native_fn = ToIntrinsicSlot(fn);
+      if (m.NativeFn() == nullptr) m.SetNativeFn(ToIntrinsicSlot(fn));
       return;
     }
   }
   VMethod m;
   m.declaring = klass;
   m.name = name;
-  m.shorty = shorty;
   m.param_types = params;
   m.return_type = ret;
   m.access_flags = 0x0001;  // public
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   klass->virtual_methods.push_back(std::move(m));
 }
 
@@ -67,9 +66,9 @@ inline void BindMethod(VClass* klass, const char* name, const std::vector<std::s
                 const char* ret, IntrinsicFn fn) {
   if (klass == nullptr) return;
   auto bind = [&](VMethod& m) {
-    if (m.native_fn != nullptr) return;
+    if (m.NativeFn() != nullptr) return;
     if (!MethodMatches(m, name, params, ret)) return;
-    m.native_fn = ToIntrinsicSlot(fn);
+    m.SetNativeFn(ToIntrinsicSlot(fn));
   };
   for (VMethod& m : klass->direct_methods) bind(m);
   for (VMethod& m : klass->virtual_methods) bind(m);

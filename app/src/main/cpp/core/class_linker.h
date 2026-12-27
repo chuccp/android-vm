@@ -42,21 +42,100 @@ class InternTable {
 
 // 每 DexFile 一个的解析缓存（DexCache 等价物；ART 按 ClassLoader 分 DexCache，
 // M2 简化为每 DexFile 一个，跨 loader 冲突检测后置）
-struct DexCache {
-  dex::DexFile* dex = nullptr;
-  std::vector<VClass*> types;
-  std::vector<VMethod*> methods;
-  std::vector<VField*> fields;
-  std::vector<VString*> strings;
+// 稀疏分页指针表：DexCache 的 type/method/field/string 槽位数是整个 dex 的
+// 声明总数（常达数十万到百万），但实际解析到的业务类/字段/字符串只占一小部分。
+// 旧实现一次性 dense resize 为 8B/槽（知乎 15 个 dex 常驻 ~19MB）。改为按 256
+// 槽（256B）分页按需分配：每页首次写入时才分配，顶层页表仅 8B/页，未触达页
+// 不占内存；读取热路径仅多一次页表指针加载。槽位只增不复用，使用 relaxed 读 /
+// release 写即可（对象初始化发生在发布前）。
+template <typename T>
+class DexCacheArray {
+ public:
+  DexCacheArray() = default;
+  ~DexCacheArray() { Clear(); }
+  DexCacheArray(const DexCacheArray&) = delete;
+  DexCacheArray& operator=(const DexCacheArray&) = delete;
+
+  void Init(uint32_t count) {
+    Clear();
+    size_ = count;
+    const uint32_t pages = (count + kPageSize - 1) >> kShift;
+    if (pages != 0) {
+      top_ = std::make_unique<std::atomic<Page*>[]>(pages);
+      for (uint32_t i = 0; i < pages; ++i) {
+        top_[i].store(nullptr, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  uint32_t size() const { return size_; }
+
+  __attribute__((always_inline)) inline T* Load(uint32_t idx) const {
+    if (idx >= size_) return nullptr;
+    Page* page = top_[idx >> kShift].load(std::memory_order_acquire);
+    if (page == nullptr) return nullptr;
+    return __atomic_load_n(&page->slots[idx & kMask], __ATOMIC_RELAXED);
+  }
+
+  __attribute__((always_inline)) inline void Store(uint32_t idx, T* value) {
+    if (idx >= size_ || value == nullptr) return;
+    Page* page = PageFor(idx >> kShift);
+    if (page == nullptr) return;
+    __atomic_store_n(&page->slots[idx & kMask], value, __ATOMIC_RELEASE);
+  }
+
+ private:
+  static constexpr uint32_t kShift = 3;  // 8 槽/页（64B）：DexCache 实际只解析
+                                         // 少数稀疏项，细页把页内空洞再压 ~4MB
+  static constexpr uint32_t kPageSize = 1u << kShift;
+  static constexpr uint32_t kMask = kPageSize - 1;
+  struct Page {
+    Page() : slots{} {}
+    T* slots[kPageSize];
+  };
+
+  Page* PageFor(uint32_t page_index) {
+    std::atomic<Page*>& slot = top_[page_index];
+    Page* page = slot.load(std::memory_order_acquire);
+    if (page != nullptr) return page;
+    Page* fresh = new Page();
+    Page* expected = nullptr;
+    if (slot.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+      return fresh;
+    }
+    delete fresh;
+    return expected;
+  }
+
+  void Clear() {
+    if (top_) {
+      const uint32_t pages = (size_ + kPageSize - 1) >> kShift;
+      for (uint32_t i = 0; i < pages; ++i) {
+        Page* page = top_[i].load(std::memory_order_relaxed);
+        if (page != nullptr) top_[i].store(nullptr, std::memory_order_relaxed);
+        delete page;
+      }
+      top_.reset();
+    }
+    size_ = 0;
+  }
+
+  uint32_t size_ = 0;
+  std::unique_ptr<std::atomic<Page*>[]> top_;
 };
 
-// 解析缓存槽的并发读写：多 guest 线程可同时 Resolve/解释执行，向量本身在
-// 缓存创建时一次性 resize 后不再变更，元素用 acquire/release 原子访问避免
-// 非原子指针读写竞争。重复解析只会产生同一/幂等结果，后写覆盖即可。
+struct DexCache {
+  dex::DexFile* dex = nullptr;
+  DexCacheArray<VClass> types;
+  DexCacheArray<VMethod> methods;
+  DexCacheArray<VField> fields;
+  DexCacheArray<VString> strings;
+};
+
+// 兼容旧调用点的槽位读写辅助（保留原子语义；新代码可直接用 DexCacheArray）。
 template <typename T>
 __attribute__((always_inline)) inline T* DexCacheLoad(T* const& slot) {
-  // 缓存槽只增不复用；ARM64 指针依赖加载保证解引用顺序，普通加载即可
-  // 避免每个字段/方法/字符串访问都执行 ldar 屏障。
   return __atomic_load_n(&slot, __ATOMIC_RELAXED);
 }
 template <typename T>

@@ -168,7 +168,7 @@ VMethod* AddCtorIntrinsic(VClass* k, nestvm::runtime::IntrinsicFn fn) {
   m.return_type = "V";
   m.shorty = "V";
   m.access_flags = kPub | kCtor;
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   k->direct_methods.push_back(m);
   return &k->direct_methods.back();
 }

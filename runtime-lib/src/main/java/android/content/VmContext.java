@@ -131,6 +131,20 @@ public final class VmContext {
     /** 虚拟环境当前语言（宿主设置经 hostbridge locale.* 下发；空串表示未提供）。 */
     public static native String localeLanguage();
     public static native String localeCountry();
+    /** 虚拟环境当前 script（宿主 locale.script；宿主未提供时为空串）。 */
+    public static native String localeScript();
+
+    /**
+     * 应用自选 locale（Locale.setDefault 记录）：资源解析时，若某 Resources 的
+     * Configuration 仍是设备 locale，则用应用 locale 参与 config 匹配（对齐直装）。
+     */
+    public static native void setAppLocale(String language, String script, String country);
+
+    /**
+     * 读取宿主真实系统属性（如 ro.opengles.version）。guest 侧 SystemProperties
+     * 是内存表，拿不到宿主设备能力，这里走宿主 __system_property_get。
+     */
+    public static native String getSystemProperty(String key, String def);
 
     /** 宿主音频/蓝牙等快照字段（HostServiceSnapshot 投影，键名如 audio.* / bluetooth.*）；缺省 null。 */
     public static native String hostSnapshotString(String key);

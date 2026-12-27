@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,15 @@ bool ApplyScenePatch(const render::SceneFrame& base,
 std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame frame);
 // 上一帧已提交的 Scene 模型（跨帧稳定资源身份用；无基线时返回空）。
 std::shared_ptr<const render::SceneFrame> CopyLastSceneModel();
+
+// 句柄型资源负载：WriteResource 对 >= 256KB 的负载首次整份下发，之后只下发 8 字节
+// 句柄；宿主按句柄回取一次并缓存。返回 nullptr 表示句柄已淘汰（宿主应请求全量帧）。
+std::shared_ptr<const std::vector<uint8_t>> GetSceneResourcePayloadByHandle(
+    uint64_t handle);
+
+// 空闲回收：连续 idle_ticks_to_drop 次检查都没有任何查询/下发就整体释放句柄表。
+// 返回本次真正释放的句柄表字节数（未触发时返回 0）。
+size_t TrimSceneResourceHandles(uint32_t idle_ticks_to_drop);
 
 void CacheSceneFrame(const render::SceneFrame& frame);
 std::vector<uint8_t> CopyLastSceneFrame();

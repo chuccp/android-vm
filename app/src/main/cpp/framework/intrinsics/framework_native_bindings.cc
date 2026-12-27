@@ -79,12 +79,12 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
        VmServiceSchedulerDispatch}
   };
   auto bind = [&](VMethod& m) {
-    if (m.code != nullptr || m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
+    if (m.code != nullptr || m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
     if ((m.access_flags & 0x100) == 0) return;  // 仅 native 方法
     for (const Known& k : kKnown) {
       if (klass->descriptor != k.cls || m.name != k.name || m.return_type != k.ret) continue;
       if (m.param_types != k.params) continue;
-      m.native_fn = ToIntrinsicSlot(k.fn);
+      m.SetNativeFn(ToIntrinsicSlot(k.fn));
       return;
     }
   };
@@ -93,7 +93,7 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
 
   if (klass->descriptor == "Landroid/view/Window;") {
     auto bind_window = [](VMethod& m) {
-      if (m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
+      if (m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
       IntrinsicFn fn = nullptr;
       if (m.name == "getDecorView" && m.return_type == "Landroid/view/View;") {
         fn = WindowGetDecorView;
@@ -115,7 +115,7 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
       } else if (m.name == "findViewById" && m.return_type == "Landroid/view/View;") {
         fn = WindowFindViewById;
       }
-      if (fn != nullptr) m.native_fn = ToIntrinsicSlot(fn);
+      if (fn != nullptr) m.SetNativeFn(ToIntrinsicSlot(fn));
     };
     for (VMethod& m : klass->direct_methods) bind_window(m);
     for (VMethod& m : klass->virtual_methods) bind_window(m);
@@ -123,7 +123,7 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
 
   if (klass->descriptor == "Landroid/media/MediaCodec;") {
     auto bind_codec = [](VMethod& m) {
-      if (m.native_fn != nullptr || m.jni_native_fn != nullptr) return;
+      if (m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
       IntrinsicFn fn = nullptr;
       const std::string& ret = m.return_type;
       const auto& p = m.param_types;
@@ -191,7 +191,7 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
       } else if (m.name == "getName" && ret == "Ljava/lang/String;" && p.empty()) {
         fn = MediaCodecGetName;
       }
-      if (fn != nullptr) m.native_fn = ToIntrinsicSlot(fn);
+      if (fn != nullptr) m.SetNativeFn(ToIntrinsicSlot(fn));
     };
     for (VMethod& m : klass->direct_methods) bind_codec(m);
     for (VMethod& m : klass->virtual_methods) bind_codec(m);
@@ -200,14 +200,14 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
   if (klass->descriptor == "Landroid/os/VmHostCodecEvent;") {
     for (VMethod& m : klass->virtual_methods) {
       if (m.name == "run" && m.return_type == "V" && m.param_types.empty() &&
-          m.native_fn == nullptr) {
-        m.native_fn = ToIntrinsicSlot(VmHostCodecEventRun);
+          m.NativeFn() == nullptr) {
+        m.SetNativeFn(ToIntrinsicSlot(VmHostCodecEventRun));
       }
     }
     for (VMethod& m : klass->direct_methods) {
       if (m.name == "run" && m.return_type == "V" && m.param_types.empty() &&
-          m.native_fn == nullptr) {
-        m.native_fn = ToIntrinsicSlot(VmHostCodecEventRun);
+          m.NativeFn() == nullptr) {
+        m.SetNativeFn(ToIntrinsicSlot(VmHostCodecEventRun));
       }
     }
   }

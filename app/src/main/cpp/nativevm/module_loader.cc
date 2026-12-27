@@ -438,7 +438,7 @@ bool NativeRuntime::UnloadGuestLibrary(uint64_t module_base,
   if (!address_space_.Unmap(module_base, mapped_size, error))
     return false;
   for (auto it = exports_.begin(); it != exports_.end();) {
-    if (it->second.module.value == generation) {
+    if (it->second != nullptr && it->second->module.value == generation) {
       it = exports_.erase(it);
     } else {
       ++it;
@@ -567,7 +567,8 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
                                      const std::string &guest_path,
                                      bool run_initializers,
                                      bool exported_initializers_only,
-                                     bool allow_unresolved_symbols) {
+                                     bool allow_unresolved_symbols,
+                                     const std::string *host_image_path) {
   std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   NativeLoadResult result;
   std::string error;
@@ -715,8 +716,8 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         }
         auto exported = exports_.find(name);
         if (exported != exports_.end()) {
-          *address = exported->second.address;
-          if (is_ifunc != nullptr) *is_ifunc = exported->second.is_ifunc;
+          *address = exported->second->address;
+          if (is_ifunc != nullptr) *is_ifunc = exported->second->is_ifunc;
           return true;
         }
         auto platform = external_symbols_.find(name);
@@ -751,7 +752,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
       [this](uint64_t size, uint64_t alignment) {
         return threads_->ReserveTlsOffset(size, alignment);
       },
-      allow_unresolved_symbols);
+      allow_unresolved_symbols, host_image_path);
   if (image == nullptr) {
     result.error = std::move(error);
     return result;
@@ -994,11 +995,12 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   }
   for (const auto &symbol : loaded->symbols()) {
     // 全局导出保持加载顺序先到先得；后加载模块不能反向覆盖已解析符号。
-    exports_.emplace(symbol.first, symbol.second);
+    exports_.emplace(symbol.first, &symbol.second);
   }
   auto cxa_throw = exports_.find("__cxa_throw");
-  if (cxa_throw != exports_.end() && cxa_throw->second.address != 0) {
-    SetDiagThrowPc(cxa_throw->second.address);
+  if (cxa_throw != exports_.end() && cxa_throw->second != nullptr &&
+      cxa_throw->second->address != 0) {
+    SetDiagThrowPc(cxa_throw->second->address);
   }
   next_module_generation_ =
       generation == std::numeric_limits<uint32_t>::max() ? 0 : generation + 1;
@@ -1115,7 +1117,7 @@ NativeLoadResult NativeRuntime::LoadWithDependencies(
 
   std::map<std::string, uint64_t, std::less<>> relocation_symbols = external_symbols_;
   for (const auto &entry : exports_) {
-    relocation_symbols[entry.first] = entry.second.address;
+    relocation_symbols[entry.first] = entry.second != nullptr ? entry.second->address : 0;
   }
   for (ElfImage *image : loaded_images) {
     std::string relocation_error;

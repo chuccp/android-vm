@@ -153,21 +153,13 @@ VField* FindFieldInInterfaceClosure(VClass* klass, const std::string& name,
 // "Ljava/lang/String;" 形态的参数列表由 proto 展开
 void FillProto(dex::DexFile* dex, uint32_t proto_idx, VMethod* m) {
   const dex::ProtoId& proto = dex->GetProto(proto_idx);
-  m->return_type = std::string(dex->GetTypeDescriptor(proto.return_type_idx));
+  m->return_type = VmString::FromStable(dex->GetTypeDescriptor(proto.return_type_idx));
   uint32_t n = dex->GetProtoParamCount(proto_idx);
   m->param_types.reserve(n);
   for (uint32_t i = 0; i < n; i++) {
-    m->param_types.emplace_back(
-        dex->GetTypeDescriptor(dex->GetProtoParamTypeIdx(proto_idx, i)));
+    m->param_types.emplace_back(VmString::FromStable(
+        dex->GetTypeDescriptor(dex->GetProtoParamTypeIdx(proto_idx, i))));
   }
-  // shorty：返回类型 + 各参数首字符
-  std::string shorty;
-  shorty.push_back(m->return_type[0] == 'L' || m->return_type[0] == '[' ? 'L'
-                                                                       : m->return_type[0]);
-  for (auto& p : m->param_types) {
-    shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
-  }
-  m->shorty = shorty;
 }
 
 uint32_t FieldSlotSize(const std::string& desc) {
@@ -250,10 +242,10 @@ DexCache* ClassLinker::GetOrCreateDexCache(dex::DexFile* dex) {
   if (raw == nullptr) {
     auto cache = std::make_unique<DexCache>();
     cache->dex = dex;
-    cache->types.resize(dex->NumTypeIds(), nullptr);
-    cache->methods.resize(dex->NumMethodIds(), nullptr);
-    cache->fields.resize(dex->NumFieldIds(), nullptr);
-    cache->strings.resize(dex->NumStringIds(), nullptr);
+    cache->types.Init(dex->NumTypeIds());
+    cache->methods.Init(dex->NumMethodIds());
+    cache->fields.Init(dex->NumFieldIds());
+    cache->strings.Init(dex->NumStringIds());
     raw = cache.get();
     runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
     auto it = dex_caches_.find(dex);
@@ -263,6 +255,7 @@ DexCache* ClassLinker::GetOrCreateDexCache(dex::DexFile* dex) {
       dex_caches_[dex] = std::move(cache);
     }
   }
+  dex->dex_cache = raw;
   tls = {this, dex, raw, epoch};
   return raw;
 }
@@ -904,13 +897,18 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     }
   }
 
-  // LoadClass：字段/方法元数据
+  // LoadClass：字段/方法元数据。按 class_data 精确大小预分配，避免
+  // vector 几何扩容导致的容量浪费与反复 malloc/realloc。
+  klass->static_fields.reserve(cdata.static_fields.size());
+  klass->instance_fields.reserve(cdata.instance_fields.size());
+  klass->direct_methods.reserve(cdata.direct_methods.size());
+  klass->virtual_methods.reserve(cdata.virtual_methods.size());
   for (const auto& f : cdata.static_fields) {
     const dex::FieldId& fid = dex->GetFieldId(f.field_idx);
     VField vf;
     vf.declaring = klass;
-    vf.name = dex->GetString(fid.name_idx);
-    vf.type_descriptor = dex->GetTypeDescriptor(fid.type_idx);
+    vf.name = VmString::FromStable(dex->GetString(fid.name_idx));
+    vf.type_descriptor = VmString::FromStable(dex->GetTypeDescriptor(fid.type_idx));
     vf.access_flags = f.access_flags;
     vf.dex_file = dex;
     vf.field_idx = f.field_idx;
@@ -933,16 +931,15 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     __android_log_print(ANDROID_LOG_INFO, "NestVmDefineCtx",
                         "DefineClassImpl Context static=%zu instance=%zu", cdata.static_fields.size(), cdata.instance_fields.size());
   }
-  DexCache* class_dex_cache = GetOrCreateDexCache(dex);
+  GetOrCreateDexCache(dex);
   auto load_method = [&](const dex::EncodedMethod& em, std::vector<VMethod>* out) {
     const dex::MethodId& mid = dex->GetMethodId(em.method_idx);
     VMethod vm;
     vm.declaring = klass;
-    vm.name = dex->GetString(mid.name_idx);
+    vm.name = VmString::FromStable(dex->GetString(mid.name_idx));
     FillProto(dex, mid.proto_idx, &vm);
     vm.access_flags = em.access_flags;
     vm.dex_file = dex;
-    vm.dex_cache = class_dex_cache;
     vm.method_idx = em.method_idx;
     if (em.code_off != 0) {
       vm.code = dex->GetCodeItem(em.code_off, &error);
@@ -1061,6 +1058,9 @@ bool ClassLinker::LinkClass(VClass* klass) {
   // vtable：复制父表，同签名覆盖，新方法追加（docs 03 章 11.3）
   klass->vtable.clear();
   if (klass->super_class != nullptr) klass->vtable = klass->super_class->vtable;
+  // 预分配最终容量（父表 + 本类虚方法数上限）：避免 push_back 几何扩容
+  // 留下 25%~50% 的容量浪费（Zhihu ~1000 个 vtable 合计多占 MB 级）。
+  klass->vtable.reserve(klass->vtable.size() + klass->virtual_methods.size());
   for (auto& m : klass->virtual_methods) {
     bool replaced = false;
     for (VMethod*& slot_m : klass->vtable) {
@@ -1079,7 +1079,7 @@ bool ClassLinker::LinkClass(VClass* klass) {
 
 VClass* ClassLinker::ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* state) {
   DexCache* cache = GetOrCreateDexCache(dex);
-  if (VClass* cached = DexCacheLoad(cache->types[type_idx])) return cached;
+  if (VClass* cached = cache->types.Load(type_idx)) return cached;
   // 借 dex 归属 loader 做委派查找（ART：DexCache 按 ClassLoader 注册）
   classpath::LoaderState* st = loaders_.GetDexLoader(dex);
   VObject* loader = st != nullptr ? st->loader_object : nullptr;
@@ -1103,14 +1103,14 @@ VClass* ClassLinker::ResolveType(dex::DexFile* dex, uint32_t type_idx, VMState* 
                         loaders_.FindClassDef(loaders_.boot(), type_desc, nullptr),
                         last_error_.c_str());
   }
-  if (k != nullptr) DexCacheStore(cache->types[type_idx], k);
+  if (k != nullptr) cache->types.Store(type_idx, k);
   return k;
 }
 
 VString* ClassLinker::ResolveString(dex::DexFile* dex, uint32_t string_idx) {
   DexCache* cache = GetOrCreateDexCache(dex);
-  if (VString* cached = DexCacheLoad(cache->strings[string_idx])) return cached;
-  const std::string& mutf8 = dex->GetString(string_idx);
+  if (VString* cached = cache->strings.Load(string_idx)) return cached;
+  const std::string_view mutf8 = dex->GetString(string_idx);
   // DexFile::GetString 已经完成 MUTF-8 -> UTF-8；这里只做 UTF-8 -> UTF-16。
   // 不能把 4 字节补充平面序列继续按 MUTF-8 三字节解码，否则 Emoji 会损坏成
   // 随机 CJK 字符 + NUL。
@@ -1159,13 +1159,13 @@ VString* ClassLinker::ResolveString(dex::DexFile* dex, uint32_t string_idx) {
     // 未入表副本，GC 回收后 const-string 命中缓存得到悬挂指针。
     interned = intern_->Intern(fresh);
   }
-  DexCacheStore(cache->strings[string_idx], interned);
+  cache->strings.Store(string_idx, interned);
   return interned;
 }
 
 VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMState* state) {
   DexCache* cache = GetOrCreateDexCache(dex);
-  if (VMethod* cached = DexCacheLoad(cache->methods[method_idx])) return cached;
+  if (VMethod* cached = cache->methods.Load(method_idx)) return cached;
   const dex::MethodId& mid = dex->GetMethodId(method_idx);
   VClass* klass = ResolveType(dex, mid.class_idx, state);
   if (klass == nullptr) {
@@ -1215,7 +1215,7 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMSt
   if (found == nullptr && bridge_method_refresher_ != nullptr) {
     found = bridge_method_refresher_(this, klass, target);
   }
-  if (found != nullptr) DexCacheStore(cache->methods[method_idx], found);
+  if (found != nullptr) cache->methods.Store(method_idx, found);
   else {
     last_error_ = "method not found: " + target.name;
 #if defined(__ANDROID__)
@@ -1252,11 +1252,11 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMSt
 
 VField* ClassLinker::ResolveField(dex::DexFile* dex, uint32_t field_idx) {
   DexCache* cache = GetOrCreateDexCache(dex);
-  if (VField* cached = DexCacheLoad(cache->fields[field_idx])) return cached;
+  if (VField* cached = cache->fields.Load(field_idx)) return cached;
   const dex::FieldId& fid = dex->GetFieldId(field_idx);
   VClass* klass = ResolveType(dex, fid.class_idx);
   if (klass == nullptr) return nullptr;
-  std::string name = dex->GetString(fid.name_idx);
+  std::string name(dex->GetString(fid.name_idx));
   std::string type(dex->GetTypeDescriptor(fid.type_idx));
   VField* found = nullptr;
   for (VClass* k = klass; k != nullptr && found == nullptr; k = k->super_class) {
@@ -1276,7 +1276,7 @@ VField* ClassLinker::ResolveField(dex::DexFile* dex, uint32_t field_idx) {
   // super 链未命中：接口闭包回落（JLS 5.4.3.2 字段解析含超接口，见
   // FindFieldInInterfaceClosure 注释——PrettyPrinter.DEFAULT_SEPARATORS 形）
   if (found == nullptr) found = FindFieldInInterfaceClosure(klass, name, type);
-  if (found != nullptr) DexCacheStore(cache->fields[field_idx], found);
+  if (found != nullptr) cache->fields.Store(field_idx, found);
   else {
     std::string chain;
     for (VClass* k = klass; k != nullptr; k = k->super_class) {
@@ -1586,6 +1586,7 @@ void ClassLinker::RetireDexFile(dex::DexFile* dex) {
     size_t matched = 0;
     std::string sample;
     dex_caches_.erase(dex);
+    dex->dex_cache = nullptr;
     for (VClass* k : all_classes_) {
       if (k->dex_file != dex) continue;
       matched++;
@@ -1598,8 +1599,6 @@ void ClassLinker::RetireDexFile(dex::DexFile* dex) {
       auto it = class_table_.find(k->descriptor);
       if (it != class_table_.end() && it->second == k) class_table_.erase(it);
       // DexCache 即将随旧 DexFile 一起销毁：清掉方法上的快路径指针，避免悬空。
-      for (auto& m : k->direct_methods) m.dex_cache = nullptr;
-      for (auto& m : k->virtual_methods) m.dex_cache = nullptr;
       k->status = ClassStatus::kNotReady;
     }
 #if defined(__ANDROID__)

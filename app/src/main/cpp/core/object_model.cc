@@ -74,6 +74,65 @@ bool VMethod::IsDirect() const {
   return IsStatic() || (access_flags & 0x2) != 0 || name == "<init>" || name == "<clinit>";
 }
 
+VMethod::VMethod(const VMethod& other)
+    : declaring(other.declaring),
+      name(other.name),
+      param_types(other.param_types),
+      return_type(other.return_type),
+      code(other.code),
+      dex_file(other.dex_file),
+      access_flags(other.access_flags),
+      method_idx(other.method_idx),
+      native_data(other.native_data ? new VMethodNativeData(*other.native_data) : nullptr) {}
+
+VMethod::VMethod(VMethod&& other) noexcept
+    : declaring(other.declaring),
+      name(other.name),
+      param_types(std::move(other.param_types)),
+      return_type(other.return_type),
+      code(other.code),
+      dex_file(other.dex_file),
+      access_flags(other.access_flags),
+      method_idx(other.method_idx),
+      native_data(other.native_data) {
+  other.native_data = nullptr;
+}
+
+VMethod& VMethod::operator=(const VMethod& other) {
+  if (this == &other) return *this;
+  VMethodNativeData* copied =
+      other.native_data ? new VMethodNativeData(*other.native_data) : nullptr;
+  delete native_data;
+  native_data = copied;
+  declaring = other.declaring;
+  name = other.name;
+  param_types = other.param_types;
+  return_type = other.return_type;
+  access_flags = other.access_flags;
+  code = other.code;
+  dex_file = other.dex_file;
+  method_idx = other.method_idx;
+  return *this;
+}
+
+VMethod& VMethod::operator=(VMethod&& other) noexcept {
+  if (this == &other) return *this;
+  delete native_data;
+  native_data = other.native_data;
+  other.native_data = nullptr;
+  declaring = other.declaring;
+  name = other.name;
+  param_types = std::move(other.param_types);
+  return_type = other.return_type;
+  access_flags = other.access_flags;
+  code = other.code;
+  dex_file = other.dex_file;
+  method_idx = other.method_idx;
+  return *this;
+}
+
+VMethod::~VMethod() { delete native_data; }
+
 VMethod* VClass::GetVTableEntry(uint32_t vtable_idx) const {
   if (vtable_idx >= vtable.size()) return nullptr;
   return vtable[vtable_idx];
@@ -97,10 +156,10 @@ bool CanOverride(const VMethod& base, const VClass* candidate_class) {
   if ((base.access_flags & 0x1) != 0 || (base.access_flags & 0x4) != 0) {
     return true;  // public / protected
   }
-  const std::string& base_desc =
-      base.declaring != nullptr ? base.declaring->descriptor : std::string();
-  const std::string& cand_desc =
-      candidate_class != nullptr ? candidate_class->descriptor : std::string();
+  const std::string base_desc =
+      base.declaring != nullptr ? std::string(base.declaring->descriptor) : std::string();
+  const std::string cand_desc =
+      candidate_class != nullptr ? std::string(candidate_class->descriptor) : std::string();
   const size_t base_slash = base_desc.rfind('/');
   const size_t cand_slash = cand_desc.rfind('/');
   const std::string base_pkg =

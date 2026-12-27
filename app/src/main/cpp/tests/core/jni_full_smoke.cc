@@ -349,13 +349,13 @@ int main(int argc, char** argv) {
     CHECK(e->functions->RegisterNatives(e, inHostCls, m1, 2) == JNI_OK, "RegisterNatives instance");
   }
   CHECK(nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I"))
-                ->jni_native_fn == (void*) n_add,
+                ->JniNativeFn() == (void*) n_add,
         "native_fn 登记（SetEntryPointFromJni 等价）");
   CHECK((nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, hostCls, "snAdd", "(II)I"))
              ->access_flags & nestvm::jni::kAccFastNative) != 0,
         "'!' 前缀 -> FastNative 标记");
   CHECK(nestvm::jni::DecodeMethodId(e->functions->GetMethodID(e, inHostCls, "setV", "(I)V"))
-                ->jni_native_fn == (void*) n_retVoid,
+                ->JniNativeFn() == (void*) n_retVoid,
         "'!' 前缀 (I)V -> FastNative");
 
   // 调用：CallStaticIntMethod -> InvokeJni -> native trampoline
@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
     CHECK(e->functions->RegisterNatives(e, childCls, &m, 1) == JNI_OK,
           "RegisterNatives via subclass hits parent declaration");
     CHECK(nestvm::jni::DecodeMethodId(e->functions->GetStaticMethodID(e, pCls, "pnAdd", "(II)I"))
-                  ->jni_native_fn == (void*) n_add,
+                  ->JniNativeFn() == (void*) n_add,
           "parent method entry set");
     jmethodID pm = e->functions->GetStaticMethodID(e, pCls, "pnAdd", "(II)I");
     CHECK(e->functions->CallStaticIntMethod(e, pCls, pm, 1, 2) == 3, "parent-declared native call");
@@ -478,11 +478,11 @@ int main(int argc, char** argv) {
     k->status = ClassStatus::kResolved;  // 未 visibly initialized
     JNINativeMethod m[2] = {{"crit", "()J", (void*) n_tag41}, {"norm", "()J", (void*) n_tag42}};
     CHECK(e->functions->RegisterNatives(e, kCls, m, 2) == JNI_OK, "RegisterNatives critical pair");
-    CHECK(crit->jni_native_fn == nullptr, "@CriticalNative 延迟设置（类未初始化）");
-    CHECK(norm->jni_native_fn == (void*) n_tag42, "普通 native 立即设置");
+    CHECK(crit->JniNativeFn() == nullptr, "@CriticalNative 延迟设置（类未初始化）");
+    CHECK(norm->JniNativeFn() == (void*) n_tag42, "普通 native 立即设置");
     k->status = ClassStatus::kInitialized;  // 模拟初始化完成
     nestvm::jni::FlushDeferredNativeRegistrations(&vm.natives);
-    CHECK(crit->jni_native_fn == (void*) n_tag41, "FlushDeferredNativeRegistrations 应用延迟项");
+    CHECK(crit->JniNativeFn() == (void*) n_tag41, "FlushDeferredNativeRegistrations 应用延迟项");
   }
 
   // =================================================================

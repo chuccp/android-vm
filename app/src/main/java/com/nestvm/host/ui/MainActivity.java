@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothHeadset;
 import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -323,6 +324,17 @@ public class MainActivity extends Activity {
         super.onSaveInstanceState(outState);
         if (activeApkPath != null) {
             outState.putString(STATE_APK_PATH, activeApkPath);
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // 参考 AOSP 的内存回收语义：系统要内存 / 切到后台（UI_HIDDEN 及以上）时，
+        // 主动把 ART 堆里已释放的大对象页面与 native 缓存归还 OS，而不是等
+        // 低内存杀手来收整个进程。前台正常运行（level < RUNNING_LOW）不动。
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            com.nestvm.host.runtime.HostHeapTrimmer.trimNow();
         }
     }
 

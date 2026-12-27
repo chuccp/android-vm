@@ -49,6 +49,24 @@ void SetGuestMethodTrace(std::string patterns) {
                          std::memory_order_relaxed);
 }
 
+// nativevm 提供：递增取消代次并唤醒阻塞在原生 futex/cond/rwlock/barrier 上的线程。
+// 之前取消路径只 bump 代次 + 唤醒会话事件循环，未通知 nativevm 条件变量，
+// 导致停在 pthread_cond_wait/futex 的残留线程永远醒不来、RunGuestMain 收尾
+// 无法返回，整个 RuntimeContext（guest heap/位图像素/JIT 代码）常驻不释放。
+extern "C" __attribute__((weak)) void NestVmGuestExecutionCancelNotify();
+extern "C" __attribute__((weak)) void NestVmNativeSessionCancelForState(void* state);
+
+static inline void WakeNativeBlockedGuestThreads(VMState* state) {
+  if (NestVmGuestExecutionCancelNotify != nullptr) {
+    NestVmGuestExecutionCancelNotify();
+  }
+  // 按会话给本 NativeRuntime 的 guest 线程置持久取消标志：纯 native carrier
+  // 线程没有 TLS VMState，只能依赖该标志观察取消（多会话互不影响）。
+  if (state != nullptr && NestVmNativeSessionCancelForState != nullptr) {
+    NestVmNativeSessionCancelForState(state);
+  }
+}
+
 void RequestGuestExecutionCancel() {
   VMState* s = scope::CurrentVMState();
   if (s != nullptr) {
@@ -61,6 +79,7 @@ void RequestGuestExecutionCancel() {
     GuestRuntimeNotifyAll();
     GuestEventLoopWake();
   }
+  WakeNativeBlockedGuestThreads(s);
 }
 
 void RequestGuestExecutionCancelForState(void* state) {
@@ -75,6 +94,7 @@ void RequestGuestExecutionCancelForState(void* state) {
     GuestRuntimeNotifyAll();
     GuestEventLoopWake();
   }
+  WakeNativeBlockedGuestThreads(s);
 }
 
 void SetCurrentVMStateForExecution(VMState* state) {

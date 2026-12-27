@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "render_contract/render_output.h"
@@ -53,17 +54,27 @@ class UIBridge : public render::RenderOutput {
   // （置 kFramePresented + 首帧检查）并全局留存供 JNI 取走。
   bool PresentViewTree(std::vector<uint8_t> envelope) override;
 
-  const std::vector<uint8_t>& last_view_tree() const { return last_view_tree_; }
+  const std::vector<uint8_t>& last_view_tree() const {
+    static const std::vector<uint8_t> kEmpty;
+    return last_view_tree_ != nullptr ? *last_view_tree_ : kEmpty;
+  }
+  // 同一份 envelope 的共享句柄（不可变）：桥轨成员、全局留存面与会话快照共享
+  // 同一缓冲，不再各自常驻一份拷贝（整屏光栅内联时单份 envelope 可达 20MB+）。
+  std::shared_ptr<const std::vector<uint8_t>> last_view_tree_shared() const {
+    return last_view_tree_;
+  }
   int32_t view_tree_present_count() const { return view_tree_present_count_; }
 
  private:
   uint32_t conditions_ = 0;
   bool first_frame_marked_ = false;
-  std::vector<uint8_t> last_view_tree_;
+  std::shared_ptr<const std::vector<uint8_t>> last_view_tree_;
   int32_t view_tree_present_count_ = 0;
 };
 
 // 全局留存面（JNI/宿主物化器取走；PresentViewTree 成功时更新）。
 std::vector<uint8_t> CopyLastPresentedViewTree();
+// 同上，共享句柄形（不拷贝字节）。
+std::shared_ptr<const std::vector<uint8_t>> LastPresentedViewTreeShared();
 
 }  // namespace nestvm::bridge

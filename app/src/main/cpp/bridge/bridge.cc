@@ -12,12 +12,18 @@ namespace nestvm::bridge {
 namespace {
 
 // 桥轨 present 全局留存（JNI nativeGetViewSnapshot 取走；本 TU 之外只读）。
-std::vector<uint8_t> g_last_view_tree;
+// 与 UIBridge::last_view_tree_ 共享同一缓冲（shared_ptr），不再各自持一份拷贝。
+std::shared_ptr<const std::vector<uint8_t>> g_last_view_tree;
 std::mutex g_last_view_tree_mu;
 
 }  // namespace
 
 std::vector<uint8_t> CopyLastPresentedViewTree() {
+  std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
+  return g_last_view_tree != nullptr ? *g_last_view_tree : std::vector<uint8_t>();
+}
+
+std::shared_ptr<const std::vector<uint8_t>> LastPresentedViewTreeShared() {
   std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
   return g_last_view_tree;
 }
@@ -32,11 +38,13 @@ void UIBridge::MarkCondition(uint32_t conditions) {
 bool UIBridge::PresentViewTree(std::vector<uint8_t> envelope) {
   // 空 envelope 拒绝（空产出无画可出）。
   if (envelope.empty()) return false;
-  last_view_tree_ = std::move(envelope);
+  // 一次构造、多处共享：成员留存与全局留存面指向同一不可变缓冲。
+  auto shared = std::make_shared<std::vector<uint8_t>>(std::move(envelope));
+  last_view_tree_ = shared;
   view_tree_present_count_++;
   {
     std::lock_guard<std::mutex> lock(g_last_view_tree_mu);
-    g_last_view_tree = last_view_tree_;
+    g_last_view_tree = std::move(shared);
   }
   // 桥轨 present 确认（frame-present 回调直落）-> 标记首帧条件。
   MarkCondition(kFramePresented);

@@ -1,11 +1,14 @@
 #include <functional>
 #include "runtime_lib/diag_log.h"
+#include "memory/clean_page_reclaimer.h"
 #include "nativevm/elf_image.h"
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -597,7 +600,8 @@ ElfImage::Load(GuestAddressSpace &address_space,
                uint32_t generation, std::string *error,
                const std::set<std::string> &external_ifunc_symbols,
                TlsOffsetAllocator tls_offset_allocator,
-               bool allow_unresolved_symbols) {
+               bool allow_unresolved_symbols,
+               const std::string *host_image_path) {
   ExternalSymbolResolver resolver =
       [&external_symbols, &external_ifunc_symbols](
           std::string_view name, uint64_t *address, bool *is_ifunc) {
@@ -615,7 +619,7 @@ ElfImage::Load(GuestAddressSpace &address_space,
   return LoadWithResolver(address_space, bytes, guest_path,
                           std::move(resolver), generation, error,
                           std::move(tls_offset_allocator),
-                          allow_unresolved_symbols);
+                          allow_unresolved_symbols, host_image_path);
 }
 
 std::unique_ptr<ElfImage>
@@ -625,7 +629,8 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
                            ExternalSymbolResolver resolver,
                            uint32_t generation, std::string *error,
                            TlsOffsetAllocator tls_offset_allocator,
-                           bool allow_unresolved_symbols) {
+                           bool allow_unresolved_symbols,
+                           const std::string *host_image_path) {
   if (generation == 0) {
     if (error != nullptr)
       *error = "nativevm: module generation is zero";
@@ -674,6 +679,31 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
     }
   }
 
+  // 延迟文件映射：guest 库镜像的 PT_LOAD 文件部分优先直接 MAP_PRIVATE 到宿主
+  // 真实 ELF 文件上。旧实现把整库（包括绝大多数从未被解释/JIT 读取的代码页）
+  // 用 Write 整段拷进匿名 RW 区，smaps 里每个大库都是整份 Pss_Dirty：例如
+  // libamapr 33MB、libamaptbt 15MB、libamaphorus 14MB、libamaploc 9MB。
+  // 改成文件映射后只有真正读到的页才缺页常驻，且未写页是干净可回收的文件页；
+  // 重定位/初始化写入走内核写时 COW。任何条件不满足的段保持原有拷贝语义。
+  int lazy_fd = -1;
+  if (host_image_path != nullptr && !host_image_path->empty()) {
+    lazy_fd = ::open(host_image_path->c_str(), O_RDONLY | O_CLOEXEC);
+    if (lazy_fd >= 0) {
+      struct stat st {};
+      if (::fstat(lazy_fd, &st) != 0 || st.st_size < 0 ||
+          static_cast<uint64_t>(st.st_size) !=
+              static_cast<uint64_t>(bytes.size())) {
+        ::close(lazy_fd);
+        lazy_fd = -1;
+      }
+    }
+  }
+  struct LazyRange {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+  };
+  std::vector<LazyRange> lazy_ranges;
+  size_t lazy_bytes = 0;
   for (const ProgramHeader &header : parsed.programs) {
     image->program_headers_.push_back(GuestProgramHeader{
         header.type, header.flags, header.offset, header.vaddr, header.paddr,
@@ -681,7 +711,54 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
     if (header.type != kPtLoad)
       continue;
     uintptr_t target = image->load_bias_ + static_cast<uintptr_t>(header.vaddr);
-    if (header.filesz != 0 &&
+    bool lazily_mapped = false;
+    if (header.filesz != 0 && lazy_fd >= 0 &&
+        header.offset % page_size == 0 && target % page_size == 0 &&
+        header.offset <= bytes.size() &&
+        header.filesz <= bytes.size() - header.offset) {
+      const uint64_t map_len = AlignUp(static_cast<uint64_t>(header.filesz),
+                                       page_size);
+      const uintptr_t span_end = image->base_ + image->mapped_size_;
+      bool overlap = false;
+      for (const LazyRange &range : lazy_ranges) {
+        if (target < range.end && range.begin < target + map_len) overlap = true;
+      }
+      if (!overlap && target >= image->base_ &&
+          target <= span_end && map_len <= span_end - target) {
+        void *got = ::mmap(reinterpret_cast<void *>(target),
+                           static_cast<size_t>(map_len),
+                           PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_FIXED, lazy_fd,
+                           static_cast<off_t>(header.offset));
+        if (got == reinterpret_cast<void *>(target)) {
+          // 关掉文件映射的预读/fault-around：默认 16 页 fault-around + 文件
+          // readahead 会把稀疏访问放大成整库常驻（实测不关时 32MB 的
+          // libamapr 全部缺页进来）。MADV_RANDOM 后只有真正被读的页常驻。
+          ::madvise(reinterpret_cast<void *>(target),
+                    static_cast<size_t>(map_len), MADV_RANDOM);
+          lazily_mapped = true;
+          lazy_ranges.push_back(
+              LazyRange{target, target + static_cast<uintptr_t>(map_len)});
+          lazy_bytes += static_cast<size_t>(map_len);
+          // Linux 只在文件 EOF 处把页内剩余字节清零；PT_LOAD 的 filesz 可以结束
+          // 在页中间且后面还有文件内容（节头等），文件映射会把这些字节带进来，
+          // 而旧 memcpy 语义里 filesz 之后到页尾是 0。这里显式清零页内尾巴，
+          // 与 ELF 装载语义一致（只触碰这一个尾页）。
+          const uint64_t tail = map_len - header.filesz;
+          if (tail != 0) {
+            std::memset(reinterpret_cast<void *>(target + header.filesz), 0,
+                        static_cast<size_t>(tail));
+          }
+          // 登记为空闲可回收镜像段：guest 静默期由维护 STW 内核对 smaps 后
+          // 把仍与磁盘一致的干净页 MADV_DONTNEED（每段至多保留清零尾页 1 页）。
+          nestvm::memory::RegisterReclaimableModuleImage(
+              reinterpret_cast<const void *>(target),
+              static_cast<size_t>(map_len), host_image_path->c_str(),
+              static_cast<long long>(header.offset), tail != 0);
+        }
+      }
+    }
+    if (header.filesz != 0 && !lazily_mapped &&
         !address_space.Write(target, bytes.data() + header.offset,
                              static_cast<size_t>(header.filesz))) {
       if (error != nullptr)
@@ -689,6 +766,17 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
       return nullptr;
     }
   }
+  if (lazy_fd >= 0) ::close(lazy_fd);
+#if defined(__ANDROID__)
+  if (lazy_bytes >= (4u << 20)) {
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmModuleLazy",
+        "guest=%s lazy_mb=%.1f image_mb=%.1f segs=%zu", guest_path.c_str(),
+        static_cast<double>(lazy_bytes) / 1048576.0,
+        static_cast<double>(image->mapped_size_) / 1048576.0,
+        lazy_ranges.size());
+  }
+#endif
 
 #if defined(__ANDROID__)
   if (guest_path.find("libnesec") != std::string::npos) {
@@ -755,7 +843,6 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
       guest_symbol.address =
           image->load_bias_ + static_cast<uintptr_t>(symbols[i].value);
       guest_symbol.size = symbols[i].size;
-      guest_symbol.name = name;
       guest_symbol.is_ifunc = (symbols[i].info & 0xFu) == kSttGnuIfunc;
       image->symbols_.emplace(std::move(name), std::move(guest_symbol));
     }
@@ -891,7 +978,6 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
     std::string alias_name(name_view);
     alias_name += hidden ? "@" : "@@";
     alias_name += version;
-    aliased.name = alias_name;
     image->symbols_.emplace(std::move(alias_name), std::move(aliased));
   }
 
@@ -1513,7 +1599,6 @@ bool ElfImage::RefreshSymbolsFromMemory(GuestAddressSpace& address_space) {
     guest_symbol.module = GuestModuleId{generation_};
     guest_symbol.address = load_bias_ + static_cast<uintptr_t>(sym.value);
     guest_symbol.size = sym.size;
-    guest_symbol.name = name;
     guest_symbol.is_ifunc = (sym.info & 0xFu) == kSttGnuIfunc;
     refreshed.emplace(std::move(name), std::move(guest_symbol));
   }

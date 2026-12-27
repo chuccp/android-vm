@@ -4,6 +4,9 @@
 #include <unistd.h>
 
 #include <android/log.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -31,6 +34,12 @@ GuestHeapAllocator::GuestHeapAllocator(GuestAddressSpace &address_space)
                   384,  512,  768,  1024,  1536,  2048,  3072,  4096,
                   6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536};
   free_heads_.assign(class_sizes_.size(), 0);
+#if defined(__ANDROID__)
+  char debug_value[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.nestvm.guestheapdebug", debug_value) > 0) {
+    debug_enabled_ = std::strtol(debug_value, nullptr, 10) != 0;
+  }
+#endif
 }
 
 GuestHeapAllocator::~GuestHeapAllocator() {
@@ -96,20 +105,15 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
         header->slab_base = bump_slab_;
         return header_address + sizeof(Header);
       }
-      uint64_t payload_address = free_heads_[class_index];
-      auto next_it = free_next_.find(payload_address);
-      if (next_it != free_next_.end()) {
-        free_heads_[class_index] = next_it->second;
-        free_next_.erase(next_it);
-      } else {
-        free_heads_[class_index] = 0;
-      }
+      const uint64_t payload_address = free_heads_[class_index];
       Header *header = reinterpret_cast<Header *>(payload_address -
                                                   sizeof(Header));
+      free_heads_[class_index] = header->slab_base;
       header->magic = kMagic;
       header->class_index = static_cast<uint32_t>(class_index);
       header->requested = size;
       header->block_size = payload;
+      header->slab_base = 0;
       return payload_address;
     }
   }
@@ -181,7 +185,7 @@ void GuestHeapAllocator::FreeLocked(uint64_t address) {
     return;
   }
   header->magic = 0;
-  free_next_[address] = free_heads_[header->class_index];
+  header->slab_base = free_heads_[header->class_index];
   free_heads_[header->class_index] = address;
 }
 
@@ -237,6 +241,139 @@ size_t GuestHeapAllocator::UsableSize(uint64_t address) const {
     return static_cast<size_t>(header->requested);
   }
   return static_cast<size_t>(header->block_size);
+}
+
+
+bool GuestHeapAllocator::DescribeAllocation(uint64_t address,
+                                            BlockInfo* out) const {
+  if (out == nullptr || address == 0) return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto &entry : dedicated_) {
+    if (address >= entry.first + sizeof(Header) &&
+        address < entry.first + entry.second) {
+      const Header *header = reinterpret_cast<const Header *>(entry.first);
+      out->block_start = entry.first;
+      out->magic = header->magic;
+      out->class_index = header->class_index;
+      out->requested = header->requested;
+      out->block_size = entry.second;
+      out->dedicated = true;
+      return true;
+    }
+  }
+  for (const Slab &slab : slabs_) {
+    if (address < slab.base || address >= slab.base + slab.size) continue;
+    uint64_t offset = 0;
+    for (int guard = 0; guard < 200000; ++guard) {
+      const uint64_t header_address = (slab.base + offset + 15) & ~15ull;
+      if (header_address + sizeof(Header) > slab.base + slab.size) return false;
+      const Header *header = reinterpret_cast<const Header *>(header_address);
+      if (header->block_size == 0 || header->block_size > slab.size) return false;
+      const uint64_t payload = header_address + sizeof(Header);
+      if (address >= payload && address < payload + header->block_size) {
+        out->block_start = header_address;
+        out->magic = header->magic;
+        out->class_index = header->class_index;
+        out->requested = header->requested;
+        out->block_size = header->block_size;
+        out->dedicated = false;
+        return true;
+      }
+      offset = (payload + header->block_size) - slab.base;
+    }
+    return false;
+  }
+  return false;
+}
+
+
+void GuestHeapAllocator::SetDebugOrigin(uint64_t payload, uint64_t lr,
+                                        const uint64_t* chain) {
+  if (!debug_enabled_) return;
+  std::lock_guard<std::mutex> lock(origin_mutex_);
+  if (payload == 0) return;
+  if (lr == 0) {
+    origin_.erase(payload);
+    origin_chain_.erase(payload);
+    return;
+  }
+  origin_[payload] = lr;
+  if (chain != nullptr) {
+    origin_chain_[payload] = {chain[0], chain[1], chain[2]};
+  } else {
+    origin_chain_.erase(payload);
+  }
+}
+
+uint64_t GuestHeapAllocator::DebugOrigin(uint64_t payload) const {
+  if (!debug_enabled_) return 0;
+  std::lock_guard<std::mutex> lock(origin_mutex_);
+  auto found = origin_.find(payload);
+  return found == origin_.end() ? 0 : found->second;
+}
+
+void GuestHeapAllocator::DebugOriginChain(uint64_t payload,
+                                          uint64_t out[4]) const {
+  out[0] = out[1] = out[2] = out[3] = 0;
+  if (!debug_enabled_) return;
+  std::lock_guard<std::mutex> lock(origin_mutex_);
+  auto found = origin_.find(payload);
+  if (found != origin_.end()) out[0] = found->second;
+  auto fc = origin_chain_.find(payload);
+  if (fc != origin_chain_.end() && fc->second.size() >= 3) {
+    out[1] = fc->second[0];
+    out[2] = fc->second[1];
+    out[3] = fc->second[2];
+  }
+}
+
+void GuestHeapAllocator::RecordDebugEvent(uint64_t payload, char op,
+                                          uint64_t lr,
+                                          const uint64_t* chain,
+                                          uint32_t tid) {
+  if (!debug_enabled_) return;
+  if (payload < sizeof(Header) + 16) return;
+  Header header{};
+  if (!address_space_.Read(static_cast<uintptr_t>(payload - sizeof(Header)),
+                           &header, sizeof(header))) {
+    return;
+  }
+  if (header.magic != kMagic) return;
+  if (header.class_index != 11u && header.class_index != 15u &&
+      header.class_index != 20u && header.class_index != 23u) return;
+  std::lock_guard<std::mutex> lock(origin_mutex_);
+  auto& events = debug_history_[payload];
+  if (events.size() >= 16) events.erase(events.begin());
+  DebugEvent event;
+  event.seq = ++debug_seq_;
+  event.lr = lr;
+  if (chain != nullptr) {
+    event.chain[0] = chain[0];
+    event.chain[1] = chain[1];
+    event.chain[2] = chain[2];
+  }
+  event.requested = header.requested;
+  event.tid = tid;
+  event.op = op;
+  events.push_back(event);
+}
+
+uint64_t GuestHeapAllocator::DebugLatestSeq(uint64_t payload) const {
+  if (!debug_enabled_) return 0;
+  std::lock_guard<std::mutex> lock(origin_mutex_);
+  auto it = debug_history_.find(payload);
+  if (it == debug_history_.end() || it->second.empty()) return 0;
+  return it->second.back().seq;
+}
+
+void GuestHeapAllocator::DebugHistory(
+    uint64_t payload, std::vector<DebugEvent>* out) const {
+  if (out == nullptr) return;
+  out->clear();
+  if (!debug_enabled_) return;
+  std::lock_guard<std::mutex> lock(origin_mutex_);
+  auto found = debug_history_.find(payload);
+  if (found != debug_history_.end()) *out = found->second;
 }
 
 }  // namespace nestvm::nativevm

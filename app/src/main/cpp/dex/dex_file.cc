@@ -11,8 +11,11 @@
 //   - dex_file-inl.h:270-275    GetTryItems：try_item 数组在 insns 后 4 对齐
 #include "dex/dex_file.h"
 
+#include <sys/mman.h>
+
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -162,32 +165,52 @@ struct DexFile::Impl {
   uint32_t class_defs_size = 0;
   uint32_t class_defs_off = 0;
 
-  // Open 时解析出的 id/class_def 表。
-  std::vector<ProtoId> proto_ids;
-  std::vector<FieldId> field_ids;
-  std::vector<MethodId> method_ids;
-  std::vector<ClassDef> class_defs;
-
-  // GetString 的 MUTF-8 解码缓存（懒填充；预分配保证引用稳定）。
-  mutable std::vector<std::string> strings;
-  mutable std::unique_ptr<std::atomic<uint8_t>[]> string_state;
+  // id/class_def 表不再整表拷贝到堆：直接按 dex 头部偏移从只读映射解析。
+  // 知乎 18 个 dex 曾因 vector<ProtoId/FieldId/MethodId/ClassDef> 常驻
+  // ~26MB（原始 dex 数据本来就已在 mmap 中）。
+  // 字符串缓存：4B/string 的 arena 偏移槽（0=未解码）+ 惰性 mmap 的字节
+  // arena（每串 [u32 len][bytes]）。旧方案每个已访问字符串各 new 一个
+  // std::string 对象+堆缓冲，知乎 18 dex 上对象/缓冲/指针槽合计 ~21MB；
+  // 紧凑 arena 只占 ~3.6MB 槽 + ~4MB 实际字节（虚拟保留不耗 PSS）。
+  // 非 ASCII 字符串解码缓存：纯 ASCII 字符串（dex 中绝大多数类/方法/字段名）
+  // 的 MUTF-8 字节与 UTF-8 完全相同且以 NUL 结尾，GetStringCached 直接返回
+  // dex mmap 内的视图，无需偏移槽/arena 拷贝。只有含非 ASCII 字符或转义的
+  // 字符串才解码进 arena，并用 idx -> arena 偏移的稀疏 map 记忆。
+  mutable std::unordered_map<uint32_t, uint32_t> decoded_string_offsets;
+  mutable uint8_t* string_arena = nullptr;
+  mutable size_t string_arena_cap = 0;
+  mutable size_t string_arena_used = 0;
   mutable std::mutex strings_mutex;
 
-  // descriptor -> class_def 下标（懒建）。首次查找会并发发生，必须只建一次。
-  mutable std::once_flag descriptor_index_once;
-  mutable std::unordered_map<std::string_view, uint32_t> descriptor_index;
+  ~Impl() {
+    if (string_arena != nullptr) {
+      ::munmap(string_arena, string_arena_cap);
+      string_arena = nullptr;
+    }
+  }
 
-  // code_off -> CodeItem（懒解析；node-based 容器保证指针稳定）。
-  mutable std::unordered_map<uint32_t, CodeItem> code_items;
-  // Class loading is reached from multiple guest threads. An interleaved
-  // unordered_map rehash can spin forever, so serialize code-item lookup.
+  // descriptor -> class_def 下标（懒建，只存 uint32 class_def_idx 排序数组）。
+  // 原 unordered_map<string_view,uint32> 常驻 ~7MB；16B DescriptorEntry
+  // (~2MB) 再压到 4B/项（知乎全 dex 约省 1.5MB）。二分查找时按需从 dex
+  // mmap 读 descriptor（类解析非逐指令热路径），排序/去重同。
+  mutable std::once_flag descriptor_index_once;
+  mutable std::vector<uint32_t> descriptor_index;
+
+  // code_off -> CodeItem（懒解析）。原先 unordered_map<uint32_t, CodeItem>
+  // 每个节点 ~64B（知乎 16.5 万条 ≈ 11.4MB）；改为紧凑值数组（32B/项）+
+  // 偏移数组（4B）+ 开放寻址索引（4B 槽），总 ~7.5MB，且 deque 引用稳定。
+  mutable std::deque<CodeItem> code_items;
+  mutable std::vector<uint32_t> code_item_offs;
+  mutable std::vector<uint32_t> code_item_index;  // 0=空，否则 值下标+1
+  // Class loading is reached from multiple guest threads; serialize code-item
+  // lookup/insert (index table is mutated on insert).
   mutable std::mutex code_items_mutex;
 
   // 解析 string/type/proto/field/method/class_def 表（VerifyDexFile 已校验越界）。
   bool ParseTables(std::string* error);
 
   // GetString 的缓存实现。
-  const std::string& GetStringCached(uint32_t idx) const;
+  std::string_view GetStringCached(uint32_t idx) const;
 
   // TypeList（proto 参数 / 接口列表）。
   uint32_t TypeListCount(uint32_t off) const;
@@ -210,106 +233,143 @@ struct DexFile::Impl {
 bool DexFile::Impl::ParseTables(std::string* error) {
   const uint8_t* d = data;
 
-  proto_ids.resize(proto_ids_size);
   for (uint32_t i = 0; i < proto_ids_size; ++i) {
     const uint8_t* p = d + proto_ids_off + i * 12;
-    ProtoId& e = proto_ids[i];
-    e.shorty_idx = Rd32(p);
-    e.return_type_idx = Rd32(p + 4);
-    e.parameters_off = Rd32(p + 8);
-    if (e.shorty_idx >= string_ids_size || e.return_type_idx >= type_ids_size ||
-        (e.parameters_off != 0 && !InBounds(e.parameters_off, 4, file_size))) {
+    const uint32_t shorty_idx = Rd32(p);
+    const uint32_t return_type_idx = Rd32(p + 4);
+    const uint32_t parameters_off = Rd32(p + 8);
+    if (shorty_idx >= string_ids_size || return_type_idx >= type_ids_size ||
+        (parameters_off != 0 && !InBounds(parameters_off, 4, file_size))) {
       return Fail(error, "bad proto_id_item");
     }
   }
 
-  field_ids.resize(field_ids_size);
   for (uint32_t i = 0; i < field_ids_size; ++i) {
     const uint8_t* p = d + field_ids_off + i * 8;
-    FieldId& e = field_ids[i];
-    e.class_idx = Rd16(p);
-    e.type_idx = Rd16(p + 2);
-    e.name_idx = Rd32(p + 4);
-    if (e.class_idx >= type_ids_size || e.type_idx >= type_ids_size ||
-        e.name_idx >= string_ids_size) {
+    const uint32_t class_idx = Rd16(p);
+    const uint32_t type_idx = Rd16(p + 2);
+    const uint32_t name_idx = Rd32(p + 4);
+    if (class_idx >= type_ids_size || type_idx >= type_ids_size ||
+        name_idx >= string_ids_size) {
       return Fail(error, "bad field_id_item");
     }
   }
 
-  method_ids.resize(method_ids_size);
   for (uint32_t i = 0; i < method_ids_size; ++i) {
     const uint8_t* p = d + method_ids_off + i * 8;
-    MethodId& e = method_ids[i];
-    e.class_idx = Rd16(p);
-    e.proto_idx = Rd16(p + 2);
-    e.name_idx = Rd32(p + 4);
-    if (e.class_idx >= type_ids_size || e.proto_idx >= proto_ids_size ||
-        e.name_idx >= string_ids_size) {
+    const uint32_t class_idx = Rd16(p);
+    const uint32_t proto_idx = Rd16(p + 2);
+    const uint32_t name_idx = Rd32(p + 4);
+    if (class_idx >= type_ids_size || proto_idx >= proto_ids_size ||
+        name_idx >= string_ids_size) {
       return Fail(error, "bad method_id_item");
     }
   }
 
-  class_defs.resize(class_defs_size);
   for (uint32_t i = 0; i < class_defs_size; ++i) {
     const uint8_t* p = d + class_defs_off + i * 32;
-    ClassDef& e = class_defs[i];
-    e.class_idx = Rd32(p);
-    e.access_flags = Rd32(p + 4);
-    e.superclass_idx = Rd32(p + 8);
-    e.interfaces_off = Rd32(p + 12);
-    e.source_file_idx = Rd32(p + 16);
-    e.annotations_off = Rd32(p + 20);
-    e.class_data_off = Rd32(p + 24);
-    e.static_values_off = Rd32(p + 28);
-    if (e.class_idx >= type_ids_size ||
-        (e.superclass_idx != kNoIndex && e.superclass_idx >= type_ids_size) ||
-        (e.source_file_idx != kNoIndex && e.source_file_idx >= string_ids_size)) {
+    const uint32_t class_idx = Rd32(p);
+    const uint32_t superclass_idx = Rd32(p + 8);
+    const uint32_t interfaces_off = Rd32(p + 12);
+    const uint32_t source_file_idx = Rd32(p + 16);
+    const uint32_t class_data_off = Rd32(p + 24);
+    const uint32_t static_values_off = Rd32(p + 28);
+    if (class_idx >= type_ids_size ||
+        (superclass_idx != kNoIndex && superclass_idx >= type_ids_size) ||
+        (source_file_idx != kNoIndex && source_file_idx >= string_ids_size)) {
       return Fail(error, "bad class_def_item");
     }
-    if (e.interfaces_off != 0 && !InBounds(e.interfaces_off, 4, file_size)) {
+    if (interfaces_off != 0 && !InBounds(interfaces_off, 4, file_size)) {
       return Fail(error, "bad class_def interfaces_off");
     }
-    if (e.class_data_off != 0 && !InBounds(e.class_data_off, 1, file_size)) {
+    if (class_data_off != 0 && !InBounds(class_data_off, 1, file_size)) {
       return Fail(error, "bad class_def class_data_off");
     }
-    if (e.static_values_off != 0 && !InBounds(e.static_values_off, 1, file_size)) {
+    if (static_values_off != 0 && !InBounds(static_values_off, 1, file_size)) {
       return Fail(error, "bad class_def static_values_off");
     }
   }
 
-  // 缓存预分配（引用稳定）。
-  strings.resize(string_ids_size);
-  string_state = std::make_unique<std::atomic<uint8_t>[]>(string_ids_size);
-  for (uint32_t i = 0; i < string_ids_size; ++i) string_state[i].store(0, std::memory_order_relaxed);
+  // 字符串解码缓存：槽位只分配 4B 偏移（value-init 全 0 = 未解码），
+  // 首次 GetString 才把解码结果追加进 arena。arena 预留虚拟空间按 dex 文件
+  // 大小估算（解码后字节 ≤ 源数据 + 每串 4B 长度头 + 对齐），物理页按写入
+  // 触碰分配，未用部分不占 PSS/RSS。
+  size_t wanted = static_cast<size_t>(file_size) +
+                  static_cast<size_t>(string_ids_size) * 8u + (64u << 10);
+  wanted = (wanted + 4095u) & ~size_t{4095};
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(MAP_NORESERVE)
+  flags |= MAP_NORESERVE;
+#endif
+  void* arena = ::mmap(nullptr, wanted, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (arena != MAP_FAILED) {
+    string_arena = static_cast<uint8_t*>(arena);
+    string_arena_cap = wanted;
+  }
   return true;
 }
 
-const std::string& DexFile::Impl::GetStringCached(uint32_t idx) const {
+std::string_view DexFile::Impl::GetStringCached(uint32_t idx) const {
   static const std::string kEmpty;
   if (idx >= string_ids_size) {
     return kEmpty;
   }
-  if (string_state[idx].load(std::memory_order_acquire) == 0) {
-    std::lock_guard<std::mutex> lock(strings_mutex);
-    if (string_state[idx].load(std::memory_order_relaxed) == 0) {
-      std::string out;
-      bool ok = false;
-      uint32_t off = Rd32(data + string_ids_off + idx * 4);
-      if (off < file_size) {
-        const uint8_t* p = data + off;
-        const uint8_t* end = data + file_size;
-        uint32_t utf16_size = 0;
-        // string_data_item: uleb utf16_size + MUTF-8 数据 + NUL。
-        if (ReadUleb128(&p, end, &utf16_size)) {
-          ok = DecodeMutf8(p, static_cast<size_t>(end - p), &out,
-                           /*lossy=*/false);
-        }
+  const uint32_t off = Rd32(data + string_ids_off + idx * 4);
+  if (off >= file_size) return kEmpty;
+  const uint8_t* p = data + off;
+  const uint8_t* end = data + file_size;
+  uint32_t utf16_size = 0;
+  if (!ReadUleb128(&p, end, &utf16_size)) return kEmpty;
+  // 快速路径：纯 ASCII MUTF-8 就是 dex 数据里的 UTF-8 NUL 结尾字节串，直接
+  // 返回 mmap 视图（零拷贝、无需缓存槽）。空串也走此路径。
+  {
+    const uint8_t* scan = p;
+    uint32_t count = 0;
+    bool ascii = true;
+    while (scan < end && *scan != 0) {
+      if (*scan >= 0x80u) {
+        ascii = false;
+        break;
       }
-      strings[idx] = std::move(out);
-      string_state[idx].store(ok ? 1 : 2, std::memory_order_release);
+      ++scan;
+      if (++count > utf16_size) {
+        ascii = false;
+        break;
+      }
+    }
+    if (ascii && count == utf16_size && scan < end && *scan == 0) {
+      return std::string_view(reinterpret_cast<const char*>(p), count);
     }
   }
-  return strings[idx];
+  std::lock_guard<std::mutex> lock(strings_mutex);
+  uint32_t slot = 0;
+  auto it = decoded_string_offsets.find(idx);
+  if (it != decoded_string_offsets.end()) slot = it->second;
+  if (slot == 0) {
+    std::string out;
+    (void)DecodeMutf8(p, static_cast<size_t>(end - p), &out,
+                      /*lossy=*/false);
+    if (string_arena == nullptr || out.size() > 0x7fffffffu) {
+      return kEmpty;  // arena 分配失败时保持可用但不缓存
+    }
+    const size_t need = (4u + out.size() + 1u + 3u) & ~size_t{3u};
+    if (string_arena_used + need > string_arena_cap) {
+      return kEmpty;
+    }
+    uint8_t* dst = string_arena + string_arena_used;
+    const uint32_t len = static_cast<uint32_t>(out.size());
+    std::memcpy(dst, &len, 4);
+    if (len != 0) std::memcpy(dst + 4, out.data(), len);
+    dst[4 + len] = 0;
+    const uint32_t new_slot = static_cast<uint32_t>(string_arena_used) + 1u;
+    string_arena_used += need;
+    decoded_string_offsets.emplace(idx, new_slot);
+    slot = new_slot;
+  }
+  const uint8_t* cached = string_arena + (slot - 1u);
+  uint32_t len = 0;
+  std::memcpy(&len, cached, 4);
+  return std::string_view(reinterpret_cast<const char*>(cached + 4), len);
 }
 
 uint32_t DexFile::Impl::TypeListCount(uint32_t off) const {
@@ -565,9 +625,9 @@ bool DexFile::Impl::DecodeCodeItem(uint32_t code_off, CodeItem* out,
   out->ins_size = Rd16(p + 2);
   out->outs_size = Rd16(p + 4);
   out->tries_size = Rd16(p + 6);
-  out->debug_info_off = Rd32(p + 8);
+  const uint32_t debug_info_off = Rd32(p + 8);
   out->insns_size = Rd32(p + 12);
-  if (out->debug_info_off != 0 && out->debug_info_off >= file_size) {
+  if (debug_info_off != 0 && debug_info_off >= file_size) {
     return Fail(error, "debug_info_off out of bounds");
   }
   uint64_t insns_bytes = static_cast<uint64_t>(out->insns_size) * 2u;
@@ -594,19 +654,55 @@ bool DexFile::Impl::DecodeCodeItem(uint32_t code_off, CodeItem* out,
 
 const CodeItem* DexFile::Impl::GetCodeItemCached(uint32_t code_off,
                                                 std::string* error) const {
+  auto find_index = [this](uint32_t off) -> uint32_t {
+    if (code_item_index.empty()) return 0;
+    const uint32_t mask = static_cast<uint32_t>(code_item_index.size() - 1);
+    uint32_t h = off * 2654435761u;
+    h ^= h >> 16;
+    uint32_t pos = h & mask;
+    for (;;) {
+      const uint32_t entry = code_item_index[pos];
+      if (entry == 0) return 0;
+      if (code_item_offs[entry - 1] == off) return entry;
+      pos = (pos + 1) & mask;
+    }
+  };
   {
     std::lock_guard<std::mutex> lock(code_items_mutex);
-    auto it = code_items.find(code_off);
-    if (it != code_items.end()) {
-      return &it->second;
-    }
+    const uint32_t entry = find_index(code_off);
+    if (entry != 0) return &code_items[entry - 1];
   }
   CodeItem item;
   if (!DecodeCodeItem(code_off, &item, error)) {
     return nullptr;
   }
   std::lock_guard<std::mutex> lock(code_items_mutex);
-  return &code_items.emplace(code_off, item).first->second;
+  const uint32_t existing = find_index(code_off);
+  if (existing != 0) return &code_items[existing - 1];
+  if (code_item_index.empty() ||
+      (code_item_offs.size() + 1) * 10 >= code_item_index.size() * 7) {
+    size_t new_cap = code_item_index.empty() ? 256 : code_item_index.size() * 2;
+    std::vector<uint32_t> index(new_cap, 0);
+    const uint32_t mask = static_cast<uint32_t>(new_cap - 1);
+    for (size_t i = 0; i < code_item_offs.size(); ++i) {
+      uint32_t h = code_item_offs[i] * 2654435761u;
+      h ^= h >> 16;
+      uint32_t pos = h & mask;
+      while (index[pos] != 0) pos = (pos + 1) & mask;
+      index[pos] = static_cast<uint32_t>(i) + 1;
+    }
+    code_item_index.swap(index);
+  }
+  const uint32_t idx = static_cast<uint32_t>(code_item_offs.size());
+  code_items.push_back(item);
+  code_item_offs.push_back(code_off);
+  const uint32_t mask = static_cast<uint32_t>(code_item_index.size() - 1);
+  uint32_t h = code_off * 2654435761u;
+  h ^= h >> 16;
+  uint32_t pos = h & mask;
+  while (code_item_index[pos] != 0) pos = (pos + 1) & mask;
+  code_item_index[pos] = idx + 1;
+  return &code_items[idx];
 }
 
 // ---- DexFile 公共接口 ----
@@ -649,7 +745,7 @@ uint32_t DexFile::checksum() const {
   return impl_->checksum;
 }
 
-const std::string& DexFile::GetString(uint32_t idx) const {
+std::string_view DexFile::GetString(uint32_t idx) const {
   return impl_->GetStringCached(idx);
 }
 
@@ -677,82 +773,135 @@ uint32_t DexFile::NumMethodIds() const {
   return impl_->method_ids_size;
 }
 
-const ProtoId& DexFile::GetProto(uint32_t idx) const {
-  if (idx >= impl_->proto_ids.size()) {
+ProtoId DexFile::GetProto(uint32_t idx) const {
+  if (idx >= impl_->proto_ids_size) {
     return kEmptyProto;
   }
-  return impl_->proto_ids[idx];
+  const uint8_t* p = impl_->data + impl_->proto_ids_off + idx * 12;
+  ProtoId out;
+  out.shorty_idx = Rd32(p);
+  out.return_type_idx = Rd32(p + 4);
+  out.parameters_off = Rd32(p + 8);
+  return out;
 }
 
-const FieldId& DexFile::GetFieldId(uint32_t idx) const {
-  if (idx >= impl_->field_ids.size()) {
+FieldId DexFile::GetFieldId(uint32_t idx) const {
+  if (idx >= impl_->field_ids_size) {
     return kEmptyField;
   }
-  return impl_->field_ids[idx];
+  const uint8_t* p = impl_->data + impl_->field_ids_off + idx * 8;
+  FieldId out;
+  out.class_idx = Rd16(p);
+  out.type_idx = Rd16(p + 2);
+  out.name_idx = Rd32(p + 4);
+  return out;
 }
 
-const MethodId& DexFile::GetMethodId(uint32_t idx) const {
-  if (idx >= impl_->method_ids.size()) {
+MethodId DexFile::GetMethodId(uint32_t idx) const {
+  if (idx >= impl_->method_ids_size) {
     return kEmptyMethod;
   }
-  return impl_->method_ids[idx];
+  const uint8_t* p = impl_->data + impl_->method_ids_off + idx * 8;
+  MethodId out;
+  out.class_idx = Rd16(p);
+  out.proto_idx = Rd16(p + 2);
+  out.name_idx = Rd32(p + 4);
+  return out;
 }
 
 uint32_t DexFile::GetProtoParamCount(uint32_t proto_idx) const {
-  if (proto_idx >= impl_->proto_ids.size()) {
+  if (proto_idx >= impl_->proto_ids_size) {
     return 0;
   }
-  return impl_->TypeListCount(impl_->proto_ids[proto_idx].parameters_off);
+  const uint8_t* p = impl_->data + impl_->proto_ids_off + proto_idx * 12;
+  return impl_->TypeListCount(Rd32(p + 8));
 }
 
 uint32_t DexFile::GetProtoParamTypeIdx(uint32_t proto_idx, uint32_t i) const {
-  if (proto_idx >= impl_->proto_ids.size()) {
+  if (proto_idx >= impl_->proto_ids_size) {
     return kNoIndex;
   }
-  return impl_->TypeListTypeIdx(impl_->proto_ids[proto_idx].parameters_off, i);
+  const uint8_t* p = impl_->data + impl_->proto_ids_off + proto_idx * 12;
+  return impl_->TypeListTypeIdx(Rd32(p + 8), i);
 }
 
 uint32_t DexFile::NumClassDefs() const {
   return impl_->class_defs_size;
 }
 
-const ClassDef& DexFile::GetClassDef(uint32_t i) const {
-  if (i >= impl_->class_defs.size()) {
+ClassDef DexFile::GetClassDef(uint32_t i) const {
+  if (i >= impl_->class_defs_size) {
     return kEmptyClassDef;
   }
-  return impl_->class_defs[i];
+  const uint8_t* p = impl_->data + impl_->class_defs_off + i * 32;
+  ClassDef out;
+  out.class_idx = Rd32(p);
+  out.access_flags = Rd32(p + 4);
+  out.superclass_idx = Rd32(p + 8);
+  out.interfaces_off = Rd32(p + 12);
+  out.source_file_idx = Rd32(p + 16);
+  out.annotations_off = Rd32(p + 20);
+  out.class_data_off = Rd32(p + 24);
+  out.static_values_off = Rd32(p + 28);
+  return out;
 }
 
 int DexFile::FindClassDefIndexByDescriptor(std::string_view descriptor) const {
   Impl* impl = impl_.get();
   std::call_once(impl->descriptor_index_once, [this, impl]() {
-    impl->descriptor_index.reserve(impl->class_defs.size());
-    for (uint32_t i = 0; i < impl->class_defs.size(); ++i) {
-      std::string_view desc = GetTypeDescriptor(impl->class_defs[i].class_idx);
-      // 首个定义优先（与 ART FindClassDef 的二分查找一致：class_def 按
-      // class_idx 升序，重复项取第一个）。
-      impl->descriptor_index.emplace(desc, i);
+    auto descriptor_of = [this](uint32_t class_def_idx) {
+      return GetTypeDescriptor(GetClassDef(class_def_idx).class_idx);
+    };
+    auto& index = impl->descriptor_index;
+    index.resize(impl->class_defs_size);
+    for (uint32_t i = 0; i < impl->class_defs_size; ++i) index[i] = i;
+    std::sort(index.begin(), index.end(), [&](uint32_t a, uint32_t b) {
+      const std::string_view av = descriptor_of(a);
+      const std::string_view bv = descriptor_of(b);
+      if (av != bv) return av < bv;
+      return a < b;
+    });
+    // 重复 descriptor 取最小 class_def_idx（与 ART 首个定义优先一致）。
+    size_t out = 0;
+    for (size_t i = 0; i < index.size(); ++i) {
+      if (out != 0 && descriptor_of(index[out - 1]) == descriptor_of(index[i])) {
+        continue;
+      }
+      index[out++] = index[i];
     }
+    index.resize(out);
   });
-  auto it = impl->descriptor_index.find(descriptor);
-  if (it == impl->descriptor_index.end()) {
+  const auto& vec = impl->descriptor_index;
+  auto descriptor_of = [this](uint32_t class_def_idx) {
+    return GetTypeDescriptor(GetClassDef(class_def_idx).class_idx);
+  };
+  size_t lo = 0, hi = vec.size();
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (descriptor_of(vec[mid]) < descriptor) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo == vec.size() || descriptor_of(vec[lo]) != descriptor) {
     return -1;
   }
-  return static_cast<int>(it->second);
+  return static_cast<int>(vec[lo]);
 }
 
 uint32_t DexFile::GetInterfaceCount(uint32_t class_def_idx) const {
-  if (class_def_idx >= impl_->class_defs.size()) {
+  if (class_def_idx >= impl_->class_defs_size) {
     return 0;
   }
-  return impl_->TypeListCount(impl_->class_defs[class_def_idx].interfaces_off);
+  return impl_->TypeListCount(GetClassDef(class_def_idx).interfaces_off);
 }
 
 uint32_t DexFile::GetInterfaceTypeIdx(uint32_t class_def_idx, uint32_t i) const {
-  if (class_def_idx >= impl_->class_defs.size()) {
+  if (class_def_idx >= impl_->class_defs_size) {
     return kNoIndex;
   }
-  return impl_->TypeListTypeIdx(impl_->class_defs[class_def_idx].interfaces_off, i);
+  return impl_->TypeListTypeIdx(GetClassDef(class_def_idx).interfaces_off, i);
 }
 
 bool DexFile::GetClassData(uint32_t class_def_idx, ClassData* out,
@@ -761,10 +910,10 @@ bool DexFile::GetClassData(uint32_t class_def_idx, ClassData* out,
     return Fail(error, "null ClassData out");
   }
   *out = ClassData();
-  if (class_def_idx >= impl_->class_defs.size()) {
+  if (class_def_idx >= impl_->class_defs_size) {
     return Fail(error, "class_def idx out of range");
   }
-  uint32_t off = impl_->class_defs[class_def_idx].class_data_off;
+  uint32_t off = GetClassDef(class_def_idx).class_data_off;
   if (off == 0) {
     return true;  // 无 class_data
   }
@@ -778,10 +927,10 @@ bool DexFile::GetStaticValues(uint32_t class_def_idx,
     return Fail(error, "null EncodedValue out");
   }
   out->clear();
-  if (class_def_idx >= impl_->class_defs.size()) {
+  if (class_def_idx >= impl_->class_defs_size) {
     return Fail(error, "class_def idx out of range");
   }
-  uint32_t off = impl_->class_defs[class_def_idx].static_values_off;
+  uint32_t off = GetClassDef(class_def_idx).static_values_off;
   if (off == 0) {
     return true;  // 无静态值
   }

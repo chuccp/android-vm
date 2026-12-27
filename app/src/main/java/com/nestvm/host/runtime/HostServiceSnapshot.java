@@ -358,6 +358,7 @@ public final class HostServiceSnapshot {
         }
         values.append("locale.language=").append(locale.getLanguage()).append('\n');
         values.append("locale.country=").append(locale.getCountry()).append('\n');
+        values.append("locale.script=").append(locale.getScript()).append('\n');
         values.append("locale.tag=").append(locale.toLanguageTag()).append('\n');
     }
 

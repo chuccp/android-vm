@@ -970,6 +970,36 @@ Value CtxGetApplicationInfo(VMState& state, VObject* self, const Value* args, si
         SetAppInfoString(state, created, "primaryCpuAbi", "arm64-v8a");
         SetAppInfoString(state, created, "nativeLibraryRootDir",
                          data_dir + "/lib");
+        // AOSP LoadedApk/ContextImpl：Context.getApplicationInfo() 返回已安装
+        // 应用的 ApplicationInfo，<uses-sdk> 与 <application> 标志位必须来自
+        // 当前 APK manifest。此前这些 int 字段保持 0，会让 ACCS 等库按
+        // targetSdkVersion < 26 走 legacy bindService 分支（不 startService），
+        // 在一次性 onServiceConnected 内 unbind 后直接触发 onDestroy
+        // → Process.killProcess(self) 结束整个 guest 会话。
+        if (state.manifest != nullptr) {
+          const nestvm::apk::ManifestInfo& mi = *state.manifest;
+          auto set_int = [&](const char* field_name, int32_t value) {
+            VField* f = FindInfoField(created, field_name);
+            if (f == nullptr) return;
+            if (f->type_descriptor == "I") {
+              std::memcpy(created->field_data() + f->offset, &value, sizeof(value));
+            } else if (f->type_descriptor == "Z") {
+              uint8_t b = value ? 1 : 0;
+              std::memcpy(created->field_data() + f->offset, &b, sizeof(b));
+            }
+          };
+          set_int("targetSdkVersion", mi.target_sdk > 0 ? mi.target_sdk : 35);
+          set_int("minSdkVersion", mi.min_sdk > 0 ? mi.min_sdk : 23);
+          uint32_t flags = 0;
+          if (mi.has_code) flags |= 0x4;
+          if (mi.debuggable) flags |= 0x2;
+          if (mi.large_heap) flags |= 0x1000000;
+          set_int("flags", static_cast<int32_t>(flags));
+          set_int("theme", mi.application_theme);
+          set_int("uid", state.guest.services.vm_process_id != 0
+                             ? state.guest.services.vm_process_id
+                             : 10001);
+        }
         std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
         if (g_context_app_info == nullptr) g_context_app_info = created;
         app_info = g_context_app_info;

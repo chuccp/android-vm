@@ -14,6 +14,10 @@ import com.nestvm.host.scene.model.SceneStore;
 
 /** Host IME proxy lifecycle for TEXT_EDITABLE nodes. */
 public final class EditorController {
+    /** IME 调试日志开关：setprop log.tag.NestVmImeDbg DEBUG 打开，默认关闭。 */
+    private static final boolean IME_DBG =
+            android.util.Log.isLoggable("NestVmImeDbg", android.util.Log.DEBUG);
+
     public interface ImeListener {
         void onTextChanged(int objectId, String text, int selectionStart,
                            int selectionEnd, int eventKind);
@@ -61,7 +65,7 @@ public final class EditorController {
             }
         }
         if (target == null) {
-            if (lastFocusedObjectId != 0) {
+            if (IME_DBG && lastFocusedObjectId != 0) {
                 android.util.Log.i("NestVmImeDbg", "sync no editable target, clear " + lastFocusedObjectId);
             }
             hideEditor();
@@ -83,10 +87,12 @@ public final class EditorController {
         }
         hiddenFocusedObjectId = 0;
         boolean newFocus = target.objectId != lastFocusedObjectId;
-        android.util.Log.i("NestVmImeDbg", "sync target=" + target.objectId
-                + " cls=" + target.className + " newFocus=" + newFocus
-                + " vis=" + geometry.isEffectivelyVisible(target)
-                + " editorId=" + (editor == null ? -1 : editor.boundObjectId()));
+        if (IME_DBG) {
+            android.util.Log.i("NestVmImeDbg", "sync target=" + target.objectId
+                    + " cls=" + target.className + " newFocus=" + newFocus
+                    + " vis=" + geometry.isEffectivelyVisible(target)
+                    + " editorId=" + (editor == null ? -1 : editor.boundObjectId()));
+        }
         bindEditor(target, newFocus, newFocus);
         lastFocusedObjectId = target.objectId;
     }
@@ -125,18 +131,22 @@ public final class EditorController {
             });
             host.addView(editor, new FrameLayout.LayoutParams(1, 1));
         }
-        android.util.Log.i("NestVmImeDbg", "bindEditor id=" + node.objectId
-                + " requestFocus=" + requestFocus + " showIme=" + showIme
-                + " bounds=" + java.util.Arrays.toString(node.bounds));
+        if (IME_DBG) {
+            android.util.Log.i("NestVmImeDbg", "bindEditor id=" + node.objectId
+                    + " requestFocus=" + requestFocus + " showIme=" + showIme
+                    + " bounds=" + java.util.Arrays.toString(node.bounds));
+        }
         editor.bind(node.objectId, node.text, node.inputType, requestFocus);
         editor.setVisibility(View.VISIBLE);
         position(node);
         editor.bringToFront();
         if (showIme) {
             boolean shown = showIme();
-            android.util.Log.i("NestVmImeDbg", "showIme result=" + shown
-                    + " bound=" + editor.boundObjectId() + " vis=" + editor.getVisibility()
-                    + " parent=" + (editor.getParent() != null));
+            if (IME_DBG) {
+                android.util.Log.i("NestVmImeDbg", "showIme result=" + shown
+                        + " bound=" + editor.boundObjectId() + " vis=" + editor.getVisibility()
+                        + " parent=" + (editor.getParent() != null));
+            }
         }
     }
 

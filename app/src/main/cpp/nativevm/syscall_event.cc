@@ -470,7 +470,10 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
     std::shared_ptr<TimerState> timer;
     std::shared_ptr<SignalFdState> signal_fd;
   };
-  std::vector<Candidate> candidates;
+  // 复用线程本地缓冲：epoll_wait 在 guest 线程里是热路径（实测 20s 内
+  // 17 万+ 次调用），每次构造两个 vector 会产生大量 malloc/free 抖动。
+  thread_local std::vector<Candidate> candidates;
+  candidates.clear();
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto epoll = files_.find(epoll_fd);
@@ -496,8 +499,11 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
       ++entry;
     }
   }
-  std::vector<pollfd> host_fds;
-  host_fds.reserve(candidates.size());
+  thread_local std::vector<pollfd> host_fds;
+  host_fds.clear();
+  if (host_fds.capacity() < candidates.size() + 2) {
+    host_fds.reserve(candidates.size() + 2);
+  }
   for (const Candidate &candidate : candidates) {
     host_fds.push_back(candidate.host);
   }

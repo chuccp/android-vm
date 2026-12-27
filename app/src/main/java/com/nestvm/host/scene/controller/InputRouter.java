@@ -33,6 +33,12 @@ public final class InputRouter {
     public static final int OWNER_VIEWPORT = 5;
     public static final int OWNER_GUEST = 6;
 
+    /** 输入/IME 调试日志开关：setprop log.tag.NestVmImeDbg DEBUG 打开，默认关闭。 */
+    private static final boolean IME_DBG =
+            android.util.Log.isLoggable("NestVmImeDbg", android.util.Log.DEBUG);
+    private static final int OVERSCROLL_SLOT_FAST = 1;
+    private static final int OVERSCROLL_SLOT_SLOW = 2;
+
     private final View host;
     private final SceneStore store;
     private final SceneGeometry geometry;
@@ -66,6 +72,8 @@ public final class InputRouter {
     private boolean rawTouchCancelled;
     private boolean rawTouchSuppressed;
     private boolean rawGuestGesture;
+    /** 已排队的 overscroll 抓取槽位（见 scheduleOverscrollCapture）。 */
+    private int overscrollSlotsScheduled;
     private boolean drawerScrimTap;
     private final DrawerController drawers;
     private final int drawerEdgePx;
@@ -161,7 +169,9 @@ public final class InputRouter {
         }
         long start = System.nanoTime();
         String status = NativeBridge.nativeDispatchViewObjectClick(objectId);
-        android.util.Log.i("NestVmImeDbg", "semanticClick id=" + objectId + " -> " + status);
+        if (IME_DBG) {
+            android.util.Log.i("NestVmImeDbg", "semanticClick id=" + objectId + " -> " + status);
+        }
         hostViews.dispatchInput(objectId, new SceneRoutedEvent(
                 SceneRoutedEvent.TYPE_CLICK, objectId, 0f, 0f, 0, ""));
         diagnostics.recordInputToGuest(System.nanoTime() - start);
@@ -623,15 +633,17 @@ public final class InputRouter {
                     }
                     pressHostView(hit);
                     gestureHitObjectId = hit.objectId;
-                    android.util.Log.i("NestVmImeDbg", "down xy=" + event.getX() + "," + event.getY()
-                            + " hit=" + hit.objectId + " cls=" + hit.className
-                            + " role=" + hit.semanticRole + " rp=" + hit.renderPath
-                            + " flags=" + hit.flags + " bounds="
-                            + java.util.Arrays.toString(hit.bounds)
-                            + " parent=" + hit.parentId + " layer=" + hit.layerId
-                            + " layers=" + store.index().layers().size()
-                            + " activeLayer=" + (overlay.activeOverlayLayer() == null ? -1 : overlay.activeOverlayLayer().layerId)
-                            + " children=" + hitChildrenSummary(hit));
+                    if (IME_DBG) {
+                        android.util.Log.i("NestVmImeDbg", "down xy=" + event.getX() + "," + event.getY()
+                                + " hit=" + hit.objectId + " cls=" + hit.className
+                                + " role=" + hit.semanticRole + " rp=" + hit.renderPath
+                                + " flags=" + hit.flags + " bounds="
+                                + java.util.Arrays.toString(hit.bounds)
+                                + " parent=" + hit.parentId + " layer=" + hit.layerId
+                                + " layers=" + store.index().layers().size()
+                                + " activeLayer=" + (overlay.activeOverlayLayer() == null ? -1 : overlay.activeOverlayLayer().layerId)
+                                + " children=" + hitChildrenSummary(hit));
+                    }
                     final boolean insideDrawer = openDrawer != null
                             && overlayLayer == null
                             && geometry.isInside(hit, openDrawer);
@@ -667,13 +679,17 @@ public final class InputRouter {
                         }
                     }
                     if (editable) {
-                        android.util.Log.i("NestVmImeDbg", "hit editable id=" + hit.objectId
-                                + " cls=" + hit.className + " flags=" + hit.flags
-                                + " focused=" + ((hit.flags & SceneSemantics.FLAG_FOCUSED) != 0));
+                        if (IME_DBG) {
+                            android.util.Log.i("NestVmImeDbg", "hit editable id=" + hit.objectId
+                                    + " cls=" + hit.className + " flags=" + hit.flags
+                                    + " focused=" + ((hit.flags & SceneSemantics.FLAG_FOCUSED) != 0));
+                        }
                         String fs = semanticFocus(hit.objectId, true);
-                        android.util.Log.i("NestVmImeDbg", "semanticFocus=" + fs);
+                        if (IME_DBG) {
+                            android.util.Log.i("NestVmImeDbg", "semanticFocus=" + fs);
+                        }
                         editor.focus(hit);
-                    } else if (hit != null && hit.className != null
+                    } else if (IME_DBG && hit != null && hit.className != null
                             && hit.className.contains("Edit")) {
                         android.util.Log.i("NestVmImeDbg", "hit non-editable id=" + hit.objectId
                                 + " cls=" + hit.className + " flags=" + hit.flags);
@@ -799,7 +815,7 @@ public final class InputRouter {
             pressedNavObjectId = 0;
         }
         if (action == MotionEvent.ACTION_CANCEL) pressedNavObjectId = 0;
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+        if (IME_DBG && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
             android.util.Log.i("NestVmImeDbg", "up action=" + action + " scroll="
                     + scrollGestureConsumed + " cancelled=" + rawTouchCancelled
                     + " suppressed=" + rawTouchSuppressed + " rawGuest=" + rawGuestGesture);
@@ -1141,8 +1157,22 @@ public final class InputRouter {
                 event.getDownTime(), event.getEventTime(), xs, ys, ids,
                 event.getMetaState(), event.getSource(), event.getFlags());
         diagnostics.recordInputToGuest(System.nanoTime() - start);
-        host.postDelayed(this::captureTransientOverscroll, 8);
-        host.postDelayed(this::captureTransientOverscroll, 32);
+        scheduleOverscrollCapture(OVERSCROLL_SLOT_FAST, 8);
+        scheduleOverscrollCapture(OVERSCROLL_SLOT_SLOW, 32);
+    }
+
+    /**
+     * 排一次延迟 overscroll 抓取。每个延迟槽同时只保留一个待执行任务：拖拽期间每条
+     * MOVE 原本各自排两次（8ms + 32ms），一次手势能堆出几十次 JNI 调用；合并后槽位在
+     * 任务触发前不再重复排队，单次触摸的抓取时序与原来完全一致。
+     */
+    private void scheduleOverscrollCapture(int slot, long delayMs) {
+        if ((overscrollSlotsScheduled & slot) != 0) return;
+        overscrollSlotsScheduled |= slot;
+        host.postDelayed(() -> {
+            overscrollSlotsScheduled &= ~slot;
+            captureTransientOverscroll();
+        }, delayMs);
     }
 
     private void dispatchRawTouchCancel(MotionEvent source) {

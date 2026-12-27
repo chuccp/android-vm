@@ -1,5 +1,6 @@
 #include "core/event_loop.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include "core/vm_types.h"
 
 #if defined(__linux__)
+#include <android/log.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -21,6 +23,9 @@ namespace nestvm::runtime {
 namespace {
 struct GuestEventLoopState {
   std::mutex mu;
+  // 该 eventfd 所属会话（仅用于识别「本线程正在跑该会话 UI tick」）。每次解析都会
+  // 写同一个值，用原子量避免与唤醒路径的无锁读形成数据竞争。
+  std::atomic<VMState*> owner{nullptr};
 #if defined(__linux__)
   int epfd = -1;
   int fd = -1;
@@ -36,9 +41,20 @@ struct GuestEventLoopState {
 
 GuestEventLoopState& EventLoopFor(VMState* state) {
   VMState* owner = state != nullptr ? state : scope::CurrentVMState();
-  return SessionDataFor<GuestEventLoopState>(owner);
+  GuestEventLoopState& el = SessionDataFor<GuestEventLoopState>(owner);
+  el.owner.store(owner, std::memory_order_relaxed);
+  return el;
 }
+
+// 本线程正在执行 UI tick 的会话（未执行时为 nullptr）。
+thread_local const VMState* t_ui_tick_state = nullptr;
 }  // namespace
+
+void GuestEventLoopUiTickBegin(VMState* state) { t_ui_tick_state = state; }
+
+void GuestEventLoopUiTickEnd(VMState* state) {
+  if (t_ui_tick_state == state) t_ui_tick_state = nullptr;
+}
 
 void GuestEventLoopInit() {
   GuestEventLoopState& el = EventLoopFor(nullptr);
@@ -91,12 +107,24 @@ void GuestEventLoopWake() { GuestEventLoopWakeForState(nullptr); }
 
 void GuestEventLoopWakeForState(VMState* state) {
   GuestEventLoopState& el = EventLoopFor(state);
+  // 不能因为「本线程正在执行 UI tick」就跳过写 eventfd：同一 VMState 的
+  // eventfd 同时被主循环与 guest HandlerThread/Looper 线程的 MessageQueue
+  // 等待（VmThreadWaitEventLoop）。跳过会导致停止/取消时其它等待线程永久
+  // 睡在 epoll_wait(-1)，会话收尾卡死、整份 RuntimeContext 无法释放。
+  // 一次 eventfd write 成本很低，正确性优先。
   std::lock_guard<std::mutex> lock(el.mu);
 #if defined(__linux__)
   if (el.fd >= 0) {
     uint64_t one = 1;
     ssize_t ignored = write(el.fd, &one, sizeof(one));
-    (void)ignored;
+    if (ignored >= 0) {
+      static std::atomic<int> logged_wake{0};
+      if (logged_wake.fetch_add(1, std::memory_order_relaxed) < 4) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                            "evloop_wake host_tid=%d state=%p fd=%d",
+                            (int)::gettid(), (void*)state, el.fd);
+      }
+    }
   }
 #else
   el.pending = true;
@@ -121,6 +149,15 @@ int GuestEventLoopWaitMsForState(VMState* state, int timeout_ms) {
   int epfd = el.epfd;
   int efd = el.fd;
   lock.unlock();
+  if (timeout_ms < 0) {
+    static thread_local int logged_wait = 0;
+    if (logged_wait < 2) {
+      ++logged_wait;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                          "evloop_wait_inf host_tid=%d state=%p epfd=%d fd=%d",
+                          (int)::gettid(), (void*)state, epfd, efd);
+    }
+  }
   epoll_event ev{};
   int n = epoll_wait(epfd, &ev, 1, timeout_ms);
   if (n > 0) {

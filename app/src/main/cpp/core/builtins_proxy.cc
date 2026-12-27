@@ -381,8 +381,8 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     m.code = nullptr;
     m.dex_file = nullptr;
     m.method_idx = 0;
-    m.jni_native_fn = nullptr;
-    m.native_fn = ToIntrinsicSlot(kProxyTrampolines[i]);
+    m.SetJniNativeFn(nullptr);
+    m.SetNativeFn(ToIntrinsicSlot(kProxyTrampolines[i]));
     k->virtual_methods.push_back(m);
     {
       std::lock_guard<std::mutex> lk(g_proxy_mu);
@@ -393,11 +393,10 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     VMethod init;
     init.declaring = k;
     init.name = "<init>";
-    init.shorty = "VL";
     init.param_types = {"Ljava/lang/reflect/InvocationHandler;"};
     init.return_type = "V";
     init.access_flags = 0x1u | 0x10000u; // public <init>
-    init.native_fn = ToIntrinsicSlot(ProxyInitHandler);
+    init.SetNativeFn(ToIntrinsicSlot(ProxyInitHandler));
     k->direct_methods.push_back(init);
   }
   state.linker->RegisterBuiltinClass(k);

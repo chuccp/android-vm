@@ -87,6 +87,7 @@
 #include "diagnostics/device_exam/device_exam_api.h"
 #include "diagnostics/progress_log.h"
 #include "framework/lifecycle_driver.h"
+#include "memory/clean_page_reclaimer.h"
 #include "framework/render.h"
 #include "vm_jni/jni_env.h"
 #include "native_binding/native_manager.h"
@@ -996,6 +997,8 @@ jboolean NativeAppProcessRelaunchRequested(JNIEnv*, jclass, jint id) {
 void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
   auto process = nestvm::session::AppProcessManager::Instance().Find(id);
   if (process == nullptr) return;
+  __android_log_print(ANDROID_LOG_WARN, "NestVmHostStop", "NativeStopAppProcess id=%d tid=%d",
+                      static_cast<int>(id), static_cast<int>(::gettid()));
   if (process->vm_state != nullptr) {
     nestvm::runtime::RequestGuestExecutionCancelForState(process->vm_state);
   }
@@ -1008,8 +1011,18 @@ void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
 void NativeSuspendAppProcess(JNIEnv*, jclass, jint id) {
   auto process = nestvm::session::AppProcessManager::Instance().Find(id);
   if (process == nullptr || process->vm_state == nullptr) return;
-  nestvm::runtime::GuestSessionSuspend(
-      static_cast<nestvm::runtime::VMState*>(process->vm_state));
+  auto* state = static_cast<nestvm::runtime::VMState*>(process->vm_state);
+  nestvm::runtime::GuestSessionSuspend(state);
+  if (state != nullptr && state->native_address_space != nullptr) {
+    // 给仍在 JIT 块边界的线程一个极短退出窗口；块本身都是微秒级，随后该
+    // 会话没有线程停留在生成代码里，可以安全回收其全部共享块与代码页。
+    ::usleep(20000);
+    auto* space = static_cast<nestvm::nativevm::GuestAddressSpace*>(
+        state->native_address_space);
+    space->InvalidateAllCode();
+    nestvm::nativevm::RetireSharedNativeBlocksForAddressSpace(
+        reinterpret_cast<uintptr_t>(space));
+  }
 }
 
 void NativeResumeAppProcess(JNIEnv*, jclass, jint id) {
@@ -1302,6 +1315,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(nestvm::contract::NativeDispatchImeAction)},
     {"nativeRequestUiSnapshot", "()V",
      reinterpret_cast<void*>(nestvm::contract::NativeRequestUiSnapshot)},
+    {"nativeBeginFrame", "(IJ)V",
+     reinterpret_cast<void*>(nestvm::contract::NativeBeginFrame)},
     {"nativePopupTake", "()[B",
      reinterpret_cast<void*>(nestvm::contract::NativePopupTake)},
     {"nativeSqliteTake", "()[B",
@@ -1952,6 +1967,7 @@ extern "C" __attribute__((visibility("default"))) bool NestVmSessionEnqueuePopup
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+  nestvm::memory::ConfigureAllocatorForLowMemory();
   nestvm::diagnostics::InstallDeviceExamServices();
   nestvm::runtime::SetSessionProgressHooks(&nestvm::diagnostics::AppendProgress,
                                            &nestvm::diagnostics::ClearProgress);

@@ -2132,24 +2132,6 @@ bool ReadPaintShader(VObject* paint, nestvm::runtime::SkiaShaderSpec* shader) {
           reinterpret_cast<VObject*>(GetRefField(filter, mode_field->offset)));
     }
   }
-  {
-    static int logged_xfer = 0;
-    VObject* xo = object_field("mXfermode");
-    if (xo != nullptr && logged_xfer++ < 20) {
-      VField* mf = FindInstanceField(xo->klass, "mode");
-      int ord = -1;
-      if (mf != nullptr) {
-        VObject* mo = reinterpret_cast<VObject*>(GetRefField(xo, mf->offset));
-        if (mo != nullptr && mo->klass != nullptr) {
-          VField* of = FindInstanceField(mo->klass, "ordinal");
-          if (of != nullptr) ord = GetIField(mo, of->offset);
-        }
-      }
-      __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
-                          "READ cls=%s mf=%p ord=%d blend=%d", xo->klass->descriptor.c_str(),
-                          (void*)mf, ord, shader->blend_mode);
-    }
-  }
   VObject* mask = object_field("mMaskFilter");
   if (mask != nullptr && mask->klass != nullptr &&
       mask->klass->descriptor == "Landroid/graphics/BlurMaskFilter;") {
@@ -2402,25 +2384,6 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
       stroke, style, PaintStrokeCapOrdinal(paint),
       PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
       &host_shader);
-  {
-    static int dbg_r = 0;
-    if (dbg_r++ < 40) {
-      int amin = 255, amax = 0, nonzero = 0, opaque = 0;
-      for (size_t i = 0; i < pixels.size(); i++) {
-        int a = (static_cast<uint32_t>(pixels[i]) >> 24) & 255;
-        amin = std::min(amin, a); amax = std::max(amax, a);
-        if (pixels[i] != 0) nonzero++;
-        if (a == 255) opaque++;
-      }
-      __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
-                          "RAST ok=%d %dx%d color=%08x blur=%.2f bstyle=%d blend=%d hblend=%d ext=%d px=%zu amin=%d amax=%d nz=%d opaque=%d",
-                          skia_ok ? 1 : 0, width, height, PaintColor(paint),
-                          shader.mask_blur_radius, shader.mask_blur_style,
-                          blend_mode, host_shader.blend_mode,
-                          canvas->has_external_pixels() ? 1 : 0, pixels.size(),
-                          amin, amax, nonzero, opaque);
-    }
-  }
   if (!skia_ok) return false;
   canvas->DrawBitmapBlock(pixels.data(), width, height, 0, 0, width,
                           height, static_cast<float>(left),
@@ -3577,6 +3540,9 @@ Value CanvasClipPath(VMState& state, VObject* self, const Value* args, size_t n,
                                 static_cast<int32_t>(commands.size()),
                                 fill_type);
   }
+  if (cx->has_external_pixels()) {
+    cx->ClipPathMask(commands, fill_type);
+  }
   Value r{};
   r.i = 1;
   return r;
@@ -4009,11 +3975,6 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
-    if (std::fabs(rect[2] - rect[0] - 80.0f) < 1.0f && std::fabs(rect[3] - rect[1] - 134.0f) < 1.0f) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDraw",
-                          "RR 80x134 color=%08x alpha=%d blur=%.2f",
-                          PaintColor(paint), PaintAlpha(paint), shader.mask_blur_radius);
-    }
     RasterizePathCommands(
         cx, RoundedRectPathCommands(rect[0], rect[1], rect[2], rect[3],
                                     args[1].f, args[2].f),
@@ -4111,17 +4072,6 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
   }
   nestvm::runtime::SkiaShaderSpec shader;
   const bool has_shader = ReadPaintShader(paint, &shader);
-  {
-    static int dbg_draw = 0;
-    if (dbg_draw++ < 80) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
-                          "PATH#%d ext=%d hs=%d cmd=%zu style=%d color=%08x blur=%.2f bstyle=%d blend=%d",
-                          dbg_draw, cx->has_external_pixels() ? 1 : 0,
-                          has_shader ? 1 : 0, command_data.size(), style, color,
-                          shader.mask_blur_radius, shader.mask_blur_style,
-                          shader.blend_mode);
-    }
-  }
   // AOSP HWUI 语义：Canvas.drawPath 只把矢量 Path 记进显示列表（RenderNode），
   // 栅格化由宿主 GPU 完成。VM 之前在这里用 Skia 软件光栅化整条路径，再把
   // 位图块拷进命令流 —— 圆角图片（Fresco RoundedBitmapDrawable）这类 drawPath
@@ -4206,14 +4156,6 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
     if (cx->has_external_pixels()) {
       blend_mode = shader.blend_mode;
       host_shader.blend_mode = -1;
-    }
-    {
-      static int dbg_count = 0;
-      if (blend_mode >= 0 && dbg_count++ < 8) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmDbgXfer",
-                            "drawPath ext blend=%d blur=%.2f", blend_mode,
-                            shader.mask_blur_radius);
-      }
     }
     std::vector<int32_t> pixels;
     if (nestvm::runtime::RequestSkiaPathRaster(
@@ -4316,15 +4258,6 @@ Value CanvasDrawBitmap4(VMState& state, VObject* self, const Value* args, size_t
   CopyBitmapEncodedBytes(cx->bitmap_owner(), reinterpret_cast<VObject*>(args[0].ref));
   VObject* paint = n >= 4 ? reinterpret_cast<VObject*>(args[3].ref) : nullptr;
   BitmapPaintParams pp = ReadBitmapPaint(paint);
-  if (w == 80 && (h == 132 || h == 134)) {
-    static int dbg_bm = 0;
-    if (dbg_bm++ < 20) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDraw",
-                          "80x%d paint=%p alpha=%d color=%08x maxA=%d",
-                          h, (void*)paint, pp.alpha, PaintColor(paint),
-                          buf != nullptr ? (static_cast<uint32_t>(buf[40 + 40 * w]) >> 24) : -1);
-    }
-  }
   cx->DrawBitmapBlock(buf, w, h, 0, 0, w, h, args[1].f, args[2].f, args[1].f + w,
                       args[2].f + h, ShareGuestBitmapPixels(bo, buf, w, h),
                       pp.blend_mode, pp.alpha, pp.color_filter, pp.filter_mode);
@@ -4496,7 +4429,7 @@ void AddIntrinsic(VClass* klass, const char* name, std::vector<std::string> para
       m.declaring = klass;
       m.access_flags = access;
       m.code = nullptr;
-      m.native_fn = ToIntrinsicSlot(fn);
+      m.SetNativeFn(ToIntrinsicSlot(fn));
       return;
     }
   }
@@ -4506,7 +4439,7 @@ void AddIntrinsic(VClass* klass, const char* name, std::vector<std::string> para
       m.declaring = klass;
       m.access_flags = access;
       m.code = nullptr;
-      m.native_fn = ToIntrinsicSlot(fn);
+      m.SetNativeFn(ToIntrinsicSlot(fn));
       return;
     }
   }
@@ -4520,10 +4453,9 @@ void AddIntrinsic(VClass* klass, const char* name, std::vector<std::string> para
   for (const auto& p : m.param_types) {
     shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
   }
-  m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   klass->direct_methods.push_back(std::move(m));
 }
 
@@ -4822,7 +4754,7 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                  if (n < 1) return Value{};
                  state.guest.input.touch_pressed[self] = args[0].i != 0;
                  nestvm::runtime::RefreshViewDrawableState(state, self);
-                 state.guest.view.layout_requested = true;
+                 RequestGuestLayout(state);
                  return Value{};
                });
   AddIntrinsic(view, "isPressed", {}, "Z", kAccPublic,

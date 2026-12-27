@@ -171,7 +171,12 @@ final class McpVmGateway {
             if (activity.mcpIsRunning()) {
                 JSONObject current = statusOnMain(activity);
                 JSONObject session = current.getJSONObject("session");
-                if (entry.apk.getName().equals(session.optString("apk", ""))) {
+                // 宿主 running 标志在启动时置位、靠 onTaskFinished 清；guest 会话
+                // 循环自行退出时它不会翻转，于是已死会话会被判成 already_running，
+                // 应用永远无法重新拉起（实测高德会话退出后只剩一张冻结旧帧，
+                // 只能 force-stop 宿主）。是否真在跑以原生会话存活为准。
+                boolean nativeAlive = session.optBoolean("native_session", false);
+                if (nativeAlive && entry.apk.getName().equals(session.optString("apk", ""))) {
                     return new JSONObject()
                             .put("package", entry.packageName)
                             .put("apk", entry.apk.getName())

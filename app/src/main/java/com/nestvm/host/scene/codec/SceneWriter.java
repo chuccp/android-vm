@@ -233,12 +233,18 @@ public final class SceneWriter {
         out.u32(resource.generation);
         out.u64(resource.contentHash);
         out.u8(resource.kind);
-        out.u8(0);
+        boolean byHandle = resource.handle != 0 && !resource.hasBytes();
+        out.u8(byHandle ? 1 : 0);
         out.u16(0);
         out.i32(resource.dimensions[0]);
         out.i32(resource.dimensions[1]);
         out.f32(resource.density);
         out.u32(resource.colorSpace);
+        if (byHandle) {
+            out.u32(8);
+            out.u64(resource.handle);
+            return;
+        }
         int length = resource.bytes == null ? 0 : resource.bytesLength;
         out.u32(length);
         if (length > 0) out.out.write(resource.bytes, resource.bytesOffset, length);

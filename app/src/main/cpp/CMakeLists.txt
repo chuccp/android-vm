@@ -20,6 +20,11 @@ if(NESTVM_CALL_DIAGNOSTICS)
   add_compile_definitions(NESTVM_CALL_DIAGNOSTICS=1)
 endif()
 
+option(NESTVM_BIG_ALLOC_LOG "Log heap allocations >= 2MB with call sites (memory attribution)" OFF)
+if(NESTVM_BIG_ALLOC_LOG)
+  add_compile_definitions(NESTVM_BIG_ALLOC_LOG=1)
+endif()
+
 option(NESTVM_ALLOW_HOST_ABI_GUEST "Allow x86_64 Guest ELF to use the host-ABI compatibility backend outside Guest Native isolation" OFF)
 if(NESTVM_ALLOW_HOST_ABI_GUEST)
   add_compile_definitions(NESTVM_ALLOW_HOST_ABI_GUEST=1)
@@ -85,6 +90,7 @@ add_library(nestvm_dex STATIC
 
 add_library(nestvm_memory STATIC
   memory/heap.cc
+  memory/clean_page_reclaimer.cc
 )
 target_link_libraries(nestvm_memory PUBLIC nestvm_model)
 
@@ -111,6 +117,7 @@ add_library(nestvm_runtime STATIC
   core/event_loop.cc
   core/lib_object_factory.cc
   core/class_linker.cc
+  core/vm_string.cc
   core/interpreter.cc
   core/interpreter_diagnostics.cc
   core/execution_context.cc
@@ -177,7 +184,19 @@ add_library(nestvm_nativevm STATIC
   nativevm/elf_image.cc
   nativevm/a64_cpu.cc
   nativevm/a64_cpu_fp.cc
+  nativevm/a64_cpu_fp_simd.cc
+  nativevm/a64_cpu_fp_simd_wide.cc
+  nativevm/a64_cpu_fp_byelem.cc
+  nativevm/a64_cpu_fp_simd_fp.cc
+  nativevm/a64_cpu_ctrl.cc
+  nativevm/a64_cpu_alu.cc
+  nativevm/a64_cpu_atomic.cc
   nativevm/a64_cpu_jit.cc
+  nativevm/a64_cpu_jit_insn.cc
+  nativevm/a64_cpu_jit_fault.cc
+  nativevm/a64_cpu_jit_compile.cc
+  nativevm/a64_cpu_jit_shared.cc
+  nativevm/a64_cpu_jit_run.cc
   nativevm/a64_cpu_state.cc
   nativevm/a64_cpu_vector.cc
   nativevm/a64_cpu_memory.cc
@@ -213,12 +232,12 @@ add_library(nestvm_nativevm STATIC
 )
 
 target_link_libraries(nestvm_jni PRIVATE nestvm_nativevm nestvm_model nestvm_runtime)
-target_link_libraries(nestvm_nativevm PUBLIC nestvm_model PRIVATE Threads::Threads z)
+target_link_libraries(nestvm_nativevm PUBLIC nestvm_model PRIVATE Threads::Threads z nestvm_memory)
 
 add_library(nestvm_apk_resources STATIC
   apk_resources/session.cc
 )
-target_link_libraries(nestvm_apk_resources PUBLIC nestvm_model nestvm_hostbridge PRIVATE z)
+target_link_libraries(nestvm_apk_resources PUBLIC nestvm_model nestvm_hostbridge PRIVATE z nestvm_memory)
 
 add_library(nestvm_classpath STATIC
   classpath/loader_registry.cc
@@ -236,6 +255,11 @@ add_library(nestvm_framework STATIC
   framework/intrinsics/framework_audio_host.cc
   framework/intrinsics/framework_notification.cc
   framework/intrinsics/framework_builtins.cc
+  framework/intrinsics/framework_builtins_intrinsics.cc
+  framework/intrinsics/framework_builtins_os.cc
+  framework/intrinsics/framework_builtins_view.cc
+  framework/intrinsics/framework_builtins_content.cc
+  framework/intrinsics/framework_builtins_app.cc
   framework/intrinsics/framework_gles.cc
   framework/intrinsics/framework_dialog.cc
   framework/intrinsics/framework_digest.cc
@@ -328,6 +352,16 @@ target_link_libraries(nestvm
 
 # 对 App 只导出 JNI contract symbol（JNIEXPORT 已带 default visibility）
 target_link_options(nestvm PRIVATE -Wl,--exclude-libs,ALL)
+
+if(NESTVM_BIG_ALLOC_LOG)
+  target_sources(nestvm PRIVATE diagnostics/big_alloc_log.cc)
+  # 诊断用 operator new/delete 只允许在本库内部生效：全局插桩会连带接管
+  # libart/libc++_shared 的分配，破坏宿主运行时的分配配对。
+  target_link_options(nestvm PRIVATE -Wl,-Bsymbolic-functions)
+  target_link_options(nestvm PRIVATE
+    -Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc
+    -Wl,--wrap=memalign,--wrap=posix_memalign,--wrap=aligned_alloc)
+endif()
 
 option(NESTVM_BUILD_DEVICE_TESTS "Build adb-pushable VM conformance executables" OFF)
 if(NESTVM_BUILD_DEVICE_TESTS)

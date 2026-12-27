@@ -1,0 +1,764 @@
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE 1
+#endif
+
+#include "nativevm/a64_cpu.h"
+#include "core/execution_context.h"
+#include "core/interpreter.h"
+#include "nativevm/a64_cpu_internal.h"
+#include "nativevm/a64_cpu_jit_internal.h"
+#include "nativevm/a64_crypto.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <limits>
+#include <mutex>
+#include <thread>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#include <ucontext.h>
+#include <unistd.h>
+#include <utility>
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <malloc.h>
+#include <atomic>
+#include <sys/syscall.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+#endif
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
+#include "nativevm/native_types.h"
+
+
+namespace nestvm::nativevm {
+using namespace a64_internal;
+
+// A64Cpu::TryExecuteNativeBlock：块分派、内联链式执行循环、watch/probe 诊断钩子。
+
+namespace {
+// 跟踪开关用全局原子：每个 JIT 基本块都会检查它，不能走 TLS descriptor。
+std::atomic<bool> g_block_trace_on{false};
+thread_local uint64_t* g_block_trace = nullptr;
+thread_local size_t g_block_trace_count = 0;
+}
+extern "C" void NestVmBlockTraceBegin() {
+  if (g_block_trace == nullptr) g_block_trace = new uint64_t[4096];
+  g_block_trace_on.store(true, std::memory_order_release);
+  g_block_trace_count = 0;
+}
+extern "C" void NestVmBlockTraceEnd() {
+  g_block_trace_on.store(false, std::memory_order_release);
+  g_block_trace_count = 0;
+}
+extern "C" void NestVmBlockTraceDump() {
+  g_block_trace_on.store(false, std::memory_order_release);
+#if defined(__ANDROID__)
+  if (g_block_trace == nullptr) return;
+  char line[512];
+  size_t count = g_block_trace_count;
+  size_t start = count > 512 ? count - 512 : 0;
+  size_t i = start;
+  while (i < count) {
+    size_t at = 0;
+    for (size_t k = 0; k < 12 && i < count; ++k, ++i) {
+      int n = std::snprintf(line + at, sizeof(line) - at, "%s%llx",
+                            k == 0 ? "" : " ",
+                            static_cast<unsigned long long>(g_block_trace[i]));
+      if (n > 0) at += static_cast<size_t>(n);
+      if (at + 40 >= sizeof(line)) break;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmBlk", "%s", line);
+  }
+#endif
+  g_block_trace_count = 0;
+}
+inline void NestVmBlockTraceRecord(uint64_t pc) {
+  if (!g_block_trace_on.load(std::memory_order_relaxed)) return;
+  // 开关是全局的，但轨迹缓冲是 per-thread 且只在 Begin 所属线程分配：
+  // 其他线程看到开关为真时不能写自己尚未分配的缓冲（否则空指针写入 SIGSEGV）。
+  if (g_block_trace == nullptr) return;
+  g_block_trace[g_block_trace_count % 2048] = pc;
+  ++g_block_trace_count;
+  if (g_block_trace_count > 4096) {
+    // keep the most recent window bounded while preserving order
+    g_block_trace_count = 4096;
+  }
+}
+
+namespace {
+constexpr size_t kBlockRingSlots = 64;
+thread_local uint64_t g_block_ring_pc[kBlockRingSlots];
+thread_local uint64_t g_block_ring_x0[kBlockRingSlots];
+thread_local uint64_t g_block_ring_x30[kBlockRingSlots];
+thread_local uint64_t g_block_ring_sp[kBlockRingSlots];
+thread_local uint32_t g_block_ring_count = 0;
+bool BlockRingEnabled() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.blkring", value) > 0 &&
+           value[0] == '1';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+inline void RecordBlockRing(uint64_t pc, const A64ThreadContext& ctx) {
+  const size_t slot = g_block_ring_count % kBlockRingSlots;
+  g_block_ring_pc[slot] = pc;
+  g_block_ring_x0[slot] = ctx.x[0];
+  g_block_ring_x30[slot] = ctx.x[30];
+  g_block_ring_sp[slot] = ctx.sp;
+  ++g_block_ring_count;
+}
+}  // namespace
+extern "C" void NestVmBlockRingDump() {
+  if (!BlockRingEnabled()) return;
+#if defined(__ANDROID__)
+  const uint32_t total = g_block_ring_count;
+  const uint32_t avail = total < kBlockRingSlots ? total : kBlockRingSlots;
+  const uint32_t start = total - avail;
+  for (uint32_t i = start; i < total; ++i) {
+    const size_t slot = i % kBlockRingSlots;
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmBlkRing",
+        "seq=%u pc=0x%llx x0=0x%llx x30=0x%llx sp=0x%llx",
+        i, (unsigned long long)g_block_ring_pc[slot],
+        (unsigned long long)g_block_ring_x0[slot],
+        (unsigned long long)g_block_ring_x30[slot],
+        (unsigned long long)g_block_ring_sp[slot]);
+  }
+#endif
+}
+
+namespace {
+std::atomic<uint64_t> g_watch_base{0};
+std::atomic<uint32_t> g_watch_seq{0};
+inline bool NestVmWatchActive() {
+  return g_watch_base.load(std::memory_order_relaxed) != 0;
+}
+bool WatchOffset(uint64_t off, uint64_t* out) {
+  switch (off) {
+    case 0x55858: case 0x55ec0: case 0x55aa0: case 0x552d8:
+    case 0x55c6c: case 0x55ca4: case 0x56190: case 0x56194:
+    // wv35: trace init-sequence around the unified-security registration
+    // function 0xcebb0 and its callers to see why (7,1,1,tbl=1) is absent.
+    case 0xa2e70: case 0xcebb0: case 0xcec18: case 0xcec80:
+    case 0xcec98: case 0xceca0: case 0xcecac: case 0xa2ed4:
+    case 0x1124b8: case 0xe2ae4: case 0xda784: case 0xdab88:
+      *out = off;
+      return true;
+    default:
+      return false;
+  }
+}
+}
+extern "C" void NestVmWatchSetBase(uint64_t base) {
+  g_watch_base.store(base, std::memory_order_relaxed);
+  g_watch_seq.store(0, std::memory_order_relaxed);
+}
+extern "C" void NestVmWatchBlockDump(uint64_t pc, const A64ThreadContext& ctx) {
+  uint64_t base = g_watch_base.load(std::memory_order_relaxed);
+  if (base == 0 || pc < base) return;
+  uint64_t off = 0;
+  if (!WatchOffset(pc - base, &off)) return;
+  // Filter: log all 0x55858 registrations; for dispatch/lookup only key (7,1,1).
+  if (off == 0x55aa0) {
+    if (!(ctx.x[0] == 7 && ctx.x[1] == 1 && ctx.x[2] == 1)) return;
+  } else if (off == 0x552d8) {
+    if (!(ctx.x[1] == 7 && ctx.x[2] == 1 && ctx.x[3] == 1)) return;
+  } else if (off == 0x55858) {
+    // all
+  } else if (off == 0x55c6c || off == 0x55ca4) {
+    // keep
+  } else if (off == 0xcec98) {
+    // only when reached from the 0xcebb0 init function
+    uint64_t caller = ctx.x[30] >= base ? ctx.x[30] - base : 0;
+    if (caller < 0xceb00 || caller > 0xcf400) return;
+  }
+  uint32_t seq = g_watch_seq.fetch_add(1, std::memory_order_relaxed);
+  if (seq > 30000) return;
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmWatch",
+                      "tid=%d off=%llx x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x8=%llx x19=%llx x23=%llx x30=%llx",
+                      (int)syscall(SYS_gettid),
+                      (unsigned long long)off,
+                      (unsigned long long)ctx.x[0], (unsigned long long)ctx.x[1],
+                      (unsigned long long)ctx.x[2], (unsigned long long)ctx.x[3],
+                      (unsigned long long)ctx.x[4], (unsigned long long)ctx.x[5],
+                      (unsigned long long)ctx.x[8], (unsigned long long)ctx.x[19],
+                      (unsigned long long)ctx.x[23], (unsigned long long)ctx.x[30]);
+#endif
+}
+
+#if defined(__ANDROID__)
+static void DumpGrayRasterProbe(const GuestAddressSpace& as,
+                                const A64ThreadContext& ctx) {
+  const int idx = g_probe_gray_n++;
+  if (idx >= 40) return;
+  const uint64_t params = ctx.x[1];
+  uint64_t target = 0, source = 0;
+  uint32_t flags = 0;
+  as.ReadU64(params, &target);
+  as.ReadU64(params + 8, &source);
+  as.ReadU32(params + 16, &flags);
+  uint32_t hdr = 0;
+  as.ReadU32(source, &hdr);
+  const int16_t nc = static_cast<int16_t>(hdr & 0xFFFFu);
+  const int16_t np = static_cast<int16_t>(hdr >> 16);
+  uint64_t points = 0, tags = 0, contours = 0;
+  uint32_t oflags = 0;
+  as.ReadU64(source + 8, &points);
+  as.ReadU64(source + 16, &tags);
+  as.ReadU64(source + 24, &contours);
+  as.ReadU32(source + 32, &oflags);
+  uint32_t rows = 0, width = 0, ng = 0;
+  int32_t pitch = 0;
+  uint64_t buffer = 0;
+  as.ReadU32(target, &rows);
+  as.ReadU32(target + 4, &width);
+  uint32_t pitch_u = 0;
+  as.ReadU32(target + 8, &pitch_u);
+  pitch = static_cast<int32_t>(pitch_u);
+  as.ReadU64(target + 16, &buffer);
+  as.ReadU32(target + 24, &ng);
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmGray",
+      "n=%d flags=0x%x src=0x%llx nc=%d np=%d pts=0x%llx tags=0x%llx cont=0x%llx of=0x%x "
+      "tgt=0x%llx rows=%u width=%u pitch=%d buf=0x%llx ng=0x%x",
+      idx, flags, (unsigned long long)source, (int)nc, (int)np,
+      (unsigned long long)points, (unsigned long long)tags,
+      (unsigned long long)contours, oflags, (unsigned long long)target, rows,
+      width, pitch, (unsigned long long)buffer, ng);
+  if (idx < 3) {
+    uint64_t fp = ctx.x[29];
+    uint64_t lr = ctx.x[30];
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGray", "n=%d bt lr=0x%llx fp=0x%llx", idx,
+                        (unsigned long long)lr, (unsigned long long)fp);
+    for (int f = 0; f < 16 && fp != 0; ++f) {
+      uint64_t prev = 0, ret = 0;
+      if (!as.ReadU64(fp, &prev) || !as.ReadU64(fp + 8, &ret)) break;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGray", "n=%d bt#%d ret=0x%llx", idx, f,
+                          (unsigned long long)ret);
+      if (prev <= fp) break;
+      fp = prev;
+    }
+  }
+  if (g_probe_last_scale_dst != 0 && g_probe_last_scale_count > 0) {
+    char lspath[128];
+    snprintf(lspath, sizeof(lspath), "/data/user/0/com.nestvm.host/files/gray_%02d_ls.bin", idx);
+    FILE* lsf = fopen(lspath, "wb");
+    if (lsf) {
+      int32_t n = g_probe_last_scale_count;
+      fwrite(&n, 4, 1, lsf);
+      for (int k = 0; k < n * 2; ++k) {
+        uint32_t v = 0;
+        as.ReadU32(g_probe_last_scale_dst + (uint64_t)k * 4, &v);
+        float fv = 0;
+        std::memcpy(&fv, &v, 4);
+        fwrite(&fv, 4, 1, lsf);
+      }
+      fclose(lsf);
+    }
+  }
+  if (g_probe_last_scale_dst != 0) {
+    uint32_t dv[16] = {0};
+    for (int i = 0; i < 16; ++i) as.ReadU32(g_probe_last_scale_dst + i * 4, &dv[i]);
+    float df[16];
+    std::memcpy(df, dv, sizeof(df));
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGray",
+                        "n=%d lastscale dst=0x%llx f=[%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f]",
+                        idx, (unsigned long long)g_probe_last_scale_dst,
+                        df[0], df[1], df[2], df[3], df[4], df[5], df[6], df[7],
+                        df[8], df[9], df[10], df[11], df[12], df[13], df[14], df[15]);
+  }
+  if (np > 0 && np <= 256) {
+    char spath[128];
+    snprintf(spath, sizeof(spath), "/data/user/0/com.nestvm.host/files/gray_%02d_scan.bin", idx);
+    FILE* sf = fopen(spath, "wb");
+    if (sf) {
+      uint64_t scan_start = points > 256 ? points - 256 : points;
+      for (uint64_t off = 0; off < 4096; off += 4) {
+        uint32_t v = 0;
+        if (!as.ReadU32(scan_start + off, &v)) break;
+        fwrite(&v, 4, 1, sf);
+      }
+      fclose(sf);
+    }
+  }
+  // Dump up to 4096 points and all contours as raw binary for offline analysis.
+  char path[128];
+  snprintf(path, sizeof(path), "/data/user/0/com.nestvm.host/files/gray_%02d.bin", idx);
+  FILE* f = fopen(path, "wb");
+  if (f) {
+    int32_t h[6] = {nc, np, (int32_t)rows, (int32_t)width, pitch, (int32_t)flags};
+    fwrite(h, sizeof(int32_t), 6, f);
+    const int lim = np > 4096 ? 4096 : np;
+    for (int i = 0; i < lim; ++i) {
+      uint64_t px = 0, py = 0;
+      as.ReadU64(points + (uint64_t)i * 16, &px);
+      as.ReadU64(points + (uint64_t)i * 16 + 8, &py);
+      int64_t v[2] = {static_cast<int64_t>(px), static_cast<int64_t>(py)};
+      fwrite(v, 8, 2, f);
+    }
+    for (int i = 0; i < nc && i < 256; ++i) {
+      uint16_t c = 0;
+      as.ReadU16(contours + (uint64_t)i * 2, &c);
+      fwrite(&c, 2, 1, f);
+    }
+    {
+      uint8_t tbyte = 0;
+      for (int i = 0; i < lim; ++i) {
+        as.ReadU8(tags + (uint64_t)i, &tbyte);
+        fwrite(&tbyte, 1, 1, f);
+      }
+    }
+    fclose(f);
+  }
+  if (np > 0 && np <= 4096) {
+    int64_t minx = std::numeric_limits<int64_t>::max(), maxx = std::numeric_limits<int64_t>::min();
+    int64_t miny = std::numeric_limits<int64_t>::max(), maxy = std::numeric_limits<int64_t>::min();
+    for (int i = 0; i < np; ++i) {
+      uint64_t px = 0, py = 0;
+      as.ReadU64(points + (uint64_t)i * 16, &px);
+      as.ReadU64(points + (uint64_t)i * 16 + 8, &py);
+      int64_t x = static_cast<int64_t>(px), y = static_cast<int64_t>(py);
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGray",
+                        "n=%d bbox x=[%lld,%lld] y=[%lld,%lld]", idx,
+                        (long long)minx, (long long)maxx, (long long)miny,
+                        (long long)maxy);
+  }
+}
+
+static void DumpMapPtsProbe(const GuestAddressSpace& as,
+                            const A64ThreadContext& ctx, const char* kind) {
+  const int idx = g_probe_map_n++;
+  if (idx >= 120) return;
+  const int32_t count = static_cast<int32_t>(ctx.x[3]);
+  if (count < 4 || count > 4096) return;
+  const uint64_t matrix = ctx.x[0];
+  const uint64_t src = ctx.x[2];
+  const uint64_t dst = ctx.x[1];
+  uint32_t m[9] = {0};
+  for (int i = 0; i < 9; ++i) as.ReadU32(matrix + i * 4, &m[i]);
+  float mf[9];
+  std::memcpy(mf, m, sizeof(mf));
+  uint32_t s[8] = {0};
+  for (int i = 0; i < 8; ++i) as.ReadU32(src + i * 4, &s[i]);
+  float sf[8];
+  std::memcpy(sf, s, sizeof(sf));
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmMapPts",
+      "i=%d kind=%s count=%d src=0x%llx dst=0x%llx m=[%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f] "
+      "s=[%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f]",
+      idx, kind, (int)count, (unsigned long long)src, (unsigned long long)dst,
+      mf[0], mf[1], mf[2], mf[3], mf[4], mf[5], mf[6], mf[7], mf[8],
+      sf[0], sf[1], sf[2], sf[3], sf[4], sf[5], sf[6], sf[7]);
+  if (strcmp(kind, "Scale") == 0) { g_probe_last_scale_dst = dst; g_probe_last_scale_count = count; }
+  if (idx < 3) {
+    uint64_t fp = ctx.x[29];
+    for (int f = 0; f < 10 && fp != 0; ++f) {
+      uint64_t prev = 0, ret = 0;
+      if (!as.ReadU64(fp, &prev) || !as.ReadU64(fp + 8, &ret)) break;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmMapPts", "i=%d bt#%d ret=0x%llx", idx, f,
+                          (unsigned long long)ret);
+      if (prev <= fp) break;
+      fp = prev;
+    }
+  }
+}
+#endif
+
+A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
+                                                    std::string* error) {
+  if (executed == nullptr) return BlockRunResult::kNotApplicable;
+  *executed = 0;
+  if (!A64JitEnabled()) return BlockRunResult::kNotApplicable;
+#if !defined(__aarch64__)
+  return BlockRunResult::kNotApplicable;
+#else
+  const uint64_t guest_pc = context_.pc;
+  if (g_debug_nojit_begin != 0 && guest_pc >= g_debug_nojit_begin &&
+      guest_pc < g_debug_nojit_end) {
+    return BlockRunResult::kNotApplicable;
+  }
+  // Boundary callbacks may dispatch Guest signals and re-enter Call(), which can
+  // purge/rebuild this CPU's code cache. Complete them before taking any block
+  // iterator or raw code pointer.
+  if (boundary_check_ &&
+      !boundary_check_(boundary_check_ctx_, *this, error)) {
+    return BlockRunResult::kNotApplicable;
+  }
+  if (PollCancellation()) return BlockRunResult::kNotApplicable;
+  if (auto* ec = nestvm::runtime::CurrentExecutionContext();
+      ec != nullptr && ec->state != nullptr &&
+      ec->state->native_address_space == nullptr) {
+    ec->state->native_address_space = &address_space_;
+  }
+  const uint64_t code_epoch = address_space_.CodeEpoch();
+  if (native_code_epoch_ != code_epoch) {
+    PurgeNativeBlocks();
+    native_code_epoch_ = code_epoch;
+  }
+  if (!EnsureJitTables()) return BlockRunResult::kNotApplicable;
+  NativeBlock* block = nullptr;
+  NativeBlockLease* lease = nullptr;
+  if (native_block_cache_ != nullptr) {
+    auto& cache_slot =
+        native_block_cache_[NativeBlockCacheSlot(guest_pc)];
+    if (cache_slot.epoch == native_block_table_epoch_ &&
+        cache_slot.pc == guest_pc && cache_slot.block != nullptr &&
+        cache_slot.lease != nullptr &&
+        cache_slot.block->code_epoch == code_epoch) {
+      block = cache_slot.block;
+      lease = cache_slot.lease;
+    }
+  }
+  if (block == nullptr) {
+    auto found = native_blocks_.find(guest_pc);
+    if (found == native_blocks_.end() || found->second.block == nullptr ||
+        found->second.block->code_epoch != code_epoch) {
+      // 命中已编译块时不需要再读 guest 指令判定边界；仅在未命中/失效时
+      // 检查入口是否为 runtime boundary（boundary 指令永远不会被编译成块）。
+      uint32_t entry_instruction = 0;
+      if (!address_space_.ReadU32(guest_pc, &entry_instruction)) {
+        return BlockRunResult::kNotApplicable;
+      }
+      if (IsNativeRuntimeBoundary(entry_instruction)) {
+        A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+        RecordBoundaryInstruction(entry_instruction);
+        return BlockRunResult::kRuntimeBoundary;
+      }
+      // 入口指令本身不被 JIT 支持时直接回退，避免每次执行都进入
+      // CompileNativeBlock 生成错误串并失败；由解码块缓存批量执行。
+      if (!IsNativeCompilableInstruction(entry_instruction)) {
+        A64JitFallbackStorage().fetch_add(1, std::memory_order_relaxed);
+        RecordUnsupportedInstruction(entry_instruction);
+        A64JitUnsupportedPcStorage().store(guest_pc,
+                                           std::memory_order_relaxed);
+        A64JitUnsupportedInstructionStorage().store(
+            entry_instruction, std::memory_order_relaxed);
+        return BlockRunResult::kNotApplicable;
+      }
+      // 热度门槛：冷块先在解释器里跑够次数再编译。实测唯一 guest PC 约 21.9 万，
+      // 而活跃块上限只有 13.1 万——一次性代码进 JIT 既占代码页又占每块约 530B
+      // 元数据，还会把热块挤出去重编译。计数在决定编译时清零，块被淘汰后必须
+      // 重新积累热度，进一步抑制淘汰/重编译抖动。
+      // 解释器在 JIT 可编译的指令上报过 kIll：本次强制编译，不再受热度门槛约束。
+      const bool force_jit = force_jit_armed_ && force_jit_pc_ == guest_pc;
+#if defined(__ANDROID__)
+      static const bool hot_compile_off = [] {
+        char off_value[PROP_VALUE_MAX] = {};
+        return __system_property_get("debug.nestvm.jitoff", off_value) > 0 &&
+               off_value[0] == '1';
+      }();
+      if (!force_jit && hot_compile_off) {
+        return BlockRunResult::kNotApplicable;
+      }
+#endif
+      if (force_jit) {
+        force_jit_armed_ = false;
+        compile_mandatory_ = true;
+      }
+      const uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
+      JitHotnessEntry* hot_entry = nullptr;
+      if (hotness_threshold != 0) {
+        constexpr uint32_t kHotnessBits = 9;
+        static_assert(A64Cpu::kJitHotnessSize == (size_t{1} << kHotnessBits),
+                      "hotness slot bits must match kJitHotnessSize");
+        const uint32_t hash =
+            static_cast<uint32_t>(guest_pc >> 2) * 2654435761u;
+        JitHotnessEntry& hot = jit_hotness_[hash >> (32 - kHotnessBits)];
+        if (hot.pc != guest_pc) {
+          hot.pc = guest_pc;
+          hot.count = 0;
+          hot.deferrable = 0;
+        }
+        if (hot.deferrable == 0) {
+          // 与解释器解码块同宽（32 条）预扫一次：整块都落在成熟指令族才允许 defer。
+          bool cold_safe = true;
+          for (size_t offset = 0; offset < 32; ++offset) {
+            uint32_t scanned = 0;
+            if (!address_space_.ReadU32(guest_pc + offset * 4, &scanned) ||
+                !IsInterpreterColdSafe(scanned)) {
+              cold_safe = false;
+              break;
+            }
+          }
+          hot.deferrable = cold_safe ? 1u : 2u;
+        }
+        hot_entry = &hot;
+        if (hot.deferrable == 1u || hot.deferrable == 3u) {
+          // deferrable==3：此前已因进程 JIT 预算满被拒绝过，退避 8 倍门槛
+          // 再试，避免每个热点块隔一小会就重新走一遍完整编译路径。
+          const uint32_t effective =
+              hot.deferrable == 3u ? hotness_threshold * 8u : hotness_threshold;
+          if (++hot.count < effective) {
+            A64JitDeferredStorage().fetch_add(1, std::memory_order_relaxed);
+            return BlockRunResult::kNotApplicable;
+          }
+          hot.count = 0;
+        }
+      }
+      if (!CompileNativeBlock(guest_pc, 64, error)) {
+        if (hot_entry != nullptr && error != nullptr &&
+            error->find("budget exhausted") != std::string::npos) {
+          hot_entry->deferrable = 3u;
+          hot_entry->count = 0;
+        }
+#if defined(__ANDROID__)
+        static std::atomic<uint32_t> compile_fail_logs{0};
+        if (compile_fail_logs.fetch_add(1, std::memory_order_relaxed) < 16 ||
+            force_jit) {
+          static std::atomic<uint32_t> forced_fail_logs{0};
+          if (!force_jit ||
+              forced_fail_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+            __android_log_print(
+                ANDROID_LOG_WARN, "NestVmJitCompileFail",
+                "pc=0x%llx forced=%d err=%s",
+                static_cast<unsigned long long>(guest_pc), force_jit ? 1 : 0,
+                error != nullptr ? error->c_str() : "");
+          }
+        }
+#endif
+        return BlockRunResult::kNotApplicable;
+      }
+      found = native_blocks_.find(guest_pc);
+      if (found == native_blocks_.end() || found->second.block == nullptr) {
+        return BlockRunResult::kNotApplicable;
+      }
+    }
+    block = found->second.block;
+    lease = &found->second;
+    if (EnsureExecutionTables()) {
+      auto& cache_slot =
+          native_block_cache_[NativeBlockCacheSlot(guest_pc)];
+      cache_slot.epoch = native_block_table_epoch_;
+      cache_slot.pc = guest_pc;
+      cache_slot.block = block;
+      cache_slot.lease = lease;
+    }
+  }
+  if ((context_.fpcr & 0x1F00u) != 0 && block->uses_fp_or_vector) {
+    // 启用通用 SIMD/FP 指令原生执行后，只要 guest FPCR 的异常陷阱位被置位，
+    // 就把含 FP/向量状态的块交回解释器逐条执行，保证 IEEE 陷阱语义一致。
+    A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+    RecordBoundaryInstruction(block->meta.instruction_count == 0
+                                  ? 0
+                                  : block->meta.instructions[0].instruction);
+    return BlockRunResult::kRuntimeBoundary;
+  }
+  auto make_entry = [](NativeBlock* b) {
+    return reinterpret_cast<void (*)(A64ThreadContext*, void*)>(b->code);
+  };
+  if (__builtin_expect(!jit_fault_handlers_ready_, 0)) {
+    EnsureJitFaultHandlers();
+    jit_fault_handlers_ready_ = true;
+  }
+  if (__builtin_expect(!thread_signal_stack_ready_, 0)) {
+    EnsureThreadSignalStack();
+    thread_signal_stack_ready_ = true;
+  }
+  if (__builtin_expect((++jit_handler_drift_counter_ & 0xFFFFu) == 0, 0)) {
+    NoteJitHandlerDrift();
+  }
+  JitFaultScope fault_scope;
+  fault_scope.previous = current_jit_fault_scope;
+  const bool block_ring = BlockRingEnabled();
+  fault_scope.cpu = this;
+  fault_scope.host_frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  current_jit_fault_scope = &fault_scope;
+  auto prepare_block = [&](NativeBlock* b) {
+    fault_scope.code_begin =
+        reinterpret_cast<uintptr_t>(b->code) + b->guest_code_offset;
+    fault_scope.code_end = fault_scope.code_begin + b->guest_code_size;
+    fault_scope.instructions = b->meta.instructions;
+    fault_scope.instruction_count = b->meta.instruction_count;
+    fault_scope.block_pc = b->meta.block_pc;
+    fault_scope.guest_sp_entry = context_.sp;
+    fault_scope.guest_x18_host_reg = b->meta.guest_x18_host_reg;
+    fault_scope.restore_host_fp = b->uses_fp_or_vector ? 1 : 0;
+    if (b->uses_fp_or_vector) {
+      uint64_t fpcr = 0;
+      uint64_t fpsr = 0;
+      asm volatile("mrs %0, fpcr" : "=r"(fpcr) : : "memory");
+      asm volatile("mrs %0, fpsr" : "=r"(fpsr) : : "memory");
+      fault_scope.saved_host_fpcr = fpcr;
+      fault_scope.saved_host_fpsr = fpsr;
+    }
+    fault_scope.completed_blocks = 0;
+    fault_scope.completed_ops = 0;
+  };
+  prepare_block(block);
+  const A64JitBlockMeta* previous_active_meta = context_.active_jit_meta;
+  context_.active_jit_meta = &block->meta;
+  const int recovered = sigsetjmp(fault_scope.jump, 0);
+  if (recovered == 0) {
+    // 正常返回时生成代码 epilogue 已恢复 host FPCR/FPSR，无需再次 msr。
+    NativeBlock* current_block = block;
+    NativeBlockLease* current_lease = lease;
+    bool runtime_boundary = false;
+    size_t total_ops = 0;
+    constexpr size_t kMaxChainedBlocks = 128;
+    auto maybe_promote_chain = [this](NativeBlock* candidate) {
+      if (chain_cache_ == nullptr || JitChainDisabled() ||
+          candidate->meta.guest_x18_host_reg >= 0) {
+        return;
+      }
+      const uint64_t key = candidate->meta.chain_key;
+      const size_t index = ChainCacheIndex(key);
+      ChainCacheEntry& slot = chain_cache_[index];
+      if (slot.meta == &candidate->meta) return;
+      // 链缓存是直接映射：C++ 每次分派都机会式写入当前块，使冷代码尽快接入
+      // 链式执行；若槽位被热点占用则由后续热点重新填回，避免冷热互相饿死。
+      slot.key = key;
+      slot.meta = &candidate->meta;
+      slot.entry = reinterpret_cast<uintptr_t>(
+          candidate->code + candidate->chain_entry_offset);
+    };
+    for (size_t chained = 0;; ++chained) {
+      maybe_promote_chain(current_block);
+      NestVmBlockTraceRecord(current_block->meta.block_pc);
+      if (block_ring) RecordBlockRing(current_block->meta.block_pc, context_);
+      if (__builtin_expect(NestVmWatchActive(), 0)) {
+        NestVmWatchBlockDump(current_block->meta.block_pc, context_);
+      }
+#if defined(__ANDROID__)
+      if (g_probe_gray_raster != 0 &&
+          current_block->meta.block_pc == g_probe_gray_raster) {
+        DumpGrayRasterProbe(address_space_, context_);
+      }
+      if (g_probe_map_scale != 0) {
+        const uint64_t probe_pc = current_block->meta.block_pc;
+        if (probe_pc == g_probe_map_scale) {
+          DumpMapPtsProbe(address_space_, context_, "Scale");
+        } else if (probe_pc == g_probe_map_affine) {
+          DumpMapPtsProbe(address_space_, context_, "Affine");
+        } else if (probe_pc == g_probe_map_trans) {
+          DumpMapPtsProbe(address_space_, context_, "Trans");
+        }
+      }
+#endif
+      // 近似 LRU 时间戳：每次执行块都刷新，淘汰采样时优先丢弃冷块。
+      if (__builtin_expect(current_lease != nullptr, 1)) {
+        current_lease->last_use_tick = ++jit_use_tick_;
+      }
+      make_entry(current_block)(&context_, chain_cache_);
+      total_ops += current_block->native_instruction_count;
+      ++pending_jit_execs_;
+      pending_jit_insns_ += current_block->native_instruction_count;
+      fault_scope.completed_blocks = chained + 1;
+      fault_scope.completed_ops = total_ops;
+      if (current_block->runtime_boundary) {
+        runtime_boundary = true;
+        break;
+      }
+      if (chained + 1 >= kMaxChainedBlocks) break;
+      if (context_.pc == kReturnSentinel) break;
+      // 高频短块链上每块一次的取消/边界/代码代际查询摊薄到每 8 块一次；
+      // 单次检查间隔仍只有约几百条 guest 指令，取消与 GC 安全点响应延迟可忽略。
+      if ((chained & 7u) == 7u) {
+        if (PollCancellation()) break;
+        if (boundary_check_ &&
+            !boundary_check_(boundary_check_ctx_, *this, error)) {
+          break;
+        }
+        if (address_space_.CodeEpoch() != code_epoch) break;
+      }
+      const uint64_t next_pc = context_.pc;
+      auto& next_slot =
+          native_block_cache_[NativeBlockCacheSlot(next_pc)];
+      if (next_slot.epoch != native_block_table_epoch_ ||
+          next_slot.pc != next_pc || next_slot.block == nullptr ||
+          next_slot.lease == nullptr ||
+          next_slot.block->code_epoch != code_epoch) {
+        break;
+      }
+      NativeBlock* next_block = next_slot.block;
+      if (next_block->uses_fp_or_vector && (context_.fpcr & 0x1F00u) != 0) {
+        break;
+      }
+      current_block = next_block;
+      current_lease = next_slot.lease;
+      prepare_block(current_block);
+      context_.active_jit_meta = &current_block->meta;
+    }
+    context_.active_jit_meta = previous_active_meta;
+    current_jit_fault_scope = fault_scope.previous;
+    *executed = total_ops;
+    if (runtime_boundary) {
+      A64JitBoundaryStorage().fetch_add(1, std::memory_order_relaxed);
+      uint32_t boundary_instruction = 0;
+      if (address_space_.ReadU32(context_.pc, &boundary_instruction)) {
+        RecordBoundaryInstruction(boundary_instruction);
+      }
+      return BlockRunResult::kRuntimeBoundary;
+    }
+    return BlockRunResult::kExecuted;
+  } else {
+    context_.active_jit_meta = previous_active_meta;
+    if (fault_scope.restore_host_fp) {
+      asm volatile("msr fpcr, %0" : : "r"(fault_scope.saved_host_fpcr) : "memory");
+      asm volatile("msr fpsr, %0" : : "r"(fault_scope.saved_host_fpsr) : "memory");
+    }
+    current_jit_fault_scope = fault_scope.previous;
+    if (fault_scope.completed_blocks != 0) {
+      pending_jit_execs_ += fault_scope.completed_blocks;
+      pending_jit_insns_ += fault_scope.completed_ops;
+    }
+    fault_kind_ = fault_scope.fault_kind;
+    fault_address_ = fault_scope.fault_address;
+    if (fault_kind_ == A64FaultKind::kAlignment &&
+        address_space_.Contains(fault_address_)) {
+      fault_kind_ = A64FaultKind::kSegv;
+    }
+    context_.pc = fault_scope.guest_pc;
+    if (error != nullptr) {
+      *error = "nativevm: JIT fault signal=" +
+               std::to_string(fault_scope.signal_number) + " pc=0x" + [&] {
+                 char text[32];
+                 std::snprintf(
+                     text, sizeof(text), "%llx",
+                     static_cast<unsigned long long>(fault_scope.guest_pc));
+                 return std::string(text);
+               }() + " address=0x" + [&] {
+                 char text[32];
+                 std::snprintf(
+                     text, sizeof(text), "%llx",
+                     static_cast<unsigned long long>(
+                         fault_scope.fault_address));
+                 return std::string(text);
+               }();
+    }
+    *executed = static_cast<size_t>(fault_scope.completed_ops);
+    return BlockRunResult::kFailed;
+  }
+#endif
+}
+
+}  // namespace nestvm::nativevm

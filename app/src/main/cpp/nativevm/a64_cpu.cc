@@ -26,6 +26,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 #include "nativevm/native_types.h"
@@ -34,8 +35,13 @@
 
 namespace nestvm::nativevm {
 using namespace a64_internal;
+extern "C" void NestVmBlockRingDump();
 uint64_t g_debug_watch_lo = 0;
 uint64_t g_debug_watch_hi = 0;
+thread_local uint64_t g_nestvm_watch_pc = 0;
+std::atomic<uint64_t> g_nestvm_stack_watch_lo{0};
+std::atomic<uint64_t> g_nestvm_stack_watch_hi{0};
+std::atomic<uint32_t> g_nestvm_stack_watch_logs{0};
 #if defined(__ANDROID__)
 static void WatchStoreEvent(const char* kind, uint64_t pc, uint64_t addr,
                             uint64_t value, size_t size) {
@@ -52,6 +58,141 @@ static void WatchStoreEvent(const char* kind, uint64_t pc, uint64_t addr,
 namespace { std::atomic<uint64_t> g_diag_throw_pc{0}; }
 void SetDiagThrowPc(uint64_t pc) { g_diag_throw_pc.store(pc, std::memory_order_relaxed); }
 
+namespace {
+bool CpuTraceEnabled() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.cputrace", value) > 0 &&
+           value[0] == '1';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
+namespace {
+constexpr size_t kStepRingSlots = 2048;
+thread_local uint64_t g_step_ring_pc[kStepRingSlots];
+thread_local uint64_t g_step_ring_x29[kStepRingSlots];
+thread_local uint64_t g_step_ring_x30[kStepRingSlots];
+thread_local uint64_t g_step_ring_sp[kStepRingSlots];
+thread_local uint32_t g_step_ring_seq = 0;
+thread_local uint32_t g_step_ring_word[kStepRingSlots];
+thread_local uint8_t g_step_ring_inj[kStepRingSlots];
+void RecordStepInsn(uint32_t word, bool injected) {
+  const uint32_t slot = (g_step_ring_seq - 1) & (kStepRingSlots - 1);
+  g_step_ring_word[slot] = word;
+  g_step_ring_inj[slot] = injected ? 1 : 0;
+}
+void RecordStepRing(const A64ThreadContext& ctx) {
+  const uint32_t slot = g_step_ring_seq & (kStepRingSlots - 1);
+  g_step_ring_pc[slot] = ctx.pc;
+  g_step_ring_x29[slot] = ctx.x[29];
+  g_step_ring_x30[slot] = ctx.x[30];
+  g_step_ring_sp[slot] = ctx.sp;
+  ++g_step_ring_seq;
+}
+void DumpStepRing() {
+  const uint32_t total = g_step_ring_seq;
+  const size_t avail = total < kStepRingSlots ? total : kStepRingSlots;
+  const size_t show = avail < 1024 ? avail : 1024;
+  const uint32_t start = total - static_cast<uint32_t>(show);
+  char buf[64];
+  for (size_t i = 0; i < show; i += 4) {
+    std::string line = "stepring:";
+    for (size_t j = 0; j < 4 && i + j < show; ++j) {
+      const uint32_t idx = (start + static_cast<uint32_t>(i + j)) &
+                           (kStepRingSlots - 1);
+      std::snprintf(buf, sizeof(buf), " %llx,%llx,%llx,%llx",
+                    static_cast<unsigned long long>(g_step_ring_pc[idx]),
+                    static_cast<unsigned long long>(g_step_ring_x29[idx]),
+                    static_cast<unsigned long long>(g_step_ring_x30[idx]),
+                    static_cast<unsigned long long>(g_step_ring_sp[idx]));
+      line += buf;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
+                        line.c_str());
+  }
+}
+}  // namespace
+
+void NestVmDumpStepRingForDiag() { DumpStepRing(); }
+
+void NestVmDumpStepInsnForDiag() {
+#if defined(__ANDROID__)
+  const uint32_t total = g_step_ring_seq;
+  const size_t avail = total < kStepRingSlots ? total : kStepRingSlots;
+  const size_t show = avail < 128 ? avail : 128;
+  const uint32_t start = total - static_cast<uint32_t>(show);
+  std::string line = "stepinsn:";
+  size_t in_line = 0;
+  for (size_t i = 0; i < show; ++i) {
+    const uint32_t idx =
+        (start + static_cast<uint32_t>(i)) & (kStepRingSlots - 1);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), " %llx:%08x:%c",
+                  static_cast<unsigned long long>(g_step_ring_pc[idx]),
+                  g_step_ring_word[idx], g_step_ring_inj[idx] ? 'I' : 'M');
+    line += buf;
+    if (++in_line == 6) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
+                          line.c_str());
+      line = "stepinsn:";
+      in_line = 0;
+    }
+  }
+  if (in_line != 0) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
+                        line.c_str());
+  }
+#endif
+}
+
+
+void NestVmDumpStepRingCodeForDiag(GuestAddressSpace* space) {
+#if defined(__ANDROID__)
+  if (space == nullptr) return;
+  const uint32_t total = g_step_ring_seq;
+  const size_t avail = total < kStepRingSlots ? total : kStepRingSlots;
+  const size_t show = avail < 64 ? avail : 64;
+  const uint32_t start = total - static_cast<uint32_t>(show);
+  std::string line = "stepcode:";
+  size_t in_line = 0;
+  for (size_t i = 0; i < show; ++i) {
+    const uint32_t idx =
+        (start + static_cast<uint32_t>(i)) & (kStepRingSlots - 1);
+    const uint64_t pc = g_step_ring_pc[idx];
+    uint32_t word = 0;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), " %llx:%08x",
+                  static_cast<unsigned long long>(pc), word);
+    if (space->ReadU32(pc, &word)) {
+      std::snprintf(buf, sizeof(buf), " %llx:%08x",
+                    static_cast<unsigned long long>(pc), word);
+    } else {
+      std::snprintf(buf, sizeof(buf), " %llx:????",
+                    static_cast<unsigned long long>(pc));
+    }
+    line += buf;
+    if (++in_line == 8) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
+                          line.c_str());
+      line = "stepcode:";
+      in_line = 0;
+    }
+  }
+  if (in_line != 0) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
+                        line.c_str());
+  }
+#else
+  (void)space;
+#endif
+}
+
 A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
                                                    std::string* error) {
   if (executed == nullptr) return BlockRunResult::kNotApplicable;
@@ -64,21 +205,47 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
     DecodedBlock block;
     block.code_epoch = code_epoch;
     uint64_t pc = start;
-    for (size_t count = 0; count < 32; ++count) {
+    for (size_t count = 0; count < DecodedBlock::kMaxInstructions; ++count) {
       uint32_t instruction = 0;
       if (!address_space_.ReadU32(pc, &instruction)) break;
-      block.instructions.push_back(instruction);
+      block.instructions[block.count++] = instruction;
       pc += 4;
     }
-    if (block.instructions.empty()) {
+    if (block.count == 0) {
       block_cache_.erase(start);
       return BlockRunResult::kNotApplicable;
     }
     cached = block_cache_.insert_or_assign(start, std::move(block)).first;
+    // FIFO 封顶：解码块覆盖的是「解释回退」代码，冷块占多数，长期运行会无界
+    // 增长并常驻 scudo。淘汰最老的条目，重新解码的代价只是几十次 guest 取指。
+    auto order_pop = [&]() {
+      if (decoded_block_order_count_ == 0) return;
+      decoded_block_order_head_ =
+          (decoded_block_order_head_ + 1) % kDecodedOrderCap;
+      --decoded_block_order_count_;
+    };
+    auto order_push = [&](uint64_t pc) {
+      if (decoded_block_order_count_ == kDecodedOrderCap) order_pop();
+      const uint32_t tail = (decoded_block_order_head_ +
+                             decoded_block_order_count_) % kDecodedOrderCap;
+      decoded_block_order_[tail] = pc;
+      ++decoded_block_order_count_;
+    };
+    order_push(start);
+    while (block_cache_.size() > kDecodedBlockLimit &&
+           decoded_block_order_count_ != 0) {
+      block_cache_.erase(decoded_block_order_[decoded_block_order_head_]);
+      order_pop();
+    }
+    if (decoded_block_order_count_ > 4 * kDecodedBlockLimit) {
+      decoded_block_order_head_ = 0;
+      decoded_block_order_count_ = 0;
+    }
   }
   const DecodedBlock& block = cached->second;
   size_t instruction_index = 0;
-  for (uint32_t instruction : block.instructions) {
+  for (size_t insn_index = 0; insn_index < block.count; ++insn_index) {
+    const uint32_t instruction = block.instructions[insn_index];
     const uint64_t expected_pc = context_.pc;
     injected_instruction_ = instruction;
     injected_instruction_active_ = true;
@@ -104,6 +271,7 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
 bool A64Cpu::Step(std::string* error, bool check_boundary) {
   fault_kind_ = A64FaultKind::kNone;
   fault_address_ = 0;
+  RecordStepRing(context_);
   if (check_boundary) {
     if (boundary_check_ &&
         !boundary_check_(boundary_check_ctx_, *this, error)) return false;
@@ -129,6 +297,119 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     }
   }
   const uint64_t current_pc = context_.pc;
+  RecordStepInsn(instruction, injected);
+  g_nestvm_watch_pc = current_pc;
+  if (instruction == 0xf81f83a8u) {
+    uint32_t watch_next = 0;
+    if (address_space_.ReadU32(current_pc + 4, &watch_next) &&
+        watch_next == 0x52800a88u) {
+      const uint64_t w_x29 = ReadX(29);
+      g_nestvm_stack_watch_lo.store(w_x29 - 8, std::memory_order_relaxed);
+      g_nestvm_stack_watch_hi.store(w_x29 + 8, std::memory_order_relaxed);
+    }
+  }
+#if defined(__ANDROID__)
+  // 临时诊断：监控 SQLite yyParser 头部 yytos（偏移 0）是否被非法的 store
+  // 改写。仅在 debug.nestvm.cputrace=1 的纯解释运行中启用。
+  {
+    static thread_local uint64_t tw_parser_ptr = 0;
+    static thread_local int32_t tw_expected = 0;
+    static thread_local uint64_t tw_pending_init = 0;
+    static thread_local uint64_t tw_seq = 0;
+    static thread_local uint64_t tw_prev_pc = 0;
+    static thread_local uint32_t tw_prev_insn = 0;
+    static thread_local uint64_t tw_prev_regs[8] = {};
+    static thread_local uint32_t tw_logs = 0;
+    if (CpuTraceEnabled()) {
+      if (tw_pending_init != 0) {
+        tw_parser_ptr = tw_pending_init;
+        tw_expected = -1;
+        tw_pending_init = 0;
+      }
+      if (tw_parser_ptr != 0) {
+        uint32_t cur = 0;
+        if (address_space_.ReadU32(tw_parser_ptr, &cur)) {
+          const int32_t cur_i = static_cast<int32_t>(cur);
+          if (cur_i != tw_expected) {
+            const uint64_t prev_off = tw_prev_pc & 0xFFFu;
+            const bool legit_store =
+                (prev_off == 0x8b4u || prev_off == 0x8c0u ||
+                 prev_off == 0xc1cu || prev_off == 0xac0u ||
+                 prev_off == 0xac8u || prev_off == 0xd44u);
+            if (legit_store && cur_i >= -1 && cur_i <= 99) {
+              tw_expected = cur_i;
+            } else {
+              bool freed = false;
+              if (boundary_check_ctx_ != nullptr) {
+                const auto *rt = static_cast<const NativeRuntime *>(boundary_check_ctx_);
+                const uint64_t seq =
+                    rt->guest_heap().DebugLatestSeq(tw_parser_ptr - 8);
+                if (seq != tw_seq) freed = true;
+              }
+              if (freed) {
+                tw_parser_ptr = 0;
+              } else {
+                if (tw_logs++ < 24u) {
+                  __android_log_print(
+                      ANDROID_LOG_INFO, "NestVmParserWatch",
+                      "CORRUPT ptr=%llx expected=%d cur=%d prev_pc=%llx "
+                      "prev_off=%llx prev_insn=%08x x0=%llx x1=%llx x2=%llx "
+                      "x3=%llx x4=%llx x19=%llx sp=%llx lr=%llx",
+                      (unsigned long long)tw_parser_ptr,
+                      (int)tw_expected, (int)cur_i,
+                      (unsigned long long)tw_prev_pc,
+                      (unsigned long long)prev_off, tw_prev_insn,
+                      (unsigned long long)tw_prev_regs[0],
+                      (unsigned long long)tw_prev_regs[1],
+                      (unsigned long long)tw_prev_regs[2],
+                      (unsigned long long)tw_prev_regs[3],
+                      (unsigned long long)tw_prev_regs[4],
+                      (unsigned long long)tw_prev_regs[5],
+                      (unsigned long long)tw_prev_regs[6],
+                      (unsigned long long)tw_prev_regs[7]);
+                }
+                tw_expected = cur_i;
+              }
+            }
+          }
+        } else {
+          tw_parser_ptr = 0;
+        }
+      }
+      if (instruction == 0xb9000009u && boundary_check_ctx_ != nullptr) {
+        const auto *rt = static_cast<const NativeRuntime *>(boundary_check_ctx_);
+        GuestHeapAllocator::BlockInfo bi;
+        if (rt->guest_heap().DescribeAllocation(context_.x[0], &bi) &&
+            bi.magic == 0x47554850u && bi.class_index == 15u &&
+            bi.requested == 3224u &&
+            context_.x[0] == bi.block_start + 0x28u) {
+          tw_pending_init = context_.x[0];
+          tw_seq = rt->guest_heap().DebugLatestSeq(context_.x[0] - 8);
+        }
+      }
+      tw_prev_pc = current_pc;
+      tw_prev_insn = instruction;
+      tw_prev_regs[0] = context_.x[0];
+      tw_prev_regs[1] = context_.x[1];
+      tw_prev_regs[2] = context_.x[2];
+      tw_prev_regs[3] = context_.x[3];
+      tw_prev_regs[4] = context_.x[4];
+      tw_prev_regs[5] = context_.x[19];
+      tw_prev_regs[6] = context_.sp;
+      tw_prev_regs[7] = context_.x[30];
+    }
+  }
+#endif
+  if (CpuTraceEnabled()) {
+    FaultTraceEntry& entry =
+        fault_trace_[fault_trace_count_++ % kFaultTraceSlots];
+    entry.pc = current_pc;
+    entry.insn = instruction;
+    entry.x0 = context_.x[0];
+    entry.x1 = context_.x[1];
+    entry.x2 = context_.x[2];
+    entry.x3 = context_.x[3];
+  }
 #if defined(__ANDROID__)
   if (current_pc != 0 && current_pc == g_diag_throw_pc.load(std::memory_order_relaxed)) {
     static std::atomic<int> throw_logs{0};
@@ -192,9 +473,33 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
   }
   if ((instruction & 0xFFFFF09Fu) == 0xD503309Fu ||
       instruction == 0xD5033F9Fu || instruction == 0xD5033FBFu ||
-      instruction == 0xD5033FDFu || instruction == 0xD5033F5Fu) {
-    // DSB / DMB / ISB / CLREX are ordering hints for the guest memory model;
-    // the interpreter executes guest memory accesses in program order.
+      instruction == 0xD5033FDFu || instruction == 0xD5033F5Fu ||
+      (instruction & 0xFFFFF0FFu) == 0xD503305Fu) {
+    // DSB / DMB / ISB / CLREX：解释器虽然逐条执行，但多线程之间仍受宿主
+    // CPU 弱内存序影响，必须真的执行对应的宿主屏障；CLREX 还要清掉解释器
+    // 自己的独占监视，否则后续 STXR 可能错误成功。
+    const bool barriergroup = (instruction & 0xFFFFF09Fu) == 0xD503309Fu;
+    const uint32_t op2 = (instruction >> 5) & 0x7u;
+    if (!barriergroup || op2 == 0x2u) {
+      ClearExclusiveMonitor();
+#if defined(__aarch64__)
+      asm volatile("clrex" ::: "memory");
+#else
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    } else {
+#if defined(__aarch64__)
+      if (op2 == 0x4u) {
+        asm volatile("dsb ish" ::: "memory");
+      } else if (op2 == 0x6u) {
+        asm volatile("isb" ::: "memory");
+      } else {
+        asm volatile("dmb ish" ::: "memory");
+      }
+#else
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    }
     context_.pc += 4;
     return true;
   }
@@ -358,11 +663,33 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     const uint32_t opc = (instruction >> 30) & 0x3u;
     const bool load = (instruction & 0x00400000u) != 0;
     const uint32_t index_mode = (instruction >> 23) & 0x3u;
+    // LDP/STP 编码表（V=0）：
+    //   opc=00 -> 32-bit (Wt)；opc=10 -> 64-bit (Xt)；
+    //   opc=01 且 L=1 -> LDPSW：读 2 个 32-bit 字并符号扩展写入 Xt，
+    //   立即数仍按 4 字节缩放（此前误按 8 字节处理，会读错字段并破坏寄存器）。
+    unsigned element_size = 0;
+    bool sign_extend_word = false;
+    if (vector) {
+      if (opc == 0) {
+        element_size = 4;
+      } else if (opc == 1) {
+        element_size = 8;
+      } else if (opc == 2) {
+        element_size = 16;
+      }
+    } else if (opc == 0) {
+      element_size = 4;
+    } else if (opc == 2) {
+      element_size = 8;
+    } else if (opc == 1 && load) {
+      element_size = 4;
+      sign_extend_word = true;
+    }
+    if (element_size == 0) {
+      return Fault(A64FaultKind::kIll, current_pc,
+                   "invalid load/store pair encoding", error);
+    }
     int64_t immediate = SignExtend((instruction >> 15) & 0x7Fu, 7);
-    const unsigned element_size = vector ? (opc == 0   ? 4u
-                                            : opc == 1 ? 8u
-                                                       : 16u)
-                                         : (opc == 0 ? 4u : 8u);
     immediate *= element_size;
     const int rn = static_cast<int>((instruction >> 5) & 0x1Fu);
     const int rt = static_cast<int>(instruction & 0x1Fu);
@@ -380,7 +707,11 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
       uint64_t value = 0;
       if (!address_space_.Read(where, &value, element_size)) return false;
       if (element_size == 4) {
-        WriteW(reg, static_cast<uint32_t>(value));
+        if (sign_extend_word) {
+          WriteX(reg, static_cast<uint64_t>(SignExtend(value, 32)));
+        } else {
+          WriteW(reg, static_cast<uint32_t>(value));
+        }
       } else {
         WriteX(reg, value);
       }
@@ -482,12 +813,21 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     context_.pc += 4;
     return true;
   }
-  const uint32_t scalar_memory_pattern = instruction & 0x3F200000u;
+  // bits[29:24] 才是 LDR/STR SIMD&FP immediate 的稳定 opcode 位：
+  // 111101=unsigned offset，111100=unscaled/pre/post（bits[11:10]!=10）。
+  // 旧掩码 0x3F200000 把 bit21 也纳入匹配，而 bit21 对 unsigned 形式是
+  // imm12[11]、对 unscaled 形式是 imm9[8]（负偏移最高位），导致
+  // ldr s0,[sp,#0x2114] / ldr b0,[x20,#0xc](负偏移) 等大量合法指令漏进
+  // 只认 GPR 的分支，把字节/单精度值写进 x0（历史 x0=0x19 / 0xbf800000）。
+  const uint32_t scalar_memory_pattern = instruction & 0x3F000000u;
   const unsigned scalar_memory_size = instruction >> 30;
   const unsigned scalar_memory_opc = (instruction >> 22) & 0x3u;
-  if ((scalar_memory_size != 0 || scalar_memory_opc >= 2) &&
-      (scalar_memory_pattern == 0x3D000000u ||
-       scalar_memory_pattern == 0x3C000000u)) {
+  const unsigned scalar_memory_index_mode = (instruction >> 10) & 0x3u;
+  const bool simd_register_offset =
+      scalar_memory_pattern == 0x3C000000u && scalar_memory_index_mode == 2u;
+  if ((scalar_memory_pattern == 0x3D000000u ||
+       scalar_memory_pattern == 0x3C000000u) &&
+      !simd_register_offset) {
     const unsigned opc = scalar_memory_opc;
     const bool quad = scalar_memory_size == 0 && opc >= 2;
     if (!quad && opc > 1) {
@@ -500,7 +840,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     const uint64_t base =
         base_register == kRegSp ? ReadSp() : ReadZ(base_register);
     const unsigned access_size = quad ? 16u : (1u << scalar_memory_size);
-    const unsigned offset_scale = quad ? 1u : access_size;
+    // 128-bit (quad) 立即数形式的 imm12 以 16 字节为单位缩放
+    // （例：0x3dc00500 = ldr q0, [x8, #0x10]，imm12=1）。
+    const unsigned offset_scale = quad ? 16u : access_size;
     const unsigned index_mode = (instruction >> 10) & 0x3u;
     int64_t offset = 0;
     if (scalar_memory_pattern == 0x3D000000u) {
@@ -532,7 +874,8 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     context_.pc += 4;
     return true;
   }
-  if ((instruction & 0x3B000000u) == 0x39000000u) {
+  if ((instruction & 0x3B000000u) == 0x39000000u &&
+      (instruction & 0x04000000u) == 0) {
     const unsigned size = instruction >> 30;
     const unsigned opc = (instruction >> 22) & 0x3u;
     const ScalarMemoryOperation operation =
@@ -604,7 +947,9 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
         return false;
       }
       const unsigned access_size = quad ? 16u : (1u << size);
-      const unsigned shift_amount = quad ? 4u : (shift != 0 ? size : 0u);
+      // 寄存器偏移的移位由 S 位控制：S=0 不移位，S=1 时 quad 移 4、其余移 size。
+      const unsigned shift_amount =
+          shift != 0 ? (quad ? 4u : size) : 0u;
       const uint64_t index =
           ExtendRegisterOffset(ReadZ(rm), option, shift_amount);
       const uint64_t address = (rn == kRegSp ? ReadSp() : ReadZ(rn)) + index;
@@ -644,7 +989,8 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     context_.pc += 4;
     return true;
   }
-  if ((instruction & 0x3B200000u) == 0x38000000u) {
+  if ((instruction & 0x3B200000u) == 0x38000000u &&
+      (instruction & 0x04000000u) == 0) {
     const unsigned size = instruction >> 30;
     const unsigned opc = (instruction >> 22) & 0x3u;
     const ScalarMemoryOperation operation =
@@ -729,6 +1075,11 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     A64Cpu* cpu;
     ~JitStatsFlushGuard() { cpu->FlushJitStats(); }
   } jit_stats_flush_guard{this};
+  struct CallDepthGuard {
+    int* depth;
+    explicit CallDepthGuard(int* d) : depth(d) { ++*depth; }
+    ~CallDepthGuard() { --*depth; }
+  } call_depth_guard{&active_call_depth_};
   termination_requested_ = false;
   requested_termination_ = A64CallTermination::kReturned;
   requested_return_value_ = 0;
@@ -772,6 +1123,27 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     static std::atomic<int> fault_diag_budget{120};
     const bool diag_enabled = fault_diag_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
     if (fault_kind_ != A64FaultKind::kNone && diag_enabled) {
+      uint64_t snap_p10 = 0, snap_48 = 0, snap_40 = 0, snap_50 = 0;
+      uint64_t snap_mgr[32] = {};
+      address_space_.ReadU64(context_.x[19] + 0x10, &snap_p10);
+      if (snap_p10 >= 0x1000) {
+        address_space_.ReadU64(snap_p10 + 0x40, &snap_40);
+        address_space_.ReadU64(snap_p10 + 0x48, &snap_48);
+        address_space_.ReadU64(snap_p10 + 0x50, &snap_50);
+        if (snap_48 >= 0x1000) {
+          address_space_.Read(snap_48, snap_mgr, sizeof(snap_mgr));
+        }
+      }
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                          "snap p10=%llx p40=%llx p48=%llx p50=%llx mgr0=%llx mgr70=%llx mgrC8=%llx mgrE0=%llx",
+                          (unsigned long long)snap_p10,
+                          (unsigned long long)snap_40,
+                          (unsigned long long)snap_48,
+                          (unsigned long long)snap_50,
+                          (unsigned long long)snap_mgr[0],
+                          (unsigned long long)snap_mgr[14],
+                          (unsigned long long)snap_mgr[25],
+                          (unsigned long long)snap_mgr[28]);
       __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
                           "kind=%d err=%s pc=0x%llx sp=0x%llx stack_top=0x%llx x2=0x%llx x10=0x%llx x14=0x%llx x30=0x%llx",
                           static_cast<int>(fault_kind_), error.c_str(),
@@ -815,6 +1187,101 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       }
       __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "%s",
                           trace.c_str());
+      uint64_t diag_chain_src_pc = 0;
+      if (context_.diag_chain_src_meta != 0) {
+        for (const auto& entry : native_blocks_) {
+          if (entry.second.block == nullptr) continue;
+          if (reinterpret_cast<const uint64_t*>(&entry.second.block->meta) ==
+              reinterpret_cast<const uint64_t*>(
+                  static_cast<uintptr_t>(context_.diag_chain_src_meta))) {
+            diag_chain_src_pc = entry.second.block->meta.block_pc;
+            break;
+          }
+        }
+      }
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmFaultDiag",
+          "chaindiag seq=%llu src_meta=%llx src_block_pc=%llx dst_pc=%llx",
+          static_cast<unsigned long long>(context_.diag_chain_seq),
+          static_cast<unsigned long long>(context_.diag_chain_src_meta),
+          static_cast<unsigned long long>(diag_chain_src_pc),
+          static_cast<unsigned long long>(context_.diag_chain_dst_pc));
+      NestVmBlockRingDump();
+      DumpStepRing();
+      if (CpuTraceEnabled() && fault_trace_count_ != 0 &&
+          boundary_check_ != nullptr && boundary_check_ctx_ != nullptr) {
+        const auto *rt = static_cast<const NativeRuntime *>(boundary_check_ctx_);
+        const uint64_t total = fault_trace_count_;
+        const size_t show = total < 24 ? static_cast<size_t>(total) : 24;
+        for (size_t k = 0; k < show; ++k) {
+          const FaultTraceEntry& e =
+              fault_trace_[(total - show + k) % kFaultTraceSlots];
+          if (e.insn != 0xf9400408u) continue;
+          GuestHeapAllocator::BlockInfo ci;
+          if (!rt->guest_heap().DescribeAllocation(e.x0, &ci)) continue;
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmFaultDiag",
+              "container@%llx start=%llx magic=0x%x class=%u req=%llu blk=%llu ded=%d",
+              (unsigned long long)e.x0,
+              (unsigned long long)ci.block_start, ci.magic, ci.class_index,
+              (unsigned long long)ci.requested,
+              (unsigned long long)ci.block_size, ci.dedicated ? 1 : 0);
+          uint64_t origin_chain[4] = {};
+          rt->guest_heap().DebugOriginChain(e.x0 - 8, origin_chain);
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmFaultDiag",
+              "container_org lr=%llx c1=%llx c2=%llx c3=%llx",
+              (unsigned long long)origin_chain[0],
+              (unsigned long long)origin_chain[1],
+              (unsigned long long)origin_chain[2],
+              (unsigned long long)origin_chain[3]);
+          std::vector<GuestHeapAllocator::DebugEvent> history;
+          rt->guest_heap().DebugHistory(e.x0 - 8, &history);
+          for (const auto &ev : history) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "container_hist seq=%llu op=%c tid=%u req=%llu lr=%llx c1=%llx c2=%llx c3=%llx",
+                (unsigned long long)ev.seq, ev.op, ev.tid,
+                (unsigned long long)ev.requested, (unsigned long long)ev.lr,
+                (unsigned long long)ev.chain[0],
+                (unsigned long long)ev.chain[1],
+                (unsigned long long)ev.chain[2]);
+          }
+          uint64_t head[8] = {};
+          if (address_space_.Read(e.x0, head, sizeof(head))) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "container_head: %llx %llx %llx %llx | %llx %llx %llx %llx",
+                (unsigned long long)head[0], (unsigned long long)head[1],
+                (unsigned long long)head[2], (unsigned long long)head[3],
+                (unsigned long long)head[4], (unsigned long long)head[5],
+                (unsigned long long)head[6], (unsigned long long)head[7]);
+          }
+          break;
+        }
+      }
+      if (CpuTraceEnabled() && fault_trace_count_ != 0) {
+        const uint64_t total = fault_trace_count_;
+        const size_t show = total < 24 ? static_cast<size_t>(total) : 24;
+        for (size_t k = 0; k < show; k += 4) {
+          char lines[4][200];
+          for (size_t j = 0; j < 4 && k + j < show; ++j) {
+            const FaultTraceEntry& e =
+                fault_trace_[(total - show + k + j) % kFaultTraceSlots];
+            std::snprintf(lines[j], sizeof(lines[j]),
+                          " #%llu pc=%llx insn=%08x x0=%llx x1=%llx x2=%llx x3=%llx",
+                          (unsigned long long)(total - show + k + j),
+                          (unsigned long long)e.pc, e.insn,
+                          (unsigned long long)e.x0, (unsigned long long)e.x1,
+                          (unsigned long long)e.x2, (unsigned long long)e.x3);
+          }
+          __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                              "trace:%s%s%s%s", lines[0],
+                              k + 1 < show ? lines[1] : "",
+                              k + 2 < show ? lines[2] : "",
+                              k + 3 < show ? lines[3] : "");
+        }
+      }
       if (context_.x[30] >= 0x10) {
         uint32_t caller_words[8] = {};
         if (address_space_.Read(context_.x[30] - 0x10, caller_words,
@@ -843,6 +1310,333 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       }
       if (boundary_check_ != nullptr && boundary_check_ctx_ != nullptr) {
         const auto *rt = static_cast<const NativeRuntime *>(boundary_check_ctx_);
+        // 崩溃现场补充：pc/x1/x8/x19/x20 各自落在宿主 /proc/self/maps 的哪个
+        // VMA（guest 库/guest heap/guest malloc/栈/TLS），并打印 JNIEnv 链路。
+        auto describe_self_vma = [](uint64_t addr) -> std::string {
+          char answer[160] = {};
+          FILE *maps = std::fopen("/proc/self/maps", "re");
+          if (maps == nullptr) return "";
+          char line[512];
+          while (std::fgets(line, sizeof(line), maps) != nullptr) {
+            unsigned long long lo = 0, hi = 0;
+            if (std::sscanf(line, "%llx-%llx", &lo, &hi) == 2 &&
+                addr >= lo && addr < hi) {
+              char *nl = std::strchr(line, '\n');
+              if (nl != nullptr) *nl = '\0';
+              std::snprintf(answer, sizeof(answer), "%s", line);
+              break;
+            }
+          }
+          std::fclose(maps);
+          return answer;
+        };
+        __android_log_print(
+            ANDROID_LOG_INFO, "NestVmFaultDiag",
+            "vma pc[%s] x1[%s] x8[%s] x19[%s] x20[%s]",
+            describe_self_vma(result.last_pc).c_str(),
+            describe_self_vma(context_.x[1]).c_str(),
+            describe_self_vma(context_.x[8]).c_str(),
+            describe_self_vma(context_.x[19]).c_str(),
+            describe_self_vma(context_.x[20]).c_str());
+        auto describe_guest_range = [rt](uint64_t addr) -> std::string {
+          char text[128];
+          std::snprintf(text, sizeof(text), "0x%llx", (unsigned long long)addr);
+          for (const auto &range : rt->address_space().SnapshotRanges()) {
+            if (addr >= range.begin && addr < range.end) {
+              std::snprintf(text, sizeof(text), "0x%llx:%s:+0x%llx(kind=%d)",
+                            (unsigned long long)addr, range.name.c_str(),
+                            (unsigned long long)(addr - range.begin),
+                            static_cast<int>(range.kind));
+              break;
+            }
+          }
+          return text;
+        };
+        __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                            "grange pc=%s x1=%s x8=%s x19=%s x20=%s",
+                            describe_guest_range(result.last_pc).c_str(),
+                            describe_guest_range(context_.x[1]).c_str(),
+                            describe_guest_range(context_.x[8]).c_str(),
+                            describe_guest_range(context_.x[19]).c_str(),
+                            describe_guest_range(context_.x[20]).c_str());
+        __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                            "grange2 x0=%s x2=%s x3=%s x4=%s x5=%s",
+                            describe_guest_range(context_.x[0]).c_str(),
+                            describe_guest_range(context_.x[2]).c_str(),
+                            describe_guest_range(context_.x[3]).c_str(),
+                            describe_guest_range(context_.x[4]).c_str(),
+                            describe_guest_range(context_.x[5]).c_str());
+        {
+          uint64_t head[8] = {};
+          if (address_space_.Read(context_.x[0], head, sizeof(head))) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "x0head: %llx %llx %llx %llx %llx %llx %llx %llx",
+                (unsigned long long)head[0], (unsigned long long)head[1],
+                (unsigned long long)head[2], (unsigned long long)head[3],
+                (unsigned long long)head[4], (unsigned long long)head[5],
+                (unsigned long long)head[6], (unsigned long long)head[7]);
+          }
+          uint64_t around[16] = {};
+          const uint64_t base = context_.x[2] >= 0x40 ? context_.x[2] - 0x40 : 0;
+          if (address_space_.Read(base, around, sizeof(around))) {
+            for (int row = 0; row < 4; ++row) {
+              const uint64_t* q = &around[row * 4];
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "x2%+d[%02x]: %llx %llx %llx %llx", -0x40 + row * 0x20,
+                  row * 0x20, (unsigned long long)q[0],
+                  (unsigned long long)q[1], (unsigned long long)q[2],
+                  (unsigned long long)q[3]);
+            }
+          }
+          GuestHeapAllocator::BlockInfo info0;
+          if (rt->guest_heap().DescribeAllocation(context_.x[0], &info0)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "x0blk start=%llx req=%llu blk=%llu class=%u ded=%d",
+                (unsigned long long)info0.block_start,
+                (unsigned long long)info0.requested,
+                (unsigned long long)info0.block_size, info0.class_index,
+                info0.dedicated ? 1 : 0);
+          }
+          GuestHeapAllocator::BlockInfo info2;
+          if (rt->guest_heap().DescribeAllocation(context_.x[2], &info2)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "x2blk start=%llx req=%llu blk=%llu class=%u ded=%d",
+                (unsigned long long)info2.block_start,
+                (unsigned long long)info2.requested,
+                (unsigned long long)info2.block_size, info2.class_index,
+                info2.dedicated ? 1 : 0);
+          }
+          if (info2.block_start != 0 && info2.requested <= 8192) {
+            const uint64_t payload = info2.block_start + 0x20;
+            uint64_t rows[32] = {};
+            const size_t want = sizeof(rows);
+            if (address_space_.Read(payload, rows, want)) {
+              for (int row = 0; row < 8; ++row) {
+                const uint64_t* q = &rows[row * 4];
+                __android_log_print(
+                    ANDROID_LOG_INFO, "NestVmFaultDiag",
+                    "x2blk+%02x: %llx %llx %llx %llx", row * 0x20,
+                    (unsigned long long)q[0], (unsigned long long)q[1],
+                    (unsigned long long)q[2], (unsigned long long)q[3]);
+              }
+            }
+          }
+        }
+        {
+          std::string all_regs;
+          char item[32];
+          for (int i = 0; i <= 30; ++i) {
+            std::snprintf(item, sizeof(item), " x%d=%llx", i,
+                          (unsigned long long)context_.x[i]);
+            all_regs += item;
+          }
+          __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "allregs:%s",
+                              all_regs.c_str());
+        }
+        {
+          uint64_t stk[0x300 / 8] = {};
+          if (address_space_.Read(context_.sp, stk, sizeof(stk))) {
+            for (int k = 0; k < 24; ++k) {
+              const uint64_t *q = &stk[k * 4];
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "stk+%03x: %llx %llx %llx %llx", k * 0x20,
+                  (unsigned long long)q[0], (unsigned long long)q[1],
+                  (unsigned long long)q[2], (unsigned long long)q[3]);
+            }
+          }
+        }
+        if (context_.pc == 0) {
+          const uint64_t low =
+              context_.sp > 0x400 ? context_.sp - 0x400 : context_.sp;
+          const uint64_t base = low & ~uint64_t{0x1F};
+          const uint64_t hi = context_.stack_top != 0
+                                  ? context_.stack_top
+                                  : context_.sp + 0x1200;
+          for (uint64_t addr = base;
+               addr < hi && addr < base + 0x1400; addr += 0x20) {
+            uint64_t w[4] = {};
+            if (!address_space_.Read(addr, w, sizeof(w))) break;
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "stk0[%llx]: %llx %llx %llx %llx",
+                (unsigned long long)addr, (unsigned long long)w[0],
+                (unsigned long long)w[1], (unsigned long long)w[2],
+                (unsigned long long)w[3]);
+          }
+        }
+        {
+          uint64_t fp = context_.x[29];
+          std::string chain;
+          for (int depth = 0; depth < 10 && fp != 0; ++depth) {
+            uint64_t frame[2] = {};
+            if (!address_space_.Read(fp, frame, sizeof(frame))) break;
+            char item[128];
+            const uint64_t ret = frame[1];
+            const uintptr_t base = rt->FindModuleBaseAt(ret);
+            if (base != 0) {
+              std::snprintf(item, sizeof(item), " #%d fp=%llx ret=%llx(%s+0x%llx)",
+                            depth, (unsigned long long)fp,
+                            (unsigned long long)ret,
+                            rt->FindModulePathAt(ret).c_str(),
+                            (unsigned long long)(ret - base));
+            } else {
+              std::snprintf(item, sizeof(item), " #%d fp=%llx ret=%llx", depth,
+                            (unsigned long long)fp,
+                            (unsigned long long)ret);
+            }
+            chain += item;
+            if (frame[0] <= fp) break;
+            fp = frame[0];
+          }
+          __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag", "fpchain:%s",
+                              chain.c_str());
+        }
+        for (int which = 0; which < 3; ++which) {
+          const uint64_t addr = which == 0 ? context_.x[19]
+                                : which == 1 ? context_.x[1]
+                                             : context_.x[8];
+          GuestHeapAllocator::BlockInfo info;
+          if (rt->guest_heap().DescribeAllocation(addr, &info)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "gblk[%d]@%llx start=%llx magic=0x%x class=%u req=%llu blk=%llu ded=%d",
+                which, (unsigned long long)addr,
+                (unsigned long long)info.block_start, info.magic,
+                info.class_index, (unsigned long long)info.requested,
+                (unsigned long long)info.block_size, info.dedicated ? 1 : 0);
+            uint64_t origin_chain[4] = {};
+            const uint64_t payload = info.block_start + 32;
+            rt->guest_heap().DebugOriginChain(payload, origin_chain);
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "gorg[%d] lr=%llx c1=%llx c2=%llx c3=%llx", which,
+                (unsigned long long)origin_chain[0],
+                (unsigned long long)origin_chain[1],
+                (unsigned long long)origin_chain[2],
+                (unsigned long long)origin_chain[3]);
+            std::vector<GuestHeapAllocator::DebugEvent> history;
+            rt->guest_heap().DebugHistory(payload, &history);
+            for (const auto &ev : history) {
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "ghist[%d] seq=%llu op=%c tid=%u req=%llu lr=%llx c1=%llx c2=%llx c3=%llx",
+                  which, (unsigned long long)ev.seq, ev.op, ev.tid,
+                  (unsigned long long)ev.requested,
+                  (unsigned long long)ev.lr,
+                  (unsigned long long)ev.chain[0],
+                  (unsigned long long)ev.chain[1],
+                  (unsigned long long)ev.chain[2]);
+            }
+          } else {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                                "gblk[%d]@%llx not-found", which,
+                                (unsigned long long)addr);
+          }
+        }
+        {
+          GuestHeapAllocator::BlockInfo info;
+          if (rt->guest_heap().DescribeAllocation(context_.x[19], &info) &&
+              !info.dedicated) {
+            const uint64_t sqlite_ptr = info.block_start + 32 + 8;
+            const size_t total = static_cast<size_t>(info.requested);
+            const size_t rows = total / 7 + 1;
+            uint64_t dump[14] = {};
+            for (size_t r = 0; r < rows; ++r) {
+              const uint64_t row_addr = sqlite_ptr + r * 0x38;
+              if (row_addr + 0x38 > sqlite_ptr + total) break;
+              if (!address_space_.Read(row_addr, dump, sizeof(dump))) break;
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "blkrow[%zu]@%llx: %llx %llx %llx %llx %llx %llx %llx", r,
+                  (unsigned long long)row_addr, (unsigned long long)dump[0],
+                  (unsigned long long)dump[1], (unsigned long long)dump[2],
+                  (unsigned long long)dump[3], (unsigned long long)dump[4],
+                  (unsigned long long)dump[5], (unsigned long long)dump[6]);
+            }
+          }
+        }
+        uint64_t around_x19[7 * 3] = {};
+        const uint64_t mem_begin = context_.x[19] - 0x38;
+        if (address_space_.Read(mem_begin, around_x19, sizeof(around_x19))) {
+          for (int k = 0; k < 3; ++k) {
+            const uint64_t *q = &around_x19[k * 7];
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "mem%+d@%llx: %llx %llx %llx %llx %llx %llx %llx", k - 1,
+                (unsigned long long)(mem_begin + k * 0x38),
+                (unsigned long long)q[0], (unsigned long long)q[1],
+                (unsigned long long)q[2], (unsigned long long)q[3],
+                (unsigned long long)q[4], (unsigned long long)q[5],
+                (unsigned long long)q[6]);
+          }
+        }
+        uint64_t x1_area[32] = {};
+        if (address_space_.Read(context_.x[1] - 0x40, x1_area,
+                                sizeof(x1_area))) {
+          for (int k = 0; k < 8; ++k) {
+            const uint64_t *q = &x1_area[k * 4];
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "x1-0x40[%02x]: %llx %llx %llx %llx", k * 0x20,
+                (unsigned long long)q[0], (unsigned long long)q[1],
+                (unsigned long long)q[2], (unsigned long long)q[3]);
+          }
+        }
+        uint64_t mem_x19[4] = {};
+        uint64_t mem_x1[8] = {};
+        if (address_space_.Read(context_.x[19], mem_x19, sizeof(mem_x19))) {
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmFaultDiag",
+              "x19mem: %llx %llx %llx %llx",
+              (unsigned long long)mem_x19[0], (unsigned long long)mem_x19[1],
+              (unsigned long long)mem_x19[2], (unsigned long long)mem_x19[3]);
+        }
+        if (address_space_.Read(context_.x[1], mem_x1, sizeof(mem_x1))) {
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmFaultDiag",
+              "x1mem: %llx %llx %llx %llx %llx %llx %llx %llx",
+              (unsigned long long)mem_x1[0], (unsigned long long)mem_x1[1],
+              (unsigned long long)mem_x1[2], (unsigned long long)mem_x1[3],
+              (unsigned long long)mem_x1[4], (unsigned long long)mem_x1[5],
+              (unsigned long long)mem_x1[6], (unsigned long long)mem_x1[7]);
+        }
+        {
+          const uint64_t genv = rt->guest_jni_env();
+          uint64_t genv_tbl = 0;
+          address_space_.ReadU64(genv, &genv_tbl);
+          __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                              "guest_jni_env=0x%llx table=0x%llx",
+                              (unsigned long long)genv,
+                              (unsigned long long)genv_tbl);
+        }
+        {
+          uint64_t p10 = 0, pv = 0, pslot = 0;
+          uint64_t objmem[8] = {};
+          if (address_space_.ReadU64(context_.x[19] + 0x10, &p10) &&
+              p10 >= 0x1000 && address_space_.ReadU64(p10, &pv)) {
+            address_space_.ReadU64(pv + 0x88, &pslot);
+            address_space_.Read(p10, objmem, sizeof(objmem));
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "vchain p10=%llx:%s+0x%llx pv=%llx:%s+0x%llx slot88=%llx:%s+0x%llx obj: %llx %llx %llx %llx %llx %llx %llx %llx",
+                (unsigned long long)p10, rt->FindModulePathAt(p10).c_str(),
+                (unsigned long long)(p10 - rt->FindModuleBaseAt(p10)),
+                (unsigned long long)pv, rt->FindModulePathAt(pv).c_str(),
+                (unsigned long long)(pv - rt->FindModuleBaseAt(pv)),
+                (unsigned long long)pslot,
+                rt->FindModulePathAt(pslot).c_str(),
+                (unsigned long long)(pslot - rt->FindModuleBaseAt(pslot)),
+                (unsigned long long)objmem[0], (unsigned long long)objmem[1],
+                (unsigned long long)objmem[2], (unsigned long long)objmem[3],
+                (unsigned long long)objmem[4], (unsigned long long)objmem[5],
+                (unsigned long long)objmem[6], (unsigned long long)objmem[7]);
+          }
+        }
         const uint64_t x22v = context_.x[22];
         const uint64_t lrv = context_.x[30];
         __android_log_print(
@@ -965,6 +1759,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       const BlockRunResult block_result =
           ExecuteDecodedBlock(&block_operations, &block_error);
       if (block_result == BlockRunResult::kFailed) {
+        if (TryArmInterpreterJitFallback(block_error)) continue;
         result.last_pc = context_.pc;
         bool handled = false;
         A64CallResult failure = make_failure(std::move(block_error), &handled);
@@ -988,6 +1783,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     }
     std::string error;
     if (!Step(&error)) {
+      if (TryArmInterpreterJitFallback(error)) continue;
       bool handled = false;
       A64CallResult failure = make_failure(std::move(error), &handled);
       if (handled) continue;

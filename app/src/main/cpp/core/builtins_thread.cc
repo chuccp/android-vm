@@ -58,6 +58,16 @@
 
 // 备用信号栈安装入口（a64_cpu_jit.cc）。声明必须在文件作用域。
 extern "C" void NestVmEnsureThreadSignalStack();
+// nativevm 提供：唤醒阻塞在原生 futex/cond/rwlock/barrier 的 guest 线程
+// （取消路径必须叫它，否则收尾会永远等在 condition_variable 上）。
+extern "C" __attribute__((weak)) void NestVmGuestExecutionCancelNotify();
+extern "C" __attribute__((weak)) void NestVmNativeSessionCancelForState(void* state);
+
+// GC 全局串行锁（core/gc.cc，nestvm::gc 内定义）：维护型 STW 与
+// CollectGarbage 共用，保证两套 STW 不会交叉解除对方的 safepoint 屏障。
+namespace nestvm::gc {
+std::mutex& GcSerialMutex();
+}  // namespace nestvm::gc
 
 // 宿主切换面板的运行统计（app_process_manager.cc）：guest OS 线程出生/退出
 // 时登记到所属 AppProcess，按线程 CPU 时间累计。
@@ -162,11 +172,10 @@ struct SessionThreadState {
   std::atomic<bool> in_guest_main{false};
   std::atomic<bool> main_done{false};
   std::atomic<VmThreadContext*> main_ctx{nullptr};
-  // 主线程（Android 进程 UI 线程）宿主 tid 与请求的 nice。前台会话按 Android
-  // 单 vCPU 模拟器上尽量贴近 top-app 的 UI 优先调度：前台主线程内核 nice 提升到
-  // 最高档 -20（本进程 RLIMIT_NICE 允许），避免被同进程网络/解码/日志线程抢占；
-  // guest 通过 Process.setThreadPriority
-  // 设置的逻辑值仍按原值回报，后台切走时恢复为请求值（默认 0）。
+  // 主线程（guest 进程 UI 线程）宿主 tid 与请求的 nice。前台会话缺省按 AOSP
+  // THREAD_PRIORITY_DISPLAY（-4）运行，与宿主 UI 线程同权，避免被同进程网络/
+  // 解码/A64 原生线程挤掉帧预算；guest 通过 Process.setThreadPriority 显式设置
+  // 的逻辑值按请求值生效，后台切走时回落 nice 0。
   std::atomic<int> main_host_tid{0};
   std::atomic<int> main_logical_nice{0};
   std::atomic<bool> main_logical_nice_valid{false};
@@ -194,13 +203,47 @@ namespace {
 //      InvokeMethod/ThrowNew（可能触发 GC）。需要抛异常的路径先在锁内记下
 //      结果，放锁后再抛。
 //   2. 谓词在 g_thread_mu 内执行，只读本表字段。
+// 绝大多数对象 monitor 从未发生等待；原两个 std::vector(48B/条) 让 1.9 万条
+// monitor 表常驻 ~1.9MB。空队列只存一个指针，首次有 waiter 才分配 vector，
+// 队列为空立即释放，省 ~0.9MB 且不改变等待/唤醒语义。
+struct WaitQueue {
+  std::vector<VmThreadContext*>* q = nullptr;
+  WaitQueue() = default;
+  ~WaitQueue() { delete q; }
+  WaitQueue(const WaitQueue&) = delete;
+  WaitQueue& operator=(const WaitQueue&) = delete;
+  bool empty() const { return q == nullptr || q->empty(); }
+  void push_back(VmThreadContext* ctx) {
+    if (q == nullptr) q = new std::vector<VmThreadContext*>();
+    q->push_back(ctx);
+  }
+  VmThreadContext* front() const { return q->front(); }
+  void pop_front() {
+    if (q == nullptr || q->empty()) return;
+    q->erase(q->begin());
+    if (q->empty()) { delete q; q = nullptr; }
+  }
+  void remove(VmThreadContext* ctx) {
+    if (q == nullptr) return;
+    q->erase(std::remove(q->begin(), q->end(), ctx), q->end());
+    if (q->empty()) { delete q; q = nullptr; }
+  }
+  void clear() { delete q; q = nullptr; }
+  void TakeAll(std::vector<VmThreadContext*>& out) {
+    if (q == nullptr) return;
+    out.swap(*q);
+    delete q;
+    q = nullptr;
+  }
+};
+
 struct MonitorRec {
   VMState* session = nullptr;
   VClass* klass = nullptr;
   VmThreadContext* owner = nullptr;
   uint32_t count = 0;
-  std::vector<VmThreadContext*> entry_waiters;
-  std::vector<VmThreadContext*> wait_waiters;
+  WaitQueue entry_waiters;
+  WaitQueue wait_waiters;
 };
 
 
@@ -242,6 +285,7 @@ int64_t g_tid_counter = 1;  // 1 = 主线程（g_thread_mu）
 std::atomic<long long> g_guest_run_budget_ms{60000};
 
 std::atomic<const VmThreadLifecycleHooks*> g_lifecycle_hooks{nullptr};
+std::atomic<GuestSessionSuspendHook> g_session_suspend_hook{nullptr};
 
 // ---- GC STW 屏障 ----
 std::mutex g_stw_mu;
@@ -573,7 +617,7 @@ MonitorRec& GetMonitorLocked(ObjHeader* obj) {
 VmThreadContext* GrantEntryWaiterLocked(MonitorRec& rec) {
   while (!rec.entry_waiters.empty()) {
     VmThreadContext* w = rec.entry_waiters.front();
-    rec.entry_waiters.erase(rec.entry_waiters.begin());
+    rec.entry_waiters.pop_front();
     if (w == nullptr || w->completed.load()) continue;
     rec.owner = w;
     rec.count = 1;
@@ -595,10 +639,8 @@ void ClearMonitorForThreadLocked(VmThreadContext* ctx) {
     auto it = g_monitors.find(obj);
     if (it == g_monitors.end()) continue;
     MonitorRec& rec = it->second;
-    auto& ew = rec.entry_waiters;
-    ew.erase(std::remove(ew.begin(), ew.end(), ctx), ew.end());
-    auto& ww = rec.wait_waiters;
-    ww.erase(std::remove(ww.begin(), ww.end(), ctx), ww.end());
+    rec.entry_waiters.remove(ctx);
+    rec.wait_waiters.remove(ctx);
     if (rec.owner == ctx) {
       rec.owner = nullptr;
       rec.count = 0;
@@ -1043,6 +1085,9 @@ void* MainThreadEntry(void* raw) {
   if (payload->fn != nullptr) {
     fn_ok = payload->fn(state, payload->arg);
   }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "main_fn_return host_tid=%d ok=%d", (int)::gettid(),
+                      (int)fn_ok);
   GuestThreadLeaveInterpreter(ctx->exec_ctx);
   state.ClearException();
   if (session != nullptr) session->main_done.store(true, std::memory_order_release);
@@ -1076,6 +1121,9 @@ void* MainThreadEntry(void* raw) {
     // 收卷/取消：残留线程在解释器与阻塞原语中观察到取消后自行退出。
     state.execution_cancel_requested.store(true, std::memory_order_release);
     ::nestvm::runtime::MarkGuestExecutionCancelPending();
+    if (NestVmGuestExecutionCancelNotify != nullptr) {
+      NestVmGuestExecutionCancelNotify();
+    }
     {
       std::lock_guard<std::mutex> lock(g_thread_mu);
       for (VmThreadContext* c : g_all_ctxs) {
@@ -1085,7 +1133,11 @@ void* MainThreadEntry(void* raw) {
   }
 
   DispatchThreadTerminated(state, ctx);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "main_term_dispatched host_tid=%d", (int)::gettid());
   FinishThreadCommon(ctx, false);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "main_thread_finished host_tid=%d", (int)::gettid());
   LeaveThreadEnv(ctx);
   ctx->host_exited.store(true, std::memory_order_release);
   nestvm::session::NoteGuestThreadExited(&state);
@@ -1095,6 +1147,8 @@ void* MainThreadEntry(void* raw) {
     payload->ok = fn_ok;
     payload->done = true;
   }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "main_entry_done host_tid=%d", (int)::gettid());
   payload->cv.notify_all();
   return nullptr;
 }
@@ -1217,6 +1271,60 @@ void PumpMessages(VMState& state, bool* ok) {
 
 }  // namespace
 
+// 维护型 STW（见 thread_runtime.h）：沿用 BeginGcStw 的 safepoint 屏障与
+// 判停条件，但等待超时立刻回滚并返回 false —— 只要还有一个 guest 线程可能
+// 正在写内存就绝不下手（GC 的 5s 兜底放行对只读扫描尚可，对写操作不行）。
+bool RunWithMaintenanceStw(int timeout_ms, void (*fn)(void*), void* arg) {
+  if (fn == nullptr) return false;
+  // 非阻塞抢 GC 串行锁：GC 正在进行时直接放弃本轮（CollectGarbage 先置
+  // gc_in_progress 再等这把锁；若它正等锁而本轮又等它那个 guest 线程到安全点，
+  // 会互相干耗到超时）。
+  std::unique_lock<std::mutex> serial(nestvm::gc::GcSerialMutex(),
+                                      std::try_to_lock);
+  if (!serial.owns_lock()) return false;
+  bool paused = false;
+  {
+    std::unique_lock<std::mutex> lock(g_stw_mu);
+    g_stw_requested.store(true, std::memory_order_release);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+      std::vector<VmThreadContext*> wait_for;
+      {
+        std::lock_guard<std::mutex> tlock(g_thread_mu);
+        VmThreadContext* self = g_current_ctx;
+        VMState* gc_state = scope::CurrentVMState();
+        for (VmThreadContext* c : g_all_ctxs) {
+          if (c == self || c->completed.load()) continue;
+          if (gc_state != nullptr && c->state != gc_state) continue;
+          ExecutionContext* ec = c->exec_ctx;
+          if (ec == nullptr) continue;
+          if (ec->interpreter_depth.load(std::memory_order_acquire) <= 0) continue;
+          if (ec->blocked_at_safepoint.load(std::memory_order_acquire)) continue;
+          if (ec->at_gc_safepoint.load(std::memory_order_acquire)) continue;
+          wait_for.push_back(c);
+        }
+      }
+      if (wait_for.empty()) {
+        paused = true;
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      g_stw_cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+    if (paused) {
+      // 回调执行期间不持 g_stw_mu：被停住的线程进入 safepoint 等待时要拿它。
+      lock.unlock();
+      fn(arg);
+      lock.lock();
+    }
+    // 成功：释放屏障；超时：回滚屏障，已停在 safepoint 的线程恢复执行。
+    g_stw_requested.store(false, std::memory_order_release);
+  }
+  g_stw_cv.notify_all();
+  return paused;
+}
+
 namespace main_prio_detail {
 // 当前处于前台的 guest 会话 VMState（由 AppProcessManager::SetActive 维护）。
 std::atomic<void*> g_foreground_guest_state{nullptr};
@@ -1226,26 +1334,34 @@ bool IsForegroundGuestState(const void* state) {
          g_foreground_guest_state.load(std::memory_order_acquire) == state;
 }
 
+// 前台会话主线程的缺省 nice：AOSP THREAD_PRIORITY_DISPLAY（-4），与宿主 UI
+// 线程同权。帧生产（guest 主线程）与帧消费（宿主 UI 线程）是一条串行管线，
+// 两者同权才能在后台线程满载时保住帧预算；后台会话回落 nice 0。
+constexpr int kForegroundMainNice = -4;
+
 int EffectiveSessionMainNice(const void* state, int logical_nice) {
-  // 对齐 AOSP 语义：主线程默认 nice 0，只有应用显式调用
-  // Process.setThreadPriority / Thread.setPriority 时才改变。不能在前台把
-  // 主线程强行压到 -8：单 vCPU 模拟器上主线程的 Choreographer/动画循环
-  // 会以约 9 倍权重抢占 CPU，把 nice 0 的 React Native JS 线程、OkHttp/
-  // 图片解码等后台线程压到几乎跑不动，表现为“多线程像单线程、甚至饿死”。
-  // 主线程和后台线程保持同一调度权重，由 CFS 公平分配时间片即可。
   (void)state;
   int nice = logical_nice;
   if (nice < -8) nice = -8;
   if (nice > 19) nice = 19;
+  // debug.nestvm.threadfloor 可把下限抬回 0（单 vCPU 模拟器上避免主线程抢占
+  // 过多 CPU 的旧口径）。
+  const int floor_nice = ThreadNiceFloor();
+  if (floor_nice >= 0 && nice < floor_nice) nice = floor_nice;
   return nice;
 }
 
 void ApplySessionMainNiceLocked(SessionThreadState& session, void* state) {
   const int tid = session.main_host_tid.load(std::memory_order_acquire);
   if (tid <= 0 || state == nullptr) return;
-  const int logical = session.main_logical_nice_valid.load(std::memory_order_acquire)
-                          ? session.main_logical_nice.load(std::memory_order_relaxed)
-                          : 0;
+  int logical = 0;
+  if (session.main_logical_nice_valid.load(std::memory_order_acquire)) {
+    // 应用显式 Process.setThreadPriority / Thread.setPriority：按请求值。
+    logical = session.main_logical_nice.load(std::memory_order_relaxed);
+  } else {
+    // 未显式设置：前台按显示优先级（与宿主 UI 线程同权），后台 nice 0。
+    logical = IsForegroundGuestState(state) ? kForegroundMainNice : 0;
+  }
   ::setpriority(PRIO_PROCESS, tid, EffectiveSessionMainNice(state, logical));
 }
 }  // namespace
@@ -1309,6 +1425,10 @@ void SetVmThreadLifecycleHooks(const VmThreadLifecycleHooks* hooks) {
   g_lifecycle_hooks.store(hooks, std::memory_order_release);
 }
 
+void SetGuestSessionSuspendHook(GuestSessionSuspendHook hook) {
+  g_session_suspend_hook.store(hook, std::memory_order_release);
+}
+
 void GuestThreadEnterInterpreter(ExecutionContext* ctx) {
   if (ctx != nullptr) {
     ctx->interpreter_depth.fetch_add(1, std::memory_order_acq_rel);
@@ -1354,6 +1474,17 @@ void GuestSafepointPoll() {
   SaveGcRegisters(ec);
   ec->at_gc_safepoint.store(true, std::memory_order_release);
   g_stw_cv.notify_all();
+  {
+    static thread_local bool logged_once = false;
+    if (!logged_once) {
+      logged_once = true;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                          "safepoint_wait_start host_tid=%d requested=%d suspend_cnt=%d",
+                          (int)::gettid(),
+                          (int)g_stw_requested.load(std::memory_order_acquire),
+                          (int)g_suspended_session_count.load(std::memory_order_relaxed));
+    }
+  }
   std::unique_lock<std::mutex> lock(g_stw_mu);
   g_stw_cv.wait(lock, [] {
     return !g_stw_requested.load(std::memory_order_acquire);
@@ -1472,12 +1603,28 @@ void DumpNativeSpinSampleDiag() {
     char line[512];
     char needle[64];
     snprintf(needle, sizeof(needle), "[anon:stack_and_tls:%d]", spin_tid);
+    int mapn = 0;
     while (fgets(line, sizeof(line), mf) != nullptr) {
       uintptr_t a = 0, b = 0;
       char perms[8] = {};
       if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) == 3) {
         if (strchr(perms, 'x') != nullptr && en < kSpinExecMax && strstr(line, "libc.so") == nullptr) {
           g_spin_exec_lo[en] = a; g_spin_exec_hi[en] = b; ++en;
+          if (mapn < 80) {
+            char* path = strchr(line, '/');
+            unsigned long off = 0;
+            char* sp = strchr(line, ' ');
+            if (sp != nullptr) {
+              // line: lo-hi perms off dev inode path
+              char perms2[8] = {}; unsigned long pgoff = 0; char dev[16] = {}; unsigned long ino = 0;
+              if (sscanf(line, "%*lx-%*lx %7s %lx %15s %lu", perms2, &pgoff, dev, &ino) == 4) off = pgoff;
+            }
+            __android_log_print(ANDROID_LOG_INFO, "NestVmNativeSpinMap",
+                                "%d %p-%p off=%lx %s", mapn,
+                                reinterpret_cast<void*>(a), reinterpret_cast<void*>(b),
+                                off, path != nullptr ? path : "?");
+            mapn++;
+          }
         }
         if (strstr(line, needle) != nullptr) { slo = a; shi = b; }
       }
@@ -1584,8 +1731,6 @@ void DumpMainGuestThreadDiag() {
   }
 }
 
-// nativevm 提供：执行取消时唤醒阻塞中的 guest 原生线程（poll/read/futex 等）。
-extern "C" __attribute__((weak)) void NestVmGuestExecutionCancelNotify();
 
 // 显式携带 ExecutionContext 的入口：解释器内层 intrinsic 调用不需要任何 TLS。
 void NestVmGuestNativeBlockBeginFor(ExecutionContext* ec) {
@@ -1722,7 +1867,12 @@ void NotifySessionWaiting(VMState* state) {
     g_main_wait_cv.notify_all();
   }
   GuestEventLoopWakeForState(state);
-  g_suspend_cv.notify_all();
+  // 与 GuestSessionMaybeSuspend 的 wait(lock, pred) 配对：持锁 notify 才能保证
+  // 「刚检查完谓词、正要 park」的线程不会永久错过唤醒。
+  {
+    std::lock_guard<std::mutex> lock(g_suspend_mu);
+    g_suspend_cv.notify_all();
+  }
 }
 
 void VmThreadWakeHandle(void* handle) {
@@ -1762,7 +1912,38 @@ bool VmThreadWaitEventLoop(void* handle, long long deadline_ms,
       long long rem = deadline_ms - now;
       timeout_ms = rem > 2147483647LL ? 2147483647 : static_cast<int>(rem);
     }
-    GuestEventLoopWaitMsForState(ctx != nullptr ? ctx->state : nullptr, timeout_ms);
+    {
+      static thread_local int logged_vmwait = 0;
+      if (timeout_ms < 0 && logged_vmwait < 2) {
+        ++logged_vmwait;
+        __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                            "vmwait_enter host_tid=%d state=%p ctx=%p tid=%lld "
+                            "local_ctx=%p cur_state=%p",
+                            (int)::gettid(),
+                            (void*)(ctx != nullptr ? ctx->state : nullptr),
+                            (void*)ctx,
+                            (long long)(ctx != nullptr ? ctx->tid : -1),
+                            (void*)g_current_ctx, (void*)scope::CurrentVMState());
+      }
+    }
+    // 任何 eventfd 唤醒（消息入队、置脏、宿主帧信号、输入、停止/恢复）都立即
+    // 返回，由调用方重新评估 deadline。若只在 pred 成立时返回，后台线程投递的
+    // 消息/置脏要等到旧 deadline（空闲时最长 1s）才被帧循环看到。
+    const int wait_ret = GuestEventLoopWaitMsForState(
+        ctx != nullptr ? ctx->state : nullptr, timeout_ms);
+    {
+      static thread_local int logged_vmwait_out = 0;
+      if (logged_vmwait_out < 2) {
+        ++logged_vmwait_out;
+        __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                            "vmwait_ret host_tid=%d ret=%d ctx_null=%d",
+                            (int)::gettid(), wait_ret, (int)(ctx == nullptr));
+      }
+    }
+    if (wait_ret != 0) {
+      result = true;
+      break;
+    }
   }
   if (ctx != nullptr && ctx->state != nullptr &&
       ctx->state->session_suspended.load(std::memory_order_acquire)) {
@@ -1936,7 +2117,11 @@ void* GuestThreadAttachCurrentLazy(VMState* state) {
                      ctx, state, (int)syscall(SYS_gettid), g_current_ctx,
                      (unsigned long long)CurrentGuestSessionGeneration());
   ctx->state = state;
-  ctx->session_generation = CurrentGuestSessionGeneration();
+  // 必须按本次挂接的 state 取代次：懒挂接线程此时作用域 guest_state 可能还
+  // 指向旧会话（或为空），若取 CurrentGuestSessionGeneration() 会把 0 写进
+  // ctx/exec_ctx，随后 CreateAttachedNativeThreadPeer 调 Java 时校验不通过，
+  // 触发 GuestThreadAttachCurrentLazy 自我递归直至栈溢出（native 线程 SIGSEGV）。
+  ctx->session_generation = state != nullptr ? state->session_generation : 0;
   ctx->is_main = false;
   ctx->native_attached.store(true, std::memory_order_release);
   // 原生回调线程可长期不退出，不能阻塞主线程收尾等待。
@@ -2086,7 +2271,10 @@ void SetSessionSuspendedFlag(VMState* state, bool suspended) {
 
 void GuestSessionSuspend(VMState* state) {
   if (state == nullptr) return;
-  SetSessionSuspendedFlag(state, true);
+  {
+    std::lock_guard<std::mutex> lock(g_suspend_mu);
+    SetSessionSuspendedFlag(state, true);
+  }
   // 唤醒正在阻塞原语中等待的本会话线程，让它们在 WaitCtxLocked 内观察到
   // session_suspended 并进入挂起（事件驱动等待不再依赖 20ms 轮询）。
   {
@@ -2123,8 +2311,13 @@ void GuestSessionSuspend(VMState* state) {
 
 void GuestSessionResume(VMState* state) {
   if (state == nullptr) return;
-  SetSessionSuspendedFlag(state, false);
-  g_suspend_cv.notify_all();
+  {
+    // 标志变更与 notify 在同一把锁内：否则「刚检查完谓词、正要 park」的线程会
+    // 永久错过恢复唤醒，切回前台后该会话线程冻结（表现为线程切换卡死）。
+    std::lock_guard<std::mutex> lock(g_suspend_mu);
+    SetSessionSuspendedFlag(state, false);
+    g_suspend_cv.notify_all();
+  }
   GuestEventLoopWakeForState(state);
 }
 
@@ -2143,7 +2336,23 @@ void GuestSessionMaybeSuspend(VMState& state) {
     prev_blocked = ec->blocked_at_safepoint.exchange(true, std::memory_order_acq_rel);
     marked = true;
   }
+  if (auto hook = g_session_suspend_hook.load(std::memory_order_acquire);
+      hook != nullptr) {
+    // nativevm 在本线程确实停在安全点（不在 JIT 块调用栈内）时释放其 JIT
+    // 块租约；后台 App 迁出后新前台 App 可复用全局块预算，避免互相淘汰抖动。
+    hook(&state);
+  }
   {
+    static thread_local bool logged_suspend_once = false;
+    if (!logged_suspend_once) {
+      logged_suspend_once = true;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                          "suspend_wait_start host_tid=%d suspended=%d stop=%d cancel=%d",
+                          (int)::gettid(),
+                          (int)state.session_suspended.load(std::memory_order_acquire),
+                          (int)state.session_stop_requested.load(std::memory_order_acquire),
+                          (int)state.execution_cancel_requested.load(std::memory_order_acquire));
+    }
     std::unique_lock<std::mutex> lock(g_suspend_mu);
     g_suspend_cv.wait(lock, [&] {
       return !state.session_suspended.load(std::memory_order_acquire) ||
@@ -2420,8 +2629,7 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
     me->wait_state.store(0, std::memory_order_release);
     auto it = g_monitors.find(self);
     if (it != g_monitors.end()) {
-      auto& wq = it->second.wait_waiters;
-      wq.erase(std::remove(wq.begin(), wq.end(), me), wq.end());
+      it->second.wait_waiters.remove(me);
     }
   }
   // 重入拿回 monitor（不可中断）
@@ -2447,8 +2655,7 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
       // 否则调用方随后执行 monitor-exit 会抛 IllegalMonitorStateException。
       while (rec.owner != me) {
         if (rec.owner == nullptr && rec.count == 0) {
-          auto& ew = rec.entry_waiters;
-          ew.erase(std::remove(ew.begin(), ew.end(), me), ew.end());
+          rec.entry_waiters.remove(me);
           rec.owner = me;
           rec.count = 1;
           break;
@@ -2479,7 +2686,7 @@ Value ObjNotify(VMState& state, VObject* self, const Value* args, size_t n, bool
       not_owner = true;
     } else if (!rec.wait_waiters.empty()) {
       notified = rec.wait_waiters.front();
-      rec.wait_waiters.erase(rec.wait_waiters.begin());
+      rec.wait_waiters.pop_front();
       notified->wait_notified.store(true, std::memory_order_release);
     }
   }
@@ -2503,7 +2710,7 @@ Value ObjNotifyAll(VMState& state, VObject* self, const Value* args, size_t n, b
     if (rec.owner != me || (me == nullptr && rec.count == 0)) {
       not_owner = true;
     } else {
-      notified.swap(rec.wait_waiters);
+      rec.wait_waiters.TakeAll(notified);
       for (VmThreadContext* w : notified) {
         w->wait_notified.store(true, std::memory_order_release);
       }
@@ -2736,8 +2943,7 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
     // 与字节码里配对的 monitor-exit 保持平衡。取消由解释器回边检查处理。
     while (rec.owner != me) {
       if (rec.owner == nullptr && rec.count == 0) {
-        auto& ew = rec.entry_waiters;
-        ew.erase(std::remove(ew.begin(), ew.end(), me), ew.end());
+        rec.entry_waiters.remove(me);
         rec.owner = me;
         rec.count = 1;
         break;
@@ -2908,6 +3114,9 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
     return false;
   }
   bool finished = false;
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "wait_payload host_tid=%d budget_ms=%lld", (int)::gettid(),
+                      budget_ms);
   {
     std::unique_lock<std::mutex> lock(payload->mu);
     if (budget_ms <= 0) {
@@ -2919,6 +3128,9 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
     }
   }
   bool ok = finished && payload->ok;
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "payload_done host_tid=%d finished=%d ok=%d", (int)::gettid(),
+                      (int)finished, (int)ok);
   if (!finished) {
     state.execution_cancel_requested.store(true, std::memory_order_release);
     ::nestvm::runtime::MarkGuestExecutionCancelPending();
@@ -2948,32 +3160,80 @@ bool RunGuestMainImpl(VMState& state, GuestMainFn fn, void* arg) {
   {
     const bool prev_cancel =
         state.execution_cancel_requested.exchange(true, std::memory_order_acq_rel);
-        ::nestvm::runtime::MarkGuestExecutionCancelPending();
+    ::nestvm::runtime::MarkGuestExecutionCancelPending();
     NotifySessionWaiting(&state);
+    if (NestVmGuestExecutionCancelNotify != nullptr) {
+      NestVmGuestExecutionCancelNotify();
+    }
+    if (NestVmNativeSessionCancelForState != nullptr) {
+      NestVmNativeSessionCancelForState(&state);
+    }
+    const auto drain_start = std::chrono::steady_clock::now();
+    int drain_ticks = 0;
+    int drain_pending = 0;
     std::unique_lock<std::mutex> drain_lock(g_thread_mu);
     for (;;) {
       bool pending = false;
+      int pending_count = 0;
       for (VmThreadContext* c : g_all_ctxs) {
         if (c->state != &state) continue;
         if (c->native_attached.load(std::memory_order_acquire)) {
           // 懒挂接宿主线程不随会话退出：只等它离开 guest Java 调用栈。
           if (c->in_guest.load(std::memory_order_acquire)) {
             pending = true;
-            break;
+            ++pending_count;
           }
           continue;
         }
         if (c->started.load(std::memory_order_acquire) &&
             !c->host_exited.load(std::memory_order_acquire)) {
           pending = true;
-          break;
+          ++pending_count;
         }
       }
       if (!pending) break;
+      drain_pending = pending_count;
+      // 新进入阻塞原语的残留线程可能错过首次通知：每 ~500ms 重新广播一次。
+      if ((++drain_ticks % 50) == 0 && NestVmGuestExecutionCancelNotify != nullptr) {
+        NestVmGuestExecutionCancelNotify();
+      }
+      if ((drain_ticks % 200) == 100) {
+        int logged = 0;
+        for (VmThreadContext* c : g_all_ctxs) {
+          if (c->state != &state || logged >= 16) continue;
+          const bool live = c->native_attached.load(std::memory_order_acquire)
+              ? c->in_guest.load(std::memory_order_acquire)
+              : (c->started.load(std::memory_order_acquire) &&
+                 !c->host_exited.load(std::memory_order_acquire));
+          if (!live) continue;
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmThreadDrain",
+              "pending tid=%lld host_tid=%d name=%s main=%d attached=%d in_guest=%d "
+              "started=%d host_exited=%d completed=%d",
+              (long long)c->tid, c->host_tid.load(std::memory_order_relaxed),
+              c->java_name.c_str(), (int)c->is_main,
+              (int)c->native_attached.load(std::memory_order_relaxed),
+              (int)c->in_guest.load(std::memory_order_relaxed),
+              (int)c->started.load(std::memory_order_relaxed),
+              (int)c->host_exited.load(std::memory_order_relaxed),
+              (int)c->completed.load(std::memory_order_relaxed));
+          ++logged;
+        }
+      }
       g_main_wait_cv.wait_for(drain_lock, std::chrono::milliseconds(10));
     }
+    const long long drain_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - drain_start)
+            .count();
+    __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                        "guest_threads_drained waited_ms=%lld last_pending=%d",
+                        drain_ms, drain_pending);
     state.execution_cancel_requested.store(prev_cancel, std::memory_order_release);
   }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "run_guest_main_return host_tid=%d ok=%d", (int)::gettid(),
+                      (int)ok);
   FinalizeSessionState(state, &session);
   SetCurrentVMStateForExecution(nullptr);
   std::lock_guard<std::mutex> lock(payload->mu);

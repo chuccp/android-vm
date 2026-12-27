@@ -90,8 +90,12 @@ class Heap {
   // 维护水位：分配成功且 used_ 越过水位时，在不持 mu_ 处主动跑一轮 GC。
   //
   // 刚分配出的块尚未交给调用方，本轮清扫看不到它，触发前必须先 Pin。
-  static constexpr size_t kMinProactiveGcBytes = 64u << 20;  // 64MB 以下不主动 GC（对齐 ART 大堆增长阈值）
-  static constexpr size_t kProactiveGcGrowthPercent = 100;  // 允许上次 GC 后再涨 100%（STW 标记清扫下批量回收）
+  static constexpr size_t kMinProactiveGcBytes = 32u << 20;  // 32MB 以下不主动 GC（收紧水位，限制高水位碎片）
+  static constexpr size_t kProactiveGcGrowthPercent = 20;   // 允许上次 GC 后再涨 20%（原 100% 让堆高水位翻倍，常驻偏大）
+  // 越过水位后继续涨这么多仍等不到空闲窗口，就改为在分配点同步 GC：
+  // 否则持续忙（无输入/无动画空闲窗口）的 App 会让堆一路涨到容量 75% 才回收
+  // （实测高德忙时堆涨到约 170MB 且一轮 GC 都不跑，而清扫后 live 只有约 20MB）。
+  static constexpr size_t kProactiveGcUrgentSlackBytes = 16u << 20;  // 16MB
 
   // 主动 GC 延迟执行（对齐 ART 并发/空闲 GC）：越过水位只登记 pending，
   // 由会话事件循环在无输入/无动画的空闲窗口调用 CollectGarbage 回收；
@@ -116,6 +120,8 @@ class Heap {
   size_t gc_freed_bytes() const;
   size_t gc_time_us() const;
   size_t alloc_recovered() const;
+  // 累计经 madvise(MADV_DONTNEED) 归还内核的堆字节数（GC 收尾裁剪）。
+  size_t trimmed_bytes() const;
 
   // 是否为在堆对象起始地址（存活对象）
   bool IsHeapStart(const void* p) const;
@@ -203,17 +209,16 @@ class Heap {
     // 对象起点位图：每 kAlign(16) 字节 1 bit，与 region 等长覆盖。
     // 分配/清扫在 mu_ 独占锁内更新，读路径无锁原子读取。
     std::atomic<uint64_t>* starts = nullptr;
-    // 直址分配元数据：每 kAlign(16) 字节槽位一个 uint16，与 region 等长覆盖。
-    // 0 = 非对象起点；否则 size/16（0x7FFF = 大对象，尺寸见 large_allocs_）；
-    // 最高位 kMetaMark 仅 Sweep 标记阶段使用。顺序分配时与对象写入同一缓存行
-    // 推进（替代原开放寻址哈希表：每次分配不再随机探测 64~128MB 表）。
-    uint16_t* meta = nullptr;
+    // 直址分配元数据：每 kAlign(16) 字节槽位一个 uint8（原 uint16，堆元数据
+    // 占堆 12.5%→6.25%，90MB 堆省 ~5.6MB）。0 = 非对象起点；1..254 = size/16；
+    // 255 = 大对象（>4KB，尺寸见 large_allocs_）。顺序分配时与对象写入同一
+    // 缓存行推进。
+    uint8_t* meta = nullptr;
     // GC 标记位图（每槽 1 bit，GC 持独占锁期间使用）：与 starts 同布局，
     // 使标记/清扫直接按槽位 O(1) 读写，替代开放寻址哈希表。
     uint64_t* mark_bits = nullptr;
   };
-  static constexpr uint16_t kMetaMark = 0x8000;
-  static constexpr uint16_t kMetaLarge = 0x7FFF;
+  static constexpr uint8_t kMetaLarge = 0xFF;
   // 由地址定位所属 region（无对齐要求）。
   const Region* RegionContainingLocked(uintptr_t addr) const;
   // 由对齐地址定位所属 region 与槽位（未落入任何 region 返回 nullptr）。
@@ -265,7 +270,7 @@ class Heap {
   std::atomic<size_t> published_region_count_{0};
   // 惰性身份表（仅调用过 ObjectIdentity 的对象有记录）；调用方持独占锁。
   mutable std::unordered_map<const void*, uint32_t> identities_;
-  // 大对象（> (kMetaLarge-1)*16 字节）尺寸表：极小比例，普通对象不触碰。
+  // 大对象（> (kMetaLarge-1)*16 ≈ 4KB）尺寸表：极小比例，普通对象不触碰。
   std::unordered_map<const void*, size_t> large_allocs_;
   struct ExternalResource {
     void* resource = nullptr;
@@ -275,7 +280,10 @@ class Heap {
   size_t alloc_count_ = 0;
   // 按实际空闲块字节数索引（升序）：分配时 lower_bound 取最小可容纳块并切分，
   // 避免精确尺寸匹配在长生命周期 App 下产生 128 个 region 仍几乎全空转的碎片。
-  std::map<size_t, std::vector<void*>> free_lists_;
+  // 元素是 32 位紧凑 token（高 7 位 region 下标 + 低 25 位 16B 槽位号），而不是
+  // 8B 裸指针：512MB 堆上限下 slot 恰占 25 位，空闲链常驻内存减半（知乎 ~4MB）。
+  // 空闲块本体不带任何元数据，因此 GC 的 madvise(DONTNEED) 裁剪仍可安全执行。
+  std::map<size_t, std::vector<uint32_t>> free_lists_;
   size_t free_block_total_ = 0;
   size_t capacity_;
   size_t used_ = 0;
@@ -294,6 +302,17 @@ class Heap {
   std::atomic<bool> proactive_gc_pending_{false};
   // 由当前 used_ 推出下一水位：clamp(used + used*50%, kMinProactiveGcBytes, capacity_)。
   size_t NextGcWatermarkLocked(size_t used) const;
+
+  // GC 收尾把已空闲的堆页还给内核（madvise MADV_DONTNEED）；调用方持 mu_ 独占。
+  // 按「连续空闲区间」扫描每个 region：清扫后相邻死对象连成大片空闲，逐个空闲块
+  // madvise 既贵又达不到阈值（实测 76 万个空闲块、平均 200B），只有按区间扫才能
+  // 真正放出内存。空闲内存不带块内元数据（尺寸由 free_lists_ 的键给出），复用路径
+  // 一律 memset（>= 4KB 的大块走锁外 deferred_zero），丢弃页内容不改变语义，只在
+  // 下次复用时多一次缺页清零。返回本轮归还字节数。
+  size_t TrimFreeMemoryLocked();
+  static constexpr size_t kTrimMinRunBytes = 16u << 10;  // 小于 16KB 的空闲区间不归还
+  static constexpr size_t kTrimMaxRunsPerGc = 8192;      // 单轮 madvise 上限（限制 GC 停顿）
+  size_t trimmed_bytes_ = 0;
 };
 
 

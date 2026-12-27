@@ -2789,7 +2789,7 @@ Value VmLayoutHostInflate(VMState& state, VObject* self, const Value* args, size
         const VMethod* fm = (*it)->method;
         __android_log_print(ANDROID_LOG_INFO, "NestVmInflateOk", "  at %s.%s pc=%u",
                             fm->declaring != nullptr ? fm->declaring->descriptor.c_str() : "?",
-                            fm->name.c_str(), (*it)->dex_pc);
+                            std::string(fm->name).c_str(), (*it)->dex_pc);
         ++bt_n;
       }
     }

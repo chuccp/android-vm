@@ -4,17 +4,22 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #else
 #define ANDROID_LOG_INFO 0
 #define __android_log_print(level, tag, ...) ((void)0)
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,7 +31,6 @@ constexpr uint8_t kSceneFrameKindFull = 1;
 constexpr uint8_t kSceneFrameKindPatch = 2;
 constexpr size_t kSceneHeaderBytes = 19;
 std::mutex g_scene_cache_mu;
-std::vector<uint8_t> g_last_scene_frame;
 std::shared_ptr<const render::SceneFrame> g_last_scene_model;
 bool g_has_scene_baseline = false;
 uint32_t g_last_scene_revision = 0;
@@ -2358,6 +2362,158 @@ bool ReadNode(Reader& in, render::SceneNode* node, PendingRefs* pending,
   return true;
 }
 
+// ---- 资源负载句柄表 ----
+// 整屏像素型资源（kImagePixels / kDrawableSpec，单份可达 10MB+）首次整份下发，
+// 之后同一缓冲只下发 8 字节句柄，宿主按句柄回取一次并缓存。每帧 envelope 因此
+// 不再内嵌整屏像素：native 侧不再为每帧分配/拷贝 20MB 输出缓冲，宿主侧也不再为
+// 每帧分配大数组并长期保留多份帧 blob（资源负载不再钉住整帧数组）。
+namespace {
+
+std::mutex g_res_handle_mu;
+std::unordered_map<const uint8_t*, uint64_t> g_res_handle_ids;
+std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>
+    g_res_handle_payloads;
+std::deque<uint64_t> g_res_handle_order;
+size_t g_res_handle_bytes = 0;
+uint64_t g_res_handle_seq = 0;
+constexpr size_t kResHandleMaxBytes = 48u << 20;   // 句柄表总字节上限（超出按 FIFO 淘汰）
+constexpr size_t kResHandleMinBytes = 256u << 10;  // 小资源不值得走句柄
+constexpr uint8_t kResourcePayloadInline = 0;
+constexpr uint8_t kResourcePayloadHandle = 1;
+
+// 上限可由 debug.nestvm.rescap=<MB> 覆盖（进程内只读一次），用于 A/B「常驻字节」
+// 与「整份重发次数」的取舍。
+size_t ResHandleCapBytes() {
+  static const size_t cap = []() -> size_t {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.rescap", prop) > 0) {
+      const long mb = std::strtol(prop, nullptr, 10);
+      if (mb > 0) return static_cast<size_t>(mb) << 20;
+    }
+#endif
+    return kResHandleMaxBytes;
+  }();
+  return cap;
+}
+
+std::atomic<uint64_t> g_res_handle_hits{0};
+std::atomic<uint64_t> g_res_handle_misses{0};
+std::atomic<uint64_t> g_res_handle_evicts{0};
+std::atomic<uint32_t> g_res_handle_used{0};
+std::atomic<uint64_t> g_res_handle_idle_ticks{0};
+
+// 返回 0 表示负载太小、不走句柄；first=true 表示本次必须整份下发。
+uint64_t ResourceHandleFor(const std::shared_ptr<const std::vector<uint8_t>>& bytes,
+                           bool* first) {
+  *first = false;
+  if (bytes == nullptr || bytes->size() < kResHandleMinBytes) return 0;
+  size_t cached_bytes = 0;
+  size_t cached_entries = 0;
+  uint64_t id = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_res_handle_mu);
+    auto it = g_res_handle_ids.find(bytes->data());
+    if (it != g_res_handle_ids.end() &&
+        g_res_handle_payloads.find(it->second) != g_res_handle_payloads.end()) {
+      id = it->second;
+      g_res_handle_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      id = ++g_res_handle_seq;
+      g_res_handle_ids[bytes->data()] = id;
+      g_res_handle_payloads[id] = bytes;
+      g_res_handle_order.push_back(id);
+      g_res_handle_bytes += bytes->size();
+      const size_t cap = ResHandleCapBytes();
+      while (g_res_handle_bytes > cap && !g_res_handle_order.empty()) {
+        const uint64_t victim = g_res_handle_order.front();
+        g_res_handle_order.pop_front();
+        auto vit = g_res_handle_payloads.find(victim);
+        if (vit == g_res_handle_payloads.end()) continue;
+        g_res_handle_bytes -= vit->second->size();
+        g_res_handle_ids.erase(vit->second->data());
+        g_res_handle_payloads.erase(vit);
+        g_res_handle_evicts.fetch_add(1, std::memory_order_relaxed);
+      }
+      g_res_handle_misses.fetch_add(1, std::memory_order_relaxed);
+      *first = true;
+    }
+    cached_bytes = g_res_handle_bytes;
+    cached_entries = g_res_handle_payloads.size();
+  }
+  g_res_handle_used.store(1, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+  {
+    const uint64_t hits = g_res_handle_hits.load(std::memory_order_relaxed);
+    const uint64_t misses = g_res_handle_misses.load(std::memory_order_relaxed);
+    if (((hits + misses) & 255u) == 0) {
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmHandleCache",
+          "res hits=%llu misses=%llu evicts=%llu bytes=%zu entries=%zu cap=%zu",
+          static_cast<unsigned long long>(hits),
+          static_cast<unsigned long long>(misses),
+          static_cast<unsigned long long>(
+              g_res_handle_evicts.load(std::memory_order_relaxed)),
+          cached_bytes, cached_entries, ResHandleCapBytes());
+    }
+  }
+#endif
+  return id;
+}
+
+// 空闲回收：连续 idle_ticks_to_drop 次检查都没有任何查询/下发，就整体释放。
+size_t TrimSceneResourceHandlesInternal(uint32_t idle_ticks_to_drop) {
+  // idle_ticks_to_drop == 0：无条件立即回收（会话收尾用，不等空闲周期）。
+  if (idle_ticks_to_drop != 0) {
+    if (g_res_handle_used.exchange(0, std::memory_order_relaxed) != 0) {
+      g_res_handle_idle_ticks.store(0, std::memory_order_relaxed);
+      return 0;
+    }
+    if (g_res_handle_idle_ticks.fetch_add(1, std::memory_order_relaxed) + 1 <
+        idle_ticks_to_drop) {
+      return 0;
+    }
+  } else {
+    (void)g_res_handle_used.exchange(0, std::memory_order_relaxed);
+  }
+  size_t released = 0;
+  size_t entries = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_res_handle_mu);
+    if (g_res_handle_payloads.empty()) {
+      g_res_handle_idle_ticks.store(0, std::memory_order_relaxed);
+      return 0;
+    }
+    released = g_res_handle_bytes;
+    entries = g_res_handle_payloads.size();
+    g_res_handle_ids.clear();
+    g_res_handle_payloads.clear();
+    g_res_handle_order.clear();
+    g_res_handle_bytes = 0;
+  }
+  g_res_handle_idle_ticks.store(0, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmHandleCache",
+                      "res idle-trim released=%zu entries=%zu", released,
+                      entries);
+#endif
+  return released;
+}
+
+}  // namespace
+
+size_t TrimSceneResourceHandles(uint32_t idle_ticks_to_drop) {
+  return TrimSceneResourceHandlesInternal(idle_ticks_to_drop);
+}
+
+std::shared_ptr<const std::vector<uint8_t>> GetSceneResourcePayloadByHandle(
+    uint64_t handle) {
+  g_res_handle_used.store(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_res_handle_mu);
+  auto it = g_res_handle_payloads.find(handle);
+  return it == g_res_handle_payloads.end() ? nullptr : it->second;
+}
+
 void WriteResource(std::vector<uint8_t>* out,
                    const render::SceneResource& resource) {
   PutU32(out, resource.process_id);
@@ -2365,13 +2521,19 @@ void WriteResource(std::vector<uint8_t>* out,
   PutU32(out, resource.generation);
   PutU64(out, resource.content_hash);
   PutU8(out, static_cast<uint8_t>(resource.kind));
-  PutU8(out, 0);
+  bool first = false;
+  const uint64_t handle = ResourceHandleFor(resource.bytes, &first);
+  const bool by_handle = handle != 0 && !first;
+  PutU8(out, by_handle ? kResourcePayloadHandle : kResourcePayloadInline);
   PutU16(out, 0);
   PutI32(out, resource.dimensions[0]);
   PutI32(out, resource.dimensions[1]);
   PutF32(out, resource.density);
   PutU32(out, resource.color_space);
-  if (resource.bytes != nullptr) {
+  if (by_handle) {
+    PutU32(out, 8);
+    PutU64(out, handle);
+  } else if (resource.bytes != nullptr) {
     PutBytes(out, *resource.bytes);
   } else {
     PutU32(out, 0);
@@ -2385,21 +2547,62 @@ bool ReadResource(Reader& in, render::SceneResource* resource,
     return false;
   };
   uint8_t kind = 0;
+  uint8_t payload_mode = 0;
   if (!in.U32(&resource->process_id) || !in.U32(&resource->resource_id) ||
       !in.U32(&resource->generation) || !in.U64(&resource->content_hash) ||
-      !in.U8(&kind) || !in.Skip(3) || !in.I32(&resource->dimensions[0]) ||
+      !in.U8(&kind) || !in.U8(&payload_mode) || !in.Skip(2) ||
+      !in.I32(&resource->dimensions[0]) ||
       !in.I32(&resource->dimensions[1]) || !in.F32(&resource->density) ||
       !in.U32(&resource->color_space)) {
     return fail("short scene resource");
   }
   if (kind < 1 || kind > 5) return fail("bad scene resource kind");
+  if (payload_mode > kResourcePayloadHandle) {
+    return fail("bad scene resource payload mode");
+  }
+  resource->kind = static_cast<render::SceneResourceKind>(kind);
+  if (payload_mode == kResourcePayloadHandle) {
+    uint32_t length = 0;
+    uint64_t handle = 0;
+    if (!in.U32(&length) || length != 8 || !in.U64(&handle)) {
+      return fail("short scene resource handle");
+    }
+    resource->bytes = GetSceneResourcePayloadByHandle(handle);
+    return true;
+  }
   auto parsed_bytes = std::make_shared<std::vector<uint8_t>>();
   if (!in.Bytes(parsed_bytes.get(), kSceneMaxResourceBytes)) {
     return fail("short scene resource");
   }
   resource->bytes = std::move(parsed_bytes);
-  resource->kind = static_cast<render::SceneResourceKind>(kind);
   return true;
+}
+
+// 就地补写 envelope 头：payload 已序列化在 out[kSceneHeaderBytes, size)。避免
+// 「先写 payload 再整体拷进带头的另一份缓冲」的第二份整帧拷贝（整屏像素内联时
+// 单份可达 20MB+）。
+void PatchSceneEnvelope(std::vector<uint8_t>* out, uint8_t kind,
+                        uint32_t revision, uint32_t flags) {
+  size_t off = 0;
+  auto put8 = [&](uint8_t value) { (*out)[off++] = value; };
+  auto put16 = [&](uint16_t value) {
+    put8(static_cast<uint8_t>(value));
+    put8(static_cast<uint8_t>(value >> 8));
+  };
+  auto put32 = [&](uint32_t value) {
+    for (int shift = 0; shift < 32; shift += 8) {
+      put8(static_cast<uint8_t>(value >> shift));
+    }
+  };
+  put8('S');
+  put8('C');
+  put8('N');
+  put8('1');
+  put16(kSceneProtocolVersion);
+  put8(kind);
+  put32(flags);
+  put32(revision);
+  put32(static_cast<uint32_t>(out->size() - kSceneHeaderBytes));
 }
 
 std::vector<uint8_t> WrapSceneEnvelope(uint8_t kind, uint32_t revision,
@@ -2454,6 +2657,9 @@ bool ReadEnvelopeHeader(const uint8_t* data, size_t size, uint8_t expected_kind,
 
 std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
   std::vector<uint8_t> payload;
+  payload.reserve(kSceneHeaderBytes + 256 + frame.layers.size() * 128 +
+                  frame.nodes.size() * 512);
+  payload.resize(kSceneHeaderBytes, 0);
   PutU32(&payload, frame.process_id);
   PutU64(&payload, frame.snapshot_id);
   PutU64(&payload, frame.frame_token);
@@ -2471,7 +2677,8 @@ std::vector<uint8_t> SerializeSceneFrame(const render::SceneFrame& frame) {
   for (const render::SceneResource& resource : frame.resources) {
     WriteResource(&payload, resource);
   }
-  return WrapSceneEnvelope(kSceneFrameKindFull, frame.revision, 0, payload);
+  PatchSceneEnvelope(&payload, kSceneFrameKindFull, frame.revision, 0);
+  return payload;
 }
 
 bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
@@ -2939,6 +3146,9 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
 
 std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
   std::vector<uint8_t> payload;
+  payload.reserve(kSceneHeaderBytes + 256 + patch.layers.size() * 128 +
+                  patch.nodes.size() * 512);
+  payload.resize(kSceneHeaderBytes, 0);
   PutU32(&payload, patch.process_id);
   PutU32(&payload, patch.base_revision);
   PutU64(&payload, patch.snapshot_id);
@@ -2966,7 +3176,8 @@ std::vector<uint8_t> SerializeScenePatch(const render::ScenePatch& patch) {
   }
   PutU32(&payload, static_cast<uint32_t>(patch.released_resource_ids.size()));
   for (uint32_t id : patch.released_resource_ids) PutU32(&payload, id);
-  return WrapSceneEnvelope(kSceneFrameKindPatch, patch.revision, 0, payload);
+  PatchSceneEnvelope(&payload, kSceneFrameKindPatch, patch.revision, 0);
+  return payload;
 }
 
 bool ApplyScenePatch(const render::SceneFrame& base,
@@ -3104,7 +3315,6 @@ std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame next) {
     render::ScenePatch patch = BuildScenePatch(*g_last_scene_model, next);
     bytes = SerializeScenePatch(patch);
   }
-  g_last_scene_frame = bytes;
   g_last_scene_revision = next.revision;
   g_last_scene_model = std::make_shared<const render::SceneFrame>(std::move(next));
   g_has_scene_baseline = true;
@@ -3112,9 +3322,7 @@ std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame next) {
 }
 
 void CacheSceneFrame(const render::SceneFrame& frame) {
-  std::vector<uint8_t> bytes = SerializeSceneFrame(frame);
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
-  g_last_scene_frame = std::move(bytes);
   g_last_scene_model = std::make_shared<const render::SceneFrame>(frame);
   g_last_scene_revision = frame.revision;
   g_has_scene_baseline = true;
@@ -3128,12 +3336,14 @@ std::shared_ptr<const render::SceneFrame> CopyLastSceneModel() {
 
 std::vector<uint8_t> CopyLastSceneFrame() {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
-  return g_last_scene_frame;
+  if (!g_has_scene_baseline || g_last_scene_model == nullptr) return {};
+  // 不再常驻上一帧字节副本（整屏光栅内联时单份可达 20MB+）：按需从模型重新
+  // 序列化，取回的仍是可独立消费的全量帧。
+  return SerializeSceneFrame(*g_last_scene_model);
 }
 
 void ResetSceneFrameCache() {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
-  g_last_scene_frame.clear();
   g_last_scene_model.reset();
   g_has_scene_baseline = false;
   g_last_scene_revision = 0;

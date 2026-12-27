@@ -152,7 +152,7 @@ void AddStubIntrinsic(VClass* k, const char* name, std::vector<std::string> para
   m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   k->direct_methods.push_back(std::move(m));
 }
 

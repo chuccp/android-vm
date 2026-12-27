@@ -165,8 +165,18 @@ bool A64Cpu::ExecuteVectorComparison(uint32_t instruction,
   const bool signed_greater = operation == 0x0E203400u;
   const bool unsigned_greater = operation == 0x2E203400u;
   const bool unsigned_greater_or_equal = operation == 0x2E203C00u;
+  // 与 #0 比较的立即数形式：CMEQ/CMGT/CMGE/CMLE/CMLT（signed vs 0）。
+  // 例：cmeq v0.4s,v0.4s,#0 = 0x4EA09800（run147 报 unsupported）。
+  const bool zero_equal = operation == 0x0E209800u;
+  const bool zero_greater = operation == 0x0E208800u;
+  const bool zero_greater_or_equal = operation == 0x2E208800u;
+  const bool zero_less_or_equal = operation == 0x2E209800u;
+  const bool zero_less = operation == 0x0E20A800u;
+  const bool zero_compare = zero_equal || zero_greater ||
+                            zero_greater_or_equal || zero_less_or_equal ||
+                            zero_less;
   if (!equal && !test_bits && !signed_greater_or_equal && !signed_greater &&
-      !unsigned_greater && !unsigned_greater_or_equal) {
+      !unsigned_greater && !unsigned_greater_or_equal && !zero_compare) {
     return true;
   }
   *handled = true;
@@ -178,7 +188,9 @@ bool A64Cpu::ExecuteVectorComparison(uint32_t instruction,
   }
   const int destination = static_cast<int>(instruction & 0x1Fu);
   const int left = static_cast<int>((instruction >> 5) & 0x1Fu);
-  const int right = static_cast<int>((instruction >> 16) & 0x1Fu);
+  const int right = zero_compare
+                        ? 0
+                        : static_cast<int>((instruction >> 16) & 0x1Fu);
   const unsigned bits = static_cast<unsigned>(element_size * 8);
   const uint64_t lane_mask = WidthMask(bits);
   uint8_t output[16] = {};
@@ -186,6 +198,18 @@ bool A64Cpu::ExecuteVectorComparison(uint32_t instruction,
     uint64_t a = 0;
     uint64_t b = 0;
     std::memcpy(&a, context_.vector[left] + offset, element_size);
+    if (zero_compare) {
+      const int64_t signed_a =
+          static_cast<int64_t>(SignExtend(a, bits));
+      bool match = zero_equal ? signed_a == 0
+                  : zero_greater ? signed_a > 0
+                  : zero_greater_or_equal ? signed_a >= 0
+                  : zero_less_or_equal ? signed_a <= 0
+                  : signed_a < 0;
+      const uint64_t result = match ? lane_mask : 0;
+      std::memcpy(output + offset, &result, element_size);
+      continue;
+    }
     std::memcpy(&b, context_.vector[right] + offset, element_size);
     bool match = false;
     if (test_bits) {
@@ -580,6 +604,138 @@ bool A64Cpu::ExecuteVectorLongMultiply(uint32_t instruction,
     std::memcpy(output + lane * destination_size, &result, destination_size);
   }
   if (saturated) context_.fpsr |= 1u << 27;
+  std::memcpy(context_.vector[destination], output, 16);
+  context_.pc += 4;
+  return true;
+}
+
+// Advanced SIMD across-lane reductions:
+//   UMAXV/SMAXV, UMINV/SMINV, ADDV, UADDLV/SADDLV,
+//   FMAXV/FMINV, FMAXNMV/FMINNMV.
+// libamapr.so 的热点路径用 UMAXV 把比较结果归约成标量判断是否全部匹配；
+// 解释器必须能独立执行这些指令，否则 JIT 淘汰该块后重入会退化成 guest
+// SIGILL（此前 run137 在 libamapr.so+0x1a7b88c 的 umaxv b0,v0.8b 上触发）。
+bool A64Cpu::ExecuteVectorAcrossLanes(uint32_t instruction,
+                                      uint64_t current_pc, bool* handled,
+                                      std::string* error) {
+  *handled = false;
+  // Integer across-lane encoding:
+  //   0 Q U 01110 size(2) 11000 opcode(5) 10 Rn Rd
+  constexpr uint32_t kIntMask = 0x1F3E0C00u;
+  constexpr uint32_t kReduceValue = 0x0E300800u;
+  // Floating-point across-lane encoding:
+  //   0 Q sz 01110 11000 opcode(5) 10 Rn Rd  (bit23 selects min,
+  //   bit22 must be zero, bit29 selects single vs half).
+  constexpr uint32_t kFpMask = 0x1F7E0C00u;
+  const unsigned q = (instruction >> 30) & 0x1u;
+  const unsigned u = (instruction >> 29) & 0x1u;
+  const unsigned opcode = (instruction >> 12) & 0x1Fu;
+  const bool fp_match = (instruction & kFpMask) == kReduceValue &&
+                        (opcode == 0x0Fu || opcode == 0x0Cu);
+  const bool int_match =
+      !fp_match && (instruction & kIntMask) == kReduceValue;
+  if (!fp_match && !int_match) return true;
+  const int destination = static_cast<int>(instruction & 0x1Fu);
+  const int source = static_cast<int>((instruction >> 5) & 0x1Fu);
+
+  if (fp_match) {
+    *handled = true;
+    const bool single = u != 0;
+    const bool minimum = (instruction & 0x00800000u) != 0;
+    const bool number_only = opcode == 0x0Cu;
+    if (single && q == 0) {
+      return Fault(A64FaultKind::kIll, current_pc, "FP across-lane reduce",
+                   error);
+    }
+    const unsigned width = single ? 32u : 16u;
+    const size_t element_size = width / 8;
+    const size_t vector_size = q != 0 ? 16u : 8u;
+    const size_t lane_count = vector_size / element_size;
+    uint64_t accumulator = 0;
+    std::memcpy(&accumulator, context_.vector[source], element_size);
+    uint32_t raised = 0;
+    for (size_t lane = 1; lane < lane_count; ++lane) {
+      uint64_t next = 0;
+      std::memcpy(&next,
+                  context_.vector[source] + lane * element_size,
+                  element_size);
+      bool invalid = false;
+      accumulator = FpMaxMinBits(accumulator, next, width, minimum,
+                                 number_only, &invalid);
+      if (invalid) raised |= kFpInvalid;
+    }
+    if (raised != 0) {
+      SetFpFlags(context_, raised);
+      if (FpExceptionTrapped(context_, raised)) {
+        return Fault(A64FaultKind::kFpe, current_pc,
+                     "vector FP across-lane reduce", error);
+      }
+    }
+    uint8_t output[16] = {};
+    std::memcpy(output, &accumulator, element_size);
+    std::memcpy(context_.vector[destination], output, 16);
+    context_.pc += 4;
+    return true;
+  }
+
+  const bool is_max = opcode == 0x0Au;
+  const bool is_min = opcode == 0x1Au;
+  const bool is_add = opcode == 0x1Bu && u == 0;
+  const bool is_addl = opcode == 0x03u;
+  if (!is_max && !is_min && !is_add && !is_addl) return true;
+  *handled = true;
+  const unsigned size = (instruction >> 22) & 0x3u;
+  const size_t element_size = size_t{1} << size;
+  const size_t vector_size = q != 0 ? 16u : 8u;
+  if (size > 2 || (size == 2 && q == 0) ||
+      element_size > vector_size) {
+    return Fault(A64FaultKind::kIll, current_pc,
+                 "integer across-lane reduce", error);
+  }
+  const unsigned bits = static_cast<unsigned>(element_size * 8);
+  const size_t lane_count = vector_size / element_size;
+  uint64_t accumulator = 0;
+  if (is_add || is_addl) {
+    // ADDV/UADDLV/SADDLV：每 lane 无符号零扩展后累加，再按结果位宽回绕。
+    for (size_t lane = 0; lane < lane_count; ++lane) {
+      uint64_t raw = 0;
+      std::memcpy(&raw, context_.vector[source] + lane * element_size,
+                  element_size);
+      if (is_addl && u == 0) {
+        raw = static_cast<uint64_t>(SignExtend(raw, bits));
+      }
+      accumulator += raw;
+    }
+    if (is_addl) {
+      const uint64_t mask = bits >= 32 ? ~uint64_t{0} : WidthMask(bits * 2);
+      accumulator &= mask;
+    } else {
+      accumulator &= WidthMask(bits);
+    }
+  } else if (is_max || is_min) {
+    uint64_t raw = 0;
+    std::memcpy(&raw, context_.vector[source], element_size);
+    accumulator = raw;
+    for (size_t lane = 1; lane < lane_count; ++lane) {
+      uint64_t next = 0;
+      std::memcpy(&next, context_.vector[source] + lane * element_size,
+                  element_size);
+      if (u == 0) {
+        const int64_t a =
+            static_cast<int64_t>(SignExtend(accumulator, bits));
+        const int64_t b = static_cast<int64_t>(SignExtend(next, bits));
+        accumulator = static_cast<uint64_t>(
+            is_max ? std::max(a, b) : std::min(a, b));
+      } else {
+        accumulator = is_max ? std::max(accumulator, next)
+                             : std::min(accumulator, next);
+      }
+    }
+    accumulator &= WidthMask(bits);
+  }
+  uint8_t output[16] = {};
+  const size_t result_size = is_addl ? element_size * 2 : element_size;
+  std::memcpy(output, &accumulator, result_size);
   std::memcpy(context_.vector[destination], output, 16);
   context_.pc += 4;
   return true;

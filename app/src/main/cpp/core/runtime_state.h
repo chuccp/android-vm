@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <array>
 #include <map>
@@ -166,8 +167,10 @@ struct GuestViewState {
   std::unordered_map<VObject*, int64_t> host_view_handles;
   std::unordered_map<VObject*, VObject*> view_tree_observers;
   std::set<VObject*> layout_requested_views;
-  bool layout_requested = false;
-  bool draw_requested = false;
+  // requestLayout/invalidate 可在任意 guest 线程调用（AOSP：失效标记由 UI 线程
+  // 消费），跨线程读写必须用原子量。
+  std::atomic<bool> layout_requested{false};
+  std::atomic<bool> draw_requested{false};
   bool window_focused = false;
   bool view_attached = false;
   std::unordered_map<VObject*, int> view_selected;

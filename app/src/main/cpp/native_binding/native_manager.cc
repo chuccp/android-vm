@@ -4,7 +4,10 @@
 
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <deque>
 
 #include <algorithm>
@@ -13,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -29,6 +33,8 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <malloc.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #endif
 
@@ -41,10 +47,13 @@
 #include "native_binding/native_jni_runtime.h"
 #include "native_binding/native_search.h"
 #include "vm_jni/jni_env.h"
+#include "memory/clean_page_reclaimer.h"
 #include "nativevm/elf_image.h"
 #include "nativevm/a64_cpu.h"
 #include "nativevm/library_paths.h"
 #include "nativevm/native_runtime.h"
+#include "bridge/scene_protocol.h"
+#include "framework/view_snapshot.h"
 
 #ifndef NESTVM_CALL_DIAGNOSTICS
 #define NESTVM_CALL_DIAGNOSTICS 0
@@ -63,6 +72,86 @@ extern "C" void NestVmBlockTraceEnd();
 extern "C" void NestVmBlockTraceDump();
 extern "C" void NestVmWatchSetBase(uint64_t base);
 
+namespace {
+
+// 共享只读镜像：把字节写进 memfd，宿主侧与 guest 侧各自映射同一份页缓存。
+// guest 侧不读就不常驻——省掉一份完全常驻的匿名拷贝（多 dex 合计数十 MB）。
+// memfd 不可用时返回 -1，调用方回落到匿名拷贝，语义不变。
+int CreateSharedImageFd(const void* data, size_t size, std::string* error) {
+#if defined(__ANDROID__)
+  if (size == 0) return -1;
+  const int fd = static_cast<int>(
+      ::syscall(__NR_memfd_create, "nestvm-image", 1 /* MFD_CLOEXEC */));
+  if (fd < 0) {
+    if (error != nullptr) *error = "nativevm: memfd_create failed";
+    return -1;
+  }
+  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+    ::close(fd);
+    if (error != nullptr) *error = "nativevm: memfd ftruncate failed";
+    return -1;
+  }
+  if (data != nullptr) {
+    const uint8_t* source = static_cast<const uint8_t*>(data);
+    size_t written = 0;
+    while (written < size) {
+      const ssize_t chunk = ::write(fd, source + written, size - written);
+      if (chunk < 0 && errno == EINTR) continue;
+      if (chunk <= 0) {
+        ::close(fd);
+        if (error != nullptr) *error = "nativevm: memfd write failed";
+        return -1;
+      }
+      written += static_cast<size_t>(chunk);
+    }
+  }
+  return fd;
+#else
+  (void)data;
+  (void)size;
+  if (error != nullptr) *error = "nativevm: memfd unavailable";
+  return -1;
+#endif
+}
+
+// memfd 镜像 → guest 只读映射（页缓存共享，guest 不读不常驻）。
+void* MapSharedImageIntoGuest(nestvm::nativevm::GuestAddressSpace& space,
+                              const std::string& name, int fd, size_t size,
+                              std::string* error) {
+  constexpr size_t kPage = 4096;
+  const size_t rounded = (size + kPage - 1) & ~(kPage - 1);
+  void* base = ::mmap(nullptr, rounded, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (base == MAP_FAILED) {
+    if (error != nullptr) *error = "nativevm: shared image mmap failed";
+    return nullptr;
+  }
+  if (!space.Adopt(base, rounded, PROT_READ, name, error,
+                   nestvm::nativevm::GuestMemoryKind::kGeneric, 0, kPage)) {
+    ::munmap(base, rounded);
+    return nullptr;
+  }
+  return base;
+}
+
+// 回落路径：匿名拷贝 + 只读保护（旧语义）。
+void* MapCopiedImageIntoGuest(nestvm::nativevm::GuestAddressSpace& space,
+                              const std::string& name, const void* data,
+                              size_t size, std::string* error) {
+  constexpr size_t kPage = 4096;
+  const size_t rounded = (size + kPage - 1) & ~(kPage - 1);
+  void* base = space.Reserve(rounded, PROT_READ | PROT_WRITE, name, error,
+                             nestvm::nativevm::GuestMemoryKind::kGeneric, 0,
+                             kPage);
+  if (base == nullptr) return nullptr;
+  if (data != nullptr) std::memcpy(base, data, size);
+  std::string protect_error;
+  space.Protect(reinterpret_cast<uintptr_t>(base), rounded, PROT_READ,
+                &protect_error);
+  return base;
+}
+
+}  // namespace
+
 namespace nestvm::jni {
 namespace {
 }  // namespace
@@ -71,6 +160,19 @@ std::string DumpSecneoRing() { return std::string(); }
 namespace nestvm::jni {
 
 NativeManager::~NativeManager() {
+  // 会话收尾立即释放场景/绘制规格句柄缓存（实测启动期整屏 40~70MB），
+  // 不必等 8~32s 空闲周期；释放出的块交给空闲 purge 归还内核。
+  {
+    const size_t rel_spec = nestvm::framework::TrimDrawableSpecHandles(0);
+    const size_t rel_res = nestvm::bridge::TrimSceneResourceHandles(0);
+    if (rel_spec + rel_res >= (4u << 20)) {
+      nestvm::memory::ReleaseQuarantinedLargeBlocksToOs(128ull << 20);
+    }
+  }
+  for (PendingNamedMap& pending : pending_named_maps_) {
+    if (pending.fd >= 0) ::close(pending.fd);
+  }
+  pending_named_maps_.clear();
   // 先停止 NativeRuntime 的 guest 原生线程；活跃 carrier 的 JNI 回调还会
   // 使用 guest_runtime_ 的 external fallback 表，不能先销毁它。
   native_runtime_.reset();
@@ -112,18 +214,18 @@ bool NativeDiagBegin(runtime::VMethod* m) {
       Dl_info di{};
       const char* fname = "?";
       unsigned long long foff = 0;
-      if (m->jni_native_fn != nullptr && dladdr(m->jni_native_fn, &di) != 0 &&
+      if (m->JniNativeFn() != nullptr && dladdr(m->JniNativeFn(), &di) != 0 &&
           di.dli_fbase != nullptr) {
         if (di.dli_fname != nullptr) fname = di.dli_fname;
         foff = static_cast<unsigned long long>(
-            reinterpret_cast<uintptr_t>(m->jni_native_fn) -
+            reinterpret_cast<uintptr_t>(m->JniNativeFn()) -
             reinterpret_cast<uintptr_t>(di.dli_fbase));
       }
       __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni",
                           "enter %s.%s fn=%p guest=0x%llx %s+0x%llx",
                           m->declaring->descriptor.c_str(), m->name.c_str(),
-                          m->jni_native_fn,
-                          static_cast<unsigned long long>(m->guest_native_pc), fname, foff);
+                          m->JniNativeFn(),
+                          static_cast<unsigned long long>(m->GuestNativePc()), fname, foff);
     }
   }
   return true;
@@ -445,7 +547,7 @@ int32_t RegisterNativesImpl(JNIEnvExt* env, VClass* klass, const JNINativeMethod
       if (env->vm != nullptr) env->vm->natives.deferred.push_back({m, fnPtr});
       continue;
     }
-    m->jni_native_fn = const_cast<void*>(fnPtr);
+    m->SetJniNativeFn(const_cast<void*>(fnPtr));
   }
   return JNI_OK;
 }
@@ -458,8 +560,8 @@ int32_t UnregisterNativesImpl(JNIEnvExt* env, VClass* klass) {
   // docs 16.8：卸载不清 RegisterNatives 项；显式 UnregisterNatives 清 declared native
   for (std::vector<VMethod>* list : {&klass->direct_methods, &klass->virtual_methods}) {
     for (auto& m : *list) {
-      if (m.native_fn != nullptr) m.native_fn = nullptr;
-      if (m.jni_native_fn != nullptr) m.jni_native_fn = nullptr;
+      if (m.NativeFn() != nullptr) m.SetNativeFn(nullptr);
+      if (m.JniNativeFn() != nullptr) m.SetJniNativeFn(nullptr);
     }
   }
   if (env->vm != nullptr) {
@@ -481,7 +583,7 @@ void FlushDeferredNativeRegistrations(NativeManager* natives) {
     VMethod* m = it->method;
     if (m == nullptr || m->declaring == nullptr ||
         m->declaring->status == ClassStatus::kInitialized) {
-      if (m != nullptr) m->jni_native_fn = const_cast<void*>(it->fn);
+      if (m != nullptr) m->SetJniNativeFn(const_cast<void*>(it->fn));
       it = natives->deferred.erase(it);
     } else {
       ++it;
@@ -539,8 +641,8 @@ std::string JniClassName(const std::string& descriptor) {
 
 bool ResolveNativeBySymbol(NativeManager* natives, VMethod* method) {
   if (natives == nullptr || method == nullptr) return false;
-  if (method->jni_native_fn != nullptr) return true;
-  if (method->guest_native_pc != 0) return true;
+  if (method->JniNativeFn() != nullptr) return true;
+  if (method->GuestNativePc() != 0) return true;
   if (natives->GuestNativeActive()) {
     const bool resolved = natives->ResolveGuestNative(method);
 #if defined(__ANDROID__)
@@ -552,6 +654,16 @@ bool ResolveNativeBySymbol(NativeManager* natives, VMethod* method) {
               ? method->declaring->descriptor.c_str()
               : "?",
           method->name.c_str(), MethodSignature(*method).c_str());
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmRegNative",
+          "resolve-fail method=%p decl=%p desc=%s name=%s gp=0x%llx jni=%p",
+          static_cast<void*>(method),
+          static_cast<void*>(method->declaring),
+          method->declaring != nullptr ? method->declaring->descriptor.c_str()
+                                       : "?",
+          method->name.c_str(),
+          static_cast<unsigned long long>(method->GuestNativePc()),
+          method->JniNativeFn());
     }
 #endif
     return resolved;
@@ -568,7 +680,7 @@ bool ResolveNativeBySymbol(NativeManager* natives, VMethod* method) {
     for (const std::string& sym : {short_name, long_name}) {
       void* fn = ::dlsym(lib->handle, sym.c_str());
       if (fn != nullptr) {
-        method->jni_native_fn = fn;
+        method->SetJniNativeFn(fn);
         return true;
       }
     }
@@ -596,8 +708,8 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
   // intrinsic 派发，不能落到 JNI 导出符号查找（否则误报 UnsatisfiedLinkError）。
   // 与 core/interpreter.cc InvokeMethod 的 intrinsic 分支同口径：args 不含 self，
   // 这里补回 receiver 后整体交给 InvokeMethod，复用其返回值卫生与异常面。
-  if (m->native_fn != nullptr && m->jni_native_fn == nullptr &&
-      m->guest_native_pc == 0 && env->vmstate != nullptr) {
+  if (m->NativeFn() != nullptr && m->JniNativeFn() == nullptr &&
+      m->GuestNativePc() == 0 && env->vmstate != nullptr) {
     const size_t total = arg_count + (m->IsStatic() ? 0u : 1u);
     Value full_small[9];
     std::vector<Value> full_heap;
@@ -611,17 +723,17 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     for (size_t i = 0; i < arg_count; ++i) full[filled++] = args[i];
     return nestvm::runtime::InvokeMethod(*env->vmstate, m, full, total, result);
   }
-  if (m->jni_native_fn == nullptr && m->guest_native_pc == 0 &&
+  if (m->JniNativeFn() == nullptr && m->GuestNativePc() == 0 &&
       env->vm != nullptr) {
     // @CriticalNative 延迟项兜底：类已初始化则此处生效
     FlushDeferredNativeRegistrations(&env->vm->natives);
     // JNI 导出符号回落（art_jni_dlsym_lookup 等价）：未 RegisterNatives
     // 绑定的 native 按 Java_* 导出符号在已加载库中查找绑定
-    if (m->jni_native_fn == nullptr && m->guest_native_pc == 0) {
+    if (m->JniNativeFn() == nullptr && m->GuestNativePc() == 0) {
       ResolveNativeBySymbol(&env->vm->natives, m);
     }
   }
-  if (m->guest_native_pc != 0 && env->vm != nullptr) {
+  if (m->GuestNativePc() != 0 && env->vm != nullptr) {
     NativeCallScope scope(env);
     std::string error;
     bool ok = env->vm->natives.InvokeGuestNative(
@@ -637,20 +749,21 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
     }
     return true;
   }
-  if (m->jni_native_fn == nullptr) {
+  if (m->JniNativeFn() == nullptr) {
 #if defined(__ANDROID__)
     __android_log_print(
         ANDROID_LOG_ERROR, "NestVmNative",
         "Unresolved native method %s.%s%s (intrinsic=%d flags=0x%x dex=%d)",
         m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
         m->name.c_str(), MethodSignature(*m).c_str(),
-        m->native_fn != nullptr ? 1 : 0, m->access_flags,
+        m->NativeFn() != nullptr ? 1 : 0, m->access_flags,
         (m->declaring != nullptr && m->declaring->dex_file != nullptr) ? 1 : 0);
 #endif
     if (env->vmstate != nullptr) {
       env->vmstate->ThrowNew("Ljava/lang/UnsatisfiedLinkError;",
-                             m->declaring != nullptr ? m->declaring->descriptor + "." + m->name
-                                                     : m->name);
+                             m->declaring != nullptr
+                                 ? (m->declaring->descriptor + "." + m->name)
+                                 : std::string(m->name));
     }
     return false;
   }
@@ -739,7 +852,7 @@ bool InvokeNativeTrampoline(JNIEnvExt* env, VMethod* m, ObjHeader* self, const V
   }
   const int gparams = ng - 2;  // 寄存器形状参数（排除 env/self）
 
-  void* fn = m->jni_native_fn;
+  void* fn = m->JniNativeFn();
   Value res{};
   const char rtype = m->return_type.empty() ? 'V' : m->return_type[0];
   const bool diag_entered = NativeDiagBegin(m);
@@ -972,6 +1085,17 @@ void RegisterEnvForState(VMState* state, JNIEnvExt* env) {
   EnvRegistry()[state] = env;
 }
 
+// core 取消路径调用：按 VMState 找到本会话的 JNIEnvExt/JavaVMExt，只取消
+// 本会话原生运行时里的 guest 线程。弱符号调用保证 core 单测无此依赖。
+extern "C" void NestVmNativeSessionCancelForState(void* state) {
+  if (state == nullptr) return;
+  std::lock_guard<std::mutex> lock(EnvRegistryMu());
+  auto it = EnvRegistry().find(static_cast<VMState*>(state));
+  if (it == EnvRegistry().end() || it->second == nullptr) return;
+  JNIEnvExt* env = it->second;
+  if (env->vm != nullptr) env->vm->natives.RequestGuestExecutionCancel();
+}
+
 void UnregisterEnvForState(VMState* state) {
   if (state == nullptr) return;
   JNIEnvExt* env = nullptr;
@@ -1016,8 +1140,8 @@ static void InvalidateCurrentGuestNativeDesc() {
 static uint32_t ComputeCurrentGuestNativeFlags(const VMethod* m) {
   if (m == nullptr) return 0;
   uint32_t flags = 0;
-  const std::string& name = m->name;
-  const std::string* desc =
+  const auto& name = m->name;
+  const auto* desc =
       m->declaring != nullptr ? &m->declaring->descriptor : nullptr;
   auto contains = [&](const char* needle) {
     if (name.find(needle) != std::string::npos) return true;
@@ -1197,33 +1321,28 @@ bool NativeManager::LoadGuestNativeLibrary(
       return finish(false);
     }
     if (!pending_named_maps_.empty()) {
-      std::vector<std::pair<std::string, std::vector<uint8_t>>> pending;
+      std::vector<PendingNamedMap> pending;
       pending.swap(pending_named_maps_);
       for (const auto& item : pending) {
-        constexpr size_t kPage = 4096;
-        const size_t rounded = (item.second.size() + kPage - 1) & ~(kPage - 1);
         std::string map_error;
-        void* map_base = native_runtime_->address_space().Reserve(
-            rounded, PROT_READ | PROT_WRITE, item.first, &map_error,
-            nativevm::GuestMemoryKind::kGeneric, 0, kPage);
-        if (map_base == nullptr) {
-#if defined(__ANDROID__)
-          __android_log_print(ANDROID_LOG_ERROR, "NestVmMemDexMap",
-                              "deferred reserve %s size=%zu failed: %s",
-                              item.first.c_str(), item.second.size(),
-                              map_error.c_str());
-#endif
-          continue;
+        void* map_base = nullptr;
+        if (item.fd >= 0) {
+          map_base = MapSharedImageIntoGuest(native_runtime_->address_space(),
+                                            item.name, item.fd, item.size,
+                                            &map_error);
+          ::close(item.fd);
         }
-        std::memcpy(map_base, item.second.data(), item.second.size());
-        std::string protect_error;
-        native_runtime_->address_space().Protect(
-            reinterpret_cast<uintptr_t>(map_base), rounded, PROT_READ,
-            &protect_error);
 #if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "NestVmMemDexMap",
-                            "deferred map %s size=%zu base=%p",
-                            item.first.c_str(), item.second.size(), map_base);
+        if (map_base == nullptr) {
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmMemDexMap",
+                              "deferred shared map %s size=%zu failed: %s",
+                              item.name.c_str(), item.size,
+                              map_error.c_str());
+        } else {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmMemDexMap",
+                              "deferred shared map %s size=%zu base=%p",
+                              item.name.c_str(), item.size, map_base);
+        }
 #endif
       }
     }
@@ -1294,7 +1413,7 @@ bool NativeManager::LoadGuestNativeLibrary(
   }
   const auto load_started = std::chrono::steady_clock::now();
   nativevm::NativeLoadResult loaded =
-      guest_runtime_->Load(image, guest_virtual_path);
+      guest_runtime_->Load(image, guest_virtual_path, &library_path);
   const auto load_finished = std::chrono::steady_clock::now();
   if (!loaded.ok) {
     *error_msg = loaded.error.empty() ? "nativevm: Guest ELF load failed: " +
@@ -1455,6 +1574,19 @@ long long NativeWatchNowMs() {
       .count();
 }
 
+// 内存诊断：读 /proc/self/statm 的常驻页，量化回收前后 RSS 变化。
+long ReadSelfRssKb() {
+  FILE* file = std::fopen("/proc/self/statm", "r");
+  if (file == nullptr) return -1;
+  long total = 0;
+  long resident = 0;
+  const int matched = std::fscanf(file, "%ld %ld", &total, &resident);
+  std::fclose(file);
+  if (matched != 2) return -1;
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  return page_size > 0 ? resident * page_size / 1024 : -1;
+}
+
 void NativeWatchdogLoop() {
   int diag_ticks = 0;
   for (;;) {
@@ -1464,8 +1596,153 @@ void NativeWatchdogLoop() {
     // std::string 构造拿到垃圾长度（实证 std::bad_alloc 122TB）。关闭周期转储，
     // 保留槽位卡死日志即可。
     ++diag_ticks;
+    // 句柄缓存空闲回收：每 4s 检查一次，连续 8 次（32s）无任何查询/下发就整体
+    // 释放。帧在流动时表保持满容量，UI 静止后不再白占整屏像素缓冲（实测 7 份
+    // 约 69MB 启动期塞入后长期不再被查询）。
+    bool force_module_reclaim = false;
+    if ((diag_ticks & 1) == 0) {
+      const size_t rel_spec = nestvm::framework::TrimDrawableSpecHandles(1);
+      const size_t rel_res = nestvm::bridge::TrimSceneResourceHandles(1);
+      // 任一缓存刚被空闲回收 = 画面已连续 4s 无新帧/查询（UI 静止）：
+      // 立刻借这次空闲机会做一轮 guest 原生库 ELF 干净页回收，不必再等
+      // 30s 的低指令空闲窗口（高德后台线程常驻时永远不会满足低 d_insns）。
+      force_module_reclaim = (rel_spec + rel_res) > 0;
+      // 刚释放了整屏资源句柄（≥4MB）：趁空闲把 scudo quarantine 里残留的
+      // 已释放大块挤出并归还内核（详见 ReleaseQuarantinedLargeBlocksToOs）。
+      if (rel_spec + rel_res >= (4u << 20)) {
+        const long rss_before = ReadSelfRssKb();
+        nestvm::memory::ReleaseQuarantinedLargeBlocksToOs(384ull << 20);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmMem",
+                            "qflush trigger=trim released_mb=%.1f "
+                            "rss_kb=%ld->%ld",
+                            static_cast<double>(rel_spec + rel_res) / 1048576.0,
+                            rss_before, ReadSelfRssKb());
+      }
+    }
     const long long now = NativeWatchNowMs();
 #if defined(__ANDROID__)
+    {
+      // guest 模块 ELF 镜像干净文件页的空闲回收：空闲（JIT 指令推进很小）
+      // 才尝试；整个回收在严格 STW 内执行，超时（有 guest 线程没到
+      // safepoint）就整轮放弃，绝不并发写。首次 30s 后评估；若本轮没有可
+      // 回收的常驻页（rss_mb=0），把间隔翻倍退避到最多 5 分钟，避免 UI 静止
+      // 时每 30s 白做一次 smaps 解析 + 一次 STW 停顿；一旦检测到活跃执行
+      // 立刻复位为 30s，之后再进入空闲会重新回收新缺的页。
+      static uint64_t prev_insns = 0;
+      static uint64_t idle_insns_acc = 0;
+      static int idle_ticks = 0;
+      static int reclaim_interval_ticks = 15;
+      const uint64_t cur_insns = nestvm::nativevm::A64JitInstructionCount();
+      const uint64_t d_insns = cur_insns - prev_insns;
+      prev_insns = cur_insns;
+      if (d_insns >= 250000ull) {
+        reclaim_interval_ticks = 15;
+        idle_ticks = 0;
+        idle_insns_acc = 0;
+      } else {
+        idle_insns_acc += d_insns;
+        ++idle_ticks;
+      }
+      if (force_module_reclaim ||
+          (idle_ticks >= reclaim_interval_ticks &&
+           idle_insns_acc < 500000ull)) {
+        struct ReclaimCtx {
+          nestvm::memory::ModuleImageReclaimStats stats;
+        } ctx{};
+        const bool paused = nestvm::runtime::RunWithMaintenanceStw(
+            120,
+            [](void* arg) {
+              static_cast<ReclaimCtx*>(arg)->stats =
+                  nestvm::memory::ReclaimColdModuleImagePages();
+            },
+            &ctx);
+        idle_ticks = 0;
+        idle_insns_acc = 0;
+        if (paused) {
+          if (ctx.stats.advised_rss_kb == 0) {
+            reclaim_interval_ticks =
+                reclaim_interval_ticks < 75 ? reclaim_interval_ticks * 2 : 150;
+          } else {
+            reclaim_interval_ticks = 15;
+          }
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmModuleReclaim",
+              "entries=%zu reclaimed_vmas=%zu skipped_dirty=%zu unmatched=%zu "
+              "stale=%zu advised_mb=%.1f rss_mb=%.1f took_ms=%d d_insns=%llu "
+              "backoff_s=%d",
+              ctx.stats.entries, ctx.stats.vmas_reclaimed,
+              ctx.stats.vmas_skipped_dirty, ctx.stats.vmas_unmatched,
+              ctx.stats.stale_entries,
+              static_cast<double>(ctx.stats.advised_bytes) / 1048576.0,
+              static_cast<double>(ctx.stats.advised_rss_kb) / 1024.0,
+              ctx.stats.took_ms, (unsigned long long)d_insns,
+              reclaim_interval_ticks * 2);
+        } else {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmModuleReclaim",
+                              "skipped reason=stw_busy d_insns=%llu",
+                              (unsigned long long)d_insns);
+        }
+      }
+    }
+    {
+      // 内存诊断（属性触发，一次性）：量化 scudo 里「已释放但仍常驻」的规模。
+      // debug.nestvm.purge=1 → 立即回收全部未使用内存；debug.nestvm.decay=N → 设置
+      // 释放节奏（-1 关闭释放 / 0 立即释放 / 1 默认）。触发后属性清零，可重复实验。
+      // 应用进程无权把属性改回 0（SELinux），因此用静态值缓存实现「值变化
+      // 才触发一次」；scudo 的 M_DECAY_TIME 只接受 -1/0/1，传入其它值会
+      // CHECK 失败直接 SIGABRT，必须先夹紧。
+      static char seen_purge[PROP_VALUE_MAX] = {};
+      static char seen_decay[PROP_VALUE_MAX] = {};
+      char prop[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.nestvm.purge", prop) > 0 &&
+          prop[0] == '1' && std::strcmp(prop, seen_purge) != 0) {
+        std::strncpy(seen_purge, prop, sizeof(seen_purge) - 1);
+        seen_purge[sizeof(seen_purge) - 1] = 0;
+        const long rss_before = ReadSelfRssKb();
+        const struct mallinfo mi_before = mallinfo();
+#ifdef M_PURGE_ALL
+        const int rc = mallopt(M_PURGE_ALL, 0);
+#else
+        const int rc = mallopt(M_PURGE, 0);
+#endif
+        const struct mallinfo mi_after = mallinfo();
+        const long rss_after = ReadSelfRssKb();
+        __android_log_print(
+            ANDROID_LOG_INFO, "NestVmMem",
+            "purge rc=%d rss_kb=%ld->%ld inuse_mb=%d->%d free_mb=%d->%d "
+            "mmapped_mb=%d->%d",
+            rc, rss_before, rss_after, mi_before.uordblks / 1048576,
+            mi_after.uordblks / 1048576, mi_before.fordblks / 1048576,
+            mi_after.fordblks / 1048576, mi_before.hblkhd / 1048576,
+            mi_after.hblkhd / 1048576);
+      }
+      if (__system_property_get("debug.nestvm.decay", prop) > 0 &&
+          prop[0] != '\0' && std::strcmp(prop, seen_decay) != 0) {
+        std::strncpy(seen_decay, prop, sizeof(seen_decay) - 1);
+        seen_decay[sizeof(seen_decay) - 1] = 0;
+        int value = std::atoi(prop);
+        if (value > 1) value = 1;
+        if (value < -1) value = -1;
+        const int rc = mallopt(M_DECAY_TIME, value);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmMem",
+                            "decay value=%d rc=%d rss_kb=%ld", value, rc,
+                            ReadSelfRssKb());
+      }
+      static char seen_qflush[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.nestvm.qflush", prop) > 0 &&
+          prop[0] != '\0' && std::strcmp(prop, seen_qflush) != 0) {
+        std::strncpy(seen_qflush, prop, sizeof(seen_qflush) - 1);
+        seen_qflush[sizeof(seen_qflush) - 1] = 0;
+        long mb = std::atol(prop);
+        if (mb <= 0) mb = 384;
+        const long rss_before = ReadSelfRssKb();
+        nestvm::memory::ReleaseQuarantinedLargeBlocksToOs(
+            static_cast<size_t>(mb) << 20);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmMem",
+                            "qflush trigger=prop churn_mb=%ld rss_kb=%ld->%ld",
+                            mb, rss_before, ReadSelfRssKb());
+      }
+    }
     if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
       static uint64_t last_exec = 0, last_insns = 0, last_blocks = 0,
                       last_fallback = 0, last_boundary = 0;
@@ -1665,7 +1942,7 @@ bool NativeManager::InvokeGuestNative(
       __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "enter cmd=%d argc=%zu a1=%p",
                           arg_count > 0 ? args[0].i : -999, arg_count,
                           arg_count > 1 ? (void*)args[1].ref : nullptr);
-      __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "native_pc=%p", (void*)method->guest_native_pc);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSecEntry", "native_pc=%p", (void*)method->GuestNativePc());
       if (arg_count > 1 && args[1].ref != nullptr && args[1].ref->klass != nullptr) {
         runtime::VArray* arr = reinterpret_cast<runtime::VArray*>(args[1].ref);
         for (int32_t i = 0; i < arr->length && i < 8; ++i) {
@@ -1681,7 +1958,7 @@ bool NativeManager::InvokeGuestNative(
     __android_log_print(ANDROID_LOG_INFO, "NestVmNativeJni",
                         "nativeSetOsmssFunctionBridge raw_l=%lld hex=0x%llx pc=%p jni_fn=%p arg_count=%zu",
                         (long long)args[0].l, (unsigned long long)args[0].l,
-                        (void*)method->guest_native_pc, method->jni_native_fn, arg_count);
+                        (void*)method->GuestNativePc(), method->JniNativeFn(), arg_count);
   }
   const bool sec_block_trace =
       native_verbose && method->name == "doCommandNative" && arg_count > 0 &&
@@ -1707,7 +1984,13 @@ bool NativeManager::InvokeGuestNative(
     }
   }
 #endif
-  if (sec_block_trace && !guest.ok) NestVmBlockTraceDump();
+  if (sec_block_trace) {
+    if (!guest.ok) {
+      NestVmBlockTraceDump();
+    } else {
+      NestVmBlockTraceEnd();
+    }
+  }
   if (native_verbose && method->name == "doCommandNative" && guest.ok &&
       arg_count > 0 && (args[0].i == 10101 || args[0].i == 10102 || args[0].i == 10103 || args[0].i == 10104 || args[0].i == 10107)) {
     std::string ring = nestvm::jni::DumpJniCallRing();
@@ -1972,32 +2255,38 @@ SharedLibrary* NativeManager::FindLocked(const std::string& path) {
 uint64_t NativeManager::MapGuestNamedMemory(const std::string& name,
                                              const void* data, size_t size) {
   if (size == 0) return 0;
+  // 单份物理拷贝：字节写进 memfd，guest 侧只读映射同一份页缓存。guest 不读
+  // 就不常驻（旧实现 memcpy 出一份完全常驻的匿名区，多 dex 合计数十 MB）。
+  std::string image_error;
+  const int fd = CreateSharedImageFd(data, size, &image_error);
   if (native_runtime_ == nullptr) {
     // NativeRuntime 在首个 guest .so 装载时才建立；先暂存，初始化完成后
     // 立即投影到 guest 地址空间，保证应用进程启动早期 maps 就可见。
-    std::vector<uint8_t> copy(static_cast<const uint8_t*>(data),
-                              static_cast<const uint8_t*>(data) + size);
-    pending_named_maps_.emplace_back(name, std::move(copy));
+    PendingNamedMap pending;
+    pending.name = name;
+    pending.fd = fd;
+    pending.size = size;
+    pending_named_maps_.push_back(std::move(pending));
     return 0;
   }
-  constexpr size_t kPage = 4096;
-  const size_t rounded = (size + kPage - 1) & ~(kPage - 1);
   std::string error;
-  void* base = native_runtime_->address_space().Reserve(
-      rounded, PROT_READ | PROT_WRITE, name, &error,
-      nativevm::GuestMemoryKind::kGeneric, 0, kPage);
+  void* base = nullptr;
+  if (fd >= 0) {
+    base = MapSharedImageIntoGuest(native_runtime_->address_space(), name, fd,
+                                   size, &error);
+    ::close(fd);
+  } else {
+    base = MapCopiedImageIntoGuest(native_runtime_->address_space(), name, data,
+                                   size, &error);
+  }
   if (base == nullptr) {
 #if defined(__ANDROID__)
     __android_log_print(ANDROID_LOG_ERROR, "NestVmMemDexMap",
-                        "reserve %s size=%zu failed: %s", name.c_str(), size,
+                        "map %s size=%zu failed: %s", name.c_str(), size,
                         error.c_str());
 #endif
     return 0;
   }
-  if (data != nullptr) std::memcpy(base, data, size);
-  std::string protect_error;
-  native_runtime_->address_space().Protect(
-      reinterpret_cast<uintptr_t>(base), rounded, PROT_READ, &protect_error);
   return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
 }
 

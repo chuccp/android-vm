@@ -214,6 +214,9 @@ struct VMState {
   std::atomic<bool> session_stop_requested{false};
   uint64_t session_generation = 0;
   void* session_thread_state = nullptr;
+  // 本会话 JIT 使用的 GuestAddressSpace 标识（nativevm 在首次编译/进入 JIT
+  // 时回填；仅作为不透明指针，供会话挂起时回收该地址空间的共享 JIT 块）。
+  void* native_address_space = nullptr;
   // GC 重入护栏（docs/multi-carrier-coroutine-implementation.md §7.3，VM 级）：
   // 多 Carrier 下「已有 GC owner」必须让后来者立刻返回；Safepoint/epoch 与
   // owner 选举落地后由选举接管。

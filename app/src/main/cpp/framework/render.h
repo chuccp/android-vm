@@ -87,6 +87,9 @@ class Canvas {
   void Restore();
   void RestoreToCount(int32_t count);
   bool ClipRectF(float l, float t, float r, float b);
+  // Canvas(Bitmap) clipPath：把路径在设备空间光栅化为覆盖掩码并交给
+  // 后续像素写入检查（外置像素面没有 Skia clip stack）。
+  void ClipPathMask(const std::vector<float>& commands, int32_t fill_type);
   // Canvas(Bitmap)：外置像素面（VM 堆 int[] 直写）。
   bool has_external_pixels() const { return ext_pixels_ != nullptr; }
   void SetExternalPixels(uint32_t* px, int32_t w, int32_t h);
@@ -99,6 +102,11 @@ class Canvas {
   int32_t Width() const;
   int32_t Height() const;
   bool GetClipBounds(int32_t out[4]) const;
+  bool PixelAllowed(int32_t x, int32_t y) const {
+    if (clip_mask_ == nullptr) return true;
+    if (x < 0 || y < 0 || x >= ext_w_ || y >= ext_h_) return false;
+    return (*clip_mask_)[static_cast<size_t>(y) * ext_w_ + x] != 0;
+  }
   // 每 View 局部视口（AOSP RenderNode 语义）：View.draw 期间 Canvas.getWidth/
   // getHeight 返回当前 View 尺寸，并把绘制裁剪到当前 View 边界；嵌套 balance。
   void PushViewport(int32_t w, int32_t h);
@@ -151,6 +159,7 @@ class Canvas {
     float m[6];
     int32_t cl, ct, cr, cb;
     int32_t ox, oy;
+    std::shared_ptr<std::vector<uint8_t>> clip_mask;
   };
   struct ViewportState {
     int32_t w, h;
@@ -180,6 +189,8 @@ class Canvas {
   std::vector<ViewportState> viewport_stack_;
   int32_t origin_x_ = 0;
   int32_t origin_y_ = 0;
+  // Canvas(Bitmap) clipPath 覆盖掩码（1=保留，0=裁掉）；空=未裁剪。
+  std::shared_ptr<std::vector<uint8_t>> clip_mask_;
   // 缝A 记录（bridge::DrawSink；nullptr = 不记录）。
   nestvm::render::DrawSink* sink_ = nullptr;
   bool record_suppress_ = false;

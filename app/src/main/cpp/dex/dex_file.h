@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+namespace nestvm::runtime { struct DexCache; }
 namespace nestvm::dex {
 
 struct FieldId {
@@ -58,15 +59,17 @@ struct ClassData {
 };
 
 struct CodeItem {
-  uint32_t registers_size;
-  uint32_t ins_size;
-  uint32_t outs_size;
-  uint32_t tries_size;
-  uint32_t debug_info_off;
-  uint32_t insns_size;    // code units
   const uint16_t* insns;  // 指向 DexFile 内部字节
+  uint32_t insns_size;    // code units
   uint32_t tries_off;     // try_item 数组偏移；0 = 无
+  uint16_t registers_size;
+  uint16_t ins_size;
+  uint16_t outs_size;
+  uint16_t tries_size;
+  // 原 debug_info_off 仅在解码时用于越界校验，运行期没有任何消费方；删掉
+  // 字段后 28B+padding 32B -> 24B（知乎 ~16 万缓存 CodeItem 省 ~1.3MB）。
 };
+static_assert(sizeof(CodeItem) == 24, "CodeItem compact layout");
 
 // EncodedArray 解码后的静态值（static_values_off）
 struct EncodedValue {
@@ -100,11 +103,14 @@ class DexFile {
 
   const uint8_t* data() const { return data_; }
   size_t size() const { return size_; }
+  // 所属 ClassLinker 的 DexCache 快照（原 VMethod::dex_cache 每方法 8B 冗余指针
+  // 上移为每 DexFile 一份；方法通过 dex_file 读取，省 ~2.4MB）。
+  ::nestvm::runtime::DexCache* dex_cache = nullptr;
   uint32_t checksum() const;
 
   // ---- 字符串/类型 ----
-  // MUTF-8 解码为 std::string（内部缓存）。
-  const std::string& GetString(uint32_t idx) const;
+  // MUTF-8 解码结果（内部紧凑 arena 缓存，视图在 DexFile 生命周期内稳定）。
+  std::string_view GetString(uint32_t idx) const;
   std::string_view GetTypeDescriptor(uint32_t idx) const;
 
   uint32_t NumStringIds() const;
@@ -113,9 +119,9 @@ class DexFile {
   uint32_t NumMethodIds() const;
 
   // ---- id 表 ----
-  const ProtoId& GetProto(uint32_t idx) const;
-  const FieldId& GetFieldId(uint32_t idx) const;
-  const MethodId& GetMethodId(uint32_t idx) const;
+  ProtoId GetProto(uint32_t idx) const;
+  FieldId GetFieldId(uint32_t idx) const;
+  MethodId GetMethodId(uint32_t idx) const;
 
   // proto 参数（parameters_off 指向的 TypeList）
   uint32_t GetProtoParamCount(uint32_t proto_idx) const;
@@ -123,7 +129,7 @@ class DexFile {
 
   // ---- 类 ----
   uint32_t NumClassDefs() const;
-  const ClassDef& GetClassDef(uint32_t i) const;
+  ClassDef GetClassDef(uint32_t i) const;
   // 按 descriptor（如 "Lfoo/Bar;"）查找；找不到返回 -1
   int FindClassDefIndexByDescriptor(std::string_view descriptor) const;
 

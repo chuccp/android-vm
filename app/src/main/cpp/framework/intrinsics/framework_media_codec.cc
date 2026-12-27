@@ -400,7 +400,7 @@ ANativeWindow* ResolveGuestSurfaceWindow(VMState& state, VObject* guest_surface)
     if (texture != nullptr) {
       state.guest.render.egl_external_surface_objects.insert(texture);
     }
-    state.guest.view.layout_requested = true;
+    RequestGuestLayout(state);
   }
   return window;
 }

@@ -13,10 +13,11 @@ struct GuestModuleId {
 };
 
 struct GuestSymbol {
-  GuestModuleId module;
+  // 字段按对齐排序：address/size 在前、module+bool 打包到尾部的 8B 里，
+  // 从 32B 缩到 24B（符号表节点数量大，结构体每 8B 都是实打实的常驻）。
   uint64_t address = 0;
   uint64_t size = 0;
-  std::string name;
+  GuestModuleId module;
   bool is_ifunc = false;
 };
 

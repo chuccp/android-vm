@@ -1,14 +1,18 @@
 // Guest View tree -> pure ViewSnapshot/SceneFrame and bridge exporter registration.
 #include "framework/view_snapshot.h"
 
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -461,6 +465,13 @@ int32_t EnumOrdinal(ObjHeader* value) {
 // 位图像素快照（定义在文件后段；Drawable/BitmapDrawable 背景编码会复用）。
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(
     ObjHeader* bitmap_ref);
+// 位图 Drawable 的整份规格（[kind=5][w][h][pixels]）按位图身份跨帧复用。
+std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
+    ObjHeader* bitmap_ref);
+// 规格下发口径：首次整份、之后只发 [kind=6][id] 句柄（定义在
+// EncodeDrawableSpecShared 之前的句柄表处）。
+std::shared_ptr<const std::vector<uint8_t>> SpecForEmission(
+    const std::shared_ptr<const std::vector<uint8_t>>& full);
 
 // 通用位图 Drawable 兜底：在 Drawable 本体及其父类字段里寻找直接持有的
 // android.graphics.Bitmap。AOSP BitmapDrawable/NinePatchDrawable 以及各类
@@ -528,51 +539,64 @@ uint64_t CustomDrawableStateSignature(ObjHeader* drawable) {
   return h;
 }
 
+// 光栅规格缓存键：Drawable 身份 + 会话代 + 目标尺寸 + 状态签名（与像素内容
+// 一一对应）。缓存弱引用持有整份规格（[kind=5][w][h][pixels]）：强引用只在
+// 当前帧 Scene 模型里，模型换帧即自然失效——内存由"当前帧真正在用的光栅"决定，
+// 不再有"上限 128 条、每条整屏像素常驻"的隐性上限。
+struct RasterKey {
+  ObjHeader* drawable;
+  uint64_t session;
+  int32_t width;
+  int32_t height;
+  uint64_t sig;
+};
+struct RasterKeyHash {
+  size_t operator()(const RasterKey& k) const {
+    uint64_t x = reinterpret_cast<uintptr_t>(k.drawable) >> 4;
+    x ^= static_cast<uint64_t>(k.session) * 0x9e3779b97f4a7c15ull;
+    x ^= (static_cast<uint64_t>(k.width) << 32) ^ static_cast<uint32_t>(k.height);
+    x ^= k.sig;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return static_cast<size_t>(x);
+  }
+};
+struct RasterKeyEq {
+  bool operator()(const RasterKey& a, const RasterKey& b) const {
+    return a.drawable == b.drawable && a.session == b.session &&
+           a.width == b.width && a.height == b.height && a.sig == b.sig;
+  }
+};
+struct RasterSpecEntry {
+  std::weak_ptr<const std::vector<uint8_t>> spec;
+  bool negative = false;
+};
+std::mutex g_raster_spec_mu;
+std::unordered_map<RasterKey, RasterSpecEntry, RasterKeyHash, RasterKeyEq>
+    g_raster_spec_cache;
+
 // 自定义 Drawable（持有 Bitmap 作为阴影/遮罩等中间资源）不能把内部 Bitmap
 // 直接当成最终背景像素；按其 draw(Canvas) 语义由 guest 自身光栅化到
 // width×height，完整复现 Paint alpha/ColorFilter/xfermode/clip 等效果。
-std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawablePixels(
+// 返回整份规格（[kind=5][w][h][pixels]）：像素与规格头同缓冲，调用方零拷贝追加。
+std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawableSpec(
     VMState& state, ObjHeader* drawable, int32_t width, int32_t height) {
   if (drawable == nullptr || drawable->klass == nullptr || width <= 0 ||
       height <= 0) {
     return nullptr;
   }
   if (static_cast<int64_t>(width) * height > 16777216) return nullptr;
-  struct RasterKey {
-    ObjHeader* drawable;
-    uint64_t session;
-    int32_t width;
-    int32_t height;
-    uint64_t sig;
-  };
-  struct RasterKeyHash {
-    size_t operator()(const RasterKey& k) const {
-      uint64_t x = reinterpret_cast<uintptr_t>(k.drawable) >> 4;
-      x ^= static_cast<uint64_t>(k.session) * 0x9e3779b97f4a7c15ull;
-      x ^= (static_cast<uint64_t>(k.width) << 32) ^ static_cast<uint32_t>(k.height);
-      x ^= k.sig;
-      x ^= x >> 33;
-      x *= 0xff51afd7ed558ccdull;
-      x ^= x >> 33;
-      return static_cast<size_t>(x);
-    }
-  };
-  struct RasterKeyEq {
-    bool operator()(const RasterKey& a, const RasterKey& b) const {
-      return a.drawable == b.drawable && a.session == b.session &&
-             a.width == b.width && a.height == b.height && a.sig == b.sig;
-    }
-  };
   const RasterKey key{drawable, state.session_generation, width, height,
                       CustomDrawableStateSignature(drawable)};
-  static std::mutex mu;
-  static std::unordered_map<RasterKey, std::shared_ptr<const std::vector<uint8_t>>,
-                            RasterKeyHash, RasterKeyEq>
-      cache;
   {
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
+    std::lock_guard<std::mutex> lock(g_raster_spec_mu);
+    auto it = g_raster_spec_cache.find(key);
+    if (it != g_raster_spec_cache.end()) {
+      // negative：已判定光栅不可用，不再每帧重试 guest __nestvmRasterize。
+      if (it->second.negative) return nullptr;
+      if (auto existing = it->second.spec.lock()) return existing;
+    }
   }
   nestvm::runtime::Value args[2];
   args[0] = nestvm::runtime::Value{};
@@ -580,42 +604,64 @@ std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawablePixels(
   args[0].i = width;
   args[1].i = height;
   nestvm::runtime::Value result{};
-  std::shared_ptr<const std::vector<uint8_t>> encoded;
+  // 光栅像素 -> 整份规格（[kind=5][w][h][pixels]）直接单缓冲构造：不再经
+  // EncodeBitmapPixels 先拷一份像素再拷一份规格（整屏 1080x2400 时一次省下
+  // 两份 ~10MB 的临时缓冲）。临时光栅位图由 __nestvmRasterize 每次新建，
+  // 编码完立即 recycle，不等 GC 才释放堆外整屏像素。
+  std::shared_ptr<const std::vector<uint8_t>> spec;
   if (InvokeVirtualByName(state, reinterpret_cast<VObject*>(drawable),
                           "__nestvmRasterize", {"I", "I"},
                           "Landroid/graphics/Bitmap;", args, 2, &result,
                           kGuestRead) &&
       result.ref != nullptr) {
-    encoded = EncodeBitmapPixels(result.ref);
+    VObject* raster_bitmap = reinterpret_cast<VObject*>(result.ref);
+    const int32_t bw = ViewI(raster_bitmap, "mWidth");
+    const int32_t bh = ViewI(raster_bitmap, "mHeight");
+    const void* pixel_buffer = nestvm::runtime::bitmap_pixels::Data(raster_bitmap);
+    const int64_t pixel_capacity =
+        nestvm::runtime::bitmap_pixels::Capacity(raster_bitmap);
+    if (bw > 0 && bh > 0 && pixel_buffer != nullptr &&
+        static_cast<int64_t>(bw) * bh <= 16777216 &&
+        pixel_capacity >= static_cast<int64_t>(bw) * bh) {
+      const size_t pixel_bytes =
+          static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4;
+      auto buffer = std::make_shared<std::vector<uint8_t>>();
+      buffer->resize(9 + pixel_bytes);
+      uint8_t* out = buffer->data();
+      out[0] = 5;
+      std::memcpy(out + 1, &bw, 4);
+      std::memcpy(out + 5, &bh, 4);
+      std::memcpy(out + 9, pixel_buffer, pixel_bytes);
+      spec = std::move(buffer);
+    }
+    nestvm::runtime::Value ignored{};
+    if (!InvokeVirtualByName(state, raster_bitmap, "recycle", {}, "V",
+                             nullptr, 0, &ignored, kGuestRead)) {
+      state.ClearException();
+    }
   } else {
     state.ClearException();
   }
-  {
-    static std::set<std::string> logged_custom;
-    std::string desc = drawable->klass ? drawable->klass->descriptor : "?";
-    if (logged_custom.insert(desc).second) {
-      int max_a = 0;
-      int opaque = 0;
-      if (encoded != nullptr && encoded->size() > 8) {
-        const uint8_t* p = encoded->data() + 8;
-        const size_t n = (encoded->size() - 8) / 4;
-        for (size_t i = 0; i < n; i++) {
-          int a = p[i * 4 + 3];
-          if (a > max_a) max_a = a;
-          if (a == 255) opaque++;
-        }
+  std::lock_guard<std::mutex> lock(g_raster_spec_mu);
+  if (g_raster_spec_cache.size() > 256) {
+    for (auto it = g_raster_spec_cache.begin();
+         it != g_raster_spec_cache.end();) {
+      if (!it->second.negative && it->second.spec.expired()) {
+        it = g_raster_spec_cache.erase(it);
+      } else {
+        ++it;
       }
-      __android_log_print(ANDROID_LOG_INFO, "NestVmBgRaster",
-                          "desc=%s size=%dx%d bytes=%zu maxA=%d opaque=%d",
-                          desc.c_str(), width, height,
-                          encoded != nullptr ? encoded->size() : 0, max_a,
-                          opaque);
     }
+    if (g_raster_spec_cache.size() > 512) g_raster_spec_cache.clear();
   }
-  std::lock_guard<std::mutex> lock(mu);
-  if (cache.size() > 128) cache.clear();
-  cache[key] = encoded;
-  return encoded;
+  RasterSpecEntry entry;
+  if (spec != nullptr) {
+    entry.spec = spec;
+  } else {
+    entry.negative = true;
+  }
+  g_raster_spec_cache[key] = std::move(entry);
+  return spec;
 }
 
 void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
@@ -769,57 +815,21 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
   if (!standard_bitmap_drawable && width > 0 && height > 0) {
     // 自定义 Drawable：若实现了自己的 draw() 语义（阴影/遮罩/着色等），
     // 走 guest 真实绘制结果；避免把内部遮罩 Bitmap 原样当成最终背景。
-    auto rendered = RasterizeCustomDrawablePixels(state, drawable, width, height);
+    // 嵌套层直接追加整份缓存规格（[kind=5][w][h][pixels]），与顶层共享同一缓冲。
+    auto rendered = RasterizeCustomDrawableSpec(state, drawable, width, height);
     if (rendered != nullptr && !rendered->empty()) {
-      PutU8(out, 5);
-      out->insert(out->end(), rendered->begin(), rendered->end());
+      auto emitted = SpecForEmission(rendered);
+      out->insert(out->end(), emitted->begin(), emitted->end());
       return;
     }
   }
   // 位图背景：标准 BitmapDrawable / NinePatchDrawable 以及兜底自定义
   // Drawable 包装器，统一下发真实像素（kind=5），宿主按 bounds 拉伸绘制。
   if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
-    auto pixels = EncodeBitmapPixels(bitmap_ref);
+    auto pixels = EncodeBitmapDrawableSpec(bitmap_ref);
     if (pixels != nullptr && !pixels->empty()) {
-      static std::set<std::string> logged_bg_descs;
-      std::string key = desc + "|" + std::to_string(pixels->size());
-      if (logged_bg_descs.insert(key).second) {
-#if defined(__ANDROID__)
-        int min_a = 255, max_a = 0, semi = 0, zero_a = 0;
-        int darkest = 255;
-        if (pixels->size() > 8) {
-          const uint8_t* p = pixels->data() + 8;
-          const size_t n = (pixels->size() - 8) / 4;
-          for (size_t i = 0; i < n; i++) {
-            int a = p[i * 4 + 3];
-            if (a < min_a) min_a = a;
-            if (a > max_a) max_a = a;
-            if (a == 0) zero_a++;
-            else if (a < 255) semi++;
-            if (a > 128) {
-              int lum = (p[i * 4] + p[i * 4 + 1] + p[i * 4 + 2]) / 3;
-              if (lum < darkest) darkest = lum;
-            }
-          }
-        }
-        __android_log_print(ANDROID_LOG_INFO, "NestVmBgDesc",
-                            "desc=%s bytes=%zu minA=%d maxA=%d semi=%d zero=%d dark=%d",
-                            desc.c_str(), pixels->size(), min_a, max_a, semi,
-                            zero_a, darkest);
-        if (pixels->size() == 8 + 80 * 134 * 4 || pixels->size() == 8 + 80 * 132 * 4) {
-          std::string path = std::string("/data/data/com.nestvm.host/files/bg_") +
-                             std::to_string(pixels->size() - 8) + ".bin";
-          if (FILE* f = std::fopen(path.c_str(), "wb")) {
-            std::fwrite(pixels->data() + 8, 1, pixels->size() - 8, f);
-            std::fclose(f);
-          }
-        }
-#endif
-      }
-    }
-    if (pixels != nullptr && !pixels->empty()) {
-      PutU8(out, 5);
-      out->insert(out->end(), pixels->begin(), pixels->end());
+      auto emitted = SpecForEmission(pixels);
+      out->insert(out->end(), emitted->begin(), emitted->end());
       return;
     }
   }
@@ -827,8 +837,183 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
   PutU8(out, 0);
 }
 
+// 整屏像素型规格的零拷贝快路：位图/光栅两类规格按身份整体缓存，命中直接返回
+// 同一不可变缓冲——不再每帧重建 scratch（memcpy 整屏像素）再逐字节比较。
+// 返回 nullptr 表示该 Drawable 不是像素型（或光栅不可用），交回原路径处理。
+std::shared_ptr<const std::vector<uint8_t>> TryEncodeDrawableSpecFast(
+    VMState& state, ObjHeader* drawable, int32_t width, int32_t height) {
+  if (drawable == nullptr || drawable->klass == nullptr) return nullptr;
+  const std::string& desc = drawable->klass->descriptor;
+  // 形状/容器型（ColorDrawable/GradientDrawable/StateList/Layer/React 背景/
+  // FocusSkin）走原路径：它们的规格只有几字节，不含整屏像素。
+  if (desc == "Landroid/graphics/drawable/ColorDrawable;" ||
+      desc == "Landroid/graphics/drawable/GradientDrawable;" ||
+      desc == "Landroid/graphics/drawable/StateListDrawable;" ||
+      desc == "Landroid/graphics/drawable/LayerDrawable;" ||
+      desc == "Lcom/facebook/react/views/view/ReactViewBackgroundDrawable;" ||
+      desc.find("FocusSkinDrawable") != std::string::npos) {
+    return nullptr;
+  }
+  const bool standard_bitmap_drawable =
+      desc == "Landroid/graphics/drawable/BitmapDrawable;" ||
+      desc == "Landroid/graphics/drawable/NinePatchDrawable;";
+  if (!standard_bitmap_drawable && width > 0 && height > 0) {
+    // 自定义 Drawable：优先 guest 真实光栅；光栅不可用时回落原路径
+    // （原路径会再试 FindDirectBitmapInDrawable 兜底）。
+    return RasterizeCustomDrawableSpec(state, drawable, width, height);
+  }
+  if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
+    return EncodeBitmapDrawableSpec(bitmap_ref);
+  }
+  return nullptr;
+}
+
+// ---- 整屏像素规格的句柄表 ----
+// 规格（[kind=5][w][h][pixels]）首次下发整份字节；之后同一缓冲只下发
+// [kind=6][id]（9 字节），宿主按 id 回取一次并缓存。每帧 envelope 因此不再
+// 携带整屏像素：宿主每帧的大数组分配、整屏 memcmp 与 ART 大对象空闲链表都回落。
+std::mutex g_spec_handle_mu;
+std::unordered_map<const uint8_t*, uint64_t> g_spec_handle_ids;
+std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>
+    g_spec_handle_specs;
+std::deque<uint64_t> g_spec_handle_order;
+size_t g_spec_handle_bytes = 0;
+uint64_t g_spec_handle_seq = 0;
+constexpr size_t kSpecHandleMaxBytes = 32u << 20;  // 句柄表总字节上限（超出按 FIFO 淘汰）
+constexpr size_t kSpecHandleMinBytes = 64u << 10;  // 小规格不值得走句柄
+
+// 上限可由 debug.nestvm.speccap=<MB> 覆盖（进程内只读一次），用于在不改代码的
+// 前提下 A/B「常驻字节」与「整份重发次数」的取舍。
+size_t SpecHandleCapBytes() {
+  static const size_t cap = []() -> size_t {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.speccap", prop) > 0) {
+      const long mb = std::strtol(prop, nullptr, 10);
+      if (mb > 0) return static_cast<size_t>(mb) << 20;
+    }
+#endif
+    return kSpecHandleMaxBytes;
+  }();
+  return cap;
+}
+
+std::atomic<uint64_t> g_spec_handle_hits{0};
+std::atomic<uint64_t> g_spec_handle_misses{0};
+std::atomic<uint64_t> g_spec_handle_evicts{0};
+std::atomic<uint32_t> g_spec_handle_used{0};
+std::atomic<uint64_t> g_spec_handle_idle_ticks{0};
+
+std::shared_ptr<const std::vector<uint8_t>> SpecForEmission(
+    const std::shared_ptr<const std::vector<uint8_t>>& full) {
+  if (full == nullptr || full->size() < kSpecHandleMinBytes) return full;
+  bool first = false;
+  uint64_t id = 0;
+  size_t cached_bytes = 0;
+  size_t cached_entries = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_spec_handle_mu);
+    auto it = g_spec_handle_ids.find(full->data());
+    if (it != g_spec_handle_ids.end() &&
+        g_spec_handle_specs.find(it->second) != g_spec_handle_specs.end()) {
+      id = it->second;
+      g_spec_handle_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      id = ++g_spec_handle_seq;
+      g_spec_handle_ids[full->data()] = id;
+      g_spec_handle_specs[id] = full;
+      g_spec_handle_order.push_back(id);
+      g_spec_handle_bytes += full->size();
+      const size_t cap = SpecHandleCapBytes();
+      while (g_spec_handle_bytes > cap && !g_spec_handle_order.empty()) {
+        const uint64_t victim = g_spec_handle_order.front();
+        g_spec_handle_order.pop_front();
+        auto vit = g_spec_handle_specs.find(victim);
+        if (vit == g_spec_handle_specs.end()) continue;
+        g_spec_handle_bytes -= vit->second->size();
+        g_spec_handle_ids.erase(vit->second->data());
+        g_spec_handle_specs.erase(vit);
+        g_spec_handle_evicts.fetch_add(1, std::memory_order_relaxed);
+      }
+      g_spec_handle_misses.fetch_add(1, std::memory_order_relaxed);
+      first = true;
+    }
+    cached_bytes = g_spec_handle_bytes;
+    cached_entries = g_spec_handle_specs.size();
+  }
+  g_spec_handle_used.store(1, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+  {
+    const uint64_t hits = g_spec_handle_hits.load(std::memory_order_relaxed);
+    const uint64_t misses = g_spec_handle_misses.load(std::memory_order_relaxed);
+    if (((hits + misses) & 255u) == 0) {
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmHandleCache",
+          "spec hits=%llu misses=%llu evicts=%llu bytes=%zu entries=%zu cap=%zu",
+          static_cast<unsigned long long>(hits),
+          static_cast<unsigned long long>(misses),
+          static_cast<unsigned long long>(
+              g_spec_handle_evicts.load(std::memory_order_relaxed)),
+          cached_bytes, cached_entries, SpecHandleCapBytes());
+    }
+  }
+#endif
+  if (first) return full;  // 首次（以及被淘汰后重新出现）仍下发整份
+  auto handle = std::make_shared<std::vector<uint8_t>>();
+  handle->reserve(9);
+  handle->push_back(6);
+  for (int i = 0; i < 8; i++) {
+    handle->push_back(static_cast<uint8_t>((id >> (i * 8)) & 0xFF));
+  }
+  return handle;
+}
+
+// 空闲回收：连续 idle_ticks_to_drop 次检查都没有任何查询/下发，就整体释放。
+// 帧在流动时表保持满容量（命中率高）；UI 静止后不再白占整屏像素缓冲。
+// 下次下发会重新整份塞入（一次全量帧），语义与「句柄已淘汰」一致。
+size_t TrimDrawableSpecHandlesInternal(uint32_t idle_ticks_to_drop) {
+  // idle_ticks_to_drop == 0：无条件立即回收（会话收尾用，不等空闲周期）。
+  if (idle_ticks_to_drop != 0) {
+    if (g_spec_handle_used.exchange(0, std::memory_order_relaxed) != 0) {
+      g_spec_handle_idle_ticks.store(0, std::memory_order_relaxed);
+      return 0;
+    }
+    if (g_spec_handle_idle_ticks.fetch_add(1, std::memory_order_relaxed) + 1 <
+        idle_ticks_to_drop) {
+      return 0;
+    }
+  } else {
+    (void)g_spec_handle_used.exchange(0, std::memory_order_relaxed);
+  }
+  size_t released = 0;
+  size_t entries = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_spec_handle_mu);
+    if (g_spec_handle_specs.empty()) {
+      g_spec_handle_idle_ticks.store(0, std::memory_order_relaxed);
+      return 0;
+    }
+    released = g_spec_handle_bytes;
+    entries = g_spec_handle_specs.size();
+    g_spec_handle_ids.clear();
+    g_spec_handle_specs.clear();
+    g_spec_handle_order.clear();
+    g_spec_handle_bytes = 0;
+  }
+  g_spec_handle_idle_ticks.store(0, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmHandleCache",
+                      "spec idle-trim released=%zu entries=%zu", released,
+                      entries);
+#endif
+  return released;
+}
+
 std::shared_ptr<const std::vector<uint8_t>> EncodeDrawableSpecShared(
     VMState& state, ObjHeader* drawable, int32_t width, int32_t height) {
+  if (auto fast = TryEncodeDrawableSpecFast(state, drawable, width, height)) {
+    return SpecForEmission(fast);
+  }
   // 背景/前景 Drawable 的投影规格每帧都会重建；内容不变的视图占绝大多数。
   // 对同一 Drawable 复用不可变字节（shared_ptr 身份一致），下游 Scene 资源分配
   // 可直接走指针相等与已缓存哈希，避免每帧对数百份规格重复哈希/比较。
@@ -1187,6 +1372,64 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(ObjHeader* bitmap
   return result;
 }
 
+// 位图 Drawable 整份规格（[kind=5][w][h][pixels]）缓存：与像素快照同键
+// （Bitmap 对象 + mBuffer + 尺寸 + mGeneration），非 volatile 位图跨帧复用
+// 同一不可变缓冲；volatile（Canvas 可写目标）不缓存，保证画面实时更新。
+std::mutex g_snapshot_spec_mu;
+std::unordered_map<SnapshotBitmapKey,
+                   std::weak_ptr<const std::vector<uint8_t>>,
+                   SnapshotBitmapKeyHash>
+    g_snapshot_spec_cache;
+
+std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
+    ObjHeader* bitmap_ref) {
+  if (bitmap_ref == nullptr) return nullptr;
+  VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
+  const int32_t width = ViewI(bitmap, "mWidth");
+  const int32_t height = ViewI(bitmap, "mHeight");
+  const void* pixel_buffer = nestvm::runtime::bitmap_pixels::Data(bitmap);
+  const int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
+  if (width <= 0 || height <= 0 || pixel_buffer == nullptr ||
+      static_cast<int64_t>(width) * height > 16777216 ||
+      pixel_capacity < static_cast<int64_t>(width) * height) {
+    return nullptr;
+  }
+  const int32_t generation = ViewI(bitmap, "mGeneration");
+  const bool volatile_bitmap = IsGuestBitmapVolatile(bitmap);
+  const SnapshotBitmapKey key{bitmap_ref, pixel_buffer, width, height, generation};
+  if (!volatile_bitmap) {
+    std::lock_guard<std::mutex> lock(g_snapshot_spec_mu);
+    auto found = g_snapshot_spec_cache.find(key);
+    if (found != g_snapshot_spec_cache.end()) {
+      if (auto existing = found->second.lock()) return existing;
+    }
+  }
+  // 直接单缓冲构造 [kind=5][w][h][pixels]：跳过 EncodeBitmapPixels 的整份
+  // 像素中间拷贝与弱引用缓存（每次自建再拷贝，churn 翻倍）。
+  const size_t pixel_bytes =
+      static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+  auto buffer = std::make_shared<std::vector<uint8_t>>();
+  buffer->resize(9 + pixel_bytes);
+  uint8_t* out = buffer->data();
+  out[0] = 5;
+  std::memcpy(out + 1, &width, 4);
+  std::memcpy(out + 5, &height, 4);
+  std::memcpy(out + 9, pixel_buffer, pixel_bytes);
+  std::shared_ptr<const std::vector<uint8_t>> spec = std::move(buffer);
+  if (!volatile_bitmap) {
+    std::lock_guard<std::mutex> lock(g_snapshot_spec_mu);
+    if (g_snapshot_spec_cache.size() > 256) {
+      for (auto it = g_snapshot_spec_cache.begin();
+           it != g_snapshot_spec_cache.end();) {
+        if (it->second.expired()) it = g_snapshot_spec_cache.erase(it);
+        else ++it;
+      }
+    }
+    g_snapshot_spec_cache[key] = spec;
+  }
+  return spec;
+}
+
 // String[] 字段 -> '\n' 连接（菜单标题/建议项镜像）。
 std::string JoinStringArray(VArray* array) {
   std::string joined;
@@ -1456,7 +1699,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // object_id 产出重复节点，导致宿主 SceneReader 整帧拒绝。
         if (!visited_views.Insert(view)) return;
         ViewNode nd;
-        nd.props.reserve(64);
+        nd.props.reserve(8);
         uint32_t object_id = StableViewId(state.heap, view);
         VObject* clash = used_ids.Find(object_id);
         while (clash != nullptr && clash != view) {
@@ -1960,6 +2203,53 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             }
           }
         }
+        if (view->klass != nullptr &&
+            view->klass->descriptor.find("ImageView") != std::string::npos) {
+          static std::mutex img_dbg_mu;
+          static std::unordered_map<void*, std::string> img_dbg_last;
+          const char* drw_desc =
+              drawable != nullptr &&
+                      reinterpret_cast<VObject*>(drawable)->klass != nullptr
+                  ? reinterpret_cast<VObject*>(drawable)->klass->descriptor.c_str()
+                  : "null";
+          char img_key[160];
+          std::snprintf(img_key, sizeof(img_key), "res=%d drw=%s bmp=%d payload=%d w=%d h=%d",
+                        image_res, drw_desc, bitmap_ref != nullptr ? 1 : 0,
+                        image_payload_emitted ? 1 : 0,
+                        ViewI(view, "mMeasuredWidth"),
+                        ViewI(view, "mMeasuredHeight"));
+          std::lock_guard<std::mutex> img_dbg_lk(img_dbg_mu);
+          auto last = img_dbg_last.find(view);
+          if ((last == img_dbg_last.end() || last->second != img_key) &&
+              img_dbg_last.size() < 400) {
+            img_dbg_last[view] = img_key;
+            __android_log_print(ANDROID_LOG_INFO, "NestVmImgDbg",
+                                "v=%p cls=%s %s", static_cast<void*>(view),
+                                view->klass->descriptor.c_str(), img_key);
+            if (drawable == nullptr && image_res == 0) {
+              char chain_buf[512];
+              int chain_off = 0;
+              VField* cur_parent = FindField(view->klass, "mParent");
+              ObjHeader* cur = cur_parent != nullptr
+                                    ? GetRefField(view, cur_parent->offset)
+                                    : nullptr;
+              for (int hop = 0; hop < 4 && cur != nullptr &&
+                                cur->klass != nullptr &&
+                                chain_off < static_cast<int>(sizeof(chain_buf)) - 80;
+                   ++hop) {
+                chain_off += std::snprintf(chain_buf + chain_off,
+                                           sizeof(chain_buf) - chain_off, " <- %s",
+                                           cur->klass->descriptor.c_str());
+                VObject* pv = reinterpret_cast<VObject*>(cur);
+                VField* pf = FindField(pv->klass, "mParent");
+                cur = pf != nullptr ? GetRefField(pv, pf->offset) : nullptr;
+              }
+              chain_buf[chain_off] = '\0';
+              __android_log_print(ANDROID_LOG_INFO, "NestVmImgParent",
+                                  "v=%p %s", static_cast<void*>(view), chain_buf);
+            }
+          }
+        }
         const bool surface_view =
             cinfo.is_surface_view || FindField(view->klass, "mSurface") != nullptr;
         if (surface_view) {
@@ -2432,5 +2722,16 @@ struct ProtocolAutoRegister {
   ProtocolAutoRegister() { RegisterUiBridgeProtocol(); }
 } g_protocol_auto_register;
 }  // namespace
+
+size_t TrimDrawableSpecHandles(uint32_t idle_ticks_to_drop) {
+  return TrimDrawableSpecHandlesInternal(idle_ticks_to_drop);
+}
+
+std::shared_ptr<const std::vector<uint8_t>> GetDrawableSpecByHandle(uint64_t id) {
+  g_spec_handle_used.store(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_spec_handle_mu);
+  auto it = g_spec_handle_specs.find(id);
+  return it == g_spec_handle_specs.end() ? nullptr : it->second;
+}
 
 }  // namespace nestvm::framework

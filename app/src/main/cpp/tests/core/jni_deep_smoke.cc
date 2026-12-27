@@ -486,7 +486,7 @@ int main(int argc, char** argv) {
   VMethod* crp_m = FindMethod(deepKlass, "clinitRetryProbe", true);
   CHECK(loop_m != nullptr && iface_m != nullptr && str_m != nullptr, "loop/iface/str probes");
   CHECK(wrap_m != nullptr && exh_m != nullptr && gd_m != nullptr, "wrap/exhaust/guestDeep");
-  CHECK(step_m != nullptr && nstep_m != nullptr && nstep_m->jni_native_fn != nullptr,
+  CHECK(step_m != nullptr && nstep_m != nullptr && nstep_m->JniNativeFn() != nullptr,
         "nativeStep registered");
   CHECK(mk_m != nullptr && walk_m != nullptr && crp_m != nullptr, "tokenWalk/clinit probes");
 

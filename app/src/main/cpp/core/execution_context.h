@@ -83,10 +83,10 @@ struct ExecutionContext {
     const void* resolved = nullptr;
     void* impl = nullptr;
   };
-  // 2 路组相联：256 组 × 2 = 512 项（16KB/线程）。单路 128 项在滚动列表
-  // 场景（一次滑动涉及数百个不同的 (接收者类, 解析方法) 对）冲突严重，
-  // 未命中会退到全局条带锁 + 向量线性扫描 + 字符串签名比较。
-  static constexpr size_t kDispatchCacheSets = 256;
+  // 2 路组相联：64 组 × 2 = 128 项（4KB/线程）。每个 guest 线程都常驻一份，
+  // 单线程虚/接口派发工作集远小于 128 项；从 256 项压到 128 项在 300+ 线程
+  // 下再省 ~1.5MB，未命中回落到类级 dispatch_cache，语义不变。
+  static constexpr size_t kDispatchCacheSets = 64;
   static constexpr size_t kDispatchCacheWays = 2;
   static constexpr size_t kDispatchCacheSize = kDispatchCacheSets * kDispatchCacheWays;
   DispatchCacheEntry dispatch_cache[kDispatchCacheSize];

@@ -78,6 +78,8 @@ class GuestAddressSpace {
   bool Protect(uintptr_t begin, size_t size, int protection,
                std::string* error);
   bool InvalidateCode(uintptr_t begin, uintptr_t end, std::string* error);
+  // 会话挂起时使该地址空间全部 JIT 块代次失效（不改变任何 guest 内存内容）。
+  void InvalidateAllCode();
   void Clear();
 
   bool Contains(uintptr_t address, size_t size = 1) const;
@@ -116,6 +118,10 @@ class GuestAddressSpace {
                            uint64_t expected_b, uint64_t desired_a,
                            uint64_t desired_b, uint64_t* previous_a,
                            uint64_t* previous_b);
+  // LDXP/LDAXP 的原子双字读取：与 CompareExchangePair 共用地址空间写锁，
+  // 保证相对其它模拟原子操作不会读到撕裂的一半（host 16B 对齐由调用方保证）。
+  bool LoadPairAtomic(uintptr_t address, size_t size, uint64_t* first,
+                      uint64_t* second);
 
   const std::vector<GuestMapping>& mappings() const { return mappings_; }
   const std::vector<GuestRange>& ranges() const { return ranges_; }

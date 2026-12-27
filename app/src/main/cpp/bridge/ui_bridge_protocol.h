@@ -193,13 +193,22 @@ enum PropKey : uint16_t {
 };
 
 struct PropValue {
-  PropType type = PropType::kInt;
-  int32_t i = 0;
-  float f = 0.0f;
+  // POD 负载联合（i/f/rect/handle 按 type 互斥）：原布局同时保留全部字段，
+  // PropValue 80B + Prop key 对齐后 88B/项；联合后 PropValue 64B、Prop 72B，
+  // 每次快照构建的 props 堆写入与常驻同步减少 ~18%。
+  union {
+    int32_t i = 0;
+    float f;
+    int32_t rect[4];
+    struct {
+      uint32_t object_id;
+      HostObjectKind kind;
+    } handle;
+  };
   std::string s;
-  int32_t rect[4] = {0, 0, 0, 0};
-  HostHandle handle;
   std::shared_ptr<const std::vector<uint8_t>> bytes;
+  PropType type = PropType::kInt;
+  PropValue() = default;
 
   static PropValue Int(int32_t v);
   static PropValue Float(float v);

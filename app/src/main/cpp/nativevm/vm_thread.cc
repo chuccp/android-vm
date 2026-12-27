@@ -1,4 +1,5 @@
 #include "nativevm/vm_thread.h"
+#include "core/thread_runtime.h"
 
 #include "nativevm/thread_internal.h"
 #include "runtime_lib/diag_log.h"
@@ -382,6 +383,8 @@ bool GuestThreadManager::FinishHostThread(GuestThread *thread,
 }
 
 GuestThread *GuestThreadManager::Current() { return g_current_thread; }
+
+GuestThread *CurrentGuestThread() { return g_current_thread; }
 const GuestThread *GuestThreadManager::Current() const {
   return g_current_thread;
 }
@@ -584,6 +587,27 @@ void GuestThreadManager::NotifyCancellationAll() {
   if (!all.empty()) NotifyCancellationWaiters();
 }
 
+void GuestThreadManager::RequestSessionCancel() {
+  std::vector<GuestThread*> all;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    all.reserve(threads_.size());
+    for (const auto &entry : threads_) {
+      if (entry.second) all.push_back(entry.second.get());
+    }
+  }
+  if (all.empty()) return;
+  for (GuestThread *thread : all) {
+    thread->asynchronous_cancellation_.store(true, std::memory_order_release);
+    thread->cancellation_enabled_.store(true, std::memory_order_release);
+    thread->cancellation_requested_.store(true, std::memory_order_release);
+    futex_table_.Cancel(thread);
+    thread->NotifyCancellation();
+  }
+  BumpNativeCancellationEpoch();
+  NotifyCancellationWaiters();
+}
+
 void GuestThreadManager::Shutdown() {
   std::vector<GuestThread *> active;
   {
@@ -595,6 +619,12 @@ void GuestThreadManager::Shutdown() {
       if (thread->started_ && !thread->completed_)
         active.push_back(thread);
     }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                        "native_shutdown_enter host_tid=%d active=%zu total=%zu carriers=%d",
+                        (int)::gettid(), active.size(), threads_.size(),
+                        active_carriers_);
+#endif
   }
   for (GuestThread *thread : active) {
     thread->asynchronous_cancellation_.store(true, std::memory_order_release);
@@ -607,7 +637,35 @@ void GuestThreadManager::Shutdown() {
   if (!active.empty())
     NotifyCancellationWaiters();
   std::unique_lock<std::mutex> lock(mutex_);
+#if defined(__ANDROID__)
+  int wait_ticks = 0;
+  while (active_carriers_ != 0) {
+    if (carriers_finished_.wait_for(lock, std::chrono::milliseconds(500),
+                                    [this] { return active_carriers_ == 0; }))
+      break;
+    if ((++wait_ticks % 2) == 0) {
+      for (GuestThread *t : active) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "NestVmThreadDrain",
+            "native_shutdown_wait carriers=%d tid=%u host_tid=%d name=%s "
+            "cancel_req=%d async=%d completed=%d",
+            active_carriers_, (unsigned)t->tid(), t->host_tid(),
+            t->name().c_str(), (int)t->cancellation_requested(),
+            (int)t->asynchronous_cancellation(), (int)t->completed_);
+      }
+      // 防御性重广播：新进入阻塞原语的 carrier 可能错过首轮通知。
+      for (GuestThread *t : active) {
+        futex_table_.Cancel(t);
+        t->NotifyCancellation();
+      }
+      lock.unlock();
+      NotifyCancellationWaiters();
+      lock.lock();
+    }
+  }
+#else
   carriers_finished_.wait(lock, [this] { return active_carriers_ == 0; });
+#endif
 }
 
 int GuestThreadManager::Join(uint32_t tid, uint64_t *result,
@@ -840,5 +898,30 @@ void GuestThreadManager::ResetMutexesAfterForkChild() {
     if (entry.second) ResetMutexAfterForkChild(entry.second->gate);
   }
 }
+
+
+namespace {
+void NestVmReleaseJitOnSessionSuspend(nestvm::runtime::VMState* /*state*/) {
+  GuestThread* thread = CurrentGuestThread();
+  if (thread == nullptr) return;
+  if (thread->cpu().ReleaseNativeBlocksForSessionSuspend()) {
+#if defined(__ANDROID__)
+    static std::atomic<uint32_t> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmJitSuspend",
+                          "released thread jit leases host_tid=%d",
+                          (int)::gettid());
+    }
+#endif
+  }
+}
+struct NestVmSessionSuspendHookRegistrar {
+  NestVmSessionSuspendHookRegistrar() {
+    nestvm::runtime::SetGuestSessionSuspendHook(
+        &NestVmReleaseJitOnSessionSuspend);
+  }
+};
+NestVmSessionSuspendHookRegistrar g_nestvm_session_suspend_hook_registrar;
+} // namespace
 
 } // namespace nestvm::nativevm

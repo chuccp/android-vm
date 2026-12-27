@@ -1,4 +1,5 @@
 #include "framework/intrinsics/framework_builtins.h"
+#include "framework/intrinsics/framework_api/misc.h"
 
 #include <cstring>
 #include <string>
@@ -88,7 +89,7 @@ void SetViewBackgroundDrawable(VMState &state, VObject *view,
     state.heap->Pin(drawable);
   }
   RefreshViewDrawableState(state, view);
-  state.guest.view.layout_requested = true;
+  RequestGuestLayout(state);
 }
 
 ObjHeader *GetViewBackgroundDrawable(VMState &state, VObject *view) {
@@ -309,7 +310,7 @@ bool RequestViewFocus(VMState &state, VObject *view) {
   state.guest.view.view_focused[view] = true;
   RefreshViewDrawableState(state, view);
   NotifyViewFocus(state, view, true);
-  state.guest.view.layout_requested = true;
+  RequestGuestLayout(state);
   return true;
 }
 
@@ -325,7 +326,7 @@ void ClearViewFocus(VMState &state) {
     RefreshViewDrawableState(state, candidate);
     NotifyViewFocus(state, candidate, false);
   }
-  state.guest.view.layout_requested = true;
+  RequestGuestLayout(state);
 }
 
 void SetViewScale(VMState &state, VObject *view, float x, float y) {
@@ -406,7 +407,7 @@ void SetViewEnabled(VMState &state, VObject *view, bool enabled) {
     return;
   state.guest.view.view_enabled[view] = enabled;
   RefreshViewDrawableState(state, view);
-  state.guest.view.layout_requested = true;
+  RequestGuestLayout(state);
 }
 
 bool GetViewFitsSystemWindows(VMState &state, VObject *view) {

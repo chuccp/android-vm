@@ -30,8 +30,59 @@ public final class SceneDrawableDecoder {
         }
     }
 
+    // 整屏像素规格句柄（kind=6）：原生侧首次下发整份 [kind=5] 字节，之后只下发
+    // [kind=6][id]；宿主按 id 取一次并缓存，避免每帧新建数 MB 的 Java 大数组
+    // （ART 大对象空闲链表与整屏 memcmp 的主要来源）。
+    private static final int SPEC_STORE_MAX_BYTES = 32 << 20;
+    private static final java.util.LinkedHashMap<Long, byte[]> SPEC_STORE =
+            new java.util.LinkedHashMap<Long, byte[]>(16, 0.75f, true);
+    private static long specStoreBytes = 0;
+    private static volatile Runnable specMissListener;
+
+    /** 句柄未命中（原生侧已淘汰）时回调：宿主据此请求一次全量帧。 */
+    public static void setSpecMissListener(Runnable listener) {
+        specMissListener = listener;
+    }
+
+    private static byte[] specBytes(long id) {
+        synchronized (SPEC_STORE) {
+            byte[] cached = SPEC_STORE.get(id);
+            if (cached != null) return cached;
+        }
+        byte[] fetched;
+        try {
+            fetched = com.nestvm.host.NativeBridge.nativeGetDrawableSpec(id);
+        } catch (Throwable ignored) {
+            fetched = null;
+        }
+        if (fetched == null || fetched.length == 0) {
+            Runnable listener = specMissListener;
+            if (listener != null) listener.run();
+            return null;
+        }
+        synchronized (SPEC_STORE) {
+            SPEC_STORE.put(id, fetched);
+            specStoreBytes += fetched.length;
+            java.util.Iterator<java.util.Map.Entry<Long, byte[]>> it =
+                    SPEC_STORE.entrySet().iterator();
+            while (specStoreBytes > SPEC_STORE_MAX_BYTES && it.hasNext()) {
+                java.util.Map.Entry<Long, byte[]> eldest = it.next();
+                specStoreBytes -= eldest.getValue().length;
+                it.remove();
+            }
+        }
+        return fetched;
+    }
+
     private static Drawable decode(ByteBuffer in) {
         int kind = in.get() & 0xFF;
+        if (kind == 6) {
+            if (in.remaining() < 8) return null;
+            long id = in.getLong();
+            byte[] spec = specBytes(id);
+            if (spec == null) return null;
+            return decode(ByteBuffer.wrap(spec).order(ByteOrder.LITTLE_ENDIAN));
+        }
         if (kind == 1) return new ColorDrawable(in.getInt());
         if (kind == 2) {
             int shape = in.getInt();
@@ -48,9 +99,6 @@ public final class SceneDrawableDecoder {
             int strokeColor = in.getInt();
             in.getFloat();
             in.getFloat();
-            android.util.Log.d("NestVmBgDecode", "kind2 color=0x" + Integer.toHexString(color)
-                    + " shape=" + shape + " corner=" + cornerRadius + " stroke=" + strokeWidth
-                    + " strokeColor=0x" + Integer.toHexString(strokeColor) + " colorCount=" + colorCount);
             GradientDrawable.Orientation[] orientations =
                     GradientDrawable.Orientation.values();
             GradientDrawable drawable = new GradientDrawable(
@@ -74,6 +122,12 @@ public final class SceneDrawableDecoder {
                 return null;
             }
             int count = (int) countL;
+            if (count > 500_000) {
+                StackTraceElement[] st = new Throwable().getStackTrace();
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < Math.min(6, st.length); i++) sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append(':').append(st[i].getLineNumber()).append(' ');
+                android.util.Log.w("NestVmBigBmp", "drawable kind5 " + width + "x" + height + " " + sb);
+            }
             int[] pixels = new int[count];
             in.asIntBuffer().get(pixels);
             Bitmap bitmap = Bitmap.createBitmap(width, height,

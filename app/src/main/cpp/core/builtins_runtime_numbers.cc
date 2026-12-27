@@ -9,10 +9,35 @@
 #include "core/vm_types.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace nestvm::runtime {
 namespace {
+
+void LogBadNumberString(const uint16_t* chars, int32_t len) {
+#if defined(__ANDROID__)
+  static int bad_log_count = 0;
+  if (bad_log_count >= 24) return;
+  ++bad_log_count;
+  char buf[160];
+  int n = 0;
+  for (int32_t i = 0; i < len && n + 8 < static_cast<int>(sizeof(buf)); ++i) {
+    const uint16_t ch = chars[i];
+    if (ch >= 0x20 && ch < 0x7f && ch != '\\') {
+      buf[n++] = static_cast<char>(ch);
+    } else {
+      n += std::snprintf(buf + n, sizeof(buf) - n, "\\u%04x", ch);
+    }
+  }
+  buf[n] = '\0';
+  __android_log_print(ANDROID_LOG_INFO, "NestVmBadNumber",
+                      "len=%d text=[%s]", len, buf);
+#endif
+}
 
 using hot_internal::BindMethod;
 
@@ -124,6 +149,7 @@ bool ParseLongCommon(VMState& state, VObject* str_obj, int32_t radix,
       if (!CallStaticCharDigit(state, ch, radix, &digit, ok)) return false;
     }
     if (digit < 0 || result < multmin) {
+      LogBadNumberString(chars, len);
       state.ThrowNew("Ljava/lang/NumberFormatException;", "Invalid long");
       *ok = false;
       return false;

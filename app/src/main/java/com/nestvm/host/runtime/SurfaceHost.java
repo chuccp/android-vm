@@ -201,24 +201,45 @@ public final class SurfaceHost {
     }
 
     public void applyFrames(byte[] blob) {
+        if (blob == null || blob.length < 4) return;
         ByteBuffer buffer = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN);
         int count = buffer.getInt();
+        if (count <= 0) return;
+        // 先扫一遍帧头：full 基线会整树重置（SceneStore.commitFrame 直接换 revision），
+        // 它之前的 patch 全部作废。宿主滞后时不必为已被覆盖的中间帧付出
+        // 解码 + store 提交 + 控件同步 + 重绘的代价；patch 之间仍严格按序应用
+        // （baseRevision 必须等于当前 revision，不能跳）。
+        int[] offsets = new int[count];
+        int[] lengths = new int[count];
+        int valid = 0;
+        int start = 0;
         for (int index = 0; index < count; index++) {
             if (buffer.remaining() < 4) break;
             int length = buffer.getInt();
             if (length <= 0 || length > buffer.remaining()) break;
             int offset = buffer.position();
             buffer.position(offset + length);
+            offsets[valid] = offset;
+            lengths[valid] = length;
+            if (SceneCodec.frameKind(blob, offset, length) == SceneCodec.KIND_FULL) {
+                start = valid;
+            }
+            valid++;
+        }
+        for (int index = start; index < valid; index++) {
             try {
-                if (!installScene(blob, offset, length)) {
+                if (!installScene(blob, offsets[index], lengths[index])) {
                     Log.w(TAG, "scene frame rejected revision="
-                            + (length >= 19
-                            ? SceneCodec.frameRevision(blob, offset, length) : -1));
+                            + SceneCodec.frameRevision(blob, offsets[index], lengths[index]));
+                    // revision 失配后同批次后续 patch 必然同样失配：只请求一次全量
+                    // 重基，不再逐帧解码。
                     requestFullScene();
+                    break;
                 }
             } catch (Throwable error) {
                 Log.e(TAG, "session scene apply failed", error);
                 listener.onError("Scene 帧应用失败", error);
+                break;
             }
         }
     }
@@ -228,6 +249,10 @@ public final class SurfaceHost {
     }
 
     private boolean installScene(byte[] data, int offset, int length) {
+        com.nestvm.host.scene.paint.SceneDrawableDecoder.setSpecMissListener(
+                this::requestFullScene);
+        com.nestvm.host.scene.codec.SceneResourcePayloads.setMissListener(
+                this::requestFullScene);
         boolean first = sceneView == null;
         if (sceneView == null) {
             sceneView = new SceneView(activity);

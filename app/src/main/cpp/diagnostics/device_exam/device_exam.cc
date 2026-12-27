@@ -18,6 +18,7 @@
 #include <cstdarg>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -204,6 +205,253 @@ void StartGuestStackSampler() {
     nestvm::runtime::g_guest_stack_sampler_on.store(true, std::memory_order_release);
     std::thread(GuestStackSamplerLoop).detach();
   });
+}
+// 诊断：进程内读 /proc/self/smaps，按映射名聚合 PSS/RSS，输出最大若干项。
+// adb shell 读不到别的进程 smaps（Permission denied），只有进程自己能读，
+// 因此内存归因必须由宿主进程自己 dump。
+struct SmapsAgg {
+  uint64_t pss_kb = 0;
+  uint64_t rss_kb = 0;
+  uint32_t maps = 0;
+};
+bool SmapsHeaderLine(const char* line, std::string* name, uint64_t* map_size,
+                     std::string* perms) {
+  // 形如 "7f1234-7f5678 rw-p 00000000 00:00 0   [anon]"
+  const char* p = line;
+  const char* dash = nullptr;
+  while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') {
+    if (*p == '-') dash = p;
+    ++p;
+  }
+  if (dash == nullptr || dash == line) return false;
+  for (const char* q = line; q < p; ++q) {
+    if (q == dash) continue;
+    const char c = *q;
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!hex) return false;
+  }
+  if (map_size != nullptr) {
+    const uint64_t lo = std::strtoull(line, nullptr, 16);
+    const uint64_t hi = std::strtoull(dash + 1, nullptr, 16);
+    *map_size = hi > lo ? hi - lo : 0;
+  }
+  if (perms != nullptr) {
+    const char* q = p;
+    while (*q == ' ' || *q == '\t') ++q;
+    std::string out;
+    while (*q != '\0' && *q != ' ' && *q != '\t' && *q != '\n') out.push_back(*q++);
+    *perms = out;
+  }
+  // 地址字段已消费；再跳过 权限/偏移/设备/inode 四项后取路径名。
+  int fields = 0;
+  while (*p != '\0' && fields < 4) {
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0' || *p == '\n') break;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+    ++fields;
+  }
+  while (*p == ' ' || *p == '\t') ++p;
+  std::string out;
+  while (*p != '\0' && *p != '\n') out.push_back(*p++);
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  *name = out.empty() ? "[anon]" : out;
+  return true;
+}
+void DumpSelfSmapsTop(int top_n) {
+#if defined(__ANDROID__)
+  FILE* f = std::fopen("/proc/self/smaps", "r");
+  if (f == nullptr) {
+    __android_log_print(ANDROID_LOG_WARN, "NestVmSmaps", "open /proc/self/smaps failed");
+    return;
+  }
+  std::unordered_map<std::string, SmapsAgg> agg;
+  // 匿名映射按大小分桶：区分 guest 线程栈（1MB 预留）、大块堆区与大量小块 mmap。
+  constexpr int kBucketCount = 8;
+  static const char* const kBucketNames[kBucketCount] = {
+      "<=4K", "<=16K", "<=64K", "<=256K", "<=1M", "<=4M", "<=16M", ">16M"};
+  static const uint64_t kBucketLimit[kBucketCount] = {
+      4u << 10, 16u << 10, 64u << 10, 256u << 10, 1u << 20, 4u << 20, 16u << 20, ~0ull};
+  SmapsAgg anon_buckets[kBucketCount];
+  // 匿名映射按权限聚合：PROT_NONE 预留（0 PSS）与实际可写区（栈/堆）分开看。
+  std::unordered_map<std::string, SmapsAgg> anon_perms;
+  // 匿名映射按精确尺寸聚合：识别「N 个 4MB pthread 栈」「N 个 1MB guest 栈」
+  // 「N 个 64MB malloc arena」这类同尺寸族。
+  std::unordered_map<uint64_t, SmapsAgg> anon_sizes;
+  // 按「名字 + 精确尺寸」聚合：scudo 自带 [anon:scudo:secondary] 命名，不需要开
+  // debug.nestvm.vmaname 就能看出 VM 自身 C++ 大块分配的尺寸族（470MB scudo 之前
+  // 完全无法归因）。
+  std::unordered_map<std::string, SmapsAgg> name_sizes;
+  std::string cur_name_size;
+  std::string cur = "[anon]";
+  uint64_t cur_size = 0;
+  int cur_bucket = -1;
+  std::string cur_perms;
+  char line[1024];
+  while (std::fgets(line, sizeof(line), f) != nullptr) {
+    std::string name;
+    uint64_t size = 0;
+    std::string perms;
+    if (SmapsHeaderLine(line, &name, &size, &perms)) {
+      cur = name;
+      cur_size = size;
+      cur_perms = perms;
+      cur_bucket = -1;
+      if (cur.rfind("[anon", 0) == 0 || cur == "[anon]") {
+        for (int b = 0; b < kBucketCount; ++b) {
+          if (size <= kBucketLimit[b]) {
+            cur_bucket = b;
+            break;
+          }
+        }
+        if (cur_bucket >= 0) anon_buckets[cur_bucket].maps += 1;
+        anon_perms[perms].maps += 1;
+        anon_sizes[size].maps += 1;
+      }
+      agg[cur].maps += 1;
+      cur_name_size.clear();
+      if (cur.rfind("[anon", 0) == 0 || cur == "[anon]") {
+        char key[192];
+        std::snprintf(key, sizeof(key), "%s|%llu", cur.c_str(),
+                      static_cast<unsigned long long>(size));
+        cur_name_size = key;
+        name_sizes[cur_name_size].maps += 1;
+      }
+      continue;
+    }
+    if (std::strncmp(line, "Pss:", 4) == 0) {
+      const uint64_t v = std::strtoull(line + 4, nullptr, 10);
+      agg[cur].pss_kb += v;
+      if (cur_bucket >= 0) anon_buckets[cur_bucket].pss_kb += v;
+      if (cur.rfind("[anon", 0) == 0 || cur == "[anon]") {
+        anon_perms[cur_perms].pss_kb += v;
+        anon_sizes[cur_size].pss_kb += v;
+        if (!cur_name_size.empty()) name_sizes[cur_name_size].pss_kb += v;
+      }
+    } else if (std::strncmp(line, "Rss:", 4) == 0) {
+      agg[cur].rss_kb += std::strtoull(line + 4, nullptr, 10);
+    }
+  }
+  (void)cur_size;
+  std::fclose(f);
+  std::vector<std::pair<std::string, SmapsAgg>> rows;
+  rows.reserve(agg.size());
+  uint64_t total_pss = 0;
+  uint64_t anon_pss = 0;
+  uint64_t file_pss = 0;
+  uint64_t memfd_pss = 0;
+  uint64_t total_maps = 0;
+  for (auto& kv : agg) {
+    rows.push_back({kv.first, kv.second});
+    total_pss += kv.second.pss_kb;
+    total_maps += kv.second.maps;
+    const std::string& n = kv.first;
+    if (n.find("memfd") != std::string::npos) {
+      memfd_pss += kv.second.pss_kb;
+    } else if (!n.empty() && n[0] == '/') {
+      file_pss += kv.second.pss_kb;
+    } else {
+      anon_pss += kv.second.pss_kb;
+    }
+  }
+  std::sort(rows.begin(), rows.end(),
+            [](const std::pair<std::string, SmapsAgg>& a,
+               const std::pair<std::string, SmapsAgg>& b) {
+              return a.second.pss_kb > b.second.pss_kb;
+            });
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSmaps",
+                      "TOTAL pss_kb=%llu anon_kb=%llu file_kb=%llu memfd_kb=%llu maps=%llu "
+                      "names=%zu",
+                      static_cast<unsigned long long>(total_pss),
+                      static_cast<unsigned long long>(anon_pss),
+                      static_cast<unsigned long long>(file_pss),
+                      static_cast<unsigned long long>(memfd_pss),
+                      static_cast<unsigned long long>(total_maps), rows.size());
+  for (size_t i = 0; i < rows.size() && i < static_cast<size_t>(top_n); ++i) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmSmaps",
+                        "[%zu] pss_kb=%llu rss_kb=%llu maps=%u %s", i,
+                        static_cast<unsigned long long>(rows[i].second.pss_kb),
+                        static_cast<unsigned long long>(rows[i].second.rss_kb),
+                        rows[i].second.maps, rows[i].first.c_str());
+  }
+  for (int b = 0; b < kBucketCount; ++b) {
+    if (anon_buckets[b].maps == 0) continue;
+    __android_log_print(ANDROID_LOG_INFO, "NestVmSmaps",
+                        "anon-bucket %s pss_kb=%llu maps=%u", kBucketNames[b],
+                        static_cast<unsigned long long>(anon_buckets[b].pss_kb),
+                        anon_buckets[b].maps);
+  }
+  for (const auto& kv : anon_perms) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmSmaps",
+                        "anon-perms %s pss_kb=%llu maps=%u", kv.first.c_str(),
+                        static_cast<unsigned long long>(kv.second.pss_kb), kv.second.maps);
+  }
+  {
+    std::vector<std::pair<uint64_t, SmapsAgg>> sizes;
+    sizes.reserve(anon_sizes.size());
+    for (const auto& kv : anon_sizes) sizes.push_back({kv.first, kv.second});
+    std::sort(sizes.begin(), sizes.end(),
+              [](const std::pair<uint64_t, SmapsAgg>& a,
+                 const std::pair<uint64_t, SmapsAgg>& b) {
+                return a.second.pss_kb > b.second.pss_kb;
+              });
+    for (size_t i = 0; i < sizes.size() && i < 14; ++i) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSmaps",
+                          "anon-size [%zu] bytes=%llu pss_kb=%llu maps=%u", i,
+                          static_cast<unsigned long long>(sizes[i].first),
+                          static_cast<unsigned long long>(sizes[i].second.pss_kb),
+                          sizes[i].second.maps);
+    }
+  }
+  {
+    std::vector<std::pair<std::string, SmapsAgg>> ns;
+    ns.reserve(name_sizes.size());
+    for (const auto& kv : name_sizes) ns.push_back({kv.first, kv.second});
+    std::sort(ns.begin(), ns.end(),
+              [](const std::pair<std::string, SmapsAgg>& a,
+                 const std::pair<std::string, SmapsAgg>& b) {
+                return a.second.pss_kb > b.second.pss_kb;
+              });
+    for (size_t i = 0; i < ns.size() && i < 18; ++i) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSmaps",
+                          "name-size [%zu] pss_kb=%llu maps=%u %s", i,
+                          static_cast<unsigned long long>(ns[i].second.pss_kb),
+                          ns[i].second.maps, ns[i].first.c_str());
+    }
+  }
+#else
+  (void)top_n;
+#endif
+}
+void SelfSmapsLoop(int interval_ms, int top_n) {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+    DumpSelfSmapsTop(top_n);
+  }
+}
+void StartSelfSmapsDumper() {
+#if defined(__ANDROID__)
+  static std::once_flag once;
+  std::call_once(once, [] {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.smaps", value) <= 0 ||
+        std::strcmp(value, "1") != 0) {
+      return;  // 默认关闭：smaps 读取要过 mmap_sem，只在归因时打开
+    }
+    int interval_ms = 30000;
+    char iv[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.smaps_ms", iv) > 0) {
+      const int parsed = std::atoi(iv);
+      if (parsed >= 2000 && parsed <= 600000) interval_ms = parsed;
+    }
+    int top_n = 25;
+    char tn[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.smaps_top", tn) > 0) {
+      const int parsed = std::atoi(tn);
+      if (parsed >= 5 && parsed <= 200) top_n = parsed;
+    }
+    std::thread(SelfSmapsLoop, interval_ms, top_n).detach();
+  });
+#endif
 }
 }  // namespace
 
@@ -408,13 +656,27 @@ class ApkSoIndex {
       return fail("unsupported zip method " + std::to_string(e.method));
     }
     if (out.size() != e.uncomp_size) return fail("size mismatch after decompress");
-    FILE* o = std::fopen(dest.c_str(), "wb");
-    if (o == nullptr) return fail("cannot write " + dest);
+    // 原子替换：已有映射（如 ELF 懒加载文件映射）可能仍指向旧 inode。
+    // 绝不能原地 fopen("wb") 截断同名文件，否则旧映射访问被截断页会 SIGBUS；
+    // 先写临时文件再 rename，旧 inode 保持完整。
+    static std::atomic<uint64_t> tmp_seq{0};
+    const std::string tmp = dest + ".tmp." + std::to_string(::getpid()) + "." +
+                            std::to_string(tmp_seq.fetch_add(1));
+    FILE* o = std::fopen(tmp.c_str(), "wb");
+    if (o == nullptr) return fail("cannot write " + tmp);
     if (std::fwrite(out.data(), 1, out.size(), o) != out.size()) {
       std::fclose(o);
-      return fail("short write " + dest);
+      ::unlink(tmp.c_str());
+      return fail("short write " + tmp);
     }
-    std::fclose(o);
+    if (std::fclose(o) != 0) {
+      ::unlink(tmp.c_str());
+      return fail("close failed " + tmp);
+    }
+    if (::rename(tmp.c_str(), dest.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      return fail("rename failed " + dest);
+    }
     return true;
   }
 
@@ -517,10 +779,10 @@ void MapAppDexBlobs(nestvm::runtime::VMState& state,
   for (const auto& blob : blobs) {
     std::string map_name = "apk@" + blob.name;
     uint64_t guest = DeviceNamedMemoryMapper(state, map_name.c_str(),
-                                             blob.bytes.data(), blob.bytes.size());
+                                             blob.data(), blob.size());
     char buf[160];
     std::snprintf(buf, sizeof(buf), "dex mem map: %s size=%zu guest=0x%llx",
-                  map_name.c_str(), blob.bytes.size(),
+                  map_name.c_str(), blob.size(),
                   static_cast<unsigned long long>(guest));
     ProgressAppend(buf);
   }
@@ -1211,7 +1473,7 @@ void AddIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
         m.declaring = k;
         m.access_flags = access;
         m.code = nullptr;
-        m.native_fn = ToIntrinsicSlot(fn);
+        m.SetNativeFn(ToIntrinsicSlot(fn));
         return;
       }
     }
@@ -1221,16 +1483,22 @@ void AddIntrinsic(VClass* k, const char* name, std::vector<std::string> params,
   m.name = name;
   m.param_types = std::move(params);
   m.return_type = ret;
-  std::string shorty;
-  shorty.push_back(ret[0] == 'L' || ret[0] == '[' ? 'L' : ret[0]);
-  for (const auto& p : m.param_types) {
-    shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
-  }
-  m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   k->direct_methods.push_back(std::move(m));
+}
+
+static std::string MethodShortyForLog(const nestvm::runtime::VMethod& m) {
+  std::string shorty;
+  if (!m.return_type.empty()) {
+    shorty.push_back(m.return_type[0] == 'L' || m.return_type[0] == '[' ? 'L'
+                                                                    : m.return_type[0]);
+  }
+  for (const auto& p : m.param_types) {
+    if (!p.empty()) shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
+  }
+  return shorty;
 }
 
 VObject* AllocStr(nestvm::runtime::ClassLinker* linker, const std::string& s) {
@@ -4260,11 +4528,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           g_session_state.frames.clear();
           // 全量 envelope 入队（宿主从 full 基线开始物化）；优先用刚导出的
           // 当前树快照，导出失败则退回首帧全量。
-          std::vector<uint8_t> session_full = session_snap_exported
-              ? run->ui->last_view_tree()
-              : run->ui->last_view_tree();
-          if (session_snap_exported && !session_full.empty()) {
-            g_session_state.frames.push_back(session_full);
+          auto session_full = run->ui->last_view_tree_shared();
+          if (session_snap_exported && session_full != nullptr && !session_full->empty()) {
+            g_session_state.frames.push_back(*session_full);
             if (auto process = nestvm::session::CurrentAppProcess()) {
               std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
               process->last_view_tree = session_full;
@@ -4273,7 +4539,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.frames.push_back(run->ui->last_view_tree());
             if (auto process = nestvm::session::CurrentAppProcess()) {
               std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-              process->last_view_tree = run->ui->last_view_tree();
+              process->last_view_tree = run->ui->last_view_tree_shared();
             }
           }
         }
@@ -4318,6 +4584,23 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         // traversal —— 实测表现为「抽屉选段后内容区整棵树 bounds 全 0，退出
         // 重进才恢复」。这里只记账，窗口结束后立刻补一次。
         bool layout_traversal_pending = false;
+        // ---- 帧时钟：宿主 vsync 边界 + 自时钟兜底 ----
+        // 宿主 Choreographer 每个 vsync 调 nativeBeginFrame 递增 frame_seq；UI 循环
+        // 只在帧边界派发 Choreographer 回调，且每边界至多出一帧。宿主未驱动时
+        // （后台/无头/设备考）按 16ms 自时钟推进，行为与旧口径一致。
+        uint64_t consumed_frame_seq =
+            g_session_state.frame_seq.load(std::memory_order_acquire);
+        auto last_boundary_tick = previous_tick;
+        auto last_host_boundary = previous_tick - std::chrono::seconds(1);
+        int frame_slots_used = 0;
+        // 帧节奏诊断：每 120 个帧边界报一次间隔与来源分布（宿主 vsync 信号 vs
+        // 自时钟兜底）。这是「流畅度」唯一直接的度量，也用来验证 eventfd 唤醒是否
+        // 真的把帧节奏从 21ms 兜底拉回 vsync。
+        uint64_t boundary_count = 0;
+        uint64_t boundary_host_count = 0;
+        uint64_t boundary_gap_sum = 0;
+        uint64_t boundary_gap_over25 = 0;
+        int64_t boundary_gap_max = 0;
         nestvm::runtime::GuestEventLoopInit();
         StartGuestStackSampler();
         while (true) {
@@ -4337,8 +4620,68 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   tick_now.time_since_epoch())
                   .count();
+          // 帧边界判定只依赖「距上一边界的时间」，无状态：任何唤醒（输入、消息、
+          // eventfd、宿主 vsync）都不会让出帧节奏失效，也不会因为一直有输入而
+          // 丢掉边界。
+          //  * 宿主信号（nativeBeginFrame 递增 frame_seq）：要求距上一边界 >=11ms，
+          //    高刷屏（90/120/144Hz）据此收敛到解释器跟得上的频率；
+          //  * 自时钟兜底：宿主未驱动（后台/无头/设备考）时 16ms 推进；宿主驱动但
+          //    信号迟到时放宽到 21ms，优先等 eventfd 唤醒而不是自己抢边界。
+          const uint64_t host_frame_seq =
+              g_session_state.frame_seq.load(std::memory_order_acquire);
+          const int64_t host_frame_time =
+              g_session_state.frame_time_nanos.load(std::memory_order_relaxed);
+          const bool host_driven =
+              tick_now - last_host_boundary < std::chrono::milliseconds(100);
+          const auto since_boundary = tick_now - last_boundary_tick;
+          bool frame_boundary = false;
+          bool boundary_from_host = false;
+          if (host_frame_seq != consumed_frame_seq &&
+              since_boundary >= std::chrono::milliseconds(11)) {
+            frame_boundary = true;
+            boundary_from_host = true;
+            consumed_frame_seq = host_frame_seq;
+            if (host_frame_time > 0) frame_time_nanos = host_frame_time;
+            last_host_boundary = tick_now;
+          } else if (since_boundary >=
+                     std::chrono::milliseconds(host_driven ? 21 : 16)) {
+            frame_boundary = true;
+          }
+          if (frame_boundary) {
+            if (boundary_count > 0) {
+              const int64_t gap_ms = static_cast<int64_t>(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      tick_now - last_boundary_tick)
+                      .count());
+              boundary_gap_sum += static_cast<uint64_t>(gap_ms);
+              if (gap_ms > boundary_gap_max) boundary_gap_max = gap_ms;
+              if (gap_ms > 25) ++boundary_gap_over25;
+            }
+            ++boundary_count;
+            if (boundary_from_host) ++boundary_host_count;
+            if (boundary_count % 120 == 0) {
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFramePace",
+                  "boundaries=%llu host_signal=%llu mean_gap_ms=%.1f "
+                  "max_gap_ms=%lld over25ms=%llu",
+                  static_cast<unsigned long long>(boundary_count),
+                  static_cast<unsigned long long>(boundary_host_count),
+                  boundary_count > 1
+                      ? static_cast<double>(boundary_gap_sum) /
+                            static_cast<double>(boundary_count - 1)
+                      : 0.0,
+                  static_cast<long long>(boundary_gap_max),
+                  static_cast<unsigned long long>(boundary_gap_over25));
+            }
+            frame_slots_used = 0;
+            last_boundary_tick = tick_now;
+          }
           const auto diag_frame_t0 = std::chrono::steady_clock::now();
-          bool choreographer_pending = ui_dispatcher.BeginFrame(frame_time_nanos);
+          // Choreographer 回调只在帧边界派发（AOSP doFrame 语义）；非边界 tick
+          // 只读取上一帧的 pending 状态，用于决定是否等下一边界。
+          bool choreographer_pending =
+              frame_boundary ? ui_dispatcher.BeginFrame(frame_time_nanos)
+                             : ui_dispatcher.has_pending_frame_work();
           const auto diag_frame_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now() - diag_frame_t0)
                                          .count();
@@ -4488,7 +4831,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               if (!full.empty()) {
                 if (auto process = nestvm::session::CurrentAppProcess()) {
                   std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-                  process->last_view_tree = full;
+                  process->last_view_tree = run->ui->last_view_tree_shared();
                 }
                 std::lock_guard<std::mutex> lk(g_session_state.mu);
                 g_session_state.frames.clear();
@@ -4518,6 +4861,24 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
             ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
                            std::to_string(resize_height));
+          }
+          {
+            static std::chrono::steady_clock::time_point beat_last{};
+            static unsigned long long beat_ticks = 0;
+            ++beat_ticks;
+            const auto beat_now = std::chrono::steady_clock::now();
+            if (beat_now - beat_last >= std::chrono::milliseconds(2000)) {
+              const long long beat_gap =
+                  (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                      beat_now - beat_last)
+                      .count();
+              beat_last = beat_now;
+              __android_log_print(ANDROID_LOG_INFO, "NestVmLoopBeat",
+                  "ticks=%llu gap_ms=%lld session=%p active=%d touch=%zu key=%zu motion=%zu web=%zu",
+                  beat_ticks, beat_gap, (void*)&g_session_state,
+                  (int)g_session_state.active, touch_events.size(), key_events.size(),
+                  generic_motion_events.size(), webview_events.size());
+            }
           }
           if (focus_object != 0) {
             std::string focus_status = nestvm::bridge::InjectGuestObjectFocus(
@@ -4568,6 +4929,14 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 event.progress);
             ProgressAppend("session webview objectId=" + std::to_string(event.object_id) +
                            " type=" + std::to_string(event.type) + ": " + status);
+          }
+          if (!touch_events.empty()) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmTouchQ",
+                "n=%zu content=%p a0=%d p0=%d xy=%.1f,%.1f",
+                touch_events.size(), (void*)content,
+                (int)(touch_events.front().action & 0xff),
+                (int)touch_events.front().pointer_count,
+                touch_events.front().xs[0], touch_events.front().ys[0]);
           }
           const auto diag_touch_t0 = std::chrono::steady_clock::now();
           for (const nestvm::session::TouchEvent& touch : touch_events) {
@@ -4781,7 +5150,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   session_presented++;
                   if (auto process = nestvm::session::CurrentAppProcess()) {
                     std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-                    process->last_view_tree = full;
+                    process->last_view_tree = run->ui->last_view_tree_shared();
                   }
                   std::lock_guard<std::mutex> lk(g_session_state.mu);
                   g_session_state.frames.push_back(std::move(full));
@@ -4819,8 +5188,16 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           // Scrolling containers advance before the dirty check so scroller
           // listeners can publish a new visual state on every frame.
           nestvm::framework::DispatchViewComputeScroll(s, content);
-          bool layout_dirty = nestvm::runtime::TakeGuestLayoutRequest(s);
-          bool draw_dirty = nestvm::runtime::TakeGuestDrawRequest(s);
+          // 帧槽：自上一帧边界以来至多出一帧。槽已用且未到新边界时本 tick 既不
+          // traversal 也不出帧，但绝不能消费脏标记 —— 否则被推迟的
+          // requestLayout/invalidate 会在下一边界丢失，画面停在旧状态。
+          const bool frame_slot_free = frame_boundary || frame_slots_used == 0;
+          bool layout_dirty = nestvm::runtime::GuestLayoutRequestPending(s);
+          bool draw_dirty = nestvm::runtime::GuestDrawRequestPending(s);
+          if (frame_slot_free) {
+            layout_dirty = nestvm::runtime::TakeGuestLayoutRequest(s);
+            draw_dirty = nestvm::runtime::TakeGuestDrawRequest(s);
+          }
           bool invalidated = layout_dirty || draw_dirty;
           // Input handlers run inside this tick. Guarantee one traversal after
           // any injected interaction so listeners that mutate view state before
@@ -4884,7 +5261,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
           auto diag_ms = [](auto a, auto b) {
             return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
           };
-          if (probe_due) {
+          // 帧槽已用且未到新边界时把 traversal/快照/出帧推迟到下一边界，避免输入
+          // 或消息洪水期间以高于刷新率的速度反复出帧（宿主队列被冲垮后只能全量
+          // 重基）。脏标记保持 pending，由下一边界消费。
+          if (probe_due && frame_slot_free) {
             // Keep the idle path to one snapshot. A forced input traversal
             // already knows it needs a new snapshot, so avoid the expensive
             // pre-traversal probe in that case.
@@ -4908,6 +5288,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
             if (!defer_traversal &&
                 (invalidated || tree_changed || forced_traversal || animating)) {
+              // 本 tick 已付出 traversal/快照代价：占用帧槽，下一边界前不再重复。
+              frame_slots_used = 1;
               drawer_traversal_pending = false;
               layout_traversal_pending = false;
               // AOSP ViewRootImpl: 只有 requestLayout/窗口变化才 measure+layout；
@@ -4990,6 +5372,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                     (long long)session_loops, (int)exported);
               }
               if (exported) {
+                // 真正出帧即占满本边界的帧槽。
+                frame_slots_used = 1;
                 last_snap = std::move(snap);
                 bool overflow = false;
                 {
@@ -5013,7 +5397,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 session_presented++;
                 if (auto process = nestvm::session::CurrentAppProcess()) {
                   std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-                  process->last_view_tree = env;
+                  process->last_view_tree = run->ui->last_view_tree_shared();
                 }
                 std::lock_guard<std::mutex> lk(g_session_state.mu);
                 g_session_state.frames.push_back(std::move(env));
@@ -5048,21 +5432,33 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                                         wait_now < fast_poll_until ||
                                         choreographer_pending || layout_requested_now ||
                                         traversal_pending;
+          // 本 tick 因帧槽已用而推迟了出帧工作：必须等下一帧边界，不能因为
+          // 「本 tick 有输入/消息」就立刻空转（那样会一直等不到边界）。
+          const bool frame_deferred = probe_due && !frame_slot_free;
           const bool need_immediate =
-              stop || reset_ui || had_input || pumped > 0;
+              stop || reset_ui || ((had_input || pumped > 0) && !frame_deferred);
           long long wait_deadline_ms = 0;
           int64_t scheduled_delay_ms = -1;
           if (!need_immediate) {
-            const auto tick_used_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    wait_now - tick_now)
-                    .count();
-            if (animation_active) {
-              // 帧截止时间（VSYNC/Choreographer 语义）：按 16ms 刷新周期
-              // 补足差额；本帧已超预算则下一帧立即开始。
-              const int64_t paced_ms =
-                  (16 - tick_used_ms) > 0 ? (16 - tick_used_ms) : 0;
-              wait_deadline_ms = nestvm::runtime::VmThreadNowMs() + paced_ms;
+            if (animation_active || frame_deferred) {
+              // 等下一帧边界：宿主驱动时边界由 nativeBeginFrame 经 eventfd 唤醒，
+              // deadline 取上一边界 +21ms 作为信号迟到的兜底；宿主未驱动时按 16ms
+              // 自时钟推进。旧口径是「本 tick 结束后相对睡 16ms」，与宿主轮询
+              // 各自漂移会产生拍频抖动。
+              const auto boundary_at =
+                  last_boundary_tick +
+                  std::chrono::milliseconds(host_driven ? 21 : 16);
+              if (boundary_at <= wait_now) {
+                // 兜底边界已到期：立刻回环，下一 tick 按时间判定消费它。
+                wait_deadline_ms = 0;
+              } else {
+                const auto remain_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        boundary_at - wait_now)
+                        .count();
+                wait_deadline_ms =
+                    nestvm::runtime::VmThreadNowMs() + (remain_ms > 0 ? remain_ms : 0);
+              }
             } else {
               bool has_due = false;
               scheduled_delay_ms = nestvm::runtime::NextLooperMessageDelayMs(s, &has_due);
@@ -5108,6 +5504,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = self;
+              // 只有在等下一帧边界（动画/布局/绘制/推迟出帧）时才认 vsync 唤醒；
+              // 等 Looper 消息或纯空闲时不该被 vsync 叫醒空转。
+              g_session_state.frame_work_pending.store(
+                  animation_active || frame_deferred, std::memory_order_release);
             }
             nestvm::runtime::VmThreadWaitEventLoop(self, wait_deadline_ms,
                                                   SessionWakePred,
@@ -5115,6 +5515,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             {
               std::lock_guard<std::mutex> lk(g_session_state.mu);
               g_session_state.waiting_task = nullptr;
+              // 唤醒已消费：清掉「非输入唤醒」标志，否则谓词会一直为真而空转。
+              g_session_state.wake_pending.store(false, std::memory_order_release);
             }
           }
         }
@@ -5122,7 +5524,28 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
         {
           std::lock_guard<std::mutex> lk(g_session_state.mu);
           g_session_state.active = false;
+          // 会话循环已结束就立刻清 running：RunAppProcess 的收尾（等残留 guest
+          // 线程退出）实测会挂住不返回，running 若只由它清，宿主会永远认为进程
+          // 还在跑——launch_app 一直返回 already_running、openGuestApp 走恢复
+          // 分支、输入投给 active=false 的死会话，画面停在最后一帧。
+          g_session_state.running = false;
           g_session_state.frames.clear();
+        }
+        {
+          bool stop_req = false;
+          bool self_exit = false;
+          bool relaunch = false;
+          {
+            std::lock_guard<std::mutex> lk(g_session_state.mu);
+            stop_req = g_session_state.stop_requested;
+            self_exit = g_session_state.self_exited;
+            relaunch = g_session_state.relaunch_requested;
+          }
+          char why[192];
+          std::snprintf(why, sizeof(why),
+                        "session: stop reason stop_requested=%d self_exited=%d relaunch=%d",
+                        stop_req ? 1 : 0, self_exit ? 1 : 0, relaunch ? 1 : 0);
+          ProgressAppend(why);
         }
         ProgressAppend("session: stopped");
       }
@@ -5131,6 +5554,9 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     nestvm::runtime::RequestGuestSessionStop();
     return true;
   });
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "run_guest_main_returned host_tid=%d ok=%d", (int)::gettid(),
+                      (int)ok);
   nestvm::runtime::SetLibraryLoader(previous_loader);
   nestvm::runtime::SetNamedMemoryMapper(previous_mapper);
   // 会话/生命周期收尾：清理 guest 线程上下文表（g_ctx_by_task 等跨 VM 残留
@@ -5176,6 +5602,16 @@ std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLo
     *error = "couldn't find " + name + " (no " + std::string(kAbiDir) + base +
              " in APK; not in nativeLibDir)";
     return "";
+  }
+  // 已存在且大小一致的解压产物直接复用，避免 System.loadLibrary 幂等重入
+  // 时重复提取覆盖正在被 ELF 懒加载 mmap 的文件（截断会引发 SIGBUS）。
+  if (FileExists(path)) {
+    struct stat pst {};
+    if (::stat(path.c_str(), &pst) == 0 &&
+        static_cast<uint64_t>(pst.st_size) == e->uncomp_size) {
+      rec->extract = "already extracted " + std::to_string(e->uncomp_size) + " bytes";
+      return path;
+    }
   }
   std::string xerr;
   EnsureDirRecursive(ctx->native_lib_dir);
@@ -6283,13 +6719,13 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
       std::vector<std::string> natives;
       for (nestvm::runtime::VClass* k : linker.all_classes()) {
         for (const auto& m : k->direct_methods) {
-          if (m.jni_native_fn != nullptr) {
-            natives.push_back(k->descriptor + "." + m.name + m.shorty + " (direct)");
+          if (m.JniNativeFn() != nullptr) {
+            natives.push_back(k->descriptor + "." + m.name + semface::MethodShortyForLog(m) + " (direct)");
           }
         }
         for (const auto& m : k->virtual_methods) {
-          if (m.jni_native_fn != nullptr) {
-            natives.push_back(k->descriptor + "." + m.name + m.shorty + " (virtual)");
+          if (m.JniNativeFn() != nullptr) {
+            natives.push_back(k->descriptor + "." + m.name + semface::MethodShortyForLog(m) + " (virtual)");
           }
         }
       }
@@ -6397,6 +6833,7 @@ std::string RunDeviceExamImpl(const std::string& runtime_dex_path,
 }
 
 void InstallDeviceExamServices() {
+  StartSelfSmapsDumper();
   nestvm::session::InstallSessionRunner(&RunApkLifecycleGuest);
   nestvm::runtime::SetDeviceContextResetHook(ResetAppModeDeviceContext);
   nestvm::framework::SetServiceComponentResolver(

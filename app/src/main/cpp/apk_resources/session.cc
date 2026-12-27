@@ -1,10 +1,16 @@
 // APK Session：zip 解析（stored/deflate via zlib）+ binary xml Manifest 最小解析
+#include "memory/clean_page_reclaimer.h"
 #include "apk_resources/session.h"
 #include "hostbridge/host_values.h"
 #include "hostbridge/display_metrics.h"
 #include "model/view_diag.h"
 
 #include <zlib.h>
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -14,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <thread>
 #include <fstream>
 #include <map>
@@ -281,20 +288,175 @@ bool ParseStringPool(const uint8_t* p, size_t size, StringPool* pool) {
   }
   return true;
 }
-
 }  // namespace
+
+// 资源表字符串池：UTF-8 池直接按偏移表 + arsc 只读 mmap 惰性取字符串（零拷贝，
+// 字符串页面由干净页回收器按需归还）；仅 UTF-16 池（类型名等极小集合）在解析时
+// 转成 UTF-8 存于 deque<string>。
+class ResStringPool {
+ public:
+  uint32_t size() const { return count_; }
+  bool empty() const { return count_ == 0; }
+  bool Init(const uint8_t* p, size_t size, const char** error) {
+    if (size < 28) {
+      if (error != nullptr) *error = "pool too small";
+      return false;
+    }
+    const uint16_t header_size = Rd16(p + 2);
+    if (header_size < 28 || header_size > size) {
+      if (error != nullptr) *error = "pool bad header";
+      return false;
+    }
+    count_ = Rd32(p + 8);
+    const uint32_t flags = Rd32(p + 16);
+    strings_start_ = Rd32(p + 20);
+    utf8_ = (flags & (1u << 8)) != 0;
+    if (count_ > 0x400000) {
+      if (error != nullptr) *error = "pool too many strings";
+      return false;
+    }
+    if (strings_start_ > size || header_size + 4ull * count_ > size) {
+      if (error != nullptr) *error = "pool offsets out of range";
+      return false;
+    }
+    base_ = p;
+    size_ = size;
+    header_size_ = header_size;
+    if (!utf8_) {
+      const uint8_t* end = p + size;
+      for (uint32_t i = 0; i < count_; ++i) {
+        const uint32_t off = Rd32(p + header_size + i * 4);
+        const uint64_t s_off = static_cast<uint64_t>(strings_start_) + off;
+        if (s_off >= size) {
+          if (error != nullptr) *error = "pool string out of range";
+          return false;
+        }
+        const uint8_t* q = p + s_off;
+        if (q + 2 > end) {
+          if (error != nullptr) *error = "pool utf16 header out of range";
+          return false;
+        }
+        uint32_t char_len = Rd16(q);
+        q += 2;
+        if (char_len & 0x8000) {
+          if (q + 2 > end) {
+            if (error != nullptr) *error = "pool utf16 long header";
+            return false;
+          }
+          char_len = ((char_len & 0x7FFF) << 16) | Rd16(q);
+          q += 2;
+        }
+        if (q + static_cast<uint64_t>(char_len) * 2 > end) {
+          if (error != nullptr) *error = "pool utf16 body out of range";
+          return false;
+        }
+        std::string decoded;
+        decoded.reserve(static_cast<size_t>(char_len) + 1);
+        for (uint32_t j = 0; j < char_len; ++j) {
+          uint32_t c = Rd16(q + j * 2);
+          if (c < 0x80) {
+            decoded.push_back(static_cast<char>(c));
+          } else if (c < 0x800) {
+            decoded.push_back(static_cast<char>(0xC0 | (c >> 6)));
+            decoded.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+          } else {
+            decoded.push_back(static_cast<char>(0xE0 | (c >> 12)));
+            decoded.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
+            decoded.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+          }
+        }
+        owned_.push_back(std::move(decoded));
+      }
+      owned_views_.reserve(count_);
+      for (const auto& v : owned_) owned_views_.emplace_back(v);
+    }
+    return true;
+  }
+
+  std::string_view operator[](uint32_t idx) const {
+    if (idx >= count_) return std::string_view();
+    if (!utf8_) return owned_views_[idx];
+    const uint32_t off = Rd32(base_ + header_size_ + idx * 4);
+    const uint64_t s_off = static_cast<uint64_t>(strings_start_) + off;
+    if (s_off >= size_) return std::string_view();
+    const uint8_t* end = base_ + size_;
+    const uint8_t* q = base_ + s_off;
+    auto len8 = [&](uint32_t* out_len) -> bool {
+      if (q >= end) return false;
+      uint32_t v = *q++;
+      if (v & 0x80) {
+        if (q >= end) return false;
+        v = ((v & 0x7F) << 8) | *q++;
+      }
+      *out_len = v;
+      return true;
+    };
+    uint32_t char_len = 0, byte_len = 0;
+    if (!len8(&char_len) || !len8(&byte_len)) return std::string_view();
+    if (q + byte_len > end) return std::string_view();
+    return std::string_view(reinterpret_cast<const char*>(q), byte_len);
+  }
+
+  // 返回稳定 NUL 结尾的 C 字符串（UTF-8 pool 每条串后自带 0 终止符）。
+  const char* CStr(uint32_t idx) const {
+    if (idx >= count_) return nullptr;
+    if (!utf8_) return owned_[idx].c_str();
+    const uint32_t off = Rd32(base_ + header_size_ + idx * 4);
+    const uint64_t s_off = static_cast<uint64_t>(strings_start_) + off;
+    if (s_off >= size_) return nullptr;
+    const uint8_t* end = base_ + size_;
+    const uint8_t* q = base_ + s_off;
+    auto len8 = [&](uint32_t* out_len) -> bool {
+      if (q >= end) return false;
+      uint32_t v = *q++;
+      if (v & 0x80) {
+        if (q >= end) return false;
+        v = ((v & 0x7F) << 8) | *q++;
+      }
+      *out_len = v;
+      return true;
+    };
+    uint32_t char_len = 0, byte_len = 0;
+    if (!len8(&char_len) || !len8(&byte_len)) return nullptr;
+    if (q + byte_len >= end) return nullptr;
+    // AOSP ResStringPool_utf8 每条串尾有 NUL 字节。
+    if (q[byte_len] != 0) return nullptr;
+    return reinterpret_cast<const char*>(q);
+  }
+
+ private:
+  const uint8_t* base_ = nullptr;
+  size_t size_ = 0;
+  uint32_t count_ = 0;
+  uint32_t strings_start_ = 0;
+  uint16_t header_size_ = 0;
+  bool utf8_ = false;
+  std::deque<std::string> owned_;
+  std::vector<std::string_view> owned_views_;
+};
 
 namespace {
 // 大 zip（APK）只读视图缓存：ReadZipResources 被 inflate/资产读取按次调用，
 // 目标 APK 是 171MB——每次整包 read 会让首帧 traversal 多出数秒。
 // 大文件走 mmap（零拷贝：不做 171MB 匿名内存拷贝，缺页按需调入 page cache，
 // 只触碰中央目录与命中的 layout/asset 条目）；mmap 不可用时回落整读。
+struct ZipEntryInfo {
+  uint16_t method = 0;
+  uint32_t comp_size = 0;
+  uint32_t uncomp_size = 0;
+  uint32_t local_off = 0;
+};
 struct ZipBytes {
   const uint8_t* data = nullptr;
   size_t size = 0;
   int64_t mtime = 0;
   void* map_base = nullptr;
   std::vector<uint8_t> owned;
+  mutable std::mutex index_mu;
+  mutable std::vector<std::pair<std::string, ZipEntryInfo>> index;
+  mutable bool index_ready = false;
+  mutable bool index_ok = false;
+  mutable std::string index_error;
 
   ~ZipBytes() {
     if (map_base != nullptr) munmap(map_base, size);
@@ -339,6 +501,9 @@ std::shared_ptr<const ZipBytes> LoadZipBytes(const std::string& path, std::strin
       if (m != MAP_FAILED) {
         zb->map_base = m;
         zb->data = static_cast<const uint8_t*>(m);
+        // 只读文件视图：登记给干净页回收器（周期 DONTNEED，PSS 回零、访问按
+        // 缺页从 page cache 重建）。
+        nestvm::memory::RegisterCleanFileRange(m, zb->size);
       }
     }
   }
@@ -359,6 +524,69 @@ std::shared_ptr<const ZipBytes> LoadZipBytes(const std::string& path, std::strin
   }
   return zb;  // 小 zip 不驻留（按次持有，避免碎片缓存膨胀）
 }
+
+void BuildZipIndex(const ZipBytes& zip) {
+  zip.index.clear();
+  zip.index_ok = false;
+  if (zip.size < 22) {
+    zip.index_error = "zip too small";
+    return;
+  }
+  size_t eocd = 0;
+  bool found = false;
+  size_t scan_start = zip.size >= 65557 ? zip.size - 65557 : 0;
+  for (size_t i = zip.size - 22 + 1; i-- > scan_start;) {
+    if (Rd32(zip.data + i) == kZipSigEocd) {
+      eocd = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    zip.index_error = "zip EOCD not found";
+    return;
+  }
+  const uint16_t entry_count = Rd16(zip.data + eocd + 10);
+  const uint32_t cd_off = Rd32(zip.data + eocd + 16);
+  zip.index.reserve(entry_count);
+  size_t p = cd_off;
+  for (uint16_t i = 0; i < entry_count; i++) {
+    if (p + 46 > zip.size || Rd32(zip.data + p) != kZipSigCentral) {
+      zip.index.clear();
+      zip.index_error = "bad central directory";
+      return;
+    }
+    ZipEntryInfo info;
+    info.method = Rd16(zip.data + p + 10);
+    info.comp_size = Rd32(zip.data + p + 20);
+    info.uncomp_size = Rd32(zip.data + p + 24);
+    const uint16_t name_len = Rd16(zip.data + p + 28);
+    const uint16_t extra_len = Rd16(zip.data + p + 30);
+    const uint16_t comment_len = Rd16(zip.data + p + 32);
+    info.local_off = Rd32(zip.data + p + 42);
+    if (p + 46 + name_len > zip.size) {
+      zip.index.clear();
+      zip.index_error = "bad central directory name";
+      return;
+    }
+    std::string entry_name(reinterpret_cast<const char*>(zip.data + p + 46), name_len);
+    zip.index.emplace_back(std::move(entry_name), info);
+    p += 46 + name_len + extra_len + comment_len;
+  }
+  std::sort(zip.index.begin(), zip.index.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  zip.index_ok = true;
+}
+
+const ZipEntryInfo* FindZipEntry(const ZipBytes& zip, const std::string& name) {
+  auto it = std::lower_bound(
+      zip.index.begin(), zip.index.end(), name,
+      [](const std::pair<std::string, ZipEntryInfo>& entry, const std::string& key) {
+        return entry.first < key;
+      });
+  if (it == zip.index.end() || it->first != name) return nullptr;
+  return &it->second;
+}
 }  // namespace
 
 Session::~Session() {
@@ -370,11 +598,26 @@ Session::~Session() {
 }
 
 std::unique_ptr<Session> Session::Open(const std::string& path, std::string* error) {
+  // 幂等：启动进程级干净文件页回收线程（debug.nestvm.reclaim_ms，默认 15000ms）。
+  static std::once_flag reclaim_once;
+  std::call_once(reclaim_once, []() {
+    // 3s：dex 只读 mmap 冷页更快归还（会话存活期实测可压 ~50MB PSS，
+    // 热点页从 page cache 重新缺页代价很低）。
+    int interval = 3000;
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.reclaim_ms", prop) > 0) {
+      interval = std::atoi(prop);
+    }
+#endif
+    nestvm::memory::StartCleanPageReclaimer(interval);
+  });
   // 大 APK 直接 mmap（与资源抽取共用只读视图），避免把整个 171MB APK 拷贝进堆。
   std::shared_ptr<const ZipBytes> zip = LoadZipBytes(path, error);
   if (!zip || zip->data == nullptr) return nullptr;
   auto s = std::unique_ptr<Session>(new Session());
   s->path_ = path;
+  s->backing_zip_ = zip;
 
   // 单 DEX 文件
   if (zip->size >= 4 && std::memcmp(zip->data, "dex\n", 4) == 0) {
@@ -398,6 +641,7 @@ std::unique_ptr<Session> Session::OpenArchive(const std::string& path, std::stri
   if (!zip || zip->data == nullptr) return nullptr;
   auto s = std::unique_ptr<Session>(new Session());
   s->path_ = path;
+  s->backing_zip_ = zip;
   if (zip->size < 4 || std::memcmp(zip->data, "PK\x03\x04", 4) != 0) {
     if (error != nullptr) *error = "not a zip/apk archive: " + path;
     return nullptr;
@@ -420,79 +664,54 @@ bool ReadZipResources(const std::string& zip_path, const std::string& name,
   out->clear();
   std::shared_ptr<const ZipBytes> zip_holder = LoadZipBytes(zip_path, error);
   if (!zip_holder) return false;
-  const ZipView zip{zip_holder->data, zip_holder->size};
-  if (zip.size() < 22) {
-    if (error != nullptr) *error = "zip too small";
-    return false;
-  }
-  // EOCD（注释最长 64K）
-  size_t eocd = 0;
-  bool found = false;
-  size_t scan_start = zip.size() >= 65557 ? zip.size() - 65557 : 0;
-  for (size_t i = zip.size() - 22 + 1; i-- > scan_start;) {
-    if (Rd32(zip.data() + i) == kZipSigEocd) {
-      eocd = i;
-      found = true;
-      break;
+  {
+    const ZipBytes& zip = *zip_holder;
+    if (!zip.index_ready) {
+      std::lock_guard<std::mutex> lk(zip.index_mu);
+      if (!zip.index_ready) {
+        BuildZipIndex(zip);
+        zip.index_ready = true;
+      }
     }
-  }
-  if (!found) {
-    if (error != nullptr) *error = "zip EOCD not found";
-    return false;
-  }
-  uint16_t entry_count = Rd16(zip.data() + eocd + 10);
-  uint32_t cd_off = Rd32(zip.data() + eocd + 16);
-
-  size_t p = cd_off;
-  for (uint16_t i = 0; i < entry_count; i++) {
-    if (p + 46 > zip.size() || Rd32(zip.data() + p) != kZipSigCentral) {
-      if (error != nullptr) *error = "bad central directory";
+    if (!zip.index_ok) {
+      if (error != nullptr) *error = zip.index_error;
       return false;
     }
-    uint16_t method = Rd16(zip.data() + p + 10);
-    uint32_t compressed_size = Rd32(zip.data() + p + 20);
-    uint32_t uncompressed_size = Rd32(zip.data() + p + 24);
-    uint16_t name_len = Rd16(zip.data() + p + 28);
-    uint16_t extra_len = Rd16(zip.data() + p + 30);
-    uint16_t comment_len = Rd16(zip.data() + p + 32);
-    uint32_t local_off = Rd32(zip.data() + p + 42);
-    std::string entry_name(reinterpret_cast<const char*>(zip.data() + p + 46), name_len);
-    p += 46 + name_len + extra_len + comment_len;
-
-    if (entry_name != name) continue;
-
-    size_t lp = local_off;
-    if (lp + 30 > zip.size() || Rd32(zip.data() + lp) != kZipSigLocal) {
-      if (error != nullptr) *error = "bad local header: " + entry_name;
+    const ZipEntryInfo* info = FindZipEntry(zip, name);
+    if (info == nullptr) return true;  // 查无此条目：out 为空，非致命
+    const size_t lp = info->local_off;
+    if (lp + 30 > zip.size || Rd32(zip.data + lp) != kZipSigLocal) {
+      if (error != nullptr) *error = "bad local header: " + name;
       return false;
     }
-    uint16_t lname = Rd16(zip.data() + lp + 26);
-    uint16_t lextra = Rd16(zip.data() + lp + 28);
-    size_t data_off = lp + 30 + lname + lextra;
-    if (data_off + compressed_size > zip.size()) {
-      if (error != nullptr) *error = "entry data out of range: " + entry_name;
+    const uint16_t lname = Rd16(zip.data + lp + 26);
+    const uint16_t lextra = Rd16(zip.data + lp + 28);
+    const size_t data_off = lp + 30 + lname + lextra;
+    if (data_off + info->comp_size > zip.size) {
+      if (error != nullptr) *error = "entry data out of range: " + name;
       return false;
     }
-    const uint8_t* src = zip.data() + data_off;
+    const uint8_t* src = zip.data + data_off;
     ResourceHit hit;
     hit.url = "jar:file:" + zip_path + "!/" + name;
-    if (method == kMethodStored) {
-      hit.bytes.assign(src, src + compressed_size);
-    } else if (method == kMethodDeflate) {
-      if (!Inflate(src, compressed_size, uncompressed_size, &hit.bytes)) {
-        if (error != nullptr) *error = "inflate failed: " + entry_name;
+    if (info->method == kMethodStored) {
+      hit.bytes.assign(src, src + info->comp_size);
+    } else if (info->method == kMethodDeflate) {
+      if (!Inflate(src, info->comp_size, info->uncomp_size, &hit.bytes)) {
+        if (error != nullptr) *error = "inflate failed: " + name;
         return false;
       }
     } else {
-      if (error != nullptr) *error = "unsupported zip method: " + std::to_string(method);
+      if (error != nullptr) {
+        *error = "unsupported zip method: " + std::to_string(info->method);
+      }
       return false;
     }
     out->push_back(std::move(hit));
+    return true;
   }
-  return true;
 }
 
-// ---- resources.arsc 最小解析 + AXML 资源事件（docs 20 章；FileProvider 消费面）----
 namespace {
 // ResTable：ResTable_header(0x0002) + 全局 string pool + ResTable_package(0x0200)*。
 // package：type string pool（类型名，type id = 索引+1+typeIdOffset）、key string
@@ -511,21 +730,34 @@ constexpr uint16_t kEntryCompact = 0x0008;
 constexpr uint8_t kTypeFlagSparse = 0x01;
 constexpr uint8_t kTypeFlagOffset16 = 0x02;
 
-struct ResSimpleEntry {
-  bool defined = false;
-  bool is_string = false;
-  uint32_t key_idx = 0;
-  uint32_t str_idx = 0;  // 全局 string pool 索引（is_string 时）
-  // 值面（Resources.getString/getStringArray 语义源）：simple = 单值；
-  // complex（bag/map）= (dataType, data) 序（数组元素 = 逐项 TYPE_STRING）。
-  uint8_t vtype = 0;
-  uint32_t data = 0;
-  bool complex = false;
-  std::vector<std::pair<uint8_t, uint32_t>> bag;
-  // style 面（ResTable_map_entry）：parent 资源 id + bag 项名（attr id）
-  uint32_t parent = 0;
-  std::vector<std::pair<uint32_t, std::pair<uint8_t, uint32_t>>> style_items;
+// 复杂条目（bag/map）的值序项：ResTable_map 的一项。原先 bag 与 style_items
+// 各存一份（两个 24B vector 头 = 48B/条目），内容只差一个 name 字段；这里合并
+// 成一份 12B 项，条目本体从 80B 压到 24B（资源表实测约 59MB）。
+struct ResBagItem {
+  uint32_t name = 0;  // ResTable_map.name（style = attr id；数组元素无意义）
+  uint32_t data = 0;  // Res_value.data
+  uint8_t type = 0;   // Res_value.dataType
 };
+using ResBag = std::vector<ResBagItem>;
+
+// 资源条目本体：保持 POD、不带 vector；bag 值序放 ResTableData::bags 侧表，
+// 仅复杂条目（少数）占用。
+struct ResSimpleEntry {
+  // simple：Res_value.data / 全局 string pool 索引（is_string 时，原 str_idx
+  // 只是冗余副本）；complex：bag 侧表下标 +1（原 bag_index）。
+  uint32_t data = 0;
+  // ResStringPool 上限 0x400000，key_idx 22 位正好覆盖；其余 flags 打包进
+  // 同一 u32，使条目从 12B 压到 8B（~50 万条省 ~2MB，资源表更 cache 友好）。
+  // 注意所有成员必须有 =0 初始化：ParseResTypeChunk 里是默认构造局部变量，
+  // 漏初始化会让 simple entry 的 complex 位变成随机值。
+  uint32_t key_idx : 22 = 0;
+  uint32_t vtype : 5 = 0;
+  uint32_t defined : 1 = 0;
+  uint32_t is_string : 1 = 0;
+  uint32_t complex : 1 = 0;
+  uint32_t reserved : 2 = 0;
+};
+static_assert(sizeof(ResSimpleEntry) == 8, "ResSimpleEntry compact layout");
 struct ResTypeChunk {
   uint8_t type_id = 0;
   bool default_config = false;
@@ -536,13 +768,18 @@ struct ResTypeChunk {
 struct ResPkg {
   uint32_t id = 0;
   std::string name;
-  std::vector<std::string> type_names;
-  std::vector<std::string> key_names;
+  ResStringPool type_names;
+  ResStringPool key_names;
   std::vector<ResTypeChunk> chunks;
 };
 struct ResTableData {
-  std::vector<std::string> global_strings;
+  // 持有 APK mmap（stored arsc 直接引用其中字节）或解压后备缓冲（deflate arsc）。
+  std::shared_ptr<const ZipBytes> backing_zip;
+  std::vector<uint8_t> arsc_owned;
+  ResStringPool global_strings;
   std::vector<ResPkg> pkgs;
+  std::vector<ResBag> bags;  // 侧表：ResSimpleEntry::data - 1（complex）
+  std::vector<uint32_t> bag_parents;  // 与 bags 平行：style parent 资源 id
 };
 
 // config = 全零（size 字段外）按默认 config 处理（限定符匹配最小面）
@@ -558,27 +795,37 @@ bool IsDefaultConfig(const uint8_t* cfg, size_t avail) {
 
 // complex entry（ResTable_map_entry + ResTable_map[]）：bag 值序记录
 // （数组元素 = 逐项 (TYPE_STRING, 全局 pool 索引)；Resources.getStringArray 源）。
-bool ParseComplexEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out) {
+bool ParseComplexEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out,
+                       std::vector<ResBag>* bag_sink,
+                       std::vector<uint32_t>* parent_sink) {
   uint16_t entry_size = Rd16(e);
   uint32_t count = Rd32(e + 12);
   if (count > 0x10000) return false;
   out->complex = true;
-  out->parent = Rd32(e + 8);  // ResTable_map_entry.parent（style 继承链）
+  const uint32_t parent_id = Rd32(e + 8);  // ResTable_map_entry.parent（style 继承链）
   const uint8_t* m = e + (entry_size >= 16 ? entry_size : 16);
+  ResBag items;
   for (uint32_t i = 0; i < count; i++) {
     if (m + 12 > end) break;
-    uint32_t name = Rd32(m + 0);  // ResTable_map.name（style = attr id；+0 起）
-    uint8_t dtype = m[7];
-    uint32_t d = Rd32(m + 8);
-    out->bag.emplace_back(dtype, d);
-    out->style_items.emplace_back(name, std::make_pair(dtype, d));
+    ResBagItem item;
+    item.name = Rd32(m + 0);  // ResTable_map.name（style = attr id；+0 起）
+    item.type = m[7];
+    item.data = Rd32(m + 8);
+    items.push_back(item);
     m += 12;
+  }
+  if (bag_sink != nullptr && (!items.empty() || parent_id != 0)) {
+    out->data = static_cast<uint32_t>(bag_sink->size()) + 1;
+    bag_sink->push_back(std::move(items));
+    if (parent_sink != nullptr) parent_sink->push_back(parent_id);
   }
   return true;
 }
 
 // 解析单个 ResTable_entry（含 Res_value 的完整形式，或 compact 8 字节形式）。
-bool ParseResEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out) {
+bool ParseResEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out,
+                   std::vector<ResBag>* bag_sink,
+                   std::vector<uint32_t>* parent_sink) {
   if (e + 8 > end) return false;
   uint16_t flags = Rd16(e + 2);
   if ((flags & kEntryCompact) != 0) {
@@ -587,7 +834,6 @@ bool ParseResEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out) {
     out->vtype = e[3];
     out->data = Rd32(e + 4);
     out->is_string = out->vtype == kTypeRefString;
-    out->str_idx = out->data;
     return true;
   }
   if (e + 12 > end) return false;
@@ -595,17 +841,18 @@ bool ParseResEntry(const uint8_t* e, const uint8_t* end, ResSimpleEntry* out) {
   out->key_idx = Rd32(e + 4);
   if ((flags & kEntryComplex) != 0) {
     if (e + 16 > end) return false;
-    return ParseComplexEntry(e, end, out);
+    return ParseComplexEntry(e, end, out, bag_sink, parent_sink);
   }
   if (e + 16 > end) return false;
   out->vtype = e[11];
   out->data = Rd32(e + 12);
   out->is_string = out->vtype == kTypeRefString;
-  out->str_idx = out->data;
   return true;
 }
 
-bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
+bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out,
+                         std::vector<ResBag>* bag_sink,
+                         std::vector<uint32_t>* parent_sink) {
   if (size < 20) return false;
   out->type_id = p[8];
   uint8_t flags = p[9];
@@ -616,8 +863,11 @@ bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
   out->default_config = IsDefaultConfig(p + 20, size - 20);
   {
     uint32_t cfg_size = Rd32(p + 20);
-    if (cfg_size >= 4 && cfg_size <= size - 20) {
-      out->config.assign(p + 20, p + 20 + cfg_size);
+    // ResTable_config 实际 ≤84B（AOSP 新版最多 ~88B）；异常/越界尺寸
+    // 截到 256B，避免把后续 entry 区当 config 整块拷入常驻内存。
+    const uint32_t cfg_copy = cfg_size < 256 ? cfg_size : 256;
+    if (cfg_size >= 4 && cfg_copy <= size - 20) {
+      out->config.assign(p + 20, p + 20 + cfg_copy);
     }
   }
   const uint8_t* offsets = p + header_size;
@@ -633,7 +883,7 @@ bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
       const uint8_t* e = p + entries_start + off;
       if (e + 8 > p + size) continue;
       ResSimpleEntry ent;
-      if (!ParseResEntry(e, p + size, &ent)) continue;
+      if (!ParseResEntry(e, p + size, &ent, bag_sink, parent_sink)) continue;
       out->entries[idx] = ent;
     }
     return true;
@@ -655,37 +905,40 @@ bool ParseResTypeChunk(const uint8_t* p, size_t size, ResTypeChunk* out) {
     const uint8_t* e = p + entries_start + off;
     if (e + 8 > p + size) continue;
     ResSimpleEntry ent;
-    if (!ParseResEntry(e, p + size, &ent)) continue;
+    if (!ParseResEntry(e, p + size, &ent, bag_sink, parent_sink)) continue;
     out->entries[i] = ent;
   }
   return true;
 }
 
-bool ParseResTable(const std::vector<uint8_t>& data, ResTableData* out, std::string* error) {
-  if (data.size() < 12 || Rd16(data.data()) != kResTableChunkType) {
+bool ParseResTable(const uint8_t* data_ptr, size_t data_size, ResTableData* out,
+                   std::string* error) {
+  if (data_size < 12 || Rd16(data_ptr) != kResTableChunkType) {
     if (error != nullptr) *error = "not resources.arsc";
     return false;
   }
-  size_t p = Rd16(data.data() + 2);
+  size_t p = Rd16(data_ptr + 2);
   bool global_seen = false;
-  while (p + 8 <= data.size()) {
-    uint16_t type = Rd16(data.data() + p);
-    uint32_t size = Rd32(data.data() + p + 4);
-    uint16_t header_size = Rd16(data.data() + p + 2);
-    if (size < 8 || p + size > data.size()) break;
+  while (p + 8 <= data_size) {
+    uint16_t type = Rd16(data_ptr + p);
+    uint32_t size = Rd32(data_ptr + p + 4);
+    uint16_t header_size = Rd16(data_ptr + p + 2);
+    if (size < 8 || p + size > data_size) break;
     if (type == kResStringPoolType && !global_seen) {
-      StringPool pool;
-      if (!ParseStringPool(data.data() + p, size, &pool)) {
-        if (error != nullptr) *error = "arsc: bad global string pool";
+      const char* pool_err = nullptr;
+      if (!out->global_strings.Init(data_ptr + p, size, &pool_err)) {
+        if (error != nullptr) {
+          *error = std::string("arsc: bad global string pool: ") +
+                   (pool_err != nullptr ? pool_err : "?");
+        }
         return false;
       }
-      out->global_strings = std::move(pool.strings);
       global_seen = true;
     } else if (type == kResTablePackageChunk) {
       ResPkg pkg;
-      pkg.id = Rd32(data.data() + p + 8);
+      pkg.id = Rd32(data_ptr + p + 8);
       // name：u16[128] UTF-16（offset 12，256 字节）
-      const uint8_t* np = data.data() + p + 12;
+      const uint8_t* np = data_ptr + p + 12;
       for (int i = 0; i < 128; i++) {
         uint16_t c = Rd16(np + i * 2);
         if (c == 0) break;
@@ -700,31 +953,37 @@ bool ParseResTable(const std::vector<uint8_t>& data, ResTableData* out, std::str
           pkg.name.push_back(static_cast<char>(0x80 | (c & 0x3F)));
         }
       }
-      uint32_t type_strings_off = Rd32(data.data() + p + 268);
-      uint32_t key_strings_off = Rd32(data.data() + p + 276);
+      uint32_t type_strings_off = Rd32(data_ptr + p + 268);
+      uint32_t key_strings_off = Rd32(data_ptr + p + 276);
       if (type_strings_off < size && key_strings_off < size) {
-        StringPool tp;
-        StringPool kp;
-        if (!ParseStringPool(data.data() + p + type_strings_off, size - type_strings_off, &tp)) {
-          if (error != nullptr) *error = "arsc: bad type string pool";
+        const char* pool_err = nullptr;
+        if (!pkg.type_names.Init(data_ptr + p + type_strings_off,
+                                 size - type_strings_off, &pool_err)) {
+          if (error != nullptr) {
+            *error = std::string("arsc: bad type string pool: ") +
+                     (pool_err != nullptr ? pool_err : "?");
+          }
           return false;
         }
-        if (!ParseStringPool(data.data() + p + key_strings_off, size - key_strings_off, &kp)) {
-          if (error != nullptr) *error = "arsc: bad key string pool";
+        if (!pkg.key_names.Init(data_ptr + p + key_strings_off,
+                                size - key_strings_off, &pool_err)) {
+          if (error != nullptr) {
+            *error = std::string("arsc: bad key string pool: ") +
+                     (pool_err != nullptr ? pool_err : "?");
+          }
           return false;
         }
-        pkg.type_names = std::move(tp.strings);
-        pkg.key_names = std::move(kp.strings);
       }
       // package 内 ResTable_type 子块
       size_t q = header_size;
       while (q + 8 <= size) {
-        uint16_t ctype = Rd16(data.data() + p + q);
-        uint32_t csize = Rd32(data.data() + p + q + 4);
+        uint16_t ctype = Rd16(data_ptr + p + q);
+        uint32_t csize = Rd32(data_ptr + p + q + 4);
         if (csize < 8 || q + csize > size) break;
         if (ctype == kResTableTypeChunk) {
           ResTypeChunk chunk;
-          if (ParseResTypeChunk(data.data() + p + q, csize, &chunk)) {
+          if (ParseResTypeChunk(data_ptr + p + q, csize, &chunk, &out->bags,
+                               &out->bag_parents)) {
             pkg.chunks.push_back(std::move(chunk));
           }
         }
@@ -752,17 +1011,83 @@ const ResTableData* GetResTable(const std::string& apk_path, std::string* error)
     auto it = g_tables.find(apk_path);
     if (it != g_tables.end()) return it->second.get();
   }
-  std::vector<ResourceHit> hits;
-  std::string err;
-  if (!ReadZipResources(apk_path, "resources.arsc", &hits, &err) || hits.empty()) {
-    if (error != nullptr) *error = "resources.arsc not found in " + apk_path + ": " + err;
-    return nullptr;
-  }
   auto table = std::unique_ptr<ResTableData>(new ResTableData());
-  if (!ParseResTable(hits[0].bytes, table.get(), &err)) {
+  std::shared_ptr<const ZipBytes> zip_holder = LoadZipBytes(apk_path, error);
+  if (!zip_holder) return nullptr;
+  const uint8_t* arsc_ptr = nullptr;
+  size_t arsc_size = 0;
+  std::string err;
+  {
+    const ZipBytes& zip = *zip_holder;
+    if (!zip.index_ready) {
+      std::lock_guard<std::mutex> lk(zip.index_mu);
+      if (!zip.index_ready) {
+        BuildZipIndex(zip);
+        zip.index_ready = true;
+      }
+    }
+    if (!zip.index_ok) {
+      if (error != nullptr) *error = zip.index_error;
+      return nullptr;
+    }
+    const ZipEntryInfo* info = FindZipEntry(zip, "resources.arsc");
+    if (info == nullptr) {
+      if (error != nullptr) *error = "resources.arsc not found in " + apk_path;
+      return nullptr;
+    }
+    const size_t lp = info->local_off;
+    if (lp + 30 > zip.size || Rd32(zip.data + lp) != kZipSigLocal) {
+      if (error != nullptr) *error = "bad local header: resources.arsc";
+      return nullptr;
+    }
+    const uint16_t lname = Rd16(zip.data + lp + 26);
+    const uint16_t lextra = Rd16(zip.data + lp + 28);
+    const size_t data_off = lp + 30 + lname + lextra;
+    if (data_off + info->comp_size > zip.size) {
+      if (error != nullptr) *error = "resources.arsc out of range";
+      return nullptr;
+    }
+    const uint8_t* src = zip.data + data_off;
+    if (info->method == kMethodStored) {
+      // 零拷贝：字符串视图直接指向 APK 的只读 mmap（干净文件页可回收）。
+      arsc_ptr = src;
+      arsc_size = info->comp_size;
+      table->backing_zip = zip_holder;
+    } else if (info->method == kMethodDeflate) {
+      if (!Inflate(src, info->comp_size, info->uncomp_size, &table->arsc_owned)) {
+        if (error != nullptr) *error = "resources.arsc inflate failed";
+        return nullptr;
+      }
+      arsc_ptr = table->arsc_owned.data();
+      arsc_size = table->arsc_owned.size();
+    } else {
+      if (error != nullptr) *error = "resources.arsc unsupported zip method";
+      return nullptr;
+    }
+  }
+  if (!ParseResTable(arsc_ptr, arsc_size, table.get(), &err)) {
     if (error != nullptr) *error = err;
     return nullptr;
   }
+#if defined(__ANDROID__)
+  {
+    // 资源表体积诊断（每张表一行）：条目本体 sizeof 与侧表 bag 字节，
+    // 用来确认条目瘦身（80B -> 24B）确实落到内存上。
+    size_t entries = 0;
+    size_t chunks = 0;
+    for (const auto& pkg : table->pkgs) {
+      chunks += pkg.chunks.size();
+      for (const auto& chunk : pkg.chunks) entries += chunk.entries.size();
+    }
+    size_t bag_bytes = 0;
+    for (const auto& bag : table->bags) bag_bytes += bag.capacity() * sizeof(ResBagItem);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmResTable",
+                        "apk=%s chunks=%zu entries=%zu entry_sizeof=%zu entry_kb=%zu bags=%zu bag_kb=%zu",
+                        apk_path.c_str(), chunks, entries, sizeof(ResSimpleEntry),
+                        (entries * sizeof(ResSimpleEntry)) >> 10, table->bags.size(),
+                        bag_bytes >> 10);
+  }
+#endif
   const ResTableData* raw = table.get();
   std::lock_guard<std::mutex> lock(g_tables_mu);
   auto inserted = g_tables.emplace(apk_path, std::move(table));
@@ -954,10 +1279,12 @@ bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) 
   // multidex 的各 classesN.dex 互相独立：优先读跨进程未压缩缓存；未命中时
   // 按可用核心并行解压（APK 内 dex 通常是 deflate），并落盘供下次冷启动复用。
   std::vector<std::vector<uint8_t>> results(jobs.size());
+  std::vector<DexBlob> blobs(jobs.size());
+  for (size_t i = 0; i < jobs.size(); ++i) blobs[i].name = jobs[i].name;
   if (!jobs.empty()) {
     uint64_t total_uncompressed = 0;
     for (const auto& job : jobs) total_uncompressed += job.uncompressed_size;
-    bool cache_enabled = !path_.empty() && total_uncompressed >= (8ull << 20);
+    bool cache_enabled = !path_.empty() && total_uncompressed >= (512ull << 10);
     struct stat apk_st {};
     const bool apk_stat_ok = cache_enabled && ::stat(path_.c_str(), &apk_st) == 0;
     if (!apk_stat_ok) cache_enabled = false;
@@ -985,14 +1312,50 @@ bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) 
           if (got == cache_meta) {
             cache_hit = true;
             for (size_t i = 0; i < jobs.size(); ++i) {
-              std::vector<uint8_t> bytes;
-              if (!ReadWholeFile(cache_dir + "/" + std::to_string(i) + ".bin", &bytes) ||
-                  bytes.size() != jobs[i].uncompressed_size ||
-                  bytes.size() < 4 || std::memcmp(bytes.data(), "dex\n", 4) != 0) {
+              if (jobs[i].method == kMethodStored) {
+                // stored dex：APK mmap 内零拷贝只读视图（无需磁盘缓存副本）。
+                blobs[i].mapped_data = jobs[i].src;
+                blobs[i].mapped_size = jobs[i].compressed_size;
+                blobs[i].mapping = backing_zip_;
+                continue;
+              }
+              // 缓存命中：只读 mmap 磁盘缓存（页可回收、不占私有脏页），
+              // 不再整块读进匿名堆（高德 8 个 dex 解压后约 71MB）。
+              const std::string bin_path = cache_dir + "/" + std::to_string(i) + ".bin";
+              int fd = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+              if (fd < 0) { cache_hit = false; break; }
+              struct stat bst {};
+              const bool stat_ok = ::fstat(fd, &bst) == 0;
+              const bool size_ok = stat_ok && S_ISREG(bst.st_mode) &&
+                                   static_cast<uint64_t>(bst.st_size) == jobs[i].uncompressed_size;
+              void* mp = nullptr;
+              if (size_ok && bst.st_size >= 4) {
+                mp = ::mmap(nullptr, static_cast<size_t>(bst.st_size), PROT_READ,
+                            MAP_PRIVATE, fd, 0);
+                if (mp == MAP_FAILED) mp = nullptr;
+              }
+              ::close(fd);
+              if (mp == nullptr || std::memcmp(mp, "dex\n", 4) != 0) {
+                if (mp != nullptr) ::munmap(mp, static_cast<size_t>(bst.st_size));
                 cache_hit = false;
                 break;
               }
-              results[i] = std::move(bytes);
+              const size_t mlen = static_cast<size_t>(bst.st_size);
+              blobs[i].mapped_data = static_cast<const uint8_t*>(mp);
+              blobs[i].mapped_size = mlen;
+              nestvm::memory::RegisterCleanFileRange(mp, mlen);
+              blobs[i].mapping = std::shared_ptr<const void>(
+                  mp, [mlen](const void* p) {
+                    if (p != nullptr) ::munmap(const_cast<void*>(p), mlen);
+                  });
+            }
+            if (!cache_hit) {
+              // 任一 dex 校验失败：撤销已建立的映射，回退正常解压。
+              for (auto& b : blobs) {
+                b.mapping.reset();
+                b.mapped_data = nullptr;
+                b.mapped_size = 0;
+              }
             }
           }
         }
@@ -1012,11 +1375,13 @@ bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) 
           const DexJob& job = jobs[index];
           bool ok = true;
           if (job.method == kMethodStored) {
-            results[index].assign(job.src, job.src + job.compressed_size);
-          } else {
-            ok = Inflate(job.src, job.compressed_size, job.uncompressed_size,
-                         &results[index]);
+            blobs[index].mapped_data = job.src;
+            blobs[index].mapped_size = job.compressed_size;
+            blobs[index].mapping = backing_zip_;
+            continue;
           }
+          ok = Inflate(job.src, job.compressed_size, job.uncompressed_size,
+                       &results[index]);
           if (!ok) {
             std::lock_guard<std::mutex> lock(error_mutex);
             if (first_error.empty()) first_error = "inflate failed: " + job.name;
@@ -1043,16 +1408,49 @@ bool Session::ParseApk(const uint8_t* zip, size_t zip_size, std::string* error) 
         return false;
       }
       if (cache_enabled) {
+        // 落盘成功后立即改为只读 mmap 视图并释放解压堆缓冲（首次启动也
+        // 不再常驻整份 dex 私有匿名页；与冷启动缓存命中路径同形态）。
+        for (size_t i = 0; i < jobs.size(); ++i) {
+          if (blobs[i].mapped_data != nullptr) continue;
+          if (jobs[i].method == kMethodStored) continue;
+          const std::string bin_path = cache_dir + "/" + std::to_string(i) + ".bin";
+          int fd = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+          if (fd < 0) continue;
+          struct stat bst {};
+          const bool stat_ok = ::fstat(fd, &bst) == 0;
+          const bool size_ok = stat_ok && S_ISREG(bst.st_mode) &&
+                               static_cast<uint64_t>(bst.st_size) == jobs[i].uncompressed_size &&
+                               bst.st_size >= 4;
+          void* mp = nullptr;
+          if (size_ok) {
+            mp = ::mmap(nullptr, static_cast<size_t>(bst.st_size), PROT_READ,
+                        MAP_PRIVATE, fd, 0);
+            if (mp == MAP_FAILED) mp = nullptr;
+          }
+          ::close(fd);
+          if (mp == nullptr || std::memcmp(mp, "dex\n", 4) != 0) {
+            if (mp != nullptr) ::munmap(mp, static_cast<size_t>(bst.st_size));
+            continue;
+          }
+          const size_t mlen = static_cast<size_t>(bst.st_size);
+          blobs[i].mapped_data = static_cast<const uint8_t*>(mp);
+          blobs[i].mapped_size = mlen;
+          blobs[i].mapping = std::shared_ptr<const void>(
+              mp, [mlen](const void* p) {
+                if (p != nullptr) ::munmap(const_cast<void*>(p), mlen);
+              });
+          nestvm::memory::RegisterCleanFileRange(mp, mlen);
+          results[i].clear();
+          results[i].shrink_to_fit();
+        }
         (void)WriteWholeFileAtomic(cache_dir + "/meta.txt",
                                    reinterpret_cast<const uint8_t*>(cache_meta.data()),
                                    cache_meta.size());
       }
     }
     for (size_t i = 0; i < jobs.size(); ++i) {
-      DexBlob blob;
-      blob.name = std::move(jobs[i].name);
-      blob.bytes = std::move(results[i]);
-      dex_blobs_.push_back(std::move(blob));
+      if (blobs[i].mapped_data == nullptr) blobs[i].bytes = std::move(results[i]);
+      dex_blobs_.push_back(std::move(blobs[i]));
     }
   }
   // multidex 顺序：classes.dex、classes2.dex、classes3.dex……classes10.dex
@@ -1482,32 +1880,241 @@ bool ParseResourceXml(const std::vector<uint8_t>& axml, std::vector<XmlResEvent>
 }
 
 namespace {
+// ICU likely subtags 子集（与 runtime-lib java.util.Locale.likelyScript 同口径）：
+// APK 的 ResTable_config 通常不带 localeScript（aapt2 只写 language/country），
+// 需要由 language+country 推出隐式文字（zh-rHK/zh-rTW → Hant，其余 zh → Hans），
+// 否则 zh-Hans 请求会把 zh-rHK 当同分候选命中（实机现象：繁简混排）。
+std::string LikelyScriptFor(const std::string& language, const std::string& country) {
+  if (language == "zh") {
+    return (country == "TW" || country == "HK" || country == "MO") ? "Hant" : "Hans";
+  }
+  if (language == "sr" || language == "bs" || language == "mn" || language == "kk" ||
+      language == "tg") {
+    return "Cyrl";
+  }
+  if (language == "az" || language == "uz" || language == "ms") return "Latn";
+  if (language == "pa") return country == "PK" ? "Arab" : "Guru";
+  if (language == "sd") return country == "PK" ? "Arab" : "Deva";
+  if (language == "ku" || language == "ug") return "Arab";
+  if (language == "yi") return "Hebr";
+  return "";
+}
+
+std::string NormalizeScript(std::string script) {
+  if (script.size() == 4) {
+    for (size_t i = 0; i < script.size(); i++) {
+      char c = script[i];
+      if (i == 0) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+      } else if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+      script[i] = c;
+    }
+  }
+  return script;
+}
+
+std::mutex g_pref_locale_mu;
+bool g_has_pref_locale = false;
+ResLocale g_pref_locale;
+
+bool LocaleSameAsDevice(const std::string& language, const std::string& country) {
+  std::string device_language;
+  std::string device_country;
+  nestvm::hostbridge::GetHostValue("locale.language", &device_language);
+  nestvm::hostbridge::GetHostValue("locale.country", &device_country);
+  return !device_language.empty() && language == device_language && country == device_country;
+}
+
+struct EffectiveResLocale {
+  std::string language;
+  std::string script;
+  std::string country;
+};
+
+EffectiveResLocale ResolveLookupLocaleInternal() {
+  EffectiveResLocale eff;
+  std::string device_language;
+  std::string device_country;
+  nestvm::hostbridge::GetHostValue("locale.language", &device_language);
+  nestvm::hostbridge::GetHostValue("locale.country", &device_country);
+  if (const ResLocale* loc = GetThreadResLocale()) {
+    eff.language = loc->language;
+    eff.script = loc->script;
+    eff.country = loc->country;
+  } else {
+    eff.language = device_language;
+    eff.country = device_country;
+    nestvm::hostbridge::GetHostValue("locale.script", &eff.script);
+  }
+  // Resources 配置还停在设备 locale（常见于启动早期构造的应用级 Resources）时，
+  // 改用应用自选 locale（高德 Locale.setDefault(zh-Hans) / updateConfiguration）：
+  // 直装下这些 Resources 按应用语言出字，不能因为 VM 里配置没被改写就漏成英文。
+  ResLocale pref;
+  {
+    std::lock_guard<std::mutex> lock(g_pref_locale_mu);
+    if (g_has_pref_locale) pref = g_pref_locale;
+  }
+  if (!pref.language.empty()) {
+    const bool same_as_device =
+        eff.language == device_language && eff.country == device_country;
+    const bool pref_same_device =
+        pref.language == device_language && pref.country == device_country;
+    if ((eff.language.empty() || same_as_device) && !pref_same_device) {
+      eff.language = pref.language;
+      eff.script = pref.script;
+      eff.country = pref.country;
+    }
+  }
+  eff.script = NormalizeScript(eff.script);
+  if (eff.script.empty()) eff.script = LikelyScriptFor(eff.language, eff.country);
+  return eff;
+}
+}  // namespace
+
+void SetPreferredResLocale(const std::string& language, const std::string& script,
+                           const std::string& country) {
+  const bool clear = language.empty() || LocaleSameAsDevice(language, country);
+  ResLocale v;
+  if (!clear) {
+    v.language = language;
+    v.script = NormalizeScript(script);
+    if (v.script.empty()) v.script = LikelyScriptFor(language, country);
+    v.country = country;
+  }
+  std::lock_guard<std::mutex> lock(g_pref_locale_mu);
+  if (clear) {
+    g_has_pref_locale = false;
+    g_pref_locale = ResLocale{};
+    return;
+  }
+  g_pref_locale = std::move(v);
+  g_has_pref_locale = true;
+}
+
+bool GetPreferredResLocale(ResLocale* out) {
+  if (out == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_pref_locale_mu);
+  if (!g_has_pref_locale) return false;
+  *out = g_pref_locale;
+  return true;
+}
+
+void NotePreferredResLocale(const std::string& language, const std::string& script,
+                            const std::string& country) {
+  if (language.empty() || LocaleSameAsDevice(language, country)) return;
+  SetPreferredResLocale(language, script, country);
+}
+
+namespace {
 // 设备 config 打分（Android ResTable::getEntry 的最小实现）：默认 config 最优；
 // 非夜间限定符（uiMode 高半字节 != NIGHT_YES）优先；density 越接近设备越优
 // （模拟器 ~xxhdpi）。此前"默认优先、余取首个"会命中 night 变体（开屏白字消失）。
+// ---- 临时诊断：资源查找生效 locale 与命中 config（debug.nestvm.resdiag=1 开）----
+// 用途：定位"同一界面多种语言"到底来自哪条解析路径（Resources 级 locale 作用域
+// vs hostbridge 全局设备 locale）与命中哪个 config。默认关，验证后移除。
+bool ResDiagEnabled() {
+  static const bool enabled = []() {
+#if defined(__ANDROID__)
+    char buf[8] = {0};
+    return __system_property_get("debug.nestvm.resdiag", buf) > 0 && buf[0] == '1';
+#else
+    return false;
+#endif
+  }();
+  return enabled;
+}
+
+void ReadChunkLocale(const ResTypeChunk& chunk, std::string* language, std::string* country,
+                     std::string* script) {
+  language->clear();
+  country->clear();
+  script->clear();
+  if (chunk.config.size() <= 12) return;
+  auto unpack = [](uint8_t a, uint8_t b, std::string* out) {
+    if (a == 0 && b == 0) return false;
+    if ((a & 0x80) != 0 || (b & 0x80) != 0) return false;
+    out->assign(1, static_cast<char>(a));
+    out->push_back(static_cast<char>(b));
+    return true;
+  };
+  unpack(chunk.config[8], chunk.config[9], language);
+  unpack(chunk.config[10], chunk.config[11], country);
+  if (chunk.config.size() >= 40) {
+    size_t n = 0;
+    while (n < 4 && chunk.config[36 + n] != 0) n++;
+    script->assign(reinterpret_cast<const char*>(chunk.config.data() + 36), n);
+  }
+  *script = NormalizeScript(*script);
+  if (script->empty() && !language->empty()) {
+    *script = LikelyScriptFor(*language, *country);
+  }
+}
+
+void ResDiag(const char* kind, uint32_t res_id, const ResTypeChunk* hit, int score) {
+  if (!ResDiagEnabled()) return;
+  const EffectiveResLocale eff = ResolveLookupLocaleInternal();
+  const char* src = GetThreadResLocale() ? "tls" : "global";
+  std::string hit_lang;
+  std::string hit_country;
+  std::string hit_script;
+  bool is_default = false;
+  if (hit != nullptr) {
+    is_default = hit->default_config;
+    ReadChunkLocale(*hit, &hit_lang, &hit_country, &hit_script);
+  }
+  static std::mutex diag_mu;
+  static std::string last_tuple;
+  static int count = 0;
+  const std::string tuple =
+      std::string(src) + "|" + eff.language + "|" + eff.script + "|" + eff.country;
+  bool transition = false;
+  int n = 0;
+  {
+    std::lock_guard<std::mutex> lock(diag_mu);
+    transition = tuple != last_tuple;
+    if (transition) last_tuple = tuple;
+    n = count++;
+  }
+  if (n >= 150 && !transition) return;
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmResDiag",
+                      "%s res=0x%08x src=%s eff=%s-%s-%s hit=%s-%s-%s default=%d score=%d%s",
+                      kind, res_id, src, eff.language.c_str(), eff.script.c_str(),
+                      eff.country.c_str(), hit_lang.c_str(), hit_script.c_str(),
+                      hit_country.c_str(), is_default ? 1 : 0, score,
+                      transition ? " TRANSITION" : "");
+#else
+  (void)kind;
+  (void)res_id;
+  (void)score;
+#endif
+}
+
 int ResChunkScore(const ResTypeChunk& chunk) {
   if (chunk.default_config) return 0;
   int score = 16;
-  std::string language;
-  std::string country;
-  nestvm::hostbridge::GetHostValue("locale.language", &language);
-  nestvm::hostbridge::GetHostValue("locale.country", &country);
+  const EffectiveResLocale eff = ResolveLookupLocaleInternal();
   if (chunk.config.size() > 12) {
-    auto unpack = [](uint8_t a, uint8_t b, std::string* out) {
-      if (a == 0 && b == 0) return false;
-      if ((a & 0x80) != 0 || (b & 0x80) != 0) return false;
-      out->assign(1, static_cast<char>(a));
-      out->push_back(static_cast<char>(b));
-      return true;
-    };
     std::string chunk_language;
     std::string chunk_country;
-    if (unpack(chunk.config[8], chunk.config[9], &chunk_language)
-        && !language.empty() && chunk_language == language) {
+    std::string chunk_script;
+    ReadChunkLocale(chunk, &chunk_language, &chunk_country, &chunk_script);
+    if (!chunk_language.empty() && chunk_language == eff.language) {
       score -= 100;
+      // 文字（script）匹配：APK 的 config 一般没有 localeScript，按 language+country
+      // 推隐式 script（zh-rHK → Hant，zh-rCN/zh → Hans）。语言相同但繁简不同
+      // （请求 zh-Hans、候选项 zh-rHK）不能算命中——要让默认 config（简体）胜出。
+      if (!eff.script.empty() && !chunk_script.empty()) {
+        if (eff.script == chunk_script) {
+          score -= 30;
+        } else {
+          score += 120;
+        }
+      }
     }
-    if (unpack(chunk.config[10], chunk.config[11], &chunk_country)
-        && !country.empty() && chunk_country == country) {
+    if (!chunk_country.empty() && chunk_country == eff.country) {
       score -= 20;
     }
   }
@@ -1565,11 +2172,12 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
       hit_chunk = &chunk;
     }
   }
-  if (hit == nullptr || !hit->is_string || hit->str_idx >= table->global_strings.size()) {
+  ResDiag("file", res_id, hit_chunk, hit_score);
+  if (hit == nullptr || !hit->is_string || hit->data >= table->global_strings.size()) {
     if (error != nullptr) *error = "resId: no file value";
     return false;
   }
-  std::string path = table->global_strings[hit->str_idx];
+  std::string path(table->global_strings[hit->data]);
   if (entry_path != nullptr) *entry_path = path;
 #if NESTVM_VIEW_DIAG
   if (nestvm::runtime::ViewDiagBump("res:file") <= 40) {
@@ -1610,6 +2218,80 @@ bool ReadAssetFile(const std::string& apk_path, const std::string& name,
   }
   *bytes = std::move(hits[0].bytes);
   return true;
+}
+
+// assets/<name> 的零拷贝只读视图（AssetManager.open + AAsset 语义源）。
+// stored entry 的字节在 APK 内连续，直接指向 LoadZipBytes 的只读映射；deflate
+// 与其它压缩方式返回 false，调用方回落 ReadAssetFile（整条目解压进堆）。
+bool OpenAssetView(const std::string& apk_path, const std::string& name, AssetView* out,
+                   std::string* error) {
+  if (out == nullptr) return false;
+  *out = AssetView{};
+  std::shared_ptr<const ZipBytes> zip_holder = LoadZipBytes(apk_path, error);
+  if (!zip_holder) return false;
+  const ZipView zip{zip_holder->data, zip_holder->size};
+  if (zip.size() < 22) {
+    if (error != nullptr) *error = "zip too small";
+    return false;
+  }
+  size_t eocd = 0;
+  bool found = false;
+  const size_t scan_start = zip.size() >= 65557 ? zip.size() - 65557 : 0;
+  for (size_t i = zip.size() - 22 + 1; i-- > scan_start;) {
+    if (Rd32(zip.data() + i) == kZipSigEocd) {
+      eocd = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    if (error != nullptr) *error = "zip EOCD not found";
+    return false;
+  }
+  const uint16_t entry_count = Rd16(zip.data() + eocd + 10);
+  const uint32_t cd_off = Rd32(zip.data() + eocd + 16);
+  const std::string entry_name = "assets/" + name;
+  size_t p = cd_off;
+  for (uint16_t i = 0; i < entry_count; i++) {
+    if (p + 46 > zip.size() || Rd32(zip.data() + p) != kZipSigCentral) {
+      if (error != nullptr) *error = "bad central directory";
+      return false;
+    }
+    const uint16_t method = Rd16(zip.data() + p + 10);
+    const uint32_t compressed_size = Rd32(zip.data() + p + 20);
+    const uint16_t name_len = Rd16(zip.data() + p + 28);
+    const uint16_t extra_len = Rd16(zip.data() + p + 30);
+    const uint16_t comment_len = Rd16(zip.data() + p + 32);
+    const uint32_t local_off = Rd32(zip.data() + p + 42);
+    const bool name_match =
+        name_len == entry_name.size() &&
+        std::string(reinterpret_cast<const char*>(zip.data() + p + 46), name_len) ==
+            entry_name;
+    p += 46 + name_len + extra_len + comment_len;
+    if (!name_match) continue;
+    if (method != kMethodStored) {
+      if (error != nullptr) *error = "asset not stored: " + entry_name;
+      return false;
+    }
+    const size_t lp = local_off;
+    if (lp + 30 > zip.size() || Rd32(zip.data() + lp) != kZipSigLocal) {
+      if (error != nullptr) *error = "bad local header: " + entry_name;
+      return false;
+    }
+    const uint16_t lname = Rd16(zip.data() + lp + 26);
+    const uint16_t lextra = Rd16(zip.data() + lp + 28);
+    const size_t data_off = lp + 30 + lname + lextra;
+    if (data_off + compressed_size > zip.size()) {
+      if (error != nullptr) *error = "entry data out of range: " + entry_name;
+      return false;
+    }
+    out->holder = zip_holder;
+    out->data = zip.data() + data_off;
+    out->size = compressed_size;
+    return true;
+  }
+  if (error != nullptr) *error = "asset not found: " + name;
+  return false;
 }
 
 // AOSP AssetManager.list(path)：列出 APK zip 中 assets/<path>/ 下的直接子项
@@ -1935,6 +2617,7 @@ const ResSimpleEntry* FindResEntryFor(const ResTableData& table, uint32_t pkg_id
   const ResPkg* pkg = FindPkg(table, pkg_id, "");
   if (pkg == nullptr) return nullptr;
   const ResSimpleEntry* hit = nullptr;
+  const ResTypeChunk* hit_chunk = nullptr;
   int hit_score = 1 << 30;
   for (const auto& chunk : pkg->chunks) {
     if (chunk.type_id != type_id || entry_idx >= chunk.entries.size()) continue;
@@ -1944,9 +2627,18 @@ const ResSimpleEntry* FindResEntryFor(const ResTableData& table, uint32_t pkg_id
     if (score < hit_score) {
       hit_score = score;
       hit = &e;
+      hit_chunk = &chunk;
     }
   }
+  ResDiag("entry", (pkg_id << 24) | (type_id << 16) | entry_idx, hit_chunk, hit_score);
   return hit;
+}
+
+// 条目的 bag 值序（数组元素 / style 项）；非 complex 条目返回空 bag。
+const ResBag& BagOf(const ResTableData& table, const ResSimpleEntry& e) {
+  static const ResBag kEmpty;
+  if (!e.complex || e.data == 0 || e.data > table.bags.size()) return kEmpty;
+  return table.bags[e.data - 1];
 }
 }  // namespace
 
@@ -1972,11 +2664,11 @@ bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::str
       current = hit->data;
       continue;
     }
-    if (!hit->is_string || hit->str_idx >= table->global_strings.size()) {
+    if (!hit->is_string || hit->data >= table->global_strings.size()) {
       if (error != nullptr) *error = "resId: no string value";
       return false;
     }
-    *out = table->global_strings[hit->str_idx];
+    *out = table->global_strings[hit->data];
     return true;
   }
   if (error != nullptr) *error = "resId: string reference cycle";
@@ -1996,9 +2688,9 @@ bool LookupResourceStringArray(const std::string& apk_path, uint32_t res_id,
     if (error != nullptr) *error = "resId: no array value";
     return false;
   }
-  for (const auto& v : hit->bag) {
-    if (v.first == kTypeRefString && v.second < table->global_strings.size()) {
-      out->push_back(table->global_strings[v.second]);
+  for (const ResBagItem& v : BagOf(*table, *hit)) {
+    if (v.type == kTypeRefString && v.data < table->global_strings.size()) {
+      out->emplace_back(table->global_strings[v.data]);
     } else {
       out->push_back(std::string());  // 非串元素最小面 = 空串占位
     }
@@ -2019,9 +2711,9 @@ bool LookupResourceIntArray(const std::string& apk_path, uint32_t res_id,
     if (error != nullptr) *error = "resId: no int array value";
     return false;
   }
-  for (const auto& v : hit->bag) {
-    uint8_t type = v.first;
-    uint32_t data = v.second;
+  for (const ResBagItem& v : BagOf(*table, *hit)) {
+    uint8_t type = v.type;
+    uint32_t data = v.data;
     int32_t value = 0;
     bool resolved = false;
     for (int hop = 0; hop < 16; ++hop) {
@@ -2108,13 +2800,17 @@ const StyleLookup* LookupResourceStyleCached(const std::string& apk_path, uint32
     return nullptr;
   }
   auto parsed = std::unique_ptr<StyleLookup>(new StyleLookup());
-  uint32_t parent_id = hit->parent;
-  parsed->items.reserve(hit->style_items.size());
-  for (const auto& item : hit->style_items) {
+  uint32_t parent_id = 0;
+  if (hit->data != 0 && hit->data <= table->bag_parents.size()) {
+    parent_id = table->bag_parents[hit->data - 1];
+  }
+  const ResBag& bag = BagOf(*table, *hit);
+  parsed->items.reserve(bag.size());
+  for (const ResBagItem& item : bag) {
     StyleItem si;
-    si.name = item.first;
-    si.type = item.second.first;
-    si.data = item.second.second;
+    si.name = item.name;
+    si.type = item.type;
+    si.data = item.data;
     if (si.type == kTypeRefString && si.data < table->global_strings.size()) {
       si.string = table->global_strings[si.data];
     }

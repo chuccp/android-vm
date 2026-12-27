@@ -52,8 +52,18 @@ public abstract class BaseAdapter implements ListAdapter, SpinnerAdapter {
     }
 
     public void notifyDataSetChanged() {
+        if (mObservers.isEmpty()) return;
+        ArrayList<DataSetObserver> copy = new ArrayList<>(mObservers);
+        for (int i = 0; i < copy.size(); i++) {
+            copy.get(i).onChanged();
+        }
     }
 
     public void notifyDataSetInvalidated() {
+        if (mObservers.isEmpty()) return;
+        ArrayList<DataSetObserver> copy = new ArrayList<>(mObservers);
+        for (int i = 0; i < copy.size(); i++) {
+            copy.get(i).onInvalidated();
+        }
     }
 }

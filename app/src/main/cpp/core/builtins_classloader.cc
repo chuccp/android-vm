@@ -475,15 +475,6 @@ Value IMCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
     return Value{};
   }
   for (const auto& blob : bytes) {
-    static int dump_i = 0;
-    if (dump_i < 30) {
-      char path[128];
-      snprintf(path, sizeof(path), "/data/data/com.nestvm.host/files/dump_%02d.dex", dump_i++);
-      if (FILE* fp = fopen(path, "wb")) {
-        fwrite(blob.data(), 1, blob.size(), fp);
-        fclose(fp);
-      }
-    }
     MapInMemoryDexRegion(state, blob);
   }
   VObject* parent_obj = (n >= 2 && !IsNullArg(args[1])) ? static_cast<VObject*>(args[1].ref) : nullptr;

@@ -126,6 +126,12 @@ public final class AppTaskManager {
         } catch (Throwable error) {
             listener.onError("挂起后台会话失败", error);
         }
+        // 旧会话已挂起并释放 JIT 租约；随后让宿主 ART 回收切屏产生的大对象
+        // （Scene/帧缓冲/旧画面 Bitmap），并在无输入窗口归还 native slab。
+        HostHeapTrimmer.schedule(2500);
+        HostHeapTrimmer.schedule(7000);
+        HostHeapTrimmer.schedule(15000);
+        HostHeapTrimmer.schedule(25000);
         if (prev.state != TaskState.STARTING) prev.state = TaskState.RUNNING;
     }
 
@@ -185,6 +191,9 @@ public final class AppTaskManager {
                 processId = NativeBridge.nativeCreateAppProcess(context, runtimeDex, apkPath);
                 if (processId <= 0) throw new IllegalStateException("无法创建 VM 应用进程");
                 task.processId = processId;
+                HostHeapTrimmer.schedule(9000);
+                HostHeapTrimmer.schedule(18000);
+                HostHeapTrimmer.schedule(35000);
                 NativeBridge.nativeSetAppProcessWindowSize(
                         processId, task.windowWidth, task.windowHeight);
                 if (task.stopRequested || task.state == TaskState.STOPPING) {

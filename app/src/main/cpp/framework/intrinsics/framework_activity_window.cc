@@ -666,7 +666,7 @@ Value WindowGetDecorView(VMState& state, VObject* self, const Value* args, size_
         int pend = state.HasPendingException() ? 1 : 0;
         NESTVM_VERBOSE_LOGI("NestVmWinDiag",
                             "java decor.findViewById -> %p (jm=%s@%s ok=%d pend=%d)",
-                            (void*)jr.ref, jm ? jm->name.c_str() : "null",
+                            (void*)jr.ref, jm ? std::string(jm->name).c_str() : "null",
                             (jm && jm->declaring) ? jm->declaring->descriptor.c_str() : "?", jok ? 1 : 0,
                             pend);
         if (state.HasPendingException()) state.ClearException();

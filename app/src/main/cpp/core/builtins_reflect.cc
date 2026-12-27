@@ -1617,7 +1617,7 @@ Value MethodGetParameterTypes(VMState &state, VObject *self, const Value *args,
 }
 namespace {
 // Type[] 兜底面（方法级泛型签名解析后置：无签名时 JDK 返回原始 Class 形态）
-Value BuildTypeArray(VMState &state, const std::vector<std::string> &descs,
+Value BuildTypeArray(VMState &state, const ParamTypes &descs,
                      bool *ok) {
   VClass *type_class = state.linker->FindClass("Ljava/lang/reflect/Type;");
   VClass *arr_class = state.linker->FindArrayClass(type_class);
@@ -1690,7 +1690,7 @@ Value MethodGetGenericExceptionTypes(VMState &state, VObject *self,
   (void)self;
   (void)args;
   (void)n;
-  return BuildTypeArray(state, {}, ok);
+  return BuildTypeArray(state, ParamTypes{}, ok);
 }
 Value MethodGetGenericReturnType(VMState &state, VObject *self,
                                  const Value *args, size_t n, bool *ok) {

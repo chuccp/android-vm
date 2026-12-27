@@ -175,7 +175,7 @@ void AddFn(VClass* k, const char* name, std::vector<std::string> params, const c
   m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   k->direct_methods.push_back(std::move(m));
 }
 

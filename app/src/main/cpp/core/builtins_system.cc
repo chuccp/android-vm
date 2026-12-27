@@ -512,9 +512,11 @@ Value SysGc(VMState& state, VObject* self, const Value* args, size_t n, bool* ok
   return Value{};  // GC 由 VM 自主调度（docs 02 章）
 }
 Value SysExit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)self; (void)args; (void)n;
+  (void)self;
   *ok = true;
+  const int32_t code = n > 0 ? args[0].i : 0;
   // AOSP System.exit：终止当前 guest 进程（VM 内等同 Process.killProcess(self)）。
+  nestvm::runtime::LogGuestExitStack(&state, "System.exit", code, false);
   nestvm::runtime::NotifyGuestProcessExit(&state, false);
   nestvm::runtime::RequestGuestSessionStopForState(&state);
   return Value{};

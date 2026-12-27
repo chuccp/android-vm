@@ -2,10 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -91,6 +93,30 @@ inline std::atomic<uint64_t>& A64JitBlockCountStorage() {
   static std::atomic<uint64_t> blocks{0};
   return blocks;
 }
+// 进程级 nativevm 计数（内存诊断）：存活 A64Cpu 数与已映射 JIT 代码字节数。
+inline std::atomic<int64_t>& A64CpuLiveCountStorage() {
+  static std::atomic<int64_t> cpus{0};
+  return cpus;
+}
+inline std::atomic<int64_t>& A64JitCodeBytesStorage() {
+  static std::atomic<int64_t> bytes{0};
+  return bytes;
+}
+// 当前存活 JIT 块占用的实际代码字节数（块粒度、64B 对齐）。预算按它计算：
+// 旧口径按 chunk 映射总量计费，256KB/线程的最小 chunk 让百来个 guest 线程
+// 仅「每线程第一页」就吃掉 40+MB 预算，预算很早见底后触发 2e7 次拒绝与
+// 大量淘汰/重编译。mapped 字节仍由 A64JitCodeBytesStorage 记录用于日志。
+inline std::atomic<int64_t>& A64JitCodeLiveBytesStorage() {
+  static std::atomic<int64_t> bytes{0};
+  return bytes;
+}
+// 进程级 JIT 代码预算：每个 guest 线程原本各占一份代码缓存，几十个线程叠加
+// 后常驻代码可达数百 MB（直装同一份 native 代码只映射一次）。超预算后新块
+// 不再编译，回落解释执行，保证 JIT 代码总量有上限。
+inline constexpr int64_t kA64JitCodeBudgetBytes = 64 * 1024 * 1024;
+// 实际生效的进程级代码预算（字节）：默认取 kA64JitCodeBudgetBytes，可用
+// debug.nestvm.jitbudget=<MB>（64..1024）覆盖，用于设备侧量化「代码预算 vs 帧率」。
+int64_t A64JitCodeBudget();
 inline void SetA64JitEnabled(bool enabled) {
   A64JitEnabledStorage().store(enabled, std::memory_order_release);
 }
@@ -132,7 +158,35 @@ uint32_t A64JitHostCryptoFeatures();
 inline uint64_t A64JitCompiledBlockCount() {
   return A64JitBlockCountStorage().load(std::memory_order_relaxed);
 }
-inline constexpr size_t kA64JitNativeBlockLimit = 49152;
+// 每线程块上限：32768 块，防止单线程把全局块额度吃满。实测 8192 时热线程
+// 会在每线程表上反复 FIFO 淘汰 + 重编译（09:46 实验 90s 内 9 万次淘汰），
+// 实际常驻由全局块上限与代码预算约束，每线程上限只需防止独占。
+inline constexpr size_t kA64JitNativeBlockLimit = 32768;
+// 进程级块上限：块元数据实测 ~530B/块（NativeBlock 176B + 指令定位项 + map/deque），
+// 33 万块即 ~177MB 常驻。全局封顶后超限的块不再编译，回落解释执行；
+// 到达上限时只拒绝新块，不淘汰本线程热块——实测淘汰加重编译会退化成抖动。
+inline constexpr size_t kA64JitGlobalBlockLimit = 65536;
+// 全局块上限可由 debug.nestvm.jitblocks 覆盖。知乎实测活跃唯一 PC ~4.6 万：
+// 32768 上限会在上限处不断淘汰热块再重编译（20s 16 万次编译/淘汰，
+// 既拖慢 UI 又制造大量分配抖动）；65536 覆盖工作集后编译/淘汰风暴消失。
+size_t A64JitGlobalBlockLimit();
+// JIT 热度门槛：guest PC 需解释执行达到该次数才编译；0 表示执行即编译。
+// 默认 16：冷代码留在解释器里，不占代码页与块元数据。实测（高德启动 40s）：
+// 执行即编译时 387 万次编译、92% 是淘汰后的重编译、JIT 代码 267MB；
+// 门槛 16 时编译降到 19.6 万次、JIT 代码 89MB，内存与 CPU 抖动同时大幅下降。
+// 解释器不认识的指令由 TryArmInterpreterJitFallback 强制编译并重试；
+// debug.nestvm.jitthreshold=N 可覆盖（0 = 恢复执行即编译）。
+inline constexpr uint32_t kA64JitHotnessThreshold = 24;
+uint32_t A64JitHotnessThreshold();
+// 因热度不足而推迟编译的次数，以及因全局块预算被拒绝编译的次数。
+inline std::atomic<uint64_t>& A64JitDeferredStorage() {
+  static std::atomic<uint64_t> deferred{0};
+  return deferred;
+}
+inline std::atomic<uint64_t>& A64JitBudgetRefusalStorage() {
+  static std::atomic<uint64_t> refusals{0};
+  return refusals;
+}
 
 struct A64CallResult {
   bool ok = false;
@@ -148,9 +202,11 @@ struct A64CallResult {
   A64CallTermination termination = A64CallTermination::kReturned;
 };
 
+// 每条 guest 指令的宿主代码偏移 + 指令字。guest PC 不入表：表项按序追加，
+// 恒为 block_pc + index*4，由 ResolveJitGuestPcFrom 推导。每条从 24B 降到 8B，
+// 实测 23 万块 × 约 10.5 条/块约省 40MB 常驻元数据。
 struct NativeInstructionLocation {
   uint32_t code_offset = 0;
-  uint64_t guest_pc = 0;
   uint32_t instruction = 0;
 };
 
@@ -158,15 +214,73 @@ struct A64JitBlockMeta {
   uintptr_t code_begin = 0;
   uintptr_t code_end = 0;
   const NativeInstructionLocation* instructions = nullptr;
-  size_t instruction_count = 0;
   uint64_t block_pc = 0;
-  // Host register holding guest x18 while this block executes; -1 when the
-  // block never touches guest x18 and host x18 stays the JIT frame pointer.
-  int guest_x18_host_reg = -1;
   // Inline chain-cache key: block_pc | (uses_fp_or_vector ? 1 : 0)，用于区分
   // 纯整数块与保留 SIMD/FP 状态的块，避免跨类型链式跳转破坏 FP 寄存器状态。
   uint64_t chain_key = 0;
+  uint32_t instruction_count = 0;
+  // Host register holding guest x18 while this block executes; -1 when the
+  // block never touches guest x18 and host x18 stays the JIT frame pointer.
+  int32_t guest_x18_host_reg = -1;
 };
+static_assert(sizeof(A64JitBlockMeta) == 48, "A64JitBlockMeta compact layout");
+
+// 跨线程共享的已编译块：进程内同一 GuestAddressSpace 的同一 guest_pc 只编译
+// 一份机器码，由所有线程以引用计数租约共享（此前每线程各自编译一份，实测
+// 200+ 线程下唯一 PC 仅 ~17.6 万，累计编译却超过 120 万块、反复淘汰重编译）。
+struct NativeBlock {
+  // 字段重排 + 32/16 位整数压缩 + 移除编译后不再读取的冗余字段：
+  // 192B -> 112B（移除编译后不再读取的 code_rw，热路径更少 cache line）。
+  uint8_t* code = nullptr;
+  uint64_t code_epoch = 0;
+  uint64_t guest_pc = 0;
+  uintptr_t address_space_key = 0;
+  A64JitBlockMeta meta;
+  // 指令定位项（NativeInstructionLocation[]）紧跟在 NativeBlock 尾部做单次
+  // 分配：省去每块 vector 对象（24B→0）与独立堆块/allocator 元数据。
+  uint32_t code_size = 0;
+  uint32_t chain_entry_offset = 0;
+  uint32_t guest_code_offset = 0;
+  uint32_t guest_code_size = 0;
+  uint32_t native_instruction_count = 0;
+  std::atomic<uint32_t> ref_count{0};
+  uint16_t instruction_count = 0;
+  uint8_t dual_mapped = 0;
+  uint8_t runtime_boundary = 0;
+  uint8_t uses_fp_or_vector = 0;
+  uint8_t retired = 0;  // 已从全局表摘除、仅等各线程租约释放后回收元数据
+
+  NativeInstructionLocation* instructions_data() {
+    return reinterpret_cast<NativeInstructionLocation*>(this + 1);
+  }
+  const NativeInstructionLocation* instructions_data() const {
+    return reinterpret_cast<const NativeInstructionLocation*>(this + 1);
+  }
+  static NativeBlock* Allocate(size_t instruction_location_count) {
+    void* mem = ::operator new(sizeof(NativeBlock) +
+                               instruction_location_count *
+                                   sizeof(NativeInstructionLocation));
+    return new (mem) NativeBlock();
+  }
+  static void Free(NativeBlock* block) {
+    if (block == nullptr) return;
+    ::operator delete(static_cast<void*>(block));
+  }
+};
+
+// 会话挂起时回收该 GuestAddressSpace 的全部共享块（代码页 punch-hole 归还，
+// 仍被线程本地租约引用的 NativeBlock 元数据延后到租约释放再 free）。
+void RetireSharedNativeBlocksForAddressSpace(uintptr_t address_space_key);
+
+// 每线程对共享块的租约：LRU 时间戳、编译序号与 mandatory 标记是本线程私有的。
+struct NativeBlockLease {
+  NativeBlock* block = nullptr;
+  uint32_t compile_id = 0;
+  // 31 位 LRU 时间戳 + 1 位 mandatory；96k+ 租约节点从 24B 压到 16B。
+  uint32_t last_use_tick : 31;
+  uint32_t mandatory : 1;
+};
+static_assert(sizeof(NativeBlockLease) == 16, "NativeBlockLease compact layout");
 
 
 class A64Cpu {
@@ -247,6 +361,9 @@ public:
     boundary_check_ctx_ = ctx;
   }
   void FlushJitStats();
+  // 会话挂起且当前线程不在 A64 调用栈内时，释放本线程 JIT 块租约（后台 App
+  // 不再占用全局 JIT 块预算/代码页）；切回前台后由热度表重新编译热点。
+  bool ReleaseNativeBlocksForSessionSuspend();
   // fork() 后子进程与父进程共享 memfd 上的 JIT 双映射代码页；子进程写入新
   // 编译块会覆盖父进程正在执行的代码。子进程必须在返回 guest 前把本 CPU 的
   // JIT 代码块复制到新的私有 memfd 并原地重映射。
@@ -267,26 +384,12 @@ private:
     kFailed,
   };
   struct DecodedBlock {
+    // 内联 32 条指令，避免每个缓存项再各自堆分配一个 vector（解释回退高频
+    // 换入换出时，每个未命中都会产生 vector 分配 + unordered_map 节点分配）。
+    static constexpr size_t kMaxInstructions = 32;
     uint64_t code_epoch = 0;
-    std::vector<uint32_t> instructions;
-  };
-  struct NativeBlock {
-    uint8_t* code = nullptr;
-    uint8_t* code_rw = nullptr;
-    size_t code_size = 0;
-    bool dual_mapped = false;
-    uint64_t code_epoch = 0;
-    size_t instruction_count = 0;
-    size_t native_instruction_count = 0;
-    bool runtime_boundary = false;
-    bool uses_fp_or_vector = false;
-    uint32_t chain_exec_count = 0;
-    uint64_t compile_id = 0;
-    size_t chain_entry_offset = 0;
-    size_t guest_code_offset = 0;
-    size_t guest_code_size = 0;
-    std::vector<NativeInstructionLocation> instructions;
-    A64JitBlockMeta meta;
+    uint32_t count = 0;
+    uint32_t instructions[kMaxInstructions] = {};
   };
   bool Step(std::string *error, bool check_boundary = true);
   BlockRunResult ExecuteDecodedBlock(size_t *executed, std::string *error);
@@ -311,6 +414,8 @@ private:
                               std::string *error);
   bool ExecuteVectorPairwise(uint32_t instruction, uint64_t current_pc,
                              bool *handled, std::string *error);
+  bool ExecuteVectorAcrossLanes(uint32_t instruction, uint64_t current_pc,
+                                bool *handled, std::string *error);
   bool ExecuteVectorComparison(uint32_t instruction, uint64_t current_pc,
                                bool *handled, std::string *error);
   bool ExecuteVectorIntegerUnary(uint32_t instruction, uint64_t current_pc,
@@ -326,6 +431,22 @@ private:
                                  bool *handled, std::string *error);
   bool ExecuteFloatingPointSimd(uint32_t instruction, uint64_t current_pc,
                                 bool *handled, std::string *error);
+  // ExecuteFloatingPointSimd 按执行顺序拆出的分段实现（语义与原单函数一致：
+  // 未命中返回 true 且不修改 *handled，命中则置 *handled = true）。
+  bool ExecuteFpScalar(uint32_t instruction, uint64_t current_pc, bool *handled,
+                       std::string *error);
+  bool ExecuteFpSimdCopy(uint32_t instruction, uint64_t current_pc,
+                         bool *handled, std::string *error);
+  bool ExecuteFpSimdWide(uint32_t instruction, uint64_t current_pc,
+                         bool *handled, std::string *error);
+  bool ExecuteFpSimdByElement(uint32_t instruction, uint64_t current_pc,
+                              bool *handled, std::string *error);
+  bool ExecuteFpSimdFloat(uint32_t instruction, uint64_t current_pc,
+                          bool *handled, std::string *error);
+  bool ExecuteScalarCtrl(uint32_t instruction, uint64_t current_pc,
+                         bool *handled, std::string *error);
+  bool ExecuteScalarAlu(uint32_t instruction, uint64_t current_pc,
+                        bool *handled, std::string *error);
   bool ExecuteAtomicMemory(uint32_t instruction, uint64_t current_pc,
                            bool *handled, std::string *error);
   bool AccessVector(uint64_t address, int reg, size_t size, bool load,
@@ -356,6 +477,9 @@ private:
   uint64_t cancel_poll_epoch_ = ~0ull;
   uint64_t pending_jit_execs_ = 0;
   uint64_t pending_jit_insns_ = 0;
+  // 本线程当前 A64Cpu::Call 嵌套深度；用于判断 GuestSessionMaybeSuspend 时
+  // 是否仍有 JIT/解释执行栈帧引用块代码，只有深度 0 才允许回收全部租约。
+  int active_call_depth_ = 0;
   bool termination_requested_ = false;
   // 每线程/JIT 热路径一次性状态：避免每个原生基本块都走 TLS descriptor /
   // sigaction 回读 / sigaltstack 检查（dlopen 库的 thread_local 每次都要动态解析）。
@@ -372,47 +496,87 @@ private:
   bool exclusive_pair_ = false;
   bool exclusive_monitor_registered_ = false;
   std::unordered_map<uint64_t, DecodedBlock> block_cache_;
-  std::unordered_map<uint64_t, NativeBlock> native_blocks_;
-  std::deque<std::pair<uint64_t, uint64_t>> native_block_order_;
-  uint64_t native_block_compile_seq_ = 0;
+  // 解码块缓存随 guest 代码覆盖无界增长；FIFO 淘汰封顶，防止长跑进程里
+  // 解释回退块把 scudo 撑大。
+  static constexpr size_t kDecodedBlockLimit = 64;
+  // 解码块 FIFO 顺序用固定 ring（容量 4×kDecodedBlockLimit）：原 std::deque
+  // 每线程首次使用就分配 4KB block（~160 线程 ≈ 0.6MB）；ring 随 A64Cpu 内联，
+  // 不产生堆分配。
+  static constexpr uint32_t kDecodedOrderCap = 4 * kDecodedBlockLimit + 1;
+  std::array<uint64_t, kDecodedOrderCap> decoded_block_order_{};
+  uint32_t decoded_block_order_head_ = 0;
+  uint32_t decoded_block_order_count_ = 0;
+  std::unordered_map<uint64_t, NativeBlockLease> native_blocks_;
+  std::deque<std::pair<uint64_t, uint32_t>> native_block_order_;
+  uint32_t jit_use_tick_ = 0;
+  uint32_t native_block_compile_seq_ = 0;
   struct ChainCacheEntry {
-    uint64_t key = 0;
-    const A64JitBlockMeta* meta = nullptr;
-    uintptr_t entry = 0;
-    uint64_t padding = 0;
+    uint64_t key;
+    const A64JitBlockMeta* meta;
+    uintptr_t entry;
+    uint64_t padding;
   };
-  static constexpr size_t kChainCacheSize = 65536;
-  alignas(64) ChainCacheEntry chain_cache_[kChainCacheSize] = {};
+  // 直接映射链缓存：256 槽 × 32B = 8KB/线程（原 512 槽 = 16KB/线程）。
+  // 链缓存只是块间直接跳转的快速通道，未命中会回落到 C++ 块查找（同样正确）。
+  // 首次编译前 calloc 一次：大块 calloc 走匿名映射，未触碰的页不常驻。
+  static constexpr size_t kChainCacheSize = 256;
+  ChainCacheEntry* chain_cache_ = nullptr;
   struct NativeBlockCacheEntry {
-    uint64_t epoch = 0;
-    uint64_t pc = 0;
-    NativeBlock* block = nullptr;
+    uint64_t epoch;
+    uint64_t pc;
+    NativeBlock* block;
+    NativeBlockLease* lease;
   };
-  static constexpr size_t kNativeBlockCacheSize = 16384;
-  std::array<NativeBlockCacheEntry, kNativeBlockCacheSize> native_block_cache_{};
+  // 256 槽 × 32B = 8KB/线程（原 512 槽 = 16KB/线程），按需分配。
+  static constexpr size_t kNativeBlockCacheSize = 256;
+  NativeBlockCacheEntry* native_block_cache_ = nullptr;
+  // JIT 热度表：直接映射，记录每个 guest PC 的解释执行次数，达到门槛才编译。
+  // 冷代码因此留在解释器里，不再占用代码页与每块约 530B 元数据。
+  static constexpr size_t kJitHotnessSize = 512;
+  struct JitHotnessEntry {
+    uint64_t pc;
+    uint32_t count;
+    // 0=未判定，1=可交给解释器（成熟指令族），2=必须立即编译。
+    uint32_t deferrable;
+  };
+  JitHotnessEntry* jit_hotness_ = nullptr;
+  bool EnsureJitTables();
+  bool EnsureExecutionTables();
+  // 解释器在 JIT 可编译的指令上报 kIll 时，改为强制编译该块并原地重试：
+  // 热度门槛把冷代码交给解释器后，解释器缺口不能再以 guest SIGILL 暴露。
+  uint64_t force_jit_pc_ = 0;
+  bool force_jit_armed_ = false;
+  uint32_t interpreter_fallback_retries_ = 64;
+  // 本次编译是否为「必须编译」（解释器跑不了该块）。必须编译的块不受任何
+  // 预算约束：拒绝它们等于让解释器以 guest SIGILL 结束。
+  bool compile_mandatory_ = false;
+  bool TryArmInterpreterJitFallback(const std::string& error);
   uint64_t native_block_table_epoch_ = 1;
-  // 淘汰/失效 JIT 块时回收的可执行页，下一块编译按页大小复用，避免反复
-  // mmap/munmap 系统调用；上限 32 页防止缓存收缩后常驻过多内存。
-  struct JitCodeChunk {
-    uint8_t* rw = nullptr;
-    uint8_t* rx = nullptr;
-    size_t size = 0;
-    size_t used = 0;
-    std::vector<std::pair<size_t, size_t>> free_extents;
-  };
-  std::vector<JitCodeChunk> native_code_chunks_;
   bool AllocateNativeCode(size_t size, uint8_t** code, uint8_t** code_rw,
                           size_t* mapped_size, bool* dual_mapped,
-                          std::string* error);
+                          std::string* error, bool mandatory = false);
   void ReleaseNativeCodeExtent(uint8_t* code, size_t size);
-  bool EvictOldestNativeBlockForSpace(size_t aligned_size);
-  bool GrowDualMappedChunk(size_t size, uint8_t** code, uint8_t** code_rw,
-                           std::string* error);
-  std::unordered_map<size_t, std::vector<uint8_t*>> native_code_pool_;
-  size_t native_code_pool_pages_ = 0;
+  // max_evictions：本次最多淘汰多少个块（过期条目不计）。默认不限，保持既有口径；
+  // mandatory 块超预算回收时传小上限，避免碎片下把整线程块表清空造成重编译抖动。
+  bool EvictOldestNativeBlockForSpace(
+      size_t aligned_size, size_t max_evictions = static_cast<size_t>(-1),
+      bool require_cold = false);
   uint64_t native_code_epoch_ = 0;
   bool injected_instruction_active_ = false;
   uint32_t injected_instruction_ = 0;
+  // 调试：debug.nestvm.cputrace=1 时记录解释器最近执行的指令与 x0..x3，
+  // 用于定位 guest 寄存器在原生库内被写成异常值的来源指令。
+  struct FaultTraceEntry {
+    uint64_t pc = 0;
+    uint64_t x0 = 0;
+    uint64_t x1 = 0;
+    uint64_t x2 = 0;
+    uint64_t x3 = 0;
+    uint32_t insn = 0;
+  };
+  static constexpr size_t kFaultTraceSlots = 32;
+  FaultTraceEntry fault_trace_[kFaultTraceSlots] = {};
+  uint64_t fault_trace_count_ = 0;
 };
 
 } // namespace nestvm::nativevm

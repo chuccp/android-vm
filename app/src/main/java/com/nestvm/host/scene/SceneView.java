@@ -259,8 +259,20 @@ public final class SceneView extends FrameLayout implements PressFeedbackHost {
         ScenePatch decodedPatch = null;
         if (kind == SceneCodec.KIND_FULL) {
             decodedFrame = SceneCodec.decodeFrame(data, offset, length);
+            if (decodedFrame != null) {
+                for (com.nestvm.host.scene.model.SceneResource resource
+                        : decodedFrame.resources.values()) {
+                    com.nestvm.host.scene.codec.SceneResourcePayloads.resolve(resource);
+                }
+            }
         } else if (kind == SceneCodec.KIND_PATCH) {
             decodedPatch = SceneCodec.decodePatch(data, offset, length);
+            if (decodedPatch != null) {
+                for (com.nestvm.host.scene.model.SceneResource resource
+                        : decodedPatch.resources) {
+                    com.nestvm.host.scene.codec.SceneResourcePayloads.resolve(resource);
+                }
+            }
         } else {
             diagnostics.recordProtocolError("unknown scene kind " + kind);
             return false;

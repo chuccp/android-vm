@@ -7,9 +7,33 @@
 #endif
 
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+#include <cstring>
+
 extern "C" void nestvm_mark_fork_child_logging_suppressed();
 
+namespace {
+// 内存优先：VM 进程本身就是宿主进程，guest fork() 若真 fork 会把整套 guest 堆、
+// JIT 代码与 VM 结构带进子进程（实测 +1.3GB RSS / ~600MB PSS），且多线程 fork
+// 只保留一个线程、继承的锁状态可能死锁。默认不 fork，返回 EAGAIN 让 guest 走
+// 非 fork 分支；确需真 fork 的场景用 debug.nestvm.fork=1 打开。
+bool RealForkEnabled() {
+#if defined(__ANDROID__)
+  char buf[PROP_VALUE_MAX] = {};
+  return __system_property_get("debug.nestvm.fork", buf) > 0 &&
+         std::strcmp(buf, "1") == 0;
+#else
+  return true;
+#endif
+}
+}  // namespace
+
 namespace nestvm::nativevm {
+extern void NestVmDumpStepRingForDiag();
+extern void NestVmDumpStepRingCodeForDiag(GuestAddressSpace* space);
+extern void NestVmDumpStepInsnForDiag();
 
 bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     bool *handled) {
@@ -885,6 +909,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
         child_pid_allocator_ != nullptr
             ? child_pid_allocator_(child_pid_allocator_ctx_)
             : ++next_fork_pid_;
+    if (!RealForkEnabled()) {
+      return finish(set_syscall_error(EAGAIN));
+    }
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
@@ -923,6 +950,9 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
         child_pid_allocator_ != nullptr
             ? child_pid_allocator_(child_pid_allocator_ctx_)
             : ++next_fork_pid_;
+    if (!RealForkEnabled()) {
+      return finish(set_syscall_error(EAGAIN));
+    }
     errno = 0;
     const pid_t pid = ::fork();
     if (pid == 0) {
@@ -1426,6 +1456,27 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       if (!module.empty()) detail += " " + module;
     }
     EmitGuestLog(7, "GuestAbort", detail);
+    {
+      const A64ThreadContext& ctx = cpu.context();
+      std::string regs;
+      for (int i = 0; i < 31; ++i) {
+        regs += " x" + std::to_string(i) + "=0x" + hex(cpu.ReadX(i));
+      }
+      regs += " sp=0x" + hex(ctx.sp) + " nzcv=0x" + hex(ctx.nzcv);
+      EmitGuestLog(7, "GuestAbortRegs", regs);
+      for (int k = -8; k < 8; ++k) {
+        uint64_t word = 0;
+        const uint64_t addr = x29 + static_cast<uint64_t>(k * 8);
+        if (address_space_.ReadU64(addr, &word)) {
+          std::string m = "[" + std::string(k < 0 ? "x29" : "x29+") +
+                          std::to_string(k * 8) + "]=0x" + hex(word);
+          const std::string module = owner.FindModulePathAt(word);
+          if (!module.empty()) m += " " + module;
+          EmitGuestLog(7, "GuestAbortFrame", m);
+        }
+      }
+      NestVmDumpStepInsnForDiag();
+    }
     return finish(raise_guest_abort());
   }
 

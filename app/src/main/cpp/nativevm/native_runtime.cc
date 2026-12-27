@@ -1185,6 +1185,8 @@ void NativeRuntime::SetProcessIdentity(
 }
 
 NativeRuntime::~NativeRuntime() {
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "native_runtime_dtor_enter host_tid=%d", (int)::gettid());
   // Workers capture signal/syscall seams owned by this runtime. Join them while
   // every dependency is still alive; reverse member destruction would otherwise
   // tear down those seams before the worker carriers stop.
@@ -1194,6 +1196,8 @@ NativeRuntime::~NativeRuntime() {
   // shutdown.
   if (threads_ != nullptr) threads_->StopAll();
   threads_.reset();
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                      "native_runtime_dtor_exit host_tid=%d", (int)::gettid());
 }
 
 bool NativeRuntime::RebuildGuestEnvironment(std::string *error) {
@@ -1651,8 +1655,10 @@ void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
   ExternalNameEntry& entry = external_names_[token];
   entry.name = name;
   const uint64_t offset = token - kExternalThunkBase;
-  if (offset < external_fast_.size()) {
-    external_fast_[offset] = &entry;
+  if (offset < kExternalFastLow) {
+    external_fast_low_[offset] = &entry;
+  } else if (offset >= 0x10000 && offset - 0x10000 < kExternalFastHigh) {
+    external_fast_high_[offset - 0x10000] = &entry;
   }
 }
 
@@ -1720,7 +1726,12 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
   };
   ExternalNameEntry* entry = nullptr;
   const uint64_t token_offset = token - kExternalThunkBase;
-  if (token_offset < external_fast_.size()) entry = external_fast_[token_offset];
+  if (token_offset < kExternalFastLow) {
+    entry = external_fast_low_[token_offset];
+  } else if (token_offset >= 0x10000 &&
+             token_offset - 0x10000 < kExternalFastHigh) {
+    entry = external_fast_high_[token_offset - 0x10000];
+  }
   if (entry == nullptr) {
     auto it = external_names_.find(token);
     if (it == external_names_.end()) {
@@ -2222,9 +2233,9 @@ bool NativeRuntime::FindExport(const std::string &name,
                                GuestSymbol *symbol) const {
   std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
   auto it = exports_.find(name);
-  if (it == exports_.end() || symbol == nullptr)
+  if (it == exports_.end() || it->second == nullptr || symbol == nullptr)
     return false;
-  *symbol = it->second;
+  *symbol = *it->second;
   return true;
 }
 

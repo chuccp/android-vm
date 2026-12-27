@@ -33,6 +33,7 @@
 #include "core/builtins_api/common.h"
 #include "core/builtins_api/unsafe.h"
 #include "core/class_linker.h"
+#include "core/event_loop.h"
 #include "core/exception.h"
 #include "framework/intrinsics/framework_api/misc.h"
 #include "framework/intrinsics/framework_api/os.h"
@@ -120,7 +121,11 @@ bool TakeGuestLayoutRequestedView(VMState &state, VObject *v) {
 }
 
 void RequestGuestLayout(VMState &state) {
-  state.guest.view.layout_requested = true;
+  state.guest.view.layout_requested.store(true, std::memory_order_release);
+  // 置脏可来自任意 guest 线程（网络回调、GL/解码线程、Handler 之外的直接
+  // requestLayout）。唤醒会话事件循环，让帧循环立刻回到 tick 出帧，而不是等到
+  // 下一条消息或 1s 空闲探测。UI 线程自身在 tick 内调用时不写 eventfd。
+  GuestEventLoopWakeForState(&state);
   static std::atomic<uint64_t> diag_req_count{0};
   const uint64_t seq = diag_req_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(__ANDROID__)
@@ -162,25 +167,25 @@ void RequestGuestLayout(VMState &state) {
 }
 
 bool TakeGuestLayoutRequest(VMState &state) {
-  const bool requested = state.guest.view.layout_requested;
-  state.guest.view.layout_requested = false;
-  return requested;
+  return state.guest.view.layout_requested.exchange(false, std::memory_order_acq_rel);
 }
 
 bool GuestLayoutRequestPending(VMState &state) {
-  return state.guest.view.layout_requested;
+  return state.guest.view.layout_requested.load(std::memory_order_acquire);
 }
 
-void RequestGuestDraw(VMState &state) { state.guest.view.draw_requested = true; }
+void RequestGuestDraw(VMState &state) {
+  state.guest.view.draw_requested.store(true, std::memory_order_release);
+  // 同 RequestGuestLayout：后台线程 invalidate 必须立刻唤醒帧循环。
+  GuestEventLoopWakeForState(&state);
+}
 
 bool TakeGuestDrawRequest(VMState &state) {
-  const bool requested = state.guest.view.draw_requested;
-  state.guest.view.draw_requested = false;
-  return requested;
+  return state.guest.view.draw_requested.exchange(false, std::memory_order_acq_rel);
 }
 
 bool GuestDrawRequestPending(VMState &state) {
-  return state.guest.view.draw_requested;
+  return state.guest.view.draw_requested.load(std::memory_order_acquire);
 }
 
 void SetGuestWindowFocused(VMState &state, bool focused) {
@@ -1127,7 +1132,7 @@ Value ViewSetSelected(VMState &state, VObject *self, const Value *args,
   if (n >= 1) {
     state.guest.view.view_selected[self] = args[0].i != 0 ? 1 : 0;
     RefreshViewDrawableState(state, self);
-    state.guest.view.layout_requested = true;
+    RequestGuestLayout(state);
   }
   return Value{};
 }
@@ -1150,7 +1155,7 @@ Value ViewSetActivated(VMState &state, VObject *self, const Value *args,
   if (n >= 1) {
     state.guest.view.view_activated[self] = args[0].i != 0 ? 1 : 0;
     RefreshViewDrawableState(state, self);
-    state.guest.view.layout_requested = true;
+    RequestGuestLayout(state);
   }
   return Value{};
 }
@@ -1682,7 +1687,8 @@ Value ViewRequestLayout(VMState &state, VObject *self, const Value *args,
   *ok = true;
   // AOSP：标记树脏 -> 下一帧 traversal（异步 UI 的驱动面，不能是空实现）。
   // 已挂起时若该视图链已登记则跳过重复集合写入。
-  if (!state.guest.view.layout_requested || !IsLayoutRequestedView(state, self)) {
+  if (!state.guest.view.layout_requested.load(std::memory_order_acquire) ||
+      !IsLayoutRequestedView(state, self)) {
     MarkLayoutRequestedChain(state, self);
   }
   RequestGuestLayout(state);

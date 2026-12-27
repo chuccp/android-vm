@@ -923,7 +923,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
                      ObjHeader*& pending_exception) {
   // 丢 this：参数自 word 1 起（对照 DoCallCommon string_init 重写 + vregC 修正）
   std::u16string chars;
-  const std::vector<std::string>& pt = resolved->param_types;
+  const ParamTypes& pt = resolved->param_types;
   if (pt.empty()) {
     // <init>() -> 空串
   } else if (pt.size() == 1 && pt[0] == "Ljava/lang/String;") {
@@ -1279,8 +1279,8 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
              it != fstack.rend() && off + 64 < (int)sizeof(buf); ++it) {
           Frame* f = *it;
           if (f == nullptr || f->method == nullptr) continue;
-          const std::string& d = f->method->declaring != nullptr
-              ? f->method->declaring->descriptor : std::string("?");
+          const std::string d = f->method->declaring != nullptr
+              ? std::string(f->method->declaring->descriptor) : std::string("?");
           off += std::snprintf(buf + off, sizeof(buf) - off, " <- %s.%s@%u",
                                d.c_str(), f->method->name.c_str(), f->dex_pc);
         }
@@ -1460,7 +1460,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
                             : "?",
                         resolved->name.c_str(), resolved->param_types.size(),
                         resolved->code != nullptr ? 1 : 0,
-                        resolved->bridge_fn != nullptr ? 1 : 0);
+                        resolved->BridgeFn() != nullptr ? 1 : 0);
 #endif
     state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodSigStr(resolved));
     return false;
@@ -1998,7 +1998,7 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
                        Value* result) {
   const dex::DexFile* dex = frame.method->dex_file;
   const dex::MethodId& mid = dex->GetMethodId(cs.idx);
-  const std::string& name = dex->GetString(mid.name_idx);
+  const std::string_view name = dex->GetString(mid.name_idx);
   const std::string_view decl = dex->GetTypeDescriptor(mid.class_idx);
 
   // 调用点 proto：坐标形 + 返回（不含 handle/MemberName 所在的 receiver 槽）。
@@ -2025,7 +2025,7 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
       return false;
     }
     if (!CheckRef(state, frame, handle, WordReg(cs, 0), "VarHandle")) return false;
-    const int fast = TryVarHandleInstanceFieldFast(state, frame, cs, proto_idx, name, handle, result);
+    const int fast = TryVarHandleInstanceFieldFast(state, frame, cs, proto_idx, std::string(name), handle, result);
     if (fast != 0) return fast > 0;
     load_proto();
     std::string shape;
@@ -2324,7 +2324,7 @@ bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_
     return InvokeMethod(state, target, args.data(), args.size(), result);
   }
 
-  ThrowUnsupportedOperationException(state, "invoke-polymorphic on " + std::string(decl) + "." + name);
+  ThrowUnsupportedOperationException(state, "invoke-polymorphic on " + std::string(decl) + "." + std::string(name));
   return false;
 }
 
@@ -2396,7 +2396,7 @@ bool BuildJniStringCtor(VMState& state, VMethod* ctor, const Value* args, size_t
     ThrowNullPointerException(state, "constructor == null");
     return false;
   }
-  const std::vector<std::string>& pt = ctor->param_types;
+  const ParamTypes& pt = ctor->param_types;
   if (argc < pt.size()) {
     state.ThrowNew("Ljava/lang/IllegalArgumentException;", "String.<init> arity mismatch");
     return false;
@@ -2818,7 +2818,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
                         (k->vclass_magic == VClass::kMagic) ? "" : "?");
           return std::string(buf);
         }
-        std::string r = o->klass != nullptr ? o->klass->descriptor : std::string("?");
+        std::string r = o->klass != nullptr ? std::string(o->klass->descriptor) : std::string("?");
         if (r == "Ljava/lang/String;") r += "(" + GuestStringUtf8(o) + ")";
         return r;
       };
@@ -2940,8 +2940,8 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
 #endif
   }
   // JNI native 派发：RegisterNatives 的方法走当前 VMState 绑定的 JNI 派发器。
-  if (method->bridge_fn != nullptr) {
-    auto fn = reinterpret_cast<BridgeMethodFn>(method->bridge_fn);
+  if (method->BridgeFn() != nullptr) {
+    auto fn = reinterpret_cast<BridgeMethodFn>(method->BridgeFn());
     VObject* bridge_self = nullptr;
     const Value* bridge_args = args;
     size_t bridge_arg_count = arg_count;
@@ -2966,7 +2966,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     return true;
   }
 
-  if (method->jni_native_fn != nullptr) {
+  if (method->JniNativeFn() != nullptr) {
     NativeMethodDispatch dispatch = state.native_method_dispatch;
     if (dispatch == nullptr) {
       ThrowUnsupportedOperationException(state, "JNI native dispatcher not installed");
@@ -2975,8 +2975,8 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
   }
   // Intrinsic 派发（M2，core/intrinsic.h 约定）：native_fn 非空走 IntrinsicFn 直调。
   // self 语义：实例方法 = args[0].ref（receiver），static = nullptr；args/n 不含 self。
-  if (method->native_fn != nullptr) {
-    IntrinsicFn fn = AsIntrinsic(method->native_fn);
+  if (method->NativeFn() != nullptr) {
+    IntrinsicFn fn = AsIntrinsic(method->NativeFn());
 #if NESTVM_VIEW_DIAG
     // 取证：默认返回族（补桩 / 显式空实现）命中统计。首命中逐条记录，
     // 之后只按阈值打汇总，避免日志淹没。
@@ -3113,37 +3113,19 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     ai += 1;
     dest += 1;
   }
-  if (!method->shorty.empty()) {
-    for (size_t si = 1; si < method->shorty.size(); ++si) {
-      if (ai >= arg_count || dest >= code->registers_size + 1) break;
-      const char kind = method->shorty[si];
-      if (kind == 'J' || kind == 'D') {
-        SetL(frame, dest, args[ai].l);
-        dest += 2;
-      } else if (kind == 'L') {
-        SetRef(frame, dest, args[ai].ref);
-        dest += 1;
-      } else {
-        SetI(frame, dest, args[ai].i);
-        dest += 1;
-      }
-      ai += 1;
+  for (const auto& p : method->param_types) {
+    if (ai >= arg_count || dest >= code->registers_size + 1) break;
+    if (p == "J" || p == "D") {
+      SetL(frame, dest, args[ai].l);
+      dest += 2;
+    } else if (p[0] == 'L' || p[0] == '[') {
+      SetRef(frame, dest, args[ai].ref);
+      dest += 1;
+    } else {
+      SetI(frame, dest, args[ai].i);
+      dest += 1;
     }
-  } else {
-    for (const auto& p : method->param_types) {
-      if (ai >= arg_count || dest >= code->registers_size + 1) break;
-      if (p == "J" || p == "D") {
-        SetL(frame, dest, args[ai].l);
-        dest += 2;
-      } else if (p[0] == 'L' || p[0] == '[') {
-        SetRef(frame, dest, args[ai].ref);
-        dest += 1;
-      } else {
-        SetI(frame, dest, args[ai].i);
-        dest += 1;
-      }
-      ai += 1;
-    }
+    ai += 1;
   }
 
   if (!ExecuteFrameWithSlots(state, context, frame, frame_stack,
@@ -3155,27 +3137,27 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
 }
 
 __attribute__((always_inline)) inline VString* CachedString(const VMethod* method, uint32_t idx) {
-  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
   return dc != nullptr && idx < dc->strings.size()
-             ? DexCacheLoad(dc->strings[idx])
+             ? dc->strings.Load(idx)
              : nullptr;
 }
 __attribute__((always_inline)) inline VClass* CachedType(const VMethod* method, uint32_t idx) {
-  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
   return dc != nullptr && idx < dc->types.size()
-             ? DexCacheLoad(dc->types[idx])
+             ? dc->types.Load(idx)
              : nullptr;
 }
 __attribute__((always_inline)) inline VField* CachedField(const VMethod* method, uint32_t idx) {
-  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
   return dc != nullptr && idx < dc->fields.size()
-             ? DexCacheLoad(dc->fields[idx])
+             ? dc->fields.Load(idx)
              : nullptr;
 }
 __attribute__((always_inline)) inline VMethod* CachedMethod(const VMethod* method, uint32_t idx) {
-  DexCache* dc = method != nullptr ? method->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
   return dc != nullptr && idx < dc->methods.size()
-             ? DexCacheLoad(dc->methods[idx])
+             ? dc->methods.Load(idx)
              : nullptr;
 }
 
@@ -3201,21 +3183,6 @@ inline __attribute__((noinline)) void ThrowFieldNull(VMState& state, VField* f, 
 inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& frame, VField* f,
                                                        ObjHeader* obj, uint32_t vreg, bool is_get,
                                                        Narrow n) {
-  if (f->bridge_fn != nullptr) {
-    Value bridged{};
-    if (!is_get) bridged.l = GetP(frame, vreg);
-    bool bridge_ok = true;
-    if (!f->bridge_fn(state, reinterpret_cast<VObject*>(obj), f, is_get, &bridged, &bridge_ok)) {
-      return false;
-    }
-    if (!bridge_ok) {
-      state.ThrowNew("Ljava/lang/IllegalStateException;",
-                     std::string("host field access failed: ") + f->name);
-      return false;
-    }
-    if (is_get) SetP(frame, vreg, bridged.l);
-    return true;
-  }
   uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;
   if (is_get) {
     SetP(frame, vreg, NarrowRead(n, LoadSlotVolatile(slot_ptr)));
@@ -3248,7 +3215,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
       ThrowNullPointerException(state, "iget invalid receiver");                        \
       continue;                                                                        \
     }                                                                                  \
-    if (__builtin_expect(f->bridge_fn != nullptr || (f->access_flags & 0x40u) != 0, 0)) { \
+    if (__builtin_expect((f->access_flags & 0x40u) != 0, 0)) {                         \
       if (!ExecuteFieldSlow(state, frame, f, obj, a4, true, Narrow::NARROW)) continue; \
       break;                                                                           \
     }                                                                                  \
@@ -3278,7 +3245,7 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
       ThrowNullPointerException(state, "iput invalid receiver");                        \
       continue;                                                                        \
     }                                                                                  \
-    if (__builtin_expect(f->bridge_fn != nullptr || (f->access_flags & 0x40u) != 0, 0)) { \
+    if (__builtin_expect((f->access_flags & 0x40u) != 0, 0)) {                         \
       if (!ExecuteFieldSlow(state, frame, f, obj, a4, false, Narrow::NARROW)) continue; \
       break;                                                                           \
     }                                                                                  \
@@ -4171,30 +4138,6 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           case 5: n = Narrow::kChar; break;
           case 6: n = Narrow::kShort; break;
           default: break;
-        }
-        if (f->bridge_fn != nullptr) {
-          Value bridged{};
-          if (!is_get) bridged = slot;
-          bool bridge_ok = true;
-          if (!f->bridge_fn(
-                  state, nullptr, f, is_get, &bridged, &bridge_ok)) {
-            continue;
-          }
-          if (!bridge_ok) {
-            state.ThrowNew(
-                "Ljava/lang/IllegalStateException;",
-                "host static field access failed: " + f->name);
-            continue;
-          }
-          if (is_get) {
-            if (n == Narrow::kRef
-                && !CheckRef(
-                    state, frame, bridged.ref, aa, "host sget-object")) {
-              continue;
-            }
-            SetP(frame, aa, bridged.l);
-          }
-          break;
         }
         const bool static_volatile = (f->access_flags & 0x40u) != 0;
         if (is_get) {

@@ -120,6 +120,10 @@ class NativeManager {
 
   // Java 线程 ↔ guest native GuestThread 绑定（core lifecycle hooks 调用）。
   bool NativeRuntimeActive() const { return native_runtime_ != nullptr; }
+  // 单会话停止/取消：取消本会话所有 guest 原生线程（不影响其它会话）。
+  void RequestGuestExecutionCancel() {
+    if (native_runtime_ != nullptr) native_runtime_->RequestSessionCancel();
+  }
   bool AttachJavaThread(uint64_t peer, bool is_main, const std::string& name,
                         std::string* error) {
     if (native_runtime_ == nullptr) return true;
@@ -156,7 +160,13 @@ class NativeManager {
   // guest_runtime_。成员按声明逆序析构，故把 guest_runtime_ 声明在前。
   std::unique_ptr<GuestNativeJniRuntime> guest_runtime_;
   std::unique_ptr<nativevm::NativeRuntime> native_runtime_;
-  std::vector<std::pair<std::string, std::vector<uint8_t>>> pending_named_maps_;
+  // 延迟映射项：名字 + 已承载字节的 memfd（NativeRuntime 就绪后再投影到 guest）。
+  struct PendingNamedMap {
+    std::string name;
+    int fd = -1;
+    size_t size = 0;
+  };
+  std::vector<PendingNamedMap> pending_named_maps_;
   std::string guest_process_package_;
   std::string guest_process_data_root_;
   std::string guest_process_apk_path_;

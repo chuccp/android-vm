@@ -51,6 +51,53 @@ VObject* CtxAppInfoSnapshot() {
 }
 }  // namespace
 
+// ---- Resources 级 locale 作用域（AOSP：每 Resources 按自己的 Configuration 解析）----
+// 资源 config 打分读线程局部 locale（apk::GetThreadResLocale，见 session.h）；
+// 取不到 Resources/Configuration/locale 字段时保持外层口径（hostbridge 全局设备
+// locale），不改变既有行为。字段读取不触发 VM 分配，GC 安全。
+namespace {
+bool ExtractResLocale(VObject* resources, apk::ResLocale* out) {
+  if (resources == nullptr || resources->klass == nullptr || out == nullptr) return false;
+  VField* cf = FindInstanceField(resources->klass, "mConfiguration");
+  ObjHeader* cfg = cf != nullptr ? GetRefField(resources, cf->offset) : nullptr;
+  if (cfg == nullptr) return false;
+  VObject* cfg_obj = reinterpret_cast<VObject*>(cfg);
+  VField* lf = cfg_obj->klass != nullptr ? FindInstanceField(cfg_obj->klass, "locale") : nullptr;
+  ObjHeader* loc = lf != nullptr ? GetRefField(cfg_obj, lf->offset) : nullptr;
+  if (loc == nullptr) return false;
+  VObject* loc_obj = reinterpret_cast<VObject*>(loc);
+  auto read_str = [&](const char* name, std::string* dst) {
+    VField* f = loc_obj->klass != nullptr ? FindInstanceField(loc_obj->klass, name) : nullptr;
+    ObjHeader* s = f != nullptr ? GetRefField(loc_obj, f->offset) : nullptr;
+    if (s != nullptr) *dst = static_cast<VString*>(s)->ToModifiedUtf8();
+  };
+  read_str("language", &out->language);
+  read_str("script", &out->script);
+  read_str("country", &out->country);
+  return !out->empty();
+}
+
+class ResLocaleScope {
+ public:
+  explicit ResLocaleScope(VObject* resources) : prev_(nullptr), active_(false) {
+    if (!ExtractResLocale(resources, &locale_)) return;
+    prev_ = apk::GetThreadResLocale();
+    apk::SetThreadResLocale(&locale_);
+    active_ = true;
+  }
+  ~ResLocaleScope() {
+    if (active_) apk::SetThreadResLocale(prev_);
+  }
+  ResLocaleScope(const ResLocaleScope&) = delete;
+  ResLocaleScope& operator=(const ResLocaleScope&) = delete;
+
+ private:
+  apk::ResLocale locale_;
+  const apk::ResLocale* prev_;
+  bool active_;
+};
+}  // namespace
+
 // UTF-8 -> UTF-16（AXML 字符串面保真；非法序列 U+FFFD，同 lifecycle_driver 口径）
 namespace {
 std::u16string ResToU16(const std::string& s) {
@@ -295,6 +342,7 @@ Value ResOpenXmlParser(VMState& state, VObject* self, const Value* args, size_t 
   (void)n;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   int32_t res_id = static_cast<int32_t>(args[0].l);
   std::string apk = ResObjApkPath(self);
   const auto open_resource_file = g_resource_seam.open_resource_file;
@@ -337,6 +385,7 @@ Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, b
   (void)n;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   int32_t res_id = static_cast<int32_t>(args[0].l);
   std::string apk = ResObjApkPath(self);
   const auto lookup_string = g_resource_seam.lookup_string;
@@ -363,6 +412,7 @@ Value ResGetStringArray(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   int32_t res_id = static_cast<int32_t>(args[0].l);
   std::string apk = ResObjApkPath(self);
   const auto lookup_string_array = g_resource_seam.lookup_string_array;
@@ -403,6 +453,7 @@ Value ResGetIntArray(VMState& state, VObject* self, const Value* args, size_t n,
   (void)n;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   int32_t res_id = static_cast<int32_t>(args[0].i);
   std::string apk = ResObjApkPath(self);
   const auto lookup_int_array = g_resource_seam.lookup_int_array;
@@ -1465,7 +1516,7 @@ bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
             if (out_string != nullptr) *out_string = rs;
           }
         } else if (t == 0x03 && out_string != nullptr) {  // TYPE_STRING
-          *out_string = it.string;
+          out_string->assign(it.string.data(), it.string.size());
         }
         *out_type = t;
         *out_data = d;
@@ -2318,21 +2369,44 @@ static std::string GuestCfgLocaleField(VMState& state, VObject* cfg, const char*
   ObjHeader* str = ff != nullptr ? GetRefField(loc, ff->offset) : nullptr;
   return str != nullptr ? static_cast<VString*>(str)->ToModifiedUtf8() : "";
 }
-void SetGuestResourceLocale(const std::string& language, const std::string& country) {
+void SetGuestResourceLocale(const std::string& language, const std::string& script,
+                            const std::string& country) {
   if (language.empty()) return;
-  nestvm::hostbridge::SetHostValue("locale.language", language);
-  nestvm::hostbridge::SetHostValue("locale.country", country);
+  // 设备 locale 由宿主快照在拉起前写入（AppTaskManager -> HostServiceSnapshot.push）。
+  // AOSP 语义：Resources 的 Configuration 不改进程默认 locale（改默认走
+  // Locale.setDefault，guest Locale 已按 override 口径处理）。此前这里无条件覆写，
+  // 任意 Resources 构造/updateConfiguration 都会把设备 locale 顶掉，未绑定
+  // Resources 的查找面（layout inflate 等）与 Locale.getDefault() 跟着单个
+  // Resources 的配置漂移。改为仅在设备值缺失时补写。
+  auto set_if_absent = [](const char* key, const std::string& value) {
+    std::string existing;
+    if (nestvm::hostbridge::GetHostValue(key, &existing) && !existing.empty()) return;
+    nestvm::hostbridge::SetHostValue(key, value);
+  };
+  set_if_absent("locale.language", language);
+  set_if_absent("locale.country", country);
+  set_if_absent("locale.script", script);
   std::string tag = language;
+  if (!script.empty()) {
+    tag.push_back('-');
+    tag += script;
+  }
   if (!country.empty()) {
     tag.push_back('-');
     tag += country;
   }
-  nestvm::hostbridge::SetHostValue("locale.tag", tag);
+  set_if_absent("locale.tag", tag);
 }
 
 void NotifyGuestLocaleFromConfiguration(VMState& state, VObject* cfg) {
-  SetGuestResourceLocale(GuestCfgLocaleField(state, cfg, "language"),
-                         GuestCfgLocaleField(state, cfg, "country"));
+  const std::string language = GuestCfgLocaleField(state, cfg, "language");
+  const std::string script = GuestCfgLocaleField(state, cfg, "script");
+  const std::string country = GuestCfgLocaleField(state, cfg, "country");
+  SetGuestResourceLocale(language, script, country);
+  // 高德等应用通过 Resources.updateConfiguration / createConfigurationContext
+  // 设置自己的语言；记录非设备 locale 作为应用偏好，供仍停留在设备 locale 的
+  // Resources（启动早期构造的应用级单例）解析时使用（对齐直装中文界面）。
+  nestvm::apk::NotePreferredResLocale(language, script, country);
 }
 
 Value ResUpdateConfiguration(VMState& state, VObject* self, const Value* args, size_t n,
@@ -2439,6 +2513,7 @@ Value ResGetDimensionPx(VMState& state, VObject* self, const Value* args, size_t
   (void)state;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   const uint32_t res_id = static_cast<uint32_t>(args[0].i);
   if (res_id == 0x01050303u) {
@@ -2460,6 +2535,7 @@ Value ResGetDimension(VMState& state, VObject* self, const Value* args, size_t n
   (void)state;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   const uint32_t res_id = static_cast<uint32_t>(args[0].i);
   if (res_id == 0x01050303u) {
@@ -2485,6 +2561,7 @@ Value TryLoadColorStateListXml(VMState& state, const std::string& apk, uint32_t 
 Value ResGetColorStateList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   int32_t color = 0;
   std::string err;
@@ -2614,6 +2691,7 @@ std::u16string FormatArgs(VMState& state, const std::string& fmt, ObjHeader* arg
 Value ResGetStringArgs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 2) return r;
   const ResourceSeam* seam = GetResourceSeam();
   std::string text;
@@ -2631,6 +2709,7 @@ Value ResGetQuantityString(VMState& state, VObject* self, const Value* args, siz
   (void)state;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 2) return r;
   const ResourceSeam* seam = GetResourceSeam();
   std::string text;
@@ -2654,6 +2733,7 @@ Value ResGetInteger(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   const ResourceSeam* seam = GetResourceSeam();
   uint8_t t = 0;
@@ -2673,6 +2753,7 @@ Value ResGetBoolean(VMState& state, VObject* self, const Value* args, size_t n, 
   (void)state;
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   const ResourceSeam* seam = GetResourceSeam();
   uint8_t t = 0;
@@ -2895,6 +2976,8 @@ Value ResOpenRawResourceFd(VMState& state, VObject* self, const Value* args, siz
                            bool* ok) {
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
+
   if (n < 1) {
     state.ThrowNew("Landroid/content/res/Resources$NotFoundException;", "Resource ID #0x0");
     *ok = false;
@@ -2934,6 +3017,7 @@ Value ResOpenRawResourceFd(VMState& state, VObject* self, const Value* args, siz
 Value ResOpenRawResource(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   const ResourceSeam* seam = GetResourceSeam();
   std::string entry_path;
@@ -3032,6 +3116,7 @@ Value ResResourceTypeName(VMState& state, VObject* self, const Value* args, size
 Value ResGetValue(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 2 || args[1].ref == nullptr) return r;
   std::string apk;
   VField* pf = FindInstanceField(self->klass, "mApkPath");
@@ -4473,6 +4558,7 @@ Value TryLoadLayerDrawable(VMState& state, VObject* res_self, const std::string&
 Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   Value r{};
+  ResLocaleScope locale_scope(self);
   if (n < 1) return r;
   std::string apk;
   VField* pf = FindInstanceField(self->klass, "mApkPath");
@@ -4530,7 +4616,7 @@ Value ResGetDrawable(VMState& state, VObject* self, const Value* args, size_t n,
       // mutate() 不得复制 state（否则 drawable→resId 侧表在克隆后失效）。
       for (auto& m : vd->virtual_methods) {
         if (m.name == "mutate" && m.param_types.empty()) {
-          m.native_fn = ToIntrinsicSlot(VectorDrawableMutateSelf);
+          m.SetNativeFn(ToIntrinsicSlot(VectorDrawableMutateSelf));
         }
       }
       VObject* obj = state.linker->AllocObject(vd);

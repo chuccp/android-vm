@@ -640,16 +640,28 @@ static bool MyJniTraceOn() {
 // do_virtual=false：CallNonvirtual 语义（methodID 本体直调，跳过覆盖实现）。
 // native_fn 已登记：走 native trampoline（SetEntryPointFromJni 等价桩）。
 
-static constexpr size_t kSecCallRingCap = 512;
+static constexpr size_t kSecCallRingCap = 128;
 static thread_local std::string* g_jni_call_ring = nullptr;
 static thread_local size_t g_jni_call_ring_i = 0;
 static void EnsureJniCallRing() {
   if (!g_jni_call_ring) g_jni_call_ring = new std::string[kSecCallRingCap];
 }
+// 单槽追加上限：tail 追加条件（含 toString/get/intValue 等高频方法名）与记录写入
+// 条件（VerboseDiagnostics）不同——记录未写入时 g_jni_call_ring_i 不前进，tail
+// 会无限追加到同一个陈旧槽，实测单槽可涨到 1.5MB+（26 个槽合计约 40MB 常驻）。
+// 按槽封顶后环总体积恒为 kSecCallRingCap * 上限，诊断形状（记录 + 返回值）不变。
+constexpr size_t kSecCallRingSlotMax = 512;
+static void AppendJniCallTail(const std::string& tail) {
+  if (g_jni_call_ring == nullptr || tail.empty()) return;
+  std::string& slot =
+      g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap];
+  if (slot.size() >= kSecCallRingSlotMax) return;
+  slot.append(tail, 0, kSecCallRingSlotMax - slot.size());
+}
 static bool SecTraceRingActive() {
   return (NativeCurrentGuestMethodFlags() & kNativeCurrentDoCommand) != 0;
 }
-static constexpr size_t kSecOpRingCap = 1024;
+static constexpr size_t kSecOpRingCap = 128;
 static thread_local std::string* g_jni_op_ring = nullptr;
 static thread_local size_t g_jni_op_ring_i = 0;
 static bool SecTraceRingActiveForOps() {
@@ -820,7 +832,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
       }
       target = impl;
     }
-    if (target->jni_native_fn != nullptr) {
+    if (target->JniNativeFn() != nullptr) {
       return InvokeNativeTrampoline(e, target, recv, args, argc, result);
     }
     if ((target->access_flags & 0x100u) != 0 && !target->HasCode()) {
@@ -885,8 +897,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
         tail += "val=" + std::to_string(result->l);
       }
       EnsureJniCallRing();
-      EnsureJniCallRing();
-    g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
+      AppendJniCallTail(tail);
     }
     if (log_jackson) {
       __android_log_print(ANDROID_LOG_INFO, "NestVmJackson", "ret %s ok=%d res=%p cls=%s pending=%s msg=%s",
@@ -897,7 +908,7 @@ bool InvokeJni(JNIEnvExt* e, VMethod* target, jobject receiver, const Value* arg
     }
     return ok;
   }
-  if (target->jni_native_fn != nullptr) {
+  if (target->JniNativeFn() != nullptr) {
     return InvokeNativeTrampoline(e, target, nullptr, args, argc, result);
   }
   if ((target->access_flags & 0x100u) != 0 && !target->HasCode()) {
@@ -1354,7 +1365,7 @@ jobject NewObjectCommon(JNIEnvExt* e, jclass clazz, jmethodID methodID,
   if (!EnsureInitialized(e, k)) return nullptr;
   VMethod* ctor = DecodeMethodId(methodID);
   {
-    std::string nd = "NewObject " + k->descriptor + " ctor=" + (ctor ? ctor->name : std::string("?")) + " argc=" + std::to_string(vargs.size());
+    std::string nd = "NewObject " + k->descriptor + " ctor=" + (ctor ? std::string(ctor->name) : std::string("?")) + " argc=" + std::to_string(vargs.size());
     for (size_t ai = 0; ai < vargs.size() && ai < 4; ++ai) {
       const bool ref_arg = ctor != nullptr && ai < ctor->param_types.size() &&
                            !ctor->param_types[ai].empty() &&
@@ -1459,7 +1470,7 @@ jobject NewObjectCommon(JNIEnvExt* e, jclass clazz, jmethodID methodID,
     args.push_back(rv);
     args.insert(args.end(), vargs.begin(), vargs.end());
     Value dummy{};
-    if (ctor->jni_native_fn != nullptr) {
+    if (ctor->JniNativeFn() != nullptr) {
       if (!InvokeNativeTrampoline(e, ctor, obj, vargs.data(), vargs.size(), &dummy)) return nullptr;
     } else if (!nestvm::runtime::InvokeMethod(*e->vmstate, ctor, args.data(), args.size(), &dummy)) {
       RecordJniOp("NewObject ctor THREW " + std::string(e->vmstate->pending_exception && e->vmstate->pending_exception->klass ? e->vmstate->pending_exception->klass->descriptor : "?"));
@@ -1521,7 +1532,7 @@ jclass JniGetObjectClass(JNIEnv* env, jobject obj) {
     nestvm::runtime::ThrowNullPointerException(*e->vmstate, "GetObjectClass null");
     return nullptr;
   }
-  RecordJniOp("GetObjectClass " + (o->klass ? o->klass->descriptor : std::string("?")));
+  RecordJniOp("GetObjectClass " + (o->klass ? std::string(o->klass->descriptor) : std::string("?")));
   return FromHandle<jclass>(e->Locals().Add(reinterpret_cast<ObjHeader*>(o->klass)));
 }
 
@@ -1634,7 +1645,7 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const Value* args,
       tail += "val=" + std::to_string(result->l);
     }
     EnsureJniCallRing();
-    g_jni_call_ring[(g_jni_call_ring_i + kSecCallRingCap - 1) % kSecCallRingCap] += tail;
+    AppendJniCallTail(tail);
   }
 #if NESTVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
@@ -1889,7 +1900,7 @@ jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
                         f->name.c_str(), (void*)value,
                         value && value->klass ? value->klass->descriptor.c_str() : "null");
   }
-  RecordJniOp("GetObjectField " + (f ? f->name : std::string("?")) + " -> " + (value && value->klass ? value->klass->descriptor : "null"));
+  RecordJniOp("GetObjectField " + (f ? std::string(f->name) : std::string("?")) + " -> " + (value && value->klass ? std::string(value->klass->descriptor) : std::string("null")));
 #if NESTVM_CALL_DIAGNOSTICS
   NESTVM_JNI_DIAG("GetObjectField",
                  DiagObjDesc(e, obj) + " " +
@@ -1951,7 +1962,7 @@ jboolean JniGetBooleanField(JNIEnv* env, jobject obj, jfieldID fid) {
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
   jboolean r = slot == nullptr ? JNI_FALSE : ((LoadSlot(slot) & 0xffu) != 0 ? JNI_TRUE : JNI_FALSE);
-  RecordJniOp("GetBooleanField " + (f ? f->name : std::string("?")) + " -> " + (r ? "true" : "false"));
+  RecordJniOp("GetBooleanField " + (f ? std::string(f->name) : std::string("?")) + " -> " + (r ? "true" : "false"));
   return r;
 }
 void JniSetBooleanField(JNIEnv* env, jobject obj, jfieldID fid, jboolean v) {
@@ -2003,7 +2014,7 @@ jint JniGetIntField(JNIEnv* env, jobject obj, jfieldID fid) {
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
   jint r = slot == nullptr ? 0 : static_cast<jint>(LoadSlot(slot));
-  RecordJniOp("GetIntField " + (f ? f->name : std::string("?")) + " -> " + std::to_string(r));
+  RecordJniOp("GetIntField " + (f ? std::string(f->name) : std::string("?")) + " -> " + std::to_string(r));
   return r;
 }
 void JniSetIntField(JNIEnv* env, jobject obj, jfieldID fid, jint v) {
@@ -2017,7 +2028,7 @@ jlong JniGetLongField(JNIEnv* env, jobject obj, jfieldID fid) {
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
   jlong r = slot == nullptr ? 0 : static_cast<jlong>(LoadSlot(slot));
-  RecordJniOp("GetLongField " + (f ? f->name : std::string("?")) + " -> " + std::to_string(r));
+  RecordJniOp("GetLongField " + (f ? std::string(f->name) : std::string("?")) + " -> " + std::to_string(r));
   return r;
 }
 void JniSetLongField(JNIEnv* env, jobject obj, jfieldID fid, jlong v) {

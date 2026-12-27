@@ -3,12 +3,108 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+#endif
+
 #include <algorithm>
 #include <cstring>
+#include <cerrno>
+#include <atomic>
 #include <limits>
 
+#include <atomic>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#endif
+namespace nestvm::nativevm {
+extern thread_local uint64_t g_nestvm_watch_pc;
+extern std::atomic<uint64_t> g_nestvm_stack_watch_lo;
+extern std::atomic<uint64_t> g_nestvm_stack_watch_hi;
+extern std::atomic<uint32_t> g_nestvm_stack_watch_logs;
+}
+using nestvm::nativevm::g_nestvm_watch_pc;
+using nestvm::nativevm::g_nestvm_stack_watch_lo;
+using nestvm::nativevm::g_nestvm_stack_watch_hi;
+using nestvm::nativevm::g_nestvm_stack_watch_logs;
+namespace {
+inline void NestVmStackWatchCheck(uintptr_t address, const void* data, size_t size) {
+#if defined(__ANDROID__)
+  const uint64_t lo = g_nestvm_stack_watch_lo.load(std::memory_order_relaxed);
+  if (lo == 0) return;
+  const uint64_t hi = g_nestvm_stack_watch_hi.load(std::memory_order_relaxed);
+  const uint64_t a = static_cast<uint64_t>(address);
+  if (a + size <= lo || a >= hi) return;
+  if (size > 16) return;
+  bool bits_only = true;
+  for (size_t i = 0; i < size; ++i) {
+    if (static_cast<const uint8_t*>(data)[i] > 1) { bits_only = false; break; }
+  }
+  if (!bits_only) return;
+  if (g_nestvm_stack_watch_logs.fetch_add(1, std::memory_order_relaxed) >= 500) return;
+  uint64_t v = 0;
+  std::memcpy(&v, data, size < 8 ? size : 8);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmStkW",
+                      "pc=0x%llx tid=%d addr=0x%llx val=0x%llx size=%zu",
+                      (unsigned long long)g_nestvm_watch_pc,
+                      (int)syscall(SYS_gettid), (unsigned long long)a,
+                      (unsigned long long)v, size);
+#endif
+}
+}  // namespace
 namespace nestvm::nativevm {
 namespace {
+
+// 诊断：给匿名映射打内核 VMA 名（内核 5.17+ PR_SET_VMA_ANON_NAME），smaps 里会显示
+// 为 [anon:名字]。否则 guest 预留/堆区在 smaps 里全是无名 [anon]，无法归因。失败无
+// 副作用。debug.nestvm.vmaname=1 开启。
+void NameAnonVma(void* base, size_t size, const char* name) {
+#if defined(__linux__)
+  static const bool enabled = []() {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.vmaname", prop) > 0 && prop[0] == '1';
+#else
+    return false;
+#endif
+  }();
+  // prctl(PR_SET_VMA_ANON_NAME) 要拿进程级 mmap 写锁。实测放在每条 guest mmap 的
+  // 热路径上会把 176 个线程的缺页全部串行化：compiles 从约 8 万/秒掉到约 300/秒，
+  // VMA 数从约 7000 涨到 9083（命名后相邻匿名 VMA 不再合并）。只给 >=1MB 的映射
+  // 命名，调用次数从「每条 mmap」降到几百次量级。
+  constexpr size_t kNameMinBytes = size_t{1} << 20;
+  if (!enabled || base == nullptr || size < kNameMinBytes || name == nullptr ||
+      name[0] == '\0') {
+    return;
+  }
+  const int rc = ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+          reinterpret_cast<unsigned long>(base), static_cast<unsigned long>(size),
+          reinterpret_cast<unsigned long>(name));
+  if (rc != 0) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 6) {
+      __android_log_print(ANDROID_LOG_WARN, "NestVmVmaName",
+                          "prctl name=%s size=%zu failed errno=%d", name, size, errno);
+    }
+  }
+#else
+  (void)base;
+  (void)size;
+  (void)name;
+#endif
+}
 
 bool AddOverflows(uintptr_t address, size_t size) {
   return size > std::numeric_limits<uintptr_t>::max() - address;
@@ -146,7 +242,23 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
     return nullptr;
   }
 #if defined(MADV_HUGEPAGE)
-  if (reservation >= (2u << 20)) {
+  // 设备 THP 实测 enabled=[madvise]、defrag=[madvise]：被 MADV_HUGEPAGE 标记的区域
+  // 缺页时内核会直接做内存规整去凑 2MB 大页。实测 A/B（同 APK、同口径、各约 190s）：
+  //   GC 停顿 488,783/356,948us -> 33,954/25,915us（约 14x 更快）
+  //   帧间隔均值 85.6ms -> 70.7ms、over25ms 540 -> 395、presented 53 -> 61
+  //   每 JIT 块常驻 3.72KB -> 3.56KB（内存无回归，nohuge 臂同期多跑 2.7x 编译）
+  // 代价：最差单次帧间隔 6.6s -> 9.6s。默认关闭大页，与 memory/heap.cc 堆区口径一致；
+  // debug.nestvm.nohuge=0 可退回旧口径。
+  static const bool huge_ok = []() {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.nohuge", prop) > 0) {
+      return prop[0] == '0';
+    }
+#endif
+    return false;
+  }();
+  if (huge_ok && reservation >= (2u << 20)) {
     ::madvise(raw, reservation, MADV_HUGEPAGE);
   }
 #endif
@@ -162,6 +274,7 @@ void* GuestAddressSpace::Reserve(size_t size, int protection,
     }
   }
   void* base = reinterpret_cast<void*>(aligned_begin);
+  NameAnonVma(base, size, name.c_str());
   GuestMapping mapping;
   mapping.base = base;
   mapping.size = size;
@@ -581,6 +694,13 @@ void GuestAddressSpace::ReleaseExclusiveMonitor() {
   exclusive_monitors_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+void GuestAddressSpace::InvalidateAllCode() {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  const uint64_t epoch =
+      code_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  for (GuestRange& range : ranges_) range.code_epoch = epoch;
+}
+
 bool GuestAddressSpace::InvalidateCode(uintptr_t begin, uintptr_t end,
                                        std::string* error) {
   if (end <= begin || AddOverflows(begin, end - begin)) {
@@ -740,6 +860,7 @@ uint64_t GuestAddressSpace::CStringLength(uintptr_t address,
 
 bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) {
   if (data == nullptr || size == 0 || AddOverflows(address, size)) return false;
+  NestVmStackWatchCheck(address, data, size);
   const uintptr_t end = address + size;
   const uint64_t generation1 =
       range_generation_.load(std::memory_order_acquire);
@@ -1012,6 +1133,21 @@ bool GuestAddressSpace::CompareExchange(uintptr_t address, size_t size,
       TouchCodeLocked(address, size);
     }
   }
+  return true;
+}
+
+bool GuestAddressSpace::LoadPairAtomic(uintptr_t address, size_t size,
+                                       uint64_t* first, uint64_t* second) {
+  if (first == nullptr || second == nullptr || (size != 4 && size != 8)) {
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (!IsReadableLocked(address, size * 2)) return false;
+  uint64_t a = 0, b = 0;
+  std::memcpy(&a, reinterpret_cast<const void*>(address), size);
+  std::memcpy(&b, reinterpret_cast<const void*>(address + size), size);
+  *first = a;
+  *second = b;
   return true;
 }
 

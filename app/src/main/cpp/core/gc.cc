@@ -487,6 +487,12 @@ void MarkGuestVmStateRoots(void* ctx, ExternalMarkFn mark, void* mark_ctx) {
 
 }  // namespace
 
+// 进程级 GC 串行锁访问器：维护型 STW（builtins_thread.cc 的
+// RunWithMaintenanceStw）需要与 CollectGarbage 共用同一把锁，避免两套 STW
+// 交叉解除对方的 safepoint 屏障。g_gc_serial_mu 在匿名命名空间内，只能经此
+// 导出。
+std::mutex& GcSerialMutex() { return g_gc_serial_mu; }
+
 void GcAttach(VMState& state) {
   if (state.heap == nullptr) return;
   // 清理同一 Heap 地址可能残留的旧会话 visitor（栈上 Heap 地址复用安全），

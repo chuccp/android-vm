@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -64,7 +65,8 @@ public:
                         const std::string &guest_path,
                         bool run_initializers = true,
                         bool exported_initializers_only = false,
-                        bool allow_unresolved_symbols = false);
+                        bool allow_unresolved_symbols = false,
+                        const std::string *host_image_path = nullptr);
   using GuestLibraryResolver =
       std::function<bool(const std::string &guest_path,
                          std::vector<uint8_t> *elf, std::string *error)>;
@@ -86,6 +88,10 @@ public:
                                    const uint64_t *stack, size_t stack_count);
   using GuestLibraryLoader =
       std::function<NativeLoadResult(const std::string &guest_path)>;
+  // 仅取消本 NativeRuntime（单会话）的全部 guest 原生线程。
+  void RequestSessionCancel() {
+    if (threads_ != nullptr) threads_->RequestSessionCancel();
+  }
   // Guest fork 子进程里只有当前线程存活；把可能被已消失线程持有的 VM 锁重置为未锁定态。
   void ResetMutexesAfterForkChild();
   void SetGuestLibraryLoader(GuestLibraryLoader loader) {
@@ -181,6 +187,8 @@ public:
     return modules_.empty() ? nullptr : modules_.back().get();
   }
   const GuestAddressSpace &address_space() const { return address_space_; }
+  GuestHeapAllocator &guest_heap() { return *guest_heap_; }
+  const GuestHeapAllocator &guest_heap() const { return *guest_heap_; }
 
 private:
   struct ExternalCallContext;
@@ -223,7 +231,12 @@ private:
   // 更新必须串行；recursive 以允许 JNI_OnLoad/构造函数/回调内重入 dlopen。
   mutable std::recursive_mutex module_mutex_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
-  GuestSymbolMap exports_;
+  // 全局导出表只存指向各 ElfImage::symbols_ 稳定节点的指针（unordered_map
+  // 节点地址不随 rehash 失效；模块卸载时先 erase），避免每符号重复一份 24B
+  // GuestSymbol（知乎/高德多库合计 ~10 万导出，省 ~1.5MB+缓存）。
+  std::unordered_map<nestvm::runtime::VmString, const GuestSymbol*,
+                     TransparentStringHash, std::equal_to<>>
+      exports_;
   std::unique_ptr<GuestThreadManager> threads_;
   std::unique_ptr<GuestSignalDispatcher> signals_;
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;
@@ -236,7 +249,14 @@ private:
     std::atomic<uint8_t> route{0};
   };
   std::unordered_map<uint64_t, ExternalNameEntry> external_names_;
-  std::vector<ExternalNameEntry*> external_fast_ = std::vector<ExternalNameEntry*>(0x40000, nullptr);
+  // 固定小数组替代原 0x40000(262144)*8=2MB 全量指针表：低区覆盖内建符号，
+  // 高区覆盖 next_external_token_ 顺序分配的运行时 thunk（0x10001 起）。
+  // 超出覆盖范围的 token 自动回落到 external_names_ 哈希表，行为不变；数组
+  // 固定容量不重分配，加载期写入与 JIT 线程读取无 UAF/竞态窗口。
+  static constexpr size_t kExternalFastLow = 8192;
+  static constexpr size_t kExternalFastHigh = 16384;
+  std::array<ExternalNameEntry*, kExternalFastLow> external_fast_low_{};
+  std::array<ExternalNameEntry*, kExternalFastHigh> external_fast_high_{};
   void SetExternalName(uint64_t token, const std::string& name);
   // Guest Java threads can invoke guest native methods concurrently. All
   // top-level calls currently share main_thread_'s A64 context and stack, so

@@ -38,6 +38,18 @@ public final class SceneBitmapCodec {
         }
         long count = (long) width * height;
         if (in.remaining() < count * 4L) return null;
+        if (count > 500_000L) {
+            StackTraceElement[] st = new Throwable().getStackTrace();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < Math.min(6, st.length); i++) {
+                sb.append(st[i].getClassName()).append('.')
+                        .append(st[i].getMethodName()).append(':')
+                        .append(st[i].getLineNumber()).append(' ');
+            }
+            android.util.Log.w("NestVmBigBmp", "codec raw r=" + resource.resourceId
+                    + " g=" + resource.generation + " " + width + "x" + height
+                    + " h=" + resource.handle + " " + sb);
+        }
         int[] pixels = new int[(int) count];
         in.asIntBuffer().get(pixels);
         Bitmap bitmap = Bitmap.createBitmap(

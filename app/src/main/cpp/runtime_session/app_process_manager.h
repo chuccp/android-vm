@@ -40,7 +40,8 @@ struct AppProcess {
   std::vector<uint8_t> starting_window_icon_background;
   std::vector<uint8_t> starting_window_icon_foreground;
   std::mutex snapshot_mu;
-  std::vector<uint8_t> last_view_tree;
+  // 与桥轨成员共享同一不可变 envelope 缓冲（不再各自常驻一份 20MB+ 拷贝）。
+  std::shared_ptr<const std::vector<uint8_t>> last_view_tree;
   std::atomic<int32_t> window_width{kDefaultAppWindowWidth};
   std::atomic<int32_t> window_height{kDefaultAppWindowHeight};
   // 宿主侧运行统计（切换面板展示）：本进程的 guest OS 线程 CPU 时间累计，

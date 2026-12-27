@@ -3,6 +3,7 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -24,8 +25,17 @@ bool A64Cpu::Fault(A64FaultKind kind, uint64_t address, const char* operation,
   fault_kind_ = kind;
   fault_address_ = address;
   if (error != nullptr) {
-    *error = "nativevm: " + std::string(operation) + " fault address=0x" +
-             std::to_string(address);
+    // 此前把十进制 std::to_string 直接拼在 "0x" 后（看着像十六进制实则十进制），
+    // 且非法指令/FP 异常路径传入的是 current_pc 而非地址，日志很误导。
+    char suffix[48] = {};
+    if (kind == A64FaultKind::kSegv || kind == A64FaultKind::kAlignment) {
+      std::snprintf(suffix, sizeof(suffix), " fault address=0x%llx",
+                    static_cast<unsigned long long>(address));
+    } else {
+      std::snprintf(suffix, sizeof(suffix), " at pc=0x%llx",
+                    static_cast<unsigned long long>(address));
+    }
+    *error = "nativevm: " + std::string(operation) + suffix;
   }
   return false;
 }

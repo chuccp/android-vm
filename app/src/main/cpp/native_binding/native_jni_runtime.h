@@ -28,7 +28,8 @@ class GuestNativeJniRuntime {
 
   bool Initialize(std::string* error);
   nativevm::NativeLoadResult Load(const std::vector<uint8_t>& elf,
-                                  const std::string& guest_path);
+                                  const std::string& guest_path,
+                                  const std::string* host_image_path = nullptr);
   nativevm::NativeCallResult CallJniOnLoad();
   nativevm::NativeCallResult CallJniOnLoadForModule(uint32_t module_generation);
   bool BindDirectSymbol(runtime::VMethod* method);

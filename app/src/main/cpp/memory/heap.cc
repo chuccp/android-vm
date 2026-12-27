@@ -11,6 +11,21 @@
 #include "memory/heap.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+#endif
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -114,6 +129,55 @@ void Heap::IndexRegionLocked(Region* region, uint8_t* base, size_t size) {
   }
 }
 
+
+// 诊断：给匿名映射打内核 VMA 名（内核 5.17+ PR_SET_VMA_ANON_NAME），smaps 里会显示
+// 为 [anon:名字]。否则 guest 预留/堆区在 smaps 里全是无名 [anon]，283MB 那一档无法
+// 归因。失败无副作用。debug.nestvm.vmaname=1 开启。
+void NameAnonVma(void* base, size_t size, const char* name) {
+#if defined(__linux__)
+  static const bool enabled = []() {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.vmaname", prop) > 0 && prop[0] == '1';
+#else
+    return false;
+#endif
+  }();
+  // prctl(PR_SET_VMA_ANON_NAME) 要拿进程级 mmap 写锁。实测放在每条 guest mmap 的
+  // 热路径上会把 176 个线程的缺页全部串行化：compiles 从约 8 万/秒掉到约 300/秒，
+  // VMA 数从约 7000 涨到 9083（命名后相邻匿名 VMA 不再合并）。只给 >=1MB 的映射
+  // 命名，调用次数从「每条 mmap」降到几百次量级。
+  constexpr size_t kNameMinBytes = size_t{1} << 20;
+  if (!enabled || base == nullptr || size < kNameMinBytes || name == nullptr ||
+      name[0] == '\0') {
+    return;
+  }
+  ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+          reinterpret_cast<unsigned long>(base), static_cast<unsigned long>(size),
+          reinterpret_cast<unsigned long>(name));
+#else
+  (void)base;
+  (void)size;
+  (void)name;
+#endif
+}
+
+// Region 元数据数组（starts/meta/mark_bits）走匿名 mmap 懒分配：原来
+// new[]() 的零初始化会把整段数组立即写实（256MB 堆 => meta 32MB + starts
+// 2MB + mark_bits 2MB 全部常驻），而实际只有已用区间的元数据页会被访问。
+// mmap 零页按触碰才分配，未触及区间不占 PSS。释放走 munmap(等长)。
+void* AllocZeroMeta(size_t bytes) {
+  if (bytes == 0) bytes = 4096;
+  void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? nullptr : p;
+}
+void FreeZeroMeta(void* p, size_t bytes) {
+  if (p == nullptr) return;
+  if (bytes == 0) bytes = 4096;
+  ::munmap(p, bytes);
+}
+
 bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_out) {
   if (base_out == nullptr) return false;
   *base_out = nullptr;
@@ -124,33 +188,32 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
   uint8_t* base = static_cast<uint8_t*>(
       ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (base == MAP_FAILED) return false;
-#if defined(MADV_HUGEPAGE)
-  // 大块匿名堆区优先映射透明大页（设备 THP=madvise），减少启动期
-  // 数十 MB 新堆页的逐 4KB 缺页/清零开销。
+#if defined(MADV_NOHUGEPAGE)
+  // 堆区显式禁用透明大页。设备 THP=madvise + defrag=madvise：MADV_HUGEPAGE
+  // 区里任一字节的缺页都会直接分配 2MB 大页，GC 收尾 madvise(DONTNEED) 裁掉的
+  // 空闲区间随后只要被重新触碰，就整块 2MB 回来——裁剪等于白做，堆常驻因此长期
+  // 是 live 的 2-3 倍。改回 4KB 页后裁剪才真正生效；代价是启动期缺页次数增加
+  // （96MB 堆约 2.4 万次 4KB 缺页，量级几十毫秒）。
   if (size >= 2 * 1024 * 1024) {
-    ::madvise(base, size, MADV_HUGEPAGE);
+    ::madvise(base, size, MADV_NOHUGEPAGE);
   }
 #endif
+  NameAnonVma(base, size, "guest-heap");
   const size_t slots = (size / kAlign + 63) / 64;
-  auto* starts = new (std::nothrow) std::atomic<uint64_t>[slots];
-  if (starts == nullptr) {
+  const size_t starts_bytes = slots * sizeof(uint64_t);
+  const size_t meta_bytes = (size / kAlign) * sizeof(uint8_t);
+  const size_t marks_bytes = slots * sizeof(uint64_t);
+  auto* starts = static_cast<std::atomic<uint64_t>*>(AllocZeroMeta(starts_bytes));
+  auto* meta = static_cast<uint8_t*>(AllocZeroMeta(meta_bytes));
+  auto* mark_bits = static_cast<uint64_t*>(AllocZeroMeta(marks_bytes));
+  if (starts == nullptr || meta == nullptr || mark_bits == nullptr) {
+    FreeZeroMeta(starts, starts_bytes);
+    FreeZeroMeta(meta, meta_bytes);
+    FreeZeroMeta(mark_bits, marks_bytes);
     ::munmap(base, size);
     return false;
   }
-  for (size_t i = 0; i < slots; ++i) {
-    starts[i].store(0, std::memory_order_relaxed);
-  }
-  // 直址元数据数组：每个 16B 槽位 2 字节（8MB 区 = 1MB），随 region 生命周期。
-  const size_t meta_slots = size / kAlign;
-  auto* meta = new (std::nothrow) uint16_t[meta_slots]();
-  auto* mark_bits = new (std::nothrow) uint64_t[slots]();
-  if (meta == nullptr || mark_bits == nullptr) {
-    delete[] meta;
-    delete[] mark_bits;
-    delete[] starts;
-    ::munmap(base, size);
-    return false;
-  }
+  // 直址元数据数组：每个 16B 槽位 1 字节（8MB 区 = 0.5MB），随 region 生命周期。
   Region& r = regions_[region_count_];
   r.base = base;
   r.size = size;
@@ -238,7 +301,7 @@ const Heap::Region* Heap::FindRegionLocked(const void* p, size_t* slot_out) cons
 }
 
 size_t Heap::SlotSizeLocked(const Region& r, size_t slot) const {
-  const uint16_t code = static_cast<uint16_t>(r.meta[slot] & ~kMetaMark);
+  const uint8_t code = r.meta[slot];
   if (code == 0) return 0;
   if (code != kMetaLarge) return static_cast<size_t>(code) * kAlign;
   const void* p = r.base + slot * kAlign;
@@ -250,7 +313,7 @@ void Heap::InsertAllocationInRegionLocked(Region* r, size_t slot, void* p, size_
   if (__builtin_expect(r == nullptr || r->meta == nullptr, 0)) return;
   const size_t code = size / kAlign;
   if (__builtin_expect(code < kMetaLarge, 1)) {
-    r->meta[slot] = static_cast<uint16_t>(code);
+    r->meta[slot] = static_cast<uint8_t>(code);
   } else {
     r->meta[slot] = kMetaLarge;
     large_allocs_[p] = size;
@@ -297,9 +360,10 @@ Heap::~Heap() {
   external_resources_.clear();
   for (size_t i = 0; i < region_count_; ++i) {
     Region& r = regions_[i];
-    delete[] r.starts;
-    delete[] r.meta;
-    delete[] r.mark_bits;
+    const size_t slots = (r.size / kAlign + 63) / 64;
+    FreeZeroMeta(r.starts, slots * sizeof(uint64_t));
+    FreeZeroMeta(r.meta, (r.size / kAlign) * sizeof(uint8_t));
+    FreeZeroMeta(r.mark_bits, slots * sizeof(uint64_t));
     if (r.base != nullptr) ::munmap(r.base, r.size);
   }
 }
@@ -357,6 +421,18 @@ inline void SetStartBitLocked(std::atomic<uint64_t>* starts, size_t idx) {
 namespace {
 // 大块空闲链复用：清零移出全局堆锁（>= 4KB，一页起 memset 有意义）。
 constexpr size_t kDeferredZeroMinBytes = 4096;
+constexpr uint32_t kFreeTokenSlotBits = 25;
+constexpr uint32_t kFreeTokenSlotMask = (1u << kFreeTokenSlotBits) - 1u;
+inline uint32_t MakeFreeToken(size_t region_index, size_t slot) {
+  return (static_cast<uint32_t>(region_index) << kFreeTokenSlotBits) |
+         (static_cast<uint32_t>(slot) & kFreeTokenSlotMask);
+}
+inline size_t FreeTokenRegion(uint32_t token) {
+  return static_cast<size_t>(token >> kFreeTokenSlotBits);
+}
+inline size_t FreeTokenSlot(uint32_t token) {
+  return static_cast<size_t>(token & kFreeTokenSlotMask);
+}
 }  // namespace
 
 void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
@@ -369,46 +445,37 @@ void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
     while (fit != free_lists_.end() && fit->second.empty()) ++fit;
     if (fit == free_lists_.end()) break;
     const size_t block_size = fit->first;
-    void* p = fit->second.back();
+    const uint32_t token = fit->second.back();
     fit->second.pop_back();
     free_block_total_--;
     if (fit->second.empty()) free_lists_.erase(fit);
-    // 不变量：空闲链块必须落在某个 region 内（坏块=堆元数据被踩，
-    // 直接复用会把「野指针」交给 new (mem) VObject() → SEGV_ACCERR 写保护页）。
-    // 校验时直接拿到归属 region，随后直接置位图 bit，避免再次全 region 扫描。
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    Region* owner = nullptr;
-    {
-      Region* bucketed =
-          region_buckets_[(a >> 20) & (kRegionBucketCount - 1)].load(
-              std::memory_order_acquire);
-      if (bucketed != nullptr) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(bucketed->base);
-        if (a >= base && a + block_size <= base + bucketed->size) owner = bucketed;
-      }
+    // token 直接给出 region 下标与槽位号，无需再做地址范围/桶查找；坏 token
+    // （堆元数据被踩）仍做边界校验后丢弃，避免把野指针交给对象构造器。
+    const size_t ri = FreeTokenRegion(token);
+    const size_t slot = FreeTokenSlot(token);
+    Region* owner = ri < region_count_ ? &regions_[ri] : nullptr;
+    void* p = nullptr;
+    if (owner != nullptr && owner->base != nullptr && owner->starts != nullptr &&
+        owner->meta != nullptr && slot < owner->size / kAlign &&
+        slot * kAlign + block_size <= owner->size) {
+      p = owner->base + slot * kAlign;
     }
-    if (owner == nullptr) {
-      for (size_t i = 0; i < region_count_; ++i) {
-        Region& r = regions_[i];
-        const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
-        if (a >= base && a + block_size <= base + r.size) {
-          owner = &r;
-          break;
-        }
-      }
-    }
-    if (owner == nullptr || owner->starts == nullptr || owner->meta == nullptr) {
+    if (p == nullptr) {
       bad_free_blocks_++;
-      HeapLog("BAD-FREE-BLOCK free_lists_[%zu] p=%p regions=%zu (dropped)",
-              block_size, p, region_count_);
+      HeapLog("BAD-FREE-BLOCK free_lists_[%zu] token=0x%x regions=%zu (dropped)",
+              block_size, token, region_count_);
       continue;
     }
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     // 切掉尾部多余空间归还空闲链。所有分配尺寸已按 kAlign 对齐，剩余空间必为
     // kAlign 的整数倍；不足一块时直接整块交给本次分配（多余字节保持清零语义）。
     const size_t remainder = block_size - size;
     if (remainder >= kAlign) {
-      free_lists_[remainder].push_back(static_cast<uint8_t*>(p) + size);
-      free_block_total_++;
+      const size_t rem_slot = slot + size / kAlign;
+      if (rem_slot < owner->size / kAlign) {
+        free_lists_[remainder].push_back(MakeFreeToken(ri, rem_slot));
+        free_block_total_++;
+      }
     }
     if (__builtin_expect(size >= kDeferredZeroMinBytes && deferred_zero != nullptr,
                          0)) {
@@ -489,7 +556,7 @@ Heap::PtrShape Heap::ClassifyPtrLocked(const void* p, const void** owner,
   const size_t used = r->used.load(std::memory_order_relaxed);
   if (r->meta == nullptr || addr - base >= used) return PtrShape::kOutside;
   const size_t slot = (addr - base) / kAlign;
-  if ((addr & (kAlign - 1)) == 0 && (r->meta[slot] & ~kMetaMark) != 0) {
+  if ((addr & (kAlign - 1)) == 0 && r->meta[slot] != 0) {
     return PtrShape::kHeapStart;
   }
   // 存活对象内部？（在 starts 位图里向前找最近的对象起点，O(1) 字扫描）
@@ -526,7 +593,7 @@ void Heap::ForEachAllocatedLocked(void (*fn)(void* obj, void* arg), void* arg) c
     if (r.meta == nullptr) continue;
     const size_t nslots = r.used.load(std::memory_order_relaxed) / kAlign;
     for (size_t slot = 0; slot < nslots; ++slot) {
-      if ((r.meta[slot] & ~kMetaMark) != 0) fn(r.base + slot * kAlign, arg);
+      if (r.meta[slot] != 0) fn(r.base + slot * kAlign, arg);
     }
   }
 }
@@ -542,6 +609,74 @@ void Heap::NoteGcRunLocked(size_t freed_bytes, uint64_t elapsed_us) {
   // 以本轮清扫后的 used_ 重算下一水位（GC 期间 used_ 只减不增）。
   gc_watermark_ = NextGcWatermarkLocked(used_);
   proactive_gc_pending_.store(false, std::memory_order_relaxed);
+  // 清扫后把空闲页还给内核：region 只增不减、堆是一条只涨的高水位线，不回还会让
+  // 宿主 RSS/PSS 长期停在历史峰值（实测清扫后 live 约 27MB 而 region 常驻约 200MB）。
+  const size_t trimmed = TrimFreeMemoryLocked();
+  if (trimmed != 0) {
+    HeapLog("trim released=%zuKB used=%zuKB regions=%zu free_blocks=%zu",
+            trimmed >> 10, used_ >> 10, region_count_, free_block_total_);
+  }
+}
+
+size_t Heap::TrimFreeMemoryLocked() {
+  const long sc_page = ::sysconf(_SC_PAGESIZE);
+  const size_t page = sc_page > 0 ? static_cast<size_t>(sc_page) : 4096u;
+  const uintptr_t page_mask = static_cast<uintptr_t>(page) - 1;
+  size_t released = 0;
+  size_t calls = 0;
+  auto release = [&](uintptr_t begin, uintptr_t end) {
+    const uintptr_t first = (begin + page_mask) & ~page_mask;
+    const uintptr_t last = end & ~page_mask;
+    if (last <= first || last - first < kTrimMinRunBytes) return;
+    if (calls >= kTrimMaxRunsPerGc) return;
+    ++calls;
+    if (::madvise(reinterpret_cast<void*>(first),
+                  static_cast<size_t>(last - first), MADV_DONTNEED) == 0) {
+      released += static_cast<size_t>(last - first);
+    }
+  };
+  for (size_t i = 0; i < region_count_; ++i) {
+    const Region& r = regions_[i];
+    if (r.base == nullptr || r.meta == nullptr || r.starts == nullptr) continue;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(r.base);
+    const size_t used = r.used.load(std::memory_order_relaxed);
+    const size_t nslots = used / kAlign;
+    const uint64_t* starts = reinterpret_cast<const uint64_t*>(r.starts);
+    const size_t words = (nslots + 63) / 64;
+    // 逐个存活对象跨步（用位图找下一个对象起点），对象之间的空档即连续空闲区间。
+    size_t pos = 0;
+    while (pos < nslots) {
+      size_t word = pos >> 6;
+      uint64_t bits = __atomic_load_n(starts + word, __ATOMIC_RELAXED) &
+                      (~0ull << (pos & 63));
+      size_t next = nslots;
+      for (;;) {
+        if (bits != 0) {
+          next = (word << 6) + static_cast<size_t>(__builtin_ctzll(bits));
+          break;
+        }
+        if (++word >= words) break;
+        bits = __atomic_load_n(starts + word, __ATOMIC_RELAXED);
+      }
+      if (next > nslots) next = nslots;
+      if (next > pos) release(base + pos * kAlign, base + next * kAlign);
+      if (next >= nslots) break;
+      const size_t size = SlotSizeLocked(r, next);
+      const size_t slots = (size + kAlign - 1) / kAlign;
+      pos = next + (slots == 0 ? 1 : slots);  // 尺寸异常兜底，避免原地打转
+    }
+    // region 尾段：used 之后的页从未被分配过（bump 只推进未分配内存），归还后再次
+    // bump 到该区间时由内核按零页填充，与 mmap 语义一致。
+    if (r.size > used) release(base + used, base + r.size);
+  }
+  trimmed_bytes_ += released;
+  return released;
+}
+
+size_t Heap::trimmed_bytes() const {
+  AssertNoGcLock("trimmed_bytes");
+  runtime_lib::VmSharedLock lock(mu_);
+  return trimmed_bytes_;
 }
 
 void Heap::RegisterExternalResource(void* owner, void* resource,
@@ -628,7 +763,7 @@ void Heap::SweepLocked() {
     if (r.meta == nullptr || r.starts == nullptr) continue;
     const size_t nslots = r.used.load(std::memory_order_relaxed) / kAlign;
     const size_t words = (nslots + 63) / 64;
-    uint16_t* meta = r.meta;
+    uint8_t* meta = r.meta;
     uint64_t* starts = reinterpret_cast<uint64_t*>(r.starts);
     uint64_t* marks = r.mark_bits;
     uint8_t* base = r.base;
@@ -637,7 +772,7 @@ void Heap::SweepLocked() {
     // 相邻对象多为同尺寸（同一类连续分配），缓存上次尺寸的空闲链向量，
     // 避免每个死亡对象都做一次 unordered_map 哈希查找。
     size_t last_sz = 0;
-    std::vector<void*>* last_free = nullptr;
+    std::vector<uint32_t>* last_free = nullptr;
     for (size_t w = 0; w < words; ++w) {
       uint64_t bits = __atomic_load_n(starts + w, __ATOMIC_RELAXED);
       if (bits == 0) continue;
@@ -651,7 +786,7 @@ void Heap::SweepLocked() {
           new_bits &= ~(1ull << bit);
           continue;
         }
-        const uint16_t v = meta[slot];
+        const uint8_t v = meta[slot];
         if (v == 0) {
           new_bits &= ~(1ull << bit);
           continue;
@@ -669,12 +804,14 @@ void Heap::SweepLocked() {
           void* p = base + slot * kAlign;
           if (__builtin_expect(v == kMetaLarge, 0)) large_allocs_.erase(p);
           if (__builtin_expect(has_ident, 0)) identities_.erase(p);
-          if (sz != 0) {
+          if (sz != 0 && ri < kMaxRegions &&
+              slot < (size_t{1} << kFreeTokenSlotBits)) {
+            const uint32_t token = MakeFreeToken(ri, slot);
             if (__builtin_expect(sz == last_sz, 1)) {
-              last_free->push_back(p);
+              last_free->push_back(token);
             } else {
               auto& vec = free_lists_[sz];
-              vec.push_back(p);
+              vec.push_back(token);
               last_sz = sz;
               last_free = &vec;
             }
@@ -814,14 +951,22 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
     if (p != nullptr && trigger != nullptr && gc_watermark_ != 0 &&
         g_gc_lock_owner != this) {
       const size_t hard_limit = capacity_ - capacity_ / 4;
-      if (used_ >= gc_watermark_ || used_ >= hard_limit) {
-        // 先抬水位：即使本轮触发被合并进在跑的 GC（CollectGarbage 直接返回 0），
-        // 也不会在后续每次分配上反复触发。
-        gc_watermark_ = NextGcWatermarkLocked(used_);
-        if (used_ >= hard_limit) {
+      const size_t watermark = gc_watermark_;
+      // 紧急档：越过水位后再涨 kProactiveGcUrgentSlackBytes 仍没有空闲窗口消费
+      // pending，就在分配点同步 GC（堆只涨不回收时宿主 PSS 跟着堆上限走）。
+      const size_t urgent_limit =
+          std::min(hard_limit, watermark + kProactiveGcUrgentSlackBytes);
+      if (used_ >= watermark || used_ >= hard_limit) {
+        if (used_ >= urgent_limit || used_ >= hard_limit) {
+          // 已越过紧急线仍没有空闲窗口消费 pending：在分配点同步 GC，
+          // 防止启动/列表刷新期间 GC 一直排不上队让堆冲到容量上限附近。
+          gc_watermark_ = NextGcWatermarkLocked(used_);
           proactive = true;
           proactive_urgent = true;
         } else {
+          // 普通越线只挂 pending（会话空闲时 GC）。不能在这里抬水位：
+          // 之前每次越线把水位 ×1.25，连续分配时水位永远跑在 used 前面，
+          // 紧急线永远够不到，堆一路涨到 100MB+ 才被动回收。
           proactive_gc_pending_.store(true, std::memory_order_release);
         }
       }

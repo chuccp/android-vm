@@ -102,7 +102,6 @@ void AddMethodSkeleton(VClass* klass, const char* name, std::vector<std::string>
   for (const auto& p : m.param_types) {
     shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
   }
-  m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
   klass->direct_methods.push_back(std::move(m));
@@ -111,7 +110,7 @@ void AddMethodSkeleton(VClass* klass, const char* name, std::vector<std::string>
 void AddIntrinsicMethod(VClass* klass, const char* name, std::vector<std::string> param_types,
                         const char* return_type, uint32_t access, IntrinsicFn fn) {
   AddMethodSkeleton(klass, name, std::move(param_types), return_type, access);
-  klass->direct_methods.back().native_fn = ToIntrinsicSlot(fn);
+  klass->direct_methods.back().SetNativeFn(ToIntrinsicSlot(fn));
 }
 
 void AddStaticField(VClass* klass, const char* name, const char* type) {

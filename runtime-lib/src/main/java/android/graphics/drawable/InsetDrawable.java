@@ -49,6 +49,16 @@ public class InsetDrawable extends android.graphics.drawable.DrawableWrapper {
         if (child != null) child.setBounds(insetBounds(bounds));
     }
 
+    @Override
+    public void draw(android.graphics.Canvas canvas) {
+        android.graphics.drawable.Drawable child = getDrawable();
+        if (child == null) return;
+        // 每次绘制按当前 bounds 重新布局子 Drawable，避免仅依赖
+        // View.setBackground 是否触发 onBoundsChange 的时序差异。
+        child.setBounds(insetBounds(getBounds()));
+        child.draw(canvas);
+    }
+
     public void inflate(android.content.res.Resources a0, org.xmlpull.v1.XmlPullParser a1, android.util.AttributeSet a2, android.content.res.Resources.Theme a3) {
     }
 

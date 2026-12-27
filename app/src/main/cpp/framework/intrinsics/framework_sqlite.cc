@@ -55,10 +55,9 @@ void SqliteAddIntrinsicMethod(VClass* klass, const char* name,
   for (const auto& p : m.param_types) {
     shorty.push_back(p[0] == 'L' || p[0] == '[' ? 'L' : p[0]);
   }
-  m.shorty = shorty;
   m.access_flags = access;
   m.code = nullptr;
-  m.native_fn = ToIntrinsicSlot(fn);
+  m.SetNativeFn(ToIntrinsicSlot(fn));
   klass->direct_methods.push_back(std::move(m));
 }
 

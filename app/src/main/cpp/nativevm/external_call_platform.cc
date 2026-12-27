@@ -136,7 +136,10 @@ int TranslateHostGaiError(int error) {
 constexpr uint64_t kAssetManagerToken = 0x41410001ull;
 
 struct AssetEntry {
-  std::vector<uint8_t> bytes;
+  std::vector<uint8_t> bytes;          // deflate/回退路径：整条目堆拷贝
+  std::shared_ptr<const void> holder;  // 零拷贝路径：保活 APK 只读映射
+  const uint8_t* data = nullptr;       // 统一读取面（view 优先，回落 bytes）
+  size_t size = 0;
   size_t offset = 0;
   uint64_t guest_buffer = 0;
   size_t guest_buffer_size = 0;
@@ -723,17 +726,28 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         asset_name.erase(asset_name.begin());
       }
       const std::string apk_path = owner.process_host_apk_path_;
-      std::vector<uint8_t> bytes;
-      std::string asset_error;
-      if (apk_path.empty() || asset_name.empty() ||
-          !nestvm::apk::ReadAssetFile(apk_path, asset_name, &bytes, &asset_error)) {
-        return finish(set_result(0));
-      }
+      if (apk_path.empty() || asset_name.empty()) return finish(set_result(0));
       const uint64_t handle = NextAssetHandle();
       {
         std::lock_guard<std::mutex> lock(AssetTableMutex());
         AssetEntry entry;
-        entry.bytes = std::move(bytes);
+        std::string asset_error;
+        // stored entry 走零拷贝视图（真实 AAsset 同样是 mmap 语义）；deflate 等
+        // 压缩方式回落整条目解压进堆。
+        nestvm::apk::AssetView view;
+        if (nestvm::apk::OpenAssetView(apk_path, asset_name, &view, &asset_error)) {
+          entry.holder = std::move(view.holder);
+          entry.data = view.data;
+          entry.size = view.size;
+        } else {
+          std::vector<uint8_t> bytes;
+          if (!nestvm::apk::ReadAssetFile(apk_path, asset_name, &bytes, &asset_error)) {
+            return finish(set_result(0));
+          }
+          entry.bytes = std::move(bytes);
+          entry.data = entry.bytes.data();
+          entry.size = entry.bytes.size();
+        }
         entry.guest_buffer = 0;
         entry.guest_buffer_size = 0;
         AssetTable()[handle] = std::move(entry);
@@ -765,7 +779,9 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       std::lock_guard<std::mutex> lock(AssetTableMutex());
       auto it = AssetTable().find(handle);
       if (it == AssetTable().end()) return finish(set_syscall_error(EBADF));
-      bytes = it->second.bytes;
+      if (it->second.data != nullptr && it->second.size != 0) {
+        bytes.assign(it->second.data, it->second.data + it->second.size);
+      }
     }
     const int fd = ::memfd_create("nestvm_asset", MFD_CLOEXEC);
     if (fd < 0) return finish(set_syscall_error(errno));
@@ -814,7 +830,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     const uint64_t handle = cpu.ReadX(0);
     std::lock_guard<std::mutex> lock(AssetTableMutex());
     auto it = AssetTable().find(handle);
-    return finish(set_result(it == AssetTable().end() ? 0 : it->second.bytes.size()));
+    return finish(set_result(it == AssetTable().end() ? 0 : it->second.size));
   }
   if (name == "AAsset_getRemainingLength" ||
       name == "AAsset_getRemainingLength64") {
@@ -822,7 +838,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     std::lock_guard<std::mutex> lock(AssetTableMutex());
     auto it = AssetTable().find(handle);
     if (it == AssetTable().end()) return finish(set_result(0));
-    const size_t size = it->second.bytes.size();
+    const size_t size = it->second.size;
     return finish(set_result(it->second.offset >= size ? 0 : size - it->second.offset));
   }
   if (name == "AAsset_getBuffer") {
@@ -832,16 +848,16 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     if (it == AssetTable().end()) return finish(set_result(0));
     AssetEntry& entry = it->second;
     if (entry.guest_buffer == 0) {
-      if (entry.bytes.empty()) return finish(set_result(0));
+      if (entry.data == nullptr || entry.size == 0) return finish(set_result(0));
       std::string alloc_error;
-      uint64_t guest_buffer = AllocateGuest(entry.bytes.size(), 8, &alloc_error);
+      uint64_t guest_buffer = AllocateGuest(entry.size, 8, &alloc_error);
       if (guest_buffer == 0 ||
-          !address_space_.Write(guest_buffer, entry.bytes.data(), entry.bytes.size())) {
+          !address_space_.Write(guest_buffer, entry.data, entry.size)) {
         if (guest_buffer != 0) ReleaseGuestAllocation(guest_buffer);
         return finish(set_result(0));
       }
       entry.guest_buffer = guest_buffer;
-      entry.guest_buffer_size = entry.bytes.size();
+      entry.guest_buffer_size = entry.size;
     }
     return finish(set_result(entry.guest_buffer));
   }
@@ -854,10 +870,10 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     if (it == AssetTable().end()) return finish(set_result(static_cast<uint64_t>(-1)));
     AssetEntry& entry = it->second;
     const size_t remaining =
-        entry.offset >= entry.bytes.size() ? 0 : entry.bytes.size() - entry.offset;
+        entry.offset >= entry.size ? 0 : entry.size - entry.offset;
     const size_t to_read = static_cast<size_t>(std::min<uint64_t>(count, remaining));
     if (to_read != 0 &&
-        !address_space_.Write(buffer, entry.bytes.data() + entry.offset, to_read)) {
+        !address_space_.Write(buffer, entry.data + entry.offset, to_read)) {
       return finish(set_result(static_cast<uint64_t>(-1)));
     }
     entry.offset += to_read;
@@ -873,7 +889,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     AssetEntry& entry = it->second;
     int64_t base = 0;
     if (whence == 1) base = static_cast<int64_t>(entry.offset);
-    else if (whence == 2) base = static_cast<int64_t>(entry.bytes.size());
+    else if (whence == 2) base = static_cast<int64_t>(entry.size);
     int64_t next = base + offset;
     if (next < 0) next = 0;
     entry.offset = static_cast<size_t>(next);
@@ -2712,11 +2728,52 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(set_result(0));
   }
   if (name == "setlocale") {
-    return finish(set_result(reinterpret_cast<uint64_t>(::setlocale(
-        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str()))));
+    const char *locale_result = ::setlocale(
+        static_cast<int>(cpu.ReadX(0)), read_string(cpu.ReadX(1)).c_str());
+    if (locale_result == nullptr) return finish(set_result(0));
+    // 宿主字符串指针在 guest 地址空间外：镜像后返回 guest 地址。
+    std::string locale_alloc_error;
+    return finish(set_result(AllocateGuestString(locale_result, &locale_alloc_error)));
   }
   if (name == "localeconv") {
-    return finish(set_result(reinterpret_cast<uint64_t>(::localeconv())));
+    // ::localeconv() 返回宿主 libc 的静态 struct lconv*（宿主地址，不在 guest
+    // 地址空间内）：guest 原生代码（如 libc++ locale 初始化读 decimal_point /
+    // thousands_sep）解引用就是 load fault，被 app 自己的信号处理器记成 native
+    // crash（高德 libamaplog 每次启动稳定复现，偶发升级为进程级崩溃）。
+    // 把结构体及其字符串字段镜像到 guest 堆再返回 guest 地址。
+    const struct lconv *host_lconv = ::localeconv();
+    struct lconv mirror {};
+    if (host_lconv != nullptr) std::memcpy(&mirror, host_lconv, sizeof(mirror));
+    std::string lconv_error;
+    const uint64_t guest_lconv =
+        AllocateGuest(sizeof(struct lconv), 16, &lconv_error);
+    if (guest_lconv == 0) return finish(set_result(0));
+    const char *host_ptrs[10] = {
+        mirror.decimal_point,      mirror.thousands_sep,
+        mirror.grouping,           mirror.int_curr_symbol,
+        mirror.currency_symbol,    mirror.mon_decimal_point,
+        mirror.mon_thousands_sep,  mirror.mon_grouping,
+        mirror.positive_sign,      mirror.negative_sign,
+    };
+    for (int i = 0; i < 10; ++i) {
+      const char *src = host_ptrs[i] != nullptr ? host_ptrs[i] : "";
+      const uint64_t guest_str = AllocateGuestString(std::string(src), &lconv_error);
+      address_space_.WriteU64(guest_lconv + static_cast<uint64_t>(i) * 8u,
+                              guest_str);
+    }
+    const char tail[14] = {
+        mirror.int_frac_digits,     mirror.frac_digits,
+        mirror.p_cs_precedes,       mirror.p_sep_by_space,
+        mirror.n_cs_precedes,       mirror.n_sep_by_space,
+        mirror.p_sign_posn,         mirror.n_sign_posn,
+        mirror.int_p_cs_precedes,   mirror.int_p_sep_by_space,
+        mirror.int_n_cs_precedes,   mirror.int_n_sep_by_space,
+        mirror.int_p_sign_posn,     mirror.int_n_sign_posn,
+    };
+    address_space_.Write(
+        guest_lconv + static_cast<uint64_t>(offsetof(struct lconv, int_frac_digits)),
+        tail, sizeof(tail));
+    return finish(set_result(guest_lconv));
   }
   if (name == "newlocale") {
     return finish(set_result(reinterpret_cast<uint64_t>(::newlocale(
@@ -3816,7 +3873,30 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     int out_fd = -1;
     int out_events = 0;
     void *out_data = nullptr;
-    const int result = ::ALooper_pollOnce(timeout_ms, &out_fd, &out_events, &out_data);
+    // 宿主 ::ALooper_pollOnce(-1) 会永久睡在宿主 epoll_wait 上，无法被 guest
+    // 线程取消路径唤醒（实测高德 basic_sensor_th 会话收尾卡死）。这里改为
+    // <=50ms 分片轮询，片间检查本 guest 线程取消标志；取消时返回
+    // ALOOPER_POLL_WAKE 让控制流回到 A64 执行循环完成线程退栈。
+    const bool cancellable = current_thread != nullptr;
+    const int slice_ms = cancellable ? 50 : timeout_ms;
+    int result = 0;
+    bool canceled = false;
+    for (;;) {
+      const int wait_ms = (slice_ms < 0 || slice_ms > 50) ? 50 : slice_ms;
+      result = ::ALooper_pollOnce(wait_ms, &out_fd, &out_events, &out_data);
+      if (cancellable && current_thread->should_cancel_at_point()) {
+        canceled = true;
+        break;
+      }
+      if (result != -3 /* ALOOPER_POLL_TIMEOUT */) break;
+      if (slice_ms >= 0 && slice_ms <= 50) break;
+    }
+    if (canceled) {
+      out_fd = -1;
+      out_events = 0;
+      out_data = nullptr;
+      result = 1;  // ALOOPER_POLL_WAKE
+    }
     if (out_fd_addr != 0 && address_space_.IsWritable(out_fd_addr, 4))
       address_space_.WriteU32(out_fd_addr, static_cast<uint32_t>(out_fd));
     if (out_events_addr != 0 && address_space_.IsWritable(out_events_addr, 4))

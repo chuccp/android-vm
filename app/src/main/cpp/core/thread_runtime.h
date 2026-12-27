@@ -70,6 +70,12 @@ bool VmThreadWaitEventLoop(void* handle, long long deadline_ms,
                            bool (*pred)(void*), void* arg);
 long long VmThreadNowMs();
 
+// 维护型 STW（native 管理器空闲回收用）：与 CollectGarbage 共用进程级串行锁
+// 与 safepoint 屏障，等全部 guest 线程停下后调用 fn(arg)。timeout_ms 内没等到
+// 全部安全点则回滚屏障并返回 false（绝不带病——有线程仍在跑——去碰 guest
+// 内存）。仅允许在宿主侧维护线程（如 watchdog）调用。
+bool RunWithMaintenanceStw(int timeout_ms, void (*fn)(void*), void* arg);
+
 // 收卷：主入口函数返回后不再等待残留非 daemon 线程（设备考生命周期链用）。
 void RequestGuestSessionStop();
 void RequestGuestSessionStopForState(VMState* state);
@@ -79,6 +85,10 @@ void RequestGuestSessionStopForState(VMState* state);
 void GuestSessionSuspend(VMState* state);
 void GuestSessionResume(VMState* state);
 bool GuestSessionIsSuspended(VMState* state);
+// 当前线程进入会话挂起路径时，nativevm 可在此释放本线程持有的 JIT 块租约，
+// 让后台 App 不再钉住进程级 JIT 块预算（切回前台后按热度重新编译）。
+using GuestSessionSuspendHook = void (*)(VMState* state);
+void SetGuestSessionSuspendHook(GuestSessionSuspendHook hook);
 // 当前线程所属会话若已挂起则 park 直到恢复/停止（安全点/事件循环调用）。
 void GuestSessionMaybeSuspend(VMState& state);
 // 只唤醒某个会话阻塞中的线程（stop/suspend 唤醒；不影响其他 AppProcess）。

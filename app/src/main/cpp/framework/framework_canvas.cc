@@ -1,6 +1,7 @@
 #include "framework/render.h"
 
 #include "core/font_worker.h"
+#include "core/skia_path_worker.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +22,65 @@ void Canvas::SetExternalPixels(uint32_t *px, int32_t w, int32_t h) {
   ext_pixels_ = px;
   ext_w_ = w;
   ext_h_ = h;
+  clip_mask_.reset();
   InitClip();
+}
+
+void Canvas::ClipPathMask(const std::vector<float> &commands, int32_t fill_type) {
+  if (ext_pixels_ == nullptr || ext_w_ <= 0 || ext_h_ <= 0 || commands.empty()) return;
+  float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
+  size_t cursor = 0;
+  while (cursor < commands.size()) {
+    int32_t verb = static_cast<int32_t>(commands[cursor++]);
+    int32_t points = verb == 0 || verb == 1 ? 1 : verb == 2 ? 2 : verb == 3 ? 3 : 0;
+    if (cursor + static_cast<size_t>(points) * 2 > commands.size()) break;
+    for (int32_t i = 0; i < points; ++i) {
+      float x = commands[cursor++];
+      float y = commands[cursor++];
+      min_x = std::min(min_x, x); min_y = std::min(min_y, y);
+      max_x = std::max(max_x, x); max_y = std::max(max_y, y);
+    }
+  }
+  if (min_x > max_x || min_y > max_y) return;
+  const int32_t left = static_cast<int32_t>(std::floor(min_x)) - 1;
+  const int32_t top = static_cast<int32_t>(std::floor(min_y)) - 1;
+  const int32_t width = static_cast<int32_t>(std::ceil(max_x)) + 1 - left;
+  const int32_t height = static_cast<int32_t>(std::ceil(max_y)) + 1 - top;
+  if (width <= 0 || height <= 0 || static_cast<int64_t>(width) * height > 16 * 1024 * 1024) return;
+  std::vector<int32_t> raster;
+  nestvm::runtime::SkiaShaderSpec empty_shader;
+  if (!nestvm::runtime::RequestSkiaPathRaster(commands, fill_type, left, top,
+                                               width, height, 0xFFFFFFFFu, 0.0f,
+                                               0, 0, 0, true, &raster, &empty_shader) ||
+      raster.size() < static_cast<size_t>(width) * height) {
+    return;
+  }
+  const size_t total = static_cast<size_t>(ext_w_) * ext_h_;
+  auto next = clip_mask_ != nullptr
+      ? std::make_shared<std::vector<uint8_t>>(*clip_mask_)
+      : std::make_shared<std::vector<uint8_t>>(total, 1);
+  const float a = m_[0], b = m_[1], c = m_[2], d = m_[3], e = m_[4], f = m_[5];
+  const float det = a * d - b * c;
+  if (std::fabs(det) < 1e-6f) return;
+  for (int32_t dy = 0; dy < ext_h_; dy++) {
+    for (int32_t dx = 0; dx < ext_w_; dx++) {
+      size_t idx = static_cast<size_t>(dy) * ext_w_ + dx;
+      if ((*next)[idx] == 0) continue;
+      float qx = static_cast<float>(dx) + 0.5f - e;
+      float qy = static_cast<float>(dy) + 0.5f - f;
+      float lx = (d * qx - c * qy) / det;
+      float ly = (-b * qx + a * qy) / det;
+      int32_t rx = static_cast<int32_t>(std::floor(lx)) - left;
+      int32_t ry = static_cast<int32_t>(std::floor(ly)) - top;
+      if (rx < 0 || ry < 0 || rx >= width || ry >= height) {
+        (*next)[idx] = 0;
+        continue;
+      }
+      uint32_t alpha = static_cast<uint32_t>(raster[static_cast<size_t>(ry) * width + rx]) >> 24;
+      if (alpha < 128) (*next)[idx] = 0;
+    }
+  }
+  clip_mask_ = next;
 }
 
 int32_t Canvas::Width() const {
@@ -100,8 +159,10 @@ void Canvas::FillDevice(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
     uint32_t *row = RowPtr(y);
     if (row == nullptr)
       return;
-    for (int32_t x = x0; x < x1; x++)
+    for (int32_t x = x0; x < x1; x++) {
+      if (!PixelAllowed(x, y)) continue;
       row[static_cast<size_t>(x)] = argb;
+    }
   }
 }
 
@@ -175,6 +236,7 @@ void Canvas::DrawTextStyled(const uint16_t *chars, int32_t len, int32_t x,
     uint32_t *row = RowPtr(dy);
     if (row == nullptr) return;
     for (int32_t dx = x0; dx < x1; dx++) {
+      if (!PixelAllowed(dx, dy)) continue;
       int32_t sx = dx - static_cast<int32_t>(e);
       int32_t sy = dy - static_cast<int32_t>(f);
       if (!identity) {
@@ -286,6 +348,7 @@ int32_t Canvas::Save() {
   st.cb = clip_b_;
   st.ox = origin_x_;
   st.oy = origin_y_;
+  st.clip_mask = clip_mask_;
   stack_.push_back(st);
   return static_cast<int32_t>(stack_.size());
 }
@@ -304,6 +367,7 @@ int32_t Canvas::SaveLayerAlpha(float left, float top, float right, float bottom,
   st.cb = clip_b_;
   st.ox = origin_x_;
   st.oy = origin_y_;
+  st.clip_mask = clip_mask_;
   stack_.push_back(st);
   return static_cast<int32_t>(stack_.size());
 }
@@ -334,6 +398,7 @@ void Canvas::RestoreToCount(int32_t count) {
     clip_b_ = st.cb;
     origin_x_ = st.ox;
     origin_y_ = st.oy;
+    clip_mask_ = st.clip_mask;
     stack_.pop_back();
   }
 }
@@ -418,6 +483,7 @@ void Canvas::DrawCircleF(float cx, float cy, float r, bool fill, float stroke_w,
       float ddy = y + 0.5f - my;
       float d2 = ddx * ddx + ddy * ddy;
       if (fill ? d2 <= outer2 : (d2 >= inner2 && d2 <= outer2)) {
+        if (!PixelAllowed(x, y)) continue;
         row[static_cast<size_t>(x)] = argb;
       }
     }
@@ -649,6 +715,7 @@ void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
         c = (c & 0x00ffffffu) | (a << 24);
       }
       if ((c >> 24) == 0 && (blend_mode < 0 || blend_mode == 3)) continue;
+      if (!PixelAllowed(x, y)) continue;
       row[static_cast<size_t>(x)] =
           BlendArgbPorterDuff(row[static_cast<size_t>(x)], c, blend_mode);
     }

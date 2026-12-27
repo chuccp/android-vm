@@ -154,6 +154,9 @@ void AttachSessionProgressObserver(nestvm::framework::LifecycleDriver& driver,
 
 void HandleGuestProcessExit(nestvm::runtime::VMState* state, bool pending_launch) {
   (void)state;
+  __android_log_print(ANDROID_LOG_WARN, "NestVmGuestExitHook",
+                      "guest process exit state=%p pending_launch=%d proc=%p", (void*)state,
+                      pending_launch ? 1 : 0, (void*)CurrentAppProcess().get());
   if (auto process = CurrentAppProcess()) {
     std::lock_guard<std::mutex> lk(process->session.mu);
     process->session.self_exited = true;
@@ -262,7 +265,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
           int added = 0;
           for (const auto& blob : legacy_session->dex_blobs()) {
             auto dex = nestvm::dex::DexFile::Open(
-                blob.bytes.data(), blob.bytes.size(), &legacy_error);
+                blob.data(), blob.size(), &legacy_error);
             if (dex == nullptr) continue;
             linker.AddClassOverlayDexFile(
                 dex.get(), {"Ljava/", "Ljavax/", "Lsun/", "Ljdk/"});
@@ -366,7 +369,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     }
     sessions.push_back(std::move(boot));
     for (const auto& blob : sessions.back()->dex_blobs()) {
-      auto dex = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &error);
+      auto dex = nestvm::dex::DexFile::Open(blob.data(), blob.size(), &error);
       if (dex == nullptr) {
         result = "FAIL boot dex " + blob.name + ": " + error;
         break;
@@ -406,7 +409,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     }
     sessions.push_back(std::move(app_session));
     for (const auto& blob : sessions.back()->dex_blobs()) {
-      auto dex = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(), &error);
+      auto dex = nestvm::dex::DexFile::Open(blob.data(), blob.size(), &error);
       if (dex == nullptr) {
         result = "FAIL app dex " + blob.name + ": " + error;
         break;
@@ -453,7 +456,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
           }
           int lib_dexes = 0;
           for (const auto& blob : lib_session->dex_blobs()) {
-            auto dex = nestvm::dex::DexFile::Open(blob.bytes.data(), blob.bytes.size(),
+            auto dex = nestvm::dex::DexFile::Open(blob.data(), blob.size(),
                                                  &error);
             if (dex == nullptr) {
               nestvm::runtime::AppendSessionProgress(std::string("shared library ") + lib.name + " dex failed: " +
@@ -534,6 +537,38 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
         set_str("dataDir", "/data/user/0/" + cfg.package_name);
         set_str("primaryCpuAbi", "arm64-v8a");
         set_str("nativeLibraryRootDir", "/data/user/0/" + cfg.package_name + "/lib");
+        const nestvm::apk::ManifestInfo& mi = sessions.back()->manifest();
+        if (!mi.application_class.empty()) set_str("className", mi.application_class);
+        auto set_int = [&](const char* name, int32_t value) {
+          nestvm::runtime::VField* field =
+              nestvm::runtime::object_access::FindInstanceField(ai_cls, name);
+          if (field == nullptr) return;
+          if (field->type_descriptor == "I") {
+            std::memcpy(app_info->field_data() + field->offset, &value, sizeof(value));
+          } else if (field->type_descriptor == "Z") {
+            uint8_t b = value ? 1 : 0;
+            std::memcpy(app_info->field_data() + field->offset, &b, sizeof(b));
+          }
+        };
+        // 与 PackageManager/parseBaseApplication 同口径：<uses-sdk> 与
+        // <application> 标志必须真实投影；缺失会让三方 SDK 依据
+        // targetSdkVersion=0 走 legacy 路径（如 ACCS 选择 bind-only 而不
+        // startService，随后 onServiceConnected 内 unbind 触发 onDestroy
+        // 自杀）。manifest 未声明时按平台默认值补齐。
+        set_int("targetSdkVersion", mi.target_sdk > 0 ? mi.target_sdk : 35);
+        set_int("minSdkVersion", mi.min_sdk > 0 ? mi.min_sdk : 23);
+        uint32_t app_flags = 0;
+        if (mi.has_code) app_flags |= 0x4;
+        if (mi.debuggable) app_flags |= 0x2;
+        if (mi.large_heap) app_flags |= 0x1000000;
+        set_int("flags", static_cast<int32_t>(app_flags));
+        set_int("theme", mi.application_theme);
+        if (mi.application_label_res != 0) set_int("labelRes", mi.application_label_res);
+        if (mi.application_icon != 0) set_int("icon", mi.application_icon);
+        int32_t vm_pid = state.guest.services.vm_process_id != 0
+                             ? state.guest.services.vm_process_id
+                             : 10001;
+        set_int("uid", vm_pid);
         nestvm::runtime::SetContextApplicationInfo(app_info);
         nestvm::runtime::VObject* installed_resources =
             nestvm::runtime::AllocResources(state, app_path, cfg.package_name);

@@ -29,6 +29,8 @@ void NativeDispatchImeText(JNIEnv* env, jclass, jint object_id, jstring text,
                            jint selection_start, jint selection_end, jint event_kind);
 void NativeDispatchImeAction(JNIEnv* env, jclass, jint object_id, jint action_id);
 void NativeRequestUiSnapshot(JNIEnv* env, jclass);
+// 宿主 vsync 帧边界信号（frame_time_nanos 取 Choreographer 帧时间）。
+void NativeBeginFrame(JNIEnv* env, jclass, jint process_id, jlong frame_time_nanos);
 
 jbyteArray NativePollAppProcessFrames(JNIEnv* env, jclass, jint id);
 jbyteArray NativeSessionPollFrames(JNIEnv* env, jclass);

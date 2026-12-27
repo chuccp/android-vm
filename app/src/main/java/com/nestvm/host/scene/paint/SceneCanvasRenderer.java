@@ -27,6 +27,7 @@ import android.text.style.UnderlineSpan;
 import com.nestvm.host.scene.ApkDrawableLoader;
 import com.nestvm.host.scene.diagnostics.SceneDiagnostics;
 import com.nestvm.host.scene.diagnostics.SceneDiagnostics;
+import com.nestvm.host.scene.codec.SceneResourcePayloads;
 import com.nestvm.host.scene.geometry.SceneGeometry;
 import com.nestvm.host.scene.model.SceneNode;
 import com.nestvm.host.scene.model.SceneResource;
@@ -44,10 +45,11 @@ import java.util.Set;
 /** Draws one Scene node and owns the bounded resources needed to do so. */
 public final class SceneCanvasRenderer {
     private static final int MAX_BITMAP_CACHE = 128;
-    private static final long MAX_BITMAP_CACHE_BYTES = 32L * 1024L * 1024L;
+    private static final long MAX_BITMAP_CACHE_BYTES = 6L * 1024L * 1024L;
+    private static final long MAX_GUEST_BITMAP_CACHE_BYTES = 6L * 1024L * 1024L;
     private static final int MAX_DRAWABLE_CACHE = 512;
     private static final int MAX_DRAW_STREAM_CACHE = 512;
-    private static final int MAX_TEXT_LAYOUT_CACHE = 512;
+    private static final int MAX_TEXT_LAYOUT_CACHE = 256;
 
     private final android.content.Context context;
     private final SceneStore store;
@@ -314,7 +316,12 @@ public final class SceneCanvasRenderer {
         long cacheKey = resourceCacheKey(resourceId, encoded.generation);
         Drawable drawable = drawableCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
+        if (!SceneResourcePayloads.ensure(encoded)) return null;
+        try {
+            drawable = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
+        } finally {
+            SceneResourcePayloads.releaseTransient(encoded);
+        }
         if (drawable == null) {
             markError(node, "foreground drawable decode failed");
             return null;
@@ -332,8 +339,13 @@ public final class SceneCanvasRenderer {
         long cacheKey = resourceCacheKey(resourceId, fg.generation);
         Drawable drawable = foregroundDrawCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawCommandDrawable.decode(fg.bytes, fg.bytesOffset, fg.bytesLength,
-                this::resource, this::bitmapForResource);
+        if (!SceneResourcePayloads.ensure(fg)) return null;
+        try {
+            drawable = SceneDrawCommandDrawable.decode(fg.bytes, fg.bytesOffset, fg.bytesLength,
+                    this::resource, this::bitmapForResource);
+        } finally {
+            SceneResourcePayloads.releaseTransient(fg);
+        }
         if (drawable == null) {
             markError(node, "foreground draw command decode failed");
             return null;
@@ -351,8 +363,13 @@ public final class SceneCanvasRenderer {
         long cacheKey = resourceCacheKey(resourceId, overlay.generation);
         Drawable drawable = overlayDrawCache.get(cacheKey);
         if (drawable != null) return drawable;
-        drawable = SceneDrawCommandDrawable.decode(overlay.bytes, overlay.bytesOffset,
-                overlay.bytesLength, this::resource, this::bitmapForResource);
+        if (!SceneResourcePayloads.ensure(overlay)) return null;
+        try {
+            drawable = SceneDrawCommandDrawable.decode(overlay.bytes, overlay.bytesOffset,
+                    overlay.bytesLength, this::resource, this::bitmapForResource);
+        } finally {
+            SceneResourcePayloads.releaseTransient(overlay);
+        }
         if (drawable == null) {
             markError(node, "overlay draw command decode failed");
             return null;
@@ -416,9 +433,11 @@ public final class SceneCanvasRenderer {
                        Map<Integer, SceneResource> current) {
         Set<Long> liveKeys = new java.util.HashSet<>();
         Set<Long> liveBitmapKeys = new java.util.HashSet<>();
+        Set<Long> liveHandles = new java.util.HashSet<>();
         for (SceneResource resource : current.values()) {
             liveKeys.add(resourceCacheKey(resource.resourceId, resource.generation));
             if (resource.contentHash != 0) liveBitmapKeys.add(resource.contentHash);
+            if (resource.handle != 0) liveHandles.add(resource.handle);
         }
         for (SceneResource old : previous.values()) {
             SceneResource next = current.get(old.resourceId);
@@ -431,6 +450,7 @@ public final class SceneCanvasRenderer {
                 removeResource(resourceCacheKey(next.resourceId, next.generation));
             }
         }
+        com.nestvm.host.scene.codec.SceneResourcePayloads.retainOnly(liveHandles);
         bitmapCache.keySet().removeIf(key -> !liveBitmapKeys.contains(key));
         drawableCache.keySet().removeIf(key -> !liveKeys.contains(key));
         drawStreamCache.keySet().removeIf(key -> !liveKeys.contains(key));
@@ -480,7 +500,6 @@ public final class SceneCanvasRenderer {
         foregroundDrawCache.remove(key);
     }
 
-    private static final java.util.HashSet<Integer> BG_LOGGED = new java.util.HashSet<>();
 
     private void drawBackground(Canvas canvas, SceneNode node,
                                 int width, int height) {
@@ -500,8 +519,12 @@ public final class SceneCanvasRenderer {
                 long cacheKey = resourceCacheKey(
                         node.backgroundResourceId, encoded.generation);
                 background = drawableCache.get(cacheKey);
-                if (background == null) {
-                    background = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
+                if (background == null && SceneResourcePayloads.ensure(encoded)) {
+                    try {
+                        background = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
+                    } finally {
+                        SceneResourcePayloads.releaseTransient(encoded);
+                    }
                     if (background != null) {
                         drawableCache.put(cacheKey, background);
                         trimMap(drawableCache, MAX_DRAWABLE_CACHE);
@@ -513,24 +536,6 @@ public final class SceneCanvasRenderer {
             markError(node, "canvas background resource failed");
         }
         if (background != null) {
-            if (background instanceof android.graphics.drawable.BitmapDrawable
-                    && BG_LOGGED.add(node.objectId)) {
-                android.graphics.Bitmap lb = ((android.graphics.drawable.BitmapDrawable) background).getBitmap();
-                android.util.Log.i("NestVmBgDraw", "node=" + node.objectId + " cls=" + node.className
-                        + " b=" + width + "x" + height + " bmp=" + (lb == null ? 0 : lb.getWidth()) + "x" + (lb == null ? 0 : lb.getHeight())
-                        + " alpha=" + node.alpha);
-                if (lb != null && (node.className.equals("AjxTemplateListView") || node.objectId == 209)) {
-                    try {
-                        java.io.FileOutputStream fo = new java.io.FileOutputStream(
-                                "/data/data/com.nestvm.host/files/bg_" + node.objectId + ".png");
-                        lb.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
-                        fo.close();
-                        int p0 = lb.getPixel(lb.getWidth() / 2, lb.getHeight() / 2);
-                        int p1 = lb.getPixel(0, 0);
-                        android.util.Log.i("NestVmBgDraw", "pix " + node.objectId + " center=" + Integer.toHexString(p0) + " corner=" + Integer.toHexString(p1));
-                    } catch (Throwable t) {}
-                }
-            }
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
             applyGuestDrawableState(background, node);
             background.setBounds(0, 0, width, height);
@@ -560,9 +565,13 @@ public final class SceneCanvasRenderer {
         if (draw != null) {
             long cacheKey = resourceCacheKey(node.drawResourceId, draw.generation);
             Drawable drawable = drawStreamCache.get(cacheKey);
-            if (drawable == null) {
-                drawable = SceneDrawCommandDrawable.decode(draw.bytes, draw.bytesOffset,
-                        draw.bytesLength, this::resource, this::bitmapForResource);
+            if (drawable == null && SceneResourcePayloads.ensure(draw)) {
+                try {
+                    drawable = SceneDrawCommandDrawable.decode(draw.bytes, draw.bytesOffset,
+                            draw.bytesLength, this::resource, this::bitmapForResource);
+                } finally {
+                    SceneResourcePayloads.releaseTransient(draw);
+                }
                 if (drawable == null) {
                     markError(node, "canvas draw command decode failed");
                 }
@@ -877,9 +886,18 @@ public final class SceneCanvasRenderer {
     private CharSequence spannedText(SceneNode node) {
         if (node.textSpanResourceId == 0) return node.text;
         SceneResource resource = resource(node.textSpanResourceId);
-        if (resource == null || !resource.hasBytes() || resource.bytesLength < 4) {
+        if (resource == null) return node.text;
+        if (!SceneResourcePayloads.ensure(resource) || resource.bytesLength < 4) {
             return node.text;
         }
+        try {
+            return buildSpannedText(node, resource);
+        } finally {
+            SceneResourcePayloads.releaseTransient(resource);
+        }
+    }
+
+    private CharSequence buildSpannedText(SceneNode node, SceneResource resource) {
         SpannableString styled = new SpannableString(node.text);
         ByteBuffer in = ByteBuffer.wrap(resource.bytes, resource.bytesOffset,
                         resource.bytesLength).slice()
@@ -938,13 +956,18 @@ public final class SceneCanvasRenderer {
     Bitmap bitmapForResource(int resourceId) {
         if (resourceId == 0) return null;
         SceneResource res = resource(resourceId);
-        if (res == null || !res.hasBytes()) return null;
+        if (res == null) return null;
         long key = res.contentHash != 0
                 ? res.contentHash
                 : resourceCacheKey(res.resourceId, res.generation);
         Bitmap bitmap = bitmapCache.get(key);
         if (bitmap != null && !bitmap.isRecycled()) return bitmap;
-        bitmap = SceneBitmapCodec.decode(res);
+        if (!SceneResourcePayloads.ensure(res)) return null;
+        try {
+            bitmap = SceneBitmapCodec.decode(res);
+        } finally {
+            SceneResourcePayloads.releaseTransient(res);
+        }
         if (bitmap != null) {
             bitmapCache.put(key, bitmap);
             trimBitmapCache();
@@ -986,7 +1009,7 @@ public final class SceneCanvasRenderer {
                 drawable.setBounds(0, 0, width, height);
                 drawable.draw(target);
                 guestBitmapCache.put(guestKey, bitmap);
-                trimMap(guestBitmapCache, MAX_BITMAP_CACHE);
+                trimGuestBitmapCache();
                 return bitmap;
             }
         }
@@ -1046,13 +1069,23 @@ public final class SceneCanvasRenderer {
     }
 
     private void trimBitmapCache() {
-        trimMap(bitmapCache, MAX_BITMAP_CACHE);
+        trimBitmapCacheTo(bitmapCache, MAX_BITMAP_CACHE, MAX_BITMAP_CACHE_BYTES);
+    }
+
+    private void trimGuestBitmapCache() {
+        trimBitmapCacheTo(guestBitmapCache, MAX_BITMAP_CACHE,
+                MAX_GUEST_BITMAP_CACHE_BYTES);
+    }
+
+    private static void trimBitmapCacheTo(LinkedHashMap<Long, Bitmap> cache,
+                                          int maxEntries, long maxBytes) {
+        trimMap(cache, maxEntries);
         long bytes = 0;
-        for (Bitmap bitmap : bitmapCache.values()) {
+        for (Bitmap bitmap : cache.values()) {
             if (bitmap != null && !bitmap.isRecycled()) bytes += bitmap.getByteCount();
         }
-        Iterator<Map.Entry<Long, Bitmap>> iterator = bitmapCache.entrySet().iterator();
-        while (bytes > MAX_BITMAP_CACHE_BYTES && iterator.hasNext()) {
+        Iterator<Map.Entry<Long, Bitmap>> iterator = cache.entrySet().iterator();
+        while (bytes > maxBytes && iterator.hasNext()) {
             Bitmap bitmap = iterator.next().getValue();
             if (bitmap != null && !bitmap.isRecycled()) bytes -= bitmap.getByteCount();
             iterator.remove();

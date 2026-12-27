@@ -1,6 +1,7 @@
 #include "framework/ui_dispatcher.h"
 
 #include "framework/intrinsics/framework_builtins.h"
+#include "core/event_loop.h"
 #include "core/interpreter.h"
 #include "core/runtime_state.h"
 
@@ -21,9 +22,17 @@ void FrameScheduler::OnFrame(int64_t frame_time_nanos, bool pending_callbacks) {
   pending_.store(pending_callbacks, std::memory_order_release);
 }
 
-void GuestUiDispatcher::EnterUiTask() { serial_gate_.Enter(); }
+void GuestUiDispatcher::EnterUiTask() {
+  serial_gate_.Enter();
+  // tick 执行期间帧循环不会阻塞在事件循环上：本线程自身的 post/置脏无需
+  // 写 eventfd（后台线程与宿主线程照常唤醒）。
+  nestvm::runtime::GuestEventLoopUiTickBegin(&state_);
+}
 
-void GuestUiDispatcher::ExitUiTask() { serial_gate_.Exit(); }
+void GuestUiDispatcher::ExitUiTask() {
+  nestvm::runtime::GuestEventLoopUiTickEnd(&state_);
+  serial_gate_.Exit();
+}
 
 bool GuestUiDispatcher::BeginFrame(int64_t frame_time_nanos) {
   state_.guest.view.frame_token++;

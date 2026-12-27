@@ -1,4 +1,5 @@
 #include <atomic>
+#include "memory/clean_page_reclaimer.h"
 #include <android/log.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -7,10 +8,59 @@
 #include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+#endif
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 namespace nestvm::nativevm {
 using namespace syscall_internal;
 
 namespace {
+
+// 诊断：给匿名映射打内核 VMA 名（内核 5.17+ PR_SET_VMA_ANON_NAME），smaps 里会显示
+// 为 [anon:名字]。否则 guest 预留/堆区在 smaps 里全是无名 [anon]，无法归因。失败无
+// 副作用。debug.nestvm.vmaname=1 开启。
+void NameAnonVma(void* base, size_t size, const char* name) {
+#if defined(__linux__)
+  static const bool enabled = []() {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.vmaname", prop) > 0 && prop[0] == '1';
+#else
+    return false;
+#endif
+  }();
+  // prctl(PR_SET_VMA_ANON_NAME) 要拿进程级 mmap 写锁。实测放在每条 guest mmap 的
+  // 热路径上会把 176 个线程的缺页全部串行化：compiles 从约 8 万/秒掉到约 300/秒，
+  // VMA 数从约 7000 涨到 9083（命名后相邻匿名 VMA 不再合并）。只给 >=1MB 的映射
+  // 命名，调用次数从「每条 mmap」降到几百次量级。
+  constexpr size_t kNameMinBytes = size_t{1} << 20;
+  if (!enabled || base == nullptr || size < kNameMinBytes || name == nullptr ||
+      name[0] == '\0') {
+    return;
+  }
+  ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+          reinterpret_cast<unsigned long>(base), static_cast<unsigned long>(size),
+          reinterpret_cast<unsigned long>(name));
+#else
+  (void)base;
+  (void)size;
+  (void)name;
+#endif
+}
+
 bool SyscallCancelled(GuestThreadManager& threads) {
   GuestThread* thread = threads.Current();
   return thread != nullptr && thread->should_cancel_at_point();
@@ -1461,6 +1511,8 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
     if (memory == MAP_FAILED) {
       return GuestSyscallResult::Error(errno);
     }
+    NameAnonVma(memory, size,
+                mmap_label.empty() ? "guest-mmap" : mmap_label.c_str());
     if (!anonymous) {
       size_t consumed = 0;
       while (consumed < size) {
@@ -1517,8 +1569,15 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
     }
     return GuestSyscallResult::Ok(reinterpret_cast<uint64_t>(memory));
   }
-  if (!anonymous && (flags & kLinuxMapShared) == 0 &&
-      requested_protection == PROT_READ) {
+  // 私有文件映射快路径：直接让宿主建立 MAP_PRIVATE 文件映射，而不是在匿名页上
+  // 里整段 pread 一份。旧行为只覆盖 PROT_READ，其它保护（常见的是 ashmem 里
+  // 整份 .so 的 PROT_READ|PROT_WRITE 自查/重定位映射）会落到下面「Reserve 匿名
+  // 区 + pread 整段 + mprotect」的慢路径：把几十 MB 文件内容提前拷成匿名脏页，
+  // 宿主不访问的页也全部常驻（实测 libamapr/libamaphorus/libamaptbt/libamaploc
+  // 等合计约 100MB 的 Pss_Dirty 匿名副本）。改成真正的文件映射后：
+  //   - 未触碰页不常驻，触碰后是可回收的干净文件页（只读）；
+  //   - 可写映射由内核按页 COW，只有真正写过的页才变脏，语义与 Linux 一致。
+  if (!anonymous && (flags & kLinuxMapShared) == 0 && size != 0) {
     const long host_page_size = ::sysconf(_SC_PAGESIZE);
     const int host_fd = HostFd(arguments[4]);
     if (host_page_size > 0 && host_fd >= 0 &&
@@ -1527,27 +1586,52 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       // Linux permits a file mapping whose page-rounded length runs past
       // EOF (touching pages beyond EOF faults with SIGBUS). Requiring
       // offset + size <= st_size breaks legitimate whole-file mappings
-      // whose end is not page aligned and forces eager copies.
+      // whose end is not page aligned and forces eager copies. 只读映射沿用
+      // 这个宽松条件；可写映射要求整个 [offset, offset+size) 都有文件内容
+      // 后备，避免 guest 写无后备页触发宿主 SIGBUS 直接杀进程。
       if (::fstat(host_fd, &file_stat) == 0 &&
           file_stat.st_size >= 0 &&
           arguments[5] <= static_cast<uint64_t>(file_stat.st_size)) {
-        void *memory = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, host_fd,
-                              static_cast<off_t>(arguments[5]));
-        if (memory != MAP_FAILED) {
-          if ((reinterpret_cast<uintptr_t>(memory) & (guest_page_size_ - 1)) !=
-              0) {
-            ::munmap(memory, size);
-          } else if (!address_space_.Adopt(memory, size, requested_protection,
-                                           mmap_file_label.empty()
-                                               ? "guest-mmap-file"
-                                               : mmap_file_label.c_str(),
-                                           nullptr,
-                                           GuestMemoryKind::kGeneric, 0,
-                                           guest_page_size_)) {
-            ::munmap(memory, size);
-            return GuestSyscallResult::Error(ENOMEM);
-          } else {
-            return GuestSyscallResult::Ok(reinterpret_cast<uint64_t>(memory));
+        const uint64_t file_size = static_cast<uint64_t>(file_stat.st_size);
+        const bool read_only = requested_protection == PROT_READ;
+        const bool fully_backed = file_size - arguments[5] >= size;
+        if (read_only || fully_backed) {
+          void *memory = ::mmap(nullptr, size, requested_protection,
+                                MAP_PRIVATE, host_fd,
+                                static_cast<off_t>(arguments[5]));
+          if (memory != MAP_FAILED) {
+            if ((reinterpret_cast<uintptr_t>(memory) &
+                 (guest_page_size_ - 1)) != 0) {
+              ::munmap(memory, size);
+            } else if (!address_space_.Adopt(
+                           memory, size, requested_protection,
+                           mmap_file_label.empty() ? "guest-mmap-file"
+                                                   : mmap_file_label.c_str(),
+                           nullptr, GuestMemoryKind::kGeneric, 0,
+                           guest_page_size_)) {
+              ::munmap(memory, size);
+              return GuestSyscallResult::Error(ENOMEM);
+            } else {
+              // 只读文件 mmap（系统字体/framework.jar 等）：登记干净页回收。
+              // 可写映射不登记：回收器的 MADV_DONTNEED 会丢弃私有 COW 修改。
+              if (read_only) {
+                nestvm::memory::RegisterCleanFileRange(memory, size);
+              }
+#if defined(__ANDROID__)
+              if (size >= (1u << 20)) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "NestVmMmapFile",
+                    "fast %s size=%zu prot=0x%x fd=%llu label=%s",
+                    read_only ? "ro" : "rw", size,
+                    static_cast<unsigned>(requested_protection),
+                    static_cast<unsigned long long>(arguments[4]),
+                    mmap_file_label.empty() ? "guest-mmap-file"
+                                            : mmap_file_label.c_str());
+              }
+#endif
+              return GuestSyscallResult::Ok(
+                  reinterpret_cast<uint64_t>(memory));
+            }
           }
         }
       }

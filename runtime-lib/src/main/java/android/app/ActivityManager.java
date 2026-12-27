@@ -98,7 +98,22 @@ public class ActivityManager {
     /** AOSP ActivityManager.getDeviceConfigurationInfo()（GLES 能力描述）。 */
     public android.content.pm.ConfigurationInfo getDeviceConfigurationInfo() {
         android.content.pm.ConfigurationInfo info = new android.content.pm.ConfigurationInfo();
-        info.reqGlEsVersion = 0x30002;
+        // 取宿主设备真实 GLES 版本（ro.opengles.version，十进制整数）。此前硬编码
+        // 3.2 会让地图引擎尝试创建 ES3.2 上下文，在只支持 3.1 的设备（含模拟器）
+        // 上 EGL_BAD_CONFIG 失败 → 地图空白。
+        int version = 0;
+        String raw = android.content.VmContext.getSystemProperty("ro.opengles.version", "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                version = raw.startsWith("0x") || raw.startsWith("0X")
+                        ? Integer.parseInt(raw.substring(2), 16)
+                        : Integer.parseInt(raw);
+            } catch (NumberFormatException ignored) {
+                version = 0;
+            }
+        }
+        if (version == 0) version = 0x30001;
+        info.reqGlEsVersion = version;
         return info;
     }
 

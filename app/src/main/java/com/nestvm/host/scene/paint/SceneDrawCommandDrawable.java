@@ -50,7 +50,6 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private static final int OP_DRAW_ARC = 20;
     private static final int OP_DRAW_PATH = 21;
     private static final int OP_DRAW_PATH_SHADER = 22;
-    private static int sDbgRound, sDbgPath, sDbgBitmap;
     private static final PorterDuff.Mode[] PORTER_MODES = PorterDuff.Mode.values();
     private static final Paint.Align[] ALIGNS = Paint.Align.values();
     private static final PorterDuffXfermode[] XFERMODES = new PorterDuffXfermode[PORTER_MODES.length];
@@ -125,6 +124,12 @@ public final class SceneDrawCommandDrawable extends Drawable {
                             || count > 16_777_216L
                             || in.remaining() < count * 4L) {
                         return null;
+                    }
+                    if (count > 500_000L) {
+                        StackTraceElement[] st = new Throwable().getStackTrace();
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < Math.min(6, st.length); i++) sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append(':').append(st[i].getLineNumber()).append(' ');
+                        android.util.Log.w("NestVmBigBmp", "op-draw-bitmap " + width + "x" + height + " " + sb);
                     }
                     int[] pixels = new int[(int) count];
                     for (int i = 0; i < pixels.length; i++) pixels[i] = in.getInt();
@@ -436,11 +441,6 @@ public final class SceneDrawCommandDrawable extends Drawable {
             filterMode = ((flags >> 8) & 0x1f) - 1;
             blendMode = ((flags >> 13) & 0x1f) - 1;
         }
-        if (sDbgBitmap++ < 40 && (bitmapAlpha != 255 || filterMode >= 0 || blendMode >= 0)) {
-            android.util.Log.i("NestVmUiCmd", "BM " + bitmap.getWidth() + "x" + bitmap.getHeight()
-                    + " dst=" + command.dstRect() + " a=" + bitmapAlpha + " fm=" + filterMode
-                    + " fc=" + Integer.toHexString(command.color) + " blend=" + blendMode);
-        }
         paint.setAlpha((alpha * bitmapAlpha + 127) / 255);
         ColorFilter filter = colorFilter;
         if (filterMode >= 0 && filterMode < PORTER_MODES.length) {
@@ -494,10 +494,6 @@ public final class SceneDrawCommandDrawable extends Drawable {
         RectF rect = command.rectF();
         float rx = command.i[0] / 4096f;
         float ry = command.i[1] / 4096f;
-        if (sDbgRound++ < 50 && rect.width() > 80f) {
-            android.util.Log.i("NestVmUiCmd", "RR " + rect + " rx=" + rx + " color="
-                    + Integer.toHexString(command.color) + " a=" + alpha);
-        }
         canvas.drawRoundRect(rect, rx, ry, paint);
         canvas.restore();
     }
@@ -537,11 +533,6 @@ public final class SceneDrawCommandDrawable extends Drawable {
         float blurRadius = command.f[0];
         int blurStyle = command.i[6];
         int blendMode = command.i[7];
-        if (sDbgPath++ < 40 && (blurRadius > 0f || blendMode >= 0)) {
-            android.util.Log.i("NestVmUiCmd", "PATH blur=" + blurRadius + " bs=" + blurStyle
-                    + " blend=" + blendMode + " color=" + Integer.toHexString(command.color)
-                    + " cmds=" + (command.pathCommands == null ? 0 : command.pathCommands.length));
-        }
         if (blurRadius > 0f) {
             BlurMaskFilter.Blur[] styles = BlurMaskFilter.Blur.values();
             paint.setMaskFilter(new BlurMaskFilter(blurRadius,

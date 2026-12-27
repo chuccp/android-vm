@@ -29,6 +29,8 @@ Value BitmapNativeGetPixelValue(VMState& state, VObject* self, const Value* args
                                 bool* ok);
 Value BitmapNativeSetPixelValue(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
+Value BitmapNativeCompressToBytes(VMState& state, VObject* self, const Value* args,
+                                  size_t n, bool* ok);
 Value BitmapNativeReadPixels(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok);
 Value BitmapNativeWritePixels(VMState& state, VObject* self, const Value* args, size_t n,

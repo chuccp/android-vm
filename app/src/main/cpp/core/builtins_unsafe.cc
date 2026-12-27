@@ -625,7 +625,7 @@ Value ReflectAsMember(VMState& state, VObject* expected_class, VObject* handle, 
     *ok = false;
     return Value{};
   }
-  const std::string& exp = expected != nullptr ? expected->descriptor : std::string();
+  const std::string exp = expected != nullptr ? std::string(expected->descriptor) : std::string();
   VObject* mirror = nullptr;
   if (exp == "Ljava/lang/reflect/Field;") {
     if (field == nullptr) {

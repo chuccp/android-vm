@@ -2,6 +2,7 @@
 #include "runtime_lib/diag_log.h"
 #include "nativevm/external_call.h"
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace nestvm::nativevm {
 
@@ -409,10 +410,31 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     return finish(set_result(0));
   }
+  const bool debug_heap = owner.guest_heap_->DebugTrackingEnabled();
+  auto capture_debug_chain = [&](uint64_t chain[3]) {
+    chain[0] = chain[1] = chain[2] = 0;
+    if (!debug_heap) return;
+    uint64_t fp = cpu.ReadX(29);
+    for (int i = 0; i < 3 && fp != 0; ++i) {
+      uint64_t frame[2] = {};
+      if (!cpu.ReadGuestMemory(fp, frame, sizeof(frame))) break;
+      chain[i] = frame[1];
+      if (frame[0] <= fp) break;
+      fp = frame[0];
+    }
+  };
+  const uint32_t debug_tid = static_cast<uint32_t>(::gettid());
   if (name == "malloc") {
     const uint64_t size = cpu.ReadX(0);
     const uint64_t address =
         owner.guest_heap_->Allocate(static_cast<size_t>(size), 16, error);
+    uint64_t chain[3];
+    capture_debug_chain(chain);
+    if (debug_heap) {
+      owner.guest_heap_->SetDebugOrigin(address, cpu.ReadX(30), chain);
+      owner.guest_heap_->RecordDebugEvent(address, 'M', cpu.ReadX(30), chain,
+                                          debug_tid);
+    }
     return finish(set_result(address));
   }
   if (name == "malloc_usable_size") {
@@ -429,6 +451,13 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     const uint64_t result = owner.guest_heap_->Calloc(
         static_cast<size_t>(count), static_cast<size_t>(size), error);
+    uint64_t chain[3];
+    capture_debug_chain(chain);
+    if (debug_heap) {
+      owner.guest_heap_->SetDebugOrigin(result, cpu.ReadX(30), chain);
+      owner.guest_heap_->RecordDebugEvent(result, 'C', cpu.ReadX(30), chain,
+                                          debug_tid);
+    }
     return finish(set_result(result));
   }
   if (name == "realloc") {
@@ -436,10 +465,38 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     const uint64_t new_size = cpu.ReadX(1);
     const uint64_t result = owner.guest_heap_->Realloc(
         old_address, static_cast<size_t>(new_size), error);
+    if (result != 0) {
+      if (debug_heap) {
+        uint64_t chain[3];
+        capture_debug_chain(chain);
+        if (result == old_address) {
+          owner.guest_heap_->SetDebugOrigin(result, cpu.ReadX(30), chain);
+        } else {
+          if (old_address != 0) {
+            owner.guest_heap_->RecordDebugEvent(old_address, 'R', cpu.ReadX(30),
+                                                 chain, debug_tid);
+            owner.guest_heap_->SetDebugOrigin(old_address, 0);
+          }
+          owner.guest_heap_->SetDebugOrigin(result, cpu.ReadX(30), chain);
+        }
+        owner.guest_heap_->RecordDebugEvent(result, 'M', cpu.ReadX(30), chain,
+                                            debug_tid);
+      }
+    }
     return finish(set_result(result));
   }
   if (name == "free") {
-    owner.guest_heap_->Free(cpu.ReadX(0));
+    const uint64_t address = cpu.ReadX(0);
+    if (debug_heap) {
+      if (address != 0) {
+        uint64_t chain[3];
+        capture_debug_chain(chain);
+        owner.guest_heap_->RecordDebugEvent(address, 'F', cpu.ReadX(30), chain,
+                                            debug_tid);
+      }
+      owner.guest_heap_->SetDebugOrigin(address, 0);
+    }
+    owner.guest_heap_->Free(address);
     return finish(set_result(0));
   }
   if (name == "posix_memalign") {

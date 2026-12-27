@@ -7,6 +7,10 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <vector>
+#include <zlib.h>
+
+#include "core/class_linker.h"
 
 #include "core/bitmap_pixels.h"
 #include "core/exception.h"
@@ -240,6 +244,123 @@ Value BitmapNativeSetPixelValue(VMState& state, VObject* self, const Value* args
   if (pixels == nullptr || index < 0 || index >= cap) return Value{};
   pixels[index] = args[1].i;
   return Value{};
+}
+
+
+namespace {
+
+uint32_t PngCrc32(const uint8_t* data, size_t len, uint32_t crc = 0) {
+  static uint32_t table[256];
+  static bool table_ready = false;
+  if (!table_ready) {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+      table[i] = c;
+    }
+    table_ready = true;
+  }
+  crc ^= 0xffffffffu;
+  for (size_t i = 0; i < len; ++i) crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+  return crc ^ 0xffffffffu;
+}
+
+void PngPutBe32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(static_cast<uint8_t>(v >> 24));
+  out.push_back(static_cast<uint8_t>(v >> 16));
+  out.push_back(static_cast<uint8_t>(v >> 8));
+  out.push_back(static_cast<uint8_t>(v));
+}
+
+void PngAppendChunk(std::vector<uint8_t>& out, const char type[4], const uint8_t* data,
+                    size_t len) {
+  PngPutBe32(out, static_cast<uint32_t>(len));
+  size_t start = out.size();
+  out.insert(out.end(), type, type + 4);
+  if (len > 0) out.insert(out.end(), data, data + len);
+  uint32_t crc = PngCrc32(out.data() + start, out.size() - start);
+  PngPutBe32(out, crc);
+}
+
+bool EncodePngFromArgb(const int32_t* pixels, int32_t width, int32_t height, int32_t capacity,
+                       std::vector<uint8_t>* out) {
+  if (pixels == nullptr || width <= 0 || height <= 0) return false;
+  if (static_cast<int64_t>(width) * height > capacity) return false;
+  bool has_alpha = false;
+  for (int64_t i = 0; i < static_cast<int64_t>(width) * height; ++i) {
+    if ((static_cast<uint32_t>(pixels[i]) >> 24) != 0xff) {
+      has_alpha = true;
+      break;
+    }
+  }
+  const int32_t channels = has_alpha ? 4 : 3;
+  const size_t stride = static_cast<size_t>(width) * channels + 1;
+  std::vector<uint8_t> raw(stride * static_cast<size_t>(height));
+  for (int32_t y = 0; y < height; ++y) {
+    uint8_t* row = raw.data() + static_cast<size_t>(y) * stride;
+    row[0] = 0;
+    const int32_t* src = pixels + static_cast<int64_t>(y) * width;
+    for (int32_t x = 0; x < width; ++x) {
+      const uint32_t px = static_cast<uint32_t>(src[x]);
+      const uint8_t a = static_cast<uint8_t>(px >> 24);
+      const uint8_t r = static_cast<uint8_t>(px >> 16);
+      const uint8_t g = static_cast<uint8_t>(px >> 8);
+      const uint8_t b = static_cast<uint8_t>(px);
+      uint8_t* dst = row + 1 + static_cast<size_t>(x) * channels;
+      dst[0] = r;
+      dst[1] = g;
+      dst[2] = b;
+      if (has_alpha) dst[3] = a;
+    }
+  }
+  uLongf comp_bound = compressBound(static_cast<uLong>(raw.size()));
+  std::vector<uint8_t> comp(comp_bound);
+  uLongf comp_len = comp_bound;
+  if (compress2(comp.data(), &comp_len, raw.data(), static_cast<uLong>(raw.size()), 6) != Z_OK) {
+    return false;
+  }
+  out->clear();
+  static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  out->insert(out->end(), kSig, kSig + 8);
+  std::vector<uint8_t> ihdr;
+  PngPutBe32(ihdr, static_cast<uint32_t>(width));
+  PngPutBe32(ihdr, static_cast<uint32_t>(height));
+  ihdr.push_back(8);
+  ihdr.push_back(has_alpha ? 6 : 2);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  PngAppendChunk(*out, "IHDR", ihdr.data(), ihdr.size());
+  PngAppendChunk(*out, "IDAT", comp.data(), comp_len);
+  PngAppendChunk(*out, "IEND", nullptr, 0);
+  return true;
+}
+
+}  // namespace
+
+Value BitmapNativeCompressToBytes(VMState& state, VObject* self, const Value* args,
+                                  size_t n, bool* ok) {
+  *ok = true;
+  if (self == nullptr || n < 2) return Value{};
+  if (BitmapRecycled(self)) return Value{};
+  const int32_t format = args[0].i;
+  // CompressFormat: JPEG=0, PNG=1, WEBP=2. PNG 是图标缓存/截图链路必需路径。
+  if (format != 1) return Value{};
+  const int32_t width = BitmapWidth(self);
+  const int32_t height = BitmapHeight(self);
+  int32_t cap = 0;
+  int32_t* pixels = PixelData(self, &cap);
+  std::vector<uint8_t> encoded;
+  if (!EncodePngFromArgb(pixels, width, height, cap, &encoded)) return Value{};
+  if (state.linker == nullptr) return Value{};
+  VClass* byte_arr = state.linker->FindClass("[B");
+  if (byte_arr == nullptr) return Value{};
+  VArray* arr = state.linker->AllocArray(byte_arr, static_cast<int32_t>(encoded.size()));
+  if (arr == nullptr) return Value{};
+  if (!encoded.empty()) std::memcpy(arr->data(), encoded.data(), encoded.size());
+  Value result{};
+  result.ref = reinterpret_cast<ObjHeader*>(arr);
+  return result;
 }
 
 Value BitmapNativeReadPixels(VMState& state, VObject* self, const Value* args,

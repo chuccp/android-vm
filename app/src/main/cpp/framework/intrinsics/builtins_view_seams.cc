@@ -3,6 +3,7 @@
 //   VmContext 与 VmHostView 两条 seam。）
 
 #include "core/builtins.h"
+#include "apk_resources/session.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 #include "framework/intrinsics/framework_api/app.h"
@@ -138,15 +140,50 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     value.i = HostMetricInt(key, 0);
     return value;
   }
-  if (name == "localeLanguage" || name == "localeCountry") {
+  if (name == "localeLanguage" || name == "localeCountry" ||
+      name == "localeScript") {
     std::string raw;
-    const char* key = name == "localeLanguage" ? "locale.language" : "locale.country";
+    const char* key = name == "localeLanguage"
+                          ? "locale.language"
+                          : (name == "localeCountry" ? "locale.country"
+                                                     : "locale.script");
     nestvm::hostbridge::GetHostValue(key, &raw);
     if (raw.empty()) return Value{};
     std::u16string wide(raw.begin(), raw.end());
     Value value{};
     value.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
     return value;
+  }
+  if (name == "setAppLocale") {
+    // guest Locale.setDefault(locale)：记住应用自选 locale（资源解析时若某
+    // Resources 配置仍是设备 locale 而非应用 locale，则用它参与 config 匹配）。
+    auto read_arg = [&](size_t i) -> std::string {
+      if (args == nullptr || i >= n || args[i].ref == nullptr) return "";
+      return reinterpret_cast<VString*>(const_cast<ObjHeader*>(args[i].ref))
+          ->ToModifiedUtf8();
+    };
+    nestvm::apk::SetPreferredResLocale(read_arg(0), read_arg(1), read_arg(2));
+    return Value{};
+  }
+  if (name == "getSystemProperty") {
+    auto read_arg = [&](size_t i) -> std::string {
+      if (args == nullptr || i >= n || args[i].ref == nullptr) return "";
+      return reinterpret_cast<VString*>(const_cast<ObjHeader*>(args[i].ref))
+          ->ToModifiedUtf8();
+    };
+    const std::string key = read_arg(0);
+    const std::string fallback = read_arg(1);
+    std::string value = fallback;
+#if defined(__ANDROID__)
+    char buffer[PROP_VALUE_MAX] = {};
+    if (!key.empty() && __system_property_get(key.c_str(), buffer) > 0) {
+      value = buffer;
+    }
+#endif
+    std::u16string wide(value.begin(), value.end());
+    Value result{};
+    result.ref = reinterpret_cast<ObjHeader*>(state.linker->AllocString(wide));
+    return result;
   }
   if (name == "networkSsid" || name == "networkBssid" ||
       name == "networkMacAddress") {
@@ -294,13 +331,13 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
       VMethod* target = nullptr;
       for (VMethod& candidate : flags_class->direct_methods) {
         if (candidate.name == "of" && candidate.param_types == want &&
-            candidate.native_fn != nullptr) {
+            candidate.NativeFn() != nullptr) {
           target = &candidate;
           break;
         }
       }
       if (target != nullptr) {
-        return AsIntrinsic(target->native_fn)(state, nullptr, args, n, ok);
+        return AsIntrinsic(target->NativeFn())(state, nullptr, args, n, ok);
       }
     }
     // 无 C++ 实现：按 api_stubs 语义返回 null。
@@ -325,12 +362,12 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
       VMethod* target = nullptr;
       for (VMethod& candidate : ctx_class->direct_methods) {
         if (candidate.name == method->name && candidate.param_types == want &&
-            candidate.native_fn != nullptr) {
+            candidate.NativeFn() != nullptr) {
           target = &candidate;
           break;
         }
       }
-      if (target != nullptr) {        return AsIntrinsic(target->native_fn)(state, bridge_context, args + 1,
+      if (target != nullptr) {        return AsIntrinsic(target->NativeFn())(state, bridge_context, args + 1,
                                               n > 0 ? n - 1 : 0, ok);
       }
     }
@@ -525,7 +562,7 @@ void BindVmHostViewMethods(VClass* klass) {
   if (klass == nullptr) return;
   auto bind = [&](VMethod& method) {
     if (!method.IsStatic() || (method.access_flags & 0x100u) == 0) return;
-    method.bridge_fn = reinterpret_cast<void*>(VmHostViewDispatch);
+    method.SetBridgeFn(reinterpret_cast<void*>(VmHostViewDispatch));
   };
   for (VMethod& method : klass->direct_methods) bind(method);
   for (VMethod& method : klass->virtual_methods) bind(method);
@@ -539,7 +576,7 @@ void BindVmContextMethods(VClass* klass) {
   if (klass == nullptr) return;
   auto bind = [&](VMethod& method) {
     if (!method.IsStatic() || (method.access_flags & 0x100u) == 0) return;
-    method.bridge_fn = reinterpret_cast<void*>(VmContextDispatch);
+    method.SetBridgeFn(reinterpret_cast<void*>(VmContextDispatch));
   };
   for (VMethod& method : klass->direct_methods) bind(method);
   for (VMethod& method : klass->virtual_methods) bind(method);

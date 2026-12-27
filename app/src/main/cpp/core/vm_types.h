@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -101,41 +102,293 @@ enum class ClassStatus : uint8_t {
   kInitialized,
 };
 
+// 紧凑不可变字符串：8B（48 位指针 + 16 位长度打包）替代原 16B（指针+长度）。
+// 构造/赋值把字节驻留进进程级去重字符串池（NUL 结尾，c_str() 可用）；从
+// DexFile 稳定 arena 取得的内容可用 FromStable 零拷贝引用（同样 NUL 结尾）。
+// 长度 >= 65535 的极端字符串存哨兵值，size() 时回退 strlen（数据始终 NUL 结尾）。
+// 这一压缩同时缩小 VMethod(112→80B)、VField(64→48B)、VClass、ParamTypes(24→16B)
+// 以及所有 vector<VmString>，对知乎 20 万方法/字段元数据是净数 MB 收益。
+class VmString {
+ public:
+  static constexpr uint32_t kLongLen = 0xFFFFu;
+  static constexpr uint64_t kPtrMask = (uint64_t{1} << 48) - 1;
+
+  static uint64_t Pack(const char* p, uint32_t n) {
+    const uint64_t addr = reinterpret_cast<uintptr_t>(p) & kPtrMask;
+    const uint64_t len = n >= kLongLen ? kLongLen : n;
+    return (len << 48) | addr;
+  }
+  static VmString FromStable(std::string_view s) {
+    VmString out;
+    const char* p = s.data() != nullptr ? s.data() : "";
+    out.rep_ = Pack(p, static_cast<uint32_t>(s.size()));
+    return out;
+  }
+
+  VmString() = default;
+  VmString(const char* s);
+  explicit VmString(std::string_view s);
+  VmString(const std::string& s) : VmString(std::string_view(s)) {}
+  VmString& operator=(const char* s);
+  VmString& operator=(std::string_view s);
+  VmString& operator=(const std::string& s) { return *this = std::string_view(s); }
+
+  const char* c_str() const { return data(); }
+  const char* data() const {
+    const uintptr_t p = static_cast<uintptr_t>(rep_ & kPtrMask);
+    return p != 0 ? reinterpret_cast<const char*>(p) : "";
+  }
+  size_t size() const {
+    const uint32_t stored = static_cast<uint32_t>(rep_ >> 48);
+    return stored == kLongLen ? std::strlen(data()) : stored;
+  }
+  size_t length() const { return size(); }
+  uint32_t size32() const { return static_cast<uint32_t>(size()); }
+  bool empty() const { return rep_ == 0 || (rep_ >> 48) == 0; }
+  char operator[](size_t i) const { return data()[i]; }
+  char front() const { const size_t n = size(); return n != 0 ? data()[0] : '\0'; }
+  char back() const { const size_t n = size(); return n != 0 ? data()[n - 1] : '\0'; }
+  const char* begin() const { return data(); }
+  const char* end() const { return data() + size(); }
+  std::string_view view() const {
+    const uint32_t stored = static_cast<uint32_t>(rep_ >> 48);
+    const char* p = data();
+    return std::string_view(p, stored == kLongLen ? std::strlen(p) : stored);
+  }
+  operator std::string_view() const { return view(); }
+  operator std::string() const { return std::string(view()); }
+  std::string str() const { return std::string(view()); }
+  std::string substr(size_t pos = 0, size_t n = std::string_view::npos) const {
+    return std::string(view().substr(pos, n));
+  }
+  size_t find(std::string_view needle, size_t pos = 0) const { return view().find(needle, pos); }
+  size_t find(char ch, size_t pos = 0) const { return view().find(ch, pos); }
+  size_t rfind(std::string_view needle, size_t pos = std::string_view::npos) const {
+    return view().rfind(needle, pos);
+  }
+  size_t rfind(char ch, size_t pos = std::string_view::npos) const {
+    return view().rfind(ch, pos);
+  }
+  int compare(std::string_view other) const { return view().compare(other); }
+  bool starts_with(std::string_view prefix) const { return view().starts_with(prefix); }
+  bool ends_with(std::string_view suffix) const { return view().ends_with(suffix); }
+  bool operator==(VmString o) const {
+    const uint64_t a = rep_, b = o.rep_;
+    if (a == b) return true;
+    if (((a >> 48) != 0 && (a >> 48) != kLongLen) &&
+        ((b >> 48) != 0 && (b >> 48) != kLongLen) &&
+        (a >> 48) != (b >> 48)) {
+      return false;
+    }
+    return view() == o.view();
+  }
+  bool operator!=(VmString o) const { return !(*this == o); }
+  bool operator==(std::string_view o) const { return view() == o; }
+  bool operator!=(std::string_view o) const { return !(*this == o); }
+  bool operator==(const char* o) const { return view() == std::string_view(o ? o : ""); }
+  bool operator!=(const char* o) const { return !(*this == o); }
+  bool operator==(const std::string& o) const { return view() == std::string_view(o); }
+  bool operator!=(const std::string& o) const { return !(*this == o); }
+  bool operator<(VmString o) const { return view() < o.view(); }
+
+ private:
+  uint64_t rep_ = 0;
+};
+static_assert(sizeof(VmString) == 8, "VmString compact packed representation");
+inline bool operator==(const char* a, const VmString& b) { return b == a; }
+inline bool operator!=(const char* a, const VmString& b) { return b != a; }
+inline bool operator==(const std::string& a, const VmString& b) { return b == a; }
+inline bool operator!=(const std::string& a, const VmString& b) { return b != a; }
+inline bool operator==(std::string_view a, const VmString& b) { return b == a; }
+inline bool operator!=(std::string_view a, const VmString& b) { return b != a; }
+inline std::string operator+(VmString a, std::string_view b) {
+  std::string out(a.view()); out.append(b); return out;
+}
+inline std::string operator+(std::string_view a, VmString b) {
+  std::string out(a); out.append(b.view()); return out;
+}
+inline std::string operator+(VmString a, const char* b) { return a + std::string_view(b ? b : ""); }
+inline std::string operator+(const char* a, VmString b) { return std::string_view(a ? a : "") + b; }
+inline std::string operator+(VmString a, const std::string& b) { return a + std::string_view(b); }
+inline std::string operator+(const std::string& a, VmString b) { return std::string_view(a) + b; }
+inline std::string operator+(VmString a, VmString b) { return a + b.view(); }
+
 struct VField {
   VClass* declaring = nullptr;
-  std::string name;
-  std::string type_descriptor;  // 如 "I"、"Ljava/lang/String;"
+  VmString name;
+  VmString type_descriptor;  // 如 "I"、"Ljava/lang/String;"
+  dex::DexFile* dex_file = nullptr;
   uint32_t access_flags = 0;
   uint32_t offset = 0;  // instance：对象内字节偏移；static：static_storage 槽号
-  dex::DexFile* dex_file = nullptr;
   uint32_t field_idx = 0;
   bool is_static = false;
-  // Host-reflection field access. Guest fields leave this null and use their
-  // normal object/static slot.
-  bool (*bridge_fn)(VMState& state, VObject* receiver, VField* field,
-                    bool is_get, Value* value, bool* ok) = nullptr;
-  void* bridge_context = nullptr;
+  // 旧 host-reflection field bridge 字段从未被赋值（始终 null），删除后
+  // VField 80B -> 64B；字段访问直接走对象/static 槽。
 };
 
-struct VMethod {
-  VClass* declaring = nullptr;
-  std::string name;
-  std::string shorty;                 // 如 "VII"（首字符为返回类型）
-  std::vector<std::string> param_types;
-  std::string return_type;            // descriptor
-  uint32_t access_flags = 0;
-  const dex::CodeItem* code = nullptr;  // nullptr = abstract/native
-  dex::DexFile* dex_file = nullptr;
-  // 所属 DexFile 的解析缓存快照（ClassLinker 定义方法时绑定；解释器热路径
-  // 借此直接命中 field/method/type/string 缓存，避免每条指令都调用 Resolve*）。
-  DexCache* dex_cache = nullptr;
-  uint32_t method_idx = 0;
+// 紧凑参数描述符列表：24B（与 std::vector 同宽），0/1 个参数内联在对象里，
+// 只有 >=2 参数才堆分配。知乎 20 万+ 方法里大量 0/1 参方法，直接消掉十几万
+// 次小堆分配及 scudo 头开销。元素 16B VmString；提供 vector-like 接口。
+class ParamTypes {
+ public:
+  ParamTypes();
+  ParamTypes(const ParamTypes& other);
+  ParamTypes(ParamTypes&& other) noexcept;
+  ParamTypes(std::initializer_list<VmString> il);
+  explicit ParamTypes(const std::vector<std::string>& v);
+  ~ParamTypes();
+
+  ParamTypes& operator=(const ParamTypes& other);
+  ParamTypes& operator=(ParamTypes&& other) noexcept;
+  ParamTypes& operator=(std::initializer_list<VmString> il);
+  ParamTypes& operator=(const std::vector<std::string>& v);
+  ParamTypes& operator=(std::vector<std::string>&& v);
+
+  size_t size() const {
+    return is_many() ? many().size() : (size_and_flag_ & ~kManyFlag);
+  }
+  bool empty() const { return size() == 0; }
+  const VmString* data() const {
+    return is_many() ? many().data() : &storage_.one;
+  }
+  VmString* data() { return is_many() ? many().data() : &storage_.one; }
+  const VmString* begin() const { return data(); }
+  const VmString* end() const { return data() + size(); }
+  VmString* begin() { return data(); }
+  VmString* end() { return data() + size(); }
+  const VmString& operator[](size_t i) const { return data()[i]; }
+  VmString& operator[](size_t i) { return data()[i]; }
+
+  void reserve(size_t n);
+  void clear();
+  template <typename... Args>
+  VmString& emplace_back(Args&&... args) {
+    if (is_many()) {
+      VmString& out = many().emplace_back(std::forward<Args>(args)...);
+      size_and_flag_ = kManyFlag | static_cast<uint32_t>(many().size());
+      return out;
+    }
+    if ((size_and_flag_ & ~kManyFlag) == 0) {
+      storage_.one = VmString(std::forward<Args>(args)...);
+      size_and_flag_ = 1;
+      return storage_.one;
+    }
+    PromoteToMany(2);
+    VmString& out = many().emplace_back(std::forward<Args>(args)...);
+    size_and_flag_ = kManyFlag | static_cast<uint32_t>(many().size());
+    return out;
+  }
+  void push_back(const VmString& value) { emplace_back(value); }
+  void push_back(VmString&& value) { emplace_back(std::move(value)); }
+
+ private:
+  static constexpr uint32_t kManyFlag = 0x80000000u;
+  union Storage {
+    VmString one;
+    std::vector<VmString>* many;
+    Storage() : one() {}
+    ~Storage() {}
+  };
+  bool is_many() const { return (size_and_flag_ & kManyFlag) != 0; }
+  std::vector<VmString>& many() { return *storage_.many; }
+  const std::vector<VmString>& many() const { return *storage_.many; }
+  void PromoteToMany(size_t reserve_count);
+  void CopyFrom(const ParamTypes& other);
+  void MoveFrom(ParamTypes&& other) noexcept;
+  void ResetEmpty();
+
+  Storage storage_;
+  uint32_t size_and_flag_ = 0;
+};
+static_assert(sizeof(ParamTypes) == 16, "ParamTypes compact: 8B inline VmString + count");
+
+inline bool operator==(const ParamTypes& a, const ParamTypes& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+inline bool operator!=(const ParamTypes& a, const ParamTypes& b) { return !(a == b); }
+inline bool operator==(const ParamTypes& a, const std::vector<std::string>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!(a[i] == b[i])) return false;
+  }
+  return true;
+}
+inline bool operator==(const std::vector<std::string>& a, const ParamTypes& b) { return b == a; }
+inline bool operator!=(const ParamTypes& a, const std::vector<std::string>& b) { return !(a == b); }
+inline bool operator!=(const std::vector<std::string>& a, const ParamTypes& b) { return !(b == a); }
+
+// 只有极少数方法需要 native/JNI/bridge 入口与 Guest Native VM 绑定信息。
+// 以前这些字段直接内联在 VMethod 里（5 个指针 + 64 位 PC + generation，
+// 加上对齐共占 48B），但知乎 20 万+ 个已加载方法中绝大多数只有 dex code，
+// 为了 8MB+ 常驻元数据专门拆成按需分配的侧表：VMethod 本体缩到 112B。
+struct VMethodNativeData {
   void* native_fn = nullptr;  // Intrinsic（core/intrinsic.h）或未派发前为空
   void* jni_native_fn = nullptr;  // RegisterNatives 原始 JNI 函数（经 trampoline 派发）
   void* bridge_fn = nullptr;  // Host reflection bridge dispatcher
   void* bridge_context = nullptr;  // Stable host bridge method metadata
   uint64_t guest_native_pc = 0;  // Guest Native VM 入口（0 = 未绑定）
   uint32_t guest_native_generation = 0;
+};
+
+struct VMethod {
+  VClass* declaring = nullptr;
+  VmString name;
+  ParamTypes param_types;
+  VmString return_type;            // descriptor
+  const dex::CodeItem* code = nullptr;  // nullptr = abstract/native
+  dex::DexFile* dex_file = nullptr;
+  // 两个 u32 紧邻放在指针区前，消除结构尾部 8B 对齐空洞：VMethod 72B。
+  uint32_t access_flags = 0;
+  uint32_t method_idx = 0;
+  VMethodNativeData* native_data = nullptr;
+
+  VMethod() = default;
+  VMethod(const VMethod& other);
+  VMethod(VMethod&& other) noexcept;
+  VMethod& operator=(const VMethod& other);
+  VMethod& operator=(VMethod&& other) noexcept;
+  ~VMethod();
+
+  VMethodNativeData* EnsureNativeData() {
+    if (native_data == nullptr) native_data = new VMethodNativeData();
+    return native_data;
+  }
+  void* NativeFn() const { return native_data ? native_data->native_fn : nullptr; }
+  void SetNativeFn(void* fn) {
+    if (fn == nullptr && native_data == nullptr) return;
+    EnsureNativeData()->native_fn = fn;
+  }
+  void* JniNativeFn() const { return native_data ? native_data->jni_native_fn : nullptr; }
+  void SetJniNativeFn(void* fn) {
+    if (fn == nullptr && native_data == nullptr) return;
+    EnsureNativeData()->jni_native_fn = fn;
+  }
+  void* BridgeFn() const { return native_data ? native_data->bridge_fn : nullptr; }
+  void SetBridgeFn(void* fn) {
+    if (fn == nullptr && native_data == nullptr) return;
+    EnsureNativeData()->bridge_fn = fn;
+  }
+  void* BridgeContext() const { return native_data ? native_data->bridge_context : nullptr; }
+  void SetBridgeContext(void* ctx) {
+    if (ctx == nullptr && native_data == nullptr) return;
+    EnsureNativeData()->bridge_context = ctx;
+  }
+  uint64_t GuestNativePc() const { return native_data ? native_data->guest_native_pc : 0; }
+  void SetGuestNativePc(uint64_t pc) {
+    if (pc == 0 && native_data == nullptr) return;
+    EnsureNativeData()->guest_native_pc = pc;
+  }
+  uint32_t GuestNativeGeneration() const {
+    return native_data ? native_data->guest_native_generation : 0;
+  }
+  void SetGuestNativeGeneration(uint32_t generation) {
+    if (generation == 0 && native_data == nullptr) return;
+    EnsureNativeData()->guest_native_generation = generation;
+  }
 
   bool HasCode() const { return code != nullptr; }
   // 可执行实现面：dex code / intrinsic / JNI native 三者之一。
@@ -143,8 +396,12 @@ struct VMethod {
   // 等）code 为空，但确实是继承来的实现；只看 HasCode 会误选接口抽象声明，
   // 运行期抛 AbstractMethodError。
   bool HasImplementation() const {
-    return code != nullptr || native_fn != nullptr || jni_native_fn != nullptr ||
-           bridge_fn != nullptr || guest_native_pc != 0;
+    return code != nullptr ||
+           (native_data != nullptr &&
+            (native_data->native_fn != nullptr ||
+             native_data->jni_native_fn != nullptr ||
+             native_data->bridge_fn != nullptr ||
+             native_data->guest_native_pc != 0));
   }
   // 热路径每次 invoke 都调用：头文件内联，避免跨 TU 调用开销。
   bool IsStatic() const { return (access_flags & 0x8) != 0; }
@@ -152,7 +409,7 @@ struct VMethod {
 };
 
 struct VClass : ObjHeader {
-  std::string descriptor;  // "Lfoo/Bar;"、"[I"、"I"
+  VmString descriptor;  // "Lfoo/Bar;"、"[I"、"I"
   uint32_t access_flags = 0;
   VClass* super_class = nullptr;
   std::vector<VClass*> interfaces;

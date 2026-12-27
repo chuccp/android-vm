@@ -15,6 +15,7 @@
 #include "framework/intrinsics/framework_builtins.h"
 #include "core/session_data.h"
 #include "core/builtins_api/unsafe.h"
+#include "framework/intrinsics/framework_api/misc.h"
 #include "framework/intrinsics/framework_api/view.h"
 #include "core/lib_object_factory.h"
 #include "core/object_access.h"
@@ -240,6 +241,10 @@ bool IsScrollableGuestView(VObject* view, bool* horizontal) {
 std::string DispatchGuestTouchEvent(VMState* vm_state, VObject* content,
                                     const session::TouchEvent& event) {
   if (vm_state == nullptr || content == nullptr || event.pointer_count <= 0) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmTouchPre",
+                        "early-return vm=%p content=%p ptrs=%d action=%d",
+                        (void*)vm_state, (void*)content, (int)event.pointer_count,
+                        (int)(event.action & 0xff));
     return "channel-ok touch guest-session=absent";
   }
   VMState& state = *vm_state;
@@ -343,7 +348,7 @@ bool AdvanceGuestFlings(VMState* vm_state, int64_t elapsed_ms) {
       vm_state->guest.input.view_overscroll.clear();
       vm_state->guest.input.overscroll_age_ms = -1;
       vm_state->guest.input.overscroll_snapshot_seen = false;
-      vm_state->guest.view.layout_requested = true;
+      RequestGuestLayout(*vm_state);
     }
   }
   auto& flings = vm_state->guest.input.active_flings;

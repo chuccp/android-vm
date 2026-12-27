@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -65,6 +66,20 @@ struct SessionState {
   std::deque<GenericMotionEvent> generic_motion_events;
   std::deque<WebViewEvent> webview_events;
   std::deque<std::vector<uint8_t>> frames;
+  // 宿主 vsync 帧信号：宿主 Choreographer 每个 vsync 调 nativeBeginFrame 递增
+  // frame_seq 并记录帧时间；UI 帧循环把它当作帧边界（每边界至多出一帧）。
+  // 先写 frame_time_nanos 再发布 frame_seq（release/acquire 配对）。
+  std::atomic<uint64_t> frame_seq{0};
+  std::atomic<int64_t> frame_time_nanos{0};
+  // 「非输入唤醒」标志：宿主 vsync 等只写 eventfd、不落任何 pending_* 输入字段的
+  // 唤醒源必须在这里留痕。SessionWakePredicate 原本只看输入字段，于是这类唤醒
+  // 会让 epoll_wait 返回后谓词仍为假，VmThreadWaitEventLoop 带着剩余超时重新睡
+  // 回去 —— 宿主驱动下的帧边界因此每次都退到 last_boundary+21ms 兜底，而不是
+  // 跟着 vsync 走。UI 帧循环在等待返回后清零，保证一次唤醒只消费一次、不空转。
+  std::atomic<bool> wake_pending{false};
+  // 帧循环本次等待是否在等「下一帧边界」。为假时（等 Looper 消息 / 纯空闲）
+  // 不认 vsync 唤醒，否则 guest UI 线程会在界面毫无变化时也按 60Hz 空转。
+  std::atomic<bool> frame_work_pending{false};
   // Guest task currently parked in the 50ms session wait. Native input wakes it
   // immediately instead of waiting for the next timer tick.
   void* waiting_task = nullptr;

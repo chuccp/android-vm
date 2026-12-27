@@ -11,13 +11,17 @@
 #include "bridge/bridge.h"
 #include "framework/input/ui_bridge_input.h"
 #include "bridge/ui_bridge_protocol.h"
+#include "bridge/scene_protocol.h"
 #include "framework/view_snapshot.h"
 #include "runtime_session/app_process_manager.h"
 
 #if defined(__ANDROID__)
 
+#include <android/log.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#include <malloc.h>
+#include <atomic>
 
 #include <chrono>
 #include <condition_variable>
@@ -94,20 +98,77 @@ Java_com_nestvm_host_NativeBridge_nativeUnregisterExternalSurface(
   if (previous != nullptr) ANativeWindow_release(previous);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_nestvm_host_NativeBridge_nativePurgeHostAllocator(JNIEnv*, jclass) {
+#if defined(__ANDROID__) && defined(M_PURGE_ALL)
+  ::mallopt(M_PURGE_ALL, 0);
+#endif
+}
+
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_nestvm_host_NativeBridge_nativeGetViewSnapshot(JNIEnv* env, jclass) {
-  std::vector<uint8_t> bytes;
+  std::shared_ptr<const std::vector<uint8_t>> tree;
+  std::vector<uint8_t> fallback;
   if (auto process = nestvm::session::AppProcessManager::Instance().Active()) {
     std::lock_guard<std::mutex> lock(process->snapshot_mu);
-    bytes = process->last_view_tree;
+    tree = process->last_view_tree;
   } else {
-    bytes = nestvm::bridge::CopyLastPresentedViewTree();
+    fallback = nestvm::bridge::CopyLastPresentedViewTree();
   }
-  if (bytes.empty()) return nullptr;
-  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(bytes.size()));
+  const uint8_t* data = tree != nullptr ? tree->data() : fallback.data();
+  const size_t size = tree != nullptr ? tree->size() : fallback.size();
+  if (size == 0) return nullptr;
+  jbyteArray arr = env->functions->NewByteArray(env, static_cast<jsize>(size));
   if (arr != nullptr) {
-    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(bytes.size()),
-                                       reinterpret_cast<const jbyte*>(bytes.data()));
+    env->functions->SetByteArrayRegion(env, arr, 0, static_cast<jsize>(size),
+                                       reinterpret_cast<const jbyte*>(data));
+  }
+  return arr;
+}
+
+// 整屏像素型 Drawable 规格按句柄回取（宿主首次见到 [kind=6][id] 时调用）。
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_nestvm_host_NativeBridge_nativeGetDrawableSpec(JNIEnv* env, jclass,
+                                                        jlong id) {
+  auto spec = nestvm::framework::GetDrawableSpecByHandle(
+      static_cast<uint64_t>(id));
+  if (!spec || spec->empty()) return nullptr;
+  jbyteArray arr =
+      env->functions->NewByteArray(env, static_cast<jsize>(spec->size()));
+  if (arr != nullptr) {
+    env->functions->SetByteArrayRegion(env, arr, 0,
+                                       static_cast<jsize>(spec->size()),
+                                       reinterpret_cast<const jbyte*>(spec->data()));
+  }
+  return arr;
+}
+
+// 句柄型场景资源负载按句柄回取（宿主首次见到 payload_mode=1 的资源时调用）。
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_nestvm_host_NativeBridge_nativeGetSceneResourcePayload(JNIEnv* env, jclass,
+                                                                jlong handle) {
+  auto payload = nestvm::bridge::GetSceneResourcePayloadByHandle(
+      static_cast<uint64_t>(handle));
+  if (!payload || payload->empty()) return nullptr;
+  static std::atomic<uint64_t> dbg_fetches{0};
+  static std::atomic<uint64_t> dbg_bytes{0};
+  if (payload->size() > 500000) {
+    const uint64_t n = dbg_fetches.fetch_add(1) + 1;
+    const uint64_t b = dbg_bytes.fetch_add(payload->size()) + payload->size();
+    if (n <= 60 || (n % 20) == 0) {
+      __android_log_print(ANDROID_LOG_WARN, "NestVmBigBmp",
+                          "jni-fetch n=%llu handle=%llu size=%zu total_mb=%.1f",
+                          static_cast<unsigned long long>(n),
+                          static_cast<unsigned long long>(handle), payload->size(),
+                          b / 1048576.0);
+    }
+  }
+  jbyteArray arr =
+      env->functions->NewByteArray(env, static_cast<jsize>(payload->size()));
+  if (arr != nullptr) {
+    env->functions->SetByteArrayRegion(
+        env, arr, 0, static_cast<jsize>(payload->size()),
+        reinterpret_cast<const jbyte*>(payload->data()));
   }
   return arr;
 }

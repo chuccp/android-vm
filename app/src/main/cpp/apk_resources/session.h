@@ -10,10 +10,54 @@
 
 namespace nestvm::apk {
 
+// ---- 资源查找生效的 locale（Resources 级；AOSP 每 Resources 一份 Configuration）----
+struct ResLocale {
+  std::string language;
+  std::string script;
+  std::string country;
+  bool empty() const { return language.empty() && script.empty() && country.empty(); }
+};
+
+// 线程局部：当前查找生效的 locale（nullptr = 回落 hostbridge 全局设备 locale）。
+// 背景：config 打分此前只读 hostbridge 全局 locale.language/country，而该全局值会
+// 被任意 Resources 构造/updateConfiguration 覆写（设备 locale 被单个 Resources 的
+// 配置顶掉），同一界面不同字符串会命中不同语言 config（实测高德底部导航栏同时出现
+// 默认/en/zh-rHK 三种）。改为 Resources 内建在查找前压入自己的
+// Configuration.locale；未压入的查找面（无 Resources 对象）口径不变。
+inline const ResLocale*& ThreadResLocaleSlot() {
+  static thread_local const ResLocale* slot = nullptr;
+  return slot;
+}
+inline void SetThreadResLocale(const ResLocale* locale) { ThreadResLocaleSlot() = locale; }
+inline const ResLocale* GetThreadResLocale() { return ThreadResLocaleSlot(); }
+
+// 进程级"应用自选 locale"（locale → zh-Hans 之类）。来源两条：
+//  1. guest Locale.setDefault（VmContext.setAppLocale native 缝）；
+//  2. Resources.updateConfiguration / createConfigurationContext 传入的非设备 locale。
+// 用途：部分 Resources 的 Configuration 停留在设备 locale（如 en-US），直装下应用
+// 按自己的语言（高德 zh-Hans）展示；资源 config 打分时若当前生效 locale 就是设备
+// locale 且存在应用偏好 locale，则改用应用偏好参与匹配。
+// 传空 language 或与设备 locale 相同的 language+country 视为清除（回到设备口径）。
+void SetPreferredResLocale(const std::string& language, const std::string& script,
+                           const std::string& country);
+bool GetPreferredResLocale(ResLocale* out);
+// 非设备 locale 才记录（不清除）；供 Resources 配置通知路径使用。
+void NotePreferredResLocale(const std::string& language, const std::string& script,
+                            const std::string& country);
+
 // 从 APK（zip）或单 DEX 文件提取出的 DEX 字节块
 struct DexBlob {
   std::string name;  // "classes.dex" 等
+  // 自有字节（解压结果）；mmap 缓存命中时为空。
   std::vector<uint8_t> bytes;
+  // 只读 mmap 的磁盘 dex 缓存（跨进程复用）：页来自文件后备、可回收，
+  // 不再把解压后的 ~70MB dex 做成常驻的私有匿名堆内存。
+  std::shared_ptr<const void> mapping;
+  const uint8_t* mapped_data = nullptr;
+  size_t mapped_size = 0;
+
+  const uint8_t* data() const { return mapped_data != nullptr ? mapped_data : bytes.data(); }
+  size_t size() const { return mapped_data != nullptr ? mapped_size : bytes.size(); }
 };
 
 // <meta-data> 投影条目（AOSP PackageParser.parseMetaData 同型语义：
@@ -191,6 +235,8 @@ class Session {
   bool ParseManifest(const std::vector<uint8_t>& axml, std::string* error);
 
   std::string path_;
+  // 只读 APK mmap 后备（stored dex 直接零拷贝视图，不复制进堆）。
+  std::shared_ptr<const void> backing_zip_;
   std::vector<DexBlob> dex_blobs_;
   ManifestInfo manifest_;
   bool has_manifest_ = false;
@@ -251,6 +297,18 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
 bool ReadAssetFile(const std::string& apk_path, const std::string& name,
                    std::vector<uint8_t>* bytes, std::string* error);
 
+// assets/<name> 的零拷贝只读视图（AssetManager.open + AAsset 语义源）：stored
+// （未压缩）entry 的字节在 APK 内连续，直接指向 APK 只读映射（真实 AAsset 同样
+// 是 mmap 语义），不把整条目拷进堆——大资产（如数十 MB 的 bundle）常驻一整份
+// 堆拷贝是纯浪费。deflate / 其它压缩方式返回 false，调用方回落 ReadAssetFile。
+struct AssetView {
+  std::shared_ptr<const void> holder;  // 保活 APK 只读映射
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+};
+bool OpenAssetView(const std::string& apk_path, const std::string& name, AssetView* out,
+                   std::string* error);
+
 // assets/<path>/ 直接子项列表（AssetManager.list 语义源；文件/子目录名去重）。
 // 目录不存在时 out 为空并返回 true（AOSP list 返回空数组/无匹配）。
 bool ListAssetDir(const std::string& apk_path, const std::string& path,
@@ -308,7 +366,8 @@ struct StyleItem {
   uint32_t name = 0;   // attr 资源 id
   uint8_t type = 0;    // Res_value dataType
   uint32_t data = 0;   // Res_value data
-  std::string string;  // TYPE_STRING 时的全局 string pool 值
+  // TYPE_STRING 时指向 arsc 字符串池（零拷贝、稳定）。
+  std::string_view string;
 };
 
 // 已解析 style 的进程内不可变缓存项（style 表来自 APK 内固定 arsc）。

@@ -418,7 +418,7 @@ final class SceneReader {
             resource.generation = in.getInt();
             resource.contentHash = in.getLong();
             resource.kind = in.get() & 0xFF;
-            in.get();
+            int payloadMode = in.get() & 0xFF;
             in.getShort();
             resource.dimensions[0] = in.getInt();
             resource.dimensions[1] = in.getInt();
@@ -426,6 +426,22 @@ final class SceneReader {
             resource.colorSpace = in.getInt();
             if (resource.kind < 1 || resource.kind > 5) {
                 throw new IllegalArgumentException("bad scene resource kind");
+            }
+            if (payloadMode == 1) {
+                // 句柄型负载：只带 8 字节句柄，真实字节由 SceneResourcePayloads 回取。
+                int handleLength = checkedLength(in.getInt(), in.remaining(),
+                        SceneSemantics.MAX_RESOURCE_BYTES);
+                if (handleLength != 8) {
+                    throw new IllegalArgumentException("bad scene resource handle");
+                }
+                resource.handle = in.getLong();
+                if (resources.put(resource.resourceId, resource) != null) {
+                    throw new IllegalArgumentException("duplicate scene resource id");
+                }
+                continue;
+            }
+            if (payloadMode != 0) {
+                throw new IllegalArgumentException("bad scene resource payload mode");
             }
             int size = checkedLength(in.getInt(), in.remaining(),
                     SceneSemantics.MAX_RESOURCE_BYTES);

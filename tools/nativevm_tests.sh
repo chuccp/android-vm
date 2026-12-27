@@ -102,6 +102,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -147,6 +154,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -200,6 +214,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -245,6 +266,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -289,6 +317,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -314,6 +349,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -359,6 +401,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -412,6 +461,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -457,6 +513,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -502,6 +565,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -547,6 +617,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -592,6 +669,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -637,6 +721,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -681,6 +772,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -705,6 +803,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -729,6 +834,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -753,6 +865,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -785,6 +904,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/elf_image.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
@@ -829,6 +955,13 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/nativevm/vm_address_space.cc" \
   "$CPP/nativevm/a64_cpu.cc" \
   "$CPP/nativevm/a64_cpu_fp.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_wide.cc" \
+  "$CPP/nativevm/a64_cpu_fp_byelem.cc" \
+  "$CPP/nativevm/a64_cpu_fp_simd_fp.cc" \
+  "$CPP/nativevm/a64_cpu_ctrl.cc" \
+  "$CPP/nativevm/a64_cpu_alu.cc" \
+  "$CPP/nativevm/a64_cpu_atomic.cc" \
   "$CPP/nativevm/a64_cpu_jit.cc" \
   "$CPP/nativevm/a64_cpu_state.cc" \
   "$CPP/nativevm/a64_cpu_vector.cc" \
