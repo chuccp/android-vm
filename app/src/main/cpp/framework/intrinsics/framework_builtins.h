@@ -247,6 +247,7 @@ void RegisterGuestDrawableResource(VMState& state, VObject* drawable, uint32_t r
                                    bool include_state_refs);
 uint32_t ResolveGuestDrawableResource(VObject* drawable);
 VObject* FindGuestBitmapDrawableInGraph(VObject* root);
+VObject* FindGuestBitmapInGraph(VObject* root);
 void ResetGuestDrawableResources();
 
 // Context.getResources() 单例落点（AOSP app Resources；semface/宿主测试装配）。

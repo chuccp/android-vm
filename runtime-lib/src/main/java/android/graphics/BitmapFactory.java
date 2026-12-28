@@ -58,7 +58,9 @@ public class BitmapFactory {
         final int sample = opts == null || opts.inSampleSize <= 0 ? 1 : opts.inSampleSize;
         final boolean justBounds = opts != null && opts.inJustDecodeBounds;
         final int[] outInfo = new int[2];
+        android.util.Log.i("NestVmBmpFactory", "decodeByteArray len=" + length + " sample=" + sample + " bounds=" + justBounds);
         long pixels = nativeDecodePixels(data, offset, length, sample, justBounds, outInfo);
+        android.util.Log.i("NestVmBmpFactory", "decodeByteArray result pixels=" + pixels + " w=" + outInfo[0] + " h=" + outInfo[1]);
         if (opts != null) {
             opts.outWidth = outInfo[0];
             opts.outHeight = outInfo[1];

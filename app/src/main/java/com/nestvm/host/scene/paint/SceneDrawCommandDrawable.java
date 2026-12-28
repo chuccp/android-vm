@@ -131,10 +131,8 @@ public final class SceneDrawCommandDrawable extends Drawable {
                         for (int i = 0; i < Math.min(6, st.length); i++) sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append(':').append(st[i].getLineNumber()).append(' ');
                         android.util.Log.w("NestVmBigBmp", "op-draw-bitmap " + width + "x" + height + " " + sb);
                     }
-                    int[] pixels = new int[(int) count];
-                    for (int i = 0; i < pixels.length; i++) pixels[i] = in.getInt();
-                    command.bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                    command.bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+                    command.bitmap = SceneBitmapCodec.decodeArgbInts(
+                            in, width, height, (int) count);
                 } else if (command.op == OP_DRAW_IMAGE_RESOURCE) {
                     long ignored = Integer.toUnsignedLong(in.getInt());
                     if (ignored > in.remaining()) return null;
@@ -210,6 +208,25 @@ public final class SceneDrawCommandDrawable extends Drawable {
             return new SceneDrawCommandDrawable(commands, bitmapLookup);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /** 原始位图命令（OP_DRAW_BITMAP）内联解码的 Bitmap 总字节数（用于缓存预算）。 */
+    long ownedBitmapBytes() {
+        long bytes = 0;
+        for (Command c : commands) {
+            Bitmap b = c.bitmap;
+            if (b != null && !b.isRecycled()) bytes += b.getByteCount();
+        }
+        return bytes;
+    }
+
+    /** 回收本 drawable 独占的内联解码位图；被缓存淘汰/资源失效时调用，避免 native 像素常驻。 */
+    void releaseOwnedBitmaps() {
+        for (Command c : commands) {
+            Bitmap b = c.bitmap;
+            c.bitmap = null;
+            if (b != null && !b.isRecycled()) b.recycle();
         }
     }
 

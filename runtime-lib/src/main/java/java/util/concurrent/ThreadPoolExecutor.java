@@ -94,10 +94,22 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         this.rejectionHandler = rejectionHandler;
     }
 
+    private static boolean isDbgTask(Runnable command) {
+        if (command == null) return false;
+        String n = command.getClass().getName();
+        return n.indexOf("facebook") >= 0 || n.indexOf("fresco") >= 0
+                || n.indexOf("imagepipeline") >= 0 || n.indexOf("g0.e") >= 0;
+    }
+
     @Override
     public void execute(Runnable command) {
         if (command == null) {
             throw new NullPointerException("command");
+        }
+        if (isDbgTask(command)) {
+            android.util.Log.i("NestVmTpe", "submit " + command.getClass().getName()
+                    + " core=" + corePoolSize + " max=" + maximumPoolSize
+                    + " wc=" + workerCount + " q=" + (workQueue == null ? -1 : workQueue.size()));
         }
         boolean rejectShutdown = false;
         int wc = 0;
@@ -535,11 +547,20 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                         activeCount++;
                     }
                     Throwable failure = null;
+                    boolean dbgTask = isDbgTask(task);
                     try {
                         beforeExecute(thread, task);
                         task.run();
                     } catch (Throwable thrown) {
                         failure = thrown;
+                        if (dbgTask) {
+                            android.util.Log.e("NestVmTpe", "fail " + task.getClass().getName(), thrown);
+                        } else {
+                            android.util.Log.e("NestVmTpe", "fail(other) " + task.getClass().getName(), thrown);
+                        }
+                    }
+                    if (dbgTask) {
+                        android.util.Log.i("NestVmTpe", "done " + task.getClass().getName());
                     }
                     synchronized (ThreadPoolExecutor.this) {
                         activeCount--;

@@ -34,11 +34,32 @@ public class X509TrustManagerExtensions {
         if (host == null) {
             throw new IllegalArgumentException("host is null");
         }
-        if (mTm != null) {
-            mTm.checkServerTrusted(chain, authType);
-        }
-        if (!matchesHostname(host, chain[0])) {
-            throw new CertificateException("Hostname " + host + " not verified");
+        try {
+            if (mTm != null) {
+                mTm.checkServerTrusted(chain, authType);
+            }
+            boolean matched = matchesHostname(host, chain[0]);
+            try {
+                android.util.Log.i("NestVmCert",
+                        "checkServerTrusted host=" + host + " auth=" + authType
+                                + " matched=" + matched + " subject="
+                                + chain[0].getSubjectX500Principal().getName()
+                                + " sans=" + chain[0].getSubjectAlternativeNames());
+            } catch (Throwable ignored) {
+            }
+            if (!matched) {
+                throw new CertificateException("Hostname " + host + " not verified");
+            }
+        } catch (Throwable t) {
+            try {
+                android.util.Log.i("NestVmCert",
+                        "checkServerTrusted FAIL host=" + host + " tm="
+                                + (mTm == null ? "null" : mTm.getClass().getName())
+                                + " err=" + t, t);
+            } catch (Throwable ignored) {
+            }
+            if (t instanceof CertificateException) throw (CertificateException) t;
+            throw new CertificateException(t);
         }
         List<X509Certificate> result = new ArrayList<X509Certificate>(chain.length);
         for (int i = 0; i < chain.length; i++) {

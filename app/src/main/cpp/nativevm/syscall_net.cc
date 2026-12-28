@@ -2,8 +2,14 @@
 #include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
 
+#include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace nestvm::nativevm {
 using namespace syscall_internal;
@@ -52,6 +58,11 @@ GuestSyscallResult GuestSyscallDispatcher::Socket(int domain, int type,
     files_[guest_fd].guest_path =
         "socket:[" + std::to_string(guest_fd) + "]";
   }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmNet", "socket domain=%d type=0x%x proto=%d -> gfd=%llu hfd=%d",
+                      domain, static_cast<unsigned>(type), protocol,
+                      static_cast<unsigned long long>(guest_fd), host_fd);
+#endif
   return GuestSyscallResult::Ok(guest_fd);
 }
 
@@ -204,10 +215,26 @@ GuestSyscallResult GuestSyscallDispatcher::Connect(uint64_t guest_fd,
       !address_space_.IsReadable(address, address_length)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  return ::connect(host_fd, reinterpret_cast<const sockaddr *>(address),
-                   static_cast<socklen_t>(address_length)) == 0
-             ? GuestSyscallResult::Ok()
-             : GuestSyscallResult::Error(errno);
+  const int rc = ::connect(host_fd, reinterpret_cast<const sockaddr *>(address),
+                           static_cast<socklen_t>(address_length));
+  if (rc == 0) return GuestSyscallResult::Ok();
+  const int err = errno;
+#if defined(__ANDROID__)
+  const sockaddr *sa = reinterpret_cast<const sockaddr *>(address);
+  int fam = sa != nullptr ? sa->sa_family : -1;
+  int port = 0;
+  if (sa != nullptr && fam == AF_INET) {
+    const auto *s4 = reinterpret_cast<const sockaddr_in *>(sa);
+    port = ntohs(s4->sin_port);
+  } else if (sa != nullptr && fam == AF_INET6) {
+    const auto *s6 = reinterpret_cast<const sockaddr_in6 *>(sa);
+    port = ntohs(s6->sin6_port);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmNet", "connect gfd=%llu hfd=%d fam=%d port=%d len=%llu -> rc=%d errno=%d",
+                      static_cast<unsigned long long>(guest_fd), host_fd, fam, port,
+                      static_cast<unsigned long long>(address_length), rc, err);
+#endif
+  return GuestSyscallResult::Error(err);
 }
 
 GuestSyscallResult
@@ -531,11 +558,33 @@ GuestSyscallDispatcher::SetSockOpt(uint64_t guest_fd, int level, int option,
   if (host_fd < 0)
     return GuestSyscallResult::Error(EBADF);
   if (get) {
-    socklen_t host_length = static_cast<socklen_t>(length);
-    return ::getsockopt(host_fd, level, option, reinterpret_cast<void *>(value),
-                        &host_length) == 0
-               ? GuestSyscallResult::Ok()
-               : GuestSyscallResult::Error(errno);
+    uint32_t guest_length = 0;
+    if (!address_space_.IsWritable(length, 4) ||
+        !address_space_.ReadU32(length, &guest_length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    if (!address_space_.IsWritable(value, guest_length)) {
+      return GuestSyscallResult::Error(EFAULT);
+    }
+    socklen_t host_length = static_cast<socklen_t>(guest_length);
+    const int rc = ::getsockopt(host_fd, level, option,
+                                reinterpret_cast<void *>(value), &host_length);
+    const int err = errno;
+#if defined(__ANDROID__)
+    if (level == SOL_SOCKET && option == SO_ERROR) {
+      int so_err = -1;
+      if (rc == 0 && guest_length >= sizeof(int)) {
+        std::memcpy(&so_err, reinterpret_cast<const void *>(value), sizeof(int));
+      }
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNet",
+                          "getsockopt SO_ERROR gfd=%llu hfd=%d rc=%d err=%d val=%d",
+                          static_cast<unsigned long long>(guest_fd), host_fd, rc,
+                          rc == 0 ? 0 : err, so_err);
+    }
+#endif
+    if (rc != 0) return GuestSyscallResult::Error(err);
+    address_space_.WriteU32(length, static_cast<uint32_t>(host_length));
+    return GuestSyscallResult::Ok();
   }
   return ::setsockopt(host_fd, level, option,
                       reinterpret_cast<const void *>(value),

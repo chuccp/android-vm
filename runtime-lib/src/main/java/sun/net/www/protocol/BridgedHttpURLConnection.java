@@ -125,6 +125,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     }
 
     private void doConnect(URL target, int redirects) throws IOException {
+        android.util.Log.i("NestVmHttp", "connect " + target);
         String host = target.getHost();
         int port = target.getPort() != -1 ? target.getPort() : target.getDefaultPort();
         int connectTimeout = getConnectTimeout();

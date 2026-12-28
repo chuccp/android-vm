@@ -362,6 +362,20 @@ Value CMGetNetworkInfo(VMState& state, VObject*, const Value* args, size_t n, bo
   return r;
 }
 
+Value CMGetNetworkInfoForNetwork(VMState& state, VObject*, const Value* args, size_t n,
+                                  bool* ok) {
+  *ok = true;
+  Value r{};
+  // API 23+: ConnectivityManager.getNetworkInfo(Network)。TTNet/Cronet 的
+  // NetworkChangeNotifierAutoDetect 用该方法把活动 Network 映射为
+  // NetworkInfo.getType()/getSubtype()，从而计算 ConnectionType。若缺此实现会
+  // 落到 false stub 返回 null，Cronet 会把网络判定为 CONNECTION_NONE，
+  // 图片等走 TTNet 的请求永远不会发起。
+  if (BootNetworkOffline() || n < 1 || args[0].ref == nullptr) return r;
+  r.ref = NewNetworkInfo(state, HostActiveTransportType());
+  return r;
+}
+
 Value CMGetAllNetworks(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
@@ -613,6 +627,8 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
                        CMGetActiveNetworkInfo);
     AddIntrinsicMethod(cm, "getNetworkInfo", {"I"}, "Landroid/net/NetworkInfo;", kPub,
                        CMGetNetworkInfo);
+    AddIntrinsicMethod(cm, "getNetworkInfo", {"Landroid/net/Network;"},
+                       "Landroid/net/NetworkInfo;", kPub, CMGetNetworkInfoForNetwork);
     AddIntrinsicMethod(cm, "getAllNetworks", {}, "[Landroid/net/Network;", kPub,
                        CMGetAllNetworks);
     AddIntrinsicMethod(cm, "getActiveNetwork", {}, "Landroid/net/Network;", kPub,

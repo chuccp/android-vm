@@ -200,8 +200,18 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
   if (!A64BlockCacheEnabled()) return BlockRunResult::kNotApplicable;
   const uint64_t start = context_.pc;
   const uint64_t code_epoch = address_space_.CodeEpoch();
-  auto cached = block_cache_.find(start);
-  if (cached == block_cache_.end() || cached->second.code_epoch != code_epoch) {
+  if (decoded_block_cache_ == nullptr) {
+    decoded_block_cache_ = static_cast<DecodedBlockCacheSlot*>(
+        std::calloc(kDecodedBlockLimit, sizeof(DecodedBlockCacheSlot)));
+    if (decoded_block_cache_ == nullptr) {
+      return BlockRunResult::kNotApplicable;
+    }
+  }
+  const uint64_t hash = (start >> 2) * 0x9E3779B97F4A7C15ull;
+  DecodedBlockCacheSlot& slot =
+      decoded_block_cache_[(hash >> 58) & (kDecodedBlockLimit - 1)];
+  if (slot.block.count == 0 || slot.pc != start ||
+      slot.block.code_epoch != code_epoch) {
     DecodedBlock block;
     block.code_epoch = code_epoch;
     uint64_t pc = start;
@@ -212,37 +222,14 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
       pc += 4;
     }
     if (block.count == 0) {
-      block_cache_.erase(start);
+      slot.pc = 0;
+      slot.block.count = 0;
       return BlockRunResult::kNotApplicable;
     }
-    cached = block_cache_.insert_or_assign(start, std::move(block)).first;
-    // FIFO 封顶：解码块覆盖的是「解释回退」代码，冷块占多数，长期运行会无界
-    // 增长并常驻 scudo。淘汰最老的条目，重新解码的代价只是几十次 guest 取指。
-    auto order_pop = [&]() {
-      if (decoded_block_order_count_ == 0) return;
-      decoded_block_order_head_ =
-          (decoded_block_order_head_ + 1) % kDecodedOrderCap;
-      --decoded_block_order_count_;
-    };
-    auto order_push = [&](uint64_t pc) {
-      if (decoded_block_order_count_ == kDecodedOrderCap) order_pop();
-      const uint32_t tail = (decoded_block_order_head_ +
-                             decoded_block_order_count_) % kDecodedOrderCap;
-      decoded_block_order_[tail] = pc;
-      ++decoded_block_order_count_;
-    };
-    order_push(start);
-    while (block_cache_.size() > kDecodedBlockLimit &&
-           decoded_block_order_count_ != 0) {
-      block_cache_.erase(decoded_block_order_[decoded_block_order_head_]);
-      order_pop();
-    }
-    if (decoded_block_order_count_ > 4 * kDecodedBlockLimit) {
-      decoded_block_order_head_ = 0;
-      decoded_block_order_count_ = 0;
-    }
+    slot.pc = start;
+    slot.block = block;
   }
-  const DecodedBlock& block = cached->second;
+  const DecodedBlock& block = slot.block;
   size_t instruction_index = 0;
   for (size_t insn_index = 0; insn_index < block.count; ++insn_index) {
     const uint32_t instruction = block.instructions[insn_index];
@@ -1144,6 +1131,19 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
                           (unsigned long long)snap_mgr[14],
                           (unsigned long long)snap_mgr[25],
                           (unsigned long long)snap_mgr[28]);
+      {
+        char comm_path[96] = {};
+        char comm[32] = {};
+        const long ftid = static_cast<long>(::gettid());
+        std::snprintf(comm_path, sizeof(comm_path), "/proc/self/task/%ld/comm", ftid);
+        if (FILE *cf = std::fopen(comm_path, "r")) {
+          if (std::fgets(comm, sizeof(comm), cf) == nullptr) comm[0] = 0;
+          std::fclose(cf);
+        }
+        for (char *c = comm; *c; ++c) if (*c == '\n') *c = 0;
+        __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                            "fault_tid=%ld comm=%s", ftid, comm);
+      }
       __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
                           "kind=%d err=%s pc=0x%llx sp=0x%llx stack_top=0x%llx x2=0x%llx x10=0x%llx x14=0x%llx x30=0x%llx",
                           static_cast<int>(fault_kind_), error.c_str(),
@@ -1536,6 +1536,222 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
             __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
                                 "gblk[%d]@%llx not-found", which,
                                 (unsigned long long)addr);
+          }
+        }
+        {
+          GuestHeapAllocator::BlockInfo info;
+          if (rt->guest_heap().DescribeAllocation(context_.x[20], &info)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "gblk20@%llx start=%llx magic=0x%x class=%u req=%llu blk=%llu ded=%d",
+                (unsigned long long)context_.x[20],
+                (unsigned long long)info.block_start, info.magic,
+                info.class_index, (unsigned long long)info.requested,
+                (unsigned long long)info.block_size, info.dedicated ? 1 : 0);
+            uint64_t origin_chain[4] = {};
+            const uint64_t payload = info.block_start + 32;
+            rt->guest_heap().DebugOriginChain(payload, origin_chain);
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "gorg20 lr=%llx c1=%llx c2=%llx c3=%llx",
+                (unsigned long long)origin_chain[0],
+                (unsigned long long)origin_chain[1],
+                (unsigned long long)origin_chain[2],
+                (unsigned long long)origin_chain[3]);
+            std::vector<GuestHeapAllocator::DebugEvent> history;
+            rt->guest_heap().DebugHistory(payload, &history);
+            for (const auto &ev : history) {
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "ghist20 seq=%llu op=%c tid=%u req=%llu lr=%llx c1=%llx c2=%llx c3=%llx",
+                  (unsigned long long)ev.seq, ev.op, ev.tid,
+                  (unsigned long long)ev.requested,
+                  (unsigned long long)ev.lr,
+                  (unsigned long long)ev.chain[0],
+                  (unsigned long long)ev.chain[1],
+                  (unsigned long long)ev.chain[2]);
+            }
+          } else {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                                "gblk20@%llx not-found",
+                                (unsigned long long)context_.x[20]);
+          }
+          {
+            GuestHeapAllocator::BlockInfo info0;
+            if (rt->guest_heap().DescribeAllocation(context_.x[0], &info0)) {
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "gblk0@%llx start=%llx magic=0x%x class=%u req=%llu blk=%llu ded=%d",
+                  (unsigned long long)context_.x[0],
+                  (unsigned long long)info0.block_start, info0.magic,
+                  info0.class_index, (unsigned long long)info0.requested,
+                  (unsigned long long)info0.block_size, info0.dedicated ? 1 : 0);
+              uint64_t oc[4] = {};
+              const uint64_t p0 = info0.block_start + 32;
+              rt->guest_heap().DebugOriginChain(p0, oc);
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "gorg0 lr=%llx c1=%llx c2=%llx c3=%llx",
+                  (unsigned long long)oc[0], (unsigned long long)oc[1],
+                  (unsigned long long)oc[2], (unsigned long long)oc[3]);
+              std::vector<GuestHeapAllocator::DebugEvent> h0;
+              rt->guest_heap().DebugHistory(p0, &h0);
+              for (const auto &ev : h0) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "NestVmFaultDiag",
+                    "ghist0 seq=%llu op=%c tid=%u req=%llu lr=%llx c1=%llx c2=%llx c3=%llx",
+                    (unsigned long long)ev.seq, ev.op, ev.tid,
+                    (unsigned long long)ev.requested, (unsigned long long)ev.lr,
+                    (unsigned long long)ev.chain[0],
+                    (unsigned long long)ev.chain[1],
+                    (unsigned long long)ev.chain[2]);
+              }
+            } else {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                                  "gblk0@%llx not-found",
+                                  (unsigned long long)context_.x[0]);
+            }
+            {
+              const std::string near0 =
+                  rt->guest_heap().DumpNeighborhood(context_.x[0]);
+              __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                                  "%s", near0.c_str());
+            }
+            {
+              // 诊断：x0 前后邻接块的整体字节（ASCII），定位越界写入来源。
+              const uint64_t start =
+                  context_.x[0] > 0x220 ? context_.x[0] - 0x220 : 0;
+              const size_t len = 0x2a0;
+              std::vector<unsigned char> buf(len, 0);
+              if (start != 0 && address_space_.Read(start, buf.data(), len)) {
+                for (size_t off = 0; off < len; off += 96) {
+                  char line[100] = {};
+                  const size_t chunk = std::min<size_t>(96, len - off);
+                  for (size_t i = 0; i < chunk; ++i) {
+                    const unsigned char c = buf[off + i];
+                    line[i] = (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '.';
+                  }
+                  __android_log_print(
+                      ANDROID_LOG_INFO, "NestVmFaultDiag",
+                      "memaround@%llx: %s",
+                      (unsigned long long)(start + off), line);
+                }
+              }
+            }
+            uint64_t w0[8] = {};
+            if (address_space_.Read(context_.x[0], w0, sizeof(w0))) {
+              char t0[33] = {};
+              const unsigned char *b0 = reinterpret_cast<const unsigned char *>(w0);
+              for (int i = 0; i < 32; ++i) {
+                t0[i] = (b0[i] >= 0x20 && b0[i] < 0x7f) ? static_cast<char>(b0[i]) : '.';
+              }
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "mem0: %llx %llx %llx %llx %llx %llx %llx %llx str=%s",
+                  (unsigned long long)w0[0], (unsigned long long)w0[1],
+                  (unsigned long long)w0[2], (unsigned long long)w0[3],
+                  (unsigned long long)w0[4], (unsigned long long)w0[5],
+                  (unsigned long long)w0[6], (unsigned long long)w0[7], t0);
+            }
+          }
+          {
+            // 查找崩溃指针中出现过的确定性 ASCII 数据（例如 +DRL6lUJ）在
+            // guest 地址空间中的位置，判断它来自堆/文件映射/TLS/栈。
+            const uint64_t kNeedle = 0x4a556c364c52442bull;  // "+DRL6lUJ"
+            const auto scan_ranges = rt->address_space().SnapshotRanges();
+            int hits = 0;
+            std::vector<uint8_t> chunk(64 * 1024);
+            for (const auto &range : scan_ranges) {
+              if (hits >= 12) break;
+              if ((range.protection & PROT_READ) == 0) continue;
+              const uint64_t range_size = range.end - range.begin;
+              if (range_size < 8 || range_size > (256ull << 20)) continue;
+              for (uint64_t off = 0; off + 8 <= range_size && hits < 12;
+                   off += chunk.size()) {
+                const size_t read_size = static_cast<size_t>(
+                    std::min<uint64_t>(chunk.size(), range_size - off));
+                if (!address_space_.Read(range.begin + off, chunk.data(),
+                                         read_size)) {
+                  break;
+                }
+                for (size_t i = 0; i + 8 <= read_size; ++i) {
+                  uint64_t value = 0;
+                  std::memcpy(&value, chunk.data() + i, 8);
+                  if (value != kNeedle) continue;
+                  const uint64_t hit_address = range.begin + off + i;
+                  char context_text[49] = {};
+                  const size_t ctx_start = i >= 16 ? i - 16 : 0;
+                  const size_t ctx_len = std::min<size_t>(
+                      48, read_size - ctx_start);
+                  for (size_t k = 0; k < ctx_len; ++k) {
+                    const unsigned char c = chunk[ctx_start + k];
+                    context_text[k] =
+                        (c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '.';
+                  }
+                  __android_log_print(
+                      ANDROID_LOG_INFO, "NestVmFaultDiag",
+                      "findneedle@%llx range=%s kind=%d range_start=%llx "
+                      "off=0x%llx ctx=%s",
+                      (unsigned long long)hit_address, range.name.c_str(),
+                      static_cast<int>(range.kind),
+                      (unsigned long long)range.begin,
+                      (unsigned long long)(hit_address - range.begin),
+                      context_text);
+                  ++hits;
+                  if (hits >= 12) break;
+                }
+                if (read_size < chunk.size() && hits < 12) break;
+              }
+            }
+            if (hits == 0) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmFaultDiag",
+                                  "findneedle none");
+            }
+            uint64_t tls_words[16] = {};
+            if (context_.tpidr_el0 != 0 &&
+                address_space_.Read(context_.tpidr_el0 - 0x30, tls_words,
+                                    sizeof(tls_words))) {
+              __android_log_print(
+                  ANDROID_LOG_INFO, "NestVmFaultDiag",
+                  "tls tp=%llx -30=%llx -28=%llx -20=%llx -18=%llx -10=%llx "
+                  "-8=%llx 0=%llx 8=%llx 10=%llx 18=%llx 20=%llx 28=%llx "
+                  "30=%llx 38=%llx",
+                  (unsigned long long)context_.tpidr_el0,
+                  (unsigned long long)tls_words[0],
+                  (unsigned long long)tls_words[1],
+                  (unsigned long long)tls_words[2],
+                  (unsigned long long)tls_words[3],
+                  (unsigned long long)tls_words[4],
+                  (unsigned long long)tls_words[5],
+                  (unsigned long long)tls_words[6],
+                  (unsigned long long)tls_words[7],
+                  (unsigned long long)tls_words[8],
+                  (unsigned long long)tls_words[9],
+                  (unsigned long long)tls_words[10],
+                  (unsigned long long)tls_words[11],
+                  (unsigned long long)tls_words[12],
+                  (unsigned long long)tls_words[13],
+                  (unsigned long long)tls_words[14]);
+            }
+          }
+          uint64_t words[8] = {};
+          if (address_space_.Read(context_.x[20], words, sizeof(words))) {
+            char text[33] = {};
+            const unsigned char *bytes =
+                reinterpret_cast<const unsigned char *>(words);
+            for (int i = 0; i < 32; ++i) {
+              const unsigned char ch = bytes[i];
+              text[i] = (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : '.';
+            }
+            text[32] = 0;
+            __android_log_print(
+                ANDROID_LOG_INFO, "NestVmFaultDiag",
+                "mem20: %llx %llx %llx %llx %llx %llx %llx %llx str=%s",
+                (unsigned long long)words[0], (unsigned long long)words[1],
+                (unsigned long long)words[2], (unsigned long long)words[3],
+                (unsigned long long)words[4], (unsigned long long)words[5],
+                (unsigned long long)words[6], (unsigned long long)words[7],
+                text);
           }
         }
         {

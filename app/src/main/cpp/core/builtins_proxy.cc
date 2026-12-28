@@ -379,7 +379,6 @@ Value ProxyDefine0(VMState &state, VObject *self, const Value *args, size_t n,
     m.access_flags = (m.access_flags & ~(0x400u | 0x100u)) |
                      0x1u; // 去 abstract/native，public
     m.code = nullptr;
-    m.dex_file = nullptr;
     m.method_idx = 0;
     m.SetJniNativeFn(nullptr);
     m.SetNativeFn(ToIntrinsicSlot(kProxyTrampolines[i]));

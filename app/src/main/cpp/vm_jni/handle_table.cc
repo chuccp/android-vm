@@ -54,11 +54,13 @@ bool LocalRefTable::PopFrame() {
 Handle LocalRefTable::Add(runtime::ObjHeader* obj) {
   if (obj == nullptr) return kNullHandle;
   if (live_ >= kMaxLocalRefs) return kNullHandle;  // 容量核算（docs 15.12）
-  // 新槽单调分配（真 ART IndirectRef 形态）：常态不复用已释放槽——每次
-  // 对象返回都是新 slot；表体超高水位后才从 free 池拿旧槽（代位递增，
-  // 陈旧解码仍恒失败），只防长跑累计槽量打满表体。
+  // 释放槽立即复用：FreeSlot 已递增 generation，陈旧句柄的
+  // (generation, live) 校验立即失败；代位回绕（1024 代）后槽退役永不复用，
+  // 语义与旧「超高水位再复用」一致。此前单调增长会让 JNI 调用密集的线程
+  // 常驻容量随累计 local ref 数线性膨胀（知乎实测 109k 槽 ≈2.5MB，长跑/
+  // 多 App 切换还会继续涨），复用后容量只跟峰值并发 live 数相关。
   uint32_t index;
-  if (slots_.size() >= kSlotReuseHighWater && !free_.empty()) {
+  if (!free_.empty()) {
     index = free_.back();
     free_.pop_back();
     Slot& s = slots_[index];

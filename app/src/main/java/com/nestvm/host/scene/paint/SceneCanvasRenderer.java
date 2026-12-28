@@ -45,8 +45,12 @@ import java.util.Set;
 /** Draws one Scene node and owns the bounded resources needed to do so. */
 public final class SceneCanvasRenderer {
     private static final int MAX_BITMAP_CACHE = 128;
-    private static final long MAX_BITMAP_CACHE_BYTES = 6L * 1024L * 1024L;
-    private static final long MAX_GUEST_BITMAP_CACHE_BYTES = 6L * 1024L * 1024L;
+    private static final long MAX_BITMAP_CACHE_BYTES = 3L * 1024L * 1024L;
+    private static final long MAX_GUEST_BITMAP_CACHE_BYTES = 3L * 1024L * 1024L;
+    // draw 命令流里的 OP_DRAW_BITMAP 会把像素内联解出 Bitmap（每条命令独立）。
+    // 原来 drawStreamCache 只按 512 项封顶，不含字节预算且淘汰/资源移除时
+    // 不 recycle Bitmap：知乎 feed 实测 52 张常驻 ~23.5MB，滚动后继续增长。
+    private static final long MAX_DRAW_STREAM_BITMAP_BYTES = 8L * 1024L * 1024L;
     private static final int MAX_DRAWABLE_CACHE = 512;
     private static final int MAX_DRAW_STREAM_CACHE = 512;
     private static final int MAX_TEXT_LAYOUT_CACHE = 256;
@@ -65,7 +69,9 @@ public final class SceneCanvasRenderer {
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<Long, Drawable> eldest) {
-                    return size() > MAX_DRAW_STREAM_CACHE;
+                    if (size() <= MAX_DRAW_STREAM_CACHE) return false;
+                    releaseDrawable(eldest.getValue());
+                    return true;
                 }
             };
     private final LinkedHashMap<Long, Drawable> drawStreamCache =
@@ -74,7 +80,9 @@ public final class SceneCanvasRenderer {
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<Long, Drawable> eldest) {
-                    return size() > MAX_DRAW_STREAM_CACHE;
+                    if (size() <= MAX_DRAW_STREAM_CACHE) return false;
+                    releaseDrawable(eldest.getValue());
+                    return true;
                 }
             };
     private final LinkedHashMap<Long, Bitmap> guestBitmapCache =
@@ -327,7 +335,7 @@ public final class SceneCanvasRenderer {
             return null;
         }
         drawableCache.put(cacheKey, drawable);
-        trimMap(drawableCache, MAX_DRAWABLE_CACHE);
+        trimDrawableCacheByBitmapBytes(drawableCache, MAX_DRAWABLE_CACHE, Long.MAX_VALUE);
         return drawable;
     }
 
@@ -451,11 +459,19 @@ public final class SceneCanvasRenderer {
             }
         }
         com.nestvm.host.scene.codec.SceneResourcePayloads.retainOnly(liveHandles);
-        bitmapCache.keySet().removeIf(key -> !liveBitmapKeys.contains(key));
-        drawableCache.keySet().removeIf(key -> !liveKeys.contains(key));
-        drawStreamCache.keySet().removeIf(key -> !liveKeys.contains(key));
-        overlayDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
-        foregroundDrawCache.keySet().removeIf(key -> !liveKeys.contains(key));
+        java.util.Iterator<java.util.Map.Entry<Long, Bitmap>> bitmapIt =
+                bitmapCache.entrySet().iterator();
+        while (bitmapIt.hasNext()) {
+            java.util.Map.Entry<Long, Bitmap> entry = bitmapIt.next();
+            if (!liveBitmapKeys.contains(entry.getKey())) {
+                recycleBitmap(entry.getValue());
+                bitmapIt.remove();
+            }
+        }
+        retainDrawableKeys(drawableCache, liveKeys);
+        retainDrawableKeys(drawStreamCache, liveKeys);
+        retainDrawableKeys(overlayDrawCache, liveKeys);
+        retainDrawableKeys(foregroundDrawCache, liveKeys);
     }
 
     private static boolean sameResourceBytes(SceneResource a, SceneResource b) {
@@ -483,21 +499,98 @@ public final class SceneCanvasRenderer {
     }
 
     void clearCache() {
+        for (Bitmap bitmap : bitmapCache.values()) recycleBitmap(bitmap);
+        for (Bitmap bitmap : guestBitmapCache.values()) recycleBitmap(bitmap);
         bitmapCache.clear();
-        drawableCache.clear();
-        drawStreamCache.clear();
-        overlayDrawCache.clear();
-        foregroundDrawCache.clear();
+        clearDrawableMap(drawableCache);
+        clearDrawableMap(drawStreamCache);
+        clearDrawableMap(overlayDrawCache);
+        clearDrawableMap(foregroundDrawCache);
         guestBitmapCache.clear();
         textLayoutCache.clear();
     }
 
+    private static void clearDrawableMap(Map<Long, Drawable> cache) {
+        for (Drawable drawable : cache.values()) releaseDrawable(drawable);
+        cache.clear();
+    }
+
+    private static void retainDrawableKeys(Map<Long, Drawable> cache,
+                                           Set<Long> liveKeys) {
+        java.util.Iterator<java.util.Map.Entry<Long, Drawable>> it =
+                cache.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<Long, Drawable> entry = it.next();
+            if (!liveKeys.contains(entry.getKey())) {
+                releaseDrawable(entry.getValue());
+                it.remove();
+            }
+        }
+    }
+
+    /** 释放 drawable 独占的位图（draw 命令内联像素 / BitmapDrawable / Layer 子项）。 */
+    private static void releaseDrawable(Drawable drawable) {
+        if (drawable instanceof SceneDrawCommandDrawable) {
+            ((SceneDrawCommandDrawable) drawable).releaseOwnedBitmaps();
+        } else if (drawable instanceof android.graphics.drawable.BitmapDrawable) {
+            Bitmap b = ((android.graphics.drawable.BitmapDrawable) drawable).getBitmap();
+            if (b != null && !b.isRecycled()) b.recycle();
+        } else if (drawable instanceof android.graphics.drawable.LayerDrawable) {
+            android.graphics.drawable.LayerDrawable layer =
+                    (android.graphics.drawable.LayerDrawable) drawable;
+            for (int i = 0; i < layer.getNumberOfLayers(); i++) {
+                releaseDrawable(layer.getDrawable(i));
+            }
+        }
+    }
+
+    private static long drawableBitmapBytes(Drawable drawable) {
+        if (drawable instanceof SceneDrawCommandDrawable) {
+            return ((SceneDrawCommandDrawable) drawable).ownedBitmapBytes();
+        }
+        if (drawable instanceof android.graphics.drawable.BitmapDrawable) {
+            Bitmap b = ((android.graphics.drawable.BitmapDrawable) drawable).getBitmap();
+            return b != null && !b.isRecycled() ? b.getByteCount() : 0;
+        }
+        if (drawable instanceof android.graphics.drawable.LayerDrawable) {
+            long total = 0;
+            android.graphics.drawable.LayerDrawable layer =
+                    (android.graphics.drawable.LayerDrawable) drawable;
+            for (int i = 0; i < layer.getNumberOfLayers(); i++) {
+                total += drawableBitmapBytes(layer.getDrawable(i));
+            }
+            return total;
+        }
+        return 0;
+    }
+
+    /** 字节预算 + 访问顺序 LRU 淘汰 draw 命令流缓存；淘汰时立即回收位图。 */
+    private static <K> void trimDrawableCacheByBitmapBytes(
+            LinkedHashMap<K, Drawable> cache, int maxEntries, long maxBytes) {
+        long bytes = 0;
+        for (Drawable d : cache.values()) bytes += drawableBitmapBytes(d);
+        Iterator<Map.Entry<K, Drawable>> iterator = cache.entrySet().iterator();
+        while (iterator.hasNext()
+                && (cache.size() > maxEntries || bytes > maxBytes)) {
+            Map.Entry<K, Drawable> entry = iterator.next();
+            bytes -= drawableBitmapBytes(entry.getValue());
+            releaseDrawable(entry.getValue());
+            iterator.remove();
+        }
+    }
+
+    private static void recycleBitmap(Bitmap bitmap) {
+        if (bitmap != null && !bitmap.isRecycled()) {
+            bitmap.recycle();
+        }
+    }
+
     private void removeResource(long key) {
-        bitmapCache.remove(key);
-        drawableCache.remove(key);
-        drawStreamCache.remove(key);
-        overlayDrawCache.remove(key);
-        foregroundDrawCache.remove(key);
+        recycleBitmap(bitmapCache.remove(key));
+        releaseDrawable(drawableCache.remove(key));
+        releaseDrawable(drawStreamCache.remove(key));
+        releaseDrawable(overlayDrawCache.remove(key));
+        releaseDrawable(foregroundDrawCache.remove(key));
     }
 
 
@@ -527,7 +620,7 @@ public final class SceneCanvasRenderer {
                     }
                     if (background != null) {
                         drawableCache.put(cacheKey, background);
-                        trimMap(drawableCache, MAX_DRAWABLE_CACHE);
+                        trimDrawableCacheByBitmapBytes(drawableCache, MAX_DRAWABLE_CACHE, Long.MAX_VALUE);
                     }
                 }
             }
@@ -576,8 +669,10 @@ public final class SceneCanvasRenderer {
                     markError(node, "canvas draw command decode failed");
                 }
                 if (drawable != null) {
-                    drawStreamCache.put(cacheKey, drawable);
-                    trimMap(drawStreamCache, MAX_DRAW_STREAM_CACHE);
+                    Drawable replaced = drawStreamCache.put(cacheKey, drawable);
+                    if (replaced != null && replaced != drawable) releaseDrawable(replaced);
+                    trimDrawableCacheByBitmapBytes(drawStreamCache,
+                            MAX_DRAW_STREAM_CACHE, MAX_DRAW_STREAM_BITMAP_BYTES);
                 }
             }
             if (drawable != null) {
@@ -962,15 +1057,19 @@ public final class SceneCanvasRenderer {
                 : resourceCacheKey(res.resourceId, res.generation);
         Bitmap bitmap = bitmapCache.get(key);
         if (bitmap != null && !bitmap.isRecycled()) return bitmap;
-        if (!SceneResourcePayloads.ensure(res)) return null;
-        try {
-            bitmap = SceneBitmapCodec.decode(res);
-        } finally {
-            SceneResourcePayloads.releaseTransient(res);
+        bitmap = SceneBitmapCodec.decodeDirect(res);
+        if (bitmap == null) {
+            if (!SceneResourcePayloads.ensure(res)) return null;
+            try {
+                bitmap = SceneBitmapCodec.decode(res);
+            } finally {
+                SceneResourcePayloads.releaseTransient(res);
+            }
         }
         if (bitmap != null) {
+            trimBitmapCacheForInsert(bitmapCache, MAX_BITMAP_CACHE,
+                    MAX_BITMAP_CACHE_BYTES, bitmap.getByteCount());
             bitmapCache.put(key, bitmap);
-            trimBitmapCache();
         }
         return bitmap;
     }
@@ -1008,8 +1107,10 @@ public final class SceneCanvasRenderer {
                 Canvas target = new Canvas(bitmap);
                 drawable.setBounds(0, 0, width, height);
                 drawable.draw(target);
-                guestBitmapCache.put(guestKey, bitmap);
-                trimGuestBitmapCache();
+                trimBitmapCacheForInsert(guestBitmapCache, MAX_BITMAP_CACHE,
+                        MAX_GUEST_BITMAP_CACHE_BYTES, bitmap.getByteCount());
+                Bitmap replaced = guestBitmapCache.put(guestKey, bitmap);
+                if (replaced != null && replaced != bitmap) recycleBitmap(replaced);
                 return bitmap;
             }
         }
@@ -1068,26 +1169,19 @@ public final class SceneCanvasRenderer {
         }
     }
 
-    private void trimBitmapCache() {
-        trimBitmapCacheTo(bitmapCache, MAX_BITMAP_CACHE, MAX_BITMAP_CACHE_BYTES);
-    }
-
-    private void trimGuestBitmapCache() {
-        trimBitmapCacheTo(guestBitmapCache, MAX_BITMAP_CACHE,
-                MAX_GUEST_BITMAP_CACHE_BYTES);
-    }
-
-    private static void trimBitmapCacheTo(LinkedHashMap<Long, Bitmap> cache,
-                                          int maxEntries, long maxBytes) {
-        trimMap(cache, maxEntries);
-        long bytes = 0;
+    private static void trimBitmapCacheForInsert(LinkedHashMap<Long, Bitmap> cache,
+                                                 int maxEntries, long maxBytes,
+                                                 long incomingBytes) {
+        long bytes = incomingBytes;
         for (Bitmap bitmap : cache.values()) {
             if (bitmap != null && !bitmap.isRecycled()) bytes += bitmap.getByteCount();
         }
         Iterator<Map.Entry<Long, Bitmap>> iterator = cache.entrySet().iterator();
-        while (bytes > maxBytes && iterator.hasNext()) {
+        while (iterator.hasNext()
+                && (cache.size() >= maxEntries || bytes > maxBytes)) {
             Bitmap bitmap = iterator.next().getValue();
             if (bitmap != null && !bitmap.isRecycled()) bytes -= bitmap.getByteCount();
+            recycleBitmap(bitmap);
             iterator.remove();
         }
     }

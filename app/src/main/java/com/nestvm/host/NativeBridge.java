@@ -200,6 +200,13 @@ public final class NativeBridge {
     public static native byte[] nativeGetSceneResourcePayload(long handle);
 
     /**
+     * 直接把句柄型 raw ARGB 资源解码成 Bitmap（native 内部 swizzle 到 RGBA），
+     * 避免把数 MB 的负载 + int[] 搬进 Java 堆触发 ART 大对象空间膨胀。
+     * 句柄未命中/格式不合法返回 null。
+     */
+    public static native android.graphics.Bitmap nativeDecodeSceneResourceBitmap(long handle);
+
+    /**
      * UI 桥接：按快照 handle.object_id 的点击回灌（推荐路径）。object_id 是
      * guest View 身份（与 mId 无关），无 id 的视图（mId==0）也能精确寻址。
      */

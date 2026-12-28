@@ -90,6 +90,11 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
 
   std::vector<uint8_t> bytes;
   if (!ReadByteArray(input, offset, length, &bytes)) return none;
+  __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDec",
+                      "decode len=%d sample=%d bounds=%d hdr=%02x%02x%02x%02x", length,
+                      requested_sample, (int)just_bounds, bytes.empty() ? 0 : bytes[0],
+                      bytes.size() < 2 ? 0 : bytes[1], bytes.size() < 3 ? 0 : bytes[2],
+                      bytes.size() < 4 ? 0 : bytes[3]);
 
 #if defined(__ANDROID__)
   // 首选 NDK AImageDecoder（支持 JPEG/PNG/WebP/GIF/BMP 等）。
@@ -110,6 +115,7 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
     } else if (just_bounds) {
       SetIntArray(out_info, 0, width);
       SetIntArray(out_info, 1, height);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDec", "bounds %dx%d", width, height);
       AImageDecoder_delete(decoder);
       return none;
     } else {
@@ -180,6 +186,8 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
           }
           AImageDecoder_delete(decoder);
           if (decoded) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDec", "decoded %dx%d sample=%d",
+                                out_width, out_height, sample);
             SetIntArray(out_info, 0, out_width);
             SetIntArray(out_info, 1, out_height);
             Value result{};
@@ -198,6 +206,8 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
   }
   if (!a_decoder_ok) {
     // AImageDecoder 无法识别（例如 image/heic）：桥接宿主平台 BitmapFactory。
+    __android_log_print(ANDROID_LOG_INFO, "NestVmBmpDec", "fallback host len=%zu",
+                        bytes.size());
     int64_t host_pixels = 0;
     if (DecodeWithHostPlatform(bytes, std::max(1, requested_sample),
                                just_bounds, out_info, &host_pixels, ok)) {
@@ -209,6 +219,7 @@ Value BitmapFactoryDecodePixels(VMState& state, VObject* self, const Value* args
 #else
   (void)state;
 #endif
+  __android_log_print(ANDROID_LOG_WARN, "NestVmBmpDec", "decode failed len=%zu", bytes.size());
   return none;
 }
 

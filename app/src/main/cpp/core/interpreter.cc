@@ -1147,7 +1147,7 @@ bool DoStringFactory(VMState& state, Frame& frame, VMethod* resolved, const Call
   if (old_bits == 0) {
     SetP(frame, this_vreg, new_bits);
   } else {
-    for (uint32_t i = 0; i < frame.method->code->registers_size; i++) {
+    for (uint32_t i = 0; i < frame.method->Code()->registers_size; i++) {
       if (GetP(frame, i) == old_bits) SetP(frame, i, new_bits);
     }
   }
@@ -1459,7 +1459,7 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
                             ? resolved->declaring->descriptor.c_str()
                             : "?",
                         resolved->name.c_str(), resolved->param_types.size(),
-                        resolved->code != nullptr ? 1 : 0,
+                        resolved->Code() != nullptr ? 1 : 0,
                         resolved->BridgeFn() != nullptr ? 1 : 0);
 #endif
     state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodSigStr(resolved));
@@ -1783,7 +1783,7 @@ __attribute__((noinline)) int TryVarHandleInstanceFieldFast(VMState& state, Fram
     field_kind = 'L';
   }
 
-  const dex::DexFile* dex = frame.method->dex_file;
+  const dex::DexFile* dex = frame.method->DexFile();
   const uint32_t np = dex->GetProtoParamCount(proto_idx);
   if (np == 0 || np > 4) return 0;
   auto ptype = [&](uint32_t i) -> std::string_view {
@@ -1996,7 +1996,7 @@ __attribute__((noinline)) int TryVarHandleInstanceFieldFast(VMState& state, Fram
 
 bool DoPolymorphicCall(VMState& state, Frame& frame, const CallSite& cs, uint16_t proto_idx,
                        Value* result) {
-  const dex::DexFile* dex = frame.method->dex_file;
+  const dex::DexFile* dex = frame.method->DexFile();
   const dex::MethodId& mid = dex->GetMethodId(cs.idx);
   const std::string_view name = dex->GetString(mid.name_idx);
   const std::string_view decl = dex->GetTypeDescriptor(mid.class_idx);
@@ -3091,7 +3091,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     ThrowUnsupportedOperationException(state, "no code: " + MethodSigStr(method));
     return false;
   }
-  const dex::CodeItem* code = method->code;
+  const dex::CodeItem* code = method->Code();
 
   Frame frame;
   frame.method = method;
@@ -3137,25 +3137,25 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
 }
 
 __attribute__((always_inline)) inline VString* CachedString(const VMethod* method, uint32_t idx) {
-  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->DexFile() != nullptr) ? method->DexFile()->dex_cache : nullptr;
   return dc != nullptr && idx < dc->strings.size()
              ? dc->strings.Load(idx)
              : nullptr;
 }
 __attribute__((always_inline)) inline VClass* CachedType(const VMethod* method, uint32_t idx) {
-  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->DexFile() != nullptr) ? method->DexFile()->dex_cache : nullptr;
   return dc != nullptr && idx < dc->types.size()
              ? dc->types.Load(idx)
              : nullptr;
 }
 __attribute__((always_inline)) inline VField* CachedField(const VMethod* method, uint32_t idx) {
-  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->DexFile() != nullptr) ? method->DexFile()->dex_cache : nullptr;
   return dc != nullptr && idx < dc->fields.size()
              ? dc->fields.Load(idx)
              : nullptr;
 }
 __attribute__((always_inline)) inline VMethod* CachedMethod(const VMethod* method, uint32_t idx) {
-  DexCache* dc = (method != nullptr && method->dex_file != nullptr) ? method->dex_file->dex_cache : nullptr;
+  DexCache* dc = (method != nullptr && method->DexFile() != nullptr) ? method->DexFile()->dex_cache : nullptr;
   return dc != nullptr && idx < dc->methods.size()
              ? dc->methods.Load(idx)
              : nullptr;
@@ -3165,12 +3165,12 @@ __attribute__((always_inline)) inline VMethod* CachedMethod(const VMethod* metho
 inline __attribute__((noinline)) VField* ResolveFieldSlow(VMState& state,
                                                           const VMethod* method,
                                                           uint32_t idx) {
-  VField* f = (state.linker != nullptr && method != nullptr && method->dex_file != nullptr)
-                  ? state.linker->ResolveField(method->dex_file, idx)
+  VField* f = (state.linker != nullptr && method != nullptr && method->DexFile() != nullptr)
+                  ? state.linker->ResolveField(method->DexFile(), idx)
                   : nullptr;
   if (f == nullptr) {
     state.ThrowNew("Ljava/lang/NoSuchFieldError;",
-                   FieldRefStr(method != nullptr ? method->dex_file : nullptr, idx));
+                   FieldRefStr(method != nullptr ? method->DexFile() : nullptr, idx));
   }
   return f;
 }
@@ -3351,7 +3351,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
                            Frame& frame, std::vector<Frame*>& frame_stack,
                            ObjHeader*& pending_exception) {
   const VMethod* method = frame.method;
-  const dex::CodeItem* code = method->code;
+  const dex::CodeItem* code = method->Code();
   const uint32_t nregs = code->registers_size;
   if (frame.regs.size() < 2u * (nregs + 1u)) frame.regs.resize(2u * (nregs + 1u), 0u);
   const uint16_t* insns = code->insns;
@@ -3589,8 +3589,8 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         break;
       case dex::kConstString: {
         VString* s = CachedString(method, ins[1]);
-        if (s == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          s = state.linker->ResolveString(method->dex_file, ins[1]);
+        if (s == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          s = state.linker->ResolveString(method->DexFile(), ins[1]);
         }
         if (s == nullptr) {
           ThrowOOM(state, "const-string resolve failed");
@@ -3602,8 +3602,8 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       case dex::kConstStringJumbo: {
         uint32_t idx = ins[1] | (ins[2] << 16);
         VString* s = CachedString(method, idx);
-        if (s == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          s = state.linker->ResolveString(method->dex_file, idx);
+        if (s == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          s = state.linker->ResolveString(method->DexFile(), idx);
         }
         if (s == nullptr) {
           ThrowOOM(state, "const-string/jumbo resolve failed");
@@ -3615,12 +3615,12 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       case dex::kConstClass: {
         VClass* k = CachedType(method, ins[1]);
         bool kc_cached = (k != nullptr);
-        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          k = state.linker->ResolveType(method->dex_file, ins[1], &state);
+        if (k == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          k = state.linker->ResolveType(method->DexFile(), ins[1], &state);
         }
 #if defined(__ANDROID__)
-        if (method->dex_file != nullptr) {
-          std::string kd(method->dex_file->GetTypeDescriptor(ins[1]));
+        if (method->DexFile() != nullptr) {
+          std::string kd(method->DexFile()->GetTypeDescriptor(ins[1]));
           if (kd.find("reactnative/k0") != std::string::npos) {
             __android_log_print(ANDROID_LOG_INFO, "NestVmK0Dbg",
                 "const-class %s desc=%s cached=%d k=%p kdesc=%s pending=%d",
@@ -3630,7 +3630,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         }
 #endif
         if (k == nullptr) {
-          ThrowTypeResolveError(state, method->dex_file, ins[1]);
+          ThrowTypeResolveError(state, method->DexFile(), ins[1]);
           continue;
         }
         // 基元 Class 字面量（如 Integer.TYPE = int.class）：PrimitiveClass 建出来时
@@ -3671,11 +3671,11 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         if (obj == nullptr) break;  // null 通过
         if (!CheckRef(state, frame, obj, aa, "check-cast")) continue;  // 脏引用防御
         VClass* target = CachedType(method, ins[1]);
-        if (target == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          target = state.linker->ResolveType(method->dex_file, ins[1], &state);
+        if (target == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          target = state.linker->ResolveType(method->DexFile(), ins[1], &state);
         }
         if (target == nullptr) {
-          ThrowTypeResolveError(state, method->dex_file, ins[1]);
+          ThrowTypeResolveError(state, method->DexFile(), ins[1]);
           continue;
         }
         // 镜像面（M4.3 约定：klass 槽未挂 class_class 的类镜像——VClass 自身即
@@ -3702,11 +3702,11 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         ObjHeader* obj = GetRef(frame, b4);
         if (obj != nullptr && !CheckRef(state, frame, obj, b4, "instance-of")) continue;
         VClass* target = CachedType(method, ins[1]);
-        if (target == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          target = state.linker->ResolveType(method->dex_file, ins[1], &state);
+        if (target == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          target = state.linker->ResolveType(method->DexFile(), ins[1], &state);
         }
         if (target == nullptr) {
-          ThrowTypeResolveError(state, method->dex_file, ins[1]);
+          ThrowTypeResolveError(state, method->DexFile(), ins[1]);
           continue;
         }
         bool inst = false;
@@ -3738,11 +3738,11 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       // ---- 分配 ----
       case dex::kNewInstance: {
         VClass* k = CachedType(method, ins[1]);
-        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          k = state.linker->ResolveType(method->dex_file, ins[1], &state);
+        if (k == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          k = state.linker->ResolveType(method->DexFile(), ins[1], &state);
         }
         if (k == nullptr) {
-          ThrowTypeResolveError(state, method->dex_file, ins[1]);
+          ThrowTypeResolveError(state, method->DexFile(), ins[1]);
           continue;
         }
         if (k->is_array || k->is_primitive || k->IsInterface() || k->IsAbstract()) {
@@ -3765,11 +3765,11 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           continue;
         }
         VClass* k = CachedType(method, ins[1]);
-        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          k = state.linker->ResolveType(method->dex_file, ins[1], &state);
+        if (k == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          k = state.linker->ResolveType(method->DexFile(), ins[1], &state);
         }
         if (k == nullptr) {
-          ThrowTypeResolveError(state, method->dex_file, ins[1]);
+          ThrowTypeResolveError(state, method->DexFile(), ins[1]);
           continue;
         }
         VArray* arr = state.linker != nullptr ? state.linker->AllocArray(k, length) : nullptr;
@@ -3785,11 +3785,11 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         CallSite cs = (op == dex::kFilledNewArray) ? DecodeCallSite35c(ins) : DecodeCallSite3rc(ins);
         int32_t length = cs.count;
         VClass* k = CachedType(method, cs.idx);
-        if (k == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          k = state.linker->ResolveType(method->dex_file, cs.idx, &state);
+        if (k == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          k = state.linker->ResolveType(method->DexFile(), cs.idx, &state);
         }
         if (k == nullptr) {
-          ThrowTypeResolveError(state, method->dex_file, cs.idx);
+          ThrowTypeResolveError(state, method->DexFile(), cs.idx);
           continue;
         }
         VArray* arr = state.linker != nullptr ? state.linker->AllocArray(k, length) : nullptr;
@@ -4112,18 +4112,18 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       case dex::kSputShort: {
         bool is_get = op >= dex::kSget && op <= dex::kSgetShort;
         VField* f = CachedField(method, ins[1]);
-        if (f == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          f = state.linker->ResolveField(method->dex_file, ins[1]);
+        if (f == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          f = state.linker->ResolveField(method->DexFile(), ins[1]);
         }
         if (f == nullptr) {
-          state.ThrowNew("Ljava/lang/NoSuchFieldError;", FieldRefStr(method->dex_file, ins[1]));
+          state.ThrowNew("Ljava/lang/NoSuchFieldError;", FieldRefStr(method->DexFile(), ins[1]));
           continue;
         }
         if (!EnsureClassInitialized(state, f->declaring)) continue;
         VClass* decl = f->declaring;
         if (decl == nullptr || f->offset >= decl->static_storage.size()) {
           state.ThrowNew("Ljava/lang/NoSuchFieldError;",
-                         FieldRefStr(method->dex_file, ins[1]) + " storage missing");
+                         FieldRefStr(method->DexFile(), ins[1]) + " storage missing");
           continue;
         }
         Value& slot = decl->static_storage[f->offset];
@@ -4199,16 +4199,16 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           kind = InvokeKind::kInterface;
         }
         VMethod* resolved = CachedMethod(method, cs.idx);
-        if (resolved == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
-          resolved = state.linker->ResolveMethod(method->dex_file, cs.idx, &state);
+        if (resolved == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+          resolved = state.linker->ResolveMethod(method->DexFile(), cs.idx, &state);
         }
-        if (resolved == nullptr && state.linker != nullptr && method->dex_file != nullptr) {
+        if (resolved == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
           // marker 形回落：d8 把 MethodHandle.invokeBasic/linkTo* 调用点脱糖为
           // 【精确 proto method id 的常规 invoke】（非 invoke-polymorphic opcode；
           // VarHandle accessor 才走 opcode 形）。method id 的 proto 即调用点 proto，
           // 按名回落到 DoPolymorphicCall（java.lang.invoke 三类上的未解析调用）。
-          const dex::MethodId& rmid = method->dex_file->GetMethodId(cs.idx);
-          std::string rdecl(method->dex_file->GetTypeDescriptor(rmid.class_idx));
+          const dex::MethodId& rmid = method->DexFile()->GetMethodId(cs.idx);
+          std::string rdecl(method->DexFile()->GetTypeDescriptor(rmid.class_idx));
           if (rdecl == "Ljava/lang/invoke/MethodHandle;" ||
               rdecl == "Ljava/lang/invoke/MethodHandleNatives;" ||
               rdecl == "Ljava/lang/invoke/VarHandle;") {
@@ -4223,19 +4223,19 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
           // 与【类在但方法缺失】——前者 NoClassDefFoundError（类级失败），后者
           // NoSuchMethodError。此前一律报 NoSuchMethodError 会把类定义/链接失败误诊为方法缺失
           // （如 Math.<clinit> 依赖缺失导致类无法初始化的上游、DefineClass 中途失败留残骸）。
-          if (state.linker != nullptr && method->dex_file != nullptr) {
-            const dex::MethodId& rmid = method->dex_file->GetMethodId(cs.idx);
-            VClass* rdecl = state.linker->ResolveType(method->dex_file, rmid.class_idx);
+          if (state.linker != nullptr && method->DexFile() != nullptr) {
+            const dex::MethodId& rmid = method->DexFile()->GetMethodId(cs.idx);
+            VClass* rdecl = state.linker->ResolveType(method->DexFile(), rmid.class_idx);
             if (rdecl == nullptr) {
               state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
-                             TypeRefStr(method->dex_file, rmid.class_idx) +
+                             TypeRefStr(method->DexFile(), rmid.class_idx) +
                                  " (define/link failed: " + state.linker->last_error() + ")");
             } else {
               state.ThrowNew("Ljava/lang/NoSuchMethodError;",
-                             MethodRefStr(method->dex_file, cs.idx));
+                             MethodRefStr(method->DexFile(), cs.idx));
             }
           } else {
-            state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodRefStr(method->dex_file, cs.idx));
+            state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodRefStr(method->DexFile(), cs.idx));
           }
           continue;
         }

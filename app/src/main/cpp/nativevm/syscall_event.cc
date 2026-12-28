@@ -407,7 +407,9 @@ GuestSyscallResult GuestSyscallDispatcher::EpollCtl(uint64_t epoll_fd,
                                                     uint64_t target_fd,
                                                     uint64_t event) {
   GuestEpollEvent guest_event{};
-  if (operation == 1 || operation == 2) {
+  // Linux ABI: EPOLL_CTL_ADD=1, EPOLL_CTL_DEL=2, EPOLL_CTL_MOD=3.
+  // DEL does not take an event pointer; MOD/ADD do.
+  if (operation == 1 || operation == 3) {
     if (!address_space_.IsReadable(event, sizeof(guest_event)) ||
         !address_space_.Read(event, &guest_event, sizeof(guest_event))) {
       return GuestSyscallResult::Error(EFAULT);
@@ -434,7 +436,7 @@ GuestSyscallResult GuestSyscallDispatcher::EpollCtl(uint64_t epoll_fd,
         EpollInterest{guest_event.events, guest_event.data, false};
     return GuestSyscallResult::Ok();
   }
-  if (operation == 2) {
+  if (operation == 3) {
     if (interests.find(target_fd) == interests.end()) {
       return GuestSyscallResult::Error(ENOENT);
     }
@@ -442,7 +444,7 @@ GuestSyscallResult GuestSyscallDispatcher::EpollCtl(uint64_t epoll_fd,
         EpollInterest{guest_event.events, guest_event.data, false};
     return GuestSyscallResult::Ok();
   }
-  if (operation == 3) {
+  if (operation == 2) {
     if (interests.erase(target_fd) == 0) {
       return GuestSyscallResult::Error(ENOENT);
     }

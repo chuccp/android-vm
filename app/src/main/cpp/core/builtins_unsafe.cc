@@ -10,6 +10,7 @@
 #if defined(__ANDROID__)
 #endif
 #include "core/session_data.h"
+#include "memory/heap.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1336,12 +1337,15 @@ Value UnsafeAllocateMemory(VMState& state, VObject* self, const Value* args, siz
     return Value{};
   }
   size_t bytes = static_cast<size_t>(args[0].l);
-  void* p = std::malloc(bytes == 0 ? 1 : bytes);
+  const size_t alloc_size = bytes == 0 ? 1 : bytes;
+  void* p = std::malloc(alloc_size);
   if (p == nullptr) {
     ThrowOOM(state, "Unsafe.allocateMemory");
     *ok = false;
     return Value{};
   }
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(p), alloc_size, true);
   Value r{};
   r.l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
   return r;
@@ -1356,15 +1360,20 @@ Value UnsafeReallocateMemory(VMState& state, VObject* self, const Value* args, s
     return Value{};
   }
   size_t bytes = static_cast<size_t>(args[1].l);
-  void* p = args[0].l == 0
-                ? std::malloc(bytes == 0 ? 1 : bytes)
-                : std::realloc(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
-                               bytes == 0 ? 1 : bytes);
+  const size_t alloc_size = bytes == 0 ? 1 : bytes;
+  void* old_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l));
+  void* p = old_ptr == nullptr ? std::malloc(alloc_size)
+                               : std::realloc(old_ptr, alloc_size);
   if (p == nullptr) {
     ThrowOOM(state, "Unsafe.reallocateMemory");
     *ok = false;
     return Value{};
   }
+  if (old_ptr != nullptr && p != old_ptr) {
+    nestvm::mem::UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(old_ptr));
+  }
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(p), alloc_size, true);
   Value r{};
   r.l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
   return r;
@@ -1373,6 +1382,7 @@ Value UnsafeReallocateMemory(VMState& state, VObject* self, const Value* args, s
 Value UnsafeFreeMemory(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)ok;
   if (n >= 1 && args[0].l != 0) {
+    nestvm::mem::UnregisterHostAccessibleRange(static_cast<uintptr_t>(args[0].l));
     std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)));
   }
   return Value{};

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "render_contract/render_output.h"
+#include "render_contract/bitmap_payload.h"
 
 namespace nestvm::render {
 
@@ -60,7 +61,7 @@ struct DrawCommand {
   std::u16string text;
   std::vector<uint32_t> bits;
   // kDrawBitmap 的共享像素缓冲（AOSP 位图引用语义）；非空时 bits 为空。
-  std::shared_ptr<const std::vector<uint32_t>> image_bits;
+  std::shared_ptr<const BitmapPayload> image_bits;
   void* render_node = nullptr;
 };
 
@@ -248,13 +249,19 @@ class DrawCommandRecorder final : public DrawSink {
                     int32_t source_right, int32_t source_bottom,
                     float dest_left, float dest_top, float dest_right,
                     float dest_bottom, const int32_t* pixels) override {
-    std::shared_ptr<const std::vector<uint32_t>> shared;
+    std::shared_ptr<const BitmapPayload> shared;
     if (pixels != nullptr && source_width > 0 && source_height > 0) {
       const size_t count = static_cast<size_t>(source_width) *
                            static_cast<size_t>(source_height);
-      auto copy = std::make_shared<std::vector<uint32_t>>(count);
-      std::memcpy(copy->data(), pixels, count * sizeof(uint32_t));
-      shared = std::move(copy);
+      auto bytes = std::make_shared<std::vector<uint8_t>>(8 + count * 4);
+      std::memcpy(bytes->data(), &source_width, 4);
+      std::memcpy(bytes->data() + 4, &source_height, 4);
+      std::memcpy(bytes->data() + 8, pixels, count * sizeof(uint32_t));
+      auto payload = std::make_shared<BitmapPayload>();
+      payload->bytes = std::move(bytes);
+      payload->width = source_width;
+      payload->height = source_height;
+      shared = std::move(payload);
     }
     OnDrawBitmapShared(source_width, source_height, source_left, source_top,
                        source_right, source_bottom, dest_left, dest_top,
@@ -265,7 +272,7 @@ class DrawCommandRecorder final : public DrawSink {
       int32_t source_width, int32_t source_height, int32_t source_left,
       int32_t source_top, int32_t source_right, int32_t source_bottom,
       float dest_left, float dest_top, float dest_right, float dest_bottom,
-      const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+      const std::shared_ptr<const BitmapPayload>& pixels,
       int32_t paint_alpha, uint32_t color_filter, int32_t filter_mode,
       int32_t blend_mode) override {
     DrawCommand command;
@@ -375,7 +382,7 @@ class DrawCommandRecorder final : public DrawSink {
       const float* commands, int32_t count, int32_t fill_type, int32_t style,
       float stroke, uint32_t argb, int32_t cap, int32_t join, bool antialias,
       const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
-      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      const std::shared_ptr<const BitmapPayload>& bitmap,
       int32_t bitmap_width, int32_t bitmap_height) override {
     if (commands == nullptr || count <= 0 || bitmap == nullptr ||
         bitmap_width <= 0 || bitmap_height <= 0) {

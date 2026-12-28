@@ -32,6 +32,8 @@ constexpr uint8_t kSceneFrameKindPatch = 2;
 constexpr size_t kSceneHeaderBytes = 19;
 std::mutex g_scene_cache_mu;
 std::shared_ptr<const render::SceneFrame> g_last_scene_model;
+// 上一帧模型：只用于在切换帧时给宿主 Java 侧渲染留一帧句柄宽限；空闲 trim 时清掉。
+std::shared_ptr<const render::SceneFrame> g_prev_scene_model;
 bool g_has_scene_baseline = false;
 uint32_t g_last_scene_revision = 0;
 
@@ -2462,6 +2464,42 @@ uint64_t ResourceHandleFor(const std::shared_ptr<const std::vector<uint8_t>>& by
 }
 
 // 空闲回收：连续 idle_ticks_to_drop 次检查都没有任何查询/下发，就整体释放。
+// 只保留 bytes 仍被给定模型集合引用的句柄负载。注意 payload 与模型共享同一个
+// shared_ptr：真正决定字节能否释放的是模型是否还引用它；以前 idle-trim 无脑清空
+// 句柄表，但模型仍持有这些 shared_ptr，字节并没有释放，反而令宿主下次解码 miss
+// 触发 requestFullScene 重新下发/登记同一批负载（日志每 4s 重复 released=10MB）。
+// 反过来滚动时模型不断切换，被释放资源的句柄却滞留到下一次 idle trim，字节跟着
+// shared_ptr 常驻，滚动越多原生堆越高。这里在帧切换与空闲 trim 时按模型清理。
+void PruneSceneResourceHandlesToModelsLocked(
+    const render::SceneFrame* current, const render::SceneFrame* previous) {
+  std::unordered_set<const void*> live_ptrs;
+  auto add_model = [&](const render::SceneFrame* model) {
+    if (model == nullptr) return;
+    for (const render::SceneResource& resource : model->resources) {
+      if (resource.bytes != nullptr) live_ptrs.insert(resource.bytes.get());
+    }
+  };
+  add_model(current);
+  add_model(previous);
+  for (auto it = g_res_handle_payloads.begin();
+       it != g_res_handle_payloads.end();) {
+    if (it->second != nullptr && live_ptrs.count(it->second.get()) != 0) {
+      ++it;
+      continue;
+    }
+    g_res_handle_bytes -= it->second ? it->second->size() : 0;
+    if (it->second != nullptr) g_res_handle_ids.erase(it->second->data());
+    it = g_res_handle_payloads.erase(it);
+  }
+}
+
+// 帧提交后立即清理不再被当前/上一帧引用的句柄负载（调用方持有 g_scene_cache_mu）。
+void PruneSceneResourceHandlesToCurrentModels() {
+  std::lock_guard<std::mutex> lock(g_res_handle_mu);
+  PruneSceneResourceHandlesToModelsLocked(g_last_scene_model.get(),
+                                          g_prev_scene_model.get());
+}
+
 size_t TrimSceneResourceHandlesInternal(uint32_t idle_ticks_to_drop) {
   // idle_ticks_to_drop == 0：无条件立即回收（会话收尾用，不等空闲周期）。
   if (idle_ticks_to_drop != 0) {
@@ -2479,19 +2517,32 @@ size_t TrimSceneResourceHandlesInternal(uint32_t idle_ticks_to_drop) {
   size_t released = 0;
   size_t entries = 0;
   {
+    // 锁顺序同 SubmitSceneFrame：scene -> handle。
+    std::lock_guard<std::mutex> scene_lock(g_scene_cache_mu);
+    g_prev_scene_model.reset();
     std::lock_guard<std::mutex> lock(g_res_handle_mu);
     if (g_res_handle_payloads.empty()) {
       g_res_handle_idle_ticks.store(0, std::memory_order_relaxed);
       return 0;
     }
-    released = g_res_handle_bytes;
-    entries = g_res_handle_payloads.size();
-    g_res_handle_ids.clear();
-    g_res_handle_payloads.clear();
-    g_res_handle_order.clear();
-    g_res_handle_bytes = 0;
+    const size_t before = g_res_handle_bytes;
+    const size_t before_entries = g_res_handle_payloads.size();
+    PruneSceneResourceHandlesToModelsLocked(g_last_scene_model.get(), nullptr);
+    // order 里移除已被 prune 的 id，避免 deque 永远增长。
+    if (g_res_handle_order.size() > g_res_handle_payloads.size() * 2 + 64) {
+      std::deque<uint64_t> kept;
+      for (uint64_t id : g_res_handle_order) {
+        if (g_res_handle_payloads.find(id) != g_res_handle_payloads.end()) {
+          kept.push_back(id);
+        }
+      }
+      g_res_handle_order.swap(kept);
+    }
+    released = before - g_res_handle_bytes;
+    entries = before_entries - g_res_handle_payloads.size();
   }
   g_res_handle_idle_ticks.store(0, std::memory_order_relaxed);
+  if (released == 0) return 0;
 #if defined(__ANDROID__)
   __android_log_print(ANDROID_LOG_INFO, "NestVmHandleCache",
                       "res idle-trim released=%zu entries=%zu", released,
@@ -2523,7 +2574,11 @@ void WriteResource(std::vector<uint8_t>* out,
   PutU8(out, static_cast<uint8_t>(resource.kind));
   bool first = false;
   const uint64_t handle = ResourceHandleFor(resource.bytes, &first);
-  const bool by_handle = handle != 0 && !first;
+  // 首次也走句柄：payload 已登记在进程级 handle 表，宿主可按句柄直接解码
+  // （raw 图走 native JNI 直解，不入 Java 堆）。此前首次内联会把数 MB 负载
+  // 塞进 scene 帧 blob，并被 SceneResource.bytes 整帧引用，ART 大对象空间
+  // 长期多占 20~30MB，且每帧序列化还要多拷一份。
+  const bool by_handle = handle != 0;
   PutU8(out, by_handle ? kResourcePayloadHandle : kResourcePayloadInline);
   PutU16(out, 0);
   PutI32(out, resource.dimensions[0]);
@@ -3316,16 +3371,22 @@ std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame next) {
     bytes = SerializeScenePatch(patch);
   }
   g_last_scene_revision = next.revision;
+  g_prev_scene_model = g_last_scene_model;
   g_last_scene_model = std::make_shared<const render::SceneFrame>(std::move(next));
   g_has_scene_baseline = true;
+  // 被本轮帧移除的资源句柄立即同步清理（保留上一帧模型一帧宽限给宿主渲染），
+  // 避免滚动期间旧图字节一直挂在句柄表直到空闲 trim。
+  PruneSceneResourceHandlesToCurrentModels();
   return bytes;
 }
 
 void CacheSceneFrame(const render::SceneFrame& frame) {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
+  g_prev_scene_model = g_last_scene_model;
   g_last_scene_model = std::make_shared<const render::SceneFrame>(frame);
   g_last_scene_revision = frame.revision;
   g_has_scene_baseline = true;
+  PruneSceneResourceHandlesToCurrentModels();
 }
 
 std::shared_ptr<const render::SceneFrame> CopyLastSceneModel() {
@@ -3344,6 +3405,7 @@ std::vector<uint8_t> CopyLastSceneFrame() {
 
 void ResetSceneFrameCache() {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
+  g_prev_scene_model.reset();
   g_last_scene_model.reset();
   g_has_scene_baseline = false;
   g_last_scene_revision = 0;

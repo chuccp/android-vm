@@ -203,6 +203,13 @@ public class Path {
         addArc(new RectF(left, top, right, bottom), startAngle, sweepAngle);
     }
 
+    // AOSP Path.arcTo 的 float 矩形重载（AndroidX FragmentManager 的圆角裁剪
+    // 等路径会直接调用；缺它会在打开内容页 onCreate 抛 NoSuchMethodError）。
+    public void arcTo(float left, float top, float right, float bottom,
+                      float startAngle, float sweepAngle, boolean forceMoveTo) {
+        arcTo(new RectF(left, top, right, bottom), startAngle, sweepAngle, forceMoveTo);
+    }
+
     public void arcTo(RectF oval, float startAngle, float sweepAngle, boolean forceMoveTo) {
         if (oval == null || sweepAngle == 0f) return;
         float cx = oval.centerX();

@@ -1010,6 +1010,11 @@ void NativeStopAppProcess(JNIEnv*, jclass, jint id) {
 // 切回时恢复执行；不停止进程、不销毁 AppProcess。
 void NativeSuspendAppProcess(JNIEnv*, jclass, jint id) {
   auto process = nestvm::session::AppProcessManager::Instance().Find(id);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSwitch",
+                      "suspend id=%d process=%d state=%d tid=%d", (int)id,
+                      process != nullptr ? 1 : 0,
+                      process != nullptr && process->vm_state != nullptr ? 1 : 0,
+                      (int)::gettid());
   if (process == nullptr || process->vm_state == nullptr) return;
   auto* state = static_cast<nestvm::runtime::VMState*>(process->vm_state);
   nestvm::runtime::GuestSessionSuspend(state);
@@ -1027,6 +1032,11 @@ void NativeSuspendAppProcess(JNIEnv*, jclass, jint id) {
 
 void NativeResumeAppProcess(JNIEnv*, jclass, jint id) {
   auto process = nestvm::session::AppProcessManager::Instance().Find(id);
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSwitch",
+                      "resume id=%d process=%d state=%d tid=%d", (int)id,
+                      process != nullptr ? 1 : 0,
+                      process != nullptr && process->vm_state != nullptr ? 1 : 0,
+                      (int)::gettid());
   if (process == nullptr || process->vm_state == nullptr) return;
   nestvm::runtime::GuestSessionResume(
       static_cast<nestvm::runtime::VMState*>(process->vm_state));

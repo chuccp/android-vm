@@ -113,6 +113,12 @@ class LifecycleDriver {
   // 处理会话中 startActivity / finish 排队的请求，并切到目标 Activity 的首帧。
   // 返回是否实际发生了 Activity 切换。
   bool ResumePendingActivities();
+  // 新 Activity 首帧已入宿主帧队列后调用：补跑被延后的旧 Activity onStop /
+  // onDestroy。AOSP 在 Android 10+ 把旧 Activity 的 onStop 延后到新 Activity
+  // 已 RESUMED 且首帧可见之后；这样旧页面收尾（释放播放器、加载 native 库等，
+  // 实测可达 0.5-0.9s）不再拖住新页面第一帧显示。
+  bool HasDeferredActivityRetire() const { return !pending_retire_.empty(); }
+  void RunDeferredActivityRetire();
 
   const std::vector<PhaseRecord>& phases() const { return phases_; }
   const std::string& error() const { return error_; }
@@ -166,6 +172,18 @@ class LifecycleDriver {
   // finish 栈顶时出栈并 restart/start/resume 前一个。
   std::vector<nestvm::runtime::VObject*> activity_stack_;
   std::unordered_map<std::string, int> launch_modes_;
+  // 延迟收尾表（Pin 保持存活）：stopped=false 表示 onStop 尚未派发；
+  // destroy=true 表示该 Activity 是启动新页面时被 finish 掉的旧页面，还欠
+  // onStop/onDestroy。由 RunDeferredActivityRetire 在首帧入队后统一结算。
+  struct DeferredRetire {
+    nestvm::runtime::VObject* activity = nullptr;
+    bool stopped = false;
+    bool destroy = false;
+  };
+  std::vector<DeferredRetire> pending_retire_;
+  DeferredRetire* FindDeferredRetire(nestvm::runtime::VObject* activity);
+  void QueueDeferredStop(nestvm::runtime::VObject* activity);
+  DeferredRetire TakeDeferredRetire(nestvm::runtime::VObject* activity);
 };
 
 }  // namespace nestvm::framework

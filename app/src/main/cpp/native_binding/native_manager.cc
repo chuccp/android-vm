@@ -1631,21 +1631,25 @@ void NativeWatchdogLoop() {
       static uint64_t prev_insns = 0;
       static uint64_t idle_insns_acc = 0;
       static int idle_ticks = 0;
+      static int ticks_since_reclaim = 15;
       static int reclaim_interval_ticks = 15;
       const uint64_t cur_insns = nestvm::nativevm::A64JitInstructionCount();
       const uint64_t d_insns = cur_insns - prev_insns;
       prev_insns = cur_insns;
+      ++ticks_since_reclaim;
       if (d_insns >= 250000ull) {
-        reclaim_interval_ticks = 15;
         idle_ticks = 0;
         idle_insns_acc = 0;
       } else {
         idle_insns_acc += d_insns;
         ++idle_ticks;
       }
+      // 即使有后台线程持续执行（知乎/高德心跳、日志、预取），也要按周期
+      // 回收 guest 原生库 ELF 的干净文件页：否则 idle 条件永远不满足，
+      // 懒映射库会一路涨到 ~50MB 常驻。活跃时每次成功回收后回到 30s 周期；
+      // 没有可回收页时指数退避到 5 分钟，避免白做 smaps 解析与 STW。
       if (force_module_reclaim ||
-          (idle_ticks >= reclaim_interval_ticks &&
-           idle_insns_acc < 500000ull)) {
+          ticks_since_reclaim >= reclaim_interval_ticks) {
         struct ReclaimCtx {
           nestvm::memory::ModuleImageReclaimStats stats;
         } ctx{};
@@ -1658,6 +1662,7 @@ void NativeWatchdogLoop() {
             &ctx);
         idle_ticks = 0;
         idle_insns_acc = 0;
+        ticks_since_reclaim = 0;
         if (paused) {
           if (ctx.stats.advised_rss_kb == 0) {
             reclaim_interval_ticks =

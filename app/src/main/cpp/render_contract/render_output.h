@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include "render_contract/bitmap_payload.h"
 
 namespace nestvm::render {
 
@@ -95,7 +96,7 @@ class DrawSink {
       int32_t source_width, int32_t source_height, int32_t source_left,
       int32_t source_top, int32_t source_right, int32_t source_bottom,
       float dest_left, float dest_top, float dest_right, float dest_bottom,
-      const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+      const std::shared_ptr<const BitmapPayload>& pixels,
       int32_t paint_alpha = 255, uint32_t color_filter = 0,
       int32_t filter_mode = -1, int32_t blend_mode = -1) {
     (void)paint_alpha;
@@ -105,7 +106,7 @@ class DrawSink {
     OnDrawBitmap(source_width, source_height, source_left, source_top,
                  source_right, source_bottom, dest_left, dest_top, dest_right,
                  dest_bottom,
-                 pixels ? reinterpret_cast<const int32_t*>(pixels->data())
+                 pixels ? reinterpret_cast<const int32_t*>(pixels->pixels())
                         : nullptr);
   }
   virtual void OnDrawLine(float x0, float y0, float x1, float y1,
@@ -157,7 +158,7 @@ class DrawSink {
       const float* commands, int32_t count, int32_t fill_type, int32_t style,
       float stroke, uint32_t argb, int32_t cap, int32_t join, bool antialias,
       const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
-      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      const std::shared_ptr<const BitmapPayload>& bitmap,
       int32_t bitmap_width, int32_t bitmap_height) {
     (void)shader_matrix;
     (void)tile_mode_x;

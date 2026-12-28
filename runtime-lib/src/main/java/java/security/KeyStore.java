@@ -302,6 +302,10 @@ public class KeyStore {
             return new KeyStore(new AndroidKeyStoreSpi(),
                     new AndroidKeyStoreProvider(), type);
         }
+        if ("AndroidCAStore".equals(type)) {
+            return new KeyStore(new AndroidCAStoreSpi(),
+                    new AndroidCAStoreProvider(), type);
+        }
         try {
             Object[] objs = Security.getImpl(type, "KeyStore", (String)null);
             return new KeyStore((KeyStoreSpi)objs[0], (Provider)objs[1], type);
@@ -946,6 +950,97 @@ class AndroidKeyStoreProvider extends Provider {
 }
 
 class AndroidKeyStoreSpi extends KeyStoreSpi {
+    @Override
+    public Key engineGetKey(String alias, char[] password) {
+        return null;
+    }
+
+    @Override
+    public Certificate[] engineGetCertificateChain(String alias) {
+        return null;
+    }
+
+    @Override
+    public Certificate engineGetCertificate(String alias) {
+        return null;
+    }
+
+    @Override
+    public Date engineGetCreationDate(String alias) {
+        return null;
+    }
+
+    @Override
+    public void engineSetKeyEntry(String alias, Key key, char[] password,
+                                  Certificate[] chain) {
+    }
+
+    @Override
+    public void engineSetKeyEntry(String alias, byte[] key,
+                                  Certificate[] chain) {
+    }
+
+    @Override
+    public void engineSetCertificateEntry(String alias, Certificate cert) {
+    }
+
+    @Override
+    public void engineDeleteEntry(String alias) {
+    }
+
+    @Override
+    public Enumeration<String> engineAliases() {
+        return Collections.emptyEnumeration();
+    }
+
+    @Override
+    public boolean engineContainsAlias(String alias) {
+        return false;
+    }
+
+    @Override
+    public int engineSize() {
+        return 0;
+    }
+
+    @Override
+    public boolean engineIsKeyEntry(String alias) {
+        return false;
+    }
+
+    @Override
+    public boolean engineIsCertificateEntry(String alias) {
+        return false;
+    }
+
+    @Override
+    public String engineGetCertificateAlias(Certificate cert) {
+        return null;
+    }
+
+    @Override
+    public void engineStore(OutputStream stream, char[] password) {
+    }
+
+    @Override
+    public void engineLoad(InputStream stream, char[] password) {
+    }
+}
+
+
+class AndroidCAStoreProvider extends Provider {
+    AndroidCAStoreProvider() {
+        super("AndroidCAStore", 1.0, "Android CA Store");
+    }
+}
+
+/**
+ * AndroidCAStore 投影：guest 侧系统信任锚查询（如 TTNet/Cronet X509Util 判断
+ * 根证书是否系统预置）。真实信任判定在宿主 TLS 栈完成，这里提供可加载的空
+ * 集合即可让 X509TrustManagerExtensions 的校验路径继续执行；任意 alias 查询
+ * 返回 null，调用方按"非系统根"处理，不会把校验判为失败。
+ */
+class AndroidCAStoreSpi extends KeyStoreSpi {
     @Override
     public Key engineGetKey(String alias, char[] password) {
         return null;

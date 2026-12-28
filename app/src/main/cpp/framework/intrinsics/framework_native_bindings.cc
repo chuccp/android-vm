@@ -79,7 +79,7 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
        VmServiceSchedulerDispatch}
   };
   auto bind = [&](VMethod& m) {
-    if (m.code != nullptr || m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
+    if (m.Code() != nullptr || m.NativeFn() != nullptr || m.JniNativeFn() != nullptr) return;
     if ((m.access_flags & 0x100) == 0) return;  // 仅 native 方法
     for (const Known& k : kKnown) {
       if (klass->descriptor != k.cls || m.name != k.name || m.return_type != k.ret) continue;

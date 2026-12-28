@@ -254,10 +254,15 @@ void ReleaseSharedJitCodeExtent(uint8_t* code, size_t size) {
       it->second += next->second;
       chunk.free_extents.erase(next);
     }
-    // 整页落在释放区间内的页归还内核（memfd 页立即释放），下次复用按需缺页。
+    // 只归还「合并后空闲区间完整覆盖」的整页：JIT 块按 16 字节对齐分配，
+    // 同一 4K 页内可能同时有仍存活的相邻块。旧实现按被释放块自身范围把
+    // 页向下/向上取整，会 punch-hole 掉邻居块所在页，表现为淘汰回收开始后
+    // 其他线程执行 JIT 块时随机 SIGSEGV/读到被清零的指令。
     static const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-    const size_t page_lo = (offset + page - 1) & ~(page - 1);
-    const size_t page_hi = (offset + size) & ~(page - 1);
+    const size_t merged_begin = it->first;
+    const size_t merged_end = it->first + it->second;
+    const size_t page_lo = (merged_begin + page - 1) & ~(page - 1);
+    const size_t page_hi = merged_end & ~(page - 1);
     if (page_hi > page_lo) {
       if (chunk.rw != nullptr) {
         ::madvise(chunk.rw + page_lo, page_hi - page_lo, MADV_DONTNEED);

@@ -1055,6 +1055,12 @@ GuestSyscallResult GuestSyscallDispatcher::Close(uint64_t fd) {
     entry = found->second;
     files_.erase(found);
     epoll_sets_.erase(fd);
+    // 与 Linux/AOSP 一致：close(fd) 会从所有 epoll 实例中自动摘除该 fd。
+    // 否则 guest fd 复用后，新 socket(同号 fd) epoll_ctl(ADD) 会误报 EEXIST，
+    // Cronet 等 native 网络栈把该错误映射为 ERR_FILE_EXISTS 导致连接失败。
+    for (auto &set : epoll_sets_) {
+      set.second.erase(fd);
+    }
   }
   if (entry.directory != nullptr)
     ::closedir(entry.directory);
@@ -1093,8 +1099,12 @@ GuestSyscallResult GuestSyscallDispatcher::CloseRange(
         fd.flags |= kLinuxOCloexec;
         ++entry;
       } else {
+        const uint64_t closing_fd = entry->first;
         closing.push_back(std::move(entry->second));
-        epoll_sets_.erase(entry->first);
+        epoll_sets_.erase(closing_fd);
+        for (auto &set : epoll_sets_) {
+          set.second.erase(closing_fd);
+        }
         entry = files_.erase(entry);
       }
     }

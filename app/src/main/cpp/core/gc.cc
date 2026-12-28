@@ -84,9 +84,52 @@ uint64_t g_gc_scan_bytes = 0;
 
 // 标记器只在 CollectGarbage 内使用，全程持有 Heap 独占锁（GcExclusiveLock）：
 // 一律走 *Locked 接口，不得调用取锁的公共接口（§8.1）。
+// 平铺开放寻址指针集合：替代 std::unordered_set 逐节点 new/delete。
+// 类数量可达 2 万+，每次 GC 重建 unordered_set 产生数万次小分配；GC 每轮
+// 只需一次连续数组分配（键为不卸载的 VClass*）。
+struct FlatPointerSet {
+  std::vector<void*> slots;
+  size_t used = 0;
+  static size_t HashPtr(void* p) {
+    uintptr_t x = reinterpret_cast<uintptr_t>(p) >> 4;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return static_cast<size_t>(x);
+  }
+  void Init(size_t expected) {
+    size_t cap = 1024;
+    while (cap < expected * 2 + 16) cap <<= 1;
+    slots.assign(cap, nullptr);
+    used = 0;
+  }
+  void Insert(void* p) {
+    if (p == nullptr || slots.empty()) return;
+    const size_t mask = slots.size() - 1;
+    size_t i = HashPtr(p) & mask;
+    while (slots[i] != nullptr) {
+      if (slots[i] == p) return;
+      i = (i + 1) & mask;
+    }
+    slots[i] = p;
+    ++used;
+  }
+  bool Contains(void* p) const {
+    if (p == nullptr || slots.empty()) return false;
+    const size_t mask = slots.size() - 1;
+    size_t i = HashPtr(p) & mask;
+    while (slots[i] != nullptr) {
+      if (slots[i] == p) return true;
+      i = (i + 1) & mask;
+    }
+    return false;
+  }
+  size_t size() const { return used; }
+};
+
 struct Marker {
   mem::Heap* heap;
-  std::unordered_set<void*> class_set;  // VClass 对象集合（判别类对象；null klass 兜底）
+  FlatPointerSet class_set;  // VClass 对象集合（判别类对象；null klass 兜底）
   ObjHeader* class_class = nullptr;     // Ljava/lang/Class; 镜像类（O(1) 判别）
   // 标记位直接落在 Heap Region 的 mark_bits 位图上（与 ART mark bitmap
   // 同量级：每槽 O(1) 位读写，无哈希探测、无每轮大数组清零/重建）。
@@ -106,7 +149,6 @@ struct Marker {
   void InitTables(size_t expected) {
     worklist.clear();
     worklist.reserve(expected + 1024);
-    class_set.reserve(expected / 16 + 1024);
   }
 
   __attribute__((always_inline)) inline void Mark(ObjHeader* obj) {
@@ -121,7 +163,7 @@ struct Marker {
     // 类对象走 class_set 哈希兜底。
     if (class_class != nullptr && obj->klass == class_class) return true;
     if (obj->klass != nullptr) return false;
-    return class_set.count(const_cast<ObjHeader*>(obj)) != 0;
+    return class_set.Contains(const_cast<ObjHeader*>(obj)) != 0;
   }
 
   void MarkClass(VClass* k) {
@@ -147,7 +189,7 @@ struct Marker {
     // worklist 中的 VClass 无需再次处理（省去每个类一次重复 MarkClass）。
     if (__builtin_expect(class_class != nullptr && k == class_class, 0)) return;
     if (__builtin_expect(k == nullptr, 0)) {
-      if (class_set.count(obj) != 0) return;  // 早期无 class_class 的类对象
+      if (class_set.Contains(obj) != 0) return;  // 早期无 class_class 的类对象
       return;
     }
     const size_t cache_idx =
@@ -157,7 +199,7 @@ struct Marker {
       // 冷路径：校验 klass 形态（伪 VClass 指针防护）并准备/读取布局。
       const bool klass_ok = class_class != nullptr && heap->IsHeapStartLockedFast(k) &&
                             k->klass == class_class;
-      if (__builtin_expect(!klass_ok, 0) && class_set.count(k) == 0) {
+      if (__builtin_expect(!klass_ok, 0) && class_set.Contains(k) == 0) {
         uint64_t w[6] = {0};
         std::memcpy(w, obj, sizeof(w));
         __android_log_print(ANDROID_LOG_ERROR, "NestVmGcBadClass",
@@ -648,9 +690,9 @@ size_t CollectGarbage(VMState& state) {
   // 类对象集合（用于判别 VClass）。先取快照：并发 DefineClass 的
   // all_classes_.push_back 可能重分配底层数组。
   std::vector<VClass*> all_classes_snapshot = state.linker->AllClassesSnapshot();
-  m.class_set.reserve(all_classes_snapshot.size() * 2 + 16);
+  m.class_set.Init(all_classes_snapshot.size() + 64);
   for (VClass* k : all_classes_snapshot) {
-    m.class_set.insert(k);
+    m.class_set.Insert(k);
     if (k != nullptr && k->descriptor == "Ljava/lang/Class;") {
       m.class_class = reinterpret_cast<ObjHeader*>(k);
     }

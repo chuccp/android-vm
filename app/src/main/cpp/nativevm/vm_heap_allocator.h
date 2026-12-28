@@ -36,6 +36,8 @@ class GuestHeapAllocator {
     bool dedicated = false;
   };
   bool DescribeAllocation(uint64_t address, BlockInfo* out) const;
+  // 诊断：扫描 address 所在 slab 的块布局与附近合法块头（只看宿主内存，不写 guest）。
+  std::string DumpNeighborhood(uint64_t address) const;
   struct DebugEvent {
     uint64_t seq = 0;
     uint64_t lr = 0;
@@ -56,6 +58,9 @@ class GuestHeapAllocator {
   // Guest malloc UAF/崩溃链路诊断（origin/chain/history）开销很大，默认关闭，
   // 需要排查时 setprop debug.nestvm.guestheapdebug 1 后再启动宿主。
   bool DebugTrackingEnabled() const { return debug_enabled_; }
+  // 堆块写入越界取证（debug.nestvm.heapdump=1）：每个块前加 64B 历史记录、
+  // 块尾加 16B canary，记录最近一次 alloc/free 的 guest LR/TID/序号。
+  static void SetTraceGuest(uint64_t lr, uint32_t tid);
 
  private:
   struct Header {
@@ -66,8 +71,39 @@ class GuestHeapAllocator {
     uint64_t slab_base;
   };
   static_assert(sizeof(Header) == 32, "guest heap header size");
+  struct BlockHistory {
+    uint64_t alloc_lr;
+    uint64_t alloc_tid;
+    uint64_t alloc_seq;
+    uint64_t alloc_size;
+    uint64_t free_lr;
+    uint64_t free_tid;
+    uint64_t free_seq;
+    uint64_t reserveds;
+  };
+  static_assert(sizeof(BlockHistory) == 64, "block history size");
+  static constexpr size_t kCanaryBytes = 16;
+  size_t HeaderBytes() const {
+    return sizeof(Header) + (heapdump_enabled_ ? sizeof(BlockHistory) : 0);
+  }
+  size_t TailBytes() const { return heapdump_enabled_ ? kCanaryBytes : 0; }
+  BlockHistory* HistoryOf(Header* header) {
+    return heapdump_enabled_
+               ? reinterpret_cast<BlockHistory*>(header + 1)
+               : nullptr;
+  }
+  const BlockHistory* HistoryOf(const Header* header) const {
+    return heapdump_enabled_
+               ? reinterpret_cast<const BlockHistory*>(header + 1)
+               : nullptr;
+  }
+  void InitAllocHistory(Header* header, size_t requested);
+  void InitFreeHistory(Header* header);
+  void WriteBlockCanary(Header* header, bool poison);
+  bool CheckBlockCanary(const Header* header) const;
 
   static constexpr uint32_t kMagic = 0x47554850u;  // "GUHP"
+  static constexpr uint32_t kFreeMagic = 0x47554652u;  // "GUFR"
   static constexpr uint32_t kDedicated = 0xFFFFFFFFu;
 
   uint64_t AllocateLocked(size_t size, size_t alignment, std::string *error);
@@ -76,11 +112,9 @@ class GuestHeapAllocator {
 
   GuestAddressSpace &address_space_;
   mutable std::mutex mutex_;
-  std::vector<uint64_t> free_heads_;
-  // 空闲链表 next 指针放在紧贴 payload 前的 Header::slab_base 字段里：
-  // 仍与 payload 隔离（UAF 写 payload 不会碰 Header），同时彻底去掉原来
-  // 每个空闲块的 unordered_map 节点（~500k 节点 ≈ 6MB+ 常驻 + 每次
-  // malloc/free 哈希查找）。Header 对 slab 块已不再需要 slab_base。
+  // 空闲块地址栈保存在宿主内存里（每块 8B），不往 guest 空闲块内写 next
+  // 指针：guest 的 UAF 写/越界写不会污染分配器元数据导致宿主 SIGSEGV。
+  std::vector<std::vector<uint64_t>> free_lists_;
   std::vector<size_t> class_sizes_;
   struct Slab {
     uint64_t base;
@@ -94,7 +128,10 @@ class GuestHeapAllocator {
   std::unordered_map<uint64_t, std::vector<DebugEvent>> debug_history_;
   uint64_t debug_seq_ = 0;
   bool debug_enabled_ = false;
+  bool heapdump_enabled_ = false;
   bool HeaderInSlab(uint64_t header_address) const;
+  bool IsValidFreeBlockLocked(uint64_t payload_address,
+                              size_t class_index) const;
   uint64_t bump_slab_ = 0;
   size_t bump_offset_ = 0;
   size_t bump_size_ = 0;

@@ -86,6 +86,7 @@ public final class TlsBridge {
     private static Thread bridgeThread;
 
     private static final AtomicLong NEXT_HANDLE = new AtomicLong();
+    private static final AtomicLong DBG_REQ_N = new AtomicLong();
     private static final ConcurrentHashMap<Long, Conn> CONNS = new ConcurrentHashMap<>();
 
     private static final java.util.Set<Long> READ_LOG_SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -333,7 +334,21 @@ public final class TlsBridge {
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
             // 按 guest 请求的协议优先级向服务端做 ALPN 协商（h2 可多路复用同一
             // TLS 连接；未设置时与服务端默认回落 http/1.1 一致）。
-            String[] alpn = parseAlpnProtocols(alpnProtocols);
+            String[] requestedAlpn = parseAlpnProtocols(alpnProtocols);
+            // HTTP/2 帧层在本 VM 的 guest 侧会发生 protocol error（RST_STREAM），
+            // 这里显式只协商 HTTP/1.1，避免图片等请求在 h2 连接上失败后不回落。
+            java.util.ArrayList<String> alpnList = new java.util.ArrayList<>();
+            for (String p : requestedAlpn) {
+                if ("h2".equals(p) || "h2c".equals(p)) continue;
+                alpnList.add(p);
+            }
+            if (!alpnList.isEmpty() && alpnList.size() != requestedAlpn.length) {
+                Log.i(TAG, "alpn downgrade h2 -> " + alpnList + " for " + host);
+            }
+            if (requestedAlpn.length > 0 && alpnList.isEmpty()) {
+                alpnList.add("http/1.1");
+            }
+            String[] alpn = alpnList.toArray(new String[0]);
             if (alpn.length > 0) {
                 parameters.setApplicationProtocols(alpn);
             }
@@ -714,6 +729,23 @@ public final class TlsBridge {
 
         void write(byte[] data, int offset, int length) throws IOException {
             if (DEBUG_IO && data != null && length > 0) {
+                if (host != null && host.contains("render-prod") && length > 0) {
+                    try {
+                        boolean on = false;
+                        // lightweight prop check via android.os.SystemProperties is hidden; use reflection
+                        Class<?> sp = Class.forName("android.os.SystemProperties");
+                        java.lang.reflect.Method m = sp.getMethod("get", String.class, String.class);
+                        on = "1".equals(m.invoke(null, "debug.nestvm.tlsdump", "0"));
+                        if (on) {
+                            if (TlsBridge.DBG_REQ_N.getAndIncrement() < 2) {
+                                String all = new String(data, offset, Math.min(length, 1200), StandardCharsets.ISO_8859_1);
+                                Log.d(TAG, "REQHDR h=" + handle + " " + all.replace("\r", "|").replace("\n", "|"));
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (DEBUG_IO && data != null && length > 0) {
                 int n = Math.min(length, 512);
                 String head = new String(data, offset, n, StandardCharsets.ISO_8859_1);
                 int nl = head.indexOf('\n');
@@ -767,9 +799,19 @@ public final class TlsBridge {
                 int nl = head.indexOf('\n');
                 Log.d(TAG, "RSP h=" + handle + " " + host + " " + (nl > 0 ? head.substring(0, nl) : head).trim());
             } else if (DEBUG_IO) {
+                String preview = "";
+                if (n <= 512) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < n; i++) {
+                        int c = buffer[i] & 0xff;
+                        sb.append(c >= 0x20 && c < 0x7f ? (char) c : (c == '\n' ? '|' : '.'));
+                    }
+                    preview = " body=" + sb;
+                }
                 Log.d(TAG, "RSPB h=" + handle + " " + host + " n=" + n
                         + " b0=" + (buffer[0] & 0xff) + " b1=" + (n > 1 ? (buffer[1] & 0xff) : 0)
-                        + " b2=" + (n > 2 ? (buffer[2] & 0xff) : 0) + " b3=" + (n > 3 ? (buffer[3] & 0xff) : 0));
+                        + " b2=" + (n > 2 ? (buffer[2] & 0xff) : 0) + " b3=" + (n > 3 ? (buffer[3] & 0xff) : 0)
+                        + preview);
             }
             return n;
         }

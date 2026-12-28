@@ -18,6 +18,7 @@
 #if defined(__ANDROID__)
 
 #include <android/log.h>
+#include <android/bitmap.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <malloc.h>
@@ -25,6 +26,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -171,6 +173,81 @@ Java_com_nestvm_host_NativeBridge_nativeGetSceneResourcePayload(JNIEnv* env, jcl
         reinterpret_cast<const jbyte*>(payload->data()));
   }
   return arr;
+}
+
+// 句柄型 raw ARGB 资源直接解码成宿主 Bitmap：native 侧已持有 [w][h][ARGB] 载荷，
+// 走 AndroidBitmap_lockPixels 一次 swizzle 写入 RGBA，避免 Java 堆里再分配
+// 数 MB byte[] + int[]（ART large-object free list 会为此常驻几十 MB）。
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_nestvm_host_NativeBridge_nativeDecodeSceneResourceBitmap(JNIEnv* env, jclass,
+                                                                  jlong handle) {
+  auto payload = nestvm::bridge::GetSceneResourcePayloadByHandle(
+      static_cast<uint64_t>(handle));
+  if (!payload || payload->size() < 8) return nullptr;
+  int32_t width = 0;
+  int32_t height = 0;
+  std::memcpy(&width, payload->data(), sizeof(width));
+  std::memcpy(&height, payload->data() + 4, sizeof(height));
+  if (width <= 0 || height <= 0) return nullptr;
+  const uint64_t count =
+      static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+  if (count == 0 || count > (16ull << 20) ||
+      payload->size() != 8 + static_cast<size_t>(count) * sizeof(uint32_t)) {
+    return nullptr;
+  }
+  static std::mutex init_mu;
+  static jclass bitmap_class = nullptr;
+  static jmethodID create_bitmap = nullptr;
+  static jobject config_argb8888 = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(init_mu);
+    if (bitmap_class == nullptr) {
+      jclass local_bitmap = env->functions->FindClass(env, "android/graphics/Bitmap");
+      jclass local_config =
+          env->functions->FindClass(env, "android/graphics/Bitmap$Config");
+      if (local_bitmap == nullptr || local_config == nullptr) return nullptr;
+      jfieldID field = env->functions->GetStaticFieldID(
+          env, local_config, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
+      if (field == nullptr) return nullptr;
+      jobject local_argb = env->functions->GetStaticObjectField(env, local_config, field);
+      jmethodID mid = env->functions->GetStaticMethodID(
+          env, local_bitmap, "createBitmap",
+          "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
+      if (local_argb == nullptr || mid == nullptr) return nullptr;
+      bitmap_class = static_cast<jclass>(
+          env->functions->NewGlobalRef(env, local_bitmap));
+      config_argb8888 = env->functions->NewGlobalRef(env, local_argb);
+      create_bitmap = mid;
+      env->functions->DeleteLocalRef(env, local_bitmap);
+      env->functions->DeleteLocalRef(env, local_config);
+      env->functions->DeleteLocalRef(env, local_argb);
+    }
+  }
+  jobject bitmap = env->functions->CallStaticObjectMethod(
+      env, bitmap_class, create_bitmap, static_cast<jint>(width),
+      static_cast<jint>(height), config_argb8888);
+  if (bitmap == nullptr) return nullptr;
+  AndroidBitmapInfo info{};
+  if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    return nullptr;
+  }
+  void* dst = nullptr;
+  if (AndroidBitmap_lockPixels(env, bitmap, &dst) != ANDROID_BITMAP_RESULT_SUCCESS ||
+      dst == nullptr) {
+    return nullptr;
+  }
+  const uint32_t* src =
+      reinterpret_cast<const uint32_t*>(payload->data() + 8);
+  uint32_t* out = static_cast<uint32_t*>(dst);
+  // Android ARGB_8888 内存字节序为 R,G,B,A（小端 u32=0xAABBGGRR）；
+  // guest payload 是 Java int 像素 0xAARRGGBB（小端内存 B,G,R,A），交换 R/B。
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint32_t px = src[i];
+    out[i] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) |
+             ((px & 0x000000FFu) << 16);
+  }
+  AndroidBitmap_unlockPixels(env, bitmap);
+  return bitmap;
 }
 
 // 常驻会话点击入队（runtime_contract.cpp：活会话内由会话线程派发 guest

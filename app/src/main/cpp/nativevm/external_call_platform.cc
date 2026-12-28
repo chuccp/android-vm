@@ -370,7 +370,14 @@ ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
           nestvm::bridge::WaitExternalNativeWindow(texture_id, 350));
     }
   }
-  if (window == nullptr) return nullptr;
+  if (window == nullptr) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+        "resolve fail desc=%s env=%p state=%p surface_ref=%p", desc.c_str(),
+        (void*)env, (void*)state, (void*)surface_ref);
+    return nullptr;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+      "resolve ok desc=%s window=%p", desc.c_str(), (void*)window);
   state->guest.render.egl_external_surface_objects.insert(object);
   if (texture != nullptr) {
     state->guest.render.egl_external_surface_objects.insert(texture);
@@ -418,6 +425,26 @@ struct GuestGlBufferMapping {
 std::mutex &GuestGlMapMutex() {
   static std::mutex mu;
   return mu;
+}
+
+struct GfxFlowTrack {
+  uint32_t active_unit = 0;
+  uint32_t tex[16] = {};
+  uint32_t prog = 0;
+  uint32_t array_buf = 0;
+  uint32_t elem_buf = 0;
+  uint32_t uniform_buf = 0;
+};
+GfxFlowTrack &ThreadGfxFlow() {
+  thread_local GfxFlowTrack t;
+  return t;
+}
+bool GfxFlowOn() {
+  static const bool on = []() {
+    char p[8] = {0};
+    return __system_property_get("debug.nestvm.gfxflow", p) > 0 && p[0] == '1';
+  }();
+  return on;
 }
 std::map<std::pair<uintptr_t, uint32_t>, uint32_t> &GuestGlBoundBuffers() {
   static std::map<std::pair<uintptr_t, uint32_t>, uint32_t> bound;
@@ -546,22 +573,28 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   if (name == "OPENSSL_memory_alloc") {
     const uint64_t size = cpu.ReadX(0);
     if (size == 0 || size > (1ull << 32)) return finish(set_result(0));
-    return finish(set_result(
-        reinterpret_cast<uint64_t>(::malloc(static_cast<size_t>(size)))));
+    // 必须从 guest heap 分配：宿主 ::malloc 返回宿主地址空间指针，guest
+    // 原生代码（JIT/解释器）访问 guest 地址空间外的地址会触发 fault。
+    // 之前 libttcrypto 的 OPENSSL_malloc 经此 hook 拿到宿主指针，首个
+    // CRYPTO_get_ex_new_index 的 stp 就 crash，Cronet 网络线程随之死亡。
+    std::string alloc_error;
+    const uint64_t address = owner.guest_heap_->Allocate(
+        static_cast<size_t>(size), 16, &alloc_error);
+    return finish(set_result(address));
   }
   if (name == "OPENSSL_memory_free") {
     const uint64_t pointer = cpu.ReadX(0);
-    if (pointer != 0)
-      ::free(reinterpret_cast<void*>(static_cast<uintptr_t>(pointer)));
+    if (pointer != 0) owner.guest_heap_->Free(pointer);
     return finish(set_result(0));
   }
   if (name == "OPENSSL_memory_get_size") {
-    return finish(set_result(0));
+    const uint64_t pointer = cpu.ReadX(0);
+    return finish(set_result(static_cast<uint64_t>(
+        owner.guest_heap_->UsableSize(pointer))));
   }
   if (name == "sdallocx") {
     const uint64_t pointer = cpu.ReadX(0);
-    if (pointer != 0)
-      ::free(reinterpret_cast<void*>(static_cast<uintptr_t>(pointer)));
+    if (pointer != 0) owner.guest_heap_->Free(pointer);
     return finish(set_result(0));
   }
   if (name == "ZSTD_trace_compress_begin" ||
@@ -1367,6 +1400,22 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         }
       }
     }
+    {
+      char all_prop[8] = {0};
+      if (__system_property_get("debug.nestvm.gfxlog_all", all_prop) > 0 &&
+          all_prop[0] == '1') {
+        static std::atomic<int> all_n{0};
+        if (all_n.fetch_add(1) < 20000) {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxAll",
+              "%s a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx a6=0x%llx a7=0x%llx a8=0x%llx",
+              name.c_str(), (unsigned long long)cpu.ReadX(0),
+              (unsigned long long)cpu.ReadX(1), (unsigned long long)cpu.ReadX(2),
+              (unsigned long long)cpu.ReadX(3), (unsigned long long)cpu.ReadX(4),
+              (unsigned long long)cpu.ReadX(5), (unsigned long long)cpu.ReadX(6),
+              (unsigned long long)cpu.ReadX(7), (unsigned long long)cpu.ReadX(8));
+        }
+      }
+    }
     if (name == "eglGetProcAddress") {
       const std::string symbol = read_string(cpu.ReadX(0));
       uint64_t token = 0;
@@ -1383,6 +1432,9 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       jobject surface = reinterpret_cast<jobject>(
           static_cast<uintptr_t>(cpu.ReadX(1)));
       ANativeWindow *window = ResolveHostWindowFromGuestSurface(surface);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+          "fromSurface env=%p surface=%p -> %p", (void*)HostJniEnv(),
+          (void*)surface, (void*)window);
       if (window == nullptr) return finish(set_result(0));
       ANativeWindow_acquire(window);
       return finish(set_result(reinterpret_cast<uint64_t>(window)));
@@ -1392,6 +1444,19 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     if (is("glBindBuffer")) {
       const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
       const uint32_t buffer = static_cast<uint32_t>(cpu.ReadX(1));
+      {
+        GfxFlowTrack &tr = ThreadGfxFlow();
+        if (target == 0x8892u) tr.array_buf = buffer;
+        else if (target == 0x8893u) tr.elem_buf = buffer;
+        else if (target == 0x8a11u) tr.uniform_buf = buffer;
+        if (GfxFlowOn() && (target == 0x8892u || target == 0x8893u)) {
+          static std::atomic<int> bb_n{0};
+          if (bb_n.fetch_add(1) < 3000) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxBind",
+                "target=%#x buf=%u", target, buffer);
+          }
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(GuestGlMapMutex());
         GuestGlBoundBuffers()[{CurrentHostEgLContext(), target}] = buffer;
@@ -1438,6 +1503,13 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         mapping.length = static_cast<size_t>(length);
         mapping.guest_address = guest_address;
         mapping.access = access;
+      }
+      static std::atomic<int> map_log_n{0};
+      if (map_log_n.fetch_add(1) < 120) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMap",
+            "mapRange target=%#x off=%lld len=%llu access=%#x -> %p ctx=%p",
+            target, (long long)offset, (unsigned long long)length, access,
+            (void*)guest_address, (void*)context);
       }
       return finish(set_result(guest_address));
     }
@@ -1531,6 +1603,13 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           found_mapping = true;
         }
       }
+      static std::atomic<int> unmap_log_n{0};
+      if (found_mapping && unmap_log_n.fetch_add(1) < 120) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMap",
+            "unmap target=%#x off=%lld len=%zu access=%#x addr=%p",
+            mapping.target, (long long)mapping.offset, mapping.length,
+            mapping.access, (void*)mapping.guest_address);
+      }
       if (found_mapping) {
         if ((mapping.access & 0x2u) != 0) {
           std::lock_guard<std::mutex> lock(GuestGlMapMutex());
@@ -1543,12 +1622,18 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       return finish(set_result(1));
     }
     if (is("glClearColor") || is("glBlendColor")) {
+      const float fc0 = ReadVectorFloat(cpu, 0), fc1 = ReadVectorFloat(cpu, 1);
+      const float fc2 = ReadVectorFloat(cpu, 2), fc3 = ReadVectorFloat(cpu, 3);
+      if (GfxFlowOn() && is("glClearColor")) {
+        static std::atomic<int> cc_n{0};
+        if (cc_n.fetch_add(1) < 400) {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxClear",
+              "rgba=%.4f,%.4f,%.4f,%.4f", fc0, fc1, fc2, fc3);
+        }
+      }
       auto fn = reinterpret_cast<void (*)(float, float, float, float)>(
           ResolveHostGraphicsSymbol(symbol));
-      if (fn != nullptr) {
-        fn(ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1),
-           ReadVectorFloat(cpu, 2), ReadVectorFloat(cpu, 3));
-      }
+      if (fn != nullptr) fn(fc0, fc1, fc2, fc3);
       return finish(set_result(0));
     }
     if (is("glClearDepthf") || is("glLineWidth")) {
@@ -1606,6 +1691,50 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                           (long long)cpu.ReadX(0), (long long)cpu.ReadX(1),
                           f ? f[0] : -1.f, f ? f[1] : -1.f, f ? f[2] : -1.f, f ? f[3] : -1.f);
     }
+    if (is("glTexParameterf") || is("glSamplerParameterf")) {
+      auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<uint32_t>(cpu.ReadX(0)),
+           static_cast<uint32_t>(cpu.ReadX(1)), ReadVectorFloat(cpu, 0));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glDepthRangef")) {
+      auto fn = reinterpret_cast<void (*)(float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) fn(ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1));
+      return finish(set_result(0));
+    }
+    if (is("glVertexAttrib2f")) {
+      auto fn = reinterpret_cast<void (*)(uint32_t, float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<uint32_t>(cpu.ReadX(0)),
+           ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glVertexAttrib3f")) {
+      auto fn = reinterpret_cast<void (*)(uint32_t, float, float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<uint32_t>(cpu.ReadX(0)),
+           ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1),
+           ReadVectorFloat(cpu, 2));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glVertexAttrib4f")) {
+      auto fn = reinterpret_cast<void (*)(uint32_t, float, float, float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<uint32_t>(cpu.ReadX(0)),
+           ReadVectorFloat(cpu, 0), ReadVectorFloat(cpu, 1),
+           ReadVectorFloat(cpu, 2), ReadVectorFloat(cpu, 3));
+      }
+      return finish(set_result(0));
+    }
     if (is("glPolygonOffset")) {
       auto fn = reinterpret_cast<void (*)(float, float)>(
           ResolveHostGraphicsSymbol(symbol));
@@ -1623,7 +1752,15 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       return finish(set_result(0));
     }
     void *host_fn = ResolveHostGraphicsSymbol(symbol);
-    if (host_fn == nullptr) return finish(set_result(0));
+    if (host_fn == nullptr) {
+      static std::mutex miss_mu;
+      static std::unordered_set<std::string> miss_seen;
+      std::lock_guard<std::mutex> lk(miss_mu);
+      if (miss_seen.insert(name).second) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMiss", "%s", name.c_str());
+      }
+      return finish(set_result(0));
+    }
     if (is("glDrawArrays") && name == "glDrawArrays") {
       static int glv_dbg = 0;
       if (glv_dbg++ < 2) {
@@ -1689,11 +1826,18 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         if (srcs != nullptr && count > 0) {
           for (int i = 0; i < count && i < 4; ++i) {
             if (srcs[i]) {
-              char buf[1200];
-              size_t n = strnlen(srcs[i], sizeof(buf) - 1);
-              memcpy(buf, srcs[i], n); buf[n] = 0;
-              for (size_t k = 0; k < n; ++k) if (buf[k] == '\n') buf[k] = ' ';
-              __android_log_print(ANDROID_LOG_INFO, "NestVmGfxSh", "src[%d]: %s", i, buf);
+              const size_t total = strnlen(srcs[i], 8192);
+              __android_log_print(ANDROID_LOG_INFO, "NestVmGfxSh", "src[%d] total=%zu", i, total);
+              size_t off = 0;
+              while (off < total) {
+                char buf[720];
+                size_t n = total - off;
+                if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;
+                memcpy(buf, srcs[i] + off, n); buf[n] = 0;
+                for (size_t k = 0; k < n; ++k) if (buf[k] == '\n') buf[k] = ' ';
+                __android_log_print(ANDROID_LOG_INFO, "NestVmGfxSh", "src[%d+%zu]: %s", i, off, buf);
+                off += n;
+              }
             }
           }
         }
@@ -1812,6 +1956,148 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     if (sp != 0) {
       address_space_.ReadU64(sp, &args[8]);
       address_space_.ReadU64(sp + 8, &args[9]);
+    }
+    GfxFlowTrack &tr = ThreadGfxFlow();
+    if (name == "glActiveTexture") {
+      const uint32_t unit = static_cast<uint32_t>(args[0]);
+      if (unit >= 0x84C0u && unit < 0x84C0u + 16u) tr.active_unit = unit - 0x84C0u;
+    } else if (name == "glBindTexture") {
+      if (args[0] == 0xde1u && tr.active_unit < 16u) tr.tex[tr.active_unit] = static_cast<uint32_t>(args[1]);
+    } else if (name == "glUseProgram") {
+      tr.prog = static_cast<uint32_t>(args[0]);
+    }
+    if (GfxFlowOn()) {
+      static std::mutex dump_mu;
+      static int tex_dump_n = 0, buf_dump_n = 0, draw_n = 0, mat_n = 0, upload_n = 0;
+      if (name == "glBufferData" || name == "glBufferSubData") {
+        const uint32_t target = static_cast<uint32_t>(args[0]);
+        uint32_t buf = 0;
+        if (target == 0x8892u) buf = tr.array_buf;
+        else if (target == 0x8893u) buf = tr.elem_buf;
+        else if (target == 0x8a11u) buf = tr.uniform_buf;
+        if (upload_n++ < 6000) {
+          if (name == "glBufferData") {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxBuf2",
+                "Data target=%#x buf=%u size=%llu ptr=%#llx usage=%#llx",
+                target, buf, (unsigned long long)args[1],
+                (unsigned long long)args[2], (unsigned long long)args[3]);
+          } else {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxBuf2",
+                "SubData target=%#x buf=%u off=%llu size=%llu ptr=%#llx",
+                target, buf, (unsigned long long)args[1],
+                (unsigned long long)args[2], (unsigned long long)args[3]);
+          }
+        }
+        if (name == "glBufferData") {
+          const uint64_t size = args[1];
+          const uint64_t ptr = args[2];
+          if (size >= 256 && size <= (2ull << 20) && ptr != 0 &&
+              address_space_.IsReadable(static_cast<uintptr_t>(ptr), static_cast<size_t>(size))) {
+            std::lock_guard<std::mutex> lk(dump_mu);
+            if (buf_dump_n < 24) {
+              char path[160];
+              snprintf(path, sizeof(path), "/data/user/0/com.nestvm.host/files/gdb_%02d_b%u_t%x_%llu.bin",
+                  buf_dump_n, buf, target, (unsigned long long)size);
+              FILE *f = fopen(path, "wb");
+              if (f) {
+                fwrite(reinterpret_cast<const void *>(static_cast<uintptr_t>(ptr)), 1, size, f);
+                fclose(f);
+                __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDump", "buf path=%s", path);
+                ++buf_dump_n;
+              }
+            }
+          }
+        }
+      } else if (name == "glTexImage2D" || name == "glTexSubImage2D" ||
+                 name == "glCompressedTexImage2D" || name == "glCompressedTexSubImage2D") {
+        const uint32_t target = static_cast<uint32_t>(args[0]);
+        const uint32_t tid = (target == 0xde1u && tr.active_unit < 16u) ? tr.tex[tr.active_unit] : 0;
+        if (name == "glTexImage2D") {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+              "Image id=%u level=%llu ifmt=%#llx %llux%llu fmt=%#llx type=%#llx data=%#llx",
+              tid, (unsigned long long)args[1], (unsigned long long)args[2],
+              (unsigned long long)args[3], (unsigned long long)args[4],
+              (unsigned long long)args[6], (unsigned long long)args[7],
+              (unsigned long long)args[8]);
+          const uint64_t w = args[3], h = args[4], ptr = args[8];
+          const uint64_t type = args[7];
+          if (w >= 4 && h >= 4 && w <= 8192 && h <= 8192 && ptr != 0) {
+            size_t bpp = 1;
+            if (type == 0x1401u) {
+              const uint64_t fmt = args[6];
+              bpp = (fmt == 0x1908u) ? 4 : (fmt == 0x1907u) ? 3 : (fmt == 0x8227u) ? 2 : 1;
+            } else if (type == 0x1405u || type == 0x1406u) {
+              const uint64_t fmt = args[6];
+              bpp = 4 * ((fmt == 0x1908u) ? 4 : (fmt == 0x1907u) ? 3 : (fmt == 0x8227u) ? 2 : 1);
+            }
+            const uint64_t bytes = w * h * bpp;
+            if (bytes <= (16ull << 20) &&
+                address_space_.IsReadable(static_cast<uintptr_t>(ptr), static_cast<size_t>(bytes))) {
+              std::lock_guard<std::mutex> lk(dump_mu);
+              if (tex_dump_n < 24) {
+                char path[160];
+                snprintf(path, sizeof(path), "/data/user/0/com.nestvm.host/files/gdt_%02d_id%u_%llux%llu_f%llx_t%llx.bin",
+                    tex_dump_n, tid, (unsigned long long)w, (unsigned long long)h,
+                    (unsigned long long)args[6], (unsigned long long)type);
+                FILE *f = fopen(path, "wb");
+                if (f) {
+                  fwrite(reinterpret_cast<const void *>(static_cast<uintptr_t>(ptr)), 1, bytes, f);
+                  fclose(f);
+                  __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDump", "tex path=%s bytes=%llu", path, (unsigned long long)bytes);
+                  ++tex_dump_n;
+                }
+              }
+            }
+          }
+        } else if (name == "glTexSubImage2D") {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+              "SubImage id=%u level=%llu off=%llu,%llu %llux%llu fmt=%#llx type=%#llx data=%#llx",
+              tid, (unsigned long long)args[1], (unsigned long long)args[2],
+              (unsigned long long)args[3], (unsigned long long)args[4],
+              (unsigned long long)args[5], (unsigned long long)args[6],
+              (unsigned long long)args[7], (unsigned long long)args[8]);
+        } else if (name == "glCompressedTexImage2D") {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+              "CompImage id=%u level=%llu ifmt=%#llx %llux%llu size=%llu data=%#llx",
+              tid, (unsigned long long)args[1], (unsigned long long)args[2],
+              (unsigned long long)args[3], (unsigned long long)args[4],
+              (unsigned long long)args[6], (unsigned long long)args[7]);
+        } else {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+              "CompSubImage id=%u level=%llu off=%llu,%llu %llux%llu fmt=%#llx size=%llu data=%#llx",
+              tid, (unsigned long long)args[1], (unsigned long long)args[2],
+              (unsigned long long)args[3], (unsigned long long)args[4],
+              (unsigned long long)args[5], (unsigned long long)args[6],
+              (unsigned long long)args[7], (unsigned long long)args[8]);
+        }
+      } else if (name == "glDrawElements" || name == "glDrawArrays") {
+        if (draw_n++ < 8000) {
+          if (name == "glDrawElements") {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDraw2",
+                "Elements prog=%u mode=%#llx count=%llu type=%#llx indices=%#llx ebo=%u",
+                tr.prog, (unsigned long long)args[0], (unsigned long long)args[1],
+                (unsigned long long)args[2], (unsigned long long)args[3], tr.elem_buf);
+          } else {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDraw2",
+                "Arrays prog=%u mode=%#llx first=%llu count=%llu",
+                tr.prog, (unsigned long long)args[0],
+                (unsigned long long)args[1], (unsigned long long)args[2]);
+          }
+        }
+      } else if (name == "glUniformMatrix4fv") {
+        if (mat_n++ < 600) {
+          const float *m = (args[3] != 0 &&
+              address_space_.IsReadable(static_cast<uintptr_t>(args[3]), 64))
+              ? reinterpret_cast<const float *>(static_cast<uintptr_t>(args[3])) : nullptr;
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMat4",
+              "prog=%u loc=%lld cnt=%lld tr=%lld m=[%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]",
+              tr.prog, (long long)args[0], (long long)args[1], (long long)args[2],
+              m?m[0]:0.f, m?m[1]:0.f, m?m[2]:0.f, m?m[3]:0.f,
+              m?m[4]:0.f, m?m[5]:0.f, m?m[6]:0.f, m?m[7]:0.f,
+              m?m[8]:0.f, m?m[9]:0.f, m?m[10]:0.f, m?m[11]:0.f,
+              m?m[12]:0.f, m?m[13]:0.f, m?m[14]:0.f, m?m[15]:0.f);
+        }
+      }
     }
     using GenericGraphicsFn = uint64_t (*)(
         uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -3853,14 +4139,20 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     }
     const std::string prop_name = read_string(name_address);
     const std::string prop_value = read_string(value_address);
+    // bionic __system_property_read 按传统契约截断：name 最多 PROP_NAME_MAX-1=31
+    // 字节，value 最多 PROP_VALUE_MAX-1=91 字节。模拟器上存在超长属性
+    // ro.boot.qemu.adb.pubkey(712B)，直接全量 strcpy 会写穿 guest 固定 348B
+    // 缓冲（高德 libsciexp 属性采集，曾导致约 60% 运行随机堆损坏 SIGSEGV）。
+    const std::string name_clamped = prop_name.substr(0, 31);
+    const std::string value_clamped = prop_value.substr(0, 91);
     if (name_out != 0 &&
-        !address_space_.Write(name_out, prop_name.c_str(),
-                              prop_name.size() + 1)) {
+        !address_space_.Write(name_out, name_clamped.c_str(),
+                              name_clamped.size() + 1)) {
       return finish(set_result(static_cast<uint64_t>(-1)));
     }
     if (value_out != 0 &&
-        !address_space_.Write(value_out, prop_value.c_str(),
-                              prop_value.size() + 1)) {
+        !address_space_.Write(value_out, value_clamped.c_str(),
+                              value_clamped.size() + 1)) {
       return finish(set_result(static_cast<uint64_t>(-1)));
     }
     return finish(set_result(prop_value.size()));

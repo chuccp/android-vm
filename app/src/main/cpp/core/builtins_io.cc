@@ -478,7 +478,6 @@ Value FISReadBytes(VMState& state, VObject* self, const Value* args, size_t n, b
     out.i = 0;
     return out;
   }
-  std::vector<unsigned char> tmp(static_cast<size_t>(len));
   int32_t hostfd = FDHostFd(fdobj);
   int ready = CooperativePoll(hostfd, POLLIN, -1);
   if (ready <= 0) {
@@ -487,15 +486,14 @@ Value FISReadBytes(VMState& state, VObject* self, const Value* args, size_t n, b
     *ok = false;
     return Value{};
   }
-  ssize_t r = ::read(hostfd, tmp.data(), static_cast<size_t>(len));
+  // 直接读进 guest byte[] 数据区：guest heap 非移动且 args[0] 根住数组，
+  // 省去每次 read 的临时 vector 分配+memcpy（实测 25s 8.2 万次/80MB churn）。
+  unsigned char* dst = buf->data() + static_cast<size_t>(off);
+  ssize_t r = ::read(hostfd, dst, static_cast<size_t>(len));
   if (r < 0) {
-    state.ThrowNew("Ljava/lang/IOException;", std::strerror(errno));
+    state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
     *ok = false;
     return Value{};
-  }
-  if (r > 0) {
-    std::memcpy(buf->data() + static_cast<size_t>(off), tmp.data(),
-                static_cast<size_t>(r));
   }
   Value out{};
   // EOF 口径与单字节 FISRead0 统一（Android/InputStream：len>0 且读到尾

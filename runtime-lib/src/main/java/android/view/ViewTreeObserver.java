@@ -112,10 +112,12 @@ public class ViewTreeObserver {
 
     public void addOnPreDrawListener(OnPreDrawListener listener) {
         this.mOnPreDrawListeners.add(listener);
+        android.util.Log.i("NestVmVto", "addPreDraw " + listener.getClass().getName() + " n=" + this.mOnPreDrawListeners.size());
     }
 
     public void removeOnPreDrawListener(OnPreDrawListener listener) {
         this.mOnPreDrawListeners.remove(listener);
+        android.util.Log.i("NestVmVto", "removePreDraw " + listener.getClass().getName() + " n=" + this.mOnPreDrawListeners.size());
     }
 
     public void addOnDrawListener(OnDrawListener listener) {
@@ -190,9 +192,14 @@ public class ViewTreeObserver {
 
     public boolean dispatchOnPreDraw() {
         boolean cancelDraw = false;
-        for (OnPreDrawListener listener
-                : new ArrayList<OnPreDrawListener>(this.mOnPreDrawListeners)) {
-            cancelDraw |= !listener.onPreDraw();
+        int n = this.mOnPreDrawListeners.size();
+        for (int i = 0; i < n; i++) {
+            OnPreDrawListener listener = this.mOnPreDrawListeners.get(i);
+            boolean keep = listener.onPreDraw();
+            if (n > 0 && i < 4) {
+                android.util.Log.i("NestVmVto", "preDraw " + listener.getClass().getName() + " keep=" + keep + " total=" + n);
+            }
+            cancelDraw |= !keep;
         }
         return !cancelDraw;
     }

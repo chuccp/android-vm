@@ -31,6 +31,68 @@
 namespace nestvm::bridge {
 
 namespace {
+struct ViewNodePool {
+  std::vector<ViewNode> nodes;
+};
+thread_local ViewNodePool g_view_node_pool;
+constexpr size_t kViewNodePoolMax = 2048;
+}  // namespace
+
+namespace {
+void RecycleSnapshotNodes(std::vector<ViewNode>& nodes) {
+  if (nodes.empty()) return;
+  ViewNodePool& pool = g_view_node_pool;
+  for (ViewNode& node : nodes) {
+    if (pool.nodes.size() >= kViewNodePoolMax) break;
+    node.class_name.clear();
+    node.props.clear();
+    node.children.clear();
+    node.handle = HostHandle{};
+    node.node_generation = 1;
+    node.guest_view_id = -1;
+    node.parent_id = kNoObject;
+    node.child_index = 0;
+    pool.nodes.push_back(std::move(node));
+  }
+  nodes.clear();
+}
+}  // namespace
+
+ViewSnapshot::~ViewSnapshot() { RecycleSnapshotNodes(nodes_); }
+
+ViewSnapshot& ViewSnapshot::operator=(ViewSnapshot&& other) noexcept {
+  if (this == &other) return *this;
+  // move-assign std::vector 会直接析构旧元素并释放 props，绕过快照析构池；
+  // 先显式回收旧节点（保留 vector 容量），否则每帧 last_snap 仍全量 churn。
+  RecycleSnapshotNodes(nodes_);
+  process_id_ = other.process_id_;
+  snapshot_id_ = other.snapshot_id_;
+  frame_token_ = other.frame_token_;
+  captured_at_nanos_ = other.captured_at_nanos_;
+  revision_ = other.revision_;
+  nodes_ = std::move(other.nodes_);
+  windows_ = std::move(other.windows_);
+  damage_ = std::move(other.damage_);
+  return *this;
+}
+
+ViewNode AcquirePooledViewNode() {
+  ViewNodePool& pool = g_view_node_pool;
+  if (pool.nodes.empty()) return ViewNode{};
+  ViewNode node = std::move(pool.nodes.back());
+  pool.nodes.pop_back();
+  node.class_name.clear();
+  node.props.clear();
+  node.children.clear();
+  node.handle = HostHandle{};
+  node.node_generation = 1;
+  node.guest_view_id = -1;
+  node.parent_id = kNoObject;
+  node.child_index = 0;
+  return node;
+}
+
+namespace {
 using nestvm::common::Utf16ToUtf8;
 using nestvm::common::Utf8ToUtf16;
 
@@ -260,7 +322,7 @@ uint64_t DrawImagePayloadHash(const std::vector<uint8_t>& bytes) {
   return h;
 }
 struct DrawImageEntry {
-  std::weak_ptr<const std::vector<uint32_t>> pixels;
+  std::weak_ptr<const nestvm::render::BitmapPayload> pixels;
   const void* pixels_key = nullptr;
   uint32_t token = 0;
   DrawImagePayload payload;
@@ -284,11 +346,16 @@ void PruneDrawImagesLocked() {
 }  // namespace
 }  // namespace
 
-uint32_t RegisterDrawImage(const std::shared_ptr<const std::vector<uint32_t>>& pixels,
-                           int32_t width, int32_t height) {
-  if (!pixels || width <= 0 || height <= 0) return 0;
+uint32_t RegisterDrawImage(
+    const std::shared_ptr<const nestvm::render::BitmapPayload>& pixels,
+    int32_t width, int32_t height) {
+  if (!pixels || pixels->bytes == nullptr || width <= 0 || height <= 0) return 0;
+  if (pixels->width != width || pixels->height != height) return 0;
   const uint64_t count = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-  if (count != pixels->size() || count > (16ull << 20)) return 0;
+  if (count > (16ull << 20) ||
+      pixels->bytes->size() != 8 + static_cast<size_t>(count) * sizeof(uint32_t)) {
+    return 0;
+  }
   std::lock_guard<std::mutex> lock(g_draw_image_mu);
   auto existing = g_draw_images_by_pixels.find(pixels.get());
   if (existing != g_draw_images_by_pixels.end()) {
@@ -297,27 +364,17 @@ uint32_t RegisterDrawImage(const std::shared_ptr<const std::vector<uint32_t>>& p
       return existing->second.token;
     }
   }
-  auto payload = std::make_shared<std::vector<uint8_t>>(
-      8 + static_cast<size_t>(count) * sizeof(uint32_t));
-  (*payload)[0] = static_cast<uint8_t>(width);
-  (*payload)[1] = static_cast<uint8_t>(width >> 8);
-  (*payload)[2] = static_cast<uint8_t>(width >> 16);
-  (*payload)[3] = static_cast<uint8_t>(width >> 24);
-  (*payload)[4] = static_cast<uint8_t>(height);
-  (*payload)[5] = static_cast<uint8_t>(height >> 8);
-  (*payload)[6] = static_cast<uint8_t>(height >> 16);
-  (*payload)[7] = static_cast<uint8_t>(height >> 24);
-  std::memcpy(payload->data() + 8, pixels->data(),
-              static_cast<size_t>(count) * sizeof(uint32_t));
+  // 载荷字节已经是 [w][h][ARGB] 布局：直接与 ViewSnapshot imagePixels
+  // 共用同一只读缓冲，不再为 draw token 再拷一份像素。
   DrawImagePayload info;
-  info.hash = DrawImagePayloadHash(*payload);
-  info.bytes = std::move(payload);
+  info.hash = DrawImagePayloadHash(*pixels->bytes);
+  info.bytes = pixels->bytes;
   const uint32_t token = g_next_draw_image_token++;
   DrawImageEntry entry;
   entry.pixels = pixels;
   entry.pixels_key = pixels.get();
   entry.token = token;
-  entry.payload = info;
+  entry.payload = std::move(info);
   g_draw_images_by_pixels[pixels.get()] = entry;
   g_draw_images_by_token[token] = std::move(entry);
   return token;
@@ -327,9 +384,15 @@ uint32_t RegisterDrawImageRaw(const uint32_t* pixels, int32_t width, int32_t hei
   if (pixels == nullptr || width <= 0 || height <= 0) return 0;
   const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
   if (count == 0 || count > (16u << 20)) return 0;
-  auto copy = std::make_shared<std::vector<uint32_t>>(count);
-  std::memcpy(copy->data(), pixels, count * sizeof(uint32_t));
-  return RegisterDrawImage(copy, width, height);
+  auto bytes = std::make_shared<std::vector<uint8_t>>(8 + count * sizeof(uint32_t));
+  std::memcpy(bytes->data(), &width, sizeof(width));
+  std::memcpy(bytes->data() + 4, &height, sizeof(height));
+  std::memcpy(bytes->data() + 8, pixels, count * sizeof(uint32_t));
+  auto payload = std::make_shared<nestvm::render::BitmapPayload>();
+  payload->bytes = std::move(bytes);
+  payload->width = width;
+  payload->height = height;
+  return RegisterDrawImage(payload, width, height);
 }
 
 DrawImagePayload LookupDrawImagePayload(uint32_t token) {
@@ -404,8 +467,9 @@ void PutDrawCmd(std::vector<uint8_t>& b, const DrawCommand& c) {
     PutU32(b, 0);
   } else if (c.op == DrawOp::kDrawBitmap) {
     if (c.image_bits != nullptr) {
-      PutU32(b, static_cast<uint32_t>(c.image_bits->size()));
-      PutU32ArrayRaw(b, c.image_bits->data(), c.image_bits->size());
+      const uint32_t count = static_cast<uint32_t>(c.image_bits->pixel_count());
+      PutU32(b, count);
+      PutU32ArrayRaw(b, c.image_bits->pixels(), count);
     } else {
       PutU32(b, static_cast<uint32_t>(c.bits.size()));
       PutU32ArrayRaw(b, c.bits.data(), c.bits.size());
@@ -436,13 +500,24 @@ bool DrawCmdsSame(const DrawCommand& a, const DrawCommand& b) {
   if (a.image_bits != nullptr || b.image_bits != nullptr) {
     if (a.image_bits == b.image_bits) return true;
     if (a.image_bits == nullptr || b.image_bits == nullptr) {
-      const std::vector<uint32_t>& x =
-          a.image_bits != nullptr ? *a.image_bits : a.bits;
-      const std::vector<uint32_t>& y =
-          b.image_bits != nullptr ? *b.image_bits : b.bits;
-      return x == y;
+      const nestvm::render::BitmapPayload& payload =
+          a.image_bits != nullptr ? *a.image_bits : *b.image_bits;
+      const std::vector<uint32_t>& bits =
+          a.image_bits != nullptr ? b.bits : a.bits;
+      return payload.pixel_count() == bits.size() &&
+             (bits.empty() ||
+              std::memcmp(payload.pixels(), bits.data(),
+                          bits.size() * sizeof(uint32_t)) == 0);
     }
-    return *a.image_bits == *b.image_bits;
+    const nestvm::render::BitmapPayload& x = *a.image_bits;
+    const nestvm::render::BitmapPayload& y = *b.image_bits;
+    if (x.width != y.width || x.height != y.height ||
+        x.pixel_count() != y.pixel_count()) {
+      return false;
+    }
+    return x.pixel_count() == 0 ||
+           std::memcmp(x.pixels(), y.pixels(),
+                       x.pixel_count() * sizeof(uint32_t)) == 0;
   }
   return a.bits == b.bits;
 }
@@ -474,7 +549,9 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeDrawStreamCachedImpl(
     if (c.op == DrawOp::kDrawText) {
       estimate += 2;
     } else if (c.image_bits != nullptr) {
-      estimate += c.image_bits->size() * 4;
+      // 位图命令在 PutDrawCmd 里通常会转成 kDrawImageResource（只写 4 字节
+      // token），绝不按像素大小 reserve：否则每帧给编码缓冲白留数 MB。
+      estimate += 64;
     } else {
       estimate += c.bits.size() * 4;
     }

@@ -410,6 +410,19 @@ void NotifyAllCtxsLocked() {
 }
 
 
+namespace {
+// 线程连续空闲等待（>2s）时归还其持有的 JIT 块租约与每线程缓存。
+// 首帧/交互路径上的短等待不会触发，避免 UI 线程每帧丢弃热块；
+// 线程池 worker / 后台线程长期 park 时退出 JIT 工作集，空闲几十个线程
+// 不再钉住全局 JIT 代码预算（memfd 物理页通过 punch-hole 立即释放）。
+void ReleaseIdleJitLeases(VMState* st) {
+  if (auto hook = g_session_suspend_hook.load(std::memory_order_acquire);
+      hook != nullptr) {
+    hook(st);
+  }
+}
+}  // namespace
+
 // 在 g_thread_mu + ctx->mu 保护下等待：谓词成立、超时、取消或 session stop。
 // 返回值：1 = 谓词成立；0 = 超时；-1 = 取消/stop。
 using PredFn = bool (*)(void*);
@@ -439,6 +452,9 @@ int WaitCtxLocked(std::unique_lock<std::mutex>& ulock, VmThreadContext* me,
   auto tp = timed ? std::chrono::steady_clock::time_point(
                         std::chrono::milliseconds(deadline_ms))
                   : std::chrono::steady_clock::time_point::max();
+  bool idle_jit_released = false;
+  const auto idle_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
   for (;;) {
     if (st != nullptr && st->session_suspended.load(std::memory_order_acquire)) {
       // 后台挂起：不能持 g_thread_mu 睡觉（挂起方/前台需要该锁）。
@@ -464,7 +480,15 @@ int WaitCtxLocked(std::unique_lock<std::mutex>& ulock, VmThreadContext* me,
     // 其后显式 notify 本上下文 cv，不需要分片轮询（轮询会让数百个阻塞线程
     // 每 20ms 齐醒一次抢占 g_thread_mu，带来明显的调度与唤醒开销）。
     if (me != nullptr) {
-      if (timed) {
+      if (!idle_jit_released) {
+        me->cv.wait_until(ulock, std::min(tp, idle_deadline));
+        if (std::chrono::steady_clock::now() >= idle_deadline) {
+          idle_jit_released = true;
+          ulock.unlock();
+          ReleaseIdleJitLeases(st);
+          ulock.lock();
+        }
+      } else if (timed) {
         me->cv.wait_until(ulock, tp);
       } else {
         me->cv.wait(ulock);
@@ -1895,6 +1919,9 @@ bool VmThreadWaitEventLoop(void* handle, long long deadline_ms,
     ctx->exec_ctx->blocked_at_safepoint.store(true, std::memory_order_release);
   }
   bool result = false;
+  bool idle_jit_released = false;
+  const auto idle_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
   for (;;) {
     if (ctx != nullptr && ctx->state != nullptr &&
         ctx->state->session_suspended.load(std::memory_order_acquire)) {
@@ -1911,6 +1938,18 @@ bool VmThreadWaitEventLoop(void* handle, long long deadline_ms,
       if (now >= deadline_ms) break;
       long long rem = deadline_ms - now;
       timeout_ms = rem > 2147483647LL ? 2147483647 : static_cast<int>(rem);
+    }
+    if (!idle_jit_released) {
+      const long long idle_rem =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              idle_deadline - std::chrono::steady_clock::now())
+              .count();
+      if (idle_rem <= 0) {
+        idle_jit_released = true;
+        ReleaseIdleJitLeases(ctx != nullptr ? ctx->state : nullptr);
+      } else if (timeout_ms < 0 || timeout_ms > static_cast<int>(idle_rem)) {
+        timeout_ms = static_cast<int>(idle_rem);
+      }
     }
     {
       static thread_local int logged_vmwait = 0;
@@ -1944,6 +1983,11 @@ bool VmThreadWaitEventLoop(void* handle, long long deadline_ms,
       result = true;
       break;
     }
+    if (!idle_jit_released &&
+        std::chrono::steady_clock::now() >= idle_deadline) {
+      idle_jit_released = true;
+      ReleaseIdleJitLeases(ctx != nullptr ? ctx->state : nullptr);
+    }
   }
   if (ctx != nullptr && ctx->state != nullptr &&
       ctx->state->session_suspended.load(std::memory_order_acquire)) {
@@ -1974,6 +2018,9 @@ bool VmThreadWaitExternal(void* handle, long long deadline_ms,
     ctx->exec_ctx->blocked_at_safepoint.store(true, std::memory_order_release);
   }
   bool result = false;
+  bool idle_jit_released = false;
+  const auto idle_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
   for (;;) {
     if (ctx != nullptr && ctx->state != nullptr &&
         ctx->state->session_suspended.load(std::memory_order_acquire)) {
@@ -1991,6 +2038,13 @@ bool VmThreadWaitExternal(void* handle, long long deadline_ms,
       break;
     }
     if (timed && std::chrono::steady_clock::now() >= tp) break;
+    if (!idle_jit_released &&
+        std::chrono::steady_clock::now() >= idle_deadline) {
+      idle_jit_released = true;
+      lock.unlock();
+      ReleaseIdleJitLeases(ctx != nullptr ? ctx->state : nullptr);
+      lock.lock();
+    }
     auto slice_end = std::min(timed ? tp : std::chrono::steady_clock::time_point::max(),
                               std::chrono::steady_clock::now() +
                                   std::chrono::milliseconds(20));

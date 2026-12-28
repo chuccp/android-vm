@@ -939,18 +939,15 @@ VClass* ClassLinker::DefineClassImpl(VMState* state, dex::DexFile* dex, uint32_t
     vm.name = VmString::FromStable(dex->GetString(mid.name_idx));
     FillProto(dex, mid.proto_idx, &vm);
     vm.access_flags = em.access_flags;
-    vm.dex_file = dex;
     vm.method_idx = em.method_idx;
     if (em.code_off != 0) {
-      vm.code = dex->GetCodeItem(em.code_off, &error);
-      if (vm.code == nullptr) {
-        last_error_ = error;
-#if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "NestVmDefineFail", "%s method=%s code: %s",
-                            descriptor.c_str(), vm.name.c_str(), error.c_str());
-#endif
+      if ((em.code_off & 3u) != 0 || (em.code_off & 1u) != 0) {
+        last_error_ = "misaligned code_off";
         return false;
       }
+      // 懒解码：仅记录 code_off，首次执行/分析时才 GetCodeItem。
+      vm.code = reinterpret_cast<const dex::CodeItem*>(
+          static_cast<uintptr_t>(em.code_off) | uintptr_t{1});
     }
     out->push_back(std::move(vm));
     return true;

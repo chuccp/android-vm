@@ -19,8 +19,51 @@ import java.nio.ByteOrder;
  * the bitmap would swap the red and blue channels.
  */
 public final class SceneBitmapCodec {
+    // 网络图/头像大量走 raw 像素解码：每次 new int[] 会制造数 MB 的大对象，
+    // 把宿主 ART large-object space 与 Bitmap malloc 峰值推高几十 MB。
+    // 复用一块有上限的 scratch（> 6MB 的极少数大图仍单独分配，避免常驻过大）。
+    private static final int SCRATCH_MAX_PIXELS = 1_500_000;
+    private static final Object SCRATCH_LOCK = new Object();
+    private static int[] sScratch = new int[0];
+
+    public static Bitmap decodeArgbInts(ByteBuffer in, int width, int height,
+                                        int count) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height,
+                Bitmap.Config.ARGB_8888);
+        if (count <= SCRATCH_MAX_PIXELS) {
+            synchronized (SCRATCH_LOCK) {
+                if (sScratch.length < count) sScratch = new int[count];
+                in.asIntBuffer().get(sScratch, 0, count);
+                bitmap.setPixels(sScratch, 0, width, 0, 0, width, height);
+            }
+        } else {
+            int[] pixels = new int[count];
+            in.asIntBuffer().get(pixels, 0, count);
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+        }
+        return bitmap;
+    }
+
+    /** 句柄型 raw ARGB 直接由 native 解码，不经过 Java byte[]/int[]。 */
+    public static Bitmap decodeDirect(SceneResource resource) {
+        if (resource == null || resource.kind != 2 || resource.handle == 0) {
+            return null;
+        }
+        try {
+            return com.nestvm.host.NativeBridge
+                    .nativeDecodeSceneResourceBitmap(resource.handle);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static Bitmap decode(SceneResource resource) {
-        if (resource == null || !resource.hasBytes()) return null;
+        if (resource == null) return null;
+        if (resource.kind == 2 && resource.handle != 0) {
+            Bitmap direct = decodeDirect(resource);
+            if (direct != null) return direct;
+        }
+        if (!resource.hasBytes()) return null;
         final byte[] bytes = resource.bytes;
         final int offset = resource.bytesOffset;
         final int length = resource.bytesLength;
@@ -50,12 +93,7 @@ public final class SceneBitmapCodec {
                     + " g=" + resource.generation + " " + width + "x" + height
                     + " h=" + resource.handle + " " + sb);
         }
-        int[] pixels = new int[(int) count];
-        in.asIntBuffer().get(pixels);
-        Bitmap bitmap = Bitmap.createBitmap(
-                width, height, Bitmap.Config.ARGB_8888);
-        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
-        return bitmap;
+        return decodeArgbInts(in, width, height, (int) count);
     }
 
     private SceneBitmapCodec() {

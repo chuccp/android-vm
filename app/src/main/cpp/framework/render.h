@@ -19,6 +19,7 @@
 #include "core/interpreter.h"
 #include "framework/lifecycle_driver.h"
 #include "render_contract/render_output.h"
+#include "render_contract/bitmap_payload.h"
 
 namespace nestvm::runtime { struct VObject; }
 namespace nestvm::framework {
@@ -43,6 +44,11 @@ int32_t GetSpecMode(int32_t spec);
 // Canvas(Bitmap) 外置像素面（VM 堆 int[] 直写，guest Bitmap 绘制语义）保留。
 void MarkGuestBitmapVolatile(runtime::VObject* bitmap);
 bool IsGuestBitmapVolatile(runtime::VObject* bitmap);
+// 会把 guest Bitmap 像素编码为共享 [w][h][ARGB] 载荷（非 volatile 且
+// allow_cache 时按 Bitmap 对象/缓冲/尺寸/代际缓存）；view_snapshot 与
+// Canvas 位图引用共用同一缓冲，不再各自复制。
+std::shared_ptr<const nestvm::render::BitmapPayload> EncodeGuestBitmapPayload(
+    runtime::VObject* bitmap, bool allow_cache = true);
 
 class Canvas {
  public:
@@ -137,7 +143,7 @@ class Canvas {
       const float* commands, int32_t count, int32_t fill_type, int32_t style,
       float stroke_w, uint32_t argb, int32_t cap, int32_t join, bool antialias,
       const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
-      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      const std::shared_ptr<const nestvm::render::BitmapPayload>& bitmap,
       int32_t bitmap_width, int32_t bitmap_height);
   void DrawArcF(float l, float t, float r, float b, float start_angle,
                 float sweep_angle, bool use_center, bool fill, float stroke_w,
@@ -146,7 +152,7 @@ class Canvas {
   // blend_mode = PorterDuff.Mode 序号；-1 等价 SRC_OVER。
   void DrawBitmapBlock(const int32_t* src, int32_t sw, int32_t sh, int32_t sl, int32_t st,
                        int32_t sr, int32_t sb, float dl, float dt, float dr, float db,
-                       const std::shared_ptr<const std::vector<uint32_t>>& shared_bits = {},
+                       const std::shared_ptr<const nestvm::render::BitmapPayload>& shared_bits = {},
                        int32_t blend_mode = -1, int32_t paint_alpha = 255,
                        uint32_t color_filter = 0, int32_t filter_mode = -1);
   void FillRectF(float l, float t, float r, float b, uint32_t argb);
@@ -231,5 +237,14 @@ void DispatchViewComputeScroll(nestvm::runtime::VMState& state,
 bool RunFirstFramePipeline(nestvm::runtime::VMState& state, nestvm::runtime::VObject* activity,
                            nestvm::render::RenderOutput* output, int32_t width, int32_t height,
                            const PhaseRunner& run_phase, std::string* error);
+
+// 首帧已交给宿主展示后补跑 AOSP handleWindowFocusChanged：onWindowFocusChanged(true)
+// 回调 + 焦点触发的 globalLayout/traversal。AOSP 中焦点回调发生在首帧呈现之后；
+// 把这段从首帧可见关键路径移出，避免新 Activity 窗口迟迟不出画（旧广告画面滞留），
+// 回调产生的新视图由后续 session tick 的 diff present 出画。
+void RunPostFirstFrameFocusDispatch(nestvm::runtime::VMState& state,
+                                    nestvm::runtime::VObject* activity,
+                                    nestvm::runtime::VObject* content,
+                                    int32_t width, int32_t height);
 
 }  // namespace nestvm::framework

@@ -1,6 +1,8 @@
 #include "memory/clean_page_reclaimer.h"
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <malloc.h>
@@ -283,6 +285,7 @@ ModuleImageReclaimStats ReclaimColdModuleImagePages() {
   if (!ReadSelfSmaps(&vmas)) return stats;
 
   std::vector<bool> entry_seen(entries.size(), false);
+  const int pagemap_fd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
   for (const auto& v : vmas) {
     if (v.path.empty()) continue;
     if (v.perms[0] != 'r' || v.perms[1] != 'w' || v.perms[3] != 'p') continue;
@@ -316,51 +319,65 @@ ModuleImageReclaimStats ReclaimColdModuleImagePages() {
       stats.vmas_unmatched++;
       continue;
     }
-    // 允许保留的脏页：装载器清零过的每段尾页（真实脏页，不可丢弃）。
-    std::vector<uintptr_t> allowed;
-    for (const ModuleImageEntry* e : ov) {
-      if (!e->tail_page || e->size < page_sz) continue;
-      const uintptr_t t = e->base + e->size - page_sz;
-      if (t >= v.begin && t < v.end &&
-          (t % static_cast<uintptr_t>(page_sz)) == 0) {
-        allowed.push_back(t);
-      }
-    }
-    std::sort(allowed.begin(), allowed.end());
-    allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
-    const long long allowed_bytes =
-        static_cast<long long>(allowed.size()) * static_cast<long long>(page_sz);
-    const long long dirty_bytes = v.private_dirty_kb * 1024;
-    if (v.shared_dirty_kb != 0 || dirty_bytes > allowed_bytes) {
+    // 逐页用 pagemap 区分「文件后备干净页」与「私有 COW/匿名页」：
+    //   bit63 = present，bit61 = file-page or shared-anon。
+    // 对 MAP_PRIVATE 可写文件映射，未写过的页仍是 page cache 文件页
+    // （bit61=1），MADV_DONTNEED 只是解除 PTE，内容与磁盘一致；任何被
+    // guest 写过的页（重定位 GOT/数据段、装载器清零尾页）已 COW 成匿名页
+    // （bit61=0），必须保留。不能靠 smaps 的脏页总量猜测脏页在尾页——实测
+    // 重定位会弄脏数据页而非尾页，按尾页扣减会误清 GOT 导致 native 崩溃。
+    if (v.shared_dirty_kb != 0) {
       stats.vmas_skipped_dirty++;
       continue;
     }
-    // 整段 MADV_DONTNEED，跳过登记的尾页（脏页保留其 COW 内容）。
+    if (pagemap_fd < 0) {
+      stats.vmas_skipped_dirty++;
+      continue;
+    }
     size_t advised = 0;
-    uintptr_t rcur = v.begin;
-    for (uintptr_t t : allowed) {
-      if (t > rcur) {
-        if (::madvise(reinterpret_cast<void*>(rcur), t - rcur,
-                      MADV_DONTNEED) == 0) {
-          advised += t - rcur;
-        }
-      }
-      rcur = std::min(v.end, t + page_sz);
-    }
-    if (rcur < v.end) {
-      if (::madvise(reinterpret_cast<void*>(rcur), v.end - rcur,
+    size_t clean_pages = 0;
+    bool read_ok = true;
+    uintptr_t run_begin = 0;
+    uintptr_t run_end = 0;
+    auto flush_run = [&]() {
+      if (run_begin == 0) return;
+      if (::madvise(reinterpret_cast<void*>(run_begin), run_end - run_begin,
                     MADV_DONTNEED) == 0) {
-        advised += v.end - rcur;
+        advised += run_end - run_begin;
+      }
+      run_begin = 0;
+      run_end = 0;
+    };
+    for (uintptr_t page_addr = v.begin; page_addr < v.end; page_addr += page_sz) {
+      uint64_t entry = 0;
+      const off_t off = static_cast<off_t>(
+          (static_cast<uint64_t>(page_addr) / page_sz) * sizeof(uint64_t));
+      if (::pread(pagemap_fd, &entry, sizeof(entry), off) !=
+          static_cast<ssize_t>(sizeof(entry))) {
+        read_ok = false;
+        break;
+      }
+      const bool present = ((entry >> 63) & 1u) != 0;
+      const bool file_page = ((entry >> 61) & 1u) != 0;
+      if (present && file_page) {
+        if (run_begin == 0) run_begin = page_addr;
+        run_end = page_addr + page_sz;
+        ++clean_pages;
+      } else {
+        flush_run();
       }
     }
-    stats.advised_bytes += advised;
-    const long long kept_kb =
-        static_cast<long long>(allowed.size()) * (page_sz / 1024);
-    if (v.rss_kb > kept_kb) {
-      stats.advised_rss_kb += static_cast<size_t>(v.rss_kb - kept_kb);
+    if (!read_ok) {
+      flush_run();
+      stats.vmas_skipped_dirty++;
+      continue;
     }
+    flush_run();
+    stats.advised_bytes += advised;
+    stats.advised_rss_kb += clean_pages * static_cast<size_t>(page_sz / 1024);
     stats.vmas_reclaimed++;
   }
+  if (pagemap_fd >= 0) ::close(pagemap_fd);
   // 剔除已失效登记段：模块被卸载/地址被复用后对应路径的 VMA 已消失。避免
   // 多会话反复拉起时登记表无界增长（每次新会话所有模块都会重新登记）。
   {

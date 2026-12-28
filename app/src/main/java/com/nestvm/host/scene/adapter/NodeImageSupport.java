@@ -34,6 +34,8 @@ final class NodeImageSupport {
         }
         if (node.imageResourceId != 0) {
             SceneResource resource = env.resource(node.imageResourceId);
+            Bitmap direct = SceneBitmapCodec.decodeDirect(resource);
+            if (direct != null) return direct;
             if (com.nestvm.host.scene.codec.SceneResourcePayloads.ensure(resource)) {
                 try {
                     Bitmap bitmap = SceneBitmapCodec.decode(resource);

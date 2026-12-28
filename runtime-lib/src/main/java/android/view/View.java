@@ -2241,8 +2241,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
     public boolean hasTransientState() { return mHasTransientState; }
     public boolean isLaidOut() { return mLaidOut; }
-    protected void onAttachedToWindow() { }
-    protected void onDetachedFromWindow() { }
+    protected void onAttachedToWindow() {
+        String n = getClass().getName();
+        if (n.indexOf("Drawee") >= 0 || n.indexOf("MatrixSingleImage") >= 0) {
+            android.util.Log.i("NestVmView", "baseAttach " + n);
+        }
+    }
+    protected void onDetachedFromWindow() {
+        String n = getClass().getName();
+        if (n.indexOf("Drawee") >= 0 || n.indexOf("MatrixSingleImage") >= 0) {
+            android.util.Log.i("NestVmView", "baseDetach " + n);
+        }
+    }
     protected void onSizeChanged(int w, int h, int oldw, int oldh) { }
     public void onVisibilityAggregated(boolean isVisible) { }
     protected void onFinishInflate() { }

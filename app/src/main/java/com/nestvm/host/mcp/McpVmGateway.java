@@ -177,11 +177,16 @@ final class McpVmGateway {
                 // 只能 force-stop 宿主）。是否真在跑以原生会话存活为准。
                 boolean nativeAlive = session.optBoolean("native_session", false);
                 if (nativeAlive && entry.apk.getName().equals(session.optString("apk", ""))) {
-                    return new JSONObject()
-                            .put("package", entry.packageName)
-                            .put("apk", entry.apk.getName())
-                            .put("launched", false)
-                            .put("already_running", true);
+                    // 已在前台：直接返回；若只是后台驻留（active 包不同），必须走
+                    // mcpLaunchApk -> openGuestApp/resumeBackgroundTask 切到前台。
+                    String activePackage = activity.mcpActivePackageName();
+                    if (entry.packageName.equals(activePackage)) {
+                        return new JSONObject()
+                                .put("package", entry.packageName)
+                                .put("apk", entry.apk.getName())
+                                .put("launched", false)
+                                .put("already_running", true);
+                    }
                 }
             }
             activity.mcpLaunchApk(entry.apk.getName());

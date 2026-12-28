@@ -25,7 +25,60 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
+constexpr uint64_t kCanary0 = 0x4e455354564d434eULL;  // "NESTVMCN"
+constexpr uint64_t kCanaryPoison = 0xdeadbeefcafebabeULL;
+thread_local uint64_t g_trace_guest_lr = 0;
+thread_local uint32_t g_trace_guest_tid = 0;
+thread_local uint64_t g_trace_guest_seq = 0;
+
 }  // namespace
+
+void GuestHeapAllocator::SetTraceGuest(uint64_t lr, uint32_t tid) {
+  g_trace_guest_lr = lr;
+  g_trace_guest_tid = tid;
+}
+
+void GuestHeapAllocator::WriteBlockCanary(Header* header, bool poison) {
+  if (!heapdump_enabled_ || header->class_index == kDedicated) return;
+  uint8_t* base = reinterpret_cast<uint8_t*>(header);
+  uint64_t* canary = reinterpret_cast<uint64_t*>(
+      base + HeaderBytes() + header->block_size);
+  canary[0] = poison ? kCanaryPoison : kCanary0;
+  canary[1] = poison ? kCanaryPoison
+                     : (header->block_size ^ 0x9e3779b97f4a7c15ULL);
+}
+
+bool GuestHeapAllocator::CheckBlockCanary(const Header* header) const {
+  if (!heapdump_enabled_ || header->class_index == kDedicated) return true;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(header);
+  const uint64_t* canary = reinterpret_cast<const uint64_t*>(
+      base + HeaderBytes() + header->block_size);
+  return canary[0] == kCanary0 &&
+         canary[1] == (header->block_size ^ 0x9e3779b97f4a7c15ULL);
+}
+
+void GuestHeapAllocator::InitAllocHistory(Header* header, size_t requested) {
+  if (!heapdump_enabled_) return;
+  BlockHistory* history = reinterpret_cast<BlockHistory*>(header + 1);
+  history->alloc_lr = g_trace_guest_lr;
+  history->alloc_tid = g_trace_guest_tid;
+  history->alloc_seq = ++g_trace_guest_seq;
+  history->alloc_size = requested;
+  history->free_lr = 0;
+  history->free_tid = 0;
+  history->free_seq = 0;
+  history->reserveds = 0;
+  WriteBlockCanary(header, false);
+}
+
+void GuestHeapAllocator::InitFreeHistory(Header* header) {
+  if (!heapdump_enabled_) return;
+  BlockHistory* history = reinterpret_cast<BlockHistory*>(header + 1);
+  history->free_lr = g_trace_guest_lr;
+  history->free_tid = g_trace_guest_tid;
+  history->free_seq = ++g_trace_guest_seq;
+  WriteBlockCanary(header, true);
+}
 
 GuestHeapAllocator::GuestHeapAllocator(GuestAddressSpace &address_space)
     : address_space_(address_space) {
@@ -33,11 +86,14 @@ GuestHeapAllocator::GuestHeapAllocator(GuestAddressSpace &address_space)
   class_sizes_ = {16,   32,   48,   64,    96,    128,   192,   256,
                   384,  512,  768,  1024,  1536,  2048,  3072,  4096,
                   6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536};
-  free_heads_.assign(class_sizes_.size(), 0);
+  free_lists_.assign(class_sizes_.size(), {});
 #if defined(__ANDROID__)
   char debug_value[PROP_VALUE_MAX] = {};
   if (__system_property_get("debug.nestvm.guestheapdebug", debug_value) > 0) {
     debug_enabled_ = std::strtol(debug_value, nullptr, 10) != 0;
+  }
+  if (__system_property_get("debug.nestvm.heapdump", debug_value) > 0) {
+    heapdump_enabled_ = std::strtol(debug_value, nullptr, 10) != 0;
   }
 #endif
 }
@@ -86,45 +142,54 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
     }
     if (class_index < class_sizes_.size()) {
       const size_t payload = class_sizes_[class_index];
-      if (free_heads_[class_index] == 0) {
-        // 从 bump slab 切出一块，头部紧贴 payload 之前（32B 对齐）。
-        const size_t block_total = sizeof(Header) + payload;
-        if (bump_slab_ == 0 ||
-            bump_offset_ + block_total > bump_size_) {
-          if (ReserveSlabLocked(error) == 0) return 0;
+      auto &free_list = free_lists_[class_index];
+      while (!free_list.empty()) {
+        const uint64_t payload_address = free_list.back();
+        free_list.pop_back();
+        if (!IsValidFreeBlockLocked(payload_address, class_index)) {
+          __android_log_print(ANDROID_LOG_WARN, "NestVmHeapCorrupt",
+              "drop bad free block class=%zu payload=%p", class_index,
+              reinterpret_cast<void *>(static_cast<uintptr_t>(payload_address)));
+          continue;
         }
-        const uint64_t header_address =
-            AlignUp(bump_slab_ + bump_offset_, 16);
-        bump_offset_ =
-            static_cast<size_t>(header_address - bump_slab_) + block_total;
-        auto *header = reinterpret_cast<Header *>(header_address);
+        Header *header = reinterpret_cast<Header *>(payload_address -
+                                                    HeaderBytes());
         header->magic = kMagic;
         header->class_index = static_cast<uint32_t>(class_index);
         header->requested = size;
         header->block_size = payload;
-        header->slab_base = bump_slab_;
-        return header_address + sizeof(Header);
+        header->slab_base = 0;
+        InitAllocHistory(header, size);
+        return payload_address;
       }
-      const uint64_t payload_address = free_heads_[class_index];
-      Header *header = reinterpret_cast<Header *>(payload_address -
-                                                  sizeof(Header));
-      free_heads_[class_index] = header->slab_base;
+      // 没有可用空闲块：从 bump slab 切出一块，头部紧贴 payload 之前（32B 对齐）。
+      const size_t block_total = HeaderBytes() + payload + TailBytes();
+      if (bump_slab_ == 0 ||
+          bump_offset_ + block_total > bump_size_) {
+        if (ReserveSlabLocked(error) == 0) return 0;
+      }
+      const uint64_t header_address =
+          AlignUp(bump_slab_ + bump_offset_, 16);
+      bump_offset_ =
+          static_cast<size_t>(header_address - bump_slab_) + block_total;
+      auto *header = reinterpret_cast<Header *>(header_address);
       header->magic = kMagic;
       header->class_index = static_cast<uint32_t>(class_index);
       header->requested = size;
       header->block_size = payload;
       header->slab_base = 0;
-      return payload_address;
+      InitAllocHistory(header, size);
+      return header_address + HeaderBytes();
     }
   }
   // 大块或高对齐申请：单独映射，paylaod 按 alignment 对齐。
-  const size_t total = RoundUp(size + alignment + sizeof(Header), kPageSize);
+  const size_t total = RoundUp(size + alignment + HeaderBytes(), kPageSize);
   const uint64_t base = reinterpret_cast<uint64_t>(address_space_.Reserve(
       total, PROT_READ | PROT_WRITE, "guest-malloc-large", error,
       GuestMemoryKind::kHeap));
   if (base == 0) return 0;
-  const uint64_t payload_address = AlignUp(base + sizeof(Header), alignment);
-  const uint64_t header_address = payload_address - sizeof(Header);
+  const uint64_t payload_address = AlignUp(base + HeaderBytes(), alignment);
+  const uint64_t header_address = payload_address - HeaderBytes();
   auto *header = reinterpret_cast<Header *>(header_address);
   header->magic = kMagic;
   header->class_index = kDedicated;
@@ -132,6 +197,7 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
   header->block_size = total;
   header->slab_base = base;
   dedicated_[header_address] = total;
+  InitAllocHistory(header, size);
   return payload_address;
 }
 
@@ -158,16 +224,29 @@ uint64_t GuestHeapAllocator::Calloc(size_t count, size_t size,
 bool GuestHeapAllocator::HeaderInSlab(uint64_t header_address) const {
   for (const Slab &slab : slabs_) {
     if (header_address >= slab.base &&
-        header_address + sizeof(Header) <= slab.base + slab.size) {
+        header_address + HeaderBytes() <= slab.base + slab.size) {
       return true;
     }
   }
   return false;
 }
 
+bool GuestHeapAllocator::IsValidFreeBlockLocked(uint64_t payload_address,
+                                                size_t class_index) const {
+  if ((payload_address & 15) != 0 || payload_address < HeaderBytes()) {
+    return false;
+  }
+  const uint64_t header_address = payload_address - HeaderBytes();
+  if (!HeaderInSlab(header_address)) return false;
+  const Header *header = reinterpret_cast<const Header *>(header_address);
+  return header->magic == kFreeMagic &&
+         header->class_index == static_cast<uint32_t>(class_index) &&
+         header->block_size == class_sizes_[class_index];
+}
+
 void GuestHeapAllocator::FreeLocked(uint64_t address) {
-  if (address <= sizeof(Header)) return;
-  const uint64_t header_address = address - sizeof(Header);
+  if (address <= HeaderBytes()) return;
+  const uint64_t header_address = address - HeaderBytes();
   auto dedicated = dedicated_.find(header_address);
   if (dedicated != dedicated_.end()) {
     const size_t total = dedicated->second;
@@ -181,12 +260,34 @@ void GuestHeapAllocator::FreeLocked(uint64_t address) {
   }
   if (!HeaderInSlab(header_address)) return;
   Header *header = reinterpret_cast<Header *>(header_address);
-  if (header->magic != kMagic || header->class_index >= free_heads_.size()) {
+  if (header->magic != kMagic ||
+      header->class_index >= free_lists_.size() ||
+      header->block_size != class_sizes_[header->class_index]) {
+    __android_log_print(ANDROID_LOG_WARN, "NestVmHeapCorrupt",
+        "free invalid block ptr=%p hdr=%p magic=0x%x cls=%u req=%llu blk=%llu",
+        reinterpret_cast<void *>(static_cast<uintptr_t>(address)),
+        reinterpret_cast<void *>(static_cast<uintptr_t>(header_address)),
+        header->magic, header->class_index,
+        (unsigned long long)header->requested,
+        (unsigned long long)header->block_size);
     return;
   }
-  header->magic = 0;
-  header->slab_base = free_heads_[header->class_index];
-  free_heads_[header->class_index] = address;
+  if (!CheckBlockCanary(header)) {
+    const BlockHistory* h = HistoryOf(header);
+    __android_log_print(ANDROID_LOG_WARN, "NestVmHeapCorrupt",
+        "canary corrupt ptr=%p req=%llu alloc_lr=0x%llx alloc_tid=%llu "
+        "alloc_seq=%llu free_seq=%llu",
+        reinterpret_cast<void *>(static_cast<uintptr_t>(address)),
+        (unsigned long long)header->requested,
+        h ? (unsigned long long)h->alloc_lr : 0ull,
+        h ? (unsigned long long)h->alloc_tid : 0ull,
+        h ? (unsigned long long)h->alloc_seq : 0ull,
+        h ? (unsigned long long)h->free_seq : 0ull);
+  }
+  InitFreeHistory(header);
+  header->magic = kFreeMagic;
+  header->slab_base = 0;
+  free_lists_[header->class_index].push_back(address);
 }
 
 void GuestHeapAllocator::Free(uint64_t address) {
@@ -202,8 +303,8 @@ uint64_t GuestHeapAllocator::Realloc(uint64_t address, size_t new_size,
     return 0;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (address <= sizeof(Header)) return 0;
-  const uint64_t header_address = address - sizeof(Header);
+  if (address <= HeaderBytes()) return 0;
+  const uint64_t header_address = address - HeaderBytes();
   if (dedicated_.find(header_address) == dedicated_.end() &&
       !HeaderInSlab(header_address)) {
     return 0;
@@ -217,6 +318,7 @@ uint64_t GuestHeapAllocator::Realloc(uint64_t address, size_t new_size,
   // 同 class 或缩小后仍放得下时原地复用，避免无谓拷贝。
   if (new_size <= usable) {
     header->requested = new_size;
+    if (heapdump_enabled_) HistoryOf(header)->alloc_size = new_size;
     return address;
   }
   uint64_t replacement = AllocateLocked(new_size, 16, error);
@@ -228,9 +330,9 @@ uint64_t GuestHeapAllocator::Realloc(uint64_t address, size_t new_size,
 }
 
 size_t GuestHeapAllocator::UsableSize(uint64_t address) const {
-  if (address <= sizeof(Header)) return 0;
+  if (address <= HeaderBytes()) return 0;
   std::lock_guard<std::mutex> lock(mutex_);
-  const uint64_t header_address = address - sizeof(Header);
+  const uint64_t header_address = address - HeaderBytes();
   if (dedicated_.find(header_address) == dedicated_.end() &&
       !HeaderInSlab(header_address)) {
     return 0;
@@ -244,12 +346,138 @@ size_t GuestHeapAllocator::UsableSize(uint64_t address) const {
 }
 
 
+
+std::string GuestHeapAllocator::DumpNeighborhood(uint64_t address) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  char buf[768];
+  std::string out;
+  const Slab *own = nullptr;
+  for (const Slab &slab : slabs_) {
+    if (address >= slab.base && address < slab.base + slab.size) {
+      own = &slab;
+      break;
+    }
+  }
+  if (own == nullptr) {
+    std::snprintf(buf, sizeof(buf), "heapnear@%llx not-in-slab",
+                  (unsigned long long)address);
+    return buf;
+  }
+  uint64_t offset = 0;
+  int blocks = 0;
+  struct Rec { uint64_t hdr, payload, req, blk; uint32_t magic, cls; };
+  std::vector<Rec> tail;
+  bool failed = false;
+  uint64_t fail_off = 0;
+  uint32_t fail_magic = 0;
+  uint64_t fail_blk = 0;
+  while (offset + HeaderBytes() <= own->size) {
+    uint64_t hdr_addr = (own->base + offset + 15) & ~15ull;
+    if (hdr_addr + HeaderBytes() > own->base + own->size) break;
+    const Header *h = reinterpret_cast<const Header *>(hdr_addr);
+    if ((h->magic != kMagic && h->magic != kFreeMagic) ||
+        h->class_index >= free_lists_.size() ||
+        h->block_size == 0 || h->block_size != class_sizes_[h->class_index] ||
+        hdr_addr + HeaderBytes() + h->block_size + TailBytes() > own->base + own->size) {
+      failed = true;
+      fail_off = hdr_addr - own->base;
+      fail_magic = h->magic;
+      fail_blk = h->block_size;
+      break;
+    }
+    uint64_t payload = hdr_addr + HeaderBytes();
+    tail.push_back(Rec{hdr_addr, payload, h->requested, h->block_size,
+                       h->magic, h->class_index});
+    if (tail.size() > 6) tail.erase(tail.begin());
+    if (address >= payload && address < payload + h->block_size) {
+      std::snprintf(buf, sizeof(buf),
+                    "heapnear@%llx slab=%llx blk#%d hdr=%llx payload=%llx "
+                    "end=%llx magic=0x%x cls=%u req=%llu blk=%llu off=0x%llx",
+                    (unsigned long long)address,
+                    (unsigned long long)own->base, blocks,
+                    (unsigned long long)hdr_addr,
+                    (unsigned long long)payload,
+                    (unsigned long long)(payload + h->block_size), h->magic,
+                    h->class_index, (unsigned long long)h->requested,
+                    (unsigned long long)h->block_size,
+                    (unsigned long long)(address - payload));
+      out = buf;
+    }
+    offset = (payload + h->block_size + TailBytes()) - own->base;
+    ++blocks;
+  }
+  std::snprintf(buf, sizeof(buf), " walk_blocks=%d fail=%d fail_off=0x%llx fail_magic=0x%x fail_blk=%llu near_addr_off=0x%llx",
+                blocks, failed ? 1 : 0, (unsigned long long)fail_off,
+                fail_magic, (unsigned long long)fail_blk,
+                (unsigned long long)(address - own->base));
+  out += buf;
+  auto append_history = [&](const char* prefix, uint64_t hdr_addr) {
+    if (!heapdump_enabled_) return;
+    const Header *h = reinterpret_cast<const Header *>(hdr_addr);
+    if (h->class_index >= free_lists_.size()) return;
+    const BlockHistory *hist = HistoryOf(h);
+    if (hist == nullptr) return;
+    bool canary_ok = true;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(h);
+    const uint64_t* canary = reinterpret_cast<const uint64_t*>(
+        base + HeaderBytes() + h->block_size);
+    canary_ok = canary[0] == kCanary0 &&
+                canary[1] == (h->block_size ^ 0x9e3779b97f4a7c15ULL);
+    std::snprintf(buf, sizeof(buf),
+                  " %s%llx alloc_lr=0x%llx alloc_tid=%llu alloc_seq=%llu "
+                  "alloc_sz=%llu free_lr=0x%llx free_tid=%llu free_seq=%llu "
+                  "canary=%s",
+                  prefix, (unsigned long long)hdr_addr,
+                  (unsigned long long)hist->alloc_lr,
+                  (unsigned long long)hist->alloc_tid,
+                  (unsigned long long)hist->alloc_seq,
+                  (unsigned long long)hist->alloc_size,
+                  (unsigned long long)hist->free_lr,
+                  (unsigned long long)hist->free_tid,
+                  (unsigned long long)hist->free_seq,
+                  canary_ok ? "ok" : "CORRUPT");
+    out += buf;
+  };
+  for (const Rec &r : tail) {
+    std::snprintf(buf, sizeof(buf),
+                  " tail hdr=%llx payload=%llx blk=%llu magic=0x%x cls=%u",
+                  (unsigned long long)r.hdr, (unsigned long long)r.payload,
+                  (unsigned long long)r.blk, r.magic, r.cls);
+    out += buf;
+    append_history("hist", r.hdr);
+  }
+  uint64_t floor = address > own->base + 2048 ? address - 2048 : own->base;
+  int found = 0;
+  for (uint64_t a = (address & ~15ull); a >= floor; a -= 16) {
+    const Header *h = reinterpret_cast<const Header *>(a);
+    if ((h->magic == kMagic || h->magic == kFreeMagic) &&
+        h->class_index < free_lists_.size() &&
+        h->block_size == class_sizes_[h->class_index]) {
+      uint64_t payload = a + HeaderBytes();
+      uint64_t end = payload + h->block_size;
+      std::snprintf(buf, sizeof(buf),
+                    " hdr@%llx magic=0x%x cls=%u req=%llu blk=%llu "
+                    "payload=[%llx,%llx) covers=%d",
+                    (unsigned long long)a, h->magic, h->class_index,
+                    (unsigned long long)h->requested,
+                    (unsigned long long)h->block_size,
+                    (unsigned long long)payload, (unsigned long long)end,
+                    (address >= payload && address < end) ? 1 : 0);
+      out += buf;
+      append_history("hist", a);
+      if (++found >= 6) break;
+    }
+    if (a == 0) break;
+  }
+  return out;
+}
+
 bool GuestHeapAllocator::DescribeAllocation(uint64_t address,
                                             BlockInfo* out) const {
   if (out == nullptr || address == 0) return false;
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto &entry : dedicated_) {
-    if (address >= entry.first + sizeof(Header) &&
+    if (address >= entry.first + HeaderBytes() &&
         address < entry.first + entry.second) {
       const Header *header = reinterpret_cast<const Header *>(entry.first);
       out->block_start = entry.first;
@@ -266,10 +494,10 @@ bool GuestHeapAllocator::DescribeAllocation(uint64_t address,
     uint64_t offset = 0;
     for (int guard = 0; guard < 200000; ++guard) {
       const uint64_t header_address = (slab.base + offset + 15) & ~15ull;
-      if (header_address + sizeof(Header) > slab.base + slab.size) return false;
+      if (header_address + HeaderBytes() > slab.base + slab.size) return false;
       const Header *header = reinterpret_cast<const Header *>(header_address);
       if (header->block_size == 0 || header->block_size > slab.size) return false;
-      const uint64_t payload = header_address + sizeof(Header);
+      const uint64_t payload = header_address + HeaderBytes();
       if (address >= payload && address < payload + header->block_size) {
         out->block_start = header_address;
         out->magic = header->magic;
@@ -279,13 +507,12 @@ bool GuestHeapAllocator::DescribeAllocation(uint64_t address,
         out->dedicated = false;
         return true;
       }
-      offset = (payload + header->block_size) - slab.base;
+      offset = (payload + header->block_size + TailBytes()) - slab.base;
     }
     return false;
   }
   return false;
 }
-
 
 void GuestHeapAllocator::SetDebugOrigin(uint64_t payload, uint64_t lr,
                                         const uint64_t* chain) {
@@ -332,9 +559,9 @@ void GuestHeapAllocator::RecordDebugEvent(uint64_t payload, char op,
                                           const uint64_t* chain,
                                           uint32_t tid) {
   if (!debug_enabled_) return;
-  if (payload < sizeof(Header) + 16) return;
+  if (payload < HeaderBytes() + 16) return;
   Header header{};
-  if (!address_space_.Read(static_cast<uintptr_t>(payload - sizeof(Header)),
+  if (!address_space_.Read(static_cast<uintptr_t>(payload - HeaderBytes()),
                            &header, sizeof(header))) {
     return;
   }

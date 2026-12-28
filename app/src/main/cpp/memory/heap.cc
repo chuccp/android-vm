@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -83,6 +84,51 @@ std::vector<std::pair<StackRangeVisitorFn, void*>> g_stack_providers;
 // 再进公共 API」才是自锁——DEBUG 断言与 Alloc 快速失败都按此判定。
 thread_local const Heap* g_gc_lock_owner = nullptr;
 }  // namespace
+
+namespace {
+// 宿主直址范围登记表：见 heap.h 注释。按 begin 排序，查询 O(log n)。
+struct HostAccessibleRange {
+  size_t size = 0;
+  bool writable = true;
+};
+std::mutex g_host_accessible_mutex;
+std::map<uintptr_t, HostAccessibleRange> g_host_accessible_ranges;
+}  // namespace
+
+void RegisterHostAccessibleRange(uintptr_t begin, size_t size, bool writable) {
+  if (begin == 0 || size == 0 || begin > std::numeric_limits<uintptr_t>::max() - size) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_host_accessible_mutex);
+  g_host_accessible_ranges[begin] = HostAccessibleRange{size, writable};
+}
+
+void UnregisterHostAccessibleRange(uintptr_t begin) {
+  if (begin == 0) return;
+  std::lock_guard<std::mutex> lock(g_host_accessible_mutex);
+  g_host_accessible_ranges.erase(begin);
+}
+
+size_t HostAccessibleSpanFrom(uintptr_t address, size_t max_size,
+                              bool require_writable) {
+  if (address == 0 || max_size == 0) return 0;
+  std::lock_guard<std::mutex> lock(g_host_accessible_mutex);
+  auto it = g_host_accessible_ranges.upper_bound(address);
+  if (it == g_host_accessible_ranges.begin()) return 0;
+  --it;
+  const uintptr_t begin = it->first;
+  const uintptr_t end = begin + it->second.size;
+  if (address < begin || address >= end) return 0;
+  if (require_writable && !it->second.writable) return 0;
+  const size_t avail = static_cast<size_t>(end - address);
+  return std::min(max_size, avail);
+}
+
+bool HostAccessibleRangeCovers(uintptr_t address, size_t size,
+                               bool require_writable) {
+  if (address == 0 || size == 0) return false;
+  return HostAccessibleSpanFrom(address, size, require_writable) >= size;
+}
 
 void SetGlobalStackProvider(StackRangeVisitorFn fn, void* ctx) {
   std::lock_guard<std::mutex> lk(g_stack_provider_mu);
@@ -188,6 +234,7 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
   uint8_t* base = static_cast<uint8_t*>(
       ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (base == MAP_FAILED) return false;
+  RegisterHostAccessibleRange(reinterpret_cast<uintptr_t>(base), size);
 #if defined(MADV_NOHUGEPAGE)
   // 堆区显式禁用透明大页。设备 THP=madvise + defrag=madvise：MADV_HUGEPAGE
   // 区里任一字节的缺页都会直接分配 2MB 大页，GC 收尾 madvise(DONTNEED) 裁掉的
@@ -210,6 +257,7 @@ bool Heap::CreateRegionLocked(size_t size, size_t initial_used, uint8_t** base_o
     FreeZeroMeta(starts, starts_bytes);
     FreeZeroMeta(meta, meta_bytes);
     FreeZeroMeta(mark_bits, marks_bytes);
+    UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(base));
     ::munmap(base, size);
     return false;
   }
@@ -364,7 +412,10 @@ Heap::~Heap() {
     FreeZeroMeta(r.starts, slots * sizeof(uint64_t));
     FreeZeroMeta(r.meta, (r.size / kAlign) * sizeof(uint8_t));
     FreeZeroMeta(r.mark_bits, slots * sizeof(uint64_t));
-    if (r.base != nullptr) ::munmap(r.base, r.size);
+    if (r.base != nullptr) {
+      UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(r.base));
+      ::munmap(r.base, r.size);
+    }
   }
 }
 
@@ -435,20 +486,142 @@ inline size_t FreeTokenSlot(uint32_t token) {
 }
 }  // namespace
 
+uint32_t Heap::AllocFreeNodeLocked(uint32_t token, uint32_t next,
+                                   uint32_t bytes) {
+  uint32_t index;
+  if (free_node_free_head_ != 0xFFFFFFFFu) {
+    index = free_node_free_head_;
+    free_node_free_head_ = free_nodes_[index].next;
+    free_nodes_[index].token = token;
+    free_nodes_[index].next = next;
+    free_nodes_[index].bytes = bytes;
+  } else {
+    index = static_cast<uint32_t>(free_nodes_.size());
+    free_nodes_.push_back(FreeNode{token, next, bytes});
+  }
+  return index;
+}
+
+void Heap::ReleaseFreeNodeLocked(uint32_t index) {
+  free_nodes_[index].next = free_node_free_head_;
+  free_node_free_head_ = index;
+}
+
+void Heap::PushFreeBlockLocked(uint32_t token, size_t bytes) {
+  if (bytes == 0 || (bytes % kAlign) != 0) return;
+  if (bytes <= kSmallFreeMaxBytes) {
+    const size_t bin = bytes / kAlign;
+    const uint32_t old_head = small_free_heads_[bin];
+    const uint32_t index = AllocFreeNodeLocked(
+        token, old_head, static_cast<uint32_t>(bytes));
+    small_free_heads_[bin] = index + 1;
+    small_free_mask_[bin >> 6] |= (uint64_t{1} << (bin & 63));
+  } else {
+    size_t bin = (bytes - kSmallFreeMaxBytes) / kLargeFreeStepBytes;
+    if (bin >= kLargeFreeBins) bin = kLargeFreeBins - 1;
+    const uint32_t old_head = large_free_heads_[bin];
+    const uint32_t index = AllocFreeNodeLocked(
+        token, old_head, static_cast<uint32_t>(bytes));
+    large_free_heads_[bin] = index + 1;
+    large_free_mask_[bin >> 6] |= (uint64_t{1} << (bin & 63));
+  }
+  free_block_total_++;
+}
+
+bool Heap::PopSmallFreeBlockLocked(size_t bin, uint32_t* token) {
+  if (bin == 0 || bin >= kSmallFreeBins) return false;
+  const uint32_t head = small_free_heads_[bin];
+  if (head == 0) return false;
+  const uint32_t index = head - 1;
+  const FreeNode node = free_nodes_[index];
+  if (node.next == 0) {
+    small_free_heads_[bin] = 0;
+    small_free_mask_[bin >> 6] &= ~(uint64_t{1} << (bin & 63));
+  } else {
+    small_free_heads_[bin] = node.next;
+  }
+  ReleaseFreeNodeLocked(index);
+  free_block_total_--;
+  *token = node.token;
+  return true;
+}
+
+bool Heap::PopLargeFreeBlockLocked(size_t min_bytes, size_t* block_bytes,
+                                   uint32_t* token) {
+  size_t min_bin = 0;
+  if (min_bytes > kSmallFreeMaxBytes) {
+    // 块桶 [low, low+4KB) 必须整桶满足 >= min_bytes：向上取整到下一桶，
+    // 最多多要求 <4KB，换取 O(1) 无扫描无分配查找。
+    min_bin = (min_bytes - kSmallFreeMaxBytes + kLargeFreeStepBytes - 1) /
+              kLargeFreeStepBytes;
+  }
+  if (min_bin >= kLargeFreeBins) return false;
+  size_t bin = kLargeFreeBins;
+  for (size_t w = min_bin >> 6; w < kLargeFreeMaskWords; ++w) {
+    uint64_t mask = large_free_mask_[w];
+    if (w == (min_bin >> 6)) mask &= (~uint64_t{0} << (min_bin & 63));
+    if (mask == 0) continue;
+    bin = (w << 6) + static_cast<size_t>(__builtin_ctzll(mask));
+    break;
+  }
+  if (bin >= kLargeFreeBins) return false;
+  const uint32_t head = large_free_heads_[bin];
+  if (head == 0) return false;
+  const uint32_t index = head - 1;
+  const FreeNode node = free_nodes_[index];
+  if (node.next == 0) {
+    large_free_heads_[bin] = 0;
+    large_free_mask_[bin >> 6] &= ~(uint64_t{1} << (bin & 63));
+  } else {
+    large_free_heads_[bin] = node.next;
+  }
+  ReleaseFreeNodeLocked(index);
+  free_block_total_--;
+  *block_bytes = node.bytes;
+  *token = node.token;
+  return true;
+}
+
+void Heap::ClearFreeListsLocked() {
+  small_free_heads_.fill(0);
+  small_free_mask_.fill(0);
+  large_free_heads_.fill(0);
+  large_free_mask_.fill(0);
+  free_nodes_.clear();
+  free_node_free_head_ = 0xFFFFFFFFu;
+  free_block_total_ = 0;
+}
+
 void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
   // 1. 空闲链复用（best-fit，允许切分）：按空闲块大小升序找第一个 >= size 的块；
   // 切出所需的 size 后剩余部分重新入链。旧实现只按精确 size 匹配，对象尺寸一旦
   // 离散化就永远无法复用别的尺寸块，区域只增不减，最终撞上 kMaxRegions 上限，
   // 即使堆内仍有大量空闲空间也表现为 OOM（网易云匿名主界面类定义失败即此因）。
-  while (free_block_total_ != 0 && !free_lists_.empty()) {
-    auto fit = free_lists_.lower_bound(size);
-    while (fit != free_lists_.end() && fit->second.empty()) ++fit;
-    if (fit == free_lists_.end()) break;
-    const size_t block_size = fit->first;
-    const uint32_t token = fit->second.back();
-    fit->second.pop_back();
-    free_block_total_--;
-    if (fit->second.empty()) free_lists_.erase(fit);
+  while (free_block_total_ != 0) {
+    size_t block_size = 0;
+    uint32_t token = 0;
+    bool found = false;
+    if (size <= kSmallFreeMaxBytes) {
+      const size_t min_bin = size / kAlign;
+      for (size_t w = min_bin >> 6; w < kSmallFreeMaskWords; ++w) {
+        uint64_t mask = small_free_mask_[w];
+        if (w == (min_bin >> 6)) {
+          mask &= (~uint64_t{0} << (min_bin & 63));
+        }
+        if (mask == 0) continue;
+        const size_t bin = (w << 6) + static_cast<size_t>(__builtin_ctzll(mask));
+        if (bin < kSmallFreeBins &&
+            PopSmallFreeBlockLocked(bin, &token)) {
+          block_size = bin * kAlign;
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      found = PopLargeFreeBlockLocked(size, &block_size, &token);
+    }
+    if (!found) break;
     // token 直接给出 region 下标与槽位号，无需再做地址范围/桶查找；坏 token
     // （堆元数据被踩）仍做边界校验后丢弃，避免把野指针交给对象构造器。
     const size_t ri = FreeTokenRegion(token);
@@ -462,8 +635,8 @@ void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
     }
     if (p == nullptr) {
       bad_free_blocks_++;
-      HeapLog("BAD-FREE-BLOCK free_lists_[%zu] token=0x%x regions=%zu (dropped)",
-              block_size, token, region_count_);
+      HeapLog("BAD-FREE-BLOCK token=0x%x regions=%zu (dropped)",
+              token, region_count_);
       continue;
     }
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
@@ -473,14 +646,14 @@ void* Heap::AllocRawLocked(size_t size, bool* deferred_zero) {
     if (remainder >= kAlign) {
       const size_t rem_slot = slot + size / kAlign;
       if (rem_slot < owner->size / kAlign) {
-        free_lists_[remainder].push_back(MakeFreeToken(ri, rem_slot));
-        free_block_total_++;
+        PushFreeBlockLocked(MakeFreeToken(ri, rem_slot), remainder);
       }
     }
     if (__builtin_expect(size >= kDeferredZeroMinBytes && deferred_zero != nullptr,
                          0)) {
       // 大块复用块：已从空闲链摘除，但先不登记元数据/used_（GC 在锁外清零期间
       // 看不到它，也不会把它当成存活对象）；清零与登记在 Heap::Alloc 锁外/后完成。
+      deferred_blocks_.emplace_back(p, size);
       *deferred_zero = true;
       return p;
     }
@@ -754,7 +927,11 @@ void Heap::SweepLocked() {
   // 身份表由独立锁保护（ObjectIdentity 不再持全堆 mu_）；扫描回收期间独占。
   runtime_lib::VmSharedMutexUniqueLock ident_lock(identity_mu_);
   // 顺序扫描每个 region 的对象起点位图（仅遍历已分配对象，不再扫全部 16B
-  // 槽位），GC 标记位=保留（清标记），否则回收进空闲链。
+  // 槽位），GC 标记位=保留（清标记），否则回收。清扫结束后按存活对象起点
+  // 重建连续空闲区间：旧实现逐对象入空闲链，相邻死对象永不相邻合并，
+  // 大对象无法复用碎片化空档，region 越 GC 越多；重建后每一段连续空档
+  // 是单个空闲块，best-fit 能直接复用，TrimFreeMemoryLocked 也能整段归还。
+  ClearFreeListsLocked();
   size_t next_count = 0;
   size_t used = 0;
   const size_t count = published_region_count_.load(std::memory_order_acquire);
@@ -766,13 +943,8 @@ void Heap::SweepLocked() {
     uint8_t* meta = r.meta;
     uint64_t* starts = reinterpret_cast<uint64_t*>(r.starts);
     uint64_t* marks = r.mark_bits;
-    uint8_t* base = r.base;
     const bool has_marks = marks != nullptr;
     const bool has_ident = !identities_.empty();
-    // 相邻对象多为同尺寸（同一类连续分配），缓存上次尺寸的空闲链向量，
-    // 避免每个死亡对象都做一次 unordered_map 哈希查找。
-    size_t last_sz = 0;
-    std::vector<uint32_t>* last_free = nullptr;
     for (size_t w = 0; w < words; ++w) {
       uint64_t bits = __atomic_load_n(starts + w, __ATOMIC_RELAXED);
       if (bits == 0) continue;
@@ -799,24 +971,9 @@ void Heap::SweepLocked() {
           used += __builtin_expect(v == kMetaLarge, 0) ? SlotSizeLocked(r, slot)
                                                        : static_cast<size_t>(v) * kAlign;
         } else {
-          const size_t sz = __builtin_expect(v == kMetaLarge, 0) ? SlotSizeLocked(r, slot)
-                                                                 : static_cast<size_t>(v) * kAlign;
-          void* p = base + slot * kAlign;
+          void* p = r.base + slot * kAlign;
           if (__builtin_expect(v == kMetaLarge, 0)) large_allocs_.erase(p);
           if (__builtin_expect(has_ident, 0)) identities_.erase(p);
-          if (sz != 0 && ri < kMaxRegions &&
-              slot < (size_t{1} << kFreeTokenSlotBits)) {
-            const uint32_t token = MakeFreeToken(ri, slot);
-            if (__builtin_expect(sz == last_sz, 1)) {
-              last_free->push_back(token);
-            } else {
-              auto& vec = free_lists_[sz];
-              vec.push_back(token);
-              last_sz = sz;
-              last_free = &vec;
-            }
-            free_block_total_++;
-          }
           meta[slot] = 0;
           new_bits &= ~mark_mask;
         }
@@ -826,6 +983,79 @@ void Heap::SweepLocked() {
         __atomic_store_n(starts + w, new_bits, __ATOMIC_RELAXED);
       }
     }
+  }
+  // 重建空闲链：每段连续空档一个块；跳过锁外清零中的 deferred 大块。
+  std::vector<std::vector<std::pair<size_t, size_t>>> deferred_ranges(count);
+  for (const auto& e : deferred_blocks_) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(e.first);
+    for (size_t ri = 0; ri < count; ++ri) {
+      Region& rr = regions_[ri];
+      if (rr.base == nullptr) continue;
+      const uintptr_t b = reinterpret_cast<uintptr_t>(rr.base);
+      if (a < b || a >= b + rr.size) continue;
+      deferred_ranges[ri].push_back(
+          {(a - b) / kAlign, (e.second + kAlign - 1) / kAlign});
+      break;
+    }
+  }
+  for (size_t ri = 0; ri < count; ++ri) {
+    Region& r = regions_[ri];
+    if (r.meta == nullptr || r.starts == nullptr) continue;
+    const size_t nslots = r.used.load(std::memory_order_relaxed) / kAlign;
+    if (nslots == 0) continue;
+    const size_t words = (nslots + 63) / 64;
+    uint64_t* starts = reinterpret_cast<uint64_t*>(r.starts);
+    const auto& defs = deferred_ranges[ri];
+    size_t cursor = 0;
+    auto add_free = [&](size_t from, size_t to) {
+      if (to <= from) return;
+      const size_t bytes = (to - from) * kAlign;
+      if (bytes == 0 || ri >= kMaxRegions ||
+          from >= (size_t{1} << kFreeTokenSlotBits)) return;
+      PushFreeBlockLocked(MakeFreeToken(ri, from), bytes);
+    };
+    auto add_run = [&](size_t from, size_t to) {
+      if (to <= from) return;
+      if (defs.empty()) {
+        add_free(from, to);
+        return;
+      }
+      // 先减去 deferred 区间（锁外清零中的块不可入链），再逐段加入。
+      std::vector<std::pair<size_t, size_t>> parts{{from, to}};
+      for (const auto& d : defs) {
+        const size_t d0 = d.first;
+        const size_t d1 = d0 + d.second;
+        std::vector<std::pair<size_t, size_t>> next;
+        for (const auto& part : parts) {
+          if (d1 <= part.first || d0 >= part.second) {
+            next.push_back(part);
+            continue;
+          }
+          if (d0 > part.first) next.push_back({part.first, std::min(d0, part.second)});
+          if (d1 < part.second) next.push_back({std::max(d1, part.first), part.second});
+        }
+        parts.swap(next);
+      }
+      for (const auto& part : parts) add_free(part.first, part.second);
+    };
+    for (size_t w = 0; w < words; ++w) {
+      uint64_t bits = __atomic_load_n(starts + w, __ATOMIC_RELAXED);
+      while (bits != 0) {
+        const unsigned bit = static_cast<unsigned>(__builtin_ctzll(bits));
+        bits &= bits - 1;
+        const size_t slot = (w << 6) + bit;
+        if (slot >= nslots) continue;
+        const uint8_t v = r.meta[slot];
+        if (v == 0) continue;
+        const size_t sz = __builtin_expect(v == kMetaLarge, 0)
+                              ? SlotSizeLocked(r, slot)
+                              : static_cast<size_t>(v) * kAlign;
+        const size_t slots = sz == 0 ? 1 : (sz + kAlign - 1) / kAlign;
+        if (slot > cursor) add_run(cursor, slot);
+        if (slot + slots > cursor) cursor = slot + slots;
+      }
+    }
+    if (cursor < nslots) add_run(cursor, nslots);
   }
   alloc_count_ = next_count;
   used_ = used;
@@ -989,6 +1219,9 @@ void* Heap::Alloc(size_t size, bool keep_pinned) {
     bool committed = false;
     {
       runtime_lib::VmSharedMutexUniqueLock lock(mu_);
+      auto dit = std::find_if(deferred_blocks_.begin(), deferred_blocks_.end(),
+                              [&](const auto& e) { return e.first == p; });
+      if (dit != deferred_blocks_.end()) deferred_blocks_.erase(dit);
       size_t slot = 0;
       Region* r = FindRegionLocked(p, &slot);
       if (r != nullptr && r->meta != nullptr) {

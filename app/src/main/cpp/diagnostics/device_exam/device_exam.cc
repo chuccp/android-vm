@@ -4543,6 +4543,13 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             }
           }
         }
+        // 首帧已入队宿主可立刻展示：在关键路径之外补跑 AOSP 首帧后的焦点
+        // 回调 + 旧 Activity 延迟 onStop/onDestroy（不再阻塞新页面首帧可见）。
+        nestvm::framework::RunPostFirstFrameFocusDispatch(s, activity, content,
+                                                          run->width, run->height);
+        if (run->driver->HasDeferredActivityRetire()) {
+          run->driver->RunDeferredActivityRetire();
+        }
         ProgressAppend("session: live (first frame ready)");
         {
           char dth[8] = {0};
@@ -5137,25 +5144,44 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
               content = nestvm::runtime::ResolveActivityContentView(s, activity);
               if (content != nullptr) {
                 nestvm::runtime::SetDialogHostView(content, run->width, run->height);
-                last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
-                nestvm::framework::DumpGuestViewTreeForDiag(content, "activity-resume", 120);
-                // Activity 切换后必须把新窗口树重新导出给宿主：仅把
-                // last_snap 换成新树而不导出，会让下一帧 diff 恒为空，
-                // 宿主停留在上一 Activity 的残留画面/黑屏。
-                bool exported = nestvm::framework::ExportViewTreeFromSnapshot(
-                    &s, content, run->width, run->height, run->ui, last_snap);
-                std::vector<uint8_t> full = exported ? run->ui->last_view_tree()
-                                                     : std::vector<uint8_t>();
+                // RunFirstFramePipeline 的 firstFrame.present 已把新 Activity 的
+                // 全量树通过同一个 run->ui 导出（此前 ResetUiBridgeProtocol 已清
+                // 基线）：直接复用这份 envelope 入队，省掉一次重复的
+                // BuildSnapshot + BuildSceneFrame + 序列化（首帧关键路径）。
+                auto presented_full = run->ui->last_view_tree_shared();
+                bool exported = presented_full != nullptr && !presented_full->empty();
+                if (!exported) {
+                  last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
+                  exported = nestvm::framework::ExportViewTreeFromSnapshot(
+                      &s, content, run->width, run->height, run->ui, last_snap);
+                  presented_full = run->ui->last_view_tree_shared();
+                } else {
+                  last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
+                }
+                if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+                  nestvm::framework::DumpGuestViewTreeForDiag(content, "activity-resume", 120);
+                }
+                std::vector<uint8_t> full =
+                    exported && presented_full != nullptr ? *presented_full : std::vector<uint8_t>();
                 if (!full.empty()) {
                   session_presented++;
                   if (auto process = nestvm::session::CurrentAppProcess()) {
                     std::lock_guard<std::mutex> snapshot_lock(process->snapshot_mu);
-                    process->last_view_tree = run->ui->last_view_tree_shared();
+                    process->last_view_tree = presented_full;
                   }
-                  std::lock_guard<std::mutex> lk(g_session_state.mu);
-                  g_session_state.frames.push_back(std::move(full));
+                  {
+                    std::lock_guard<std::mutex> lk(g_session_state.mu);
+                    g_session_state.frames.push_back(std::move(full));
+                  }
+                  // 首帧入队后、关键路径之外补跑焦点回调与旧 Activity 延迟收尾。
+                  nestvm::framework::RunPostFirstFrameFocusDispatch(s, activity, content,
+                                                                    run->width, run->height);
                 }
               }
+            }
+            // 无论是否发生切换，只要还有被延后收尾的旧 Activity，就在帧入队后结算。
+            if (run->driver->HasDeferredActivityRetire()) {
+              run->driver->RunDeferredActivityRetire();
             }
           }
           auto pump_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -5766,6 +5792,8 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
     ctx->log.push_back(std::move(rec));
     return true;
   }
+  const bool zstd_diag = name.find("zstd") != std::string::npos;
+  if (zstd_diag) ProgressAppend("native load zstd start");
   std::set<std::string> dependency_visiting;
   if (!ExtractNativeDependencies(ctx, path, &dependency_visiting, error)) {
     rec.detail = *error;
@@ -5800,14 +5828,29 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
       virtual_parent_pid, virtual_uid,
       &AllocateGuestChildPid, nullptr,
       nestvm::runtime::GetContextApkPath());
+  if (zstd_diag) ProgressAppend("native load zstd extract ok");
   CrashGuard guard;
   std::string load_error;
+  const bool pending_before = ctx->state->HasPendingException();
   bool loaded = guard.Run(
       [&](std::string* e) {
         return ctx->vm->natives.LoadGuestNativeLibrary(
             ctx->env, path, ctx->app_loader, e);
       },
       &load_error);
+  const bool pending_after = ctx->state->HasPendingException();
+  if (name.find("zstd") != std::string::npos || pending_before || pending_after ||
+      (!loaded && !load_error.empty())) {
+    std::string pend_desc;
+    if (pending_after && ctx->state->pending_exception != nullptr) {
+      pend_desc = DescribeGuestException(ctx->state->pending_exception);
+    }
+    ProgressAppend("native load diag " + name + ": loaded=" +
+                   (loaded ? "1" : "0") + " pending_before=" +
+                   (pending_before ? "1" : "0") + " pending_after=" +
+                   (pending_after ? "1" : "0") + " err=" + load_error +
+                   " exc=" + pend_desc);
+  }
   if (!loaded) {
     *error = load_error;
     rec.detail = std::move(load_error);
@@ -5849,6 +5892,7 @@ bool DeviceLibraryLoader(const std::string& name, std::string* error) {
     rec.ok = false;
     rec.detail += "; guest exception pending after load: " + description;
     *error = rec.detail;
+    ProgressAppend("native load PENDING " + name + ": " + description);
     ctx->log.push_back(std::move(rec));
     return false;
   }

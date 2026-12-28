@@ -41,6 +41,19 @@ void SetGlobalStackProvider(StackRangeVisitorFn fn, void* ctx);
 // 枚举全部已注册提供者（快照后锁外回调：提供者回调里再注册/注销不得自锁）。
 void VisitGlobalStackRanges(StackRangeAddFn add, void* arg);
 
+// 宿主内存暴露给 Guest 原生代码的直址范围登记表（Java Heap region、JNI
+// Get*Elements/GetString* 副本、Unsafe.allocateMemory、DirectByteBuffer mmap）。
+// Guest 外部 libc 包装（memcpy/strlen/...）的内存校验以 GuestAddressSpace
+// 为主；这些直址指针不在 GuestAddressSpace 映射表里，但宿主确实可读写，需
+// 作为合法 Guest 可访问内存放行。
+void RegisterHostAccessibleRange(uintptr_t begin, size_t size,
+                                 bool writable = true);
+void UnregisterHostAccessibleRange(uintptr_t begin);
+bool HostAccessibleRangeCovers(uintptr_t address, size_t size,
+                               bool require_writable = true);
+size_t HostAccessibleSpanFrom(uintptr_t address, size_t max_size,
+                              bool require_writable = true);
+
 class Heap {
  public:
   // ART kMaxGcAttempts（docs 12 章 22.10）：分配失败重试链的全堆 GC 轮数上限。
@@ -278,13 +291,44 @@ class Heap {
   };
   std::unordered_map<const void*, ExternalResource> external_resources_;
   size_t alloc_count_ = 0;
-  // 按实际空闲块字节数索引（升序）：分配时 lower_bound 取最小可容纳块并切分，
-  // 避免精确尺寸匹配在长生命周期 App 下产生 128 个 region 仍几乎全空转的碎片。
-  // 元素是 32 位紧凑 token（高 7 位 region 下标 + 低 25 位 16B 槽位号），而不是
-  // 8B 裸指针：512MB 堆上限下 slot 恰占 25 位，空闲链常驻内存减半（知乎 ~4MB）。
-  // 空闲块本体不带任何元数据，因此 GC 的 madvise(DONTNEED) 裁剪仍可安全执行。
-  std::map<size_t, std::vector<uint32_t>> free_lists_;
+  // 空闲链：小块（<=64KB，覆盖绝大多数对象/数组/临时缓冲）按 16B 槽位尺寸分桶，
+  // 用 257 个桶头 + 64 位非空位图 O(1) 找最合适尺寸；大块用 size->桶头 map。
+  // 链接节点统一放宿主侧紧凑节点池（FreeNode 8B），空闲块本体不写任何东西——
+  // 保持 GC madvise(DONTNEED) 裁剪安全；此前 map<size, vector<token>> 每次
+  // 分配切分剩余块都新建/销毁 map 节点+vector 缓冲，实测知乎 25s 内 290 万次
+  // 64B 小分配，是 scudo primary 膨胀/碎片和 UI 线程抖动的主因之一。
+  static constexpr size_t kSmallFreeMaxBytes = 65536;
+  static constexpr size_t kSmallFreeBins = kSmallFreeMaxBytes / 16 + 1;  // 0..256
+  static constexpr size_t kSmallFreeMaskWords = (kSmallFreeBins + 63) / 64;
+  static constexpr size_t kLargeFreeStepBytes = 4096;
+  static constexpr size_t kLargeFreeBins =
+      (8u * 1024u * 1024u - kSmallFreeMaxBytes) / kLargeFreeStepBytes + 1;
+  static constexpr size_t kLargeFreeMaskWords = (kLargeFreeBins + 63) / 64;
+  struct FreeNode {
+    uint32_t token;
+    uint32_t next;  // 节点下标 +1；0 = 链尾
+    uint32_t bytes; // 空闲块精确字节数（大块 4KB 粗桶内需精确值切分）
+  };
+  std::array<uint32_t, kSmallFreeBins> small_free_heads_{};
+  std::array<uint64_t, kSmallFreeMaskWords> small_free_mask_{};
+  // >64KB 空闲块按 4KB 粗桶索引：最多浪费 <4KB 块尾，且分桶/拆块是无堆
+  // 分配的 O(1) 节点池操作（此前精确 size map 在每次小块切分大空闲块时
+  // emplace/erase 节点，实测 25s 55 万次 map 节点分配，scudo 碎片主因）。
+  std::array<uint32_t, kLargeFreeBins> large_free_heads_{};
+  std::array<uint64_t, kLargeFreeMaskWords> large_free_mask_{};
+  std::vector<FreeNode> free_nodes_;
+  uint32_t free_node_free_head_ = 0xFFFFFFFFu;
+  void PushFreeBlockLocked(uint32_t token, size_t bytes);
+  uint32_t AllocFreeNodeLocked(uint32_t token, uint32_t next, uint32_t bytes);
+  void ReleaseFreeNodeLocked(uint32_t index);
+  bool PopSmallFreeBlockLocked(size_t bin, uint32_t* token);
+  bool PopLargeFreeBlockLocked(size_t min_bytes, size_t* block_bytes,
+                               uint32_t* token);
+  void ClearFreeListsLocked();
   size_t free_block_total_ = 0;
+  // 已从空闲链摘出、锁外清零中的大块（未登记 starts/meta/used）。
+  // GC 重建空闲链时必须跳过，避免把正在清零的块再次入链造成重复分配。
+  std::vector<std::pair<void*, size_t>> deferred_blocks_;
   size_t capacity_;
   size_t used_ = 0;
 
@@ -306,11 +350,11 @@ class Heap {
   // GC 收尾把已空闲的堆页还给内核（madvise MADV_DONTNEED）；调用方持 mu_ 独占。
   // 按「连续空闲区间」扫描每个 region：清扫后相邻死对象连成大片空闲，逐个空闲块
   // madvise 既贵又达不到阈值（实测 76 万个空闲块、平均 200B），只有按区间扫才能
-  // 真正放出内存。空闲内存不带块内元数据（尺寸由 free_lists_ 的键给出），复用路径
+  // 真正放出内存。空闲内存不带块内元数据（尺寸由空闲链桶键/节点记录），复用路径
   // 一律 memset（>= 4KB 的大块走锁外 deferred_zero），丢弃页内容不改变语义，只在
   // 下次复用时多一次缺页清零。返回本轮归还字节数。
   size_t TrimFreeMemoryLocked();
-  static constexpr size_t kTrimMinRunBytes = 16u << 10;  // 小于 16KB 的空闲区间不归还
+  static constexpr size_t kTrimMinRunBytes = 4u << 10;   // 小于 4KB 的空闲区间不归还
   static constexpr size_t kTrimMaxRunsPerGc = 8192;      // 单轮 madvise 上限（限制 GC 停顿）
   size_t trimmed_bytes_ = 0;
 };

@@ -3487,6 +3487,115 @@ VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
   return best;
 }
 
+// 返回 Drawable 图内实际有像素的 guest Bitmap。与 FindGuestBitmapDrawableInGraph
+// 相比同时覆盖两类 Fresco 实际绘制节点：
+//  1) 自定义 Drawable 直接把 Bitmap 存在自身字段中（如 Fresco RawBitmapDrawable
+//     的 Bitmap 字段，并非 android.graphics.drawable.BitmapDrawable.mBitmap）；
+//  2) android.graphics.drawable.BitmapDrawable 的标准 mBitmap 字段。
+// 这样不需要依赖具体混淆后的类名/字段名。
+VObject* FindGuestBitmapInGraph(VObject* root) {
+  if (root == nullptr) return nullptr;
+  auto bitmap_area = [](ObjHeader* ref) -> int {
+    if (ref == nullptr || ref->klass == nullptr) return 0;
+    VObject* bmp = reinterpret_cast<VObject*>(ref);
+    int area = 0;
+    return BitmapHasContent(bmp, &area) ? area : 0;
+  };
+  auto direct_bitmap_of = [&](ObjHeader* o) -> VObject* {
+    if (o == nullptr || o->klass == nullptr || o->klass->is_array) return nullptr;
+    VObject* best_bmp = nullptr;
+    int best_area = 0;
+    // Fresco/Glide 等自定义 Drawable 常把 Bitmap 存在任意命名字段（O/bitmap/...）。
+    for (VClass* k = o->klass; k != nullptr; k = k->super_class) {
+      for (const VField& f : k->instance_fields) {
+        if (f.is_static || f.type_descriptor != "Landroid/graphics/Bitmap;") continue;
+        ObjHeader* ref = GetRefField(reinterpret_cast<VObject*>(o), f.offset);
+        int area = bitmap_area(ref);
+        if (area > best_area) {
+          best_area = area;
+          best_bmp = reinterpret_cast<VObject*>(ref);
+        }
+      }
+    }
+    if (best_bmp != nullptr) return best_bmp;
+    if (IsBitmapDrawableClass(o->klass)) {
+      if (VField* bf = FindInstanceFieldLit(o->klass, "mBitmap")) {
+        ObjHeader* ref = GetRefField(reinterpret_cast<VObject*>(o), bf->offset);
+        if (bitmap_area(ref) > 0) return reinterpret_cast<VObject*>(ref);
+      }
+    }
+    return nullptr;
+  };
+  const uint32_t generation = BeginGraphWalk();
+  ObjHeader* root_header = reinterpret_cast<ObjHeader*>(root);
+  GraphWalkVisited(root_header, generation);
+  std::vector<ObjHeader*> queue;
+  queue.reserve(16);
+  queue.push_back(root_header);
+  VObject* best = nullptr;
+  int best_area = -1;
+  int visited = 0;
+  size_t level_begin = 0;
+  size_t level_end = 1;
+  for (int depth = 0; depth < 12 && level_begin < level_end; ++depth) {
+    for (size_t qi = level_begin; qi < level_end; ++qi) {
+      ObjHeader* o = queue[qi];
+      if (o == nullptr) continue;
+      if (++visited > 512) return best;
+      VObject* bmp = direct_bitmap_of(o);
+      if (bmp != nullptr) {
+        int area = bitmap_area(reinterpret_cast<ObjHeader*>(bmp));
+        if (area > best_area) {
+          best_area = area;
+          best = bmp;
+        }
+      }
+      CollectGuestObjectRefs(o, &queue);
+    }
+    size_t write = level_end;
+    for (size_t i = level_end; i < queue.size(); ++i) {
+      ObjHeader* cand = queue[i];
+      if (GraphWalkVisited(cand, generation)) continue;
+      if (cand == nullptr || cand->klass == nullptr ||
+          !IsDrawableGraphNodeClass(cand->klass)) {
+        continue;
+      }
+      queue[write++] = cand;
+      if (write > 512) break;
+    }
+    queue.resize(write);
+    level_begin = level_end;
+    level_end = queue.size();
+  }
+  static std::atomic<int> dbg_deep_calls{0};
+  if (root->klass != nullptr &&
+      root->klass->descriptor == "Lcom/facebook/drawee/generic/c;" &&
+      (queue.size() > 8 || best != nullptr) &&
+      dbg_deep_calls.fetch_add(1) < 24) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmImgWalk",
+                        "deep root=%p nodes=%zu visited=%d best=%p", root, queue.size(),
+                        visited, best);
+    for (ObjHeader* o : queue) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmImgWalk", "  n cls=%s",
+                          o && o->klass ? o->klass->descriptor.c_str() : "null");
+      if (o != nullptr && o->klass != nullptr && !o->klass->is_array) {
+        for (VClass* k = o->klass; k != nullptr; k = k->super_class) {
+          for (const VField& f : k->instance_fields) {
+            if (f.is_static || f.type_descriptor != "Landroid/graphics/Bitmap;") continue;
+            ObjHeader* ref = GetRefField(reinterpret_cast<VObject*>(o), f.offset);
+            int area = 0;
+            bool has = ref && BitmapHasContent(reinterpret_cast<VObject*>(ref), &area);
+            __android_log_print(ANDROID_LOG_INFO, "NestVmImgWalk",
+                                "    bmp %s.%s ref=%p has=%d area=%d", k->descriptor.c_str(),
+                                f.name.c_str(), ref, (int)has, area);
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
 void ResetGuestDrawableResources() {
   std::lock_guard<std::mutex> lk(g_drawable_res_mu);
   g_drawable_res.clear();

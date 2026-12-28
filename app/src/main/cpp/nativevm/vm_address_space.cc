@@ -23,6 +23,8 @@
 #include <atomic>
 #include <limits>
 
+#include "memory/heap.h"
+
 #include <atomic>
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -587,7 +589,7 @@ bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
     }
     return (range->protection & PROT_READ) != 0;
   }
-  return false;
+  return nestvm::mem::HostAccessibleRangeCovers(address, size, false);
 }
 
 bool GuestAddressSpace::IsReadableLocked(uintptr_t address, size_t size) const {
@@ -622,7 +624,7 @@ bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
     }
     return (range->protection & PROT_WRITE) != 0;
   }
-  return false;
+  return nestvm::mem::HostAccessibleRangeCovers(address, size);
 }
 
 size_t GuestAddressSpace::WritableBytesFrom(uintptr_t address) const {
@@ -642,7 +644,10 @@ size_t GuestAddressSpace::WritableBytesFrom(uintptr_t address) const {
   }
   std::shared_lock<std::shared_mutex> lock(mutex_);
   const GuestRange* range = FindRangeLocked(address);
-  if (range == nullptr || (range->protection & PROT_WRITE) == 0) return 0;
+  if (range == nullptr) {
+    return nestvm::mem::HostAccessibleSpanFrom(address, static_cast<size_t>(-1));
+  }
+  if ((range->protection & PROT_WRITE) == 0) return 0;
   if ((range_generation_.load(std::memory_order_acquire) & 1u) == 0) {
     StoreCachedGuestRange(this, range_generation_.load(std::memory_order_acquire),
                           address, *range);
@@ -767,10 +772,14 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
   const uint64_t generation =
       range_generation_.load(std::memory_order_acquire);
   const GuestRange* range = FindRangeLocked(address);
-  if (range == nullptr || end > range->end ||
-      (range->protection & PROT_READ) == 0) {
+  if (range == nullptr || end > range->end) {
+    if (nestvm::mem::HostAccessibleRangeCovers(address, size, false)) {
+      std::memcpy(out, reinterpret_cast<const void*>(address), size);
+      return true;
+    }
     return false;
   }
+  if ((range->protection & PROT_READ) == 0) return false;
   if ((generation & 1u) == 0) {
     StoreCachedGuestRange(this, generation, address, *range);
     RememberThreadRange(this, generation, range->begin, range->end,
@@ -807,7 +816,10 @@ size_t GuestAddressSpace::ReadableBytesFrom(uintptr_t address,
   std::shared_lock<std::shared_mutex> lock(mutex_);
   const uint64_t generation = range_generation_.load(std::memory_order_acquire);
   const GuestRange* range = FindRangeLocked(address);
-  if (range == nullptr || (range->protection & PROT_READ) == 0) return 0;
+  if (range == nullptr) {
+    return nestvm::mem::HostAccessibleSpanFrom(address, max_size, false);
+  }
+  if ((range->protection & PROT_READ) == 0) return 0;
   if ((generation & 1u) == 0) {
     StoreCachedGuestRange(this, generation, address, *range);
     RememberThreadRange(this, generation, range->begin, range->end,
@@ -904,10 +916,14 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
     const uint64_t generation =
         range_generation_.load(std::memory_order_acquire);
     const GuestRange* range = FindRangeLocked(address);
-    if (range == nullptr || end > range->end ||
-        (range->protection & PROT_WRITE) == 0) {
+    if (range == nullptr || end > range->end) {
+      if (nestvm::mem::HostAccessibleRangeCovers(address, size)) {
+        std::memcpy(reinterpret_cast<void*>(address), data, size);
+        return true;
+      }
       return false;
     }
+    if ((range->protection & PROT_WRITE) == 0) return false;
     if ((generation & 1u) == 0) {
       StoreCachedGuestRange(this, generation, address, *range);
       RememberThreadRange(this, generation, range->begin, range->end,
@@ -921,10 +937,14 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
   }
   std::unique_lock<std::shared_mutex> lock(mutex_);
   const GuestRange* range = FindRangeLocked(address);
-  if (range == nullptr || end > range->end ||
-      (range->protection & PROT_WRITE) == 0) {
+  if (range == nullptr || end > range->end) {
+    if (nestvm::mem::HostAccessibleRangeCovers(address, size)) {
+      std::memcpy(reinterpret_cast<void*>(address), data, size);
+      return true;
+    }
     return false;
   }
+  if ((range->protection & PROT_WRITE) == 0) return false;
   NoteMemoryWrite();
   std::memcpy(reinterpret_cast<void*>(address), data, size);
   // 只有可执行映射中的写入才可能修改 guest 指令，通用数据写入无需推进

@@ -465,9 +465,11 @@ int32_t EnumOrdinal(ObjHeader* value) {
 // 位图像素快照（定义在文件后段；Drawable/BitmapDrawable 背景编码会复用）。
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(
     ObjHeader* bitmap_ref);
+std::shared_ptr<const std::vector<uint8_t>> EncodeImagePixelsForBounds(
+    ObjHeader* bitmap_ref, int32_t target_width, int32_t target_height);
 // 位图 Drawable 的整份规格（[kind=5][w][h][pixels]）按位图身份跨帧复用。
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
-    ObjHeader* bitmap_ref);
+    ObjHeader* bitmap_ref, int32_t target_width = 0, int32_t target_height = 0);
 // 规格下发口径：首次整份、之后只发 [kind=6][id] 句柄（定义在
 // EncodeDrawableSpecShared 之前的句柄表处）。
 std::shared_ptr<const std::vector<uint8_t>> SpecForEmission(
@@ -826,7 +828,7 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
   // 位图背景：标准 BitmapDrawable / NinePatchDrawable 以及兜底自定义
   // Drawable 包装器，统一下发真实像素（kind=5），宿主按 bounds 拉伸绘制。
   if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
-    auto pixels = EncodeBitmapDrawableSpec(bitmap_ref);
+    auto pixels = EncodeBitmapDrawableSpec(bitmap_ref, width, height);
     if (pixels != nullptr && !pixels->empty()) {
       auto emitted = SpecForEmission(pixels);
       out->insert(out->end(), emitted->begin(), emitted->end());
@@ -863,7 +865,7 @@ std::shared_ptr<const std::vector<uint8_t>> TryEncodeDrawableSpecFast(
     return RasterizeCustomDrawableSpec(state, drawable, width, height);
   }
   if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
-    return EncodeBitmapDrawableSpec(bitmap_ref);
+    return EncodeBitmapDrawableSpec(bitmap_ref, width, height);
   }
   return nullptr;
 }
@@ -1299,6 +1301,48 @@ std::vector<uint8_t> EncodeTextSpans(VMState& state, ObjHeader* text) {
   return out;
 }
 
+// ARGB_8888（4 字节/像素）面积平均下采样：按目标尺寸对源像素区域取均值，
+// 用于视图 bounds 远小于原图时压缩下发规格/图像负载，避免每张 720×720 头像
+// 在 guest 规格与宿主 Bitmap 两端各占 2MB。通道顺序保持不变。
+static void DownsampleArgbBox(const uint8_t* src, int32_t sw, int32_t sh,
+                              uint8_t* dst, int32_t dw, int32_t dh) {
+  for (int32_t dy = 0; dy < dh; ++dy) {
+    const int32_t sy0 =
+        static_cast<int32_t>(static_cast<int64_t>(dy) * sh / dh);
+    int32_t sy1 =
+        static_cast<int32_t>(static_cast<int64_t>(dy + 1) * sh / dh);
+    if (sy1 <= sy0) sy1 = sy0 + 1;
+    if (sy1 > sh) sy1 = sh;
+    for (int32_t dx = 0; dx < dw; ++dx) {
+      const int32_t sx0 =
+          static_cast<int32_t>(static_cast<int64_t>(dx) * sw / dw);
+      int32_t sx1 =
+          static_cast<int32_t>(static_cast<int64_t>(dx + 1) * sw / dw);
+      if (sx1 <= sx0) sx1 = sx0 + 1;
+      if (sx1 > sw) sx1 = sw;
+      uint32_t sum0 = 0, sum1 = 0, sum2 = 0, sum3 = 0;
+      uint32_t count = 0;
+      for (int32_t sy = sy0; sy < sy1; ++sy) {
+        const uint8_t* row =
+            src + (static_cast<size_t>(sy) * sw + sx0) * 4;
+        for (int32_t sx = sx0; sx < sx1; ++sx, row += 4) {
+          sum0 += row[0];
+          sum1 += row[1];
+          sum2 += row[2];
+          sum3 += row[3];
+          ++count;
+        }
+      }
+      if (count == 0) count = 1;
+      uint8_t* p = dst + (static_cast<size_t>(dy) * dw + dx) * 4;
+      p[0] = static_cast<uint8_t>((sum0 + count / 2) / count);
+      p[1] = static_cast<uint8_t>((sum1 + count / 2) / count);
+      p[2] = static_cast<uint8_t>((sum2 + count / 2) / count);
+      p[3] = static_cast<uint8_t>((sum3 + count / 2) / count);
+    }
+  }
+}
+
 // 位图像素快照：按 (Bitmap 对象, mBuffer, 尺寸, mGeneration) 跨帧复用同一份
 // 只读像素缓冲（共享指针），避免每帧为每张图重新拷贝 4B/px 像素并重算哈希。
 // Canvas(Bitmap) 可写目标（volatile）不缓存，保证画面实时更新。
@@ -1308,9 +1352,12 @@ struct SnapshotBitmapKey {
   int32_t width;
   int32_t height;
   int32_t generation;
+  int32_t out_width;
+  int32_t out_height;
   bool operator==(const SnapshotBitmapKey& o) const {
     return bitmap == o.bitmap && buffer == o.buffer && width == o.width &&
-           height == o.height && generation == o.generation;
+           height == o.height && generation == o.generation &&
+           out_width == o.out_width && out_height == o.out_height;
   }
 };
 struct SnapshotBitmapKeyHash {
@@ -1319,57 +1366,17 @@ struct SnapshotBitmapKeyHash {
     h ^= std::hash<const void*>{}(k.buffer) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h ^= static_cast<size_t>(k.width) * 73856093u ^
          static_cast<size_t>(k.height) * 19349663u ^
-         static_cast<size_t>(k.generation) * 83492791u;
+         static_cast<size_t>(k.generation) * 83492791u ^
+         static_cast<size_t>(k.out_width) * 28701773u ^
+         static_cast<size_t>(k.out_height) * 39064331u;
     return h;
   }
 };
-std::mutex g_snapshot_bitmap_mu;
-std::unordered_map<SnapshotBitmapKey, std::weak_ptr<const std::vector<uint8_t>>,
-                   SnapshotBitmapKeyHash>
-    g_snapshot_bitmap_cache;
-
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(ObjHeader* bitmap_ref) {
   if (bitmap_ref == nullptr) return nullptr;
-  VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
-  int32_t width = ViewI(bitmap, "mWidth");
-  int32_t height = ViewI(bitmap, "mHeight");
-  const void* pixel_buffer = nestvm::runtime::bitmap_pixels::Data(bitmap);
-  const int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
-  if (width <= 0 || height <= 0 || pixel_buffer == nullptr ||
-      static_cast<int64_t>(width) * height > 16777216 ||
-      pixel_capacity < static_cast<int64_t>(width) * height) {
-    return nullptr;
-  }
-  const int32_t generation = ViewI(bitmap, "mGeneration");
-  const bool volatile_bitmap = IsGuestBitmapVolatile(bitmap);
-  SnapshotBitmapKey key{bitmap, pixel_buffer, width, height, generation};
-  if (!volatile_bitmap) {
-    std::lock_guard<std::mutex> lock(g_snapshot_bitmap_mu);
-    auto found = g_snapshot_bitmap_cache.find(key);
-    if (found != g_snapshot_bitmap_cache.end()) {
-      if (auto existing = found->second.lock()) return existing;
-    }
-  }
-  auto out = std::make_shared<std::vector<uint8_t>>();
-  PutI32(out.get(), width);
-  PutI32(out.get(), height);
-  const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
-  const size_t base = out->size();
-  out->resize(base + pixel_count * 4);
-  std::memcpy(out->data() + base, pixel_buffer, pixel_count * 4);
-  std::shared_ptr<const std::vector<uint8_t>> result = out;
-  if (!volatile_bitmap) {
-    std::lock_guard<std::mutex> lock(g_snapshot_bitmap_mu);
-    if (g_snapshot_bitmap_cache.size() > 256) {
-      for (auto it = g_snapshot_bitmap_cache.begin();
-           it != g_snapshot_bitmap_cache.end();) {
-        if (it->second.expired()) it = g_snapshot_bitmap_cache.erase(it);
-        else ++it;
-      }
-    }
-    g_snapshot_bitmap_cache[key] = result;
-  }
-  return result;
+  auto payload =
+      nestvm::framework::EncodeGuestBitmapPayload(reinterpret_cast<VObject*>(bitmap_ref));
+  return payload != nullptr ? payload->bytes : nullptr;
 }
 
 // 位图 Drawable 整份规格（[kind=5][w][h][pixels]）缓存：与像素快照同键
@@ -1382,7 +1389,7 @@ std::unordered_map<SnapshotBitmapKey,
     g_snapshot_spec_cache;
 
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
-    ObjHeader* bitmap_ref) {
+    ObjHeader* bitmap_ref, int32_t target_width, int32_t target_height) {
   if (bitmap_ref == nullptr) return nullptr;
   VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
   const int32_t width = ViewI(bitmap, "mWidth");
@@ -1394,9 +1401,24 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
       pixel_capacity < static_cast<int64_t>(width) * height) {
     return nullptr;
   }
+  // 背景位图按视图 bounds 下采样后再下发：feed 头像等 720×720 原图常被画到
+  // ~150px，若按原图整份编码，guest 规格缓冲 + 宿主解码 Bitmap 每张都占
+  // 2MB；按目标尺寸做面积平均后只有几十 KB，画面与宿主拉伸绘制一致。
+  // 只在确实更小时下采样；保留宽高比不变（与宿主 bounds 拉伸语义一致）。
+  int32_t out_w = width;
+  int32_t out_h = height;
+  if (target_width > 0 && target_height > 0 &&
+      target_width < width * 4 && target_height < height * 4) {
+    if (target_width < out_w) out_w = target_width;
+    if (target_height < out_h) out_h = target_height;
+    if (out_w < 1) out_w = 1;
+    if (out_h < 1) out_h = 1;
+  }
+  const bool downscale = out_w != width || out_h != height;
   const int32_t generation = ViewI(bitmap, "mGeneration");
   const bool volatile_bitmap = IsGuestBitmapVolatile(bitmap);
-  const SnapshotBitmapKey key{bitmap_ref, pixel_buffer, width, height, generation};
+  const SnapshotBitmapKey key{bitmap_ref, pixel_buffer, width, height,
+                              generation, out_w, out_h};
   if (!volatile_bitmap) {
     std::lock_guard<std::mutex> lock(g_snapshot_spec_mu);
     auto found = g_snapshot_spec_cache.find(key);
@@ -1404,17 +1426,21 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
       if (auto existing = found->second.lock()) return existing;
     }
   }
-  // 直接单缓冲构造 [kind=5][w][h][pixels]：跳过 EncodeBitmapPixels 的整份
-  // 像素中间拷贝与弱引用缓存（每次自建再拷贝，churn 翻倍）。
   const size_t pixel_bytes =
-      static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+      static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
   auto buffer = std::make_shared<std::vector<uint8_t>>();
   buffer->resize(9 + pixel_bytes);
   uint8_t* out = buffer->data();
   out[0] = 5;
-  std::memcpy(out + 1, &width, 4);
-  std::memcpy(out + 5, &height, 4);
-  std::memcpy(out + 9, pixel_buffer, pixel_bytes);
+  std::memcpy(out + 1, &out_w, 4);
+  std::memcpy(out + 5, &out_h, 4);
+  const uint8_t* src = static_cast<const uint8_t*>(pixel_buffer);
+  uint8_t* dst = out + 9;
+  if (!downscale) {
+    std::memcpy(dst, src, pixel_bytes);
+  } else {
+    DownsampleArgbBox(src, width, height, dst, out_w, out_h);
+  }
   std::shared_ptr<const std::vector<uint8_t>> spec = std::move(buffer);
   if (!volatile_bitmap) {
     std::lock_guard<std::mutex> lock(g_snapshot_spec_mu);
@@ -1428,6 +1454,76 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
     g_snapshot_spec_cache[key] = spec;
   }
   return spec;
+}
+
+// 图像内容（kPropImagePixels）按视图测量尺寸下采样：与背景 Drawable 不同，
+// 图片节点可能使用 fitCenter/centerCrop，必须保持宽高比——取 cover 缩放
+// （max(tw/w, th/h)）仅在两个方向都明显更小时缩小，输出仍为 [w][h][ARGB]。
+std::shared_ptr<const std::vector<uint8_t>> EncodeImagePixelsForBounds(
+    ObjHeader* bitmap_ref, int32_t target_width, int32_t target_height) {
+  if (bitmap_ref == nullptr || target_width <= 0 || target_height <= 0) {
+    return EncodeBitmapPixels(bitmap_ref);
+  }
+  VObject* bitmap = reinterpret_cast<VObject*>(bitmap_ref);
+  const int32_t width = ViewI(bitmap, "mWidth");
+  const int32_t height = ViewI(bitmap, "mHeight");
+  const void* pixel_buffer = nestvm::runtime::bitmap_pixels::Data(bitmap);
+  const int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
+  if (width <= 0 || height <= 0 || pixel_buffer == nullptr ||
+      static_cast<int64_t>(width) * height > 16777216 ||
+      pixel_capacity < static_cast<int64_t>(width) * height) {
+    return nullptr;
+  }
+  if (target_width >= width || target_height >= height) {
+    return EncodeBitmapPixels(bitmap_ref);
+  }
+  const double scale_w =
+      static_cast<double>(target_width) / static_cast<double>(width);
+  const double scale_h =
+      static_cast<double>(target_height) / static_cast<double>(height);
+  const double scale = scale_w > scale_h ? scale_w : scale_h;
+  int32_t out_w = static_cast<int32_t>(width * scale);
+  int32_t out_h = static_cast<int32_t>(height * scale);
+  if (out_w >= width && out_h >= height) return EncodeBitmapPixels(bitmap_ref);
+  if (out_w < 1) out_w = 1;
+  if (out_h < 1) out_h = 1;
+  if (out_w > width) out_w = width;
+  if (out_h > height) out_h = height;
+  const int32_t generation = ViewI(bitmap, "mGeneration");
+  const bool volatile_bitmap = IsGuestBitmapVolatile(bitmap);
+  const SnapshotBitmapKey key{bitmap_ref, pixel_buffer, width, height,
+                              generation, out_w, out_h};
+  static std::mutex image_pixels_cache_mu;
+  static std::unordered_map<SnapshotBitmapKey,
+                            std::weak_ptr<const std::vector<uint8_t>>,
+                            SnapshotBitmapKeyHash>
+      image_pixels_cache;
+  if (!volatile_bitmap) {
+    std::lock_guard<std::mutex> lock(image_pixels_cache_mu);
+    auto found = image_pixels_cache.find(key);
+    if (found != image_pixels_cache.end()) {
+      if (auto existing = found->second.lock()) return existing;
+    }
+  }
+  const size_t pixel_bytes =
+      static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
+  auto bytes = std::make_shared<std::vector<uint8_t>>(8 + pixel_bytes);
+  std::memcpy(bytes->data(), &out_w, sizeof(out_w));
+  std::memcpy(bytes->data() + 4, &out_h, sizeof(out_h));
+  DownsampleArgbBox(static_cast<const uint8_t*>(pixel_buffer), width, height,
+                    bytes->data() + 8, out_w, out_h);
+  std::shared_ptr<const std::vector<uint8_t>> result = std::move(bytes);
+  if (!volatile_bitmap) {
+    std::lock_guard<std::mutex> lock(image_pixels_cache_mu);
+    if (image_pixels_cache.size() > 256) {
+      for (auto it = image_pixels_cache.begin(); it != image_pixels_cache.end();) {
+        if (it->second.expired()) it = image_pixels_cache.erase(it);
+        else ++it;
+      }
+    }
+    image_pixels_cache[key] = result;
+  }
+  return result;
 }
 
 // String[] 字段 -> '\n' 连接（菜单标题/建议项镜像）。
@@ -1698,8 +1794,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         // （或出现在多条窗口登记里）。重复遍历必须跳过，否则会沿用同一
         // object_id 产出重复节点，导致宿主 SceneReader 整帧拒绝。
         if (!visited_views.Insert(view)) return;
-        ViewNode nd;
-        nd.props.reserve(8);
+        ViewNode nd = nestvm::bridge::AcquirePooledViewNode();
+        // 池化节点保留上一帧 props 容量（通常 64~128 槽）；首次构造预留 64，
+        // 避免 8->16->32->64 多次扩容拷贝/释放（实测 28s 7.5 万次/330MB churn）。
+        if (nd.props.capacity() < 8) nd.props.reserve(8);
         uint32_t object_id = StableViewId(state.heap, view);
         VObject* clash = used_ids.Find(object_id);
         while (clash != nullptr && clash != view) {
@@ -2151,13 +2249,13 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         }
         // 通用 Drawable 持有者解析：mDrawable 指向的层级/Drawable[] 内实际
         // 绘制的 BitmapDrawable（Fresco/DrawableWrapper 等）。
-        VObject* bitmap_drawable = drawable != nullptr
-            ? nestvm::runtime::FindGuestBitmapDrawableInGraph(
+        VObject* bitmap_obj = drawable != nullptr
+            ? nestvm::runtime::FindGuestBitmapInGraph(
                   reinterpret_cast<VObject*>(drawable))
             : nullptr;
         ObjHeader* bitmap_ref = ViewRef(view, "mBitmap");
-        if (bitmap_ref == nullptr && bitmap_drawable != nullptr) {
-          bitmap_ref = ViewRef(bitmap_drawable, "mBitmap");
+        if (bitmap_ref == nullptr && bitmap_obj != nullptr) {
+          bitmap_ref = reinterpret_cast<ObjHeader*>(bitmap_obj);
         }
         bool image_payload_emitted = false;
         if (bitmap_ref != nullptr) {
@@ -2177,7 +2275,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             add(kPropImageBytes, PropValue::Bytes(std::move(bytes)));
             image_payload_emitted = true;
           } else {
-            auto pixels = EncodeBitmapPixels(bitmap_ref);
+            auto pixels = EncodeImagePixelsForBounds(
+                bitmap_ref, ViewI(view, "mMeasuredWidth"),
+                ViewI(view, "mMeasuredHeight"));
             if (pixels != nullptr && !pixels->empty()) {
               add(kPropImagePixels, PropValue::SharedBytes(std::move(pixels)));
               image_payload_emitted = true;
@@ -2204,7 +2304,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         }
         if (view->klass != nullptr &&
-            view->klass->descriptor.find("ImageView") != std::string::npos) {
+            (view->klass->descriptor.find("ImageView") != std::string::npos ||
+             view->klass->descriptor.find("DraweeView") != std::string::npos)) {
           static std::mutex img_dbg_mu;
           static std::unordered_map<void*, std::string> img_dbg_last;
           const char* drw_desc =

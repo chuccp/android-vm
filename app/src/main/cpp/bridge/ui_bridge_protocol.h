@@ -250,9 +250,19 @@ class ViewSnapshotBuilder;
 // snapshot owns only value data: it never references mutable Guest Java state
 // or a raw VObject*. Construction goes through ViewSnapshotBuilder; public
 // API is read-only.
+// 复用已销毁快照的 ViewNode（保留 props/children/class_name 容量，清空内容）。
+// 每帧 60fps 重建全量快照时避免数百节点 × 每节点 4~8KB 的 vector 反复
+// new/delete；池为线程局部，只在同一构建线程（session UI 线程）内流转。
+ViewNode AcquirePooledViewNode();
+
 class ViewSnapshot {
  public:
   ViewSnapshot() = default;
+  ViewSnapshot(const ViewSnapshot&) = default;
+  ViewSnapshot& operator=(const ViewSnapshot&) = default;
+  ViewSnapshot(ViewSnapshot&&) noexcept = default;
+  ViewSnapshot& operator=(ViewSnapshot&&) noexcept;
+  ~ViewSnapshot();
 
   uint32_t process_id() const { return process_id_; }
   uint64_t snapshot_id() const { return snapshot_id_; }

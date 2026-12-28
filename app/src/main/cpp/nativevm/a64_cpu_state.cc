@@ -134,6 +134,8 @@ A64Cpu::~A64Cpu() {
   chain_cache_ = nullptr;
   std::free(native_block_cache_);
   native_block_cache_ = nullptr;
+  std::free(decoded_block_cache_);
+  decoded_block_cache_ = nullptr;
   std::free(jit_hotness_);
   jit_hotness_ = nullptr;
   A64CpuLiveCountStorage().fetch_sub(1, std::memory_order_relaxed);
@@ -165,25 +167,37 @@ void A64Cpu::PurgeNativeBlocks() {
 }
 
 bool A64Cpu::ReleaseNativeBlocksForSessionSuspend() {
-  if (native_blocks_.empty()) return false;
-  // 仅当本线程没有处于 JIT 块执行栈（active_jit_meta 非空）时才回收租约。
+  // 仅当本线程没有处于 JIT 块执行栈（active_jit_meta 非空）时才回收。
   // 普通 C++/解释器路径调用 GuestSessionMaybeSuspend 时 active_call_depth_ 虽然
-  // 可能非 0，但 JIT 块并不在宿主栈上；此时释放 native_blocks_ 安全，能避免
-  // 大量 native 线程的租约继续钉住全局 JIT 预算。
+  // 可能非 0，但 JIT 块并不在宿主栈上；此时释放安全，能避免大量 native 线程的
+  // 租约继续钉住全局 JIT 预算。
   if (context_.active_jit_meta != nullptr) return false;
-  PurgeNativeBlocks();
-  // 挂起后下次恢复通常需要一段时间重新编译进 JIT；此时归还每线程的
-  // 64KB 链缓存 + 24KB 块缓存物理页，恢复时按需重新分配。热度表保留，
-  // 让恢复后的热点累计不丢失。
-  if (chain_cache_ != nullptr) {
-    std::free(chain_cache_);
-    chain_cache_ = nullptr;
+  const bool had_blocks = !native_blocks_.empty();
+  if (had_blocks) {
+    PurgeNativeBlocks();
+    // 归还每线程链缓存 + 块缓存物理页，恢复时按需重新分配。热度表保留。
+    if (chain_cache_ != nullptr) {
+      std::free(chain_cache_);
+      chain_cache_ = nullptr;
+    }
+    if (native_block_cache_ != nullptr) {
+      std::free(native_block_cache_);
+      native_block_cache_ = nullptr;
+    }
+    // clear() 会保留 unordered_map 的桶数组/deque 的块：空闲线程仍各钉着
+    // 几 KB~几十 KB 原生堆（290 线程下实测数 MB）。挂起 2s 后彻底 swap 归还。
+    if (native_blocks_.bucket_count() > 16) {
+      std::unordered_map<uint64_t, NativeBlockLease>().swap(native_blocks_);
+      std::deque<std::pair<uint64_t, uint32_t>>().swap(native_block_order_);
+    }
   }
-  if (native_block_cache_ != nullptr) {
-    std::free(native_block_cache_);
-    native_block_cache_ = nullptr;
+  // 解释回退解码块缓存也随空闲归还：固定 64 槽约 9.7KB；已无堆节点/map churn，
+  // 恢复后首次未命中再 calloc，只是重新解码几十条指令。
+  if (decoded_block_cache_ != nullptr) {
+    std::free(decoded_block_cache_);
+    decoded_block_cache_ = nullptr;
   }
-  return true;
+  return had_blocks;
 }
 
 bool A64Cpu::SetStack(uintptr_t stack_base, size_t stack_size,

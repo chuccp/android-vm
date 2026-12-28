@@ -525,7 +525,7 @@ void Canvas::DrawPathCommandsShader(
     const float* commands, int32_t count, int32_t fill_type, int32_t style,
     float stroke_w, uint32_t argb, int32_t cap, int32_t join, bool antialias,
     const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
-    const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+    const std::shared_ptr<const nestvm::render::BitmapPayload>& bitmap,
     int32_t bitmap_width, int32_t bitmap_height) {
   if (commands == nullptr || count <= 0) return;
   if (sink_ != nullptr && !record_suppress_) {
@@ -654,7 +654,7 @@ uint32_t BlendArgbPorterDuff(uint32_t dst, uint32_t src, int32_t mode) {
 void Canvas::DrawBitmapBlock(const int32_t *src, int32_t sw, int32_t sh,
                              int32_t sl, int32_t st, int32_t sr, int32_t sb,
                              float dl, float dt, float dr, float db,
-                             const std::shared_ptr<const std::vector<uint32_t>>& shared_bits,
+                             const std::shared_ptr<const nestvm::render::BitmapPayload>& shared_bits,
                              int32_t blend_mode, int32_t paint_alpha,
                              uint32_t color_filter, int32_t filter_mode) {
   if (src == nullptr && shared_bits == nullptr)

@@ -49,6 +49,7 @@ public final class ImageAdapter implements HostWidgetAdapter {
         }
         String key = cacheKey(node);
         if (!key.equals(state.cacheKey)) {
+            Bitmap oldBitmap = state.bitmap;
             Bitmap bitmap = NodeImageSupport.load(environment,
                     view.getContext(), node);
             if (bitmap == null && (node.imageResourceId != 0
@@ -60,6 +61,10 @@ public final class ImageAdapter implements HostWidgetAdapter {
             }
             state.cacheKey = key;
             state.bitmap = bitmap;
+            if (oldBitmap != null && oldBitmap != bitmap
+                    && !oldBitmap.isRecycled()) {
+                oldBitmap.recycle();
+            }
         }
         view.setScaleType(scaleType(node.imageScaleType));
         int imageTint = node.imageTint != 0 ? node.imageTint : node.backgroundTint;
@@ -85,6 +90,13 @@ public final class ImageAdapter implements HostWidgetAdapter {
     public void release(ViewBinding binding) {
         if (binding.view instanceof ImageView) {
             ((ImageView) binding.view).setImageDrawable(null);
+        }
+        if (binding.adapterState instanceof State) {
+            State state = (State) binding.adapterState;
+            if (state.bitmap != null && !state.bitmap.isRecycled()) {
+                state.bitmap.recycle();
+            }
+            state.bitmap = null;
         }
         binding.adapterState = null;
     }

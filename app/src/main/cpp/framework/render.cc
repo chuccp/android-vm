@@ -654,7 +654,7 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
   void OnDrawBitmapShared(
       int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr, int32_t sb,
       float dl, float dt, float dr, float db,
-      const std::shared_ptr<const std::vector<uint32_t>>& pixels,
+      const std::shared_ptr<const nestvm::render::BitmapPayload>& pixels,
       int32_t paint_alpha, uint32_t color_filter, int32_t filter_mode,
       int32_t blend_mode) override {
     if (outer_ != nullptr) {
@@ -719,7 +719,7 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
       const float* commands, int32_t count, int32_t fill_type, int32_t style,
       float stroke, uint32_t argb, int32_t cap, int32_t join, bool antialias,
       const float shader_matrix[6], int32_t tile_mode_x, int32_t tile_mode_y,
-      const std::shared_ptr<const std::vector<uint32_t>>& bitmap,
+      const std::shared_ptr<const nestvm::render::BitmapPayload>& bitmap,
       int32_t bitmap_width, int32_t bitmap_height) override {
     if (outer_ != nullptr) {
       outer_->OnDrawPathShader(commands, count, fill_type, style, stroke, argb,
@@ -2470,7 +2470,8 @@ struct DrawCacheBitmapKeyHash {
   }
 };
 std::mutex g_draw_bitmap_cache_mu;
-std::unordered_map<DrawCacheBitmapKey, std::weak_ptr<std::vector<uint32_t>>,
+std::unordered_map<DrawCacheBitmapKey,
+                   std::weak_ptr<const nestvm::render::BitmapPayload>,
                    DrawCacheBitmapKeyHash> g_draw_bitmap_cache;
 std::unordered_set<const void*> g_draw_bitmap_volatile;
 }  // namespace
@@ -2497,32 +2498,61 @@ bool DrawCacheBitmapHasEncoded(VObject* bitmap) {
   VField* ef = FindInstanceField(bitmap->klass, "mEncodedBytes");
   return ef != nullptr && GetRefField(bitmap, ef->offset) != nullptr;
 }
-std::shared_ptr<const std::vector<uint32_t>> ShareGuestBitmapPixels(
+std::shared_ptr<const nestvm::render::BitmapPayload> EncodeGuestBitmapPayloadImpl(
+    VObject* bitmap, bool allow_cache) {
+  if (bitmap == nullptr || bitmap->klass == nullptr) return nullptr;
+  const int32_t width = ViewI(bitmap, "mWidth");
+  const int32_t height = ViewI(bitmap, "mHeight");
+  const void* pixel_buffer = runtime::bitmap_pixels::Data(bitmap);
+  const int64_t pixel_capacity = runtime::bitmap_pixels::Capacity(bitmap);
+  if (width <= 0 || height <= 0 || pixel_buffer == nullptr ||
+      static_cast<int64_t>(width) * height > 16777216 ||
+      pixel_capacity < static_cast<int64_t>(width) * height) {
+    return nullptr;
+  }
+  const bool volatile_bitmap = DrawCacheIsBitmapVolatile(bitmap);
+  const bool use_cache = allow_cache && !volatile_bitmap;
+  const DrawCacheBitmapKey key{bitmap, pixel_buffer, width, height,
+                               DrawCacheBitmapGeneration(bitmap)};
+  if (use_cache) {
+    std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
+    auto it = g_draw_bitmap_cache.find(key);
+    if (it != g_draw_bitmap_cache.end()) {
+      if (auto existing = it->second.lock()) return existing;
+    }
+  }
+  const size_t pixel_bytes =
+      static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+  auto bytes = std::make_shared<std::vector<uint8_t>>(8 + pixel_bytes);
+  std::memcpy(bytes->data(), &width, sizeof(width));
+  std::memcpy(bytes->data() + 4, &height, sizeof(height));
+  std::memcpy(bytes->data() + 8, pixel_buffer, pixel_bytes);
+  auto payload = std::make_shared<nestvm::render::BitmapPayload>();
+  payload->bytes = std::move(bytes);
+  payload->width = width;
+  payload->height = height;
+  if (use_cache) {
+    std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
+    if (g_draw_bitmap_cache.size() > 512) {
+      for (auto cur = g_draw_bitmap_cache.begin();
+           cur != g_draw_bitmap_cache.end();) {
+        if (cur->second.expired()) cur = g_draw_bitmap_cache.erase(cur);
+        else ++cur;
+      }
+    }
+    g_draw_bitmap_cache[key] = payload;
+  }
+  return payload;
+}
+
+std::shared_ptr<const nestvm::render::BitmapPayload> ShareGuestBitmapPixels(
     VObject* bitmap, const int32_t* buf, int32_t w, int32_t h) {
   if (bitmap == nullptr || buf == nullptr || w <= 0 || h <= 0) return nullptr;
   const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
   if (count == 0 || count > (16u << 20)) return nullptr;
-  if (DrawCacheIsBitmapVolatile(bitmap) || DrawCacheBitmapHasEncoded(bitmap)) {
-    auto copy = std::make_shared<std::vector<uint32_t>>(count);
-    std::memcpy(copy->data(), buf, count * sizeof(uint32_t));
-    return copy;
-  }
-  const DrawCacheBitmapKey key{bitmap, buf, w, h, DrawCacheBitmapGeneration(bitmap)};
-  std::lock_guard<std::mutex> lock(g_draw_bitmap_cache_mu);
-  auto it = g_draw_bitmap_cache.find(key);
-  if (it != g_draw_bitmap_cache.end()) {
-    if (auto existing = it->second.lock()) return existing;
-  }
-  if (g_draw_bitmap_cache.size() > 1024) {
-    for (auto cur = g_draw_bitmap_cache.begin(); cur != g_draw_bitmap_cache.end();) {
-      if (cur->second.expired()) cur = g_draw_bitmap_cache.erase(cur);
-      else ++cur;
-    }
-  }
-  auto shared = std::make_shared<std::vector<uint32_t>>(count);
-  std::memcpy(shared->data(), buf, count * sizeof(uint32_t));
-  g_draw_bitmap_cache[key] = shared;
-  return shared;
+  // 与 ViewSnapshot 的 imagePixels 共用同一份 [w][h][ARGB] 缓冲；
+  // 带 mEncodedBytes 的位图保持原有语义（不进共享缓存，按需现编码）。
+  return EncodeGuestBitmapPayloadImpl(bitmap, !DrawCacheBitmapHasEncoded(bitmap));
 }
 }  // namespace
 
@@ -3991,7 +4021,7 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
 // Canvas.drawPath + BitmapShader 语义，如 Fresco 圆角图片）。位图引用走
 // ShareGuestBitmapPixels 与 Canvas.drawBitmap 同一共享缓存，不复制像素。
 struct PaintBitmapShaderInfo {
-  std::shared_ptr<const std::vector<uint32_t>> pixels;
+  std::shared_ptr<const nestvm::render::BitmapPayload> pixels;
   int32_t width = 0;
   int32_t height = 0;
   float matrix[6] = {1, 0, 0, 1, 0, 0};
@@ -4425,7 +4455,7 @@ void AddIntrinsic(VClass* klass, const char* name, std::vector<std::string> para
   // 的 native_fn，不影响 guest dex 方法。
   for (auto& m : klass->direct_methods) {
     if (m.name == name && m.return_type == ret && m.param_types == params) {
-      if (m.code != nullptr) return;
+      if (m.Code() != nullptr) return;
       m.declaring = klass;
       m.access_flags = access;
       m.code = nullptr;
@@ -4435,7 +4465,7 @@ void AddIntrinsic(VClass* klass, const char* name, std::vector<std::string> para
   }
   for (auto& m : klass->virtual_methods) {
     if (m.name == name && m.return_type == ret && m.param_types == params) {
-      if (m.code != nullptr) return;
+      if (m.Code() != nullptr) return;
       m.declaring = klass;
       m.access_flags = access;
       m.code = nullptr;
@@ -4592,6 +4622,11 @@ void BindRenderNodeClass(VClass* k) {
 }
 
 }  // namespace
+
+std::shared_ptr<const nestvm::render::BitmapPayload> EncodeGuestBitmapPayload(
+    VObject* bitmap, bool allow_cache) {
+  return EncodeGuestBitmapPayloadImpl(bitmap, allow_cache);
+}
 
 bool IsGuestBitmapVolatile(runtime::VObject* bitmap) {
   if (bitmap == nullptr) return false;
@@ -5475,12 +5510,18 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       }
       // AOSP performTraversals：layout 后 dispatchOnGlobalLayout + dispatchOnPreDraw
       // （监听器可能同步产生新 View，需在 draw/present 前再走一轮 measure/layout）。
+      // 第一轮 measure/layout 已处理完构造期 requestLayout；清掉全局脏位后
+      // 再派发 globalLayout/preDraw，只有监听器确实又请求了布局才重跑整树
+      // traversal（首帧关键路径上省掉一次无谓的全树 measure/layout/draw）。
+      (void)nestvm::runtime::TakeGuestLayoutRequest(state);
       nestvm::runtime::DispatchViewTreeGlobalLayout(state, content);
       if (state.HasPendingException()) state.ClearException();
       nestvm::runtime::DispatchViewTreePreDraw(state, content);
       if (state.HasPendingException()) state.ClearException();
-      if (!PerformTraversals(state, content, width, height)) {
-        state.ClearException();
+      if (nestvm::runtime::TakeGuestLayoutRequest(state)) {
+        if (!PerformTraversals(state, content, width, height)) {
+          state.ClearException();
+        }
       }
     }
 #if defined(__ANDROID__)
@@ -5528,29 +5569,11 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       *reason = "first frame conditions incomplete";
       return false;
     }
-    // AOSP ViewRootImpl.handleWindowFocusChanged：首帧后窗口获得焦点，
-    // Activity/View 树收到 onWindowFocusChanged(true)，hasWindowFocus() 变真。
-    // app 常以此为数据加载闸门；回调异常不失败首帧。
-    nestvm::runtime::SetGuestWindowFocused(state, true);
-    Value focus_args[1] = {};
-    focus_args[0].i = 1;
-    Value focus_out{};
-    if (!CallVirtual(state, activity, "onWindowFocusChanged", {"Z"}, "V", focus_args, 1,
-                     &focus_out)) {
-      state.ClearException();
-    }
-    if (content != nullptr &&
-        !nestvm::runtime::DispatchWindowFocusChanged(state, content, true)) {
-      state.ClearException();
-    }
-    // 焦点回调里常注册 OnGlobalLayoutListener/创建内容：焦点派发后再走一轮
-    // global layout + traversal，新视图在后续 session tick 的 diff present 出画。
-    if (content != nullptr) {
-      nestvm::runtime::DispatchViewTreeGlobalLayout(state, content);
-      if (!PerformTraversals(state, content, width, height)) {
-        state.ClearException();
-      }
-    }
+    // AOSP ViewRootImpl.handleWindowFocusChanged 在首帧呈现之后才派发；
+    // 把焦点回调 + 其触发的再布局移出首帧可见关键路径，由宿主在帧入队后
+    // 调用 RunPostFirstFrameFocusDispatch 补跑（新视图随后由 session tick
+    // diff present 出画）。这样旧 Activity 画面（如开屏广告“跳过N”）不会
+    // 被新 Activity 的焦点回调/二次 traversal 拖住而迟迟不消失。
     return true;
   });
 
@@ -5559,6 +5582,45 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     return false;
   }
   return true;
+}
+
+void RunPostFirstFrameFocusDispatch(VMState& state, VObject* activity, VObject* content,
+                                    int32_t width, int32_t height) {
+  if (activity == nullptr) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  // AOSP ViewRootImpl.handleWindowFocusChanged：首帧后窗口获得焦点，
+  // Activity/View 树收到 onWindowFocusChanged(true)，hasWindowFocus() 变真。
+  // app 常以此为数据加载闸门；回调异常不影响已呈现的首帧。
+  nestvm::runtime::SetGuestWindowFocused(state, true);
+  Value focus_args[1] = {};
+  focus_args[0].i = 1;
+  Value focus_out{};
+  if (!CallVirtual(state, activity, "onWindowFocusChanged", {"Z"}, "V", focus_args, 1,
+                   &focus_out)) {
+    state.ClearException();
+  }
+  if (content != nullptr &&
+      !nestvm::runtime::DispatchWindowFocusChanged(state, content, true)) {
+    state.ClearException();
+  }
+  // 焦点回调里常注册 OnGlobalLayoutListener/创建内容：焦点派发后仅当确实
+  // 请求了布局才再走一轮 traversal，新视图在后续 session tick 的 diff present 出画。
+  if (content != nullptr) {
+    (void)nestvm::runtime::TakeGuestLayoutRequest(state);
+    nestvm::runtime::DispatchViewTreeGlobalLayout(state, content);
+    if (state.HasPendingException()) state.ClearException();
+    if (nestvm::runtime::TakeGuestLayoutRequest(state)) {
+      if (!PerformTraversals(state, content, width, height)) {
+        state.ClearException();
+      }
+    }
+  }
+#if defined(__ANDROID__)
+  const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0).count();
+  __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+                      "postframe.focus ok (%lld ms)", ms);
+#endif
 }
 
 }  // namespace nestvm::framework

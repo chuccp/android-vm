@@ -263,7 +263,11 @@ final class BridgedX509Certificate extends X509Certificate {
 
     @Override
     public List<String> getExtendedKeyUsage() throws CertificateParsingException {
-        return Collections.emptyList();
+        // 与 Android X509Certificate 语义一致：无 EKU 扩展时返回 null。
+        // 返回空 list 会被 Chromium X509Util 判定为"有 EKU 但无 serverAuth"
+        // 直接返回 CERT_VERIFY_FAILED（Cronet ERR_CERT_INVALID）。真实 EKU
+        // 已在宿主 TLS 握手校验，这里无需额外限制。
+        return null;
     }
 
     @Override

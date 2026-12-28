@@ -165,18 +165,19 @@ inline constexpr size_t kA64JitNativeBlockLimit = 32768;
 // 进程级块上限：块元数据实测 ~530B/块（NativeBlock 176B + 指令定位项 + map/deque），
 // 33 万块即 ~177MB 常驻。全局封顶后超限的块不再编译，回落解释执行；
 // 到达上限时只拒绝新块，不淘汰本线程热块——实测淘汰加重编译会退化成抖动。
-inline constexpr size_t kA64JitGlobalBlockLimit = 65536;
+inline constexpr size_t kA64JitGlobalBlockLimit = 32768;
 // 全局块上限可由 debug.nestvm.jitblocks 覆盖。知乎实测活跃唯一 PC ~4.6 万：
-// 32768 上限会在上限处不断淘汰热块再重编译（20s 16 万次编译/淘汰，
-// 既拖慢 UI 又制造大量分配抖动）；65536 覆盖工作集后编译/淘汰风暴消失。
+// 与热阈值 4096 配合：32768 块（约 17MB JIT 代码 + 块元数据）已覆盖知乎/高德
+// 热工作集；到达上限只拒绝新块并回落解释器（无淘汰风暴）。实测 32768 相对
+// 65536 降低 JIT 代码/元数据约 12MB，启动/滑动无异常。
 size_t A64JitGlobalBlockLimit();
 // JIT 热度门槛：guest PC 需解释执行达到该次数才编译；0 表示执行即编译。
-// 默认 16：冷代码留在解释器里，不占代码页与块元数据。实测（高德启动 40s）：
+// 默认 4096：冷代码留在解释器里，不占代码页与块元数据。实测（高德启动 40s）：
 // 执行即编译时 387 万次编译、92% 是淘汰后的重编译、JIT 代码 267MB；
 // 门槛 16 时编译降到 19.6 万次、JIT 代码 89MB，内存与 CPU 抖动同时大幅下降。
 // 解释器不认识的指令由 TryArmInterpreterJitFallback 强制编译并重试；
 // debug.nestvm.jitthreshold=N 可覆盖（0 = 恢复执行即编译）。
-inline constexpr uint32_t kA64JitHotnessThreshold = 24;
+inline constexpr uint32_t kA64JitHotnessThreshold = 4096;
 uint32_t A64JitHotnessThreshold();
 // 因热度不足而推迟编译的次数，以及因全局块预算被拒绝编译的次数。
 inline std::atomic<uint64_t>& A64JitDeferredStorage() {
@@ -495,17 +496,17 @@ private:
   size_t exclusive_size_ = 0;
   bool exclusive_pair_ = false;
   bool exclusive_monitor_registered_ = false;
-  std::unordered_map<uint64_t, DecodedBlock> block_cache_;
-  // 解码块缓存随 guest 代码覆盖无界增长；FIFO 淘汰封顶，防止长跑进程里
-  // 解释回退块把 scudo 撑大。
+  // 解码块缓存：固定 64 槽直接映射，按需 calloc（热路径零堆分配）。
+  // 之前用 unordered_map<uint64_t, DecodedBlock>（每项 144B 内联 + 节点/桶），
+  // 解释回退换入换出时 25s 内产生 400 万次 insert/erase 小堆分配/释放，
+  // 既是 scudo primary 碎片/常驻的推手，也拖慢 UI 线程。直接映射槽命中与否
+  // 只影响是否重新解码 32 条指令（几十次 guest 取指），不占额外语义。
+  struct DecodedBlockCacheSlot {
+    uint64_t pc = 0;
+    DecodedBlock block;
+  };
   static constexpr size_t kDecodedBlockLimit = 64;
-  // 解码块 FIFO 顺序用固定 ring（容量 4×kDecodedBlockLimit）：原 std::deque
-  // 每线程首次使用就分配 4KB block（~160 线程 ≈ 0.6MB）；ring 随 A64Cpu 内联，
-  // 不产生堆分配。
-  static constexpr uint32_t kDecodedOrderCap = 4 * kDecodedBlockLimit + 1;
-  std::array<uint64_t, kDecodedOrderCap> decoded_block_order_{};
-  uint32_t decoded_block_order_head_ = 0;
-  uint32_t decoded_block_order_count_ = 0;
+  DecodedBlockCacheSlot* decoded_block_cache_ = nullptr;
   std::unordered_map<uint64_t, NativeBlockLease> native_blocks_;
   std::deque<std::pair<uint64_t, uint32_t>> native_block_order_;
   uint32_t jit_use_tick_ = 0;

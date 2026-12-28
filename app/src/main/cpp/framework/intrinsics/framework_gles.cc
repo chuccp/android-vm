@@ -190,6 +190,17 @@ std::vector<EGLint> ReadEglAttributes(VArray *array, int32_t offset) {
   return attributes;
 }
 
+std::string FormatEglAttrs(const std::vector<EGLint> &attrs) {
+  std::string out;
+  char buf[32];
+  for (size_t i = 0; i + 1 < attrs.size() && i < 32; i += 2) {
+    std::snprintf(buf, sizeof(buf), "%s0x%x=0x%x", out.empty() ? "" : ",",
+                  attrs[i], attrs[i + 1]);
+    out += buf;
+  }
+  return out;
+}
+
 } // namespace
 
 Value EglGetDisplay(VMState &state, VObject *, const Value *args, size_t n,
@@ -234,6 +245,17 @@ Value EglChooseConfig(VMState &state, VObject *, const Value *args, size_t n,
   result.i = eglChooseConfig(reinterpret_cast<EGLDisplay>(EglNativeValue(
                                  static_cast<VObject *>(args[0].ref))),
                              attributes.data(), configs, kMaxConfigs, &count);
+  const EGLint choose_error = eglGetError();
+#if defined(__ANDROID__)
+  {
+    std::string attrs = FormatEglAttrs(attributes);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmEgl",
+                        "chooseConfig ok=%d count=%d err=0x%x attrs=[%s]",
+                        result.i, count, choose_error, attrs.c_str());
+  }
+#else
+  (void)choose_error;
+#endif
   VArray *output = static_cast<VArray *>(args[3].ref);
   int32_t output_offset = args[4].i;
   int32_t requested = args[5].i;
@@ -333,6 +355,12 @@ Value EglCreateWindowSurface(VMState &state, VObject *, const Value *args,
                     EglNativeValue(static_cast<VObject *>(args[1].ref))),
                 static_cast<EGLNativeWindowType>(native_window),
                 window_attributes);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmEgl",
+                      "createSurface guest=%u win=%p w=%d h=%d surface=%p err=0x%x",
+                      guest_surface_id, native_window, requested_width,
+                      requested_height, surface, eglGetError());
+#endif
   if (surface != EGL_NO_SURFACE) {
     state.guest.render.egl_window_surfaces[surface] = guest_surface;
     state.guest.render.egl_gpu_surfaces.insert(guest_surface);
@@ -371,6 +399,20 @@ Value EglCreateContext(VMState &state, VObject *, const Value *args, size_t n,
                              : reinterpret_cast<EGLConfig>(EglNativeValue(
                                    static_cast<VObject *>(args[1].ref))),
       share, attributes.data());
+  const EGLint context_error = eglGetError();
+#if defined(__ANDROID__)
+  {
+    std::string attrs = FormatEglAttrs(attributes);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmEgl",
+                        "createContext ctx=%p config=%p err=0x%x attrs=[%s]",
+                        context, static_cast<void *>(reinterpret_cast<EGLConfig>(
+                                     args[1].ref == nullptr ? 0 : EglNativeValue(
+                                         static_cast<VObject *>(args[1].ref)))),
+                        context_error, attrs.c_str());
+  }
+#else
+  (void)context_error;
+#endif
   return WrapEglNative(state, "Landroid/opengl/EGLContext;",
                        reinterpret_cast<uintptr_t>(context));
 }

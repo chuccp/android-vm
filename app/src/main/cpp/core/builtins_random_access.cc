@@ -6,6 +6,7 @@
 #include "core/interpreter.h"
 #include "core/lib_object_factory.h"
 #include "core/process_context.h"
+#include "memory/heap.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -342,6 +343,8 @@ Value FCNativeMap(VMState &state, VObject *self, const Value *args, size_t n,
     *ok = false;
     return r;
   }
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(mapped), static_cast<size_t>(map_len), writable);
   int64_t user_addr =
       static_cast<int64_t>(reinterpret_cast<uintptr_t>(mapped)) + delta;
 
@@ -371,6 +374,8 @@ Value ByteBufferAllocateDirect(VMState &state, VObject *self, const Value *args,
     *ok = false;
     return Value{};
   }
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(mem), len, true);
   Value r{};
   r.ref = NewDirectByteBufferObject(
       state, static_cast<int64_t>(reinterpret_cast<uintptr_t>(mem)), cap, ok);

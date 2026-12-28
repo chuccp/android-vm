@@ -22,6 +22,7 @@
 #include "core/exception.h"
 #include <dlfcn.h>
 #include "core/interpreter.h"
+#include "memory/heap.h"
 #include "core/lib_object_factory.h"
 #include "core/thread_runtime.h"
 #include "core/scope_state.h"
@@ -1030,8 +1031,11 @@ T* GetArrayElementsT(JNIEnvExt* e, VArray* arr, jboolean* isCopy) {
   (void)K;
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   size_t n = static_cast<size_t>(arr->length);
-  T* buf = static_cast<T*>(std::malloc(n * sizeof(T) + 1));  // +1：0 长度可判非空
+  const size_t alloc_size = n * sizeof(T) + 1;
+  T* buf = static_cast<T*>(std::malloc(alloc_size));  // +1：0 长度可判非空
   if (buf == nullptr) return nullptr;
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(buf), alloc_size);
   if (n != 0) std::memcpy(buf, arr->data(), n * sizeof(T));
   return buf;
 }
@@ -1042,7 +1046,10 @@ void ReleaseArrayElementsT(VArray* arr, T* elems, jint mode) {
   if (mode != JNI_ABORT && arr->length > 0 && elems != nullptr) {
     std::memcpy(arr->data(), elems, static_cast<size_t>(arr->length) * sizeof(T));
   }
-  if (mode != JNI_COMMIT) std::free(elems);
+  if (mode != JNI_COMMIT) {
+    nestvm::mem::UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(elems));
+    std::free(elems);
+  }
 }
 
 template <typename T, Narrow K>
@@ -2384,14 +2391,19 @@ const jchar* JniGetStringChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   if (s == nullptr) return nullptr;
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   size_t n = static_cast<size_t>(s->length);
-  jchar* buf = static_cast<jchar*>(std::malloc((n + 1) * sizeof(jchar)));
+  const size_t alloc_size = (n + 1) * sizeof(jchar);
+  jchar* buf = static_cast<jchar*>(std::malloc(alloc_size));
   if (buf == nullptr) return nullptr;
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(buf), alloc_size);
   std::memcpy(buf, s->chars(), n * sizeof(jchar));
   buf[n] = 0;
   return buf;
 }
 
 void JniReleaseStringChars(JNIEnv*, jstring, const jchar* chars) {
+  nestvm::mem::UnregisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(chars));
   std::free(const_cast<jchar*>(chars));
 }
 
@@ -2416,7 +2428,11 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
                         str, (void*)s, (void*)s->klass, s->length,
                         NativeCurrentGuestMethod().c_str());
     char* empty = static_cast<char*>(std::malloc(1));
-    if (empty != nullptr) empty[0] = '\0';
+    if (empty != nullptr) {
+      empty[0] = '\0';
+      nestvm::mem::RegisterHostAccessibleRange(
+          reinterpret_cast<uintptr_t>(empty), 1);
+    }
     if (isCopy != nullptr) *isCopy = JNI_TRUE;
     return empty;
   }
@@ -2425,6 +2441,8 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   const size_t utf8_size = Mutf8EncodedLength(s->chars(), len);
   char* buf = static_cast<char*>(std::malloc(utf8_size + 1));
   if (buf == nullptr) return nullptr;
+  nestvm::mem::RegisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(buf), utf8_size + 1);
   char* end = EncodeMutf8(s->chars(), len, buf);
   *end = '\0';
   if (SecTraceRingActiveForOps()) {
@@ -2443,6 +2461,8 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
 }
 
 void JniReleaseStringUTFChars(JNIEnv*, jstring, const char* chars) {
+  nestvm::mem::UnregisterHostAccessibleRange(
+      reinterpret_cast<uintptr_t>(chars));
   std::free(const_cast<char*>(chars));
 }
 

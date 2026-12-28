@@ -339,9 +339,13 @@ struct VMethod {
   VmString name;
   ParamTypes param_types;
   VmString return_type;            // descriptor
-  const dex::CodeItem* code = nullptr;  // nullptr = abstract/native
-  dex::DexFile* dex_file = nullptr;
-  // 两个 u32 紧邻放在指针区前，消除结构尾部 8B 对齐空洞：VMethod 72B。
+  // 懒解码：未执行过的方法把 dex code_off 以 (off|1) 暂存在 code 字段
+  // （code_off 至少 4 字节对齐，低 2 位为 0），首次 Code() 时才从 DexFile
+  // 解码并缓存 CodeItem，避免类链接时把全部未执行方法的 CodeItem 都装进
+  // 常驻 deque（知乎实测 CodeItem 常驻 ~4MB）。0 = abstract/native。
+  mutable const dex::CodeItem* code = nullptr;
+  // 两个 u32 紧邻放在指针区前；dex_file 改由 declaring->dex_file 派生，
+  // 结构从 72B 降到 64B（scudo 64B size-class，每方法再省 16B）。
   uint32_t access_flags = 0;
   uint32_t method_idx = 0;
   VMethodNativeData* native_data = nullptr;
@@ -390,13 +394,15 @@ struct VMethod {
     EnsureNativeData()->guest_native_generation = generation;
   }
 
-  bool HasCode() const { return code != nullptr; }
+  dex::DexFile* DexFile() const;
+  const dex::CodeItem* Code() const;
+  bool HasCode() const { return Code() != nullptr; }
   // 可执行实现面：dex code / intrinsic / JNI native 三者之一。
   // 接口方法解析（FindImplDeep）必须按此判定——内建 intrinsic（View.isEnabled
   // 等）code 为空，但确实是继承来的实现；只看 HasCode 会误选接口抽象声明，
   // 运行期抛 AbstractMethodError。
   bool HasImplementation() const {
-    return code != nullptr ||
+    return Code() != nullptr ||
            (native_data != nullptr &&
             (native_data->native_fn != nullptr ||
              native_data->jni_native_fn != nullptr ||
@@ -462,5 +468,27 @@ struct VClass : ObjHeader {
   static constexpr uint64_t kMagic = 0x56434c4153534d41ull;  // "VCLASSMA"
   uint64_t vclass_magic = kMagic;
 };
+
+// VClass 定义之后才能解引用 declaring->dex_file；方法所属 dex 始终就是其声明类
+// 定义所在的 dex（Proxy/合成方法声明类 dex_file=nullptr，语义一致）。
+inline dex::DexFile* VMethod::DexFile() const {
+  return declaring != nullptr ? declaring->dex_file : nullptr;
+}
+
+inline const dex::CodeItem* VMethod::Code() const {
+  const uintptr_t raw = __atomic_load_n(
+      reinterpret_cast<const uintptr_t*>(&code), __ATOMIC_ACQUIRE);
+  if ((raw & 1u) == 0) return reinterpret_cast<const dex::CodeItem*>(raw);
+  const uint32_t code_off = static_cast<uint32_t>(raw & ~uintptr_t{1});
+  dex::DexFile* dex = DexFile();
+  if (dex == nullptr) return nullptr;
+  const dex::CodeItem* item = dex->GetCodeItem(code_off, nullptr);
+  __atomic_store_n(reinterpret_cast<uintptr_t*>(&code),
+                   reinterpret_cast<uintptr_t>(item), __ATOMIC_RELEASE);
+  return item;
+}
+
+static_assert(sizeof(VMethod) == 64, "VMethod compact 64B layout");
+
 
 }  // namespace nestvm::runtime

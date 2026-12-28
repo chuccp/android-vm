@@ -192,8 +192,8 @@ void ProbeThrow(VMState& state, std::string_view desc, std::string_view msg) {
   }
   __android_log_print(ANDROID_LOG_INFO, "NestVmThrow", "%s: %.*s", desc.data(),
                       static_cast<int>(msg.size()), msg.data());
-  if (top != nullptr && top_m != nullptr && top_m->code != nullptr &&
-      top->dex_pc < top_m->code->insns_size) {
+  if (top != nullptr && top_m != nullptr && top_m->Code() != nullptr &&
+      top->dex_pc < top_m->Code()->insns_size) {
     uint8_t op = static_cast<uint8_t>(top->insns[top->dex_pc] & 0xFF);
     __android_log_print(ANDROID_LOG_INFO, "NestVmThrow", "  top %s.%s pc=%u op=0x%02x",
                         top_m->declaring != nullptr ? top_m->declaring->descriptor.c_str() : "?",
@@ -416,15 +416,15 @@ void ThrowSecurityException(VMState& state, std::string_view msg) {
 bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_t* handler_pc) {
   ObjHeader* exception = state.pending_exception;
   const VMethod* method = frame.method;
-  const dex::CodeItem* code = (method != nullptr) ? method->code : nullptr;
+  const dex::CodeItem* code = (method != nullptr) ? method->Code() : nullptr;
   if (code == nullptr || exception == nullptr || code->tries_size == 0) return false;
 
   // try_item 数组位置（对照 GetTryItems = RoundUp(insns_end, 4)）：
   // dex_file 非空时优先用 tries_off（dex_file.cc：文件绝对偏移）；
   // 无 dex 的合成 CodeItem 回退 canonical 布局（insns 末尾 4 对齐）。
   const uint8_t* try_base = nullptr;
-  if (method->dex_file != nullptr && code->tries_off != 0) {
-    try_base = method->dex_file->data() + code->tries_off;
+  if (method->DexFile() != nullptr && code->tries_off != 0) {
+    try_base = method->DexFile()->data() + code->tries_off;
   } else {
     try_base = Align4(reinterpret_cast<const uint8_t*>(code->insns) +
                       static_cast<size_t>(code->insns_size) * 2u);
@@ -470,8 +470,8 @@ bool FindCatchBlock(VMState& state, const Frame& frame, uint32_t dex_pc, uint32_
     uint32_t addr = 0;
     if (!dex::ReadUleb128(&p, end, &type_idx) || !dex::ReadUleb128(&p, end, &addr)) return false;
     VClass* catch_klass = nullptr;
-    if (method->dex_file != nullptr && state.linker != nullptr) {
-      catch_klass = state.linker->ResolveType(method->dex_file, type_idx);
+    if (method->DexFile() != nullptr && state.linker != nullptr) {
+      catch_klass = state.linker->ResolveType(method->DexFile(), type_idx);
     }
     if (catch_klass == nullptr) {
       // 对照 FindCatchBlock：未解析的异常类跳过（解析期异常忽略、原异常保留）

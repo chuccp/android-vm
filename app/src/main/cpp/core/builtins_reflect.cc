@@ -946,10 +946,10 @@ bool ReadClassSignatureText(VClass *k, std::string *out) {
 
 // 方法/构造器泛型签名文本（成员级 Ldalvik/annotation/Signature; 注解）。
 bool ReadMethodSignatureText(VMethod *m, std::string *out) {
-  if (m == nullptr || m->declaring == nullptr || m->dex_file == nullptr)
+  if (m == nullptr || m->declaring == nullptr || m->DexFile() == nullptr)
     return false;
   std::vector<DexAnnoItem> annos;
-  if (!LoadMemberAnnotations(m->dex_file, m->declaring->class_def_idx, 'M',
+  if (!LoadMemberAnnotations(m->DexFile(), m->declaring->class_def_idx, 'M',
                              m->method_idx, &annos)) {
     return false;
   }
@@ -963,7 +963,7 @@ bool ReadMethodSignatureText(VMethod *m, std::string *out) {
       for (const auto &part : e.second.arr) {
         if (part.k != DexAnnoVal::K::kString)
           return false;
-        sig += m->dex_file->GetString(part.idx);
+        sig += m->DexFile()->GetString(part.idx);
       }
       if (!sig.empty()) {
         *out = std::move(sig);
@@ -3488,11 +3488,11 @@ bool MemberMirrorLocate(VObject *mirror, char *kind, uint32_t *idx,
   if (d == "Ljava/lang/reflect/Method;" ||
       d == "Ljava/lang/reflect/Constructor;") {
     VMethod *m = MirrorMethod(mirror);
-    if (m == nullptr || m->declaring == nullptr || m->dex_file == nullptr)
+    if (m == nullptr || m->declaring == nullptr || m->DexFile() == nullptr)
       return false;
     *kind = 'M';
     *idx = m->method_idx;
-    *dex = m->dex_file;
+    *dex = m->DexFile();
     *class_def_idx = m->declaring->class_def_idx;
     return true;
   }

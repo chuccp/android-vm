@@ -482,10 +482,19 @@ public final class InputRouter {
                     if (target != null) {
                         boolean vertical = Math.abs(dy) > Math.abs(dx);
                         if (!scrollGestureConsumed) {
+                            // 原始触摸已下发给 guest 时不要抢滚动：宿主一侧的
+                            // cancel + dragScrollBy 只做视口偏移，既不会驱动
+                            // guest 的 NestedScrollView/RecyclerView 嵌套滚动，也
+                            // 无法触发下拉刷新、上拉加载更多、边缘 overscroll 与
+                            // 原生 fling。把这些手势完整交给 guest 处理。
+                            final boolean guestOwnedTouch =
+                                    rawGuestGesture && !rawTouchCancelled;
                             boolean armVertical = vertical && Math.abs(dy) > slop
-                                    && target.scrollRange[1] > 0;
+                                    && target.scrollRange[1] > 0
+                                    && !guestOwnedTouch;
                             boolean armHorizontal = !vertical && Math.abs(dx) > slop
-                                    && target.scrollRange[0] > 0;
+                                    && target.scrollRange[0] > 0
+                                    && !guestOwnedTouch;
                             if (armVertical || armHorizontal) {
                                 // Arm on the slop-crossing frame: raw touch is
                                 // cancelled and host-owned scroll starts from

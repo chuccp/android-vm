@@ -80,7 +80,6 @@ VMethod::VMethod(const VMethod& other)
       param_types(other.param_types),
       return_type(other.return_type),
       code(other.code),
-      dex_file(other.dex_file),
       access_flags(other.access_flags),
       method_idx(other.method_idx),
       native_data(other.native_data ? new VMethodNativeData(*other.native_data) : nullptr) {}
@@ -91,7 +90,6 @@ VMethod::VMethod(VMethod&& other) noexcept
       param_types(std::move(other.param_types)),
       return_type(other.return_type),
       code(other.code),
-      dex_file(other.dex_file),
       access_flags(other.access_flags),
       method_idx(other.method_idx),
       native_data(other.native_data) {
@@ -110,7 +108,6 @@ VMethod& VMethod::operator=(const VMethod& other) {
   return_type = other.return_type;
   access_flags = other.access_flags;
   code = other.code;
-  dex_file = other.dex_file;
   method_idx = other.method_idx;
   return *this;
 }
@@ -126,7 +123,6 @@ VMethod& VMethod::operator=(VMethod&& other) noexcept {
   return_type = other.return_type;
   access_flags = other.access_flags;
   code = other.code;
-  dex_file = other.dex_file;
   method_idx = other.method_idx;
   return *this;
 }

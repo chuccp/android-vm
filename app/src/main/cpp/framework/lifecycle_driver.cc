@@ -480,11 +480,13 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     }
   }
   if (activity_ != nullptr) {
+    // AOSP：旧 Activity 先 onPause；onStop（/被 finish 时的 onDestroy）延后到
+    // 新 Activity 首帧已经可见之后再跑，避免旧页面释放工作拖住新页面出画。
     CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
-    CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
     activity_stack_.push_back(activity_);
+    QueueDeferredStop(activity_);
   }
-  mark("old.pause.stop");
+  mark("old.pause");
 
   VObject* next_activity = nullptr;
   if (!Instantiate(class_name, &next_activity)) return false;
@@ -1352,6 +1354,70 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
   return ActivityContentView(state_, activity_) != nullptr || has_dialog_window();
 }
 
+LifecycleDriver::DeferredRetire* LifecycleDriver::FindDeferredRetire(VObject* activity) {
+  if (activity == nullptr) return nullptr;
+  for (auto& entry : pending_retire_) {
+    if (entry.activity == activity) return &entry;
+  }
+  return nullptr;
+}
+
+void LifecycleDriver::QueueDeferredStop(VObject* activity) {
+  if (activity == nullptr) return;
+  if (FindDeferredRetire(activity) != nullptr) return;
+  if (state_.heap != nullptr) state_.heap->Pin(activity);
+  DeferredRetire entry;
+  entry.activity = activity;
+  entry.stopped = false;
+  entry.destroy = false;
+  pending_retire_.push_back(entry);
+}
+
+LifecycleDriver::DeferredRetire LifecycleDriver::TakeDeferredRetire(VObject* activity) {
+  DeferredRetire empty;
+  if (activity == nullptr) return empty;
+  for (auto it = pending_retire_.begin(); it != pending_retire_.end(); ++it) {
+    if (it->activity == activity) {
+      DeferredRetire entry = *it;
+      pending_retire_.erase(it);
+      return entry;
+    }
+  }
+  return empty;
+}
+
+void LifecycleDriver::RunDeferredActivityRetire() {
+  if (pending_retire_.empty()) return;
+  // move 出来再执行：生命周期回调里可能再次 startActivity/finish，从而向
+  // pending_retire_ 追加新条目，不能边迭代边被重入破坏。
+  std::vector<DeferredRetire> batch;
+  batch.swap(pending_retire_);
+  for (auto& entry : batch) {
+    if (entry.activity == nullptr) continue;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!entry.stopped) {
+      CallVirtualOn(entry.activity, "performStop", {}, "V", nullptr, 0, nullptr);
+      if (state_.HasPendingException()) state_.ClearException();
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    if (entry.destroy) {
+      nestvm::runtime::NoteActivityFinished(entry.activity);
+      CallVirtualOn(entry.activity, "performDestroy", {}, "V", nullptr, 0, nullptr);
+      if (state_.HasPendingException()) state_.ClearException();
+    }
+#if defined(__ANDROID__)
+    const long long stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  t1 - t0).count();
+    const long long destroy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - t1).count();
+    __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+                        "retire step %s stop=%lld ms destroy=%lld ms",
+                        entry.destroy ? "stop.destroy" : "stop", stop_ms, destroy_ms);
+#endif
+    if (state_.heap != nullptr) state_.heap->Unpin(entry.activity);
+  }
+}
+
 bool LifecycleDriver::ResumePendingActivities() {
   LifecycleDispatchScope lifecycle_scope;
   bool launched = false;
@@ -1412,6 +1478,9 @@ bool LifecycleDriver::ResumePendingActivities() {
     nestvm::runtime::VObject* finishing = nestvm::runtime::TakePendingActivityFinish();
     if (finishing == nullptr) break;
     if (finishing == activity_) {
+      // 若该 Activity 还挂着延迟 onStop（刚启动不久就被 finish），这里同步
+      // 结算后再走正常销毁，避免 onStop 丢失或重复。
+      DeferredRetire pending_self = TakeDeferredRetire(finishing);
       int child_request_code = -1;
       int child_result_code = 0;
       ObjHeader* child_result_data = nullptr;
@@ -1435,9 +1504,14 @@ bool LifecycleDriver::ResumePendingActivities() {
                           activity_stack_.size(), child_request_code, child_result_code);
 #endif
       CallVirtualOn(activity_, "performPause", {}, "V", nullptr, 0, nullptr);
-      CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
+      if (!pending_self.stopped) {
+        CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
+      }
       nestvm::runtime::NoteActivityFinished(activity_);
       CallVirtualOn(activity_, "performDestroy", {}, "V", nullptr, 0, nullptr);
+      if (pending_self.activity != nullptr && state_.heap != nullptr) {
+        state_.heap->Unpin(pending_self.activity);
+      }
       activity_ = nullptr;
       if (!activity_stack_.empty()) {
         activity_ = activity_stack_.back();
@@ -1448,6 +1522,17 @@ bool LifecycleDriver::ResumePendingActivities() {
                                 ? activity_->klass->descriptor.c_str() : "?",
                             activity_stack_.size());
 #endif
+        // 恢复栈内前一页前，先把它的延迟 onStop 结算掉（否则从 paused
+        // 未 stop 状态直接 onRestart/onStart 不符合 AOSP 生命周期顺序）。
+        {
+          DeferredRetire pending_restore = TakeDeferredRetire(activity_);
+          if (pending_restore.activity != nullptr) {
+            if (!pending_restore.stopped) {
+              CallVirtualOn(activity_, "performStop", {}, "V", nullptr, 0, nullptr);
+            }
+            if (state_.heap != nullptr) state_.heap->Unpin(activity_);
+          }
+        }
         nestvm::runtime::SetForegroundActivity(activity_, false);
         SyncTopActivityForActivityManager(state_, base_context_, activity_);
         if (!CallVirtualOn(activity_, "performRestart", {}, "V", nullptr, 0, nullptr)) {
@@ -1467,12 +1552,21 @@ bool LifecycleDriver::ResumePendingActivities() {
       }
       transitioned = true;
     } else {
-      // 非栈顶 finish：从栈里移除并销毁。
+      // 非栈顶 finish：从栈里移除。若该页面的 onStop 还没派发（刚被新
+      // Activity 压栈，处于延迟收尾表），则把 onStop/onDestroy 一并延后到
+      // 新页面首帧入队后结算，不阻塞首帧出画；否则维持原来的立即销毁。
       for (auto it = activity_stack_.begin(); it != activity_stack_.end(); ++it) {
         if (*it == finishing) {
-          nestvm::runtime::NoteActivityFinished(finishing);
-          CallVirtualOn(finishing, "performDestroy", {}, "V", nullptr, 0, nullptr);
+          DeferredRetire pending = TakeDeferredRetire(finishing);
           activity_stack_.erase(it);
+          if (pending.activity != nullptr) {
+            pending.destroy = true;
+            if (state_.heap != nullptr) state_.heap->Pin(finishing);
+            pending_retire_.push_back(pending);
+          } else {
+            nestvm::runtime::NoteActivityFinished(finishing);
+            CallVirtualOn(finishing, "performDestroy", {}, "V", nullptr, 0, nullptr);
+          }
           // New top activity may have been launched synchronously during the old
           // activity's lifecycle; even though the finished activity was not on
           // top, the foreground Activity binding changed and needs a fresh

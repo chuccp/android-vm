@@ -14,6 +14,7 @@ import com.nestvm.host.scene.model.SceneSemantics;
 public final class ActionAdapter implements HostWidgetAdapter {
     private static final class State {
         String imageKey;
+        Bitmap bitmap;
     }
 
     private final SceneAdapterEnvironment environment;
@@ -54,14 +55,20 @@ public final class ActionAdapter implements HostWidgetAdapter {
                 binding.adapterState = state;
             }
             if (!key.equals(state.imageKey)) {
+                Bitmap oldBitmap = state.bitmap;
                 Bitmap bitmap = NodeImageSupport.load(environment,
                         button.getContext(), node);
                 button.setImageBitmap(bitmap);
+                state.bitmap = bitmap;
                 if (bitmap == null && (node.imageResourceId != 0
                         || node.guestImageResource != 0)) {
                     node.adapterError = "image decode failed";
                 }
                 state.imageKey = key;
+                if (oldBitmap != null && oldBitmap != bitmap
+                        && !oldBitmap.isRecycled()) {
+                    oldBitmap.recycle();
+                }
             }
         }
         HostViewSupport.applyBackground(binding.view, node, environment);
@@ -80,6 +87,16 @@ public final class ActionAdapter implements HostWidgetAdapter {
 
     @Override
     public void release(ViewBinding binding) {
+        if (binding.view instanceof ImageButton) {
+            ((ImageButton) binding.view).setImageDrawable(null);
+        }
+        if (binding.adapterState instanceof State) {
+            State state = (State) binding.adapterState;
+            if (state.bitmap != null && !state.bitmap.isRecycled()) {
+                state.bitmap.recycle();
+            }
+            state.bitmap = null;
+        }
         binding.adapterState = null;
     }
 
