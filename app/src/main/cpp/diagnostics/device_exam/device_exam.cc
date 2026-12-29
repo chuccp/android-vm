@@ -2,6 +2,7 @@
 #include "core/thread_runtime.h"
 #include "diagnostics/device_exam/device_exam_api.h"
 #include "core/session_hooks.h"
+#include "core/java_jit.h"
 #include "framework/intrinsics/framework_service_resolver.h"
 
 #include <dlfcn.h>
@@ -105,22 +106,19 @@ namespace nestvm = ::nestvm;
 namespace {
 void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
   if (ctx == nullptr) return;
-  if (ctx->blocked_at_safepoint.load(std::memory_order_relaxed)) return;
-  // TEMP ALL-THREAD SAMPLE (diagnostic)
-  if (ctx->interpreter_depth.load(std::memory_order_relaxed) <= 0) return;
-  const bool blocked = false;
+  const bool blocked = ctx->blocked_at_safepoint.load(std::memory_order_relaxed);
+  const int idepth = ctx->interpreter_depth.load(std::memory_order_relaxed);
   uint32_t raw_depth = ctx->sample_depth.load(std::memory_order_acquire);
-  if (raw_depth < 1) return;
+  if (raw_depth < 8) return;
+  int* printed = static_cast<int*>(arg);
+  if (*printed >= 12) return;
   uint32_t sd = raw_depth;
   if (sd > nestvm::runtime::ExecutionContext::kSampleStackMax) {
     sd = nestvm::runtime::ExecutionContext::kSampleStackMax;
   }
-  if (sd == 0) return;
-  int* printed = static_cast<int*>(arg);
-  if (*printed >= 4000) return;
   ++*printed;
   std::string line;
-  const int kShow = 22;
+  const int kShow = 60;
   for (int i = 0; i < kShow && i < static_cast<int>(sd); ++i) {
     const nestvm::runtime::VMethod* m =
         ctx->sample_methods[sd - 1 - i].load(std::memory_order_relaxed);
@@ -131,12 +129,11 @@ void GuestStackSampleOne(nestvm::runtime::ExecutionContext* ctx, void* arg) {
     line += m->name;
   }
   __android_log_print(ANDROID_LOG_INFO, "NestVmGuestStack",
-                      "host_tid=%d ctx=%p depth=%u%s %s",
+                      "host_tid=%d ctx=%p depth=%u idepth=%d%s %s",
                       ctx->host_tid.load(std::memory_order_relaxed),
-                      static_cast<void*>(ctx), raw_depth, blocked ? " BLOCKED" : "",
-                      line.c_str());
+                      static_cast<void*>(ctx), raw_depth, idepth,
+                      blocked ? " BLOCKED" : "", line.c_str());
 }
-
 struct AllocProfSlot { uint64_t bytes = 0; uint64_t count = 0; };
 thread_local std::unordered_map<nestvm::runtime::VMethod*, AllocProfSlot> g_alloc_prof;
 thread_local size_t g_alloc_prof_bytes = 0;
@@ -4887,6 +4884,7 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   generic_motion_events.size(), webview_events.size());
             }
           }
+          nestvm::runtime::JavaJitMaybeDumpStats();
           if (focus_object != 0) {
             std::string focus_status = nestvm::bridge::InjectGuestObjectFocus(
                 &s, focus_object, focus_value != 0);

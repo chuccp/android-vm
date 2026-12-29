@@ -4,6 +4,10 @@
 #include <deque>
 #include <mutex>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 namespace nestvm::runtime {
 namespace {
 
@@ -20,12 +24,25 @@ SensorBridgeState& State() {
   return state;
 }
 
+bool HostSensorsDisabled() {
+#if defined(__ANDROID__)
+  static const bool disabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.nosensor", value) > 0 &&
+           value[0] == '1';
+  }();
+  return disabled;
+#else
+  return false;
+#endif
+}
+
 }  // namespace
 
 void SetHostSensorList(const std::string& encoded) {
   SensorBridgeState& s = State();
   std::lock_guard<std::mutex> lock(s.mu);
-  s.list_encoded = encoded;
+  s.list_encoded = HostSensorsDisabled() ? std::string() : encoded;
 }
 
 std::string GetHostSensorList() {
@@ -35,6 +52,7 @@ std::string GetHostSensorList() {
 }
 
 void PushHostSensorEvent(int32_t type, const float* values, int32_t count, int64_t timestamp) {
+  if (HostSensorsDisabled()) return;
   HostSensorEvent ev;
   ev.type = type;
   ev.timestamp = timestamp;
@@ -52,7 +70,7 @@ void PushHostSensorEvent(int32_t type, const float* values, int32_t count, int64
 }
 
 bool PollHostSensorEvent(HostSensorEvent* out) {
-  if (out == nullptr) return false;
+  if (HostSensorsDisabled() || out == nullptr) return false;
   SensorBridgeState& s = State();
   std::lock_guard<std::mutex> lock(s.mu);
   if (s.events.empty()) return false;

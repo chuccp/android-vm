@@ -427,10 +427,12 @@ void TouchSharedNativeBlocks(const std::vector<NativeBlock*>& blocks) {
   if (blocks.empty()) return;
   SharedJitState& state = SharedState();
   std::lock_guard<std::mutex> lock(state.mu);
+  // 块在本地租约存活期间不会被释放；全局表摘除时必先置 retired 并同步
+  // 摘离 LRU。这里在锁内只检查 retired 即可安全 touch，无需对每个块做
+  // 一次随机访存的 unordered_map 查找（256 块 × 多线程高频调用时全局锁
+  // 临界区过长，实测导致 2 个热线程 90% CPU 耗在 LruTouch/LruUnlink 锁竞争）。
   for (NativeBlock* block : blocks) {
     if (block == nullptr || block->retired != 0) continue;
-    auto it = state.blocks.find(MakeKey(block));
-    if (it == state.blocks.end() || it->second != block) continue;
     LruTouchLocked(state, block);
   }
 }
@@ -439,34 +441,34 @@ static void ReleaseSharedNativeBlocksImpl(NativeBlock* const* blocks,
                                           size_t count) {
   if (blocks == nullptr || count == 0) return;
   SharedJitState& state = SharedState();
+  // 绝大多数租约释放只是把 ref_count 减一（全局表自身持有的强引用仍在），
+  // 完全不需要拿全局互斥锁。本地租约表裁剪一次释放两千个块时，旧实现会
+  // 持锁遍历全部 2000 项，把其他线程卡在 Lookup/Evict/Touch 上（实测几十
+  // 个线程排队等 state.mu，UI 帧间隔飙升到 39s）。这里先无锁递减，仅把
+  // 真正归零（prev==1）的块收集起来，再短时间持锁清理。
   std::vector<NativeBlock*> dead;
-  {
+  std::vector<NativeBlock*> last_refs;
+  for (size_t i = 0; i < count; ++i) {
+    NativeBlock* block = blocks[i];
+    if (block == nullptr) continue;
+    const uint32_t prev =
+        block->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) last_refs.push_back(block);
+  }
+  if (!last_refs.empty()) {
     std::lock_guard<std::mutex> lock(state.mu);
-    for (size_t i = 0; i < count; ++i) {
-      NativeBlock* block = blocks[i];
-      if (block == nullptr) continue;
-      // 线程租约释放只递减引用；只要块仍在全局表中，表自身的强引用让它继续
-      // 作为缓存留在 LRU 中，供后续线程/新线程直接命中，不再退出即重编译。
-      const uint32_t prev =
-          block->ref_count.fetch_sub(1, std::memory_order_acq_rel);
-      if (prev == 1) {
-        // 已 retired 的块最后一个租约释放；或异常情况下脱离了表。
-        if (!block->retired) {
-          auto it = state.blocks.find(MakeKey(block));
-          if (it != state.blocks.end() && it->second == block) {
-            state.blocks.erase(it);
-            A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
-          }
-          LruUnlinkLocked(state, block);
-          block->retired = 1;
+    for (NativeBlock* block : last_refs) {
+      // 已 retired 的块最后一个租约释放；或异常情况下脱离了表。
+      if (!block->retired) {
+        auto it = state.blocks.find(MakeKey(block));
+        if (it != state.blocks.end() && it->second == block) {
+          state.blocks.erase(it);
+          A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
         }
-        dead.push_back(block);
+        LruUnlinkLocked(state, block);
+        block->retired = 1;
       }
-      // 注意：这里不再在每次释放租约时把块提到 MRU。本地租约表裁剪会批量
-      // 释放大量冷块；逐个提 MRU 会把冷块顶到队首、反而把真正热的块挤到
-      // LRU 尾部淘汰（实测 61% 重编译）。LRU 只由真实命中（Lookup）和
-      // 链缓存 TouchSharedNativeBlocks 更新。批量释放还把这 N 次全局锁
-      // 合并为一次，消除多线程裁剪时在共享表锁上的 convoy。
+      dead.push_back(block);
     }
   }
   for (NativeBlock* block : dead) {
@@ -517,7 +519,7 @@ size_t EvictSharedJitCache(uintptr_t address_space_key, size_t min_blocks,
     // 最近一段 LRU；找不到足够无租约块就交给下面的“摘表 retired”快路径。
     const size_t scan_limit =
         min_blocks > 0 ? std::min<size_t>(initial_blocks, 1024)
-                       : std::min<size_t>(initial_blocks, 16384);
+                       : std::min<size_t>(initial_blocks, 2048);
     size_t scanned = 0;
     NativeBlock* cur = state.lru_tail;
     while (cur != nullptr && scanned < scan_limit &&
@@ -537,8 +539,12 @@ size_t EvictSharedJitCache(uintptr_t address_space_key, size_t min_blocks,
       evict_node(cur);
       cur = newer;
     }
-    // 第二淘汰轮：全局块名额已满但没有足够的无租约块时，按 LRU 摘表并
-    // 标记 retired，让块名额先释放；代码由最后一个租约释放时真正回收。
+    // 第二淘汰轮：无租约冷块不够时，按 LRU 尾部把租约块摘表并标记 retired，
+    // 块名额立即释放；代码由最后一个租约释放时真正回收。否则每个线程本地
+    // 租约表都可能长期持有冷块（~200 线程 × 数千租约），全局表满后所有块
+    // ref_count>1，永远找不到“无租约块”，新编译全部被拒绝、进程永久退回
+    // 解释器（实测地图初始化卡死）。LRU 尾部是全局最久未命中/未链式 touch
+    // 的块；摘除后热块会经 Lookup 重新挂回队首，冷块不再重编译。
     // guard 防止任何异常链表损坏导致持锁死循环。
     if (freed_blocks < min_blocks) {
       size_t guard = initial_blocks + 8;

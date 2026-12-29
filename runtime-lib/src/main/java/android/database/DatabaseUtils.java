@@ -21,6 +21,28 @@ public class DatabaseUtils {
     public static final int STATEMENT_UNPREPARED = 10;
     public static final int STATEMENT_OTHER = 99;
 
+    /** AOSP 公开签名：按 SQL 前缀判断语句类型。 */
+    public static int getSqlStatementType(String sql) {
+        if (sql == null) return STATEMENT_OTHER;
+        String s = sql.trim();
+        if (s.length() >= 4 && s.regionMatches(true, 0, "SELE", 0, 4)) return STATEMENT_SELECT;
+        if (s.length() >= 4 && s.regionMatches(true, 0, "WITH", 0, 4)) return STATEMENT_SELECT;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "UPDATE", 0, 6)) return STATEMENT_UPDATE;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "INSERT", 0, 6)) return STATEMENT_UPDATE;
+        if (s.length() >= 7 && s.regionMatches(true, 0, "REPLACE", 0, 7)) return STATEMENT_UPDATE;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "DELETE", 0, 6)) return STATEMENT_UPDATE;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "ATTACH", 0, 6)) return STATEMENT_ATTACH;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "DETACH", 0, 6)) return STATEMENT_DETACH;
+        if (s.length() >= 5 && s.regionMatches(true, 0, "BEGIN", 0, 5)) return STATEMENT_BEGIN;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "COMMIT", 0, 6)) return STATEMENT_COMMIT;
+        if (s.length() >= 5 && s.regionMatches(true, 0, "ABORT", 0, 5)) return STATEMENT_ABORT;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "PRAGMA", 0, 6)) return STATEMENT_PRAGMA;
+        if (s.length() >= 6 && s.regionMatches(true, 0, "CREATE", 0, 6)) return STATEMENT_DDL;
+        if (s.length() >= 4 && s.regionMatches(true, 0, "DROP", 0, 4)) return STATEMENT_DDL;
+        if (s.length() >= 5 && s.regionMatches(true, 0, "ALTER", 0, 5)) return STATEMENT_DDL;
+        return STATEMENT_OTHER;
+    }
+
     public static long queryNumEntries(SQLiteDatabase db, String table) {
         return queryNumEntries(db, table, null, null);
     }

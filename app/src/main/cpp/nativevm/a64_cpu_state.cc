@@ -93,11 +93,11 @@ bool A64Cpu::TryArmInterpreterJitFallback(const std::string& error) {
   return true;
 }
 
-// 每线程 JIT 表按需分配：链缓存 64KB + 块缓存 24KB + 热度表 16KB。calloc 的
+// 每线程 JIT 表按需分配：链缓存 64KB + 块缓存 24KB + 热度表 64KB。calloc 的
 // 大块走匿名映射，只有真正写入的槽位才常驻，空闲 guest 线程不付物理内存。
 bool A64Cpu::EnsureJitTables() {
   // 热路径每次进入 JIT 都需要热度表；链缓存 / 块缓存只有真正命中或编译出
-  // 共享块后才需要。把 16KB 热度表和 32KB 执行表拆开，绝大多数只做解释器
+  // 共享块后才需要。把 64KB 热度表和 32KB 执行表拆开，绝大多数只做解释器
   // 冷代码或挂起后的空闲线程不再为 chain/native cache 付物理页。
   if (jit_hotness_ == nullptr) {
     jit_hotness_ = static_cast<JitHotnessEntry*>(

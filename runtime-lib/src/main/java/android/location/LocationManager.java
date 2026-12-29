@@ -72,9 +72,16 @@ public class LocationManager {
         location.setLatitude(VmContext.locationLatitude());
         location.setLongitude(VmContext.locationLongitude());
         location.setAltitude(VmContext.locationAltitude());
-        location.setAccuracy((float) VmContext.locationAccuracy());
+        float accuracy = (float) VmContext.locationAccuracy();
+        if (!(accuracy > 0f) || Float.isNaN(accuracy) || accuracy > 10000f) accuracy = 10f;
+        location.setAccuracy(accuracy);
+        long now = System.currentTimeMillis();
         long time = VmContext.locationTime();
-        location.setTime(time > 0 ? time : System.currentTimeMillis());
+        // 宿主的 lastKnownLocation 可能来自很早的模拟定位或缓存，时间戳可能过旧/偏差。
+        // VM 的快照在定位开启且有效期间视为“当前有效定位”，过旧或未来的时间戳按当前
+        // 时间刷新，避免应用（尤其路线规划/导航）因陈旧时间判定为“获取最新位置失败”。
+        if (time <= 0L || time > now + 60000L || now - time > 60000L) time = now;
+        location.setTime(time);
         location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
         return location;
     }

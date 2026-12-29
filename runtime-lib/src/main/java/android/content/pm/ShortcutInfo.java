@@ -38,6 +38,7 @@ public class ShortcutInfo {
     boolean mLongLived = false;
     int mDisabledReason = DISABLED_REASON_NOT_DISABLED;
     int mStartingTheme = 0;
+    boolean mImmutable = false;
     LocusId mLocusId;
 
     public ShortcutInfo() {
@@ -59,6 +60,7 @@ public class ShortcutInfo {
         mEnabled = b.mEnabled;
         mLongLived = b.mLongLived;
         mStartingTheme = b.mStartingTheme;
+        mImmutable = b.mImmutable;
         mLocusId = b.mLocusId;
     }
 
@@ -79,6 +81,7 @@ public class ShortcutInfo {
     public boolean isLongLived() { return mLongLived; }
     public int getStartingTheme() { return mStartingTheme; }
     public LocusId getLocusId() { return mLocusId; }
+    public boolean isImmutable() { return mImmutable; }
     public boolean hasKeyFieldsOnly() { return false; }
 
     public static class Builder {
@@ -97,6 +100,7 @@ public class ShortcutInfo {
         private boolean mEnabled = true;
         private boolean mLongLived;
         private int mStartingTheme;
+        private boolean mImmutable;
         private LocusId mLocusId;
 
         public Builder(android.content.Context context, String id) {
@@ -121,6 +125,11 @@ public class ShortcutInfo {
 
         public Builder setStartingTheme(int theme) {
             mStartingTheme = theme;
+            return this;
+        }
+
+        public Builder setImmutable(boolean immutable) {
+            mImmutable = immutable;
             return this;
         }
 

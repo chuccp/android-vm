@@ -308,6 +308,10 @@ private:
   struct ExternalNameEntry {
     std::string name;
     std::atomic<uint8_t> route{0};
+    // 热内存函数快速分派标记（SetExternalName 时算好）：绕开外部调用
+    // 上下文构造与几十个字符串比较。0 表示走常规分派。
+    uint8_t fast_op = 0;
+    bool stack_chk = false;
   };
   std::unordered_map<uint64_t, ExternalNameEntry> external_names_;
   // 固定小数组替代原 0x40000(262144)*8=2MB 全量指针表：低区覆盖内建符号，

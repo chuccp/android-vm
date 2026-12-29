@@ -73,7 +73,7 @@ nestvm_adb shell "chmod 755 $devdir/$binname" >/dev/null 2>&1
 cmd="cd $devdir"
 if [ -n "$ldpath" ]; then cmd="$cmd && LD_LIBRARY_PATH=$ldpath"; fi
 cmd="$cmd && ./$binname"
-for a in "${devargs[@]}"; do cmd="$cmd $a"; done
+for a in ${devargs[@]+"${devargs[@]}"}; do cmd="$cmd $a"; done
 cmd="$cmd; echo __NESTVM_EXIT__=\$?"
 
 out="$(nestvm_adb shell "$cmd" 2>&1 | tr -d '\r')"
@@ -84,7 +84,7 @@ case "$out" in
   *__NESTVM_EXIT__=0*) code=0 ;;
 esac
 
-if [ ${#outs[@]} -gt 0 ]; then
+if [ ${#outs[@]+x} = x ]; then
   for o in "${outs[@]}"; do
     b="$(basename "$o")"
     nestvm_adb pull "$devdir/out/$b" "$(nestvm_native_path "$o")" >/dev/null 2>&1 || true

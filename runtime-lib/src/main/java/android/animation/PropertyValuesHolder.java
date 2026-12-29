@@ -14,10 +14,10 @@ public final class PropertyValuesHolder {
 
     private final String mPropertyName;
     private final Property mProperty;
-    private final int mMode;
-    private final float[] mFloatValues;
-    private final int[] mIntValues;
-    private final Object[] mObjectValues;
+    private int mMode;
+    private float[] mFloatValues;
+    private int[] mIntValues;
+    private Object[] mObjectValues;
     private final Keyframe[] mKeyframes;
     private final TypeEvaluator mEvaluator;
     private Property mResolved;
@@ -47,6 +47,29 @@ public final class PropertyValuesHolder {
     public static PropertyValuesHolder ofFloat(String propertyName, float... values) {
         return new PropertyValuesHolder(propertyName, null, MODE_FLOAT, values,
                 null, null, null);
+    }
+
+    public static PropertyValuesHolder ofFloat(Property property, float... values) {
+        return new PropertyValuesHolder(null, property, MODE_FLOAT, values,
+                null, null, null);
+    }
+
+    public static PropertyValuesHolder ofInt(Property property, int... values) {
+        return new PropertyValuesHolder(null, property, MODE_INT, null, values,
+                null, null, null);
+    }
+
+    public static PropertyValuesHolder ofObject(Property property,
+                                                TypeEvaluator evaluator,
+                                                Object... values) {
+        return new PropertyValuesHolder(null, property, MODE_OBJECT, null,
+                values, null, evaluator);
+    }
+
+    public static PropertyValuesHolder ofKeyframe(Property property,
+                                                  Keyframe... values) {
+        return new PropertyValuesHolder(null, property, MODE_KEYFRAMES, null,
+                null, values, null);
     }
 
     public static PropertyValuesHolder ofInt(String propertyName, int... values) {
@@ -86,6 +109,33 @@ public final class PropertyValuesHolder {
 
     public String getPropertyName() {
         return mPropertyName;
+    }
+
+    /** AOSP 公开签名：动态替换值序列。 */
+    public void setFloatValues(float... values) {
+        mMode = MODE_FLOAT;
+        mFloatValues = values;
+        mIntValues = null;
+        mObjectValues = null;
+    }
+
+    /** AOSP 公开签名：动态替换值序列。 */
+    public void setIntValues(int... values) {
+        mMode = MODE_INT;
+        mIntValues = values;
+        mFloatValues = null;
+        mObjectValues = null;
+    }
+
+    /** AOSP 公开签名：动态替换值序列。 */
+    public void setObjectValues(Object... values) {
+        mMode = MODE_OBJECT;
+        mObjectValues = values;
+        mFloatValues = null;
+        mIntValues = null;
+    }
+
+    public void setEvaluator(TypeEvaluator evaluator) {
     }
 
     void setup(Object target) {

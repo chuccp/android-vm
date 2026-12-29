@@ -290,12 +290,14 @@ void A64Cpu::TouchChainResidentSharedBlocks() {
   hot_metas.erase(std::unique(hot_metas.begin(), hot_metas.end()),
                   hot_metas.end());
   if (blocks.capacity() < hot_metas.size()) blocks.reserve(hot_metas.size());
-  for (const auto& kv : native_blocks_) {
-    NativeBlock* block = kv.second.block;
-    if (block != nullptr &&
-        std::binary_search(hot_metas.begin(), hot_metas.end(), &block->meta)) {
-      blocks.push_back(block);
-    }
+  // 按 meta->block_pc 直接查本地块表，避免每 4096 次链式分派就遍历整张
+  // native_blocks_ 并对每个条目做二分（大表下实测占用 3 个热线程 80%+ CPU）。
+  for (const A64JitBlockMeta* meta : hot_metas) {
+    if (meta == nullptr) continue;
+    auto it = native_blocks_.find(meta->block_pc);
+    if (it == native_blocks_.end() || it->second.block == nullptr) continue;
+    NativeBlock* block = it->second.block;
+    if (&block->meta == meta) blocks.push_back(block);
   }
   TouchSharedNativeBlocks(blocks);
 }
@@ -315,11 +317,14 @@ void A64Cpu::TrimLocalNativeBlockTable() {
     }
     if (!hot_metas.empty()) {
       std::sort(hot_metas.begin(), hot_metas.end());
-      for (auto& kv : native_blocks_) {
-        NativeBlock* block = kv.second.block;
-        if (block != nullptr &&
-            std::binary_search(hot_metas.begin(), hot_metas.end(), &block->meta)) {
-          kv.second.last_use_tick = ++jit_use_tick_;
+      hot_metas.erase(std::unique(hot_metas.begin(), hot_metas.end()),
+                      hot_metas.end());
+      for (const A64JitBlockMeta* meta : hot_metas) {
+        if (meta == nullptr) continue;
+        auto it = native_blocks_.find(meta->block_pc);
+        if (it == native_blocks_.end() || it->second.block == nullptr) continue;
+        if (&it->second.block->meta == meta) {
+          it->second.last_use_tick = ++jit_use_tick_;
         }
       }
     }

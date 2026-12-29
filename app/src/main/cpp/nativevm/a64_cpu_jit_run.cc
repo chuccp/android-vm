@@ -618,18 +618,39 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
         const uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
         JitHotnessEntry* hot_entry = nullptr;
         if (hotness_threshold != 0) {
-          constexpr uint32_t kHotnessBits = 9;
-          static_assert(A64Cpu::kJitHotnessSize == (size_t{1} << kHotnessBits),
-                        "hotness slot bits must match kJitHotnessSize");
+          static_assert(A64Cpu::kJitHotnessSize ==
+                            A64Cpu::kJitHotnessSets * A64Cpu::kJitHotnessWays,
+                        "hotness set/way counts must match kJitHotnessSize");
+          constexpr uint32_t kHotnessSetBits = 10;
           const uint32_t hash =
               static_cast<uint32_t>(guest_pc >> 2) * 2654435761u;
-          JitHotnessEntry& hot = jit_hotness_[hash >> (32 - kHotnessBits)];
-          if (hot.pc != guest_pc) {
-            hot.pc = guest_pc;
-            hot.count = 0;
-            hot.deferrable = 0;
+          const size_t set_base =
+              static_cast<size_t>(hash >> (32 - kHotnessSetBits)) *
+              A64Cpu::kJitHotnessWays;
+          JitHotnessEntry* hot = nullptr;
+          for (size_t way = 0; way < A64Cpu::kJitHotnessWays; ++way) {
+            if (jit_hotness_[set_base + way].pc == guest_pc) {
+              hot = &jit_hotness_[set_base + way];
+              break;
+            }
           }
-          if (hot.deferrable == 0) {
+          if (hot == nullptr) {
+            // 4 路组相联：优先空槽，其次覆盖计数最小的槽，避免直接映射下
+            // 多基本块循环互相踢出、热度永远达不到编译门槛。
+            hot = &jit_hotness_[set_base];
+            for (size_t way = 1; way < A64Cpu::kJitHotnessWays; ++way) {
+              JitHotnessEntry& candidate = jit_hotness_[set_base + way];
+              if (candidate.pc == 0) {
+                hot = &candidate;
+                break;
+              }
+              if (candidate.count < hot->count) hot = &candidate;
+            }
+            hot->pc = guest_pc;
+            hot->count = 0;
+            hot->deferrable = 0;
+          }
+          if (hot->deferrable == 0) {
             // 与解释器解码块同宽（32 条）预扫一次：整块都落在成熟指令族才允许 defer。
             bool cold_safe = true;
             for (size_t offset = 0; offset < 32; ++offset) {
@@ -640,19 +661,19 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
                 break;
               }
             }
-            hot.deferrable = cold_safe ? 1u : 2u;
+            hot->deferrable = cold_safe ? 1u : 2u;
           }
-          hot_entry = &hot;
-          if (hot.deferrable == 1u || hot.deferrable == 3u) {
+          hot_entry = hot;
+          if (hot->deferrable == 1u || hot->deferrable == 3u) {
             // deferrable==3：此前已因进程 JIT 预算满被拒绝过，退避 8 倍门槛
             // 再试，避免每个热点块隔一小会就重新走一遍完整编译路径。
             const uint32_t effective =
-                hot.deferrable == 3u ? hotness_threshold * 8u : hotness_threshold;
-            if (++hot.count < effective) {
+                hot->deferrable == 3u ? hotness_threshold * 8u : hotness_threshold;
+            if (++hot->count < effective) {
               A64JitDeferredStorage().fetch_add(1, std::memory_order_relaxed);
               return BlockRunResult::kNotApplicable;
             }
-            hot.count = 0;
+            hot->count = 0;
           }
         }
         if (!CompileNativeBlock(guest_pc, 64, error)) {
@@ -807,7 +828,10 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       }
       // 链式执行不回到 C++，共享 LRU 看不到链缓存里持续运行的块；周期性
       // 把本线程链缓存驻留块 touch 到共享 LRU 头，避免热块被当冷块退休重编。
-      if (__builtin_expect((++chain_touch_tick_ & 4095u) == 0, 0)) {
+      // 链缓存 LRU touch 需要抢全局共享表锁，4096 次分派一次在长链上仍
+      // 过于频繁；提高到 4M 次分派一次，热块仍会在百毫秒级内保持 MRU，
+      // 同时把全局锁 traffic 压到可忽略。
+      if (__builtin_expect((++chain_touch_tick_ & 0x3fffffu) == 0, 0)) {
         TouchChainResidentSharedBlocks();
       }
       make_entry(current_block)(&context_, chain_cache_);

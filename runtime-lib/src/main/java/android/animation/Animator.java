@@ -8,7 +8,15 @@ public abstract class Animator implements Cloneable {
 
     /** 动画监听器（AOSP Animator.AnimatorListener）。 */
     public interface AnimatorListener {
+        default void onAnimationStart(Animator animation, boolean isReverse) {
+            onAnimationStart(animation);
+        }
+
         void onAnimationStart(Animator animation);
+
+        default void onAnimationEnd(Animator animation, boolean isReverse) {
+            onAnimationEnd(animation);
+        }
 
         void onAnimationEnd(Animator animation);
 
@@ -85,6 +93,10 @@ public abstract class Animator implements Cloneable {
     }
 
     public void removeListener(AnimatorListener listener) {
+    }
+
+    /** AOSP 公开签名：清除所有监听器。 */
+    public void removeAllListeners() {
     }
 
     public java.util.ArrayList<AnimatorListener> getListeners() {

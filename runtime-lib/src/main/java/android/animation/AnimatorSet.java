@@ -352,6 +352,11 @@ public class AnimatorSet extends Animator {
     }
 
     @Override
+    public void removeAllListeners() {
+        mListeners.clear();
+    }
+
+    @Override
     public ArrayList<AnimatorListener> getListeners() {
         return new ArrayList<AnimatorListener>(mListeners);
     }

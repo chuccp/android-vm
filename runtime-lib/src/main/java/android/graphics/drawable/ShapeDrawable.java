@@ -23,6 +23,18 @@ public class ShapeDrawable extends Drawable {
         mShape = s;
     }
 
+    @Override
+    protected void onBoundsChange(android.graphics.Rect bounds) {
+        super.onBoundsChange(bounds);
+        if (mShape != null && bounds != null) {
+            int width = bounds.right - bounds.left;
+            int height = bounds.bottom - bounds.top;
+            if (width > 0 && height > 0) {
+                mShape.resize(width, height);
+            }
+        }
+    }
+
     public Paint getPaint() { return mPaint; }
     public void setPaint(Paint paint) { mPaint = paint; }
     public Shape getShape() { return mShape; }

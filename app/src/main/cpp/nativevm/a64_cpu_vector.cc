@@ -272,7 +272,7 @@ bool A64Cpu::ExecuteVectorIntegerUnary(uint32_t instruction,
     }
   } else if (count_leading_zeros) {
     const unsigned size = (instruction >> 22) & 0x3u;
-    if (size > 2) {
+    if (size > 3 || (size == 3 && vector_size != 16)) {
       return Fault(A64FaultKind::kIll, current_pc,
                    "vector count-leading-zeros", error);
     }
@@ -292,7 +292,8 @@ bool A64Cpu::ExecuteVectorIntegerUnary(uint32_t instruction,
     const unsigned size = (instruction >> 22) & 0x3u;
     const size_t element_size = size_t{1} << size;
     if (absolute || negate) {
-      if (size > 2) {
+      // ABS/NEG 支持 64-bit 元素（v0.2d，size==3，仅 Q=1 合法)。
+      if (size > 3 || (size == 3 && vector_size != 16)) {
         return Fault(A64FaultKind::kIll, current_pc,
                      "vector integer unary", error);
       }
@@ -446,18 +447,25 @@ bool A64Cpu::ExecuteVectorShiftNarrow(uint32_t instruction,
   const uint32_t operation = instruction & 0xAF00FC00u;
   const bool signed_result = operation == 0x0F009400u ||
                              operation == 0x0F009C00u;
+  // UQSH(R)N：无符号输入 → 无符号饱和结果。
   const bool unsigned_source = operation == 0x2F009400u ||
                                operation == 0x2F009C00u;
   const bool signed_source_to_unsigned = operation == 0x2F008400u ||
                                          operation == 0x2F008C00u;
-  if (!signed_result && !unsigned_source && !signed_source_to_unsigned) {
+  // SHRN/RSHRN：无符号输入 → 直接截断，不饱和。此前这两个编码漏判，
+  // 且掩码把向量修改立即数（如 BIC Vd.4H,#imm）误当成移位窄化，导致
+  // libamapr GL 回调线程每条 BIC 都报 kIll，地图渲染线程反复失败。
+  const bool plain_unsigned = operation == 0x0F008400u ||
+                              operation == 0x0F008C00u;
+  if (!signed_result && !unsigned_source && !signed_source_to_unsigned &&
+      !plain_unsigned) {
     return true;
   }
-  *handled = true;
   const uint32_t immh = (instruction >> 19) & 0xFu;
-  if (immh == 0) {
-    return Fault(A64FaultKind::kIll, current_pc, "vector shift narrow", error);
-  }
+  // 向量修改立即数（AND/ORR/EOR/BIC/MOVI 等）的 bits[22:19] 为 0，和
+  // 移位窄化共用 bits[15:10] 编码模式：immh==0 必须交回后续解码器。
+  if (immh == 0) return true;
+  *handled = true;
   const unsigned source_bits =
       immh >= 4 ? 64u : immh >= 2 ? 32u : 16u;
   const uint32_t encoded_shift = (instruction >> 16) & 0x7Fu;
@@ -504,8 +512,14 @@ bool A64Cpu::ExecuteVectorShiftNarrow(uint32_t instruction,
     } else {
       shifted = rounded >> shift;
     }
-    const __int128 clamped = std::clamp(shifted, minimum, maximum);
-    saturated |= clamped != shifted;
+    __int128 clamped = shifted;
+    if (!plain_unsigned) {
+      clamped = std::clamp(shifted, minimum, maximum);
+      saturated |= clamped != shifted;
+    } else {
+      const __int128 mask = (static_cast<__int128>(1) << destination_bits) - 1;
+      clamped = shifted & mask;
+    }
     const uint64_t result = static_cast<uint64_t>(clamped);
     std::memcpy(output + destination_offset + lane * destination_size, &result,
                 destination_size);

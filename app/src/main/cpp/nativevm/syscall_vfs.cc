@@ -997,19 +997,6 @@ GuestSyscallDispatcher::SymlinkAt(const Arguments &arguments) {
 GuestSyscallResult
 GuestSyscallDispatcher::LinkAt(const Arguments &arguments) {
   const int flags = static_cast<int>(arguments[4]);
-#if defined(__ANDROID__)
-  const std::string link_trace_source = ReadString(arguments[1]);
-  const std::string link_trace_dest = ReadString(arguments[3]);
-  const bool link_trace = (flags & kLinuxAtEmptyPath) != 0 ||
-                          link_trace_source.find("ajx-biz") != std::string::npos ||
-                          link_trace_dest.find("ajx-biz") != std::string::npos ||
-                          link_trace_source.find("xcdn") != std::string::npos ||
-                          link_trace_dest.find("xcdn") != std::string::npos ||
-                          link_trace_source.find(".tmp") != std::string::npos ||
-                          link_trace_dest.find(".tmp") != std::string::npos ||
-                          link_trace_source.find("A529") != std::string::npos ||
-                          link_trace_dest.find("A529") != std::string::npos;
-#endif
   if ((flags & ~(kLinuxAtSymlinkFollow | kLinuxAtEmptyPath)) != 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
@@ -1032,14 +1019,6 @@ GuestSyscallDispatcher::LinkAt(const Arguments &arguments) {
     const int result = static_cast<int>(::syscall(
         __NR_linkat, host_fd, "", AT_FDCWD, destination.host_path.c_str(),
         link_flags | AT_EMPTY_PATH));
-#if defined(__ANDROID__)
-    if (link_trace) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
-                          "linkat-empty srcfd=%d dst=%s flags=0x%x rc=%d errno=%d",
-                          host_fd, link_trace_dest.c_str(), link_flags, result,
-                          result == 0 ? 0 : errno);
-    }
-#endif
     return result == 0 ? GuestSyscallResult::Ok()
                        : GuestSyscallResult::Error(errno);
   }
@@ -1053,14 +1032,6 @@ GuestSyscallDispatcher::LinkAt(const Arguments &arguments) {
       ::linkat(AT_FDCWD, source.host_path.c_str(), AT_FDCWD,
                destination.host_path.c_str(),
                (flags & kLinuxAtSymlinkFollow) != 0 ? AT_SYMLINK_FOLLOW : 0);
-#if defined(__ANDROID__)
-  if (link_trace) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
-                        "linkat src=%s dst=%s flags=0x%x rc=%d errno=%d",
-                        link_trace_source.c_str(), link_trace_dest.c_str(),
-                        flags, link_result, link_result == 0 ? 0 : errno);
-  }
-#endif
   return link_result == 0 ? GuestSyscallResult::Ok()
                           : GuestSyscallResult::Error(errno);
 }
@@ -1252,20 +1223,6 @@ GuestSyscallDispatcher::RenameAt(const Arguments &arguments,
   result = ::rename(old_path.host_path.c_str(), new_path.host_path.c_str());
 #endif
 #if defined(__ANDROID__)
-  if (old_path.host_path.find("ajx-biz") != std::string::npos ||
-      new_path.host_path.find("ajx-biz") != std::string::npos ||
-      old_path.host_path.find("xcdn") != std::string::npos ||
-      new_path.host_path.find("xcdn") != std::string::npos ||
-      old_path.host_path.find(".tmp") != std::string::npos ||
-      new_path.host_path.find(".tmp") != std::string::npos ||
-      old_path.host_path.find("A529") != std::string::npos ||
-      new_path.host_path.find("A529") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
-                        "rename %s -> %s flags=0x%llx rc=%d errno=%d",
-                        old_path.host_path.c_str(), new_path.host_path.c_str(),
-                        (unsigned long long)rename_flags, result,
-                        result == 0 ? 0 : errno);
-  }
 #endif
   return result == 0 ? GuestSyscallResult::Ok()
                      : GuestSyscallResult::Error(errno);

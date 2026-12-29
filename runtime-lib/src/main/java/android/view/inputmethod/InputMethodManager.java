@@ -62,6 +62,14 @@ public class InputMethodManager {
         return false;
     }
 
+    public boolean isActive(View view) {
+        return false;
+    }
+
+    public boolean isWatchingCursor(View view) {
+        return false;
+    }
+
     /** AOSP InputMethodManager.getInputMethodList（VM 无系统 IME 服务，返回空列表）。 */
     public java.util.List<InputMethodInfo> getInputMethodList() {
         return new java.util.ArrayList<InputMethodInfo>();

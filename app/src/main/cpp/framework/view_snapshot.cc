@@ -205,7 +205,9 @@ bool BaseViewGetterFieldOffset(VClass* klass, const char* method_name,
     }
     if (!found) continue;
     if (k->descriptor != "Landroid/view/View;") return false;
-    VField* f = FindInstanceFieldLit(klass, field_name);
+    // 必须取声明类 View 上的字段：子类可能声明同名私有字段遮蔽基类字段
+    // （如 AJX Image 自己维护私有 mRotation 用于 draw 旋转，而非 View 变换）。
+    VField* f = FindInstanceFieldLit(k, field_name);
     if (f == nullptr) return false;
     *out_offset = static_cast<int32_t>(f->offset);
     return true;
@@ -2497,54 +2499,6 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                   b[2] == 'F' && b[3] == 'F'));
             if (raster) {
               add(kPropImageBytes, PropValue::SharedBytes(std::move(image_bytes)));
-            }
-          }
-        }
-        if (view->klass != nullptr &&
-            (view->klass->descriptor.find("ImageView") != std::string::npos ||
-             view->klass->descriptor.find("DraweeView") != std::string::npos)) {
-          static std::mutex img_dbg_mu;
-          static std::unordered_map<void*, std::string> img_dbg_last;
-          const char* drw_desc =
-              drawable != nullptr &&
-                      reinterpret_cast<VObject*>(drawable)->klass != nullptr
-                  ? reinterpret_cast<VObject*>(drawable)->klass->descriptor.c_str()
-                  : "null";
-          char img_key[160];
-          std::snprintf(img_key, sizeof(img_key), "res=%d drw=%s bmp=%d payload=%d w=%d h=%d",
-                        image_res, drw_desc, bitmap_ref != nullptr ? 1 : 0,
-                        image_payload_emitted ? 1 : 0,
-                        ViewI(view, "mMeasuredWidth"),
-                        ViewI(view, "mMeasuredHeight"));
-          std::lock_guard<std::mutex> img_dbg_lk(img_dbg_mu);
-          auto last = img_dbg_last.find(view);
-          if ((last == img_dbg_last.end() || last->second != img_key) &&
-              img_dbg_last.size() < 400) {
-            img_dbg_last[view] = img_key;
-            __android_log_print(ANDROID_LOG_INFO, "NestVmImgDbg",
-                                "v=%p cls=%s %s", static_cast<void*>(view),
-                                view->klass->descriptor.c_str(), img_key);
-            if (drawable == nullptr && image_res == 0) {
-              char chain_buf[512];
-              int chain_off = 0;
-              VField* cur_parent = FindField(view->klass, "mParent");
-              ObjHeader* cur = cur_parent != nullptr
-                                    ? GetRefField(view, cur_parent->offset)
-                                    : nullptr;
-              for (int hop = 0; hop < 4 && cur != nullptr &&
-                                cur->klass != nullptr &&
-                                chain_off < static_cast<int>(sizeof(chain_buf)) - 80;
-                   ++hop) {
-                chain_off += std::snprintf(chain_buf + chain_off,
-                                           sizeof(chain_buf) - chain_off, " <- %s",
-                                           cur->klass->descriptor.c_str());
-                VObject* pv = reinterpret_cast<VObject*>(cur);
-                VField* pf = FindField(pv->klass, "mParent");
-                cur = pf != nullptr ? GetRefField(pv, pf->offset) : nullptr;
-              }
-              chain_buf[chain_off] = '\0';
-              __android_log_print(ANDROID_LOG_INFO, "NestVmImgParent",
-                                  "v=%p %s", static_cast<void*>(view), chain_buf);
             }
           }
         }

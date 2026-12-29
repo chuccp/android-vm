@@ -203,6 +203,74 @@ public class ListView extends AbsListView {
     }
 
     /** AOSP 同形：数据适配器。 */
+    private float mTouchDownX;
+    private float mTouchDownY;
+    private boolean mTouchMoved;
+    private int mTouchPosition = -1;
+
+    private int touchSlop() {
+        android.view.ViewConfiguration vc = android.view.ViewConfiguration.get(getContext());
+        return vc != null ? Math.max(1, vc.getScaledTouchSlop()) : 8;
+    }
+
+    private int positionAt(float x, float y) {
+        final float localY = y + getScrollY();
+        for (int i = 0; i < mRows.size(); i++) {
+            android.view.View child = mRows.get(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            if (x >= child.getLeft() && x < child.getRight()
+                    && localY >= child.getTop() && localY < child.getBottom()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    @Override
+    public int pointToPosition(int x, int y) {
+        return positionAt(x, y);
+    }
+
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent ev) {
+        final int action = ev.getActionMasked();
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            mTouchDownX = ev.getX();
+            mTouchDownY = ev.getY();
+            mTouchMoved = false;
+            mTouchPosition = positionAt(mTouchDownX, mTouchDownY);
+        } else if (action == android.view.MotionEvent.ACTION_MOVE) {
+            if (!mTouchMoved) {
+                final int slop = touchSlop();
+                if (Math.abs(ev.getX() - mTouchDownX) > slop
+                        || Math.abs(ev.getY() - mTouchDownY) > slop) {
+                    mTouchMoved = true;
+                }
+            }
+        }
+        boolean handled = super.onTouchEvent(ev);
+        if (action == android.view.MotionEvent.ACTION_UP) {
+            final int pos = mTouchPosition;
+            if (!mTouchMoved && pos >= 0 && pos < mRows.size()) {
+                android.view.View child = mRows.get(pos);
+                long id = pos;
+                if (mAdapter != null) {
+                    try {
+                        id = mAdapter.getItemId(pos);
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+                if (performItemClick(child, pos, id)) handled = true;
+            }
+            mTouchPosition = -1;
+            mTouchMoved = false;
+        } else if (action == android.view.MotionEvent.ACTION_CANCEL) {
+            mTouchPosition = -1;
+            mTouchMoved = false;
+        }
+        return handled;
+    }
+
     public void setAdapter(android.widget.ListAdapter adapter) {
         if (mAdapter != null) {
             try {

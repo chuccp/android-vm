@@ -1665,6 +1665,20 @@ bool NativeRuntime::RunThreadKeyDestructors(GuestThread &thread, A64Cpu &cpu,
 void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
   ExternalNameEntry& entry = external_names_[token];
   entry.name = name;
+  entry.stack_chk = name.find("stack_chk") != std::string::npos;
+  if (name == "free") {
+    entry.fast_op = 1;
+  } else if (name == "malloc") {
+    entry.fast_op = 2;
+  } else if (name == "malloc_usable_size") {
+    entry.fast_op = 3;
+  } else if (name == "calloc") {
+    entry.fast_op = 4;
+  } else if (name == "realloc") {
+    entry.fast_op = 5;
+  } else {
+    entry.fast_op = 0;
+  }
   const uint64_t offset = token - kExternalThunkBase;
   if (offset < kExternalFastLow) {
     external_fast_low_[offset] = &entry;
@@ -1754,12 +1768,58 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     entry = &it->second;
   }
   const std::string& name = entry->name;
-  if (name.find("stack_chk") != std::string::npos) {
+  if (entry->stack_chk) {
     __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
                         "external name=%s token=0x%llx", name.c_str(),
                         (unsigned long long)token);
   }
   NativeExternalTraceRecord(name);
+  // 高频 guest 原生代码（libzstd 解压等）的 malloc/free 直执行 compat 调用
+  // 每秒可达数百万次。常规分派要先构造 60+ 引用的 ExternalCallContext 并在
+  // DispatchMemoryAndStdio 里线性比较几十个符号名；这里在解析到 entry 后
+  // 直接按预计算的 fast_op 操作 guest_heap_（仅在未开 heap 调试时走快速路径，
+  // 保证调试追踪语义完全一致）。
+  if (entry->fast_op != 0 && !guest_heap_->DebugTrackingEnabled()) {
+    switch (entry->fast_op) {
+      case 1: {  // free
+        guest_heap_->Free(cpu.ReadX(0));
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      case 2: {  // malloc
+        const uint64_t address = guest_heap_->Allocate(
+            static_cast<size_t>(cpu.ReadX(0)), 16, error);
+        cpu.SetReturnValue(address);
+        return true;
+      }
+      case 3: {  // malloc_usable_size
+        cpu.SetReturnValue(
+            static_cast<uint64_t>(guest_heap_->UsableSize(cpu.ReadX(0))));
+        return true;
+      }
+      case 4: {  // calloc
+        const uint64_t count = cpu.ReadX(0);
+        const uint64_t size = cpu.ReadX(1);
+        if (count != 0 &&
+            size > std::numeric_limits<uint64_t>::max() / count) {
+          if (error != nullptr) *error = "nativevm: calloc overflow";
+          return false;
+        }
+        const uint64_t result = guest_heap_->Calloc(
+            static_cast<size_t>(count), static_cast<size_t>(size), error);
+        cpu.SetReturnValue(result);
+        return true;
+      }
+      case 5: {  // realloc
+        const uint64_t result = guest_heap_->Realloc(
+            cpu.ReadX(0), static_cast<size_t>(cpu.ReadX(1)), error);
+        cpu.SetReturnValue(result);
+        return true;
+      }
+      default:
+        break;
+    }
+  }
   GuestThread *current_thread = threads_->Current();
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。

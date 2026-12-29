@@ -1921,22 +1921,51 @@ Value ContainerOnLayout(VMState& state, VObject* self, const Value* args, size_t
 // DrawerLayout/ViewDragHelper 等滚动动画依赖该回调推进；只遍历根节点
 // 不够，必须覆盖整棵 View 树。
 void DispatchViewComputeScrollInternal(VMState& state, VObject* root) {
+  // 每帧对整棵 View 树调用 computeScroll。FindInterfaceImpl 沿类链线性比
+  // 字符串，此前每帧每个 View 都解析一次，主线程长跑时占 20% CPU。这里按
+  // (会话代次, 接收者类) 缓存解析结果（含"仅继承 View 空实现"的负缓存），
+  // 命中后直接 InvokeMethod，避免每帧的 VMethod 构造与字符串比较。
+  struct ScrollMethodCacheEntry {
+    VMethod* method = nullptr;
+  };
+  static thread_local uint64_t cache_epoch = 0;
+  static thread_local std::unordered_map<VClass*, ScrollMethodCacheEntry>
+      method_cache;
+  if (cache_epoch != state.session_generation) {
+    method_cache.clear();
+    cache_epoch = state.session_generation;
+  }
   std::vector<VObject*> stack;
   stack.push_back(root);
+  Value self{};
   while (!stack.empty()) {
     VObject* view = stack.back();
     stack.pop_back();
     if (view == nullptr) continue;
-    // 可选滚动钩子：借用类 View 上可能没有 computeScroll，缺失即跳过，
-    // 不抛 NoSuchMethodError（AOSP 里它是 View 的空默认实现）。
-    VMethod scroll_probe;
-    scroll_probe.name = "computeScroll";
-    scroll_probe.return_type = "V";
-    if (view->klass != nullptr &&
-        view->klass->FindInterfaceImpl(&scroll_probe) != nullptr) {
-      if (!CallVirtual(
-              state, view, "computeScroll", {}, "V", nullptr, 0, nullptr)) {
-        state.ClearException();
+    if (view->klass != nullptr) {
+      auto it = method_cache.find(view->klass);
+      VMethod* scroll_method = nullptr;
+      if (it == method_cache.end()) {
+        VMethod scroll_probe;
+        scroll_probe.name = "computeScroll";
+        scroll_probe.return_type = "V";
+        scroll_method = view->klass->FindInterfaceImpl(&scroll_probe);
+        // AOSP View.computeScroll 是空默认实现：未覆写的类全部跳过，避免
+        // 每帧产生的空调用进入解释器/JIT。
+        if (scroll_method != nullptr && scroll_method->declaring != nullptr &&
+            scroll_method->declaring->descriptor == "Landroid/view/View;") {
+          scroll_method = nullptr;
+        }
+        method_cache.emplace(view->klass,
+                             ScrollMethodCacheEntry{scroll_method});
+      } else {
+        scroll_method = it->second.method;
+      }
+      if (scroll_method != nullptr) {
+        self.ref = view;
+        if (!InvokeMethod(state, scroll_method, &self, 1, nullptr)) {
+          state.ClearException();
+        }
       }
     }
     VArray* children = ViewChildren(view);
@@ -4194,11 +4223,12 @@ Value CanvasDrawPath(VMState& state, VObject* self, const Value* args, size_t n,
       host_shader.blend_mode = -1;
     }
     std::vector<int32_t> pixels;
-    if (nestvm::runtime::RequestSkiaPathRaster(
+    const bool raster_ok = nestvm::runtime::RequestSkiaPathRaster(
             command_data, fill_type, raster_left, raster_top,
             raster_width, raster_height, static_cast<int32_t>(color), stroke,
             style, cap, PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
-            &pixels, &host_shader)) {
+            &pixels, &host_shader);
+    if (raster_ok) {
       cx->DrawBitmapBlock(pixels.data(), raster_width, raster_height, 0, 0,
                           raster_width, raster_height,
                           static_cast<float>(raster_left),

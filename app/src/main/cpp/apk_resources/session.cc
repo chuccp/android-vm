@@ -2582,15 +2582,35 @@ bool ReadApkSigningCertificate(const std::string& apk_path, std::vector<uint8_t>
 int32_t LookupResourceId(const std::string& apk_path, const std::string& package_name,
                          const std::string& type, const std::string& entry_name) {
   std::string err;
+  // AOSP Resources.getIdentifier / AssetManager 的资源名语法：
+  // 可带前导 '@'（"@ic_gps_focus"）、可选 "pkg:" 前缀、可选 "type/" 前缀。
+  // 应用里大量用 @drawable 名字或 "pkg:type/entry" 形式查询，必须与
+  // aapt2 资源表里的裸 entry 名对齐后再查表，否则返回 0。
+  std::string lookup_pkg = package_name;
+  std::string lookup_type = type;
+  std::string lookup_name = entry_name;
+  while (!lookup_name.empty() && lookup_name[0] == '@') lookup_name.erase(0, 1);
+  const size_t colon = lookup_name.find(':');
+  if (colon != std::string::npos) {
+    if (lookup_pkg.empty()) lookup_pkg = lookup_name.substr(0, colon);
+    lookup_name = lookup_name.substr(colon + 1);
+  }
+  const size_t slash = lookup_name.find('/');
+  if (slash != std::string::npos) {
+    std::string explicit_type = lookup_name.substr(0, slash);
+    if (!explicit_type.empty()) lookup_type = explicit_type;
+    lookup_name = lookup_name.substr(slash + 1);
+  }
+  if (lookup_name.empty()) return 0;
   const std::string& res_apk =
-      package_name == "android" ? FrameworkResourcesApkPath() : apk_path;
+      lookup_pkg == "android" ? FrameworkResourcesApkPath() : apk_path;
   const ResTableData* table = GetResTable(res_apk, &err);
   if (table == nullptr) return 0;
-  const ResPkg* pkg = FindPkg(*table, 0, package_name);
+  const ResPkg* pkg = FindPkg(*table, 0, lookup_pkg);
   if (pkg == nullptr) return 0;
   uint32_t type_id = 0;
   for (size_t i = 0; i < pkg->type_names.size(); i++) {
-    if (pkg->type_names[i] == type) {
+    if (pkg->type_names[i] == lookup_type) {
       type_id = static_cast<uint32_t>(i) + 1;
       break;
     }
@@ -2601,7 +2621,7 @@ int32_t LookupResourceId(const std::string& apk_path, const std::string& package
     for (size_t i = 0; i < chunk.entries.size(); i++) {
       const ResSimpleEntry& e = chunk.entries[i];
       if (!e.defined || e.key_idx >= pkg->key_names.size()) continue;
-      if (pkg->key_names[e.key_idx] == entry_name) {
+      if (pkg->key_names[e.key_idx] == lookup_name) {
         return static_cast<int32_t>((pkg->id << 24) | (type_id << 16) |
                                     static_cast<uint32_t>(i));
       }

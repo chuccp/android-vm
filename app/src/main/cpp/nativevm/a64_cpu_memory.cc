@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unistd.h>
 
 namespace nestvm::nativevm {
 namespace {
@@ -24,6 +25,21 @@ bool A64Cpu::Fault(A64FaultKind kind, uint64_t address, const char* operation,
                    std::string* error) {
   fault_kind_ = kind;
   fault_address_ = address;
+#if defined(__ANDROID__)
+  {
+    static std::atomic<uint32_t> fault_log_count{0};
+    const uint32_t seq = fault_log_count.fetch_add(1, std::memory_order_relaxed);
+    if (seq < 96) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFault",
+                          "kind=%d addr=0x%llx op=%s pc=0x%llx tid=%d seq=%u",
+                          static_cast<int>(kind),
+                          static_cast<unsigned long long>(address),
+                          operation != nullptr ? operation : "?",
+                          static_cast<unsigned long long>(context_.pc),
+                          static_cast<int>(::gettid()), seq);
+    }
+  }
+#endif
   if (error != nullptr) {
     // 此前把十进制 std::to_string 直接拼在 "0x" 后（看着像十六进制实则十进制），
     // 且非法指令/FP 异常路径传入的是 current_pc 而非地址，日志很误导。

@@ -91,7 +91,8 @@ public final class LocationInfoSnapshot {
                     latitude = best.getLatitude();
                     longitude = best.getLongitude();
                     altitude = best.hasAltitude() ? best.getAltitude() : 0;
-                    accuracy = best.hasAccuracy() ? best.getAccuracy() : 10;
+                    accuracy = (best.hasAccuracy() && best.getAccuracy() > 0f
+                            && best.getAccuracy() < 10000f) ? best.getAccuracy() : 10f;
                     time = best.getTime();
                 }
             }

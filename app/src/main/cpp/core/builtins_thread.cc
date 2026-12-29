@@ -1684,49 +1684,55 @@ void DumpNativeSpinSampleDiag() {
 }
 
 void DumpActiveGuestThreadsDiag() {
-  std::vector<VmThreadContext*> ctxs;
+  // 只读取解释器维护的无锁 sample_methods 快照（写端仅 ExecuteFrameWithSlots
+  // 更新），不并发读可变的 frame_stack。此前直接遍历 frame_stack 在运行中
+  // 线程上触发 SIGSEGV（16:03:37 实测），threaddiag 因此不可用。
+  struct Entry {
+    VmThreadContext* ctx;
+    std::string name;
+  };
+  std::vector<Entry> entries;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
-    ctxs = g_all_ctxs;
+    entries.reserve(g_all_ctxs.size());
+    for (VmThreadContext* c : g_all_ctxs) {
+      if (c == nullptr || c->exec_ctx == nullptr) continue;
+      entries.push_back(Entry{c, c->java_name});
+    }
   }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDiag", "dump total=%zu", ctxs.size());
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDiag", "dump total=%zu",
+                      entries.size());
   int emitted = 0;
-  for (VmThreadContext* c : ctxs) {
-    if (c == nullptr || c->exec_ctx == nullptr || emitted >= 400) continue;
+  for (const Entry& e : entries) {
+    if (emitted >= 400) break;
+    VmThreadContext* c = e.ctx;
     ExecutionContext* ec = c->exec_ctx;
-    int depth = ec->interpreter_depth.load(std::memory_order_relaxed);
-    std::vector<Frame*>& fs = ec->frame_stack;
+    const int depth = ec->interpreter_depth.load(std::memory_order_relaxed);
+    const int htid = ec->host_tid.load(std::memory_order_relaxed) != 0
+                         ? ec->host_tid.load(std::memory_order_relaxed)
+                         : c->host_tid.load(std::memory_order_relaxed);
+    const uint32_t sample_depth =
+        ec->sample_depth.load(std::memory_order_acquire);
     std::string chain;
-    int shown = 0;
-    for (auto it = fs.rbegin(); it != fs.rend() && shown < 14; ++it, ++shown) {
-      Frame* f = *it;
-      if (f == nullptr || f->method == nullptr) continue;
+    const uint32_t sd =
+        sample_depth > ExecutionContext::kSampleStackMax
+            ? ExecutionContext::kSampleStackMax
+            : sample_depth;
+    for (uint32_t i = 0; i < sd && i < 14; ++i) {
+      const VMethod* m = ec->sample_methods[sd - 1 - i].load(
+          std::memory_order_relaxed);
+      if (m == nullptr) continue;
       if (!chain.empty()) chain += " <- ";
-      if (f->method->declaring != nullptr)
-        chain += f->method->declaring->descriptor;
+      if (m->declaring != nullptr) chain += m->declaring->descriptor;
       chain += ".";
-      chain += f->method->name;
-      chain += "@";
-      chain += std::to_string(f->dex_pc);
+      chain += m->name;
     }
-    if (false) continue;
-    int htid = ec->host_tid.load(std::memory_order_relaxed);
-    if (htid == 0) htid = c->host_tid.load(std::memory_order_relaxed);
-    char oscomm[32] = {};
-    if (htid > 0) {
-      char pth[64];
-      snprintf(pth, sizeof(pth), "/proc/self/task/%d/comm", htid);
-      FILE* fp = fopen(pth, "r");
-      if (fp) { if (fgets(oscomm, sizeof(oscomm), fp)) { size_t n = strlen(oscomm); while (n && (oscomm[n-1]=='\n'||oscomm[n-1]=='\r')) oscomm[--n]=0; } fclose(fp); }
-    }
-    __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDiag",
-                        "host_tid=%d guest_tid=%lld oscomm=%s name=%s main=%d depth=%d blocked=%d nblock=%d natt=%d chain=%s",
-                        htid,
-                        (long long)c->tid, oscomm, c->java_name.c_str(), (int)c->is_main, depth,
-                        (int)ec->blocked_at_safepoint.load(std::memory_order_relaxed),
-                        (int)ec->native_block_depth,
-                        (int)c->native_attached.load(std::memory_order_relaxed),
-                        chain.c_str());
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmThreadDiag",
+        "host_tid=%d guest_tid=%lld name=%s main=%d depth=%d blocked=%d sample=%u chain=%s",
+        htid, (long long)c->tid, e.name.c_str(), (int)c->is_main, depth,
+        (int)ec->blocked_at_safepoint.load(std::memory_order_relaxed),
+        sample_depth, chain.c_str());
     emitted++;
   }
 }

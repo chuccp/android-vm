@@ -1351,7 +1351,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public boolean performClick() {
-        android.util.Log.i("NestVmTouchRoute", "performClick " + getClass().getName() + " enabled=" + mEnabled + " listener=" + (mOnClickListener == null ? "null" : mOnClickListener.getClass().getName()));
         if (!mEnabled && !mAllowClickWhenDisabled) return false;
         sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
         if (mOnClickListener != null) mOnClickListener.onClick(this);
@@ -1524,7 +1523,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             }
             case MotionEvent.ACTION_UP: {
                 final boolean wasPressed = mPressed;
-                if (mClickable) android.util.Log.i("NestVmTouchRoute", "up " + getClass().getName() + " pressed=" + wasPressed + " long=" + mHasPerformedLongPress + " cancelNext=" + mCancelNextUpEvent + " xy=" + event.getX() + "," + event.getY());
                 boolean clickHandled = false;
                 if (wasPressed && !mHasPerformedLongPress && !mCancelNextUpEvent) {
                     if (clickable) {

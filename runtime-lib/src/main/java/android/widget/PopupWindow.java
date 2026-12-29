@@ -35,6 +35,21 @@ public class PopupWindow {
     public PopupWindow() {
     }
 
+    /** AOSP 公开签名：PopupWindow(Context)。 */
+    public PopupWindow(Context context) {
+    }
+
+    /** AOSP 公开签名：PopupWindow(Context, AttributeSet)。 */
+    public PopupWindow(Context context, android.util.AttributeSet attrs) {
+    }
+
+    public PopupWindow(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
+    }
+
+    public PopupWindow(Context context, android.util.AttributeSet attrs, int defStyleAttr,
+                       int defStyleRes) {
+    }
+
     public PopupWindow(View contentView) {
         mContentView = contentView;
     }
@@ -55,6 +70,118 @@ public class PopupWindow {
         mWidth = width;
         mHeight = height;
         mFocusable = focusable;
+    }
+
+    private boolean mTouchable = true;
+    private boolean mClippingEnabled = true;
+    private boolean mTouchModal = true;
+    private boolean mOverlapAnchor;
+    private int mAnimationStyle = -1;
+    private int mInputMethodMode;
+    private int mSoftInputMode;
+    private int mWindowLayoutType;
+    private View.OnTouchListener mTouchInterceptor;
+
+    public void setTouchable(boolean touchable) {
+        mTouchable = touchable;
+    }
+
+    public boolean isTouchable() {
+        return mTouchable;
+    }
+
+    public void setClippingEnabled(boolean enabled) {
+        mClippingEnabled = enabled;
+    }
+
+    public boolean isClippingEnabled() {
+        return mClippingEnabled;
+    }
+
+    public void setTouchModal(boolean touchModal) {
+        mTouchModal = touchModal;
+    }
+
+    public boolean isTouchModal() {
+        return mTouchModal;
+    }
+
+    public void setElevation(float elevation) {
+    }
+
+    public void setTouchInterceptor(View.OnTouchListener listener) {
+        mTouchInterceptor = listener;
+    }
+
+    public void setWindowLayoutMode(int widthSpec, int heightSpec) {
+    }
+
+    public void setAnimationStyle(int animationStyle) {
+        mAnimationStyle = animationStyle;
+    }
+
+    public int getAnimationStyle() {
+        return mAnimationStyle;
+    }
+
+    public void setInputMethodMode(int mode) {
+        mInputMethodMode = mode;
+    }
+
+    public int getInputMethodMode() {
+        return mInputMethodMode;
+    }
+
+    public void setSoftInputMode(int mode) {
+        mSoftInputMode = mode;
+    }
+
+    public int getSoftInputMode() {
+        return mSoftInputMode;
+    }
+
+    public void setOverlapAnchor(boolean overlapAnchor) {
+        mOverlapAnchor = overlapAnchor;
+    }
+
+    public boolean getOverlapAnchor() {
+        return mOverlapAnchor;
+    }
+
+    public boolean isAboveAnchor() {
+        return false;
+    }
+
+    public void setEpicenterBounds(android.graphics.Rect bounds) {
+    }
+
+    public void setEnterTransition(android.transition.Transition transition) {
+    }
+
+    public void setExitTransition(android.transition.Transition transition) {
+    }
+
+    public void setIsClippedToScreen(boolean isClippedToScreen) {
+    }
+
+    public void setWindowLayoutType(int layoutType) {
+        mWindowLayoutType = layoutType;
+    }
+
+    public int getWindowLayoutType() {
+        return mWindowLayoutType;
+    }
+
+    public int getMaxAvailableHeight(View anchor) {
+        return getMaxAvailableHeight(anchor, 0);
+    }
+
+    public int getMaxAvailableHeight(View anchor, int yOffset) {
+        return 1920;
+    }
+
+    public int getMaxAvailableHeight(View anchor, int yOffset, boolean ignoreGravity) {
+        return 1920;
     }
 
     public void setContentView(View contentView) {
@@ -141,6 +268,27 @@ public class PopupWindow {
         anchor.getLocationOnScreen(location);
         showAtLocation(anchor, 0, location[0] + xoff,
                 location[1] + anchor.getHeight() + yoff);
+    }
+
+    public void showAsDropDown(View anchor, int xoff, int yoff, int gravity) {
+        showAsDropDown(anchor, xoff, yoff);
+    }
+
+    public void update(View anchor, int width, int height, int xoff, int yoff) {
+        if (mWidth != width || mHeight != height) {
+            mWidth = width;
+            mHeight = height;
+        }
+        if (mShowing) showAsDropDown(anchor, xoff, yoff);
+    }
+
+    public void update(int x, int y, int width, int height) {
+        mWidth = width;
+        mHeight = height;
+    }
+
+    public void update(View anchor, int width, int height) {
+        update(anchor, width, height, 0, 0);
     }
 
     public void dismiss() {

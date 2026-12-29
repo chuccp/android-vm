@@ -97,9 +97,11 @@ bool IsNativeIntegerVectorInstruction(uint32_t instruction) {
     return true;
   }
   const uint32_t shift_narrow = instruction & 0xAF00FC00u;
-  if (shift_narrow == 0x0F009400u || shift_narrow == 0x0F009C00u ||
-      shift_narrow == 0x2F009400u || shift_narrow == 0x2F009C00u ||
-      shift_narrow == 0x2F008400u || shift_narrow == 0x2F008C00u) {
+  if (((instruction >> 19) & 0xFu) != 0 &&
+      (shift_narrow == 0x0F008400u || shift_narrow == 0x0F008C00u ||
+       shift_narrow == 0x0F009400u || shift_narrow == 0x0F009C00u ||
+       shift_narrow == 0x2F009400u || shift_narrow == 0x2F009C00u ||
+       shift_narrow == 0x2F008400u || shift_narrow == 0x2F008C00u)) {
     return true;
   }
   const uint32_t reduction = instruction & 0xBF3FFC00u;

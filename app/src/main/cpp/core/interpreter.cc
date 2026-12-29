@@ -15,6 +15,7 @@
 //   这样 32-bit vreg 槽宽下引用/wide 无损（宿主 64 位指针不可截断）。
 //   regs 容量 = 2 * (registers_size + 1)；payload[registers_size] 为返回值槽。
 #include "core/interpreter.h"
+#include "core/java_jit.h"
 #include "core/object_access.h"
 #include "core/execution_context.h"
 #include "core/thread_runtime.h"
@@ -3092,6 +3093,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     return false;
   }
   const dex::CodeItem* code = method->Code();
+  if (JavaJitEnabled()) JavaJitOnInvoke(state, method);
 
   Frame frame;
   frame.method = method;
@@ -3160,6 +3162,90 @@ __attribute__((always_inline)) inline VMethod* CachedMethod(const VMethod* metho
              ? dc->methods.Load(idx)
              : nullptr;
 }
+
+
+// 单独抽出 invoke 族指令语义：解释器 switch 与 Java JIT 的 invoke helper 共用，
+// 避免两处派发/参数铺陈/异常语义分叉。ins 指向当前 DEX 指令（ins[0] 已含 op）。
+bool ExecuteInvokeOpcode(VMState& state, ExecutionContext* context, Frame& frame,
+                         uint32_t pc, uint32_t op, const uint16_t* ins,
+                         Value* result, ObjHeader*& pending_exception) {
+  const VMethod* method = frame.method;
+  bool is_range = op >= dex::kInvokeVirtualRange;
+  CallSite cs = is_range ? DecodeCallSite3rc(ins) : DecodeCallSite35c(ins);
+  InvokeKind kind;
+  if (op == dex::kInvokeVirtual || op == dex::kInvokeVirtualRange) {
+    kind = InvokeKind::kVirtual;
+  } else if (op == dex::kInvokeSuper || op == dex::kInvokeSuperRange) {
+    kind = InvokeKind::kSuper;
+  } else if (op == dex::kInvokeDirect || op == dex::kInvokeDirectRange) {
+    kind = InvokeKind::kDirect;
+  } else if (op == dex::kInvokeStatic || op == dex::kInvokeStaticRange) {
+    kind = InvokeKind::kStatic;
+  } else {
+    kind = InvokeKind::kInterface;
+  }
+  VMethod* resolved = CachedMethod(method, cs.idx);
+  if (resolved == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+    resolved = state.linker->ResolveMethod(method->DexFile(), cs.idx, &state);
+  }
+  if (resolved == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
+    // marker 形回落：d8 把 MethodHandle.invokeBasic/linkTo* 调用点脱糖为
+    // 【精确 proto method id 的常规 invoke】（非 invoke-polymorphic opcode；
+    // VarHandle accessor 才走 opcode 形）。method id 的 proto 即调用点 proto，
+    // 按名回落到 DoPolymorphicCall（java.lang.invoke 三类上的未解析调用）。
+    const dex::MethodId& rmid = method->DexFile()->GetMethodId(cs.idx);
+    std::string rdecl(method->DexFile()->GetTypeDescriptor(rmid.class_idx));
+    if (rdecl == "Ljava/lang/invoke/MethodHandle;" ||
+        rdecl == "Ljava/lang/invoke/MethodHandleNatives;" ||
+        rdecl == "Ljava/lang/invoke/VarHandle;") {
+      Value call_result{};
+      if (!DoPolymorphicCall(state, frame, cs, rmid.proto_idx, &call_result)) return false;
+      *result = call_result;
+      return true;
+    }
+  }
+  if (resolved == nullptr) {
+    // ART 诊断语义（art_method.cc / interpreter_common）：区分【声明类解析/定义失败】
+    // 与【类在但方法缺失】——前者 NoClassDefFoundError（类级失败），后者
+    // NoSuchMethodError。此前一律报 NoSuchMethodError 会把类定义/链接失败误诊为方法缺失
+    // （如 Math.<clinit> 依赖缺失导致类无法初始化的上游、DefineClass 中途失败留残骸）。
+    if (state.linker != nullptr && method->DexFile() != nullptr) {
+      const dex::MethodId& rmid = method->DexFile()->GetMethodId(cs.idx);
+      VClass* rdecl = state.linker->ResolveType(method->DexFile(), rmid.class_idx);
+      if (rdecl == nullptr) {
+        state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
+                       TypeRefStr(method->DexFile(), rmid.class_idx) +
+                           " (define/link failed: " + state.linker->last_error() + ")");
+      } else {
+        state.ThrowNew("Ljava/lang/NoSuchMethodError;",
+                       MethodRefStr(method->DexFile(), cs.idx));
+      }
+    } else {
+      state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodRefStr(method->DexFile(), cs.idx));
+    }
+    return false;
+  }
+  if (kind == InvokeKind::kStatic && !EnsureClassInitialized(state, resolved->declaring)) {
+    return false;
+  }
+  Value call_result{};
+  if (!DoCall(state, context, frame, resolved, kind, cs, &call_result, pending_exception)) {
+    // 异常驱动控制流：DoCall 失败必须挂 pending exception（否则本 pc 无前进
+    // 无限重试——intrinsic 裸 *ok=false 挂死根因防御）。无异常按内部错误兜底。
+    // 收卷时 InvokeMethodWithContext 挂 ThreadDeath，同样走这里分发到
+    // 当前帧的 catch/finally（不能直接 return false 跳过 finally）。
+    if (pending_exception == nullptr) {
+      if (GuestExecutionCancelled()) return false;
+      state.ThrowNew("Ljava/lang/InternalError;",
+                     "call failed without exception: " + MethodSigStr(resolved));
+    }
+    return false;
+  }
+  *result = call_result;
+  (void)pc;
+  return true;
+}
+
 
 // ---- 字段指令快路径辅助 ----
 inline __attribute__((noinline)) VField* ResolveFieldSlow(VMState& state,
@@ -3357,6 +3443,7 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
   const uint16_t* insns = code->insns;
   const uint32_t insns_size = code->insns_size;
   const uint32_t return_slot = nregs;
+  frame.regs.payload(return_slot) = 0;
 
   Value pending_result{};  // invoke/filled-new-array 结果，move-result* 读取
   ObjHeader* delivered = nullptr;  // handler 入口待 move-exception 取走的异常
@@ -3450,6 +3537,17 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       }
     }
   } guard{&frame_stack, &frame, context, sampling_frames};
+
+  if (void* jit_entry = method->JitEntry()) {
+    const JitRunResult jr = JavaJitRun(state, context, frame, jit_entry);
+    if (jr == JitRunResult::kReturned) return true;
+    if (jr == JitRunResult::kAborted) return false;
+    // kBailToInterpreter：frame.dex_pc 已指向需要解释器接手的指令。
+    // JIT 内 invoke helper 的成功结果写在 return_slot；若紧随其后的
+    // move-result 之前发生 bailout，解释器本地 pending_result 需要从该槽
+    // 恢复（普通入口该槽为 0，不改变纯解释路径语义）。
+    pending_result.l = static_cast<int64_t>(frame.regs.payload(return_slot));
+  }
 
   for (;;) {
     // 异常停步：当前 frame 查 handler；未命中 unwind 递交 caller
@@ -4184,76 +4282,10 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       case dex::kInvokeDirectRange:
       case dex::kInvokeStaticRange:
       case dex::kInvokeInterfaceRange: {
-        bool is_range = op >= dex::kInvokeVirtualRange;
-        CallSite cs = is_range ? DecodeCallSite3rc(ins) : DecodeCallSite35c(ins);
-        InvokeKind kind;
-        if (op == dex::kInvokeVirtual || op == dex::kInvokeVirtualRange) {
-          kind = InvokeKind::kVirtual;
-        } else if (op == dex::kInvokeSuper || op == dex::kInvokeSuperRange) {
-          kind = InvokeKind::kSuper;
-        } else if (op == dex::kInvokeDirect || op == dex::kInvokeDirectRange) {
-          kind = InvokeKind::kDirect;
-        } else if (op == dex::kInvokeStatic || op == dex::kInvokeStaticRange) {
-          kind = InvokeKind::kStatic;
-        } else {
-          kind = InvokeKind::kInterface;
-        }
-        VMethod* resolved = CachedMethod(method, cs.idx);
-        if (resolved == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
-          resolved = state.linker->ResolveMethod(method->DexFile(), cs.idx, &state);
-        }
-        if (resolved == nullptr && state.linker != nullptr && method->DexFile() != nullptr) {
-          // marker 形回落：d8 把 MethodHandle.invokeBasic/linkTo* 调用点脱糖为
-          // 【精确 proto method id 的常规 invoke】（非 invoke-polymorphic opcode；
-          // VarHandle accessor 才走 opcode 形）。method id 的 proto 即调用点 proto，
-          // 按名回落到 DoPolymorphicCall（java.lang.invoke 三类上的未解析调用）。
-          const dex::MethodId& rmid = method->DexFile()->GetMethodId(cs.idx);
-          std::string rdecl(method->DexFile()->GetTypeDescriptor(rmid.class_idx));
-          if (rdecl == "Ljava/lang/invoke/MethodHandle;" ||
-              rdecl == "Ljava/lang/invoke/MethodHandleNatives;" ||
-              rdecl == "Ljava/lang/invoke/VarHandle;") {
-            Value call_result{};
-            if (!DoPolymorphicCall(state, frame, cs, rmid.proto_idx, &call_result)) continue;
-            pending_result = call_result;
-            break;
-          }
-        }
-        if (resolved == nullptr) {
-          // ART 诊断语义（art_method.cc / interpreter_common）：区分【声明类解析/定义失败】
-          // 与【类在但方法缺失】——前者 NoClassDefFoundError（类级失败），后者
-          // NoSuchMethodError。此前一律报 NoSuchMethodError 会把类定义/链接失败误诊为方法缺失
-          // （如 Math.<clinit> 依赖缺失导致类无法初始化的上游、DefineClass 中途失败留残骸）。
-          if (state.linker != nullptr && method->DexFile() != nullptr) {
-            const dex::MethodId& rmid = method->DexFile()->GetMethodId(cs.idx);
-            VClass* rdecl = state.linker->ResolveType(method->DexFile(), rmid.class_idx);
-            if (rdecl == nullptr) {
-              state.ThrowNew("Ljava/lang/NoClassDefFoundError;",
-                             TypeRefStr(method->DexFile(), rmid.class_idx) +
-                                 " (define/link failed: " + state.linker->last_error() + ")");
-            } else {
-              state.ThrowNew("Ljava/lang/NoSuchMethodError;",
-                             MethodRefStr(method->DexFile(), cs.idx));
-            }
-          } else {
-            state.ThrowNew("Ljava/lang/NoSuchMethodError;", MethodRefStr(method->DexFile(), cs.idx));
-          }
-          continue;
-        }
-        if (kind == InvokeKind::kStatic && !EnsureClassInitialized(state, resolved->declaring)) {
-          continue;
-        }
         Value call_result{};
-        if (!DoCall(state, context, frame, resolved, kind, cs, &call_result, pending_exception)) {
-          // 异常驱动控制流：DoCall 失败必须挂 pending exception（否则本 pc 无前进
-          // 无限重试——intrinsic 裸 *ok=false 挂死根因防御）。无异常按内部错误兜底。
-          // 收卷时 InvokeMethodWithContext 挂 ThreadDeath，同样走这里分发到
-          // 当前帧的 catch/finally（不能直接 return false 跳过 finally）。
-          if (pending_exception == nullptr) {
-            if (GuestExecutionCancelled()) return false;
-            state.ThrowNew("Ljava/lang/InternalError;",
-                           "call failed without exception: " + MethodSigStr(resolved));
-          }
-          continue;  // dex_pc 不前进
+        if (!ExecuteInvokeOpcode(state, context, frame, pc, op, ins, &call_result,
+                                 pending_exception)) {
+          continue;
         }
         pending_result = call_result;
         break;
@@ -4589,6 +4621,534 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
     }
     frame.dex_pc = next_pc;
   }
+}
+
+
+// ============================================================================
+// Java DEX JIT（core/java_jit.cc）调用的解释器语义 helper。
+// 这些函数只做「单条 DEX 指令」语义，JIT 通过函数指针 blr 调用；失败时把异常
+// 挂到当前 ExecutionContext 的 pending_exception，由 JIT bailout 回解释器处理
+// catch/unwind（与纯解释执行路径完全同源）。
+// ============================================================================
+
+bool JavaJitInvokeOpcode(VMState& state, ExecutionContext* context, Frame& frame,
+                         uint32_t pc) {
+  if (frame.method == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  const uint32_t op = ins[0] & 0xffu;
+  if (!(op >= dex::kInvokeVirtual && op <= dex::kInvokeInterfaceRange)) return false;
+  frame.dex_pc = pc;
+  Value call_result{};
+  ObjHeader*& pending_exception =
+      context != nullptr ? context->pending_exception : state.pending_exception.Fallback();
+  if (!ExecuteInvokeOpcode(state, context, frame, pc, op, ins, &call_result,
+                           pending_exception)) {
+    return false;
+  }
+  // 与 ExecuteFrameWithSlots 的 pending_result 槽同语义：move-result* 从
+  // return_slot（frame.regs.payload(registers_size)）读取。
+  frame.regs.payload(code->registers_size) = call_result.l;
+  return true;
+}
+
+bool JavaJitInvokePolymorphicOpcode(VMState& state, ExecutionContext* context,
+                                    Frame& frame, uint32_t pc) {
+  (void)context;
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  const uint32_t op = ins[0] & 0xffu;
+  if (op != dex::kInvokePolymorphic && op != dex::kInvokePolymorphicRange) return false;
+  frame.dex_pc = pc;
+  const bool is_range = op == dex::kInvokePolymorphicRange;
+  CallSite cs = is_range ? DecodeCallSite3rc(ins) : DecodeCallSite35c(ins);
+  Value call_result{};
+  if (!DoPolymorphicCall(state, frame, cs, ins[3], &call_result)) return false;
+  frame.regs.payload(code->registers_size) = call_result.l;
+  return true;
+}
+
+bool JavaJitStaticFieldOpcode(VMState& state, ExecutionContext* context, Frame& frame,
+                              uint32_t pc) {
+  (void)context;
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  const uint32_t op = ins[0] & 0xffu;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  bool is_get = op >= dex::kSget && op <= dex::kSgetShort;
+  if (!is_get && !(op >= dex::kSput && op <= dex::kSputShort)) return false;
+  frame.dex_pc = pc;
+  VMethod* method = frame.method;
+  VField* f = CachedField(method, ins[1]);
+  if (f == nullptr && state.linker != nullptr) {
+    f = state.linker->ResolveField(method->DexFile(), ins[1]);
+  }
+  if (f == nullptr) {
+    state.ThrowNew("Ljava/lang/NoSuchFieldError;", FieldRefStr(method->DexFile(), ins[1]));
+    return false;
+  }
+  if (!EnsureClassInitialized(state, f->declaring)) return false;
+  VClass* decl = f->declaring;
+  if (decl == nullptr || f->offset >= decl->static_storage.size()) {
+    state.ThrowNew("Ljava/lang/NoSuchFieldError;",
+                   FieldRefStr(method->DexFile(), ins[1]) + " storage missing");
+    return false;
+  }
+  Value& slot = decl->static_storage[f->offset];
+  Narrow n = Narrow::kWord;
+  uint8_t kind = is_get ? static_cast<uint8_t>(op - dex::kSget)
+                        : static_cast<uint8_t>(op - dex::kSput);
+  switch (kind) {
+    case 1: n = Narrow::kWide; break;
+    case 2: n = Narrow::kRef; break;
+    case 3: n = Narrow::kBool; break;
+    case 4: n = Narrow::kByte; break;
+    case 5: n = Narrow::kChar; break;
+    case 6: n = Narrow::kShort; break;
+    default: break;
+  }
+  const bool static_volatile = (f->access_flags & 0x40u) != 0;
+  if (is_get) {
+    uint64_t raw_bits = static_volatile ? LoadSlotVolatile(&slot)
+                                        : static_cast<uint64_t>(slot.l);
+    uint64_t bits = NarrowRead(n, raw_bits);
+    if (n == Narrow::kWide) {
+      SetWideP(frame, aa, bits);
+    } else {
+      SetP(frame, aa, bits);
+    }
+  } else {
+    const uint64_t bits = NarrowWrite(n, GetP(frame, aa));
+    if (static_volatile) {
+      StoreSlotVolatile(&slot, bits);
+    } else {
+      slot.l = static_cast<int64_t>(bits);
+    }
+  }
+  return true;
+}
+
+bool JavaJitConstStringOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  const uint32_t op = ins[0] & 0xffu;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  if (op != dex::kConstString && op != dex::kConstStringJumbo) return false;
+  frame.dex_pc = pc;
+  const uint32_t idx = op == dex::kConstString
+                           ? static_cast<uint32_t>(ins[1])
+                           : static_cast<uint32_t>(ins[1] | (ins[2] << 16));
+  VString* s = CachedString(frame.method, idx);
+  if (s == nullptr && state.linker != nullptr) {
+    s = state.linker->ResolveString(frame.method->DexFile(), idx);
+  }
+  if (s == nullptr) {
+    ThrowOOM(state, "const-string resolve failed");
+    return false;
+  }
+  SetRef(frame, aa, reinterpret_cast<ObjHeader*>(s));
+  return true;
+}
+
+bool JavaJitNewInstanceOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kNewInstance) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  VMethod* method = frame.method;
+  VClass* k = CachedType(method, ins[1]);
+  if (k == nullptr && state.linker != nullptr) {
+    k = state.linker->ResolveType(method->DexFile(), ins[1], &state);
+  }
+  if (k == nullptr) {
+    ThrowTypeResolveError(state, method->DexFile(), ins[1]);
+    return false;
+  }
+  if (k->is_array || k->is_primitive || k->IsInterface() || k->IsAbstract()) {
+    state.ThrowNew("Ljava/lang/InstantiationError;", k->descriptor);
+    return false;
+  }
+  if (!EnsureClassInitialized(state, k)) return false;
+  VObject* obj = state.linker != nullptr ? state.linker->AllocObject(k) : nullptr;
+  if (obj == nullptr) {
+    ThrowOOM(state, "new-instance allocation failed");
+    return false;
+  }
+  SetRef(frame, aa, reinterpret_cast<ObjHeader*>(obj));
+  return true;
+}
+
+bool JavaJitNewArrayOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kNewArray) return false;
+  const uint32_t a4 = (ins[0] >> 8) & 0xfu;
+  const uint32_t b4 = (ins[0] >> 12) & 0xfu;
+  frame.dex_pc = pc;
+  int32_t length = GetI(frame, b4);
+  if (length < 0) {
+    state.ThrowNew("Ljava/lang/NegativeArraySizeException;", std::to_string(length));
+    return false;
+  }
+  VMethod* method = frame.method;
+  VClass* k = CachedType(method, ins[1]);
+  if (k == nullptr && state.linker != nullptr) {
+    k = state.linker->ResolveType(method->DexFile(), ins[1], &state);
+  }
+  if (k == nullptr) {
+    ThrowTypeResolveError(state, method->DexFile(), ins[1]);
+    return false;
+  }
+  VArray* arr = state.linker != nullptr ? state.linker->AllocArray(k, length) : nullptr;
+  if (arr == nullptr) {
+    ThrowOOM(state, "new-array allocation failed");
+    return false;
+  }
+  SetRef(frame, a4, reinterpret_cast<ObjHeader*>(arr));
+  return true;
+}
+
+bool JavaJitFilledNewArrayOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  const uint32_t op = ins[0] & 0xffu;
+  if (op != dex::kFilledNewArray && op != dex::kFilledNewArrayRange) return false;
+  frame.dex_pc = pc;
+  VMethod* method = frame.method;
+  CallSite cs = (op == dex::kFilledNewArray) ? DecodeCallSite35c(ins) : DecodeCallSite3rc(ins);
+  int32_t length = cs.count;
+  VClass* k = CachedType(method, cs.idx);
+  if (k == nullptr && state.linker != nullptr) {
+    k = state.linker->ResolveType(method->DexFile(), cs.idx, &state);
+  }
+  if (k == nullptr) {
+    ThrowTypeResolveError(state, method->DexFile(), cs.idx);
+    return false;
+  }
+  VArray* arr = state.linker != nullptr ? state.linker->AllocArray(k, length) : nullptr;
+  if (arr == nullptr) {
+    ThrowOOM(state, "filled-new-array allocation failed");
+    return false;
+  }
+  VClass* comp = k->component_type;
+  bool ref_comp = comp != nullptr && (comp->descriptor[0] == 'L' || comp->descriptor[0] == '[');
+  for (int32_t i = 0; i < length; i++) {
+    uint32_t src = WordReg(cs, static_cast<uint32_t>(i));
+    if (ref_comp) {
+      arr->store_raw(i, static_cast<uint64_t>(
+                             reinterpret_cast<uintptr_t>(GetRef(frame, src))));
+    } else {
+      arr->store_raw(i, NarrowWrite(Narrow::kWord, GetP(frame, src)));
+    }
+  }
+  frame.regs.payload(code->registers_size) =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(arr));
+  return true;
+}
+
+bool JavaJitCheckCastOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kCheckCast) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  ObjHeader* obj = GetRef(frame, aa);
+  if (obj == nullptr) return true;
+  if (!CheckRef(state, frame, obj, aa, "check-cast")) return false;
+  VMethod* method = frame.method;
+  VClass* target = CachedType(method, ins[1]);
+  if (target == nullptr && state.linker != nullptr) {
+    target = state.linker->ResolveType(method->DexFile(), ins[1], &state);
+  }
+  if (target == nullptr) {
+    ThrowTypeResolveError(state, method->DexFile(), ins[1]);
+    return false;
+  }
+  VClass* obj_klass = obj->klass;
+  bool mirror = false;
+  if (obj_klass == nullptr && state.linker != nullptr) {
+    VClass* class_class = state.linker->FindClass("Ljava/lang/Class;");
+    mirror = class_class != nullptr &&
+             (target == class_class || target->descriptor == "Ljava/lang/Object;");
+    obj_klass = class_class;
+  }
+  if (!mirror && (obj_klass == nullptr || !target->IsAssignableFrom(obj_klass))) {
+    std::string from = obj_klass != nullptr ? obj_klass->descriptor : "null";
+    ThrowClassCastException(state, from, target->descriptor);
+    return false;
+  }
+  return true;
+}
+
+bool JavaJitInstanceOfOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kInstanceOf) return false;
+  const uint32_t a4 = (ins[0] >> 8) & 0xfu;
+  const uint32_t b4 = (ins[0] >> 12) & 0xfu;
+  frame.dex_pc = pc;
+  ObjHeader* obj = GetRef(frame, b4);
+  if (obj != nullptr && !CheckRef(state, frame, obj, b4, "instance-of")) return false;
+  VMethod* method = frame.method;
+  VClass* target = CachedType(method, ins[1]);
+  if (target == nullptr && state.linker != nullptr) {
+    target = state.linker->ResolveType(method->DexFile(), ins[1], &state);
+  }
+  if (target == nullptr) {
+    ThrowTypeResolveError(state, method->DexFile(), ins[1]);
+    return false;
+  }
+  bool inst = false;
+  if (obj != nullptr) {
+    VClass* obj_klass = obj->klass;
+    if (obj_klass == nullptr && state.linker != nullptr) {
+      VClass* class_class = state.linker->FindClass("Ljava/lang/Class;");
+      inst = class_class != nullptr &&
+             (target == class_class || target->descriptor == "Ljava/lang/Object;");
+    } else {
+      inst = obj_klass != nullptr && target->IsAssignableFrom(obj_klass);
+    }
+  }
+  SetI(frame, a4, inst ? 1 : 0);
+  return true;
+}
+
+bool JavaJitConstClassOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr || frame.method->DexFile() == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kConstClass) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  VMethod* method = frame.method;
+  VClass* k = CachedType(method, ins[1]);
+  if (k == nullptr && state.linker != nullptr) {
+    k = state.linker->ResolveType(method->DexFile(), ins[1], &state);
+  }
+  if (k == nullptr) {
+    ThrowTypeResolveError(state, method->DexFile(), ins[1]);
+    return false;
+  }
+  if (k->klass == nullptr && state.linker != nullptr) {
+    k->klass = state.linker->FindClass("Ljava/lang/Class;");
+  }
+  SetRef(frame, aa, reinterpret_cast<ObjHeader*>(k));
+  return true;
+}
+
+bool JavaJitThrowOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kThrow) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  ObjHeader* ex = GetRef(frame, aa);
+  if (ex == nullptr) {
+    ThrowNullPointerException(state, "throw null");
+    return false;
+  }
+  if (!CheckRef(state, frame, ex, aa, "throw")) return false;
+  state.Throw(ex);
+  return false;
+}
+
+bool JavaJitAputObjectOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kAputObject) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  const uint32_t arr_reg = ins[1] & 0xffu;
+  const uint32_t idx_reg = (ins[1] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  ObjHeader* obj = GetRef(frame, arr_reg);
+  if (obj == nullptr) {
+    ThrowNullPointerException(state, "aput on null array");
+    return false;
+  }
+  VArray* arr = static_cast<VArray*>(obj);
+  int32_t idx = GetI(frame, idx_reg);
+  if (static_cast<uint32_t>(idx) >= static_cast<uint32_t>(arr->length)) {
+    ThrowArrayIndexOutOfBoundsException(state, idx, arr->length);
+    return false;
+  }
+  ObjHeader* val = GetRef(frame, aa);
+  if (val != nullptr) {
+    if (state.heap != nullptr && !state.heap->IsHeapPointer(val)) {
+      state.ThrowNew("Ljava/lang/NullPointerException;",
+                     "aput-object with non-heap reference");
+      return false;
+    }
+    VClass* comp = arr->klass != nullptr ? arr->klass->component_type : nullptr;
+    if (comp != nullptr && val->klass != nullptr && !comp->IsAssignableFrom(val->klass)) {
+      state.ThrowNew("Ljava/lang/ArrayStoreException;",
+                     (val->klass->descriptor + " into " + arr->klass->descriptor));
+      return false;
+    }
+  }
+  arr->store_raw(idx, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(val)));
+  return true;
+}
+
+bool JavaJitMonitorEnterOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kMonitorEnter) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  ObjHeader* obj = GetRef(frame, aa);
+  if (obj == nullptr) {
+    ThrowNullPointerException(state, "monitor-enter on null");
+    return false;
+  }
+  if (!CheckRef(state, frame, obj, aa, "monitor-enter")) return false;
+  MonitorEnterImpl(state, obj);
+  return !state.HasPendingException();
+}
+
+bool JavaJitMonitorExitOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kMonitorExit) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  ObjHeader* obj = GetRef(frame, aa);
+  if (obj == nullptr) {
+    ThrowNullPointerException(state, "monitor-exit on null");
+    return false;
+  }
+  if (!CheckRef(state, frame, obj, aa, "monitor-exit")) return false;
+  return MonitorExitImpl(state, obj);
+}
+
+bool JavaJitFillArrayDataOpcode(VMState& state, Frame& frame, uint32_t pc) {
+  if (frame.method == nullptr) return false;
+  const dex::CodeItem* code = frame.method->Code();
+  if (code == nullptr || pc >= code->insns_size) return false;
+  const uint16_t* ins = code->insns + pc;
+  if ((ins[0] & 0xffu) != dex::kFillArrayData) return false;
+  const uint32_t aa = (ins[0] >> 8) & 0xffu;
+  frame.dex_pc = pc;
+  ObjHeader* obj = GetRef(frame, aa);
+  if (obj == nullptr) {
+    ThrowNullPointerException(state, "fill-array-data on null");
+    return false;
+  }
+  VArray* arr = static_cast<VArray*>(obj);
+  int32_t payload_delta = static_cast<int32_t>(ins[1] | (ins[2] << 16));
+  const uint16_t* payload = ins + payload_delta;
+  if (payload_delta < 0 || pc + payload_delta >= code->insns_size ||
+      payload[0] != dex::kArrayDataPayload) {
+    ThrowIllegalArgumentException(state, "bad fill-array-data payload");
+    return false;
+  }
+  uint32_t elem_width = payload[1];
+  uint32_t size = static_cast<uint32_t>(payload[2]) | (static_cast<uint32_t>(payload[3]) << 16);
+  if (static_cast<uint32_t>(arr->length) != size) {
+    ThrowIllegalArgumentException(state, "fill-array-data length mismatch");
+    return false;
+  }
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(payload + 4);
+  VClass* comp = arr->klass != nullptr ? arr->klass->component_type : nullptr;
+  for (uint32_t i = 0; i < size; i++) {
+    uint64_t raw = 0;
+    for (uint32_t b = 0; b < elem_width && b < 8; b++) {
+      raw |= static_cast<uint64_t>(data[i * elem_width + b]) << (8 * b);
+    }
+    uint64_t slot;
+    if (comp == nullptr || comp->descriptor[0] == 'L' || comp->descriptor[0] == '[') {
+      slot = 0;
+    } else {
+      switch (comp->primitive_type) {
+        case 'Z':
+        case 'B':
+          slot = NarrowWrite(Narrow::kByte, raw);
+          break;
+        case 'S':
+          slot = NarrowWrite(Narrow::kShort, raw);
+          break;
+        case 'C':
+          slot = NarrowWrite(Narrow::kChar, raw);
+          break;
+        case 'J':
+        case 'D':
+          slot = raw;
+          break;
+        default:
+          slot = NarrowWrite(Narrow::kWord, raw);
+          break;
+      }
+    }
+    arr->store_raw(i, slot);
+  }
+  return true;
+}
+
+bool JavaJitBackedgeCheck(VMState& state, ExecutionContext* context) {
+  (void)context;
+  if (__builtin_expect(state.execution_cancel_requested.load(std::memory_order_relaxed) ||
+                           state.session_stop_requested.load(std::memory_order_relaxed),
+                       0)) {
+    return false;
+  }
+  if (__builtin_expect(g_stw_requested.load(std::memory_order_relaxed) ||
+                           state.session_suspended.load(std::memory_order_relaxed),
+                       0)) {
+    GuestSafepointPoll();
+    if (__builtin_expect(state.execution_cancel_requested.load(std::memory_order_relaxed) ||
+                             state.session_stop_requested.load(std::memory_order_relaxed),
+                         0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int32_t JavaJitThrowNull(VMState& state, Frame& frame, int32_t what) {
+  (void)frame;
+  const char* msg = "null reference";
+  switch (what) {
+    case 0: msg = "array-length on null"; break;
+    case 1: msg = "aget on null array"; break;
+    case 2: msg = "aput on null array"; break;
+    case 3: msg = "iget on null receiver"; break;
+    case 4: msg = "iput on null receiver"; break;
+    default: break;
+  }
+  ThrowNullPointerException(state, msg);
+  return 0;
+}
+
+int32_t JavaJitThrowBounds(VMState& state, Frame& frame, int32_t idx, int32_t len) {
+  (void)frame;
+  ThrowArrayIndexOutOfBoundsException(state, idx, len);
+  return 0;
 }
 
 }  // namespace nestvm::runtime

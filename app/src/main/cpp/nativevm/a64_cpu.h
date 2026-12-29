@@ -587,9 +587,13 @@ private:
   // 256 槽 × 32B = 8KB/线程（原 512 槽 = 16KB/线程），按需分配。
   static constexpr size_t kNativeBlockCacheSize = 256;
   NativeBlockCacheEntry* native_block_cache_ = nullptr;
-  // JIT 热度表：直接映射，记录每个 guest PC 的解释执行次数，达到门槛才编译。
-  // 冷代码因此留在解释器里，不再占用代码页与每块约 530B 元数据。
-  static constexpr size_t kJitHotnessSize = 512;
+  // JIT 热度表：4 路组相联（1024 组 × 4 路），记录每个 guest PC 的解释执行
+  // 次数，达到门槛才编译。此前 512 项直接映射：热循环被拆成多个基本块时，
+  // 两个 PC 哈希到同一槽会互相清零计数，永远到不了门槛，该线程此后全速在
+  // 解释器里空转（实测多个 guest 线程 80-90% CPU 卡在 Step 忙等）。
+  static constexpr size_t kJitHotnessSize = 4096;
+  static constexpr size_t kJitHotnessSets = 1024;
+  static constexpr size_t kJitHotnessWays = 4;
   struct JitHotnessEntry {
     uint64_t pc;
     uint32_t count;

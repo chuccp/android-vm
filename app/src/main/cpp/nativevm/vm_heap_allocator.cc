@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace nestvm::nativevm {
@@ -31,7 +32,57 @@ thread_local uint64_t g_trace_guest_lr = 0;
 thread_local uint32_t g_trace_guest_tid = 0;
 thread_local uint64_t g_trace_guest_seq = 0;
 
+// 每线程小对象 tcache：libzstd 解压等 guest 原生代码会高频 malloc/free
+// 小对象，全部经过全局 mutex 时多个热线程在 futex 上互相等待（实测 3 个
+// 线程各占 80-90% CPU 且堆栈都停在 GuestHeapAllocator 锁）。tcache 中的块
+// 为当前线程独占，无锁完成分配/释放；满/空时回落全局分配器。
+constexpr size_t kTcacheMaxClasses = 24;
+constexpr size_t kTcacheMaxPerClass = 32;
+// 只缓存小对象：大块 malloc（图片/地图缓存等）直接回全局 free_list，
+// 使对应 slab 能立即整块 MADV_DONTNEED 归还物理内存；也避免每个线程
+// 的 tcache 长期钉住过多内存。
+constexpr size_t kTcacheMaxBlockSize = 1024;
+struct HeapTcache {
+  const void* owner = nullptr;
+  uint64_t generation = 0;
+  uint64_t entries[kTcacheMaxClasses][kTcacheMaxPerClass];
+  uint8_t counts[kTcacheMaxClasses];
+  ~HeapTcache();
+};
+thread_local HeapTcache g_heap_tcache;
+std::atomic<uint64_t> g_heap_allocator_seq{1};
+
+// 活跃 GuestHeapAllocator 注册表：线程退出时只按 generation 找回仍存活的
+// allocator 并归还 tcache；故意用永不析构的静态对象避免进程退出顺序问题。
+std::mutex& AllocatorRegistryMutex() {
+  static std::mutex* mu = new std::mutex();
+  return *mu;
+}
+std::unordered_map<uint64_t, GuestHeapAllocator*>& AllocatorRegistry() {
+  static std::unordered_map<uint64_t, GuestHeapAllocator*>* map =
+      new std::unordered_map<uint64_t, GuestHeapAllocator*>();
+  return *map;
+}
+
 }  // namespace
+
+HeapTcache::~HeapTcache() {
+  if (owner == nullptr) return;
+  bool any = false;
+  for (size_t i = 0; i < kTcacheMaxClasses; ++i) {
+    if (counts[i] != 0) { any = true; break; }
+  }
+  if (!any) { owner = nullptr; return; }
+  std::lock_guard<std::mutex> reg_lock(AllocatorRegistryMutex());
+  auto& reg = AllocatorRegistry();
+  auto it = reg.find(generation);
+  if (it != reg.end() && it->second != nullptr) {
+    it->second->FlushTcacheArrays(
+        counts, &entries[0][0]);
+  }
+  owner = nullptr;
+  std::memset(counts, 0, sizeof(counts));
+}
 
 void GuestHeapAllocator::SetTraceGuest(uint64_t lr, uint32_t tid) {
   g_trace_guest_lr = lr;
@@ -87,6 +138,8 @@ GuestHeapAllocator::GuestHeapAllocator(GuestAddressSpace &address_space)
                   384,  512,  768,  1024,  1536,  2048,  3072,  4096,
                   6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536};
   free_lists_.assign(class_sizes_.size(), {});
+  instance_generation_ =
+      g_heap_allocator_seq.fetch_add(1, std::memory_order_relaxed);
 #if defined(__ANDROID__)
   char debug_value[PROP_VALUE_MAX] = {};
   if (__system_property_get("debug.nestvm.guestheapdebug", debug_value) > 0) {
@@ -96,9 +149,20 @@ GuestHeapAllocator::GuestHeapAllocator(GuestAddressSpace &address_space)
     heapdump_enabled_ = std::strtol(debug_value, nullptr, 10) != 0;
   }
 #endif
+  tcache_allowed_ = !debug_enabled_ && !heapdump_enabled_;
+  {
+    std::lock_guard<std::mutex> reg_lock(AllocatorRegistryMutex());
+    AllocatorRegistry()[instance_generation_] = this;
+  }
 }
 
 GuestHeapAllocator::~GuestHeapAllocator() {
+  {
+    std::lock_guard<std::mutex> reg_lock(AllocatorRegistryMutex());
+    auto& reg = AllocatorRegistry();
+    auto it = reg.find(instance_generation_);
+    if (it != reg.end() && it->second == this) reg.erase(it);
+  }
   // 通常进程结束时直接回收；显式归还仍持有的 slab/large 映射。
   std::lock_guard<std::mutex> lock(mutex_);
   std::string ignored;
@@ -106,6 +170,8 @@ GuestHeapAllocator::~GuestHeapAllocator() {
     address_space_.Unmap(slab.base, slab.size, &ignored);
   }
   slabs_.clear();
+  slabs_sorted_.clear();
+  slab_index_.clear();
 }
 
 uint64_t GuestHeapAllocator::ReserveSlabLocked(std::string *error) {
@@ -113,11 +179,78 @@ uint64_t GuestHeapAllocator::ReserveSlabLocked(std::string *error) {
       kSlabSize, PROT_READ | PROT_WRITE, "guest-malloc", error,
       GuestMemoryKind::kHeap));
   if (base == 0) return 0;
-  slabs_.push_back({base, kSlabSize});
+  slabs_.push_back({base, kSlabSize, 0, 0});
+  slab_index_[base] = slabs_.size() - 1;
+  {
+    auto pos = std::lower_bound(
+        slabs_sorted_.begin(), slabs_sorted_.end(), base,
+        [](const Slab &slab, uint64_t value) { return slab.base < value; });
+    slabs_sorted_.insert(pos, {base, kSlabSize, 0, 0});
+  }
+  const uint64_t lo = slab_range_lo_.load(std::memory_order_relaxed);
+  if (base < lo) slab_range_lo_.store(base, std::memory_order_relaxed);
+  const uint64_t hi = slab_range_hi_.load(std::memory_order_relaxed);
+  if (base + kSlabSize > hi) {
+    slab_range_hi_.store(base + kSlabSize, std::memory_order_relaxed);
+  }
   bump_slab_ = base;
   bump_offset_ = 0;
   bump_size_ = kSlabSize;
+#if defined(__ANDROID__)
+  if (slabs_.size() % 32 == 0) {
+    uint64_t live_sum = 0, carved_sum = 0;
+    for (const Slab& slab : slabs_) { live_sum += slab.live; carved_sum += slab.carved; }
+    size_t free_sum = 0;
+    for (const auto& fl : free_lists_) free_sum += fl.size();
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGuestHeap",
+        "slabs=%zu live=%llu carved=%llu free_list=%zu released=%llu "
+        "released_mb=%llu bump_off=%zu",
+        slabs_.size(), (unsigned long long)live_sum,
+        (unsigned long long)carved_sum, free_sum,
+        (unsigned long long)released_slabs_,
+        (unsigned long long)(released_slab_bytes_ >> 20), bump_offset_);
+  }
+#endif
   return base;
+}
+
+void GuestHeapAllocator::ReleaseSlabLocked(size_t slab_index) {
+  if (slab_index >= slabs_.size()) return;
+  Slab slab = slabs_[slab_index];
+  if (slab.live != 0 || slab.base == bump_slab_) return;
+  // 保留 VA 映射但 MADV_DONTNEED 归零：stale free-list/tcache 指针读取
+  // 到零 magic 会被安全丢弃，不会在无锁快路径解引用未映射地址。
+  ::madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(slab.base)),
+            slab.size, MADV_DONTNEED);
+  auto pos = std::lower_bound(
+      slabs_sorted_.begin(), slabs_sorted_.end(), slab.base,
+      [](const Slab& s, uint64_t value) { return s.base < value; });
+  if (pos != slabs_sorted_.end() && pos->base == slab.base) {
+    slabs_sorted_.erase(pos);
+  }
+  const size_t last = slabs_.size() - 1;
+  slab_index_.erase(slab.base);
+  if (slab_index != last) {
+    slabs_[slab_index] = slabs_[last];
+    slab_index_[slabs_[slab_index].base] = slab_index;
+  }
+  slabs_.pop_back();
+  ++released_slabs_;
+  released_slab_bytes_ += slab.size;
+}
+
+void GuestHeapAllocator::MaybeReleaseBumpSlabLocked() {
+  if (bump_slab_ == 0) return;
+  auto it = slab_index_.find(bump_slab_);
+  if (it == slab_index_.end()) return;
+  const size_t idx = it->second;
+  if (slabs_[idx].live != 0) return;
+  // 仍作为当前 bump 的 slab 释放按 ReleaseSlabLocked 规则跳过；先摘掉
+  // bump 标记再走统一释放路径（tail 未切出的空间一并归还）。
+  bump_slab_ = 0;
+  bump_offset_ = 0;
+  bump_size_ = 0;
+  ReleaseSlabLocked(idx);
 }
 
 uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
@@ -146,6 +279,13 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
       while (!free_list.empty()) {
         const uint64_t payload_address = free_list.back();
         free_list.pop_back();
+        // 已整块归还（MADV_DONTNEED + 摘除）的 slab 上可能还留有 free_list
+        // 条目：HeaderInSlab 为 false 属于预期惰性丢弃，不要刷屏告警。
+        const uint64_t header_addr = payload_address - HeaderBytes();
+        if (payload_address <= HeaderBytes() ||
+            !HeaderInSlab(header_addr)) {
+          continue;
+        }
         if (!IsValidFreeBlockLocked(payload_address, class_index)) {
           __android_log_print(ANDROID_LOG_WARN, "NestVmHeapCorrupt",
               "drop bad free block class=%zu payload=%p", class_index,
@@ -158,14 +298,20 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
         header->class_index = static_cast<uint32_t>(class_index);
         header->requested = size;
         header->block_size = payload;
-        header->slab_base = 0;
         InitAllocHistory(header, size);
+        // 块进入 global free_list 时曾把所属 slab 的 live 计数减一；
+        // 重新分配必须加回，否则 live 归零会误回收仍存活的 slab。
+        auto slab_it = slab_index_.find(header->slab_base);
+        if (slab_it != slab_index_.end()) {
+          ++slabs_[slab_it->second].live;
+        }
         return payload_address;
       }
       // 没有可用空闲块：从 bump slab 切出一块，头部紧贴 payload 之前（32B 对齐）。
       const size_t block_total = HeaderBytes() + payload + TailBytes();
       if (bump_slab_ == 0 ||
           bump_offset_ + block_total > bump_size_) {
+        MaybeReleaseBumpSlabLocked();
         if (ReserveSlabLocked(error) == 0) return 0;
       }
       const uint64_t header_address =
@@ -177,8 +323,14 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
       header->class_index = static_cast<uint32_t>(class_index);
       header->requested = size;
       header->block_size = payload;
-      header->slab_base = 0;
+      header->slab_base = bump_slab_;
       InitAllocHistory(header, size);
+      auto slab_it = slab_index_.find(bump_slab_);
+      if (slab_it != slab_index_.end()) {
+        Slab& slab = slabs_[slab_it->second];
+        ++slab.carved;
+        ++slab.live;
+      }
       return header_address + HeaderBytes();
     }
   }
@@ -201,8 +353,89 @@ uint64_t GuestHeapAllocator::AllocateLocked(size_t size, size_t alignment,
   return payload_address;
 }
 
+uint64_t GuestHeapAllocator::SlabRangeLo() const {
+  return slab_range_lo_.load(std::memory_order_relaxed);
+}
+uint64_t GuestHeapAllocator::SlabRangeHi() const {
+  return slab_range_hi_.load(std::memory_order_relaxed);
+}
+
+uint64_t GuestHeapAllocator::AllocateTcache(uint64_t header_address,
+                                            uint32_t class_index,
+                                            size_t requested, size_t payload) {
+  auto *header = reinterpret_cast<Header *>(header_address);
+  header->magic = kMagic;
+  header->class_index = class_index;
+  header->requested = requested;
+  header->block_size = payload;
+  header->slab_base = 0;
+  InitAllocHistory(header, requested);
+  return header_address + HeaderBytes();
+}
+
+bool GuestHeapAllocator::FreeTcache(uint64_t payload_address) {
+  if (!tcache_allowed_) return false;
+  if ((payload_address & 15) != 0 || payload_address <= HeaderBytes()) {
+    return false;
+  }
+  const uint64_t header_address = payload_address - HeaderBytes();
+  // 先做无锁范围粗筛，避免非法指针直接解引用；真实块头校验放在读到 header
+  // 之后（magic/class/block_size）。slab 列表只增不减，范围原子变量单调扩张。
+  if (header_address < SlabRangeLo() || header_address >= SlabRangeHi()) {
+    return false;
+  }
+  Header *header = reinterpret_cast<Header *>(header_address);
+  if (header->magic != kMagic || header->class_index == kDedicated) return false;
+  const uint32_t class_index = header->class_index;
+  if (class_index >= kTcacheMaxClasses ||
+      class_index >= class_sizes_.size() ||
+      class_sizes_[class_index] > kTcacheMaxBlockSize) {
+    return false;
+  }
+  if (header->block_size != class_sizes_[class_index]) return false;
+  HeapTcache &tc = g_heap_tcache;
+  if (tc.owner != this || tc.generation != instance_generation_) {
+    tc.owner = this;
+    tc.generation = instance_generation_;
+    std::memset(tc.counts, 0, sizeof(tc.counts));
+  }
+  if (tc.counts[class_index] >= kTcacheMaxPerClass) return false;
+  header->magic = kFreeMagic;
+  InitFreeHistory(header);
+  tc.entries[class_index][tc.counts[class_index]++] = payload_address;
+  return true;
+}
+
 uint64_t GuestHeapAllocator::Allocate(size_t size, size_t alignment,
                                        std::string *error) {
+  if (tcache_allowed_ && alignment <= 16 && size > 0 &&
+      size <= class_sizes_.back()) {
+    uint32_t class_index = 0;
+    while (class_index < kTcacheMaxClasses &&
+           class_sizes_[class_index] < size) {
+      ++class_index;
+    }
+    if (class_index < kTcacheMaxClasses &&
+        class_index < class_sizes_.size() &&
+        class_sizes_[class_index] <= kTcacheMaxBlockSize) {
+      HeapTcache &tc = g_heap_tcache;
+      if (tc.owner == this && tc.generation == instance_generation_) {
+        if (tc.counts[class_index] != 0) {
+          const uint64_t payload_address =
+              tc.entries[class_index][--tc.counts[class_index]];
+          Header *header = reinterpret_cast<Header *>(
+              payload_address - HeaderBytes());
+          if (header->magic == kFreeMagic &&
+              header->class_index == class_index &&
+              header->block_size == class_sizes_[class_index]) {
+            header->magic = kMagic;
+            header->requested = size;
+            return payload_address;
+          }
+        }
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   return AllocateLocked(size, alignment, error);
 }
@@ -222,13 +455,13 @@ uint64_t GuestHeapAllocator::Calloc(size_t count, size_t size,
 }
 
 bool GuestHeapAllocator::HeaderInSlab(uint64_t header_address) const {
-  for (const Slab &slab : slabs_) {
-    if (header_address >= slab.base &&
-        header_address + HeaderBytes() <= slab.base + slab.size) {
-      return true;
-    }
-  }
-  return false;
+  auto it = std::upper_bound(
+      slabs_sorted_.begin(), slabs_sorted_.end(), header_address,
+      [](uint64_t value, const Slab &slab) { return value < slab.base; });
+  if (it == slabs_sorted_.begin()) return false;
+  --it;
+  return header_address >= it->base &&
+         header_address + HeaderBytes() <= it->base + it->size;
 }
 
 bool GuestHeapAllocator::IsValidFreeBlockLocked(uint64_t payload_address,
@@ -285,14 +518,47 @@ void GuestHeapAllocator::FreeLocked(uint64_t address) {
         h ? (unsigned long long)h->free_seq : 0ull);
   }
   InitFreeHistory(header);
+  const uint64_t slab_base = header->slab_base;
+  const uint32_t cls = header->class_index;
   header->magic = kFreeMagic;
-  header->slab_base = 0;
-  free_lists_[header->class_index].push_back(address);
+  free_lists_[cls].push_back(address);
+  auto slab_it = slab_index_.find(slab_base);
+  if (slab_it != slab_index_.end()) {
+    const size_t idx = slab_it->second;
+    if (slabs_[idx].live > 0) --slabs_[idx].live;
+    if (slabs_[idx].live == 0) ReleaseSlabLocked(idx);
+  }
 }
 
 void GuestHeapAllocator::Free(uint64_t address) {
+  if (FreeTcache(address)) return;
   std::lock_guard<std::mutex> lock(mutex_);
   FreeLocked(address);
+}
+
+void GuestHeapAllocator::FlushTcacheArrays(const uint8_t* counts,
+                                           const uint64_t* entries) {
+  if (counts == nullptr || entries == nullptr) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (size_t cls = 0; cls < kTcacheMaxClasses && cls < free_lists_.size();
+       ++cls) {
+    const uint32_t n = counts[cls];
+    if (n > kTcacheMaxPerClass) continue;
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t payload = entries[cls * kTcacheMaxPerClass + i];
+      if (payload <= HeaderBytes()) continue;
+      Header* header = reinterpret_cast<Header*>(
+          static_cast<uintptr_t>(payload - HeaderBytes()));
+      if (header->magic != kFreeMagic || header->class_index != cls) continue;
+      const uint64_t slab_base = header->slab_base;
+      free_lists_[cls].push_back(payload);
+      auto slab_it = slab_index_.find(slab_base);
+      if (slab_it == slab_index_.end()) continue;
+      const size_t idx = slab_it->second;
+      if (slabs_[idx].live > 0) --slabs_[idx].live;
+      if (slabs_[idx].live == 0) ReleaseSlabLocked(idx);
+    }
+  }
 }
 
 uint64_t GuestHeapAllocator::Realloc(uint64_t address, size_t new_size,
@@ -331,6 +597,19 @@ uint64_t GuestHeapAllocator::Realloc(uint64_t address, size_t new_size,
 
 size_t GuestHeapAllocator::UsableSize(uint64_t address) const {
   if (address <= HeaderBytes()) return 0;
+  // 合法存活块的 header 不依赖全局状态，直接读即可（malloc_usable_size 在
+  // 分配/释放热路径上高频调用，避免为它再抢一次全局锁）。
+  if ((address & 15) == 0) {
+    const uint64_t header_address = address - HeaderBytes();
+    if (header_address >= SlabRangeLo() && header_address < SlabRangeHi()) {
+      const Header *header = reinterpret_cast<const Header *>(header_address);
+      if (header->magic == kMagic && header->class_index != kDedicated &&
+          header->class_index < class_sizes_.size() &&
+          header->block_size == class_sizes_[header->class_index]) {
+        return static_cast<size_t>(header->block_size);
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   const uint64_t header_address = address - HeaderBytes();
   if (dedicated_.find(header_address) == dedicated_.end() &&

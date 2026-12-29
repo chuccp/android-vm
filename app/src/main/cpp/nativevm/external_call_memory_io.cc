@@ -423,8 +423,9 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       fp = frame[0];
     }
   };
-  const uint32_t debug_tid = static_cast<uint32_t>(::gettid());
-  GuestHeapAllocator::SetTraceGuest(cpu.ReadX(30), debug_tid);
+  const uint32_t debug_tid =
+      debug_heap ? static_cast<uint32_t>(::gettid()) : 0;
+  if (debug_heap) GuestHeapAllocator::SetTraceGuest(cpu.ReadX(30), debug_tid);
   if (name == "malloc") {
     const uint64_t size = cpu.ReadX(0);
     const uint64_t address =

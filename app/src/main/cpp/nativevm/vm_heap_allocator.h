@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -55,6 +56,9 @@ class GuestHeapAllocator {
   void DebugHistory(uint64_t payload, std::vector<DebugEvent>* out) const;
   uint64_t DebugLatestSeq(uint64_t payload) const;
   void ResetMutexesAfterForkChild() { ResetMutexAfterForkChild(mutex_); }
+  // 线程退出时归还其私有 tcache（由线程本地对象析构调用），避免
+  // 线程池反复创建/销毁线程导致 tcache 块和 slab 永久泄漏。
+  void FlushTcacheArrays(const uint8_t* counts, const uint64_t* entries);
   // Guest malloc UAF/崩溃链路诊断（origin/chain/history）开销很大，默认关闭，
   // 需要排查时 setprop debug.nestvm.guestheapdebug 1 后再启动宿主。
   bool DebugTrackingEnabled() const { return debug_enabled_; }
@@ -109,6 +113,8 @@ class GuestHeapAllocator {
   uint64_t AllocateLocked(size_t size, size_t alignment, std::string *error);
   uint64_t ReserveSlabLocked(std::string *error);
   void FreeLocked(uint64_t address);
+  void ReleaseSlabLocked(size_t slab_index);
+  void MaybeReleaseBumpSlabLocked();
 
   GuestAddressSpace &address_space_;
   mutable std::mutex mutex_;
@@ -119,8 +125,16 @@ class GuestHeapAllocator {
   struct Slab {
     uint64_t base;
     size_t size;
+    uint32_t carved;  // 该 slab 已切出的块数（含当前在 global free_lists 的块）
+    uint32_t live;    // 仍被占用或滞留在任意线程 tcache 中的块数
   };
   std::vector<Slab> slabs_;
+  std::unordered_map<uint64_t, size_t> slab_index_;
+  uint64_t released_slabs_ = 0;
+  uint64_t released_slab_bytes_ = 0;
+  // 按 base 升序排列的同一批 slab，用于 HeaderInSlab O(log n) 查找；
+  // 之前线性扫描 3500+ slab 在每次锁内 free/alloc 校验时占满 CPU。
+  std::vector<Slab> slabs_sorted_;
   std::unordered_map<uint64_t, size_t> dedicated_;
   mutable std::mutex origin_mutex_;
   std::unordered_map<uint64_t, uint64_t> origin_;
@@ -129,9 +143,20 @@ class GuestHeapAllocator {
   uint64_t debug_seq_ = 0;
   bool debug_enabled_ = false;
   bool heapdump_enabled_ = false;
+  // 每个会话/分配器实例唯一代次；线程本地 tcache 在其变化时清空，避免
+  // 旧分配器的地址被新分配器误复用。
+  uint64_t instance_generation_ = 0;
+  bool tcache_allowed_ = true;
+  uint64_t SlabRangeLo() const;
+  uint64_t SlabRangeHi() const;
+  uint64_t AllocateTcache(uint64_t header_address, uint32_t class_index,
+                          size_t requested, size_t payload);
+  bool FreeTcache(uint64_t payload_address);
   bool HeaderInSlab(uint64_t header_address) const;
   bool IsValidFreeBlockLocked(uint64_t payload_address,
                               size_t class_index) const;
+  std::atomic<uint64_t> slab_range_lo_{~0ull};
+  std::atomic<uint64_t> slab_range_hi_{0};
   uint64_t bump_slab_ = 0;
   size_t bump_offset_ = 0;
   size_t bump_size_ = 0;

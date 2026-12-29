@@ -2328,12 +2328,20 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
           continue;
         }
         context_.pc = return_pc;
-        const uint64_t direct_calls =
-            g_direct_guest_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        // 直执行热点调用可达每秒百万次：共享原子计数在多线程下造成缓存行
+        // 争用。改为每线程累计，满 1M 次再汇入全局计数（仅用于诊断）。
+        static thread_local uint64_t tl_direct_calls = 0;
+        const uint64_t tl_calls = ++tl_direct_calls;
+        const bool flush_direct_stat = (tl_calls & 0xfffffu) == 0;
+        if (flush_direct_stat) {
+          const uint64_t direct_calls =
+              g_direct_guest_calls.fetch_add(0x100000u,
+                                             std::memory_order_relaxed) +
+              0x100000u;
 #if defined(__ANDROID__)
         // 计数每 4M 次抽查一次，最多每 5 秒落一行；此前每 200k 次打印在
         // AutoDirect 全开后刷出上万行 logd，本身成为 UI 卡顿源之一。
-        if ((direct_calls & 0x3fffffu) == 0) {
+        if ((direct_calls & 0x3fffffu) < 0x100000u) {
           static std::atomic<int64_t> last_log_ns{0};
           const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2349,6 +2357,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
           }
         }
 #endif
+        }
         result.steps = step + 1;
         result.last_pc = context_.pc;
         continue;

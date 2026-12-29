@@ -164,6 +164,20 @@ public class ValueAnimator extends Animator {
         return mAnimatedValue;
     }
 
+    /** AOSP 公开签名：按属性名取当前动画值（ObjectAnimator/PropertyValuesHolder 使用）。 */
+    public Object getAnimatedValue(String propertyName) {
+        if (mHolderValues != null) {
+            for (PropertyValuesHolder holder : mHolderValues) {
+                if (holder != null && propertyName != null
+                        && propertyName.equals(holder.getPropertyName())) {
+                    Object value = holder.valueAtFraction(mAnimatedFraction);
+                    if (value != null) return value;
+                }
+            }
+        }
+        return mAnimatedValue;
+    }
+
     @Override
     public ValueAnimator setDuration(long duration) {
         mDuration = Math.max(1L, duration);
@@ -290,6 +304,12 @@ public class ValueAnimator extends Animator {
     @Override
     public void removeListener(AnimatorListener listener) {
         mListeners.remove(listener);
+    }
+
+    @Override
+    public void removeAllListeners() {
+        mListeners.clear();
+        mUpdateListeners.clear();
     }
 
     @Override

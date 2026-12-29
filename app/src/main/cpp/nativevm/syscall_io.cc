@@ -241,17 +241,6 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
                                HostOpenFlags(static_cast<int>(arguments[2])),
                                static_cast<mode_t>(arguments[3]));
 #if defined(__ANDROID__)
-  if (guest_path.find("ajx-biz") != std::string::npos ||
-      guest_path.find("xcdn") != std::string::npos ||
-      guest_path.find(".tmp") != std::string::npos ||
-      guest_path.find("A529") != std::string::npos ||
-      guest_path.find("A412") != std::string::npos ||
-      (static_cast<int>(arguments[2]) & kLinuxOTmpfileBit) != 0) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
-                        "openat path=%s flags=0x%x hostfd=%d errno=%d",
-                        guest_path.c_str(), (unsigned)arguments[2], host_fd,
-                        host_fd < 0 ? errno : 0);
-  }
   if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
       (guest_path.find("/fonts/") != std::string::npos ||
        guest_path.find(".ttf") != std::string::npos ||
@@ -1114,22 +1103,6 @@ GuestSyscallResult GuestSyscallDispatcher::Close(uint64_t fd) {
     if (found == files_.end())
       return GuestSyscallResult::Error(EBADF);
     entry = found->second;
-#if defined(__ANDROID__)
-    if (entry.guest_path.find("ajx-biz") != std::string::npos ||
-        entry.guest_path.find("xcdn") != std::string::npos ||
-        entry.guest_path.find(".tmp") != std::string::npos ||
-        entry.guest_path.find("A529") != std::string::npos ||
-        entry.guest_path.find("A412") != std::string::npos) {
-      struct stat close_stat {};
-      const long long close_size =
-          (entry.host_fd >= 0 && ::fstat(entry.host_fd, &close_stat) == 0)
-              ? static_cast<long long>(close_stat.st_size)
-              : -1;
-      __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
-                          "close fd=%llu path=%s size=%lld", (unsigned long long)fd,
-                          entry.guest_path.c_str(), close_size);
-    }
-#endif
     files_.erase(found);
     epoll_sets_.erase(fd);
     // 与 Linux/AOSP 一致：close(fd) 会从所有 epoll 实例中自动摘除该 fd。

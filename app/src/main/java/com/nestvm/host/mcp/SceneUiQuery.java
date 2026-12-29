@@ -87,6 +87,8 @@ final class SceneUiQuery {
                 .put("content_kind", node.contentKind())
                 .put("draw_resource_id", node.drawResourceId)
                 .put("image_resource_id", node.imageResourceId)
+                .put("background_resource_id", node.backgroundResourceId)
+                .put("guest_background_resource", node.guestBackgroundResource)
                 .put("adapter_error", node.adapterError == null
                         ? JSONObject.NULL : node.adapterError)
                 .put("render_path",

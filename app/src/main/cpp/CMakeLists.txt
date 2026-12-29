@@ -119,6 +119,7 @@ add_library(nestvm_runtime STATIC
   core/class_linker.cc
   core/vm_string.cc
   core/interpreter.cc
+  core/java_jit.cc
   core/interpreter_diagnostics.cc
   core/execution_context.cc
   core/session_data.cc

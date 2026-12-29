@@ -21,6 +21,10 @@ public class ObjectAnimator extends ValueAnimator {
         });
     }
 
+    private void syncHolderValues() {
+        if (mValues != null) setValues(mValues);
+    }
+
     public static ObjectAnimator ofFloat(Object target, String propertyName,
                                          float... values) {
         ObjectAnimator animator = new ObjectAnimator();
@@ -28,6 +32,7 @@ public class ObjectAnimator extends ValueAnimator {
         animator.mValues = new PropertyValuesHolder[] {
                 PropertyValuesHolder.ofFloat(propertyName, values)
         };
+        animator.syncHolderValues();
         return animator;
     }
 
@@ -38,6 +43,7 @@ public class ObjectAnimator extends ValueAnimator {
         animator.mValues = new PropertyValuesHolder[] {
                 PropertyValuesHolder.ofProperty(property, values)
         };
+        animator.syncHolderValues();
         return animator;
     }
 
@@ -48,6 +54,7 @@ public class ObjectAnimator extends ValueAnimator {
         animator.mValues = new PropertyValuesHolder[] {
                 PropertyValuesHolder.ofInt(propertyName, values)
         };
+        animator.syncHolderValues();
         return animator;
     }
 
@@ -58,6 +65,7 @@ public class ObjectAnimator extends ValueAnimator {
         animator.mValues = new PropertyValuesHolder[] {
                 PropertyValuesHolder.ofPropertyInt(property, values)
         };
+        animator.syncHolderValues();
         return animator;
     }
 
@@ -69,6 +77,7 @@ public class ObjectAnimator extends ValueAnimator {
         animator.mValues = new PropertyValuesHolder[] {
                 PropertyValuesHolder.ofObject(propertyName, evaluator, values)
         };
+        animator.syncHolderValues();
         return animator;
     }
 
@@ -80,6 +89,7 @@ public class ObjectAnimator extends ValueAnimator {
         animator.mValues = new PropertyValuesHolder[] {
                 PropertyValuesHolder.ofPropertyObject(property, evaluator, values)
         };
+        animator.syncHolderValues();
         return animator;
     }
 
@@ -88,6 +98,7 @@ public class ObjectAnimator extends ValueAnimator {
         ObjectAnimator animator = new ObjectAnimator();
         animator.mTarget = target;
         animator.mValues = values;
+        animator.syncHolderValues();
         return animator;
     }
 

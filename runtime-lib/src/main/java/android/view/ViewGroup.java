@@ -1287,20 +1287,16 @@ public abstract class ViewGroup extends View implements ViewParent {
                 if (newTouchTarget != null) {
                     continue; // 已有目标的 child 不重复抢
                 }
-                android.util.Log.i("NestVmTouchRoute", "down " + getClass().getName() + " xy=" + ev.getX() + "," + ev.getY() + " hit=" + child.getClass().getName() + " bounds=" + child.mLeft + "," + child.mTop + "," + child.mRight + "," + child.mBottom + " click=" + child.mClickable + " vis=" + child.mVisibility + " scroll=" + mScrollX + "," + mScrollY);
                 if (dispatchTransformedTouchEvent(ev, false, child)) {
-                    android.util.Log.i("NestVmTouchRoute", "handled by " + child.getClass().getName());
                     addTouchTarget(child, ALL_POINTER_ID_BITS);
                     alreadyDispatchedToNewTouchTarget = true;
                     handled = true;
                     break;
                 }
-                android.util.Log.i("NestVmTouchRoute", "not handled by " + child.getClass().getName());
             }
         }
 
         if (mFirstTouchTarget == null) {
-            if (actionMasked == MotionEvent.ACTION_DOWN) android.util.Log.i("NestVmTouchRoute", "down-self " + getClass().getName() + " intercepted=" + intercepted + " click=" + mClickable + " bounds=" + mLeft + "," + mTop + "," + mRight + "," + mBottom);
             // No touch targets so treat this as an ordinary view.
             handled = dispatchTransformedTouchEvent(ev, canceled, null) || handled;
         } else {

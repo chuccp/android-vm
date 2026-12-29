@@ -332,6 +332,9 @@ struct VMethodNativeData {
   void* bridge_context = nullptr;  // Stable host bridge method metadata
   uint64_t guest_native_pc = 0;  // Guest Native VM 入口（0 = 未绑定）
   uint32_t guest_native_generation = 0;
+  // Java DEX JIT 入口（core/java_jit.cc；nullptr = 未编译）。仅热方法才会
+  // 分配这份侧表并写入，普通方法不增加 VMethod 本体大小。
+  void* jit_entry = nullptr;
 };
 
 struct VMethod {
@@ -388,6 +391,14 @@ struct VMethod {
   }
   uint32_t GuestNativeGeneration() const {
     return native_data ? native_data->guest_native_generation : 0;
+  }
+  void* JitEntry() const {
+    VMethodNativeData* d = native_data;
+    return d != nullptr ? __atomic_load_n(&d->jit_entry, __ATOMIC_ACQUIRE) : nullptr;
+  }
+  void SetJitEntry(void* entry) {
+    if (entry == nullptr && native_data == nullptr) return;
+    __atomic_store_n(&EnsureNativeData()->jit_entry, entry, __ATOMIC_RELEASE);
   }
   void SetGuestNativeGeneration(uint32_t generation) {
     if (generation == 0 && native_data == nullptr) return;

@@ -170,6 +170,32 @@ public class Canvas {
 
     public native void drawRGB(int r, int g, int b);
 
+    /** AOSP Canvas.drawARGB：等价于 drawColor(argb)，透明/半透明时按裁剪区填充。 */
+    public void drawARGB(int a, int r, int g, int b) {
+        if (a <= 0) return;
+        if (a >= 255) {
+            drawRGB(r, g, b);
+            return;
+        }
+        Paint paint = new Paint();
+        paint.setColor((a << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff));
+        Rect clip = getClipBounds();
+        if (clip != null && !clip.isEmpty()) {
+            drawRect(clip, paint);
+        }
+    }
+
+    /** AOSP Canvas.drawColor(int)。 */
+    public void drawColor(int color) {
+        drawARGB((color >>> 24) & 0xff, (color >>> 16) & 0xff,
+                (color >>> 8) & 0xff, color & 0xff);
+    }
+
+    /** AOSP Canvas.drawColor(int, PorterDuff.Mode)。 */
+    public void drawColor(int color, PorterDuff.Mode mode) {
+        drawColor(color);
+    }
+
     public native int getWidth();
 
     public native int getHeight();

@@ -62,6 +62,8 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     }
 
     public boolean performItemClick(android.view.View a0, int a1, long a2) {
+        if (super.performItemClick(a0, a1, a2)) return true;
+        if (a0 != null && a0.performClick()) return true;
         return false;
     }
 
@@ -158,6 +160,7 @@ public class AbsListView extends android.widget.AdapterView<android.widget.ListA
     }
 
     public void requestLayout() {
+        super.requestLayout();
     }
 
     public int computeVerticalScrollExtent() {

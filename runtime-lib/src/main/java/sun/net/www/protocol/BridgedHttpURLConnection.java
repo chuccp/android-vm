@@ -120,7 +120,15 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     @Override
     public void connect() throws IOException {
         if (connected) return;
-        doConnect(url, 0);
+        if (url.getPath() != null && url.getPath().contains("/render/api/data")) {
+            android.util.Log.i("NestVmHttp", "data-req host=" + url.getHost() + " pathlen=" + url.getPath().length() + " querylen=" + (url.getQuery() != null ? url.getQuery().length() : 0) + " method=" + getRequestMethod() + " output=" + doOutput + " headers=" + requestHeaders);
+        }
+        try {
+            doConnect(url, 0);
+        } catch (IOException e) {
+            android.util.Log.w("NestVmHttp", "connect failed " + url.getHost() + url.getPath() + ": " + e);
+            throw e;
+        }
         connected = true;
     }
 
@@ -142,14 +150,27 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             if (factory == null) {
                 factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
             }
+            // HTTPDNS/IP 直连 URL + 显式 Host 头：TLS SNI/证书校验必须使用 Host 的
+            // 主机名而不是 IP 字面量，否则网关后端按 SNI 路由/校验失败（render api 500）。
+            String tlsHost = host;
+            String explicitHost = firstHeaderValue("host");
+            if (explicitHost != null && isIpLiteral(host)) {
+                String h = explicitHost.trim();
+                int colon = h.lastIndexOf(':');
+                if (colon > 0 && h.indexOf(':') == colon) h = h.substring(0, colon);
+                if (!h.isEmpty()) tlsHost = h;
+            }
+            if (target.getPath() != null && target.getPath().contains("/render/api/data")) {
+                android.util.Log.i("NestVmHttp", "data-ssl factory=" + factory.getClass().getName() + " host=" + host + " tlsHost=" + tlsHost + " port=" + port);
+            }
             if (factory instanceof javax.net.ssl.BridgedSSLSocketFactory) {
-                s = factory.createSocket(host, port);
+                s = factory.createSocket(tlsHost, port);
             } else {
                 Socket raw = new Socket();
                 try {
                     raw.connect(new InetSocketAddress(host, port), connTimeout);
                     raw.setSoTimeout(readTimeoutMs);
-                    s = factory.createSocket(raw, host, port, true);
+                    s = factory.createSocket(raw, tlsHost, port, true);
                 } catch (IOException e) {
                     closeQuietly(raw);
                     throw e;
@@ -215,6 +236,9 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         StringBuilder head = new StringBuilder();
         head.append(method).append(' ').append(file).append(" HTTP/1.1\r\n");
         String explicitHost = firstHeaderValue("host");
+        if (target.getPath() != null && target.getPath().contains("/render/api/data")) {
+            android.util.Log.i("NestVmHttp", "data-host explicitHost=" + explicitHost + " targetHost=" + host + " port=" + target.getPort());
+        }
         head.append("Host: ").append(explicitHost != null ? explicitHost
                 : (target.getPort() != -1 ? host + ":" + target.getPort() : host)).append("\r\n");
         head.append("Connection: close\r\n");
@@ -245,6 +269,9 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         if (!hasCookie) {
             try {
                 java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
+                if (host.toString().contains("106.11") || (target.getHost() != null && target.getHost().contains("render"))) {
+                    android.util.Log.i("NestVmHttp", "cookie-get host=" + target.getHost() + " handler=" + (handler == null ? "null" : handler.getClass().getName()));
+                }
                 if (handler != null) {
                     Map<String, List<String>> cookies =
                             handler.get(target.toURI(), Collections.emptyMap());
@@ -278,14 +305,27 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         OutputStream out = requestOut;
         if (deferredRequest && out instanceof java.io.ByteArrayOutputStream) {
             byte[] body = ((java.io.ByteArrayOutputStream) out).toByteArray();
-            if (url.getPath().contains("/ws/render/") || url.getHost().contains("106.11")) {
-                StringBuilder hex = new StringBuilder();
-                for (int i = 0; i < Math.min(24, body.length); i++) {
-                    hex.append(String.format("%02x", body[i] & 0xff));
+            if (url.getPath() != null && url.getPath().contains("/render/api/data")) {
+                try {
+                    String b64 = android.util.Base64.encodeToString(body, android.util.Base64.NO_WRAP);
+                    android.util.Log.i("NestVmHttp", "data-body len=" + body.length + " b64len=" + b64.length() + " tail=" + pendingHead.substring(Math.max(0, pendingHead.length() - 80)).replace("\r\n", "|"));
+                    for (int off = 0, seq = 0; off < b64.length(); off += 320, seq++) {
+                        android.util.Log.i("NestVmHttp", "data-b64 " + seq + " " + b64.substring(off, Math.min(b64.length(), off + 320)));
+                    }
+                    for (int off = 0, seq = 0; off < pendingHead.length(); off += 400, seq++) {
+                        android.util.Log.i("NestVmHttp", "data-head " + seq + " " + pendingHead.substring(off, Math.min(pendingHead.length(), off + 400)).replace("\r", "").replace("\n", "|"));
+                    }
+                    StringBuilder hs = new StringBuilder();
+                    for (Map.Entry<String, List<String>> e : requestHeaders.entrySet()) {
+                        hs.append(e.getKey()).append(':').append(e.getValue()).append("\n");
+                    }
+                    hs.append("HOSTLINE:").append(pendingHead, pendingHead.indexOf("Host:"), pendingHead.indexOf("Host:") + 60).append("\n");
+                    String h64 = android.util.Base64.encodeToString(hs.toString().getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+                    for (int off = 0, seq = 0; off < h64.length(); off += 320, seq++) {
+                        android.util.Log.i("NestVmHttp", "data-hdr64 " + seq + " " + h64.substring(off, Math.min(h64.length(), off + 320)));
+                    }
+                } catch (Throwable ignored) {
                 }
-                android.util.Log.i("NestVmHttp", "req " + getRequestMethod() + " "
-                        + url.getHost() + url.getPath() + " deferred body=" + body.length
-                        + " hex=" + hex + " head=" + pendingHead.replace('\r', ' ').replace('\n', '|'));
             }
             StringBuilder head = new StringBuilder(pendingHead);
             head.append("Content-Length: ").append(body.length).append("\r\n\r\n");
@@ -293,13 +333,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             if (body.length > 0) socketOut.write(body);
             socketOut.flush();
             return;
-        }
-        if (url.getPath().contains("/ws/render/") || url.getHost().contains("106.11")) {
-            android.util.Log.i("NestVmHttp", "req " + getRequestMethod() + " "
-                    + url.getHost() + url.getPath() + " stream out="
-                    + (out == null ? "null" : out.getClass().getSimpleName())
-                    + " head=" + (pendingHead == null ? "null"
-                    : pendingHead.replace('\r', ' ').replace('\n', '|')));
         }
         if (out instanceof ChunkedOutputStream) {
             ChunkedOutputStream cos = (ChunkedOutputStream) out;
@@ -313,7 +346,28 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         connect();
         if (responseParsed) return;
         finishRequest();
-        parseResponseHead();
+        try {
+            parseResponseHead();
+        } catch (IOException e) {
+            android.util.Log.w("NestVmHttp", "parse head failed " + url.getHost() + url.getPath() + ": " + e);
+            throw e;
+        }
+        if (url.getPath() != null && (url.getPath().contains("render") || url.getPath().contains("mps"))) {
+            android.util.Log.i("NestVmHttp", "resp " + url.getPath() + " code=" + responseCode
+                    + " len=" + header("Content-Length") + " te=" + header("Transfer-Encoding")
+                    + " ce=" + header("Content-Encoding") + " body=" + (bodyStream != null ? bodyStream.available() : -1));
+            if (url.getPath().contains("/render/api/data")) {
+                if (bodyStream != null) {
+                    java.io.ByteArrayInputStream bis = (java.io.ByteArrayInputStream) bodyStream;
+                    byte[] all = new byte[bis.available()];
+                    bis.mark(all.length + 1);
+                    bis.read(all, 0, all.length);
+                    bis.reset();
+                    android.util.Log.i("NestVmHttp", "data-resp-headers=" + responseHeaders);
+                    android.util.Log.i("NestVmHttp", "data-resp-body=" + new String(all, "UTF-8"));
+                }
+            }
+        }
         int redirects = 0;
         while (followRedirects && isRedirect(responseCode) && redirects < 5) {
             String location = header("location");
@@ -339,6 +393,16 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             parseResponseHead();
             redirects++;
         }
+    }
+
+    private static boolean isIpLiteral(String host) {
+        if (host == null || host.isEmpty()) return false;
+        if (host.indexOf(':') >= 0) return true;
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if ((c < '0' || c > '9') && c != '.') return false;
+        }
+        return true;
     }
 
     private static boolean isRedirect(int code) {
@@ -384,35 +448,13 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         responseParsed = true;
         try {
             java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
+            if (url.getPath() != null && (url.getPath().contains("render") || url.getPath().contains("mps"))) {
+                android.util.Log.i("NestVmHttp", "resp-hdrs " + url.getPath() + " headers=" + responseHeaders);
+            }
             if (handler != null) handler.put(url.toURI(), responseHeaders);
         } catch (Exception ignored) {
         }
         bodyStream = createBodyStream();
-        android.util.Log.i("NestVmHttp", "resp " + url.getHost() + url.getPath() + " code=" + responseCode
-                + " cookie=" + (header("Set-Cookie") != null ? header("Set-Cookie") : "")
-                + " bytes=" + bodyStream.available()
-                + " len=" + header("Content-Length")
-                + " te=" + header("Transfer-Encoding")
-                + " ce=" + header("Content-Encoding"));
-        if (responseCode >= 400 || url.getPath().contains("/ws/render/")) {
-            try {
-                int n = Math.min(240, bodyStream.available());
-                byte[] peek = new byte[n];
-                bodyStream.mark(n + 1);
-                int got = 0;
-                while (got < n) {
-                    int r = bodyStream.read(peek, got, n - got);
-                    if (r <= 0) break;
-                    got += r;
-                }
-                bodyStream.reset();
-                String text = new String(peek, 0, got, "UTF-8")
-                        .replace('\n', ' ').replace('\r', ' ');
-                android.util.Log.i("NestVmHttp", "body " + url.getHost()
-                        + url.getPath() + " code=" + responseCode + " text=" + text);
-            } catch (IOException ignored) {
-            }
-        }
         // AOSP/OkHttp 透明 gzip 语义：Content-Encoding: gzip 时在 getInputStream
         // 之前解压，并移除 Content-Encoding/Content-Length（OkHttp BridgeInterceptor
         // 同款），避免调用方读到压缩头后再次包裹 GZIPInputStream。
@@ -427,12 +469,10 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                     if (gn > 0) plain.write(gbuf, 0, gn);
                 }
                 bodyStream = new java.io.ByteArrayInputStream(plain.toByteArray());
-                android.util.Log.i("NestVmHttp", "gzip ok " + url.getHost() + url.getPath() + " plain=" + bodyStream.available());
                 responseHeaders.remove("content-encoding");
                 responseHeaders.remove("content-length");
             } catch (IOException e) {
                 // 非合法 gzip 体保持原始字节。
-                android.util.Log.w("NestVmHttp", "gzip FAIL " + url.getHost() + url.getPath() + " err=" + e);
             }
         }
     }
