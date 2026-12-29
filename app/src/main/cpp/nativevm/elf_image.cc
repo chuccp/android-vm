@@ -1607,4 +1607,145 @@ bool ElfImage::RefreshSymbolsFromMemory(GuestAddressSpace& address_space) {
   return true;
 }
 
+bool ElfImage::ApplyExecutablePages(uintptr_t begin, uintptr_t end,
+                                    GuestAddressSpace& address_space,
+                                    std::string* error) const {
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
+    if (error != nullptr) *error = "nativevm: invalid host page size";
+    return false;
+  }
+  if (end <= begin) {
+    if (error != nullptr) *error = "nativevm: empty executable page range";
+    return false;
+  }
+  const uintptr_t page_begin =
+      static_cast<uintptr_t>(AlignDown(begin, page_size));
+  const uintptr_t page_end =
+      static_cast<uintptr_t>(AlignUp(end, page_size));
+  for (uintptr_t page = page_begin; page < page_end; page += page_size) {
+    bool in_exec = false;
+    bool in_write = false;
+    for (const GuestProgramHeader& header : program_headers_) {
+      if (header.type != kPtLoad || header.memsz == 0) continue;
+      const uintptr_t header_begin = static_cast<uintptr_t>(AlignDown(
+          load_bias_ + header.vaddr, page_size));
+      const uintptr_t header_end = static_cast<uintptr_t>(AlignUp(
+          load_bias_ + header.vaddr + header.memsz, page_size));
+      if (page < header_begin || page >= header_end) continue;
+      if ((header.flags & 1u) != 0) in_exec = true;
+      if ((header.flags & 2u) != 0) in_write = true;
+    }
+    if (!in_exec || in_write) {
+      if (error != nullptr) {
+        *error = "nativevm: direct page is not a pure executable PT_LOAD page";
+      }
+      return false;
+    }
+    if (address_space.IsExecutable(page)) continue;
+    if (!address_space.SnapshotExecutablePage(page,
+                                              static_cast<size_t>(page_size),
+                                              error)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ElfImage::ApplyFinalProtections(GuestAddressSpace& address_space,
+                                     std::string* error) const {
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
+    if (error != nullptr) *error = "nativevm: invalid host page size";
+    return false;
+  }
+  struct PageRange {
+    uintptr_t begin;
+    uintptr_t end;
+    int prot;
+  };
+  std::vector<PageRange> pages;
+  for (const GuestProgramHeader& header : program_headers_) {
+    if (header.type != kPtLoad || header.memsz == 0) continue;
+    const uintptr_t begin = static_cast<uintptr_t>(AlignDown(
+        load_bias_ + header.vaddr, page_size));
+    const uintptr_t end = static_cast<uintptr_t>(AlignUp(
+        load_bias_ + header.vaddr + header.memsz, page_size));
+    int prot = PROT_READ;
+    if ((header.flags & 2u) != 0) prot |= PROT_WRITE;
+    if ((header.flags & 1u) != 0) prot |= PROT_EXEC;
+    if ((prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0) {
+      if (error != nullptr) {
+        *error = "nativevm: direct exec rejects writable+executable segment";
+      }
+      return false;
+    }
+    // 合并相邻/重叠页：同一 host 页可能被多个 PT_LOAD 覆盖（例如页边界
+    // 对齐导致相邻段共享一页），权限取并集，任何一页 W+X 都拒绝。
+    for (uintptr_t page = begin; page < end; page += page_size) {
+      bool merged = false;
+      for (PageRange& existing : pages) {
+        if (existing.begin == page && existing.end == page + page_size) {
+          existing.prot |= prot;
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) pages.push_back(PageRange{page, page + page_size, prot});
+    }
+  }
+  if (pages.empty()) {
+    if (error != nullptr) *error = "nativevm: ELF has no loadable pages";
+    return false;
+  }
+  std::sort(pages.begin(), pages.end(),
+            [](const PageRange& a, const PageRange& b) {
+              return a.begin < b.begin;
+            });
+  for (const PageRange& page : pages) {
+    if ((page.prot & PROT_WRITE) != 0 && (page.prot & PROT_EXEC) != 0) {
+      if (error != nullptr) {
+        *error = "nativevm: direct exec page is writable+executable";
+      }
+      return false;
+    }
+  }
+  size_t index = 0;
+  while (index < pages.size()) {
+    size_t run = index + 1;
+    while (run < pages.size() && pages[run].begin == pages[run - 1].end &&
+           pages[run].prot == pages[index].prot) {
+      ++run;
+    }
+    const uintptr_t begin = pages[index].begin;
+    const size_t length = pages[run - 1].end - begin;
+    const int prot = pages[index].prot;
+    if (address_space.Protect(begin, length, prot, error)) {
+      index = run;
+      continue;
+    }
+    if ((prot & PROT_EXEC) == 0) return false;
+    // Android SELinux 常拒绝把 app 数据目录里 MAP_PRIVATE 文件映射
+    // mprotect 成可执行（execmod）。代码页已由加载器完成重定位/初始化写入，
+    // 这里把该段复制到同地址匿名页再设权限（appdomain 的 JIT execmem
+    // 允许匿名可执行页），既绕过 execmod，也保留当前已修补的字节。
+    std::vector<uint8_t> code_copy(length);
+    if (!address_space.Read(begin, code_copy.data(), length)) {
+      if (error != nullptr) *error = "nativevm: cannot snapshot exec pages";
+      return false;
+    }
+    void* remapped = ::mmap(reinterpret_cast<void*>(begin), length,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (remapped != reinterpret_cast<void*>(begin)) {
+      if (error != nullptr) *error = "nativevm: anonymous exec remap failed";
+      return false;
+    }
+    std::memcpy(remapped, code_copy.data(), length);
+    if (!address_space.Protect(begin, length, prot, error)) return false;
+    index = run;
+  }
+  return true;
+}
+
 } // namespace nestvm::nativevm

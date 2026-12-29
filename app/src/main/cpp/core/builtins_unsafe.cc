@@ -8,6 +8,7 @@
 
 #include "core/builtins.h"
 #if defined(__ANDROID__)
+#include <android/log.h>
 #endif
 #include "core/session_data.h"
 #include "memory/heap.h"
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <array>
 #include <cerrno>
+#include <cstdarg>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <new>
 #include <set>
 #include <string>
@@ -1329,6 +1332,81 @@ Value UnsafePutDoubleAddress(VMState& state, VObject* self, const Value* args, s
   return Value{};
 }
 
+// Unsafe off-heap 分配（sun.misc.Unsafe / jdk.internal.misc.Unsafe，guest Java
+// 侧 DirectByteBuffer、native 桥接常用）在真实 Android 上走 bionic malloc，末
+// 尾有 malloc 对齐 padding。这里直接用宿主 malloc 时：
+//  1) 精确 malloc(n) 一旦被 guest 多写几个字节就踩坏相邻 Scudo chunk 头，
+//     宿主任意线程（FinalizerDaemon/X509 等）随后随机 abort；
+//  2) guest 传入不是本分配器的指针（guest native malloc 指针、已释放指针、
+//     越界计算值）时，宿主 realloc/free 会直接破坏宿主堆。
+// 统一加 16B 头（magic+size）和 64B 哨兵保护区，释放/扩容时校验并拒绝未知指
+// 针，既防止宿主堆被踩坏，又能用 NestVmUnsafeGuard 日志定位越界调用点。
+namespace {
+constexpr uint64_t kUnsafeHostMagic = 0x4E5548414C4C4F43ull;  // "NUHALLOC"
+constexpr size_t kUnsafeHostHeaderBytes = 16;
+constexpr size_t kUnsafeHostGuardBytes = 64;
+constexpr uint8_t kUnsafeHostGuardByte = 0xA5u;
+
+struct UnsafeHostHeader {
+  uint64_t magic;
+  uint64_t size;
+};
+
+inline void UnsafeHostLog(const char* fmt, ...) {
+#if defined(__ANDROID__)
+  va_list ap;
+  va_start(ap, fmt);
+  __android_log_vprint(ANDROID_LOG_ERROR, "NestVmUnsafeGuard", fmt, ap);
+  va_end(ap);
+#else
+  (void)fmt;
+#endif
+}
+
+inline UnsafeHostHeader* UnsafeHostHeaderOf(const void* user) {
+  return reinterpret_cast<UnsafeHostHeader*>(
+      reinterpret_cast<uint8_t*>(const_cast<void*>(user)) - kUnsafeHostHeaderBytes);
+}
+
+void* UnsafeHostAlloc(size_t bytes, size_t* logical_size) {
+  const size_t size = bytes == 0 ? 1 : bytes;
+  if (size > std::numeric_limits<size_t>::max() - kUnsafeHostHeaderBytes -
+                 kUnsafeHostGuardBytes) {
+    return nullptr;
+  }
+  void* base = std::malloc(kUnsafeHostHeaderBytes + size + kUnsafeHostGuardBytes);
+  if (base == nullptr) return nullptr;
+  auto* header = static_cast<UnsafeHostHeader*>(base);
+  header->magic = kUnsafeHostMagic;
+  header->size = size;
+  uint8_t* user = static_cast<uint8_t*>(base) + kUnsafeHostHeaderBytes;
+  std::memset(user + size, kUnsafeHostGuardByte, kUnsafeHostGuardBytes);
+  *logical_size = size;
+  return user;
+}
+
+void UnsafeHostCheckGuard(const void* user, size_t size, const char* what) {
+  const auto* tail = static_cast<const uint8_t*>(user) + size;
+  for (size_t i = 0; i < kUnsafeHostGuardBytes; ++i) {
+    if (tail[i] != kUnsafeHostGuardByte) {
+      UnsafeHostLog("host buffer overrun what=%s size=%zu first=%zu value=0x%02x",
+                    what, size, i, tail[i]);
+      return;
+    }
+  }
+}
+
+bool UnsafeHostValidate(const void* user, const char* what) {
+  if (user == nullptr) return false;
+  const auto* header = UnsafeHostHeaderOf(user);
+  if (header->magic != kUnsafeHostMagic) {
+    UnsafeHostLog("reject foreign pointer what=%s ptr=%p", what, user);
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
 Value UnsafeAllocateMemory(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   if (n < 1 || args[0].l < 0) {
@@ -1336,9 +1414,9 @@ Value UnsafeAllocateMemory(VMState& state, VObject* self, const Value* args, siz
     *ok = false;
     return Value{};
   }
-  size_t bytes = static_cast<size_t>(args[0].l);
-  const size_t alloc_size = bytes == 0 ? 1 : bytes;
-  void* p = std::malloc(alloc_size);
+  const size_t bytes = static_cast<size_t>(args[0].l);
+  size_t alloc_size = 0;
+  void* p = UnsafeHostAlloc(bytes, &alloc_size);
   if (p == nullptr) {
     ThrowOOM(state, "Unsafe.allocateMemory");
     *ok = false;
@@ -1359,32 +1437,57 @@ Value UnsafeReallocateMemory(VMState& state, VObject* self, const Value* args, s
     *ok = false;
     return Value{};
   }
-  size_t bytes = static_cast<size_t>(args[1].l);
-  const size_t alloc_size = bytes == 0 ? 1 : bytes;
+  const size_t bytes = static_cast<size_t>(args[1].l);
   void* old_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l));
-  void* p = old_ptr == nullptr ? std::malloc(alloc_size)
-                               : std::realloc(old_ptr, alloc_size);
-  if (p == nullptr) {
+  if (old_ptr == nullptr) {
+    size_t alloc_size = 0;
+    void* p = UnsafeHostAlloc(bytes, &alloc_size);
+    if (p == nullptr) {
+      ThrowOOM(state, "Unsafe.reallocateMemory");
+      *ok = false;
+      return Value{};
+    }
+    nestvm::mem::RegisterHostAccessibleRange(
+        reinterpret_cast<uintptr_t>(p), alloc_size, true);
+    Value r{};
+    r.l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
+    return r;
+  }
+  if (!UnsafeHostValidate(old_ptr, "reallocateMemory")) {
+    ThrowOOM(state, "Unsafe.reallocateMemory invalid pointer");
+    *ok = false;
+    return Value{};
+  }
+  UnsafeHostHeader* old_header = UnsafeHostHeaderOf(old_ptr);
+  const size_t old_size = static_cast<size_t>(old_header->size);
+  UnsafeHostCheckGuard(old_ptr, old_size, "reallocateMemory");
+  size_t new_size = 0;
+  void* new_ptr = UnsafeHostAlloc(bytes, &new_size);
+  if (new_ptr == nullptr) {
     ThrowOOM(state, "Unsafe.reallocateMemory");
     *ok = false;
     return Value{};
   }
-  if (old_ptr != nullptr && p != old_ptr) {
-    nestvm::mem::UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(old_ptr));
-  }
+  std::memcpy(new_ptr, old_ptr, std::min(old_size, new_size));
+  nestvm::mem::UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(old_ptr));
+  std::free(old_header);
   nestvm::mem::RegisterHostAccessibleRange(
-      reinterpret_cast<uintptr_t>(p), alloc_size, true);
+      reinterpret_cast<uintptr_t>(new_ptr), new_size, true);
   Value r{};
-  r.l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
+  r.l = static_cast<int64_t>(reinterpret_cast<uintptr_t>(new_ptr));
   return r;
 }
 
 Value UnsafeFreeMemory(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)self; (void)ok;
-  if (n >= 1 && args[0].l != 0) {
-    nestvm::mem::UnregisterHostAccessibleRange(static_cast<uintptr_t>(args[0].l));
-    std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)));
-  }
+  if (n < 1 || args[0].l == 0) return Value{};
+  void* user = reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l));
+  if (!UnsafeHostValidate(user, "freeMemory")) return Value{};
+  UnsafeHostHeader* header = UnsafeHostHeaderOf(user);
+  const size_t size = static_cast<size_t>(header->size);
+  UnsafeHostCheckGuard(user, size, "freeMemory");
+  nestvm::mem::UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(user));
+  std::free(header);
   return Value{};
 }
 

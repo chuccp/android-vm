@@ -272,6 +272,15 @@ public class Location implements Parcelable {
         mIsFromMockProvider = isFromMockProvider;
     }
 
+    // AOSP 隐藏兼容面：部分三方 SDK 直接调用 isMock()/setMock()。
+    public boolean isMock() {
+        return mIsFromMockProvider;
+    }
+
+    public void setMock(boolean mock) {
+        mIsFromMockProvider = mock;
+    }
+
     // ---- 距离/方位（WGS84 Vincenty 反解，对照 AOSP computeDistanceAndBearing）----
 
     private static final class BearingDistance {

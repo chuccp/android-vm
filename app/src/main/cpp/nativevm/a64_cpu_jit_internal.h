@@ -99,10 +99,15 @@ struct JitShapeStats {
   std::atomic<uint64_t> shared_hits{0};
 };
 extern JitShapeStats g_jit_shape;
+extern std::atomic<uint64_t> g_code_epoch_bumps;
+extern std::atomic<uint64_t> g_publish_dups;
+extern std::atomic<uint64_t> g_epoch_full;
+extern std::atomic<uint64_t> g_epoch_range;
 constexpr uint32_t kChainCacheBits = 8;
 size_t ChainCacheIndex(uint64_t key);
 bool NoteJitPc(uint64_t pc);
 bool NoteJitPcGlobal(uint64_t pc);
+bool MaybeJitPcGlobal(uint64_t pc);
 // 全局共享 JIT 块缓存与代码池（a64_cpu_jit_shared.cc）
 bool AllocateSharedJitCode(size_t code_size, bool allow_over_budget,
                            uint8_t** code, uint8_t** code_rw,
@@ -113,6 +118,12 @@ NativeBlock* LookupSharedNativeBlock(uintptr_t address_space_key,
                                      uint64_t guest_pc, uint64_t code_epoch);
 NativeBlock* PublishSharedNativeBlock(NativeBlock* candidate);
 void ReleaseSharedNativeBlock(NativeBlock* block);
+void ReleaseSharedNativeBlocks(const std::vector<NativeBlock*>& blocks);
+void TouchSharedNativeBlocks(const std::vector<NativeBlock*>& blocks);
+// 从全局共享缓存按 LRU 淘汰无租约（仅缓存引用）的块，释放代码区间与块名额。
+// address_space_key != 0 时只淘汰该地址空间；返回实际淘汰块数。
+size_t EvictSharedJitCache(uintptr_t address_space_key, size_t min_blocks,
+                           size_t min_bytes);
 void PrivatizeSharedJitCodeAfterForkChild();
 extern std::atomic<uint64_t> g_jit_unique_pcs;
 void MaybeLogJitShape();
@@ -183,6 +194,10 @@ bool IsNativeNoOpInstruction(uint32_t instruction);
 bool IsNativeTerminator(uint32_t instruction);
 bool IsNativeSystemRegisterInstruction(uint32_t instruction);
 uint32_t NativeInstructionGprUsageMask(uint32_t instruction);
+// 本指令可能写回的 guest GPR(x0-x28) 位掩码；保守覆盖（宁可多算不可漏算）。
+// JIT epilogue 只需把本块实际可能修改的 GPR 写回上下文，未修改的寄存器
+// 在上一次块边界写回的值仍然有效，可把每块尾部 29 次 store 缩为通常 2-5 次。
+uint32_t NativeInstructionWrittenGprMask(uint32_t instruction);
 uint32_t RewriteNativeInstructionGprs(uint32_t instruction, int alias);
 
 // ---- 线程上下文偏移与宿主指令编码器（仅 AArch64 宿主）----
@@ -213,6 +228,8 @@ constexpr int kThreadDiagChainDstOffset =
     static_cast<int>(offsetof(A64ThreadContext, diag_chain_dst_pc));
 constexpr int kThreadDiagChainSeqOffset =
     static_cast<int>(offsetof(A64ThreadContext, diag_chain_seq));
+constexpr int kThreadDirectBloomOffset =
+    static_cast<int>(offsetof(A64ThreadContext, direct_entry_bloom));
 
 constexpr uint32_t EncodeStpX(int rt, int rt2, int rn, int32_t offset) {
   return 0xA9000000u | ((static_cast<uint32_t>(offset / 8) & 0x7Fu) << 15) |
@@ -222,6 +239,18 @@ constexpr uint32_t EncodeStpX(int rt, int rt2, int rn, int32_t offset) {
 
 constexpr uint32_t EncodeLdpX(int rt, int rt2, int rn, int32_t offset) {
   return 0xA9400000u | ((static_cast<uint32_t>(offset / 8) & 0x7Fu) << 15) |
+         (static_cast<uint32_t>(rt2) << 10) |
+         (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rt);
+}
+
+constexpr uint32_t EncodeStpD(int rt, int rt2, int rn, int32_t offset) {
+  return 0x6D000000u | ((static_cast<uint32_t>(offset / 8) & 0x7Fu) << 15) |
+         (static_cast<uint32_t>(rt2) << 10) |
+         (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rt);
+}
+
+constexpr uint32_t EncodeLdpD(int rt, int rt2, int rn, int32_t offset) {
+  return 0x6D400000u | ((static_cast<uint32_t>(offset / 8) & 0x7Fu) << 15) |
          (static_cast<uint32_t>(rt2) << 10) |
          (static_cast<uint32_t>(rn) << 5) | static_cast<uint32_t>(rt);
 }

@@ -60,15 +60,19 @@ public final class SceneDrawableDecoder {
             if (listener != null) listener.run();
             return null;
         }
-        synchronized (SPEC_STORE) {
-            SPEC_STORE.put(id, fetched);
-            specStoreBytes += fetched.length;
-            java.util.Iterator<java.util.Map.Entry<Long, byte[]>> it =
-                    SPEC_STORE.entrySet().iterator();
-            while (specStoreBytes > SPEC_STORE_MAX_BYTES && it.hasNext()) {
-                java.util.Map.Entry<Long, byte[]> eldest = it.next();
-                specStoreBytes -= eldest.getValue().length;
-                it.remove();
+        // 大规格（整屏像素 kind5）解码成 Drawable 后由渲染器 drawableCache 缓存，
+        // 不再在 Java 侧复制一份数 MB byte[] 常驻 ART 堆；只缓存小规格。
+        if (fetched.length <= (1 << 20)) {
+            synchronized (SPEC_STORE) {
+                SPEC_STORE.put(id, fetched);
+                specStoreBytes += fetched.length;
+                java.util.Iterator<java.util.Map.Entry<Long, byte[]>> it =
+                        SPEC_STORE.entrySet().iterator();
+                while (specStoreBytes > SPEC_STORE_MAX_BYTES && it.hasNext()) {
+                    java.util.Map.Entry<Long, byte[]> eldest = it.next();
+                    specStoreBytes -= eldest.getValue().length;
+                    it.remove();
+                }
             }
         }
         return fetched;
@@ -79,6 +83,18 @@ public final class SceneDrawableDecoder {
         if (kind == 6) {
             if (in.remaining() < 8) return null;
             long id = in.getLong();
+            Bitmap direct = null;
+            try {
+                direct = com.nestvm.host.NativeBridge.nativeDecodeDrawableSpecBitmap(id);
+            } catch (Throwable ignored) {
+                direct = null;
+            }
+            if (direct != null) {
+                BitmapDrawable drawable = new BitmapDrawable(direct);
+                drawable.setGravity(android.view.Gravity.FILL);
+                drawable.setFilterBitmap(true);
+                return drawable;
+            }
             byte[] spec = specBytes(id);
             if (spec == null) return null;
             return decode(ByteBuffer.wrap(spec).order(ByteOrder.LITTLE_ENDIAN));
@@ -122,12 +138,6 @@ public final class SceneDrawableDecoder {
                 return null;
             }
             int count = (int) countL;
-            if (count > 500_000) {
-                StackTraceElement[] st = new Throwable().getStackTrace();
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < Math.min(6, st.length); i++) sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append(':').append(st[i].getLineNumber()).append(' ');
-                android.util.Log.w("NestVmBigBmp", "drawable kind5 " + width + "x" + height + " " + sb);
-            }
             int[] pixels = new int[count];
             in.asIntBuffer().get(pixels);
             Bitmap bitmap = Bitmap.createBitmap(width, height,

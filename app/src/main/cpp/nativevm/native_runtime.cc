@@ -1,5 +1,6 @@
 #include "runtime_lib/diag_log.h"
 #include "nativevm/native_runtime.h"
+#include "nativevm/direct_guest_auto.h"
 #include "nativevm/fork_mutex_reset.h"
 
 #include <sys/mman.h>
@@ -94,6 +95,11 @@ NativeRuntime::NativeRuntime()
           [this](A64Cpu &cpu, std::string *error) {
             return HandleGuestSyscall(cpu, error);
           })) {
+  direct_auto_optimizer_ = std::make_unique<DirectGuestAutoOptimizer>(this);
+  if (threads_ != nullptr) {
+    threads_->SetDirectHotCallback(&DirectGuestAutoOptimizer::HotPcThunk,
+                                   direct_auto_optimizer_.get());
+  }
 #if defined(__aarch64__)
   SetA64BlockCacheEnabled(true);
 #endif
@@ -580,6 +586,7 @@ NativeRuntime::NativeRuntime()
       "dirname",
       "flock",
       "siglongjmp",
+      "pause",
       "towlower",
       "towupper",
       "clone",
@@ -1194,8 +1201,12 @@ NativeRuntime::~NativeRuntime() {
   // being cancelled; clearing the unique_ptr first makes concurrent
   // ExternalCallContext::threads_ users dereference a null reference during
   // shutdown.
-  if (threads_ != nullptr) threads_->StopAll();
+  if (threads_ != nullptr) {
+    threads_->SetDirectHotCallback(nullptr, nullptr);
+    threads_->StopAll();
+  }
   threads_.reset();
+  direct_auto_optimizer_.reset();
   __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
                       "native_runtime_dtor_exit host_tid=%d", (int)::gettid());
 }
@@ -1749,31 +1760,6 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
                         (unsigned long long)token);
   }
   NativeExternalTraceRecord(name);
-#if defined(__ANDROID__)
-  static const bool ext_trace_enabled = [] {
-    char value[PROP_VALUE_MAX] = {0};
-    return __system_property_get("debug.nestvm.exttrace", value) > 0 &&
-           value[0] == '1';
-  }();
-  struct ExternalTraceGuard {
-    bool active;
-    const std::string& name;
-    A64Cpu& cpu;
-    uint64_t a0, a1, a2;
-    ~ExternalTraceGuard() {
-      if (!active) return;
-      __android_log_print(
-          ANDROID_LOG_INFO, "NestVmExtTrace",
-          "%s(0x%llx,0x%llx,0x%llx) -> 0x%llx", name.c_str(),
-          static_cast<unsigned long long>(a0),
-          static_cast<unsigned long long>(a1),
-          static_cast<unsigned long long>(a2),
-          static_cast<unsigned long long>(cpu.ReadX(0)));
-    }
-  } ext_trace_guard{ext_trace_enabled, name, cpu, cpu.ReadX(0), cpu.ReadX(1),
-                     cpu.ReadX(2)};
-  (void)ext_trace_guard;
-#endif
   GuestThread *current_thread = threads_->Current();
   // 每个 thunk 的符号类型固定：首次调用路由并记住，后续直接走对应分派，
   // 避免逐次线性扫描全部 string/math 符号和七个分派函数。

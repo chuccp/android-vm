@@ -997,24 +997,72 @@ GuestSyscallDispatcher::SymlinkAt(const Arguments &arguments) {
 GuestSyscallResult
 GuestSyscallDispatcher::LinkAt(const Arguments &arguments) {
   const int flags = static_cast<int>(arguments[4]);
-  if ((flags & ~kLinuxAtSymlinkFollow) != 0) {
+#if defined(__ANDROID__)
+  const std::string link_trace_source = ReadString(arguments[1]);
+  const std::string link_trace_dest = ReadString(arguments[3]);
+  const bool link_trace = (flags & kLinuxAtEmptyPath) != 0 ||
+                          link_trace_source.find("ajx-biz") != std::string::npos ||
+                          link_trace_dest.find("ajx-biz") != std::string::npos ||
+                          link_trace_source.find("xcdn") != std::string::npos ||
+                          link_trace_dest.find("xcdn") != std::string::npos ||
+                          link_trace_source.find(".tmp") != std::string::npos ||
+                          link_trace_dest.find(".tmp") != std::string::npos ||
+                          link_trace_source.find("A529") != std::string::npos ||
+                          link_trace_dest.find("A529") != std::string::npos;
+#endif
+  if ((flags & ~(kLinuxAtSymlinkFollow | kLinuxAtEmptyPath)) != 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
-  const ResolvedPath source =
-      ResolvePath(arguments[0], ReadString(arguments[1]),
-                  (flags & kLinuxAtSymlinkFollow) != 0, false);
-  if (source.error != 0) {
-    return GuestSyscallResult::Error(source.error);
-  }
+  const std::string source_guest_path = ReadString(arguments[1]);
   const ResolvedPath destination =
       ResolvePath(arguments[2], ReadString(arguments[3]), false, true);
   if (destination.error != 0) {
     return GuestSyscallResult::Error(destination.error);
   }
-  return ::linkat(AT_FDCWD, source.host_path.c_str(), AT_FDCWD,
-                  destination.host_path.c_str(), 0) == 0
-             ? GuestSyscallResult::Ok()
-             : GuestSyscallResult::Error(errno);
+  // Android O_TMPFILE 落盘标准路径：linkat(tmp_fd, "", dirfd, name,
+  // AT_EMPTY_PATH)。旧实现直接 EINVAL，高德 xcdn 下载几十 MB 的 AJX/地图
+  // 资源包明明写成功却无法链接到最终文件名，最终包体/图片/样式全部缺失。
+  if ((flags & kLinuxAtEmptyPath) != 0 && source_guest_path.empty()) {
+    const int host_fd = IsAtFdcwd(arguments[0]) ? -1 : HostFd(arguments[0]);
+    if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+    const int link_flags = (flags & kLinuxAtSymlinkFollow) != 0
+                               ? AT_SYMLINK_FOLLOW
+                               : 0;
+    // bionic 的 linkat 包装对 AT_EMPTY_PATH 校验较严，直接走原始 syscall。
+    const int result = static_cast<int>(::syscall(
+        __NR_linkat, host_fd, "", AT_FDCWD, destination.host_path.c_str(),
+        link_flags | AT_EMPTY_PATH));
+#if defined(__ANDROID__)
+    if (link_trace) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
+                          "linkat-empty srcfd=%d dst=%s flags=0x%x rc=%d errno=%d",
+                          host_fd, link_trace_dest.c_str(), link_flags, result,
+                          result == 0 ? 0 : errno);
+    }
+#endif
+    return result == 0 ? GuestSyscallResult::Ok()
+                       : GuestSyscallResult::Error(errno);
+  }
+  const ResolvedPath source =
+      ResolvePath(arguments[0], source_guest_path,
+                  (flags & kLinuxAtSymlinkFollow) != 0, false);
+  if (source.error != 0) {
+    return GuestSyscallResult::Error(source.error);
+  }
+  const int link_result =
+      ::linkat(AT_FDCWD, source.host_path.c_str(), AT_FDCWD,
+               destination.host_path.c_str(),
+               (flags & kLinuxAtSymlinkFollow) != 0 ? AT_SYMLINK_FOLLOW : 0);
+#if defined(__ANDROID__)
+  if (link_trace) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
+                        "linkat src=%s dst=%s flags=0x%x rc=%d errno=%d",
+                        link_trace_source.c_str(), link_trace_dest.c_str(),
+                        flags, link_result, link_result == 0 ? 0 : errno);
+  }
+#endif
+  return link_result == 0 ? GuestSyscallResult::Ok()
+                          : GuestSyscallResult::Error(errno);
 }
 
 GuestSyscallResult
@@ -1202,6 +1250,22 @@ GuestSyscallDispatcher::RenameAt(const Arguments &arguments,
 #else
   if (rename_flags != 0) return GuestSyscallResult::Error(ENOTSUP);
   result = ::rename(old_path.host_path.c_str(), new_path.host_path.c_str());
+#endif
+#if defined(__ANDROID__)
+  if (old_path.host_path.find("ajx-biz") != std::string::npos ||
+      new_path.host_path.find("ajx-biz") != std::string::npos ||
+      old_path.host_path.find("xcdn") != std::string::npos ||
+      new_path.host_path.find("xcdn") != std::string::npos ||
+      old_path.host_path.find(".tmp") != std::string::npos ||
+      new_path.host_path.find(".tmp") != std::string::npos ||
+      old_path.host_path.find("A529") != std::string::npos ||
+      new_path.host_path.find("A529") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
+                        "rename %s -> %s flags=0x%llx rc=%d errno=%d",
+                        old_path.host_path.c_str(), new_path.host_path.c_str(),
+                        (unsigned long long)rename_flags, result,
+                        result == 0 ? 0 : errno);
+  }
 #endif
   return result == 0 ? GuestSyscallResult::Ok()
                      : GuestSyscallResult::Error(errno);

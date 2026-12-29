@@ -444,7 +444,13 @@ public final class SceneDrawCommandDrawable extends Drawable {
     private void drawBitmap(Canvas canvas, State state, Command command) {
         Bitmap bitmap = command.op == OP_DRAW_IMAGE_RESOURCE
                 ? bitmapFor(command) : command.bitmap;
-        if (bitmap == null) return;
+        if (bitmap == null) {
+            if (SceneCanvasRenderer.DEBUG_TRACE) {
+                android.util.Log.i("NestVmBgTrace", "cmd-bm-miss op=" + command.op
+                        + " rid=" + command.i[6] + " inline=" + (command.bitmap != null));
+            }
+            return;
+        }
         begin(canvas, state);
         paint.setStyle(Paint.Style.FILL);
         // i[7] 低 21 位打包 Paint 对 drawBitmap 的 alpha / ColorFilter / xfermode

@@ -39,6 +39,7 @@ A64Cpu::A64Cpu(GuestAddressSpace& address_space, A64ThreadContext& context,
                ExternalCall external_call)
     : address_space_(address_space), context_(context),
       external_call_(std::move(external_call)) {
+  context_.direct_cpu = this;
   A64CpuLiveCountStorage().fetch_add(1, std::memory_order_relaxed);
 }
 

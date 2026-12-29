@@ -1140,7 +1140,10 @@ Value FileNativeDelete(VMState& state, VObject* self, const Value* args, size_t 
   Value r{};
   if (n < 1 || args[0].ref == nullptr) return r;
   std::string path = FileArg(args[0]);
+  errno = 0;
   r.i = (::unlink(path.c_str()) == 0 || ::rmdir(path.c_str()) == 0) ? 1 : 0;
+  if (path.find("ajx-biz") != std::string::npos || path.find(".tmp") != std::string::npos)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace", "delete path=%s ok=%lld errno=%d", path.c_str(), (long long)r.i, errno);
   return r;
 }
 
@@ -1148,7 +1151,12 @@ Value FileNativeRename(VMState& state, VObject* self, const Value* args, size_t 
   (void)self; (void)state; (void)ok;
   Value r{};
   if (n < 2 || args[0].ref == nullptr || args[1].ref == nullptr) return r;
-  r.i = ::rename(FileArg(args[0]).c_str(), FileArg(args[1]).c_str()) == 0 ? 1 : 0;
+  const std::string rsrc = FileArg(args[0]);
+  const std::string rdst = FileArg(args[1]);
+  errno = 0;
+  r.i = ::rename(rsrc.c_str(), rdst.c_str()) == 0 ? 1 : 0;
+  if (rsrc.find("ajx-biz") != std::string::npos || rsrc.find(".tmp") != std::string::npos || rdst.find("ajx-biz") != std::string::npos)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace", "frename src=%s dst=%s ok=%lld errno=%d", rsrc.c_str(), rdst.c_str(), (long long)r.i, errno);
   return r;
 }
 

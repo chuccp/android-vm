@@ -54,14 +54,21 @@ public class LocationManager {
         return provider;
     }
 
+    private static boolean isKnownProvider(String provider) {
+        return GPS_PROVIDER.equals(provider) || NETWORK_PROVIDER.equals(provider)
+                || PASSIVE_PROVIDER.equals(provider) || FUSED_PROVIDER.equals(provider);
+    }
+
     private static Location currentLocation(String requestedProvider) {
         if (!VmContext.locationEnabled() || !VmContext.locationHasFix()) return null;
         String provider = configuredProvider();
-        if (requestedProvider != null && !requestedProvider.equals(provider)
-                && !PASSIVE_PROVIDER.equals(requestedProvider)) {
-            return null;
-        }
-        Location location = new Location(provider);
+        // 宿主快照里的 provider 只表示宿主拿到的定位来源（可能是 fused/gps/network），
+        // 不代表 guest 只能向同名 provider 请求。真实 Android 上 gps/network/passive
+        // 都能返回最近一次定位；应用（尤其只用 LocationManager 而不用 GMS 的应用）
+        // 常向 "gps" 或 "network" 注册，这里按 AOSP 语义对所有已知 provider 都返回
+        // 同一份最近定位，provider 名称保持调用方请求名，避免应用误判 provider 不可用。
+        String outProvider = isKnownProvider(requestedProvider) ? requestedProvider : provider;
+        Location location = new Location(outProvider);
         location.setLatitude(VmContext.locationLatitude());
         location.setLongitude(VmContext.locationLongitude());
         location.setAltitude(VmContext.locationAltitude());
@@ -109,16 +116,18 @@ public class LocationManager {
 
     public List<String> getAllProviders() {
         List<String> providers = new ArrayList<>();
-        providers.add(configuredProvider());
+        providers.add(FUSED_PROVIDER);
+        providers.add(GPS_PROVIDER);
+        providers.add(NETWORK_PROVIDER);
+        providers.add(PASSIVE_PROVIDER);
         return providers;
     }
 
     public List<String> getProviders(boolean enabledOnly) {
-        List<String> providers = new ArrayList<>();
-        if (!enabledOnly || VmContext.locationEnabled()) {
-            providers.add(configuredProvider());
+        if (enabledOnly && !VmContext.locationEnabled()) {
+            return new ArrayList<>();
         }
-        return providers;
+        return getAllProviders();
     }
 
     public List<String> getProviders(Criteria criteria, boolean enabledOnly) {
@@ -126,23 +135,21 @@ public class LocationManager {
     }
 
     public String getBestProvider(Criteria criteria, boolean enabledOnly) {
-        if (!VmContext.locationEnabled()) return null;
-        if (!enabledOnly) return configuredProvider();
-        return configuredProvider();
+        if (enabledOnly && !VmContext.locationEnabled()) return null;
+        return GPS_PROVIDER;
     }
 
     public LocationProvider getProvider(String name) {
-        if (name == null || !name.equals(configuredProvider())) return null;
+        if (!isKnownProvider(name)) return null;
         return new LocationProvider(name);
     }
 
     public boolean hasProvider(String provider) {
-        return provider != null && provider.equals(configuredProvider());
+        return isKnownProvider(provider);
     }
 
     public boolean isProviderEnabled(String provider) {
-        return VmContext.locationEnabled() && provider != null
-                && provider.equals(configuredProvider());
+        return VmContext.locationEnabled() && isKnownProvider(provider);
     }
 
     public boolean isLocationEnabled() {

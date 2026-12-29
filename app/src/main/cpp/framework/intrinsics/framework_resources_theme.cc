@@ -3170,11 +3170,15 @@ namespace {
 
 void RegisterDrawableOne(VMState& state, ObjHeader* o, uint32_t res_id) {
   if (o == nullptr) return;
+  const uint32_t identity = state.heap != nullptr ? state.heap->ObjectIdentity(o) : 0;
   std::lock_guard<std::mutex> lk(g_drawable_res_mu);
-  if (g_drawable_res.count(o) != 0) return;
-  g_drawable_res.emplace(o, res_id);
+  auto it = g_drawable_res.find(o);
+  if (it != g_drawable_res.end() && it->second.identity == identity) return;
+  // 弱侧表：不再 Pin Drawable/State。旧实现把每个历史 Drawable 及其 State
+  // 永久设为 GC 根，State 强引用 Bitmap，导致位图像素（native malloc）随长跑
+  // 无限增长；这里仅记录 (resId, ObjectIdentity)，对象死亡或地址复用后自然失效。
+  g_drawable_res[o] = FrameworkSession::DrawableResEntry{res_id, identity};
   g_drawable_res_epoch.fetch_add(1, std::memory_order_release);
-  if (state.heap != nullptr) state.heap->Pin(o);  // 侧表键：GC 根
 }
 
 void RegisterDrawableRefs(VMState& state, ObjHeader* o, uint32_t res_id, int depth) {
@@ -3371,10 +3375,37 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
     return 0;
   }
   FrameworkSession& session = FrameworkCurrentSession();
+  VMState* cur = scope::CurrentVMState();
+  mem::Heap* heap = cur != nullptr ? cur->heap : nullptr;
   std::lock_guard<std::mutex> lk(session.drawable_res_mu);
   auto& table = session.drawable_res;
-  auto root_it = table.find(root);
-  if (root_it != table.end()) return root_it->second;
+  auto live_res_id = [&](ObjHeader* key, uint32_t* out_id) -> bool {
+    auto it = table.find(key);
+    if (it == table.end()) return false;
+    if (heap != nullptr && it->second.identity != 0) {
+      const uint32_t id_now = heap->ObjectIdentity(key);
+      if (id_now != it->second.identity) {
+        table.erase(it);  // 地址已被新对象复用：旧登记失效
+        return false;
+      }
+    }
+    *out_id = it->second.res_id;
+    return true;
+  };
+  uint32_t root_res = 0;
+  if (live_res_id(root, &root_res)) return root_res;
+  // 定期剪除已回收对象的表项，避免侧表本身随历史 Drawable 无限增长。
+  const uint64_t lookup_seq = session.drawable_res_lookups.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (heap != nullptr && table.size() > 1024 && (lookup_seq & 255u) == 0) {
+    for (auto it = table.begin(); it != table.end();) {
+      if (!heap->IsHeapStart(it->first)) {
+        it = table.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    g_drawable_res_epoch.fetch_add(1, std::memory_order_release);
+  }
   const uint32_t generation = BeginGraphWalk();
   GraphWalkVisited(root, generation);
   std::vector<ObjHeader*> queue;
@@ -3385,8 +3416,8 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
   for (int depth = 0; depth < 8 && level_begin < level_end; depth++) {
     for (size_t qi = level_begin; qi < level_end; ++qi) {
       ObjHeader* o = queue[qi];
-      auto it = table.find(o);
-      if (it != table.end()) return it->second;
+      uint32_t found_res = 0;
+      if (live_res_id(o, &found_res)) return found_res;
       if (queue.size() > 512) return 0;
       CollectGuestObjectRefs(o, &queue);
     }

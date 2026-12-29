@@ -241,6 +241,27 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
                                HostOpenFlags(static_cast<int>(arguments[2])),
                                static_cast<mode_t>(arguments[3]));
 #if defined(__ANDROID__)
+  if (guest_path.find("ajx-biz") != std::string::npos ||
+      guest_path.find("xcdn") != std::string::npos ||
+      guest_path.find(".tmp") != std::string::npos ||
+      guest_path.find("A529") != std::string::npos ||
+      guest_path.find("A412") != std::string::npos ||
+      (static_cast<int>(arguments[2]) & kLinuxOTmpfileBit) != 0) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
+                        "openat path=%s flags=0x%x hostfd=%d errno=%d",
+                        guest_path.c_str(), (unsigned)arguments[2], host_fd,
+                        host_fd < 0 ? errno : 0);
+  }
+  if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
+      (guest_path.find("/fonts/") != std::string::npos ||
+       guest_path.find(".ttf") != std::string::npos ||
+       guest_path.find(".ttc") != std::string::npos ||
+       guest_path.find(".otf") != std::string::npos ||
+       guest_path.find(".font") != std::string::npos)) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFontFile",
+                        "open guest='%s' host='%s' fd=%d",
+                        guest_path.c_str(), resolved.host_path.c_str(), host_fd);
+  }
   if (guest_path.find(".apk") != std::string::npos)
     __android_log_print(ANDROID_LOG_INFO, "NestVmOpenT", "guest=%s host=%s fd=%d",
                         guest_path.c_str(), resolved.host_path.c_str(), host_fd);
@@ -489,6 +510,26 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   }
   const ssize_t result =
       ::read(host_fd, reinterpret_cast<void *>(address), count);
+#if defined(__ANDROID__)
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+    struct stat st{};
+    if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+      static std::atomic<uint64_t> rd_logs{0};
+      if (rd_logs.fetch_add(1) < 600) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(address);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                            "read gfd=%llu hfd=%d len=%llu flags=0x%x rc=%zd err=%d buf=%02x%02x%02x%02x%02x%02x%02x%02x",
+                            static_cast<unsigned long long>(fd), host_fd,
+                            static_cast<unsigned long long>(count), flags,
+                            result, result < 0 ? errno : 0,
+                            result > 0 ? p[0] : 0, result > 1 ? p[1] : 0,
+                            result > 2 ? p[2] : 0, result > 3 ? p[3] : 0,
+                            result > 4 ? p[4] : 0, result > 5 ? p[5] : 0,
+                            result > 6 ? p[6] : 0, result > 7 ? p[7] : 0);
+      }
+    }
+  }
+#endif
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
@@ -584,6 +625,26 @@ std::shared_ptr<EventState> event;
   }
   const ssize_t result =
       ::write(host_fd, reinterpret_cast<const void *>(address), count);
+#if defined(__ANDROID__)
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+    struct stat st{};
+    if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+      static std::atomic<uint64_t> wr_logs2{0};
+      if (wr_logs2.fetch_add(1) < 600) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(address);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                            "write gfd=%llu hfd=%d len=%llu flags=0x%x rc=%zd err=%d buf=%02x%02x%02x%02x%02x%02x%02x%02x",
+                            static_cast<unsigned long long>(fd), host_fd,
+                            static_cast<unsigned long long>(count), flags,
+                            result, result < 0 ? errno : 0,
+                            count > 0 ? p[0] : 0, count > 1 ? p[1] : 0,
+                            count > 2 ? p[2] : 0, count > 3 ? p[3] : 0,
+                            count > 4 ? p[4] : 0, count > 5 ? p[5] : 0,
+                            count > 6 ? p[6] : 0, count > 7 ? p[7] : 0);
+      }
+    }
+  }
+#endif
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
@@ -1053,6 +1114,22 @@ GuestSyscallResult GuestSyscallDispatcher::Close(uint64_t fd) {
     if (found == files_.end())
       return GuestSyscallResult::Error(EBADF);
     entry = found->second;
+#if defined(__ANDROID__)
+    if (entry.guest_path.find("ajx-biz") != std::string::npos ||
+        entry.guest_path.find("xcdn") != std::string::npos ||
+        entry.guest_path.find(".tmp") != std::string::npos ||
+        entry.guest_path.find("A529") != std::string::npos ||
+        entry.guest_path.find("A412") != std::string::npos) {
+      struct stat close_stat {};
+      const long long close_size =
+          (entry.host_fd >= 0 && ::fstat(entry.host_fd, &close_stat) == 0)
+              ? static_cast<long long>(close_stat.st_size)
+              : -1;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace",
+                          "close fd=%llu path=%s size=%lld", (unsigned long long)fd,
+                          entry.guest_path.c_str(), close_size);
+    }
+#endif
     files_.erase(found);
     epoll_sets_.erase(fd);
     // 与 Linux/AOSP 一致：close(fd) 会从所有 epoll 实例中自动摘除该 fd。

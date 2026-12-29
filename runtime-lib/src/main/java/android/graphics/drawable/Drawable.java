@@ -48,8 +48,18 @@ public abstract class Drawable {
     private android.content.res.ColorStateList mTintList;
     private int mTintColor;
     private PorterDuff.Mode mTintMode = PorterDuff.Mode.SRC_IN;
+    // Guest 侧内容失效代号：invalidateSelf()/状态 setter 推进；原生快照把它纳入
+    // 自定义 Drawable 光栅缓存键，静态 Drawable 跨帧命中、动画/地图内容变更失效。
+    private int mContentGeneration;
+    // 实例身份：光栅缓存键混入它，避免 guest GC 回收旧 Drawable 后新对象复用
+    // 同一地址且字段初值相同误命中旧像素（强缓存条目按 32MB LRU 有界回收）。
+    private static int sNextInstanceId;
+    private final int mInstanceId;
 
     public Drawable() {
+        synchronized (Drawable.class) {
+            mInstanceId = ++sNextInstanceId;
+        }
     }
 
     public abstract void draw(Canvas canvas);
@@ -140,6 +150,7 @@ public abstract class Drawable {
     }
 
     public void invalidateSelf() {
+        this.mContentGeneration++;
         if (this.mCallback != null) {
             this.mCallback.invalidateDrawable(this);
         }

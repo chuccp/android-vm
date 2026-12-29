@@ -1,4 +1,5 @@
 #include "nativevm/native_runtime.h"
+#include "nativevm/direct_guest_auto.h"
 #include "runtime_lib/diag_log.h"
 #include "nativevm/a64_cpu.h"
 
@@ -34,6 +35,8 @@ extern uint64_t g_probe_map_trans;
 }
 
 #include <sys/mman.h>
+
+extern "C" void NestVmDirectCompatBridge();
 
 namespace nestvm::nativevm {
 
@@ -309,6 +312,12 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
       }
     }
   } else {
+    // RTLD_DEFAULT/RTLD_NEXT：平台兼容库（libc/libm/libz 等）属于系统
+    // 全局符号组，优先级高于后加载并设为 GLOBAL 的 App 模块。否则像
+    // libsgmain 这样运行时 dlsym("inflate") 的库可能拿到 libXcdnEngine
+    // 自带的同名 zlib 实现，与 compat zlib 的 state 哨兵不兼容而崩溃。
+    uint64_t platform_symbol = 0;
+    if (FindExternalSymbol(name, &platform_symbol)) return platform_symbol;
     for (const auto &module : modules_) {
       if (dl_global_modules_.find(module->base()) == dl_global_modules_.end()) {
         continue;
@@ -446,6 +455,7 @@ bool NativeRuntime::UnloadGuestLibrary(uint64_t module_base,
   }
   path_strings_.erase(module_base);
   dl_phdr_infos_.erase(module_base);
+  UnregisterDirectGuestModule(module_base);
   modules_.erase(module);
   return true;
 }
@@ -569,7 +579,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
                                      bool exported_initializers_only,
                                      bool allow_unresolved_symbols,
                                      const std::string *host_image_path) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::unique_lock<std::recursive_mutex> module_lock(module_mutex_);
   NativeLoadResult result;
   std::string error;
   if (next_module_generation_ == 0) {
@@ -714,16 +724,27 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
             return true;
           }
         }
-        auto exported = exports_.find(name);
-        if (exported != exports_.end()) {
-          *address = exported->second->address;
-          if (is_ifunc != nullptr) *is_ifunc = exported->second->is_ifunc;
-          return true;
-        }
+        // 平台兼容符号（libc/libm/libz/liblog 等）必须优先于无关
+        // 模块的全局导出：例如 libXcdnEngine.so 自带了一份 zlib 并导出
+        // inflate，而 libsgmain 需要的是系统 libz 的 inflate；若后者被
+        // 全局导出抢先绑定，就会把 compat zlib 的哨兵 state=1 当成
+        // 真实 z_stream 指针解引用并崩溃。本模块自身符号与 DT_NEEDED
+        // 闭包已在前面的 local_modules/自身符号表阶段处理。
         auto platform = external_symbols_.find(name);
         if (platform != external_symbols_.end()) {
           *address = platform->second;
           if (is_ifunc != nullptr) *is_ifunc = false;
+          return true;
+        }
+        auto exported = exports_.find(name);
+        if (exported != exports_.end()) {
+          if (name.find("resizeEmc") != std::string_view::npos) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmResolveDbg",
+                                "resolve %.80s -> exports=0x%llx", name.data(),
+                                (unsigned long long)exported->second->address);
+          }
+          *address = exported->second->address;
+          if (is_ifunc != nullptr) *is_ifunc = exported->second->is_ifunc;
           return true;
         }
         // GLES/EGL 平台符号集合随设备/API 扩展变化：静态白名单未列出的
@@ -1004,7 +1025,14 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
   }
   next_module_generation_ =
       generation == std::numeric_limits<uint32_t>::max() ? 0 : generation + 1;
+  const uint64_t direct_module_base = loaded->base();
+  const std::string direct_host_path =
+      host_image_path != nullptr && !host_image_path->empty()
+          ? *host_image_path
+          : guest_path;
   result.ok = true;
+  module_lock.unlock();
+  RegisterDirectGuestModule(direct_module_base, direct_host_path);
   return result;
 }
 
@@ -1116,8 +1144,18 @@ NativeLoadResult NativeRuntime::LoadWithDependencies(
   }
 
   std::map<std::string, uint64_t, std::less<>> relocation_symbols = external_symbols_;
+  // 本次依赖图内模块的符号优先于平台兼容符号（例如同图内自带的 zlib），
+  // 但不能让依赖图外的全局导出覆盖平台符号（与单模块 resolver 一致）。
+  for (ElfImage *image : loaded_images) {
+    for (const auto &entry : image->symbols()) {
+      relocation_symbols[entry.first] = entry.second.address;
+    }
+  }
   for (const auto &entry : exports_) {
-    relocation_symbols[entry.first] = entry.second != nullptr ? entry.second->address : 0;
+    const std::string name(entry.first.view());
+    if (relocation_symbols.find(name) == relocation_symbols.end()) {
+      relocation_symbols[name] = entry.second != nullptr ? entry.second->address : 0;
+    }
   }
   for (ElfImage *image : loaded_images) {
     std::string relocation_error;
@@ -1312,6 +1350,543 @@ NativeRuntime::CallInternal(uint64_t address,
   result.error = std::move(run.error);
   result.termination = run.termination;
   return result;
+}
+
+bool NativeRuntime::EnableDirectNativeModule(uint64_t module_base,
+                                             std::string *error) {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  for (const auto &module : modules_) {
+    if (module == nullptr || module->base() != module_base) continue;
+    return module->ApplyFinalProtections(address_space_, error);
+  }
+  if (error != nullptr)
+    *error = "nativevm: direct native module base not found";
+  return false;
+}
+
+bool NativeRuntime::EnableDirectGuestFunction(uint64_t module_base,
+                                              const std::string &name,
+                                              std::string *error) {
+  std::vector<uint64_t> table;
+  {
+    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    const ElfImage *found = nullptr;
+    for (const auto &module : modules_) {
+      if (module != nullptr && module->base() == module_base) {
+        found = module.get();
+        break;
+      }
+    }
+    if (found == nullptr) {
+      if (error != nullptr)
+        *error = "nativevm: direct guest module base not found";
+      return false;
+    }
+    const GuestSymbol symbol = found->FindSymbol(name);
+    if (symbol.address == 0) {
+      if (error != nullptr)
+        *error = "nativevm: direct guest symbol not found: " + name;
+      return false;
+    }
+    if (!address_space_.IsExecutable(symbol.address)) {
+      if (error != nullptr)
+        *error = "nativevm: enable direct native module before guest function: " + name;
+      return false;
+    }
+    NoteNativeDirectEntry(symbol.address);
+    direct_guest_entries_.insert(symbol.address);
+    table.assign(direct_guest_entries_.begin(), direct_guest_entries_.end());
+    direct_guest_tables_.push_back(std::move(table));
+    direct_guest_table_ = &direct_guest_tables_.back();
+    table.clear();
+  }
+  if (threads_ != nullptr) {
+    // 锁外下发，避免线程创建路径与 module_mutex_ 形成锁序反转。
+    threads_->SetDirectGuestEntries(direct_guest_table_);
+  }
+  NESTVM_DEBUG_LOGI("NestVmDirect",
+                      "guest function enabled: %s base=0x%llx entries=%zu",
+                      name.c_str(),
+                      static_cast<unsigned long long>(module_base),
+                      direct_guest_entries_.size());
+  return true;
+}
+
+bool NativeRuntime::EnableDirectGuestAddress(uint64_t address,
+                                             std::string* error) {
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  const uintptr_t page_begin =
+      static_cast<uintptr_t>(address & ~(page_size - 1));
+  const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
+  uint64_t module_base = 0;
+  {
+    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    ElfImage* found = nullptr;
+    for (const auto& module : modules_) {
+      if (module != nullptr && address >= module->base() &&
+          address < module->base() + module->mapped_size()) {
+        found = module.get();
+        module_base = module->base();
+        break;
+      }
+    }
+    if (found == nullptr) {
+      if (error != nullptr)
+        *error = "nativevm: direct guest address not in loaded module";
+      return false;
+    }
+    if (!address_space_.IsExecutable(address)) {
+      if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
+                                       error)) {
+        return false;
+      }
+    }
+    if (!address_space_.IsExecutable(address)) {
+      if (error != nullptr)
+        *error = "nativevm: address not executable after page enable";
+      return false;
+    }
+    NoteNativeDirectEntry(address);
+    direct_guest_entries_.insert(address);
+    std::vector<uint64_t> table(direct_guest_entries_.begin(),
+                                direct_guest_entries_.end());
+    direct_guest_tables_.push_back(std::move(table));
+    direct_guest_table_ = &direct_guest_tables_.back();
+  }
+  if (threads_ != nullptr) threads_->SetDirectGuestEntries(direct_guest_table_);
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmDirect",
+      "guest address enabled: addr=0x%llx offset=0x%llx base=0x%llx entries=%zu",
+      static_cast<unsigned long long>(address),
+      static_cast<unsigned long long>(address - module_base),
+      static_cast<unsigned long long>(module_base),
+      direct_guest_entries_.size());
+  return true;
+}
+
+bool NativeRuntime::EnableDirectGuestAddresses(
+    const std::vector<uint64_t>& addresses, std::string* error) {
+  (void)error;
+  if (addresses.empty()) return true;
+  size_t added = 0;
+  size_t skipped = 0;
+  {
+    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    for (uint64_t address : addresses) {
+      if (address == 0 || (address & 3u) != 0 ||
+          !address_space_.IsExecutable(address)) {
+        ++skipped;
+        continue;
+      }
+      NoteNativeDirectEntry(address);
+      if (direct_guest_entries_.insert(address).second) ++added;
+    }
+    if (added > 0) {
+      std::vector<uint64_t> table(direct_guest_entries_.begin(),
+                                  direct_guest_entries_.end());
+      direct_guest_tables_.push_back(std::move(table));
+      direct_guest_table_ = &direct_guest_tables_.back();
+    }
+  }
+  if (added > 0 && threads_ != nullptr) {
+    threads_->SetDirectGuestEntries(direct_guest_table_);
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmDirect",
+        "guest addresses enabled: added=%zu total=%zu skipped=%zu",
+        added, direct_guest_entries_.size(), skipped);
+  }
+  return true;
+}
+
+bool NativeRuntime::EnableDirectGuestPage(uint64_t address, std::string* error) {
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  const uintptr_t page_begin =
+      static_cast<uintptr_t>(address & ~(page_size - 1));
+  const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  ElfImage* found = nullptr;
+  uint64_t module_base = 0;
+  for (const auto& module : modules_) {
+    if (module != nullptr && address >= module->base() &&
+        address < module->base() + module->mapped_size()) {
+      found = module.get();
+      module_base = module->base();
+      break;
+    }
+  }
+  if (found == nullptr) {
+    if (error != nullptr)
+      *error = "nativevm: direct guest page not in loaded module";
+    return false;
+  }
+  if (!address_space_.IsExecutable(page_begin)) {
+    if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
+                                     error)) {
+      return false;
+    }
+  }
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmDirect",
+      "guest page enabled: addr=0x%llx offset=0x%llx base=0x%llx",
+      static_cast<unsigned long long>(address),
+      static_cast<unsigned long long>(address - module_base),
+      static_cast<unsigned long long>(module_base));
+  return true;
+}
+
+bool NativeRuntime::EnableDirectGuestImport(uint64_t plt_address,
+                                            void* host_target,
+                                            std::string* error) {
+  return EnableDirectGuestImports({{plt_address, host_target}}, error);
+}
+
+bool NativeRuntime::EnableDirectGuestImports(
+    const std::vector<std::pair<uint64_t, void*>>& imports,
+    std::string* error) {
+  if (imports.empty()) return true;
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
+    if (error != nullptr) *error = "nativevm: invalid host page size";
+    return false;
+  }
+  std::map<uintptr_t, std::vector<std::pair<uint64_t, void*>>> page_entries;
+  for (const auto& item : imports) {
+    if (item.second == nullptr) {
+      if (error != nullptr) *error = "nativevm: direct import host target null";
+      return false;
+    }
+    const uint64_t plt_address = item.first;
+    const uintptr_t page_begin =
+        static_cast<uintptr_t>(plt_address & ~(page_size - 1));
+    const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
+    if (plt_address < page_begin || plt_address + 16 > page_end) {
+      if (error != nullptr)
+        *error = "nativevm: direct import stub crosses page boundary";
+      return false;
+    }
+    page_entries[page_begin].push_back(item);
+  }
+  {
+    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    ElfImage* found = nullptr;
+    for (const auto& item : imports) {
+      ElfImage* owner = nullptr;
+      for (const auto& module : modules_) {
+        if (module != nullptr && item.first >= module->base() &&
+            item.first + 16 <= module->base() + module->mapped_size()) {
+          owner = module.get();
+          break;
+        }
+      }
+      if (owner == nullptr) {
+        if (error != nullptr)
+          *error = "nativevm: direct import not in loaded module";
+        return false;
+      }
+      if (found == nullptr) {
+        found = owner;
+      } else if (found != owner) {
+        if (error != nullptr)
+          *error = "nativevm: direct import batch spans multiple modules";
+        return false;
+      }
+    }
+    for (const auto& page : page_entries) {
+      const uintptr_t page_begin = page.first;
+      const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
+      if (!address_space_.IsExecutable(page_begin)) {
+        if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
+                                         error)) {
+          return false;
+        }
+      }
+    }
+    const uint32_t ldr_x16_literal8 = 0x58000050u;  // ldr x16, #8
+    const uint32_t br_x16 = 0xD61F0200u;           // br x16
+    for (const auto& page : page_entries) {
+      const uintptr_t page_begin = page.first;
+      const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
+      if (!address_space_.Protect(page_begin, static_cast<size_t>(page_size),
+                                  PROT_READ | PROT_WRITE, error)) {
+        return false;
+      }
+      for (const auto& item : page.second) {
+        uint8_t stub[16] = {};
+        const uint64_t target = reinterpret_cast<uint64_t>(item.second);
+        std::memcpy(stub, &ldr_x16_literal8, sizeof(ldr_x16_literal8));
+        std::memcpy(stub + 4, &br_x16, sizeof(br_x16));
+        std::memcpy(stub + 8, &target, sizeof(target));
+        std::memcpy(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(item.first)), stub,
+            sizeof(stub));
+      }
+      __builtin___clear_cache(reinterpret_cast<char*>(page_begin),
+                              reinterpret_cast<char*>(page_end));
+      if (!address_space_.Protect(page_begin, static_cast<size_t>(page_size),
+                                  PROT_READ | PROT_EXEC, error)) {
+        return false;
+      }
+      for (const auto& item : page.second) {
+        NoteNativeDirectEntry(item.first);
+        direct_guest_entries_.insert(item.first);
+      }
+    }
+    std::vector<uint64_t> table(direct_guest_entries_.begin(),
+                                direct_guest_entries_.end());
+    direct_guest_tables_.push_back(std::move(table));
+    direct_guest_table_ = &direct_guest_tables_.back();
+  }
+  if (threads_ != nullptr) threads_->SetDirectGuestEntries(direct_guest_table_);
+  __android_log_print(
+      ANDROID_LOG_INFO, "NestVmDirect",
+      "guest imports enabled: count=%zu total_entries=%zu",
+      imports.size(), DirectGuestFunctionCount());
+  return true;
+}
+
+bool NativeRuntime::ReadGuestU64(uint64_t address, uint64_t *value) const {
+  if (value == nullptr) return false;
+  return address_space_.ReadU64(static_cast<uintptr_t>(address), value);
+}
+
+bool NativeRuntime::ResolveDirectGuestImportToken(const std::string &name,
+                                                   uint64_t *token) {
+  if (token == nullptr) return false;
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  uint64_t value = 0;
+  if (!FindExternalSymbol(name, &value)) return false;
+  if (value < kExternalThunkBase || value >= kReturnSentinel) return false;
+  *token = value;
+  return true;
+}
+
+namespace {
+// 每个 compat 外部符号生成 32 字节宿主可执行 stub：
+//   ldr x16, #16      ; x16 = token (literal @ +16)
+//   ldr x17, #20      ; x17 = bridge (literal @ +24)
+//   br  x17
+//   nop
+//   .quad token
+//   .quad NestVmDirectCompatBridge
+// 与 guest PLT stub（ldr x16,#8; br x16; .quad stub）配合。
+void* BuildDirectExternalStubPage(size_t page_size, size_t capacity) {
+  void* page = ::mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (page == MAP_FAILED) return nullptr;
+  std::memset(page, 0, page_size);
+  return page;
+}
+}  // namespace
+
+bool NativeRuntime::EnableDirectGuestExternalImports(
+    const std::vector<std::pair<uint64_t, uint64_t>> &imports,
+    std::string *error) {
+  if (imports.empty()) return true;
+  const uint64_t page_size64 = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (page_size64 == 0 || (page_size64 & (page_size64 - 1)) != 0 ||
+      page_size64 < 32) {
+    if (error != nullptr) *error = "nativevm: invalid host page size";
+    return false;
+  }
+  const size_t page_size = static_cast<size_t>(page_size64);
+  const size_t stub_size = 32;
+  const size_t stub_capacity = page_size / stub_size;
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::vector<std::pair<uint64_t, void *>> resolved;
+  resolved.reserve(imports.size());
+  size_t page_used = stub_capacity;  // 强制首批分配新页（不修改已 RX 的旧页）
+  void *stub_page = nullptr;
+  bool page_dirty = false;
+  auto flush_page = [&]() -> bool {
+    if (stub_page == nullptr || !page_dirty) return true;
+    __builtin___clear_cache(reinterpret_cast<char *>(stub_page),
+                            reinterpret_cast<char *>(stub_page) + page_size);
+    if (::mprotect(stub_page, page_size, PROT_READ | PROT_EXEC) != 0) {
+      if (error != nullptr) *error = "nativevm: direct compat stub mprotect failed";
+      return false;
+    }
+    page_dirty = false;
+    return true;
+  };
+  for (const auto &item : imports) {
+    const uint64_t plt_address = item.first;
+    const uint64_t token = item.second;
+    if (token < kExternalThunkBase || token >= kReturnSentinel) {
+      if (error != nullptr) *error = "nativevm: invalid direct compat token";
+      return false;
+    }
+    void *stub = nullptr;
+    auto found = direct_external_stubs_.find(token);
+    if (found != direct_external_stubs_.end()) {
+      stub = found->second;
+    } else {
+      if (stub_page == nullptr || page_used >= stub_capacity) {
+        if (!flush_page()) return false;
+        stub_page = BuildDirectExternalStubPage(page_size, stub_capacity);
+        if (stub_page == nullptr) {
+          if (error != nullptr) *error = "nativevm: direct compat stub mmap failed";
+          return false;
+        }
+        page_used = 0;
+      }
+      uint8_t *base = static_cast<uint8_t *>(stub_page) +
+                      page_used * stub_size;
+      ++page_used;
+      const uint32_t ldr_x16_literal16 = 0x58000090u;  // ldr x16, #16
+      const uint32_t ldr_x17_literal20 = 0x580000B1u;  // ldr x17, #20
+      const uint32_t br_x17 = 0xD61F0220u;
+      const uint32_t nop = 0xD503201Fu;
+      const uint64_t bridge =
+          reinterpret_cast<uint64_t>(&NestVmDirectCompatBridge);
+      std::memcpy(base + 0, &ldr_x16_literal16, 4);
+      std::memcpy(base + 4, &ldr_x17_literal20, 4);
+      std::memcpy(base + 8, &br_x17, 4);
+      std::memcpy(base + 12, &nop, 4);
+      std::memcpy(base + 16, &token, 8);
+      std::memcpy(base + 24, &bridge, 8);
+      stub = base;
+      direct_external_stubs_.emplace(token, stub);
+      page_dirty = true;
+    }
+    resolved.emplace_back(plt_address, stub);
+  }
+  if (!flush_page()) return false;
+  return EnableDirectGuestImports(resolved, error);
+}
+
+void NativeRuntime::RegisterDirectGuestModule(uint64_t module_base,
+                                              const std::string& host_path) {
+#if defined(__ANDROID__)
+  if (direct_auto_optimizer_ != nullptr) {
+    direct_auto_optimizer_->OnModuleRegistered(module_base, host_path);
+  }
+#else
+  (void)module_base;
+  (void)host_path;
+#endif
+}
+
+void NativeRuntime::UnregisterDirectGuestModule(uint64_t module_base) {
+  uint64_t mapped_size = 0;
+  {
+    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    for (const auto& module : modules_) {
+      if (module != nullptr && module->base() == module_base) {
+        mapped_size = module->mapped_size();
+        break;
+      }
+    }
+  }
+  if (direct_auto_optimizer_ != nullptr) {
+    direct_auto_optimizer_->OnModuleUnloaded(module_base);
+  }
+  if (mapped_size == 0) return;
+  const uint64_t module_end = module_base + mapped_size;
+  bool changed = false;
+  bool publish = false;
+  {
+    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    for (auto it = direct_guest_entries_.begin();
+         it != direct_guest_entries_.end();) {
+      if (*it >= module_base && *it < module_end) {
+        it = direct_guest_entries_.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+    if (changed) {
+      std::vector<uint64_t> table(direct_guest_entries_.begin(),
+                                  direct_guest_entries_.end());
+      direct_guest_tables_.push_back(std::move(table));
+      direct_guest_table_ = &direct_guest_tables_.back();
+      publish = true;
+    }
+  }
+  if (publish && threads_ != nullptr) {
+    threads_->SetDirectGuestEntries(direct_guest_table_);
+  }
+}
+
+size_t NativeRuntime::DirectGuestFunctionCount() const {
+  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  return direct_guest_entries_.size();
+}
+
+NativeCallResult
+NativeRuntime::CallExportDirect(const std::string &name,
+                                const std::vector<uint64_t> &arguments) {
+  NativeCallResult result;
+  GuestSymbol symbol;
+  if (!FindExport(name, &symbol)) {
+    result.error = "nativevm: direct export not found: " + name;
+    return result;
+  }
+  if (!address_space_.IsExecutable(symbol.address)) {
+    result.error = "nativevm: export is not direct-enabled: " + name;
+    return result;
+  }
+  if (arguments.size() > 8) {
+    result.error = "nativevm: direct export supports at most 8 integer args";
+    return result;
+  }
+  result.first_pc = symbol.address;
+  result.last_pc = symbol.address;
+  result.termination = A64CallTermination::kReturned;
+#if defined(__aarch64__)
+  uint64_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (size_t i = 0; i < arguments.size(); ++i) a[i] = arguments[i];
+  const uintptr_t address = static_cast<uintptr_t>(symbol.address);
+  uint64_t value = 0;
+  switch (arguments.size()) {
+    case 0:
+      value = reinterpret_cast<uint64_t (*)()>(address)();
+      break;
+    case 1:
+      value = reinterpret_cast<uint64_t (*)(uint64_t)>(address)(a[0]);
+      break;
+    case 2:
+      value = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(address)(
+          a[0], a[1]);
+      break;
+    case 3:
+      value = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t)>(
+          address)(a[0], a[1], a[2]);
+      break;
+    case 4:
+      value = reinterpret_cast<uint64_t (*)(
+          uint64_t, uint64_t, uint64_t, uint64_t)>(address)(
+          a[0], a[1], a[2], a[3]);
+      break;
+    case 5:
+      value = reinterpret_cast<uint64_t (*)(
+          uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(address)(
+          a[0], a[1], a[2], a[3], a[4]);
+      break;
+    case 6:
+      value = reinterpret_cast<uint64_t (*)(
+          uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+          uint64_t)>(address)(a[0], a[1], a[2], a[3], a[4], a[5]);
+      break;
+    case 7:
+      value = reinterpret_cast<uint64_t (*)(
+          uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+          uint64_t)>(address)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+      break;
+    default:
+      value = reinterpret_cast<uint64_t (*)(
+          uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+          uint64_t, uint64_t)>(address)(
+          a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+      break;
+  }
+  result.ok = true;
+  result.value = value;
+  return result;
+#else
+  result.error = "nativevm: direct execution requires AArch64 host";
+  return result;
+#endif
 }
 
 NativeCallResult

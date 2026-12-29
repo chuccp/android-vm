@@ -575,6 +575,13 @@ public class MainActivity extends Activity {
 
     private void showDesktop() {
         if (hostShell != null) hostShell.closeSettings();
+        // 回到宿主桌面即前台切走：与任务切换/最近任务一致，协作挂起当前 guest
+        // 会话并归还其 JIT 块租约（NativeSuspendAppProcess），否则高德等后台
+        // 进程仍会在桌面下满速跑渲染/网络线程，CPU 与 Native Heap 持续增长。
+        // 再次点图标走 resumeBackgroundTask，恢复现有进程，不冷启动。
+        if (taskManager != null && taskManager.getActiveTask() != null) {
+            taskManager.suspendActiveForSwitch(null);
+        }
         if (!running) releaseSessionUi();
         presentation.exitFullscreen();
         runningView.setVisibility(View.GONE);

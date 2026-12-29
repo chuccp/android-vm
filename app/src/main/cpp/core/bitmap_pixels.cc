@@ -2,6 +2,10 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <atomic>
+#include <unordered_map>
+#include <android/log.h>
 
 #include "core/interpreter.h"
 #include "core/object_access.h"
@@ -10,7 +14,59 @@
 namespace nestvm::runtime::bitmap_pixels {
 namespace {
 
-void ReleaseResource(void* resource) { std::free(resource); }
+namespace {
+// 诊断计数：host 侧所有通过 bitmap_pixels 管理的像素缓冲总字节/块数。
+std::mutex g_bmp_mu;
+std::unordered_map<void*, size_t> g_bmp_sizes;
+std::atomic<int64_t> g_bmp_live_bytes{0};
+std::atomic<int64_t> g_bmp_peak_bytes{0};
+std::atomic<int64_t> g_bmp_live_count{0};
+std::atomic<int64_t> g_bmp_last_log_bytes{-1};
+void TrackAlloc(void* p, size_t bytes) {
+  if (p == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lk(g_bmp_mu);
+    g_bmp_sizes[p] = bytes;
+  }
+  const int64_t live = g_bmp_live_bytes.fetch_add(static_cast<int64_t>(bytes),
+                                                  std::memory_order_relaxed) +
+                       static_cast<int64_t>(bytes);
+  g_bmp_live_count.fetch_add(1, std::memory_order_relaxed);
+  int64_t peak = g_bmp_peak_bytes.load(std::memory_order_relaxed);
+  while (live > peak &&
+         !g_bmp_peak_bytes.compare_exchange_weak(peak, live)) {}
+  int64_t last = g_bmp_last_log_bytes.load(std::memory_order_relaxed);
+  if (std::llabs(live - last) >= 8ll * 1024 * 1024 &&
+      g_bmp_last_log_bytes.compare_exchange_strong(last, live)) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmBmpMem",
+                        "live_mb=%.1f peak_mb=%.1f count=%lld",
+                        live / 1048576.0,
+                        g_bmp_peak_bytes.load(std::memory_order_relaxed) / 1048576.0,
+                        static_cast<long long>(g_bmp_live_count.load(std::memory_order_relaxed)));
+  }
+}
+void TrackFree(void* p) {
+  if (p == nullptr) return;
+  size_t bytes = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_bmp_mu);
+    auto it = g_bmp_sizes.find(p);
+    if (it != g_bmp_sizes.end()) {
+      bytes = it->second;
+      g_bmp_sizes.erase(it);
+    }
+  }
+  if (bytes != 0) {
+    g_bmp_live_bytes.fetch_sub(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+    g_bmp_live_count.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+}  // namespace
+
+void ReleaseResource(void* resource) {
+  TrackFree(resource);
+  std::free(resource);
+}
 
 VField* Field(VObject* bitmap, const char* name) {
   return bitmap != nullptr ? object_access::FindInstanceFieldLit(bitmap->klass, name)
@@ -61,6 +117,7 @@ void* Alloc(VMState& state, VObject* owner, size_t count, bool zeroed) {
   void* pixels = zeroed ? std::calloc(count, sizeof(uint32_t))
                         : std::malloc(count * sizeof(uint32_t));
   if (pixels == nullptr) return nullptr;
+  TrackAlloc(pixels, count * sizeof(uint32_t));
   state.heap->RegisterExternalResource(owner, pixels, &ReleaseResource);
   SetDataAndCapacity(owner, pixels, count);
   return pixels;
@@ -76,6 +133,7 @@ void Adopt(VMState& state, VObject* owner, void* pixels, size_t count) {
     Release(state, owner);
     return;
   }
+  TrackAlloc(pixels, count * sizeof(uint32_t));
   state.heap->RegisterExternalResource(owner, pixels, &ReleaseResource);
   SetDataAndCapacity(owner, pixels, count);
 }
@@ -104,6 +162,9 @@ void AdoptOrCopy(VMState& state, VObject* owner, void* pixels, size_t count) {
   Adopt(state, owner, pixels, count);
 }
 
-void RawFree(void* pixels) { std::free(pixels); }
+void RawFree(void* pixels) {
+  TrackFree(pixels);
+  std::free(pixels);
+}
 
 }  // namespace nestvm::runtime::bitmap_pixels

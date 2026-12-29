@@ -27,7 +27,13 @@ struct FrameworkSession {
   std::map<std::string, VObject*> resources_by_apk;
   int32_t app_theme_res_id = 0;
   std::mutex drawable_res_mu;
-  std::unordered_map<ObjHeader*, uint32_t> drawable_res;
+  // 弱引用侧表：不 Pin 对象，记录注册时的 Heap ObjectIdentity 校验地址复用。
+  struct DrawableResEntry {
+    uint32_t res_id = 0;
+    uint32_t identity = 0;
+  };
+  std::unordered_map<ObjHeader*, DrawableResEntry> drawable_res;
+  std::atomic<uint64_t> drawable_res_lookups{0};
   uint64_t uptime_anchor_us = 0;
 };
 

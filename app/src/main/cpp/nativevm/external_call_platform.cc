@@ -371,12 +371,12 @@ ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
     }
   }
   if (window == nullptr) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+    NESTVM_DEBUG_LOGI("NestVmGfxWin",
         "resolve fail desc=%s env=%p state=%p surface_ref=%p", desc.c_str(),
         (void*)env, (void*)state, (void*)surface_ref);
     return nullptr;
   }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+  NESTVM_DEBUG_LOGI("NestVmGfxWin",
       "resolve ok desc=%s window=%p", desc.c_str(), (void*)window);
   state->guest.render.egl_external_surface_objects.insert(object);
   if (texture != nullptr) {
@@ -443,6 +443,13 @@ bool GfxFlowOn() {
   static const bool on = []() {
     char p[8] = {0};
     return __system_property_get("debug.nestvm.gfxflow", p) > 0 && p[0] == '1';
+  }();
+  return on;
+}
+bool GfxLogOn() {
+  static const bool on = []() {
+    char p[8] = {0};
+    return __system_property_get("debug.nestvm.gfxlog", p) > 0 && p[0] == '1';
   }();
   return on;
 }
@@ -768,18 +775,31 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         // stored entry 走零拷贝视图（真实 AAsset 同样是 mmap 语义）；deflate 等
         // 压缩方式回落整条目解压进堆。
         nestvm::apk::AssetView view;
+        bool from_view = false;
         if (nestvm::apk::OpenAssetView(apk_path, asset_name, &view, &asset_error)) {
           entry.holder = std::move(view.holder);
           entry.data = view.data;
           entry.size = view.size;
+          from_view = true;
         } else {
           std::vector<uint8_t> bytes;
           if (!nestvm::apk::ReadAssetFile(apk_path, asset_name, &bytes, &asset_error)) {
+            if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmAsset",
+                                  "open FAIL asset='%s' err='%s'",
+                                  asset_name.c_str(), asset_error.c_str());
+            }
             return finish(set_result(0));
           }
           entry.bytes = std::move(bytes);
           entry.data = entry.bytes.data();
           entry.size = entry.bytes.size();
+        }
+        if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmAsset",
+                              "open asset='%s' handle=%llu size=%zu view=%d apk=%s",
+                              asset_name.c_str(), (unsigned long long)handle,
+                              entry.size, from_view ? 1 : 0, apk_path.c_str());
         }
         entry.guest_buffer = 0;
         entry.guest_buffer_size = 0;
@@ -1360,7 +1380,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         {
           std::lock_guard<std::mutex> lk(gfx_dbg_mu);
           if (gfx_dbg_seen.insert(name).second) {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxSym", "%s", name.c_str());
+            NESTVM_DEBUG_LOGI("NestVmGfxSym", "%s", name.c_str());
           }
         }
         if (name == "glViewport" || name == "glScissor" || name == "glDrawArrays" ||
@@ -1389,7 +1409,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
             uint64_t stack0 = 0;
             const uint64_t dbg_sp = cpu.context().sp;
             if (dbg_sp != 0) address_space_.ReadU64(dbg_sp, &stack0);
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxCall",
+            NESTVM_DEBUG_LOGI("NestVmGfxCall",
                 "%s a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx a6=0x%llx a7=0x%llx stk0=0x%llx", name.c_str(),
                 (unsigned long long)cpu.ReadX(0), (unsigned long long)cpu.ReadX(1),
                 (unsigned long long)cpu.ReadX(2), (unsigned long long)cpu.ReadX(3),
@@ -1406,7 +1426,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           all_prop[0] == '1') {
         static std::atomic<int> all_n{0};
         if (all_n.fetch_add(1) < 20000) {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxAll",
+          NESTVM_DEBUG_LOGI("NestVmGfxAll",
               "%s a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx a6=0x%llx a7=0x%llx a8=0x%llx",
               name.c_str(), (unsigned long long)cpu.ReadX(0),
               (unsigned long long)cpu.ReadX(1), (unsigned long long)cpu.ReadX(2),
@@ -1432,7 +1452,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       jobject surface = reinterpret_cast<jobject>(
           static_cast<uintptr_t>(cpu.ReadX(1)));
       ANativeWindow *window = ResolveHostWindowFromGuestSurface(surface);
-      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+      NESTVM_DEBUG_LOGI("NestVmGfxWin",
           "fromSurface env=%p surface=%p -> %p", (void*)HostJniEnv(),
           (void*)surface, (void*)window);
       if (window == nullptr) return finish(set_result(0));
@@ -1452,8 +1472,15 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         if (GfxFlowOn() && (target == 0x8892u || target == 0x8893u)) {
           static std::atomic<int> bb_n{0};
           if (bb_n.fetch_add(1) < 3000) {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxBind",
+            NESTVM_DEBUG_LOGI("NestVmGfxBind",
                 "target=%#x buf=%u", target, buffer);
+          }
+        }
+        if (target == 0x88ebu) {
+          static std::atomic<int> pbo_n{0};
+          if (pbo_n.fetch_add(1) < 80) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxPbo",
+                "bind buf=%u", buffer);
           }
         }
       }
@@ -1506,10 +1533,19 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       }
       static std::atomic<int> map_log_n{0};
       if (map_log_n.fetch_add(1) < 120) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMap",
+        NESTVM_DEBUG_LOGI("NestVmGfxMap",
             "mapRange target=%#x off=%lld len=%llu access=%#x -> %p ctx=%p",
             target, (long long)offset, (unsigned long long)length, access,
             (void*)guest_address, (void*)context);
+      }
+      if (target == 0x88ebu) {
+        static std::atomic<int> pbo_map_n{0};
+        if (pbo_map_n.fetch_add(1) < 80) {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxPbo",
+              "map off=%lld len=%llu access=%#x -> %p",
+              (long long)offset, (unsigned long long)length, access,
+              (void*)guest_address);
+        }
       }
       return finish(set_result(guest_address));
     }
@@ -1605,7 +1641,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       }
       static std::atomic<int> unmap_log_n{0};
       if (found_mapping && unmap_log_n.fetch_add(1) < 120) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMap",
+        NESTVM_DEBUG_LOGI("NestVmGfxMap",
             "unmap target=%#x off=%lld len=%zu access=%#x addr=%p",
             mapping.target, (long long)mapping.offset, mapping.length,
             mapping.access, (void*)mapping.guest_address);
@@ -1614,6 +1650,19 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         if ((mapping.access & 0x2u) != 0) {
           std::lock_guard<std::mutex> lock(GuestGlMapMutex());
           UploadGuestGlMapping(mapping);
+          if (mapping.target == 0x88ebu) {
+            using GetErrorFn = uint32_t (*)();
+            auto ge = reinterpret_cast<GetErrorFn>(
+                ResolveHostGraphicsSymbol("glGetError"));
+            const uint32_t err = ge ? ge() : 0;
+            static std::atomic<int> pbo_unmap_n{0};
+            if (pbo_unmap_n.fetch_add(1) < 80) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmGfxPbo",
+                  "unmap buf_upload off=%lld len=%zu access=%#x err=%#x",
+                  (long long)mapping.offset, mapping.length,
+                  mapping.access, err);
+            }
+          }
         }
         if (mapping.guest_address != 0) {
           ReleaseGuestAllocation(mapping.guest_address);
@@ -1627,7 +1676,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       if (GfxFlowOn() && is("glClearColor")) {
         static std::atomic<int> cc_n{0};
         if (cc_n.fetch_add(1) < 400) {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxClear",
+          NESTVM_DEBUG_LOGI("NestVmGfxClear",
               "rgba=%.4f,%.4f,%.4f,%.4f", fc0, fc1, fc2, fc3);
         }
       }
@@ -1680,16 +1729,22 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       }
       return finish(set_result(0));
     }
-    if (is("glPixelStorei")) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxPix", "pname=0x%llx val=%lld",
-                          (unsigned long long)cpu.ReadX(0), (long long)cpu.ReadX(1));
+    if (GfxLogOn() && is("glPixelStorei")) {
+      static std::atomic<int> pix_log_n{0};
+      if (pix_log_n.fetch_add(1) < 64) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxPix", "pname=0x%llx val=%lld",
+                            (unsigned long long)cpu.ReadX(0), (long long)cpu.ReadX(1));
+      }
     }
-    if (is("glUniform4fv")) {
-      const uint64_t p = cpu.ReadX(2);
-      const float *f = reinterpret_cast<const float *>(static_cast<uintptr_t>(p));
-      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxUni", "loc=%lld cnt=%lld v=%.3f,%.3f,%.3f,%.3f",
-                          (long long)cpu.ReadX(0), (long long)cpu.ReadX(1),
-                          f ? f[0] : -1.f, f ? f[1] : -1.f, f ? f[2] : -1.f, f ? f[3] : -1.f);
+    if (GfxLogOn() && is("glUniform4fv")) {
+      static std::atomic<int> uni_log_n{0};
+      if (uni_log_n.fetch_add(1) < 256) {
+        const uint64_t p = cpu.ReadX(2);
+        const float *f = reinterpret_cast<const float *>(static_cast<uintptr_t>(p));
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxUni", "loc=%lld cnt=%lld v=%.3f,%.3f,%.3f,%.3f",
+                            (long long)cpu.ReadX(0), (long long)cpu.ReadX(1),
+                            f ? f[0] : -1.f, f ? f[1] : -1.f, f ? f[2] : -1.f, f ? f[3] : -1.f);
+      }
     }
     if (is("glTexParameterf") || is("glSamplerParameterf")) {
       auto fn = reinterpret_cast<void (*)(uint32_t, uint32_t, float)>(
@@ -1977,12 +2032,12 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         else if (target == 0x8a11u) buf = tr.uniform_buf;
         if (upload_n++ < 6000) {
           if (name == "glBufferData") {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxBuf2",
+            NESTVM_DEBUG_LOGI("NestVmGfxBuf2",
                 "Data target=%#x buf=%u size=%llu ptr=%#llx usage=%#llx",
                 target, buf, (unsigned long long)args[1],
                 (unsigned long long)args[2], (unsigned long long)args[3]);
           } else {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxBuf2",
+            NESTVM_DEBUG_LOGI("NestVmGfxBuf2",
                 "SubData target=%#x buf=%u off=%llu size=%llu ptr=%#llx",
                 target, buf, (unsigned long long)args[1],
                 (unsigned long long)args[2], (unsigned long long)args[3]);
@@ -2013,7 +2068,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         const uint32_t target = static_cast<uint32_t>(args[0]);
         const uint32_t tid = (target == 0xde1u && tr.active_unit < 16u) ? tr.tex[tr.active_unit] : 0;
         if (name == "glTexImage2D") {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+          NESTVM_DEBUG_LOGI("NestVmGfxTex2",
               "Image id=%u level=%llu ifmt=%#llx %llux%llu fmt=%#llx type=%#llx data=%#llx",
               tid, (unsigned long long)args[1], (unsigned long long)args[2],
               (unsigned long long)args[3], (unsigned long long)args[4],
@@ -2050,20 +2105,51 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
             }
           }
         } else if (name == "glTexSubImage2D") {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
-              "SubImage id=%u level=%llu off=%llu,%llu %llux%llu fmt=%#llx type=%#llx data=%#llx",
+          const uint64_t sw = args[4], sh = args[5], sfmt = args[6], stype = args[7];
+          const uint64_t sptr = args[8];
+          uint64_t nz = 0, sum = 0;
+          bool have = false;
+          if (sptr != 0 && sw > 0 && sh > 0 && sw * sh <= (4ull << 20) && stype == 0x1401u) {
+            const size_t sbpp = (sfmt == 0x1908u) ? 4 : (sfmt == 0x1907u) ? 3 :
+                                (sfmt == 0x8227u) ? 2 : 1;
+            const size_t sbytes = static_cast<size_t>(sw * sh * sbpp);
+            if (address_space_.IsReadable(static_cast<uintptr_t>(sptr), sbytes)) {
+              const uint8_t* sp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(sptr));
+              for (size_t i = 0; i < sbytes; ++i) {
+                if (sp[i] != 0) ++nz;
+                sum += sp[i];
+              }
+              have = true;
+              static std::atomic<int> sub_dump_n{0};
+              int dn = sub_dump_n.fetch_add(1);
+              if (dn < 4) {
+                char path[160];
+                snprintf(path, sizeof(path),
+                         "/data/user/0/com.nestvm.host/files/gdt_sub%02d_id%u_%llux%llu_f%llx.bin",
+                         dn, tid, (unsigned long long)sw, (unsigned long long)sh,
+                         (unsigned long long)sfmt);
+                if (FILE* f = fopen(path, "wb")) {
+                  fwrite(sp, 1, sbytes, f);
+                  fclose(f);
+                }
+              }
+            }
+          }
+          NESTVM_DEBUG_LOGI("NestVmGfxTex2",
+              "SubImage id=%u level=%llu off=%llu,%llu %llux%llu fmt=%#llx type=%#llx data=%#llx nz=%llu sum=%llu checked=%d",
               tid, (unsigned long long)args[1], (unsigned long long)args[2],
               (unsigned long long)args[3], (unsigned long long)args[4],
               (unsigned long long)args[5], (unsigned long long)args[6],
-              (unsigned long long)args[7], (unsigned long long)args[8]);
+              (unsigned long long)args[7], (unsigned long long)args[8],
+              (unsigned long long)nz, (unsigned long long)sum, have ? 1 : 0);
         } else if (name == "glCompressedTexImage2D") {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+          NESTVM_DEBUG_LOGI("NestVmGfxTex2",
               "CompImage id=%u level=%llu ifmt=%#llx %llux%llu size=%llu data=%#llx",
               tid, (unsigned long long)args[1], (unsigned long long)args[2],
               (unsigned long long)args[3], (unsigned long long)args[4],
               (unsigned long long)args[6], (unsigned long long)args[7]);
         } else {
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTex2",
+          NESTVM_DEBUG_LOGI("NestVmGfxTex2",
               "CompSubImage id=%u level=%llu off=%llu,%llu %llux%llu fmt=%#llx size=%llu data=%#llx",
               tid, (unsigned long long)args[1], (unsigned long long)args[2],
               (unsigned long long)args[3], (unsigned long long)args[4],
@@ -2073,12 +2159,12 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       } else if (name == "glDrawElements" || name == "glDrawArrays") {
         if (draw_n++ < 8000) {
           if (name == "glDrawElements") {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDraw2",
+            NESTVM_DEBUG_LOGI("NestVmGfxDraw2",
                 "Elements prog=%u mode=%#llx count=%llu type=%#llx indices=%#llx ebo=%u",
                 tr.prog, (unsigned long long)args[0], (unsigned long long)args[1],
                 (unsigned long long)args[2], (unsigned long long)args[3], tr.elem_buf);
           } else {
-            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDraw2",
+            NESTVM_DEBUG_LOGI("NestVmGfxDraw2",
                 "Arrays prog=%u mode=%#llx first=%llu count=%llu",
                 tr.prog, (unsigned long long)args[0],
                 (unsigned long long)args[1], (unsigned long long)args[2]);
@@ -2089,7 +2175,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           const float *m = (args[3] != 0 &&
               address_space_.IsReadable(static_cast<uintptr_t>(args[3]), 64))
               ? reinterpret_cast<const float *>(static_cast<uintptr_t>(args[3])) : nullptr;
-          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMat4",
+          NESTVM_DEBUG_LOGI("NestVmGfxMat4",
               "prog=%u loc=%lld cnt=%lld tr=%lld m=[%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]",
               tr.prog, (long long)args[0], (long long)args[1], (long long)args[2],
               m?m[0]:0.f, m?m[1]:0.f, m?m[2]:0.f, m?m[3]:0.f,
@@ -2901,24 +2987,38 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         dispatch_syscall(syscall_numbers::kSymlinkAt, arguments, true));
   }
   if (name == "renameat") {
+    const std::string rsrc = read_string(cpu.ReadX(1));
+    const std::string rdst = read_string(cpu.ReadX(3));
+    if (rsrc.find("ajx") != std::string::npos || rsrc.find(".tmp") != std::string::npos || rdst.find("ajx") != std::string::npos || rdst.find(".tmp") != std::string::npos)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace", "renameat src=%s dst=%s dirfd=%lld,%lld", rsrc.c_str(), rdst.c_str(), (long long)cpu.ReadX(0), (long long)cpu.ReadX(2));
     GuestSyscallDispatcher::Arguments arguments{
         cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2), cpu.ReadX(3), 0, 0};
     return finish(
         dispatch_syscall(syscall_numbers::kRenameAt, arguments, true));
   }
   if (name == "rename") {
+    const std::string guest_source = read_string(cpu.ReadX(0));
+    const std::string guest_destination = read_string(cpu.ReadX(1));
     std::string source;
     std::string destination;
-    int path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(0)),
+    int path_error = ResolveHostPath(kGuestAtFdcwd, guest_source,
                                      false, true, &source);
     if (path_error == 0) {
-      path_error = ResolveHostPath(kGuestAtFdcwd, read_string(cpu.ReadX(1)),
+      path_error = ResolveHostPath(kGuestAtFdcwd, guest_destination,
                                    false, true, &destination);
     }
-    if (path_error != 0)
+    if (path_error != 0) {
+      if (guest_source.find("ajx-biz") != std::string::npos || guest_source.find(".tmp") != std::string::npos)
+        __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace", "rename resolve err=%d src=%s dst=%s", path_error, guest_source.c_str(), guest_destination.c_str());
       return finish(set_syscall_error(path_error));
-    return finish(
-        set_negative_result(::rename(source.c_str(), destination.c_str())));
+    }
+    errno = 0;
+    const int rc = ::rename(source.c_str(), destination.c_str());
+    const int saved = errno;
+    if (guest_source.find("ajx-biz") != std::string::npos || guest_source.find(".tmp") != std::string::npos || guest_destination.find("ajx-biz") != std::string::npos)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAjxTrace", "rename rc=%d errno=%d src=%s dst=%s", rc, saved, guest_source.c_str(), guest_destination.c_str());
+    errno = saved;
+    return finish(set_negative_result(rc));
   }
   if (name == "truncate") {
     std::string host_path;

@@ -1,3 +1,4 @@
+#include "runtime_lib/diag_log.h"
 #include "nativevm/syscall_runtime.h"
 #include "nativevm/vm_signal.h"
 #include "nativevm/syscall_internal.h"
@@ -266,6 +267,29 @@ GuestSyscallDispatcher::SendTo(uint64_t guest_fd, uint64_t buffer,
                      address == 0 ? nullptr
                                   : reinterpret_cast<const sockaddr *>(address),
                      static_cast<socklen_t>(address_length));
+#if defined(__ANDROID__)
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+    struct stat st{};
+    if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
+      static std::atomic<uint64_t> io_logs{0};
+      if (io_logs.fetch_add(1) < 600) {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(
+            receive ? reinterpret_cast<const void*>(buffer)
+                    : reinterpret_cast<const void*>(buffer));
+        const size_t n = static_cast<size_t>(length);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                            "%s gfd=%llu hfd=%d len=%llu flags=0x%x rc=%zd err=%d buf=%02x%02x%02x%02x%02x%02x%02x%02x",
+                            receive ? "recvfrom" : "sendto",
+                            static_cast<unsigned long long>(guest_fd), host_fd,
+                            static_cast<unsigned long long>(length), flags,
+                            result, result < 0 ? errno : 0,
+                            n > 0 ? p[0] : 0, n > 1 ? p[1] : 0, n > 2 ? p[2] : 0,
+                            n > 3 ? p[3] : 0, n > 4 ? p[4] : 0, n > 5 ? p[5] : 0,
+                            n > 6 ? p[6] : 0, n > 7 ? p[7] : 0);
+      }
+    }
+  }
+#endif
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }

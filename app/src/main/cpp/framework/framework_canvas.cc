@@ -4,6 +4,8 @@
 #include "core/skia_path_worker.h"
 
 #include <algorithm>
+#include <atomic>
+#include <android/log.h>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -215,10 +217,21 @@ void Canvas::DrawTextStyled(const uint16_t *chars, int32_t len, int32_t x,
   std::u16string text(reinterpret_cast<const char16_t *>(chars),
                       static_cast<size_t>(len));
   std::vector<uint32_t> src(static_cast<size_t>(ext_w_) * ext_h_);
-  if (!nestvm::runtime::RenderHostText(font_handle, text_size, scale_x, argb,
+  const bool rh_ok = nestvm::runtime::RenderHostText(font_handle, text_size, scale_x, argb,
                                       align, static_cast<float>(x),
                                       static_cast<float>(y), ext_w_, ext_h_, text,
-                                      src.data())) {
+                                      src.data());
+  {
+    static std::atomic<int> eg_n{0};
+    if (eg_n.fetch_add(1) < 40) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGlyph",
+                          "Bitmap.drawText ok=%d %dx%d len=%zu size=%.1f fh=%lld argb=%08x",
+                          rh_ok ? 1 : 0, ext_w_, ext_h_, text.size(),
+                          static_cast<double>(text_size),
+                          (long long)font_handle, argb);
+    }
+  }
+  if (!rh_ok) {
     return;
   }
   const float a = m_[0], b = m_[1], c = m_[2], d = m_[3], e = m_[4], f = m_[5];

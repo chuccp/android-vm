@@ -32,6 +32,8 @@
 #include <ucontext.h>
 #include <dirent.h>
 #include <unistd.h>
+
+extern "C" __attribute__((weak)) uint64_t NestVmNativeCancelEpoch();
 #include <set>
 #include <string>
 #include <thread>
@@ -148,6 +150,9 @@ struct VmThreadContext {
   // 全表清理 g_monitors；绝大多数纯计算/1-vCPU 池线程从未碰过 monitor，
   // 避免每次线程退出都 O(monitors) 扫描并阻塞 g_thread_mu。
   std::atomic<bool> used_monitors{false};
+  // 线程启动时的 native 取消代次；会话取消后线程因取消失败产生的
+  // "call failed without exception" 不应再走 app UncaughtExceptionHandler。
+  uint64_t start_cancel_epoch = 0;
   // 本线程参与过的 monitor 键（g_thread_mu 保护）。线程退出只清理这些键，
   // 不再全表扫描 g_monitors（monitor 表按对象只增不减，线程池频繁创建销毁
   // 时全表扫描会叠加成 O(threads × monitors) 热点）。
@@ -697,6 +702,14 @@ void FinishThreadCommon(VmThreadContext* ctx, bool notify_main) {
 }
 
 void ReportUncaught(VMState& state, VmThreadContext* ctx, ObjHeader* ex) {
+  if (GuestCancelledFor(&state) ||
+      (ctx != nullptr && NestVmNativeCancelEpoch != nullptr &&
+       NestVmNativeCancelEpoch() != ctx->start_cancel_epoch)) {
+    // 会话切换/关闭触发的全局取消：线程被强制中断产生的 InternalError /
+    // IllegalMonitorStateException 属于收尾噪声，绝不能交给应用的
+    // UncaughtExceptionHandler（高德会据此写崩溃转储并 System.exit）。
+    return;
+  }
 #if defined(__ANDROID__)
   {
     // 未捕获异常诊断：在交给 app 默认 UncaughtExceptionHandler 之前先如实
@@ -1015,6 +1028,8 @@ void* JavaThreadEntry(void* raw) {
   }
   delete p;
   VMState& state = *ctx->state;
+  ctx->start_cancel_epoch =
+      NestVmNativeCancelEpoch != nullptr ? NestVmNativeCancelEpoch() : 0;
   nestvm::session::NoteGuestThreadStarted(&state);
   EnterThreadEnv(ctx);
 #if defined(__ANDROID__)
@@ -1678,7 +1693,6 @@ void DumpActiveGuestThreadsDiag() {
   int emitted = 0;
   for (VmThreadContext* c : ctxs) {
     if (c == nullptr || c->exec_ctx == nullptr || emitted >= 400) continue;
-    if (c->is_main || c->tid == 1) continue;
     ExecutionContext* ec = c->exec_ctx;
     int depth = ec->interpreter_depth.load(std::memory_order_relaxed);
     std::vector<Frame*>& fs = ec->frame_stack;

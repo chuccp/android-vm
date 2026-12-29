@@ -1,4 +1,5 @@
 #include "nativevm/vm_address_space.h"
+#include "nativevm/a64_cpu_jit_internal.h"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -131,6 +132,7 @@ struct CachedGuestRange {
   std::atomic<uintptr_t> begin{0};
   std::atomic<uintptr_t> end{0};
   std::atomic<int> protection{0};
+  std::atomic<uint64_t> code_epoch{0};
 };
 
 constexpr size_t kGuestRangeCacheSize = 8192;
@@ -143,7 +145,8 @@ size_t GuestRangeCacheSlot(uintptr_t address) {
 
 bool LookupCachedGuestRange(const void* space, uint64_t generation,
                             uintptr_t address, uintptr_t end,
-                            int* protection, uintptr_t* range_end_out = nullptr) {
+                            int* protection, uintptr_t* range_end_out = nullptr,
+                            uint64_t* code_epoch_out = nullptr) {
   CachedGuestRange& entry = shared_guest_range_cache[GuestRangeCacheSlot(address)];
   for (int attempt = 0; attempt < 4; ++attempt) {
     const uint32_t seq1 = entry.seq.load(std::memory_order_acquire);
@@ -156,11 +159,14 @@ bool LookupCachedGuestRange(const void* space, uint64_t generation,
     const uintptr_t range_end = entry.end.load(std::memory_order_relaxed);
     const int range_protection =
         entry.protection.load(std::memory_order_relaxed);
+    const uint64_t range_code_epoch =
+        entry.code_epoch.load(std::memory_order_relaxed);
     const uint32_t seq2 = entry.seq.load(std::memory_order_acquire);
     if (seq1 != seq2) continue;
     if (address < begin || end > range_end) return false;
     if (protection != nullptr) *protection = range_protection;
     if (range_end_out != nullptr) *range_end_out = range_end;
+    if (code_epoch_out != nullptr) *code_epoch_out = range_code_epoch;
     return true;
   }
   return false;
@@ -181,7 +187,23 @@ void StoreCachedGuestRange(const void* space, uint64_t generation,
   entry.begin.store(range.begin, std::memory_order_relaxed);
   entry.end.store(range.end, std::memory_order_relaxed);
   entry.protection.store(range.protection, std::memory_order_relaxed);
+  entry.code_epoch.store(range.code_epoch, std::memory_order_relaxed);
   entry.seq.store(seq + 2, std::memory_order_release);
+}
+
+// 某个 GuestRange 的 code_epoch 推进后，把该地址空间内覆盖此范围的所有
+// range 直映缓存条目的 epoch 一并更新（调用方已持 ranges 独占锁）。
+void UpdateCachedRangeEpoch(const void* space, uintptr_t begin, uintptr_t end,
+                            uint64_t epoch) {
+  for (size_t i = 0; i < kGuestRangeCacheSize; ++i) {
+    CachedGuestRange& entry = shared_guest_range_cache[i];
+    if (entry.space.load(std::memory_order_relaxed) != space) continue;
+    const uintptr_t eb = entry.begin.load(std::memory_order_relaxed);
+    const uintptr_t ee = entry.end.load(std::memory_order_relaxed);
+    if (eb < end && ee > begin) {
+      entry.code_epoch.store(epoch, std::memory_order_release);
+    }
+  }
 }
 
 // 共享缓存已覆盖热路径范围检查；不再为每个线程保留 thread_local 缓存。
@@ -433,6 +455,21 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
     if (range.protection != protection) protection_changed = true;
   }
   if (code_affecting && protection_changed) TouchCodeLocked(begin, size);
+#if defined(__ANDROID__)
+  if ((protection & PROT_WRITE) == 0) {
+    for (const GuestRange& r : ranges_) {
+      if (r.end <= begin || r.begin >= end) continue;
+      if ((r.protection & PROT_WRITE) != 0 && r.kind == GuestMemoryKind::kHeap) {
+        __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
+            "protect-heap-ro begin=0x%llx size=%zu prot=0x%x "
+            "range=[0x%llx,0x%llx) name=%s",
+            (unsigned long long)begin, size, protection,
+            (unsigned long long)r.begin, (unsigned long long)r.end,
+            r.name.c_str());
+      }
+    }
+  }
+#endif
   std::vector<GuestRange> updated;
   updated.reserve(ranges_.size() + 2);
   for (const GuestRange& range : ranges_) {
@@ -479,6 +516,130 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
   }
   range_generation_.fetch_add(1, std::memory_order_acq_rel);
   ranges_ = std::move(updated);
+  range_generation_.fetch_add(1, std::memory_order_release);
+  return true;
+}
+
+bool GuestAddressSpace::SnapshotExecutablePage(uintptr_t begin, size_t size,
+                                               std::string* error) {
+  if (size == 0 || AddOverflows(begin, size) || (begin % size) != 0) {
+    if (error != nullptr) *error = "nativevm: invalid page snapshot range";
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  const uintptr_t end = begin + size;
+  // 校验整段已被映射、可读、非可写、非可执行（调用方已按 ELF PT_LOAD 检查过，
+  // 这里在锁内再校验一次，防止并发 Protect/Unmap 改变状态）。
+  uintptr_t covered = begin;
+  bool any_exec = false;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= covered) continue;
+    if (range.begin > covered) break;
+    if ((range.protection & PROT_READ) == 0) {
+      if (error != nullptr) *error = "nativevm: page snapshot not readable";
+      return false;
+    }
+    if ((range.protection & PROT_EXEC) != 0) any_exec = true;
+    if (range.end > covered) covered = range.end;
+    if (covered >= end) break;
+  }
+  if (covered < end) {
+    if (error != nullptr) *error = "nativevm: page snapshot outside guest memory";
+    return false;
+  }
+  if (any_exec) return true;  // 已经可执行。
+  std::vector<uint8_t> copy(size);
+  std::memcpy(copy.data(), reinterpret_cast<const void*>(begin), size);
+  // 不能 mmap(MAP_FIXED, 匿名 RW)+memcpy+再 mprotect RX：mmap 清零到 memcpy
+  // 完成之间存在零指令窗口，其它解释/JIT 线程读到 0x00000000 会触发 guest
+  // SIGILL（高德 AutoDirect 提升 libamaploc.so 页时实测命中）。也不能直接
+  // 对 app_data 文件映射 mprotect(PROT_EXEC)（SELinux 禁止）。这里先把有效
+  // 指令写入 memfd，再用 MAP_FIXED 直接映射成 RX：VA 原子切换到已填充内容
+  // 的可执行页，无零窗口，且与 JIT 的 execmem 映射同一放行路径。
+  bool mapped_ready = false;
+#if defined(__linux__) && defined(SYS_memfd_create)
+  {
+    const int fd = static_cast<int>(
+        ::syscall(SYS_memfd_create, "nestvm-exec", 1 /* MFD_CLOEXEC */));
+    if (fd >= 0) {
+      bool prepared = (::ftruncate(fd, static_cast<off_t>(size)) == 0);
+      ssize_t offset = 0;
+      while (prepared && offset < static_cast<ssize_t>(size)) {
+        const ssize_t n = ::pwrite(
+            fd, copy.data() + offset, static_cast<size_t>(size - offset),
+            static_cast<off_t>(offset));
+        if (n <= 0) {
+          prepared = false;
+          break;
+        }
+        offset += n;
+      }
+      if (prepared) {
+        void* mapped = ::mmap(reinterpret_cast<void*>(begin), size,
+                              PROT_READ | PROT_EXEC,
+                              MAP_SHARED | MAP_FIXED, fd, 0);
+        if (mapped == reinterpret_cast<void*>(begin)) mapped_ready = true;
+      }
+      ::close(fd);
+    }
+  }
+#endif
+  if (!mapped_ready) {
+    void* remapped = ::mmap(reinterpret_cast<void*>(begin), size,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (remapped != reinterpret_cast<void*>(begin)) {
+      if (error != nullptr) *error = "nativevm: anonymous page remap failed";
+      return false;
+    }
+    std::memcpy(remapped, copy.data(), size);
+    if (::mprotect(remapped, size, PROT_READ | PROT_EXEC) != 0) {
+      if (error != nullptr) *error = "nativevm: page snapshot mprotect failed";
+      return false;
+    }
+  }
+  TouchCodeLocked(begin, size);
+  std::vector<GuestRange> updated;
+  updated.reserve(ranges_.size() + 2);
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= begin || range.begin >= end) {
+      updated.push_back(range);
+      continue;
+    }
+    if (range.begin < begin) {
+      GuestRange left = range;
+      left.end = begin;
+      updated.push_back(std::move(left));
+    }
+    GuestRange changed = range;
+    changed.begin = std::max(range.begin, begin);
+    changed.end = std::min(range.end, end);
+    changed.protection = PROT_READ | PROT_EXEC;
+    updated.push_back(std::move(changed));
+    if (range.end > end) {
+      GuestRange right = range;
+      right.begin = end;
+      updated.push_back(std::move(right));
+    }
+  }
+  std::vector<GuestRange> merged;
+  merged.reserve(updated.size());
+  for (GuestRange& range : updated) {
+    if (!merged.empty()) {
+      GuestRange& last = merged.back();
+      if (last.end == range.begin &&
+          last.protection == range.protection && last.kind == range.kind &&
+          last.page_size == range.page_size &&
+          last.generation == range.generation &&
+          last.code_epoch == range.code_epoch && last.name == range.name) {
+        last.end = range.end;
+        continue;
+      }
+    }
+    merged.push_back(std::move(range));
+  }
+  range_generation_.fetch_add(1, std::memory_order_acq_rel);
+  ranges_ = std::move(merged);
   range_generation_.fetch_add(1, std::memory_order_release);
   return true;
 }
@@ -663,6 +824,12 @@ bool GuestAddressSpace::IsWritableLocked(uintptr_t address, size_t size) const {
          (range->protection & PROT_WRITE) != 0;
 }
 
+bool GuestAddressSpace::IsExecutable(uintptr_t address) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const GuestRange* range = FindRangeLocked(address);
+  return range != nullptr && (range->protection & PROT_EXEC) != 0;
+}
+
 bool GuestAddressSpace::HasExecutableRange() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   for (const GuestRange& range : ranges_) {
@@ -676,9 +843,25 @@ uint64_t GuestAddressSpace::CodeEpoch() const {
 }
 
 uint64_t GuestAddressSpace::CodeEpochFor(uintptr_t address) const {
+  const uint64_t generation = range_generation_.load(std::memory_order_acquire);
+  uint64_t epoch = 0;
+  if (LookupCachedGuestRange(this, generation, address, address + 1, nullptr,
+                             nullptr, &epoch)) {
+    return epoch;
+  }
   std::shared_lock<std::shared_mutex> lock(mutex_);
   const GuestRange* range = FindRangeLocked(address);
-  return range != nullptr ? range->code_epoch : 0;
+  if (range == nullptr) return 0;
+  const uint64_t current_generation =
+      range_generation_.load(std::memory_order_relaxed);
+  if ((current_generation & 1u) == 0) {
+    StoreCachedGuestRange(this, current_generation, address, *range);
+  }
+  return range->code_epoch;
+}
+
+uint64_t GuestAddressSpace::CodeTouchSeq() const {
+  return code_touch_seq_.load(std::memory_order_acquire);
 }
 
 uint64_t GuestAddressSpace::MemoryEpoch() const {
@@ -700,10 +883,13 @@ void GuestAddressSpace::ReleaseExclusiveMonitor() {
 }
 
 void GuestAddressSpace::InvalidateAllCode() {
+  g_code_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
   std::unique_lock<std::shared_mutex> lock(mutex_);
   const uint64_t epoch =
       code_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   for (GuestRange& range : ranges_) range.code_epoch = epoch;
+  UpdateCachedRangeEpoch(this, 0, std::numeric_limits<uintptr_t>::max(), epoch);
+  code_touch_seq_.fetch_add(1, std::memory_order_release);
 }
 
 bool GuestAddressSpace::InvalidateCode(uintptr_t begin, uintptr_t end,
@@ -725,6 +911,12 @@ bool GuestAddressSpace::InvalidateCode(uintptr_t begin, uintptr_t end,
 
 uint64_t GuestAddressSpace::TouchCodeLocked(uintptr_t begin, uintptr_t size) {
   if (size == 0) return code_epoch_.load(std::memory_order_relaxed);
+  g_code_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
+  if (size >= (uint64_t{1} << 62)) {
+    g_epoch_full.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_epoch_range.fetch_add(1, std::memory_order_relaxed);
+  }
   const uint64_t epoch =
       code_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
   const uintptr_t end = begin + size;
@@ -733,6 +925,8 @@ uint64_t GuestAddressSpace::TouchCodeLocked(uintptr_t begin, uintptr_t size) {
       range.code_epoch = epoch;
     }
   }
+  UpdateCachedRangeEpoch(this, begin, end, epoch);
+  code_touch_seq_.fetch_add(1, std::memory_order_release);
   return epoch;
 }
 
@@ -900,7 +1094,15 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
           range_generation_.load(std::memory_order_acquire);
       if (generation1 == generation2) {
         RememberThreadRange(this, generation1, address, end, protection);
-        if ((protection & PROT_WRITE) == 0) return false;
+        if ((protection & PROT_WRITE) == 0) {
+#if defined(__ANDROID__)
+          __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
+              "write-deny-cache addr=0x%llx size=%zu prot=0x%x gen=%llu",
+              (unsigned long long)address, size, protection,
+              (unsigned long long)generation1);
+#endif
+          return false;
+        }
         if ((protection & PROT_EXEC) == 0) {
           NoteMemoryWrite();
           std::memcpy(reinterpret_cast<void*>(address), data, size);
@@ -923,7 +1125,18 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
       }
       return false;
     }
-    if ((range->protection & PROT_WRITE) == 0) return false;
+    if ((range->protection & PROT_WRITE) == 0) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
+          "write-deny-range addr=0x%llx size=%zu prot=0x%x gen=%llu "
+          "range=[0x%llx,0x%llx) kind=%d name=%s",
+          (unsigned long long)address, size, range->protection,
+          (unsigned long long)generation,
+          (unsigned long long)range->begin, (unsigned long long)range->end,
+          static_cast<int>(range->kind), range->name.c_str());
+#endif
+      return false;
+    }
     if ((generation & 1u) == 0) {
       StoreCachedGuestRange(this, generation, address, *range);
       RememberThreadRange(this, generation, range->begin, range->end,
@@ -944,7 +1157,17 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
     }
     return false;
   }
-  if ((range->protection & PROT_WRITE) == 0) return false;
+  if ((range->protection & PROT_WRITE) == 0) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
+        "write-deny-range2 addr=0x%llx size=%zu prot=0x%x "
+        "range=[0x%llx,0x%llx) kind=%d name=%s",
+        (unsigned long long)address, size, range->protection,
+        (unsigned long long)range->begin, (unsigned long long)range->end,
+        static_cast<int>(range->kind), range->name.c_str());
+#endif
+    return false;
+  }
   NoteMemoryWrite();
   std::memcpy(reinterpret_cast<void*>(address), data, size);
   // 只有可执行映射中的写入才可能修改 guest 指令，通用数据写入无需推进

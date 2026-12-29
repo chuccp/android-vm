@@ -601,9 +601,9 @@ std::unique_ptr<Session> Session::Open(const std::string& path, std::string* err
   // 幂等：启动进程级干净文件页回收线程（debug.nestvm.reclaim_ms，默认 15000ms）。
   static std::once_flag reclaim_once;
   std::call_once(reclaim_once, []() {
-    // 3s：dex 只读 mmap 冷页更快归还（会话存活期实测可压 ~50MB PSS，
-    // 热点页从 page cache 重新缺页代价很低）。
-    int interval = 3000;
+    // 15s：dex/APK 只读 mmap 冷页定期归还；过于频繁会让正在运行的热点 dex
+    // 页反复缺页（实测 3s 回收在活跃高德下持续触发上百 MB madvise）。
+    int interval = 15000;
 #if defined(__ANDROID__)
     char prop[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.nestvm.reclaim_ms", prop) > 0) {

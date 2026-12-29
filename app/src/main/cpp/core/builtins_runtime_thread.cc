@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include "core/object_access.h"
+#include "core/builtins_api/thread.h"
 
 namespace nestvm::runtime {
 
@@ -133,6 +134,12 @@ Value MessageObtain(VMState& state, VObject* self, const Value* args, size_t n, 
     if (ok != nullptr) *ok = false;
     return Value{};
   }
+  // 必须与 guest Java 的 synchronized (Message.class) 使用同一 monitor：
+  // Java recycleUnchecked() 在持有该 monitor 时把 Message 入 sPool，此快路径
+  // 若无锁摘取，两个线程会拿到同一个 Message，随后 enqueue 抛
+  // IllegalStateException("This message is already in use.")（高德图片线程实测）。
+  ObjHeader* monitor = reinterpret_cast<ObjHeader*>(klass);
+  MonitorEnterImpl(state, monitor);
   VField* pool_field = shape->s_pool;
   VObject* pool = reinterpret_cast<VObject*>(
       pool_field->declaring->static_storage[pool_field->offset].ref);
@@ -146,15 +153,18 @@ Value MessageObtain(VMState& state, VObject* self, const Value* args, size_t n, 
     object_access::SetRefField(pool, shape->next->offset, nullptr);
     object_access::SetIField(pool, shape->flags->offset, 0);
     r.ref = reinterpret_cast<ObjHeader*>(pool);
+    MonitorExitImpl(state, monitor);
     return r;
   }
   VObject* fresh = state.linker->AllocObject(klass);
   if (fresh == nullptr) {
     state.ThrowNew("Ljava/lang/OutOfMemoryError;", "Message");
+    MonitorExitImpl(state, monitor);
     if (ok != nullptr) *ok = false;
     return Value{};
   }
   r.ref = reinterpret_cast<ObjHeader*>(fresh);
+  MonitorExitImpl(state, monitor);
   return r;
 }
 

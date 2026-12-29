@@ -68,7 +68,7 @@ uint32_t A64JitHotnessThreshold() {
       value = 0x10000000;
     } else if (__system_property_get("debug.nestvm.jitthreshold", buffer) > 0) {
       const int parsed = std::atoi(buffer);
-      if (parsed >= 0 && parsed <= 4096) value = parsed;
+      if (parsed >= 0 && parsed <= 262144) value = parsed;
     }
 #endif
     cached.store(value, std::memory_order_relaxed);
@@ -165,6 +165,19 @@ bool NoteJitPc(uint64_t pc) {
 // 全局唯一 PC 估算（8M bits 布隆，约 1MB）：跨线程去重率诊断。
 std::atomic<uint64_t> g_jit_global_bloom[(1u << 17)];
 std::atomic<uint64_t> g_jit_unique_pcs{0};
+bool MaybeJitPcGlobal(uint64_t pc) {
+  const uint64_t h1 = pc * 0x9E3779B97F4A7C15ull;
+  const uint64_t h2 = h1 ^ (h1 >> 29);
+  const uint64_t b1 = 1ull << ((h1 >> 26) & 63u);
+  const uint64_t b2 = 1ull << ((h2 >> 26) & 63u);
+  const uint64_t w1 =
+      g_jit_global_bloom[(h1 >> 32) & ((1u << 17) - 1)].load(std::memory_order_relaxed);
+  if ((w1 & b1) == 0) return false;
+  const uint64_t w2 =
+      g_jit_global_bloom[(h2 >> 32) & ((1u << 17) - 1)].load(std::memory_order_relaxed);
+  return (w2 & b2) != 0;
+}
+
 bool NoteJitPcGlobal(uint64_t pc) {
   const uint64_t h1 = pc * 0x9E3779B97F4A7C15ull;
   const uint64_t h2 = h1 ^ (h1 >> 29);
@@ -183,6 +196,10 @@ bool NoteJitPcGlobal(uint64_t pc) {
 
 // 诊断：块形态（prologue/body/tail 指令数，FP 块占比）与重编译率。
 JitShapeStats g_jit_shape;
+std::atomic<uint64_t> g_code_epoch_bumps{0};
+std::atomic<uint64_t> g_publish_dups{0};
+std::atomic<uint64_t> g_epoch_full{0};
+std::atomic<uint64_t> g_epoch_range{0};
 void MaybeLogJitShape() {
   const uint64_t blocks = g_jit_shape.blocks.load(std::memory_order_relaxed);
   const uint64_t fp = g_jit_shape.fp_blocks.load(std::memory_order_relaxed);
@@ -195,7 +212,8 @@ void MaybeLogJitShape() {
       ANDROID_LOG_INFO, "NestVmJitShape",
       "blocks=%llu recompiles=%llu(%.0f%%) fp=%llu(%.0f%%) single=%llu "
       "avg_guest=%.1f avg_pro=%.1f avg_body=%.1f avg_tail=%.1f "
-      "evict_budget=%llu evict_cap=%llu evict_chunks=%llu unique_global=%llu shared_hits=%llu",
+      "evict_budget=%llu evict_cap=%llu evict_chunks=%llu unique_global=%llu shared_hits=%llu "
+      "epoch_bumps=%llu pub_dups=%llu epoch_full=%llu epoch_range=%llu",
       static_cast<unsigned long long>(blocks), static_cast<unsigned long long>(rec),
       blocks ? 100.0 * rec / blocks : 0.0,
       static_cast<unsigned long long>(fp),
@@ -209,7 +227,11 @@ void MaybeLogJitShape() {
       static_cast<unsigned long long>(g_jit_shape.evict_cap.load()),
       static_cast<unsigned long long>(g_jit_shape.evict_chunks.load()),
       static_cast<unsigned long long>(g_jit_unique_pcs.load(std::memory_order_relaxed)),
-      static_cast<unsigned long long>(g_jit_shape.shared_hits.load(std::memory_order_relaxed)));
+      static_cast<unsigned long long>(g_jit_shape.shared_hits.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(g_code_epoch_bumps.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(g_publish_dups.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(g_epoch_full.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(g_epoch_range.load(std::memory_order_relaxed)));
 }
 
 size_t CountJitPcBloom() {

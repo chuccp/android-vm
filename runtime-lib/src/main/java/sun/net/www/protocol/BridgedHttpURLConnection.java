@@ -125,7 +125,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     }
 
     private void doConnect(URL target, int redirects) throws IOException {
-        android.util.Log.i("NestVmHttp", "connect " + target);
+        android.util.Log.i("NestVmHttp", "connect " + target.getHost() + target.getPath());
         String host = target.getHost();
         int port = target.getPort() != -1 ? target.getPort() : target.getDefaultPort();
         int connectTimeout = getConnectTimeout();
@@ -229,13 +229,34 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             // Android HttpURLConnection：doOutput 且未显式设置时默认表单类型
             head.append("Content-Type: application/x-www-form-urlencoded\r\n");
         }
+        boolean hasCookie = false;
         for (Map.Entry<String, List<String>> entry : requestHeaders.entrySet()) {
             String lower = entry.getKey().toLowerCase(Locale.ROOT);
             if ("host".equals(lower) || "connection".equals(lower)) {
                 continue;
             }
+            if ("cookie".equals(lower)) hasCookie = true;
             for (String value : entry.getValue()) {
                 head.append(entry.getKey()).append(": ").append(value).append("\r\n");
+            }
+        }
+        // AOSP HttpURLConnection(OkHttp) 会自动读写默认 CookieHandler；缺少
+        // Cookie 会让 render/conf、tmc 与 api/data 的会话校验不一致。
+        if (!hasCookie) {
+            try {
+                java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
+                if (handler != null) {
+                    Map<String, List<String>> cookies =
+                            handler.get(target.toURI(), Collections.emptyMap());
+                    if (cookies != null) {
+                        for (Map.Entry<String, List<String>> e : cookies.entrySet()) {
+                            for (String value : e.getValue()) {
+                                head.append(e.getKey()).append(": ").append(value).append("\r\n");
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
             }
         }
         return head.toString();
@@ -257,12 +278,28 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         OutputStream out = requestOut;
         if (deferredRequest && out instanceof java.io.ByteArrayOutputStream) {
             byte[] body = ((java.io.ByteArrayOutputStream) out).toByteArray();
+            if (url.getPath().contains("/ws/render/") || url.getHost().contains("106.11")) {
+                StringBuilder hex = new StringBuilder();
+                for (int i = 0; i < Math.min(24, body.length); i++) {
+                    hex.append(String.format("%02x", body[i] & 0xff));
+                }
+                android.util.Log.i("NestVmHttp", "req " + getRequestMethod() + " "
+                        + url.getHost() + url.getPath() + " deferred body=" + body.length
+                        + " hex=" + hex + " head=" + pendingHead.replace('\r', ' ').replace('\n', '|'));
+            }
             StringBuilder head = new StringBuilder(pendingHead);
             head.append("Content-Length: ").append(body.length).append("\r\n\r\n");
             socketOut.write(head.toString().getBytes("ISO-8859-1"));
             if (body.length > 0) socketOut.write(body);
             socketOut.flush();
             return;
+        }
+        if (url.getPath().contains("/ws/render/") || url.getHost().contains("106.11")) {
+            android.util.Log.i("NestVmHttp", "req " + getRequestMethod() + " "
+                    + url.getHost() + url.getPath() + " stream out="
+                    + (out == null ? "null" : out.getClass().getSimpleName())
+                    + " head=" + (pendingHead == null ? "null"
+                    : pendingHead.replace('\r', ' ').replace('\n', '|')));
         }
         if (out instanceof ChunkedOutputStream) {
             ChunkedOutputStream cos = (ChunkedOutputStream) out;
@@ -345,7 +382,37 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             headerValueOrder.add(value);
         }
         responseParsed = true;
+        try {
+            java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
+            if (handler != null) handler.put(url.toURI(), responseHeaders);
+        } catch (Exception ignored) {
+        }
         bodyStream = createBodyStream();
+        android.util.Log.i("NestVmHttp", "resp " + url.getHost() + url.getPath() + " code=" + responseCode
+                + " cookie=" + (header("Set-Cookie") != null ? header("Set-Cookie") : "")
+                + " bytes=" + bodyStream.available()
+                + " len=" + header("Content-Length")
+                + " te=" + header("Transfer-Encoding")
+                + " ce=" + header("Content-Encoding"));
+        if (responseCode >= 400 || url.getPath().contains("/ws/render/")) {
+            try {
+                int n = Math.min(240, bodyStream.available());
+                byte[] peek = new byte[n];
+                bodyStream.mark(n + 1);
+                int got = 0;
+                while (got < n) {
+                    int r = bodyStream.read(peek, got, n - got);
+                    if (r <= 0) break;
+                    got += r;
+                }
+                bodyStream.reset();
+                String text = new String(peek, 0, got, "UTF-8")
+                        .replace('\n', ' ').replace('\r', ' ');
+                android.util.Log.i("NestVmHttp", "body " + url.getHost()
+                        + url.getPath() + " code=" + responseCode + " text=" + text);
+            } catch (IOException ignored) {
+            }
+        }
         // AOSP/OkHttp 透明 gzip 语义：Content-Encoding: gzip 时在 getInputStream
         // 之前解压，并移除 Content-Encoding/Content-Length（OkHttp BridgeInterceptor
         // 同款），避免调用方读到压缩头后再次包裹 GZIPInputStream。
@@ -360,10 +427,12 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                     if (gn > 0) plain.write(gbuf, 0, gn);
                 }
                 bodyStream = new java.io.ByteArrayInputStream(plain.toByteArray());
+                android.util.Log.i("NestVmHttp", "gzip ok " + url.getHost() + url.getPath() + " plain=" + bodyStream.available());
                 responseHeaders.remove("content-encoding");
                 responseHeaders.remove("content-length");
-            } catch (IOException ignored) {
+            } catch (IOException e) {
                 // 非合法 gzip 体保持原始字节。
+                android.util.Log.w("NestVmHttp", "gzip FAIL " + url.getHost() + url.getPath() + " err=" + e);
             }
         }
     }

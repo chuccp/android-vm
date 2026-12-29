@@ -1003,22 +1003,25 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         std::strerror(static_cast<int>(cpu.ReadX(0))), error)));
   }
   if (name == "strerror_r") {
+    // bionic 的 strerror_r 是 POSIX 语义：返回 0 表示成功，非 0 是 errno。
+    // 不能返回 buffer 指针（GNU 语义）；libc++ 会因返回值既非 0 也非 -1
+    // 直接 abort()。
     const int errnum = static_cast<int>(cpu.ReadX(0));
     const uint64_t buffer = cpu.ReadX(1);
     const size_t capacity = static_cast<size_t>(cpu.ReadX(2));
     if (buffer == 0 || capacity == 0) {
-      return finish(set_result(0));
+      return finish(set_result(EINVAL));
     }
     const char* message = std::strerror(errnum);
     std::string text = message != nullptr ? message : "Unknown error";
     if (text.size() + 1 > capacity) text.resize(capacity - 1);
-    std::vector<uint8_t> storage(capacity, 0);
+    std::vector<uint8_t> storage(text.size() + 1, 0);
     std::memcpy(storage.data(), text.data(), text.size());
-    if (!address_space_.IsWritable(buffer, capacity) ||
-        !address_space_.Write(buffer, storage.data(), capacity)) {
+    if (!address_space_.IsWritable(buffer, storage.size()) ||
+        !address_space_.Write(buffer, storage.data(), storage.size())) {
       return finish(false);
     }
-    return finish(set_result(buffer));
+    return finish(set_result(0));
   }
   if (name == "freopen") {
     // Guest FILE 由 nativevm 包装，暂不支持重绑定已有流的路径/模式；

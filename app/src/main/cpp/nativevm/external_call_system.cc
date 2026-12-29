@@ -31,6 +31,16 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
   };
   if (name == "__cxa_pure_virtual") {
     EmitGuestLog(6, "libc++abi", "Pure virtual function called!");
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmAbortDiag",
+                        "pure_virtual tid=%u pc=0x%llx[%s] lr=0x%llx[%s] sp=0x%llx",
+                        static_cast<unsigned>(::gettid()),
+                        (unsigned long long)cpu.context().pc,
+                        owner.FindModulePathAt(cpu.context().pc).c_str(),
+                        (unsigned long long)cpu.ReadX(30),
+                        owner.FindModulePathAt(cpu.ReadX(30)).c_str(),
+                        (unsigned long long)cpu.ReadX(31));
+#endif
     return finish(raise_guest_abort());
   }
   if (name == "__cxa_guard_acquire" || name == "__cxa_guard_release" ||
@@ -546,8 +556,29 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
     return finish(set_result(static_cast<uint64_t>(
         EmitGuestLog(android_priority, "GuestSyslog", message))));
   }
-  if (name == "abort")
+  if (name == "abort") {
+#if defined(__ANDROID__)
+    const uint64_t apc = cpu.context().pc;
+    const uint64_t alr = cpu.ReadX(30);
+    const uint64_t dlr = cpu.context().direct_call_lr;
+    const uint64_t dsp = cpu.context().direct_call_sp;
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmAbortDiag",
+                        "abort tid=%u pc=0x%llx[%s] lr=0x%llx[%s] sp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx direct_lr=0x%llx[%s] direct_sp=0x%llx",
+                        static_cast<unsigned>(::gettid()),
+                        (unsigned long long)apc,
+                        owner.FindModulePathAt(apc).c_str(),
+                        (unsigned long long)alr,
+                        owner.FindModulePathAt(alr).c_str(),
+                        (unsigned long long)cpu.ReadX(31),
+                        (unsigned long long)cpu.ReadX(0),
+                        (unsigned long long)cpu.ReadX(1),
+                        (unsigned long long)cpu.ReadX(2),
+                        (unsigned long long)dlr,
+                        owner.FindModulePathAt(dlr).c_str(),
+                        (unsigned long long)dsp);
+#endif
     return finish(raise_guest_abort());
+  }
   if (name == "jni:GetEnv") {
     const uint64_t out = cpu.ReadX(1);
     const uint64_t env =

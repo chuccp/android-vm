@@ -31,8 +31,8 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
       name == "pwrite" || name == "pwrite64" ||
       name == "fstat" || name == "fstat64" || name == "mmap" ||
       name == "mmap64" ||
-      name == "munmap" || name == "mprotect" || name == "msync" ||
-      name == "madvise" || name == "getpeername" || name == "getsockopt" ||
+      name == "munmap" || name == "mremap" || name == "mprotect" ||
+      name == "msync" || name == "madvise" || name == "getpeername" || name == "getsockopt" ||
       name == "setsockopt" ||
       name == "fcntl" || name == "ioctl" || name == "dup" || name == "pipe" ||
       name == "pipe2" || name == "socket" || name == "socketpair" ||

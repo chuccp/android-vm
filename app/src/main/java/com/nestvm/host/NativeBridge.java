@@ -195,6 +195,7 @@ public final class NativeBridge {
      * 见到 [kind=6][id] 时取一次并缓存；句柄未命中（从未下发/已淘汰）返回 null。
      */
     public static native byte[] nativeGetDrawableSpec(long id);
+    public static native android.graphics.Bitmap nativeDecodeDrawableSpecBitmap(long id);
 
     /** 按句柄回取场景资源负载（整屏像素型资源不再每帧内嵌）。句柄已淘汰返回 null。 */
     public static native byte[] nativeGetSceneResourcePayload(long handle);

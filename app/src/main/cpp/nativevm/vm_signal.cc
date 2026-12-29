@@ -104,7 +104,7 @@ GuestSignalDispatcher::~GuestSignalDispatcher() {
 bool GuestSignalDispatcher::IsSignalSymbol(const std::string& name) {
   static constexpr std::string_view symbols[] = {
       "__restore_rt", "alarm",        "getitimer",   "kill",
-      "pthread_kill", "pthread_sigmask", "raise",    "setitimer",
+      "pause",        "pthread_kill", "pthread_sigmask", "raise", "setitimer",
       "sigaction",    "sigaddset",    "sigaltstack", "sigdelset",
       "sigemptyset",  "sigfillset",   "sigismember", "signal",
       "sigpending",   "sigprocmask",  "sigreturn",   "sigsuspend",
@@ -732,8 +732,12 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
       const int signal_number = static_cast<int>(cpu.ReadX(0));
 #if defined(__ANDROID__)
       __android_log_print(ANDROID_LOG_INFO, "NestVmSigLog",
-                          "raise sig=%d tid=%u", signal_number,
-                          current != nullptr ? current->tid() : 0u);
+                          "raise sig=%d tid=%u host_tid=%u pc=0x%llx lr=0x%llx",
+                          signal_number,
+                          current != nullptr ? current->tid() : 0u,
+                          static_cast<unsigned>(::gettid()),
+                          (unsigned long long)cpu.context().pc,
+                          (unsigned long long)cpu.ReadX(30));
 #endif
       if (signal_number <= 0 || signal_number >= 64) {
         SetErrno(current, EINVAL);
@@ -989,6 +993,22 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
         std::lock_guard<std::mutex> lock(mutex_);
         StateFor(current).blocked = old_blocked;
       }
+      return static_cast<uint64_t>(SetErrno(current, EINTR));
+    }
+    if (name == "pause") {
+      int pending = 0;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ThreadState& state = StateFor(current);
+        while ((state.pending & ~state.blocked) == 0) {
+          if (current != nullptr && current->should_cancel_at_point()) {
+            return static_cast<uint64_t>(SetErrno(current, EINTR));
+          }
+          pending_cv_.wait_for(lock, std::chrono::milliseconds(10));
+        }
+        pending = std::countr_zero(state.pending & ~state.blocked);
+      }
+      if (pending != 64) Deliver(pending + 1, current, cpu, error);
       return static_cast<uint64_t>(SetErrno(current, EINTR));
     }
     if (name == "sigreturn" || name == "__restore_rt") {

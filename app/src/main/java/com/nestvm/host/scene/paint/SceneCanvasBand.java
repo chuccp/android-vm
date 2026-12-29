@@ -8,6 +8,7 @@ import android.view.View;
 
 import com.nestvm.host.scene.geometry.SceneClipResolver;
 import com.nestvm.host.scene.model.SceneNode;
+import com.nestvm.host.scene.model.SceneSemantics;
 import com.nestvm.host.scene.model.SceneStore;
 
 import java.util.ArrayList;
@@ -92,9 +93,27 @@ public final class SceneCanvasBand extends View {
                 }
                 empty = !clipped.intersect(drawerRect);
             }
-            if (empty) continue;
+            if (empty) {
+                if (SceneCanvasRenderer.DEBUG_TRACE && SceneCanvasRenderer.traceable(node)) {
+                    android.util.Log.i("NestVmBgTrace", "skip-empty id=" + id
+                            + " b=" + node.bounds[0] + "," + node.bounds[1] + ","
+                            + node.bounds[2] + "," + node.bounds[3]
+                            + " a=" + (hasAncestor ? ancestorRect.toShortString() : "-")
+                            + " v=" + (hasViewport ? viewportRect.toShortString() : "-")
+                            + " c=" + clipped.toShortString());
+                }
+                continue;
+            }
             clippedF.set(clipped);
             if (!renderer.intersectsClip(node, clippedF)) {
+                if (SceneCanvasRenderer.DEBUG_TRACE && SceneCanvasRenderer.traceable(node)) {
+                    android.util.Log.i("NestVmBgTrace", "skip-clip id=" + id
+                            + " b=" + node.bounds[0] + "," + node.bounds[1] + ","
+                            + node.bounds[2] + "," + node.bounds[3]
+                            + " a=" + (hasAncestor ? ancestorRect.toShortString() : "-")
+                            + " v=" + (hasViewport ? viewportRect.toShortString() : "-")
+                            + " c=" + clipped.toShortString());
+                }
                 continue;
             }
             boolean clipped = hasAncestor || hasViewport || drawerClip;

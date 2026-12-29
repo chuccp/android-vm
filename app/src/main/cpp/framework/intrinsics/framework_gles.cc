@@ -107,6 +107,9 @@ inline void glDrawArrays(GLenum, GLint, GLsizei) {}
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "framework/input/ui_bridge_input.h"
 #include "framework/view_snapshot.h"
@@ -533,8 +536,39 @@ Value EglSwapBuffers(VMState &state, VObject *, const Value *args, size_t n,
     }
     if (width > 0 && height > 0 && width * height <= 16'777'216 &&
         pixels != nullptr && pixel_capacity >= width * height) {
-      std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+      // 线程本地复用读回缓冲：避免每次 eglSwapBuffers 分配/释放整屏 10MB。
+      static thread_local std::vector<uint8_t> rgba;
+      rgba.resize(static_cast<size_t>(width) * height * 4);
       glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+#if defined(__aarch64__)
+      // NEON 融合上下翻转 + RGBA->ARGB：16 像素/轮，替换逐像素标量循环
+      // （1080x2337 整屏约 250 万像素，原实现每次 swap 单线程转换 10ms+）。
+      for (int32_t y = 0; y < height; ++y) {
+        const uint8_t* src_row =
+            rgba.data() + static_cast<size_t>(height - 1 - y) * width * 4;
+        uint8_t* dst_row =
+            reinterpret_cast<uint8_t*>(pixels) + static_cast<size_t>(y) * width * 4;
+        int32_t x = 0;
+        for (; x + 16 <= width; x += 16) {
+          uint8x16x4_t in = vld4q_u8(src_row + static_cast<size_t>(x) * 4);
+          uint8x16x4_t out;
+          out.val[0] = in.val[2];
+          out.val[1] = in.val[1];
+          out.val[2] = in.val[0];
+          out.val[3] = in.val[3];
+          vst4q_u8(dst_row + static_cast<size_t>(x) * 4, out);
+        }
+        for (; x < width; ++x) {
+          const size_t source = static_cast<size_t>(x) * 4;
+          const int32_t argb =
+              (static_cast<int32_t>(src_row[source + 3]) << 24) |
+              (static_cast<int32_t>(src_row[source]) << 16) |
+              (static_cast<int32_t>(src_row[source + 1]) << 8) |
+              static_cast<int32_t>(src_row[source + 2]);
+          pixels[static_cast<size_t>(y) * width + x] = argb;
+        }
+      }
+#else
       for (int32_t y = 0; y < height; ++y) {
         for (int32_t x = 0; x < width; ++x) {
           const size_t source =
@@ -546,6 +580,7 @@ Value EglSwapBuffers(VMState &state, VObject *, const Value *args, size_t n,
           pixels[static_cast<size_t>(y) * width + x] = argb;
         }
       }
+#endif
       RequestGuestLayout(state);
     }
   }

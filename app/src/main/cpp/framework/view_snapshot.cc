@@ -1,5 +1,6 @@
 // Guest View tree -> pure ViewSnapshot/SceneFrame and bridge exporter registration.
 #include "framework/view_snapshot.h"
+#include "runtime_lib/diag_log.h"
 
 
 #include <algorithm>
@@ -463,6 +464,10 @@ int32_t EnumOrdinal(ObjHeader* value) {
 // 解析 Drawable 当前生效的 guest 资源 id：StateListDrawable 先按 AOSP
 // 状态选择语义取 current（mCurrentDrawable 或 mDrawables[mCurrentIndex]），
 // 位图像素快照（定义在文件后段；Drawable/BitmapDrawable 背景编码会复用）。
+
+static void DownsampleArgbBox(const uint8_t* src, int32_t sw, int32_t sh,
+                              uint8_t* dst, int32_t dw, int32_t dh);
+
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(
     ObjHeader* bitmap_ref);
 std::shared_ptr<const std::vector<uint8_t>> EncodeImagePixelsForBounds(
@@ -531,6 +536,8 @@ uint64_t CustomDrawableStateSignature(ObjHeader* drawable) {
   mix(static_cast<uint64_t>(ViewI(d, "mLevel")));
   mix(static_cast<uint64_t>(ViewI(d, "mTintColor")));
   mix(static_cast<uint64_t>(ViewI(d, "mColorFilterColor")));
+  mix(static_cast<uint64_t>(ViewI(d, "mContentGeneration")));
+  mix(static_cast<uint64_t>(ViewI(d, "mInstanceId")));
   VArray* states = reinterpret_cast<VArray*>(ViewRef(d, "mStateSet"));
   if (states != nullptr) {
     mix(static_cast<uint64_t>(states->length));
@@ -571,12 +578,86 @@ struct RasterKeyEq {
   }
 };
 struct RasterSpecEntry {
-  std::weak_ptr<const std::vector<uint8_t>> spec;
+  // 强引用缓存：自定义 Drawable 光栅化结果在连续 Scene 帧之间复用。
+  // 之前只持 weak_ptr，Scene 模型一换帧就失效，导致 1080x2337 整屏背景
+  // 每帧重新 guest 光栅化 + memcpy 10MB + 新缓冲指针无法命中句柄表，
+  // 每 150ms 重发 17MB、宿主重解码 10MB 位图，主线程阻塞 30~100ms。
+  std::shared_ptr<const std::vector<uint8_t>> spec;
+  uint64_t last_use = 0;
   bool negative = false;
 };
 std::mutex g_raster_spec_mu;
 std::unordered_map<RasterKey, RasterSpecEntry, RasterKeyHash, RasterKeyEq>
     g_raster_spec_cache;
+size_t g_raster_spec_bytes = 0;
+uint64_t g_raster_spec_clock = 0;
+// 只缓存最近仍在活跃使用的少量规格；超过字节上限按 LRU 淘汰，内存有界。
+constexpr size_t kRasterSpecCacheMaxBytes = 24u << 20;
+constexpr size_t kRasterSpecCacheMaxEntries = 256;
+// 弱引用索引：强缓存 LRU 淘汰后，只要句柄表/当前帧还持有同一规格，下一次
+// 同 key 查询可直接复活共享缓冲，避免“再光栅化一份整屏像素”导致同内容双份驻留。
+std::unordered_map<RasterKey, std::weak_ptr<const std::vector<uint8_t>>,
+                   RasterKeyHash, RasterKeyEq>
+    g_raster_spec_weak;
+
+void StoreRasterSpecLocked(const RasterKey& key,
+                           std::shared_ptr<const std::vector<uint8_t>> spec,
+                           bool negative) {
+  const size_t new_bytes = spec != nullptr ? spec->size() : 0;
+  auto old = g_raster_spec_cache.find(key);
+  if (old != g_raster_spec_cache.end()) {
+    if (!old->second.negative) {
+      const size_t old_bytes =
+          old->second.spec != nullptr ? old->second.spec->size() : 0;
+      g_raster_spec_bytes =
+          g_raster_spec_bytes > old_bytes ? g_raster_spec_bytes - old_bytes : 0;
+    }
+    g_raster_spec_cache.erase(old);
+  }
+  bool cache_entry = true;
+  if (spec != nullptr) {
+    if (new_bytes > kRasterSpecCacheMaxBytes) cache_entry = false;
+  }
+  while (cache_entry &&
+         (g_raster_spec_bytes + new_bytes > kRasterSpecCacheMaxBytes ||
+          g_raster_spec_cache.size() >= kRasterSpecCacheMaxEntries)) {
+    auto victim = g_raster_spec_cache.end();
+    uint64_t oldest = UINT64_MAX;
+    for (auto it = g_raster_spec_cache.begin();
+         it != g_raster_spec_cache.end(); ++it) {
+      if (it->second.last_use < oldest) {
+        oldest = it->second.last_use;
+        victim = it;
+      }
+    }
+    if (victim == g_raster_spec_cache.end()) break;
+    if (!victim->second.negative && victim->second.spec != nullptr) {
+      const size_t victim_bytes = victim->second.spec->size();
+      g_raster_spec_bytes = g_raster_spec_bytes > victim_bytes
+                                ? g_raster_spec_bytes - victim_bytes
+                                : 0;
+    }
+    g_raster_spec_cache.erase(victim);
+  }
+  if (cache_entry) {
+    RasterSpecEntry entry;
+    entry.spec = spec;
+    entry.negative = negative;
+    entry.last_use = ++g_raster_spec_clock;
+    if (spec != nullptr) g_raster_spec_bytes += new_bytes;
+    g_raster_spec_cache.emplace(key, std::move(entry));
+  }
+  if (spec != nullptr) {
+    if (g_raster_spec_weak.size() > 512) {
+      for (auto it = g_raster_spec_weak.begin();
+           it != g_raster_spec_weak.end();) {
+        if (it->second.expired()) it = g_raster_spec_weak.erase(it);
+        else ++it;
+      }
+    }
+    g_raster_spec_weak[key] = spec;
+  }
+}
 
 // 自定义 Drawable（持有 Bitmap 作为阴影/遮罩等中间资源）不能把内部 Bitmap
 // 直接当成最终背景像素；按其 draw(Canvas) 语义由 guest 自身光栅化到
@@ -597,7 +678,18 @@ std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawableSpec(
     if (it != g_raster_spec_cache.end()) {
       // negative：已判定光栅不可用，不再每帧重试 guest __nestvmRasterize。
       if (it->second.negative) return nullptr;
-      if (auto existing = it->second.spec.lock()) return existing;
+      if (it->second.spec != nullptr) {
+        it->second.last_use = ++g_raster_spec_clock;
+        return it->second.spec;
+      }
+    }
+    auto wit = g_raster_spec_weak.find(key);
+    if (wit != g_raster_spec_weak.end()) {
+      if (auto alive = wit->second.lock()) {
+        StoreRasterSpecLocked(key, alive, false);
+        return alive;
+      }
+      g_raster_spec_weak.erase(wit);
     }
   }
   nestvm::runtime::Value args[2];
@@ -625,15 +717,38 @@ std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawableSpec(
     if (bw > 0 && bh > 0 && pixel_buffer != nullptr &&
         static_cast<int64_t>(bw) * bh <= 16777216 &&
         pixel_capacity >= static_cast<int64_t>(bw) * bh) {
-      const size_t pixel_bytes =
-          static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4;
+      // 整屏自定义 Drawable 背景（纯色/渐变/圆角面板）不需要 1080x2337 原分辨率
+      // ARGB 数据（单份 10MB，native spec 缓存 + 宿主解码 Bitmap 双份驻留）。
+      // 超过 90 万像素时按面积平均降采样、保持宽高比，宿主仍按 bounds 拉伸绘制；
+      // 渐变/圆角视觉几乎无差，内存降到约 1/3。
+      int32_t out_w = bw;
+      int32_t out_h = bh;
+      const int64_t total_pixels = static_cast<int64_t>(bw) * bh;
+      constexpr int64_t kMaxRasterSpecPixels = 900000;
+      if (total_pixels > kMaxRasterSpecPixels) {
+        out_w = std::max(1, static_cast<int32_t>(
+            static_cast<double>(bw) *
+            std::sqrt(static_cast<double>(kMaxRasterSpecPixels) /
+                      static_cast<double>(total_pixels))));
+        out_h = std::max(1, static_cast<int32_t>(
+            static_cast<double>(bh) *
+            std::sqrt(static_cast<double>(kMaxRasterSpecPixels) /
+                      static_cast<double>(total_pixels))));
+      }
+      const size_t out_pixel_bytes =
+          static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
       auto buffer = std::make_shared<std::vector<uint8_t>>();
-      buffer->resize(9 + pixel_bytes);
+      buffer->resize(9 + out_pixel_bytes);
       uint8_t* out = buffer->data();
       out[0] = 5;
-      std::memcpy(out + 1, &bw, 4);
-      std::memcpy(out + 5, &bh, 4);
-      std::memcpy(out + 9, pixel_buffer, pixel_bytes);
+      std::memcpy(out + 1, &out_w, 4);
+      std::memcpy(out + 5, &out_h, 4);
+      if (out_w == bw && out_h == bh) {
+        std::memcpy(out + 9, pixel_buffer, out_pixel_bytes);
+      } else {
+        DownsampleArgbBox(static_cast<const uint8_t*>(pixel_buffer), bw, bh,
+                          out + 9, out_w, out_h);
+      }
       spec = std::move(buffer);
     }
     nestvm::runtime::Value ignored{};
@@ -644,25 +759,10 @@ std::shared_ptr<const std::vector<uint8_t>> RasterizeCustomDrawableSpec(
   } else {
     state.ClearException();
   }
-  std::lock_guard<std::mutex> lock(g_raster_spec_mu);
-  if (g_raster_spec_cache.size() > 256) {
-    for (auto it = g_raster_spec_cache.begin();
-         it != g_raster_spec_cache.end();) {
-      if (!it->second.negative && it->second.spec.expired()) {
-        it = g_raster_spec_cache.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    if (g_raster_spec_cache.size() > 512) g_raster_spec_cache.clear();
+  {
+    std::lock_guard<std::mutex> lock(g_raster_spec_mu);
+    StoreRasterSpecLocked(key, spec, spec == nullptr);
   }
-  RasterSpecEntry entry;
-  if (spec != nullptr) {
-    entry.spec = spec;
-  } else {
-    entry.negative = true;
-  }
-  g_raster_spec_cache[key] = std::move(entry);
   return spec;
 }
 
@@ -881,7 +981,7 @@ std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>
 std::deque<uint64_t> g_spec_handle_order;
 size_t g_spec_handle_bytes = 0;
 uint64_t g_spec_handle_seq = 0;
-constexpr size_t kSpecHandleMaxBytes = 32u << 20;  // 句柄表总字节上限（超出按 FIFO 淘汰）
+constexpr size_t kSpecHandleMaxBytes = 24u << 20;  // 句柄表总字节上限（超出按 FIFO 淘汰）
 constexpr size_t kSpecHandleMinBytes = 64u << 10;  // 小规格不值得走句柄
 
 // 上限可由 debug.nestvm.speccap=<MB> 覆盖（进程内只读一次），用于在不改代码的
@@ -1372,6 +1472,14 @@ struct SnapshotBitmapKeyHash {
     return h;
   }
 };
+std::mutex g_bitmap_last_mu;
+std::unordered_map<ObjHeader*, std::weak_ptr<const std::vector<uint8_t>>>
+    g_bitmap_last_payloads;
+// 大位图（>=1MB）最近编码 payload 的弱引用列表：Surface 位图对象/像素指针
+// 可能每帧重建，但静止画面内容相同；按内容 memcmp 复用上一份 shared_ptr。
+std::vector<std::weak_ptr<const std::vector<uint8_t>>>
+    g_bitmap_recent_large_payloads;
+
 std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapPixels(ObjHeader* bitmap_ref) {
   if (bitmap_ref == nullptr) return nullptr;
   auto payload =
@@ -1428,6 +1536,46 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
   }
   const size_t pixel_bytes =
       static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4;
+  // SurfaceView / 软件画布位图每帧被标 volatile（generation 变化），但高德静止
+  // 首页等场景像素实际未变：与上一份编码缓冲逐字节比较，相同则复用同一
+  // shared_ptr，避免每帧白拷 10MB + 场景资源全量哈希/memcmp。
+  if (!downscale) {
+    std::shared_ptr<const std::vector<uint8_t>> previous;
+    {
+      std::lock_guard<std::mutex> lock(g_bitmap_last_mu);
+      auto lit = g_bitmap_last_payloads.find(bitmap_ref);
+      if (lit != g_bitmap_last_payloads.end()) previous = lit->second.lock();
+    }
+    auto same_pixels = [&](const std::vector<uint8_t>* candidate) {
+      if (candidate == nullptr || candidate->size() != 9 + pixel_bytes) {
+        return false;
+      }
+      int32_t prev_w = 0, prev_h = 0;
+      std::memcpy(&prev_w, candidate->data() + 1, 4);
+      std::memcpy(&prev_h, candidate->data() + 5, 4);
+      return prev_w == out_w && prev_h == out_h &&
+             std::memcmp(candidate->data() + 9, pixel_buffer, pixel_bytes) == 0;
+    };
+    if (previous == nullptr || !same_pixels(previous.get())) {
+      previous.reset();
+      if (pixel_bytes >= (1u << 20)) {
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> candidates;
+        {
+          std::lock_guard<std::mutex> lock(g_bitmap_last_mu);
+          for (auto& weak : g_bitmap_recent_large_payloads) {
+            if (auto alive = weak.lock()) candidates.push_back(std::move(alive));
+          }
+        }
+        for (auto& candidate : candidates) {
+          if (same_pixels(candidate.get())) {
+            previous = std::move(candidate);
+            break;
+          }
+        }
+      }
+    }
+    if (previous != nullptr) return previous;
+  }
   auto buffer = std::make_shared<std::vector<uint8_t>>();
   buffer->resize(9 + pixel_bytes);
   uint8_t* out = buffer->data();
@@ -1452,6 +1600,29 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
       }
     }
     g_snapshot_spec_cache[key] = spec;
+  }
+  if (!downscale) {
+    std::lock_guard<std::mutex> lock(g_bitmap_last_mu);
+    if (g_bitmap_last_payloads.size() > 512) {
+      for (auto it = g_bitmap_last_payloads.begin();
+           it != g_bitmap_last_payloads.end();) {
+        if (it->second.expired()) it = g_bitmap_last_payloads.erase(it);
+        else ++it;
+      }
+    }
+    g_bitmap_last_payloads[bitmap_ref] = spec;
+    if (pixel_bytes >= (1u << 20)) {
+      for (auto it = g_bitmap_recent_large_payloads.begin();
+           it != g_bitmap_recent_large_payloads.end();) {
+        if (it->expired()) it = g_bitmap_recent_large_payloads.erase(it);
+        else ++it;
+      }
+      if (g_bitmap_recent_large_payloads.size() >= 8) {
+        g_bitmap_recent_large_payloads.erase(
+            g_bitmap_recent_large_payloads.begin());
+      }
+      g_bitmap_recent_large_payloads.push_back(spec);
+    }
   }
   return spec;
 }
@@ -1694,13 +1865,24 @@ std::shared_ptr<const std::vector<uint8_t>> LoadImageResourceBytesShared(
   if (state.linker == nullptr || res_id == 0) return nullptr;
   classpath::LoaderState* st = state.linker->loaders().default_app();
   if (st == nullptr) return nullptr;
-  static thread_local std::unordered_map<ImageResourceCacheKey,
-                                         std::shared_ptr<const std::vector<uint8_t>>,
-                                         ImageResourceCacheKeyHash>
-      cache;
+  // 有界图片资源字节缓存：旧实现是 thread_local 强引用 map，无容量/字节上限，
+  // 长跑时每个被 ImageView/DraweeView 引用过的 APK 资源字节（单张上限 4MB）
+  // 永久驻留；应用不断切换页面/换图后宿主 native heap 持续增长。这里改为
+  // 12MB 字节预算，超限时先按固定步长淘汰最旧条目（不整表清空，避免热点
+  // 资源反复解压/读取 APK）。
+  struct ImageResourceCache {
+    std::unordered_map<ImageResourceCacheKey,
+                       std::shared_ptr<const std::vector<uint8_t>>,
+                       ImageResourceCacheKeyHash>
+        map;
+    std::vector<ImageResourceCacheKey> order;
+    size_t bytes = 0;
+  };
+  static thread_local ImageResourceCache cache;
+  constexpr size_t kImageResourceCacheBudget = 12u << 20;
   const ImageResourceCacheKey key{st, res_id};
-  auto hit = cache.find(key);
-  if (hit != cache.end()) return hit->second;
+  auto hit = cache.map.find(key);
+  if (hit != cache.map.end()) return hit->second;
   std::string apk;
   for (const std::string& z : st->resource_zips) {
     if (z.size() >= 4 && z.compare(z.size() - 4, 4, ".apk") == 0) {
@@ -1717,7 +1899,22 @@ std::shared_ptr<const std::vector<uint8_t>> LoadImageResourceBytesShared(
   if (!seam->open_resource_file(apk, res_id, &entry_path, &bytes, &err)) return nullptr;
   if (bytes.empty() || bytes.size() > (4u << 20)) return nullptr;
   auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
-  cache.emplace(key, shared);
+  if (shared->size() > kImageResourceCacheBudget) return shared;
+  if (cache.bytes + shared->size() > kImageResourceCacheBudget) {
+    // 淘汰约 1/4 预算的旧条目（FIFO），保持热资源命中率同时给新资源腾空间。
+    const size_t target = kImageResourceCacheBudget * 3 / 4;
+    while (cache.bytes > target && !cache.order.empty()) {
+      ImageResourceCacheKey victim = cache.order.front();
+      cache.order.erase(cache.order.begin());
+      auto it = cache.map.find(victim);
+      if (it == cache.map.end()) continue;
+      cache.bytes -= it->second->size();
+      cache.map.erase(it);
+    }
+  }
+  cache.bytes += shared->size();
+  cache.map.emplace(key, shared);
+  cache.order.push_back(key);
   return shared;
 }
 
@@ -2401,7 +2598,11 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                 PropValue::Int(static_cast<int32_t>(guest_surface_id)));
           }
           add(kPropGuestSurfaceExternalActive, PropValue::Bool(external_active));
-          if (surface_bitmap != nullptr) {
+          // guest_surface_id 非 0 的节点统一走宿主 SurfaceHostView 通道（外部
+          // Surface 直连 ANativeWindow 或等待 EGL 激活）；mBitmap 只是占位/
+          // 回灌缓冲，宿主 pattern 不消费 kPropSurfacePixels。此前每帧整屏
+          // 编码 10MB 纯属浪费，且早期帧残留会占住句柄表/堆几十 MB。
+          if (surface_bitmap != nullptr && guest_surface_id == 0 && !external_active) {
             auto pixels = EncodeBitmapPixels(surface_bitmap);
             if (pixels != nullptr && !pixels->empty()) {
               add(kPropSurfacePixels, PropValue::SharedBytes(std::move(pixels)));

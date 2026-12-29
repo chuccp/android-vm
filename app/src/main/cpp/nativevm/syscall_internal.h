@@ -46,6 +46,7 @@ constexpr int kLinuxOTrunc = 01000;
 constexpr int kLinuxOAppend = 02000;
 constexpr int kLinuxONonblock = 04000;
 constexpr int kLinuxODirectory = 040000;
+constexpr int kLinuxOTmpfileBit = 020000000;  // __O_TMPFILE（arm64 asm-generic）
 constexpr int kLinuxONofollow = 0400000;
 constexpr int kLinuxOCloexec = 02000000;
 constexpr int kGuestSockNonblock = 00004000;
@@ -128,8 +129,13 @@ struct GuestControlHeader {
   int32_t type;
 };
 
-struct __attribute__((packed)) GuestEpollEvent {
+// arm64 bionic 的 struct epoll_event 与内核 UAPI 一致：4 字节 events
+// 后跟 4 字节对齐填充，data 位于偏移 8，总大小 16 字节（只有 x86_64
+// 才使用 packed 的 12 字节布局）。Guest 是 aarch64，之前误用 packed
+// 12 字节会把 data 指针/文件描述符读错，导致 epoll 事件分发拿到垃圾值。
+struct GuestEpollEvent {
   uint32_t events;
+  uint32_t padding;
   uint64_t data;
 };
 
@@ -153,8 +159,10 @@ static_assert(sizeof(GuestMsgHdr) == 56, "Guest msghdr ABI changed");
 static_assert(sizeof(GuestMmsgHdr) == 64, "Guest mmsghdr ABI changed");
 static_assert(sizeof(GuestControlHeader) == 16,
               "Guest cmsghdr ABI changed");
-static_assert(sizeof(GuestEpollEvent) == 12,
+static_assert(sizeof(GuestEpollEvent) == 16,
               "Guest epoll_event ABI changed");
+static_assert(offsetof(GuestEpollEvent, data) == 8,
+              "Guest epoll_event data offset ABI changed");
 static_assert(sizeof(GuestStatFs) == 120, "Guest statfs ABI changed");
 
 constexpr size_t GuestControlAlign(size_t length) {
@@ -169,6 +177,13 @@ inline int HostOpenFlags(int guest_flags) {
   if ((guest_flags & kLinuxOAppend) != 0) flags |= O_APPEND;
   if ((guest_flags & kLinuxONonblock) != 0) flags |= O_NONBLOCK;
   if ((guest_flags & kLinuxODirectory) != 0) flags |= O_DIRECTORY;
+  // Linux O_TMPFILE = __O_TMPFILE | O_DIRECTORY（arm64 数值与 host 不同，逐位
+  // 翻译时容易丢失 __O_TMPFILE 位，导致 guest 打开匿名临时文件变成打开目录
+  // 而 EISDIR，随后 linkat(AT_EMPTY_PATH) 落盘全部失败）。
+  if ((guest_flags & kLinuxOTmpfileBit) != 0 &&
+      (guest_flags & kLinuxODirectory) != 0) {
+    flags |= O_TMPFILE;
+  }
   if ((guest_flags & kLinuxONofollow) != 0) flags |= O_NOFOLLOW;
   if ((guest_flags & kLinuxOCloexec) != 0) flags |= O_CLOEXEC;
   return flags;

@@ -311,17 +311,22 @@ GuestThread *GuestThreadManager::CreateThread(
       *error = "nativevm: failed to initialize Guest TLS";
     return nullptr;
   }
-  auto thread = std::unique_ptr<GuestThread>(
-      new GuestThread(tid, main, stack_base, requested_stack_size,
-                      thread_pointer, errno_address, identity, address_space_,
-                      external_call_, syscall_handler_, attributes));
+  auto thread = std::shared_ptr<GuestThread>(new GuestThread(
+      tid, main, stack_base, requested_stack_size,
+      thread_pointer, errno_address, identity, address_space_,
+      external_call_, syscall_handler_, attributes));
   GuestThread *raw = thread.get();
   raw->carrier_id_ = next_carrier_id_++;
+  raw->tls_base_ = tls_base;
+  raw->jni_env_base_ = reinterpret_cast<uint64_t>(jni_env);
+  raw->owns_stack_ = attributes.stack_base == 0;
   raw->SetJniEnv(reinterpret_cast<uint64_t>(jni_env));
   raw->SetJniAttached(main);
   raw->SetName(main ? "main" : "guest-" + std::to_string(tid));
   raw->cpu().SetBoundaryCheck(boundary_check_, boundary_check_ctx_);
   raw->cpu().SetFaultHandler(fault_handler_);
+  raw->cpu().SetDirectGuestEntries(direct_guest_entries_);
+  raw->cpu().SetDirectHotCallback(direct_hot_callback_, direct_hot_ctx_);
   if (!InitializeThreadTls(raw, error))
     return nullptr;
   threads_[tid] = std::move(thread);
@@ -371,7 +376,10 @@ bool GuestThreadManager::FinishHostThread(GuestThread *thread,
   thread->SetState(GuestThreadState::kTerminated);
   thread->SetJniAttached(false);
   if (g_current_thread == thread) g_current_thread = nullptr;
-  {
+  // carrier 线程仍在执行 guest 返回路径时不能销毁 GuestThread（否则 carrier
+  // 收尾会对已释放对象做 ReleaseThreadResources/completion 操作）。由 carrier
+  // 结束时统一摘除（detached）或等待 pthread_join 摘除（joinable）。
+  if (!thread->started_) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = threads_.find(thread->tid());
     if (it != threads_.end() && it->second.get() == thread) {
@@ -380,6 +388,31 @@ bool GuestThreadManager::FinishHostThread(GuestThread *thread,
     }
   }
   return ok;
+}
+
+void GuestThreadManager::ReleaseGuestThreadAddressSpace(GuestThread *thread) {
+  if (thread == nullptr || thread->main_) {
+    return;
+  }
+  if (thread->address_resources_released_.exchange(true,
+                                                  std::memory_order_acq_rel)) {
+    return;
+  }
+  std::string ignored;
+  // 先释放 guest 自用 stack，再释放 TLS/JNIEnv。pthread 已退出：栈上不再有
+  // 活跃 guest 帧，宿主 carrier 栈是独立的 host pthread 栈，不受影响。
+  if (thread->owns_stack_ && thread->stack_base_ != 0 &&
+      thread->stack_size_ != 0) {
+    address_space_.Unmap(thread->stack_base_,
+                         static_cast<size_t>(thread->stack_size_), &ignored);
+  }
+  if (thread->tls_base_ != 0) {
+    address_space_.Unmap(thread->tls_base_, static_cast<size_t>(kGuestTlsSize),
+                         &ignored);
+  }
+  if (thread->jni_env_base_ != 0) {
+    address_space_.Unmap(thread->jni_env_base_, 8, &ignored);
+  }
 }
 
 GuestThread *GuestThreadManager::Current() { return g_current_thread; }
@@ -404,6 +437,29 @@ void GuestThreadManager::SetFaultHandler(A64Cpu::FaultHandler handler) {
   fault_handler_ = std::move(handler);
   for (const auto &entry : threads_) {
     entry.second->cpu().SetFaultHandler(fault_handler_);
+  }
+}
+
+void GuestThreadManager::SetDirectGuestEntries(
+    const std::vector<uint64_t>* entries) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  direct_guest_entries_ = entries;
+  for (const auto &entry : threads_) {
+    if (entry.second != nullptr) {
+      entry.second->cpu().SetDirectGuestEntries(entries);
+    }
+  }
+}
+
+void GuestThreadManager::SetDirectHotCallback(
+    A64Cpu::DirectHotCallback callback, void* ctx) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  direct_hot_callback_ = callback;
+  direct_hot_ctx_ = ctx;
+  for (const auto &entry : threads_) {
+    if (entry.second != nullptr) {
+      entry.second->cpu().SetDirectHotCallback(callback, ctx);
+    }
   }
 }
 
@@ -497,6 +553,7 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
       *error = "nativevm: null guest thread";
     return false;
   }
+  std::shared_ptr<GuestThread> holder;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutting_down_) {
@@ -504,6 +561,13 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
         *error = "nativevm: thread manager is shutting down";
       return false;
     }
+    auto found = threads_.find(thread->tid());
+    if (found == threads_.end() || found->second.get() != thread) {
+      if (error != nullptr)
+        *error = "nativevm: guest thread not registered";
+      return false;
+    }
+    holder = found->second;
     ++active_carriers_;
     std::lock_guard<std::mutex> completion(thread->completion_mutex_);
     if (thread->started_) {
@@ -515,7 +579,8 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     thread->started_ = true;
   }
   StartThreadPcDiagIfRequested();
-  thread->carrier_ = std::thread([this, thread, pc, arguments] {
+  thread->carrier_ = std::thread([this, holder, pc, arguments] {
+    GuestThread *thread = holder.get();
     // guest 原生 pthread 默认继承创建者调度属性；VM 会把前台会话主线程提升到
     // nice -20，这里必须恢复默认 nice 0，否则后台原生线程会继承最高优先级
     // 反过来与 UI 主线程争抢单核 CPU。
@@ -556,67 +621,86 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     if (NestVmGuestThreadCarrierExit != nullptr) {
       NestVmGuestThreadCarrierExit();
     }
+    // 捕获 tid 后再释放 completion_mutex_：Detach 看到 completed_ 后可能在
+    // 我们拿 manager 锁之前把表项摘掉并销毁 GuestThread，此后不能再访问成员。
+    const uint32_t self_tid = thread->tid();
+    bool erase_detached = false;
     {
       std::lock_guard<std::mutex> lock(thread->completion_mutex_);
       thread->result_ = std::move(result);
       thread->completed_ = true;
+      erase_detached = thread->detached_;
     }
     thread->completion_cv_.notify_all();
+    // 可 join 线程的 guest 栈/TLS 必须保留到 pthread_join 或 pthread_detach：
+    // pthread_t 的 identity 位于 TLS 块中，提前 Unmap 会让 join 查不到线程
+    // 而返回 ESRCH（libc++ std::thread::join 随之抛 system_error 并 abort）。
+    if (erase_detached) ReleaseGuestThreadAddressSpace(thread);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       --active_carriers_;
+      if (erase_detached) {
+        auto it = threads_.find(self_tid);
+        if (it != threads_.end() && it->second.get() == thread) {
+          threads_.erase(it);
+        }
+      }
+      // 在持锁状态通知，避免析构/Shutdown 在解锁到 notify 之间提前结束。
+      carriers_finished_.notify_all();
     }
-    carriers_finished_.notify_all();
   });
   return true;
 }
 
 void GuestThreadManager::NotifyCancellationAll() {
-  std::vector<GuestThread*> all;
+  std::vector<std::shared_ptr<GuestThread>> all;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     all.reserve(threads_.size());
     for (const auto &entry : threads_) {
-      if (entry.second) all.push_back(entry.second.get());
+      if (entry.second) all.push_back(entry.second);
     }
   }
-  for (GuestThread *thread : all) {
-    futex_table_.Cancel(thread);
+  for (const auto &thread : all) {
+    futex_table_.Cancel(thread.get());
     thread->NotifyCancellation();
   }
   if (!all.empty()) NotifyCancellationWaiters();
 }
 
 void GuestThreadManager::RequestSessionCancel() {
-  std::vector<GuestThread*> all;
+  // 必须先递增取消代次再置各线程取消标志：否则线程可能已看到取消并抛出
+  // InternalError 走 ReportUncaught（在高德会触发 JavaCrashHandler），而
+  // 此时 epoch 尚未变化，抑制逻辑检查不到。
+  BumpNativeCancellationEpoch();
+  std::vector<std::shared_ptr<GuestThread>> all;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     all.reserve(threads_.size());
     for (const auto &entry : threads_) {
-      if (entry.second) all.push_back(entry.second.get());
+      if (entry.second) all.push_back(entry.second);
     }
   }
   if (all.empty()) return;
-  for (GuestThread *thread : all) {
+  for (const auto &thread : all) {
     thread->asynchronous_cancellation_.store(true, std::memory_order_release);
     thread->cancellation_enabled_.store(true, std::memory_order_release);
     thread->cancellation_requested_.store(true, std::memory_order_release);
-    futex_table_.Cancel(thread);
+    futex_table_.Cancel(thread.get());
     thread->NotifyCancellation();
   }
-  BumpNativeCancellationEpoch();
   NotifyCancellationWaiters();
 }
 
 void GuestThreadManager::Shutdown() {
-  std::vector<GuestThread *> active;
+  std::vector<std::shared_ptr<GuestThread>> active;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!shutting_down_)
       shutting_down_ = true;
     for (const auto &entry : threads_) {
-      GuestThread *thread = entry.second.get();
-      if (thread->started_ && !thread->completed_)
+      const auto &thread = entry.second;
+      if (thread && thread->started_ && !thread->completed_)
         active.push_back(thread);
     }
 #if defined(__ANDROID__)
@@ -626,11 +710,11 @@ void GuestThreadManager::Shutdown() {
                         active_carriers_);
 #endif
   }
-  for (GuestThread *thread : active) {
+  for (const auto &thread : active) {
     thread->asynchronous_cancellation_.store(true, std::memory_order_release);
     thread->cancellation_enabled_.store(true, std::memory_order_release);
     thread->cancellation_requested_.store(true, std::memory_order_release);
-    futex_table_.Cancel(thread);
+    futex_table_.Cancel(thread.get());
     thread->NotifyCancellation();
   }
   if (!active.empty()) BumpNativeCancellationEpoch();
@@ -644,7 +728,7 @@ void GuestThreadManager::Shutdown() {
                                     [this] { return active_carriers_ == 0; }))
       break;
     if ((++wait_ticks % 2) == 0) {
-      for (GuestThread *t : active) {
+      for (const auto &t : active) {
         __android_log_print(
             ANDROID_LOG_INFO, "NestVmThreadDrain",
             "native_shutdown_wait carriers=%d tid=%u host_tid=%d name=%s "
@@ -654,8 +738,8 @@ void GuestThreadManager::Shutdown() {
             (int)t->asynchronous_cancellation(), (int)t->completed_);
       }
       // 防御性重广播：新进入阻塞原语的 carrier 可能错过首轮通知。
-      for (GuestThread *t : active) {
-        futex_table_.Cancel(t);
+      for (const auto &t : active) {
+        futex_table_.Cancel(t.get());
         t->NotifyCancellation();
       }
       lock.unlock();
@@ -670,7 +754,7 @@ void GuestThreadManager::Shutdown() {
 
 int GuestThreadManager::Join(uint32_t tid, uint64_t *result,
                              std::string *error) {
-  GuestThread *thread = nullptr;
+  std::shared_ptr<GuestThread> holder;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = threads_.find(tid);
@@ -679,8 +763,9 @@ int GuestThreadManager::Join(uint32_t tid, uint64_t *result,
         *error = "nativevm: unknown guest tid";
       return ESRCH;
     }
-    thread = found->second.get();
+    holder = found->second;
   }
+  GuestThread *thread = holder.get();
   if (thread == g_current_thread) {
     if (error != nullptr)
       *error = "nativevm: cannot join current guest thread";
@@ -712,6 +797,14 @@ int GuestThreadManager::Join(uint32_t tid, uint64_t *result,
   }
   if (thread->carrier_.joinable())
     thread->carrier_.join();
+  ReleaseGuestThreadAddressSpace(thread);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = threads_.find(tid);
+    if (it != threads_.end() && it->second.get() == thread) {
+      threads_.erase(it);
+    }
+  }
   return 0;
 }
 
@@ -723,17 +816,31 @@ int GuestThreadManager::Detach(uint32_t tid, std::string *error) {
       *error = "nativevm: unknown guest tid";
     return ESRCH;
   }
-  GuestThread *thread = found->second.get();
-  std::lock_guard<std::mutex> completion(thread->completion_mutex_);
-  if (thread->detached_)
-    return EINVAL;
-  thread->detached_ = true;
+  std::shared_ptr<GuestThread> holder = found->second;
+  GuestThread *thread = holder.get();
+  bool completed = false;
   {
-    std::lock_guard<std::mutex> attributes_lock(sync_mutex_);
-    thread->attributes_.detach_state = 1;
+    std::lock_guard<std::mutex> completion(thread->completion_mutex_);
+    if (thread->detached_)
+      return EINVAL;
+    thread->detached_ = true;
+    {
+      std::lock_guard<std::mutex> attributes_lock(sync_mutex_);
+      thread->attributes_.detach_state = 1;
+    }
+    if (thread->carrier_.joinable())
+      thread->carrier_.detach();
+    completed = thread->completed_;
   }
-  if (thread->carrier_.joinable())
-    thread->carrier_.detach();
+  if (completed) {
+    // carrier 已走完（它当时尚未看到 detached_），由这里释放 guest 栈/TLS 并摘除表项。
+    // 必须在释放 completion_mutex_ 后再销毁 GuestThread，避免销毁仍被锁住的 mutex。
+    ReleaseGuestThreadAddressSpace(thread);
+    auto it = threads_.find(tid);
+    if (it != threads_.end() && it->second.get() == thread) {
+      threads_.erase(it);
+    }
+  }
   return 0;
 }
 

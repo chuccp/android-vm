@@ -1025,6 +1025,37 @@ bool CheckRegion(JNIEnvExt* e, VArray* arr, jsize start, jsize len) {
   return true;
 }
 
+// 宿主 JNI 临时缓冲（Get<Type>ArrayElements / GetStringChars / GetStringUTFChars）
+// 的尾部保护区。guest 原生代码在真实 bionic 上拿到的数组/字符串缓冲位于 ART
+// 对象内部，末尾通常有对齐填充；少数代码会按 SIMD 宽度或结构体大小多写几个
+// 字节。原先精确 malloc(n)+1，任何越界 1 字节都会踩坏相邻 Scudo chunk 头，
+// 导致宿主 FinalizerDaemon/任意线程随机 abort（tombstone 已抓到 X509 chunk
+// header corrupted）。这里统一多分配 64B 保护区并填充哨兵，释放时校验并打点，
+// 既避免宿主堆被踩坏，又能定位是哪个 JNI 调用越界。
+constexpr size_t kHostJniOverrunGuard = 64;
+constexpr uint8_t kHostJniGuardByte = 0x5Au;
+
+inline void FillHostJniGuard(void* buffer, size_t used) {
+  std::memset(static_cast<uint8_t*>(buffer) + used, kHostJniGuardByte,
+              kHostJniOverrunGuard);
+}
+
+inline void CheckHostJniGuard(const void* buffer, size_t used, const char* what,
+                              size_t logical_len, size_t elem_size) {
+  const auto* bytes = static_cast<const uint8_t*>(buffer) + used;
+  for (size_t i = 0; i < kHostJniOverrunGuard; ++i) {
+    if (bytes[i] != kHostJniGuardByte) {
+      __android_log_print(
+          ANDROID_LOG_ERROR, "NestVmJniGuard",
+          "host buffer overrun what=%s len=%zu elem=%zu first=%zu off=%zu "
+          "value=0x%02x method=%s",
+          what, logical_len, elem_size, i, used + i, bytes[i],
+          NativeCurrentGuestMethod().c_str());
+      return;
+    }
+  }
+}
+
 template <typename T, Narrow K>
 T* GetArrayElementsT(JNIEnvExt* e, VArray* arr, jboolean* isCopy) {
   (void)e;
@@ -1032,8 +1063,10 @@ T* GetArrayElementsT(JNIEnvExt* e, VArray* arr, jboolean* isCopy) {
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   size_t n = static_cast<size_t>(arr->length);
   const size_t alloc_size = n * sizeof(T) + 1;
-  T* buf = static_cast<T*>(std::malloc(alloc_size));  // +1：0 长度可判非空
+  T* buf = static_cast<T*>(
+      std::malloc(alloc_size + kHostJniOverrunGuard));  // +1：0 长度可判非空
   if (buf == nullptr) return nullptr;
+  FillHostJniGuard(buf, alloc_size);
   nestvm::mem::RegisterHostAccessibleRange(
       reinterpret_cast<uintptr_t>(buf), alloc_size);
   if (n != 0) std::memcpy(buf, arr->data(), n * sizeof(T));
@@ -1043,8 +1076,16 @@ T* GetArrayElementsT(JNIEnvExt* e, VArray* arr, jboolean* isCopy) {
 template <typename T, Narrow K>
 void ReleaseArrayElementsT(VArray* arr, T* elems, jint mode) {
   (void)K;
-  if (mode != JNI_ABORT && arr->length > 0 && elems != nullptr) {
-    std::memcpy(arr->data(), elems, static_cast<size_t>(arr->length) * sizeof(T));
+  if (elems == nullptr) return;
+  const size_t n = static_cast<size_t>(arr->length);
+  const size_t used = n * sizeof(T) + 1;
+  if (arr->length > 0) {
+    if (mode != JNI_ABORT) {
+      std::memcpy(arr->data(), elems, n * sizeof(T));
+    }
+    if (mode != JNI_COMMIT) {
+      CheckHostJniGuard(elems, used, "array-elements", n, sizeof(T));
+    }
   }
   if (mode != JNI_COMMIT) {
     nestvm::mem::UnregisterHostAccessibleRange(reinterpret_cast<uintptr_t>(elems));
@@ -1557,6 +1598,11 @@ jmethodID JniGetMethodID(JNIEnv* env, jclass clazz, const char* name, const char
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VMethod* m = FindMethod(k, name, sig, /*want_static=*/false);
+  if (k->descriptor.find("gmap/glyph") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGlyphField",
+                        "GetMethodID %s.%s%s -> %d", k->descriptor.c_str(),
+                        name ? name : "?", sig ? sig : "?", m ? 1 : 0);
+  }
   RecordJniOp("GetMethodID " + k->descriptor + "." + (name ? name : "?") + (sig ? sig : "?") + (m ? " OK" : " FAIL"));
 #if NESTVM_CALL_DIAGNOSTICS
   {
@@ -1579,6 +1625,11 @@ jmethodID JniGetStaticMethodID(JNIEnv* env, jclass clazz, const char* name, cons
   VClass* k = DecodeClass(e, clazz);
   if (k == nullptr || !EnsureInitialized(e, k)) return nullptr;
   VMethod* m = FindMethod(k, name, sig, /*want_static=*/true);
+  if (k->descriptor.find("gmap/glyph") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGlyphField",
+                        "GetStaticMethodID %s.%s%s -> %d", k->descriptor.c_str(),
+                        name ? name : "?", sig ? sig : "?", m ? 1 : 0);
+  }
 #if NESTVM_CALL_DIAGNOSTICS
   {
     std::string d = k->descriptor + " " + (name != nullptr ? name : "?") +
@@ -1748,6 +1799,23 @@ bool CallCore(JNIEnvExt* e, jobject obj, jmethodID methodID, const Value* args,
     return (RetExpr);                                                                          \
   }
 
+namespace {
+void TraceGlyphJniCall(const VMethod* m, bool ok, const Value* result) {
+  if (m == nullptr || m->declaring == nullptr) return;
+  const std::string& d = m->declaring->descriptor;
+  if (d.find("lyph") == std::string::npos && d.find("Glyph") == std::string::npos) return;
+  static std::atomic<int> glyph_n{0};
+  if (glyph_n.fetch_add(1) >= 60) return;
+  const char* rdesc = (result != nullptr && result->ref != nullptr &&
+                       result->ref->klass != nullptr)
+                          ? result->ref->klass->descriptor.c_str()
+                          : "null";
+  __android_log_print(ANDROID_LOG_INFO, "NestVmGlyph",
+                      "jni %s.%s ok=%d ret=%s", d.c_str(), m->name.c_str(),
+                      ok ? 1 : 0, rdesc);
+}
+}  // namespace
+
 // 静态 Call 族共核（receiver 忽略）
 bool CallStaticCore(JNIEnvExt* e, jmethodID methodID, const Value* args,
                     size_t argc, Value* result) {
@@ -1768,6 +1836,7 @@ bool CallStaticCore(JNIEnvExt* e, jmethodID methodID, const Value* args,
   }
 #endif
   bool ok = InvokeJni(e, m, nullptr, args, argc, result, false);
+  TraceGlyphJniCall(m, ok, result);
 #if NESTVM_CALL_DIAGNOSTICS
   if (NativeDiagActive()) {
     std::string d = DiagMethodDesc(m);
@@ -1880,6 +1949,11 @@ jfieldID JniGetFieldID(JNIEnv* env, jclass clazz, const char* name, const char* 
     __android_log_print(ANDROID_LOG_INFO, "NestVmJniField", "GetFieldID OK %s.%s %s -> off=%d",
                         k->descriptor.c_str(), name, sig ? sig : "?", f->offset);
   }
+  if (k != nullptr && k->descriptor.find("gmap/glyph") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGlyphField",
+                        "GetFieldID %s.%s:%s -> %d", k->descriptor.c_str(),
+                        name ? name : "?", sig ? sig : "?", f ? 1 : 0);
+  }
   return EncodeFieldId(f);
 }
 
@@ -1914,6 +1988,16 @@ jobject JniGetObjectField(JNIEnv* env, jobject obj, jfieldID fid) {
                      (f != nullptr ? f->name : std::string("?")) + "=" +
                      DiagObjDesc(value));
 #endif
+  if (f != nullptr && f->declaring != nullptr &&
+      (f->declaring->descriptor.find("gmap/glyph") != std::string::npos ||
+       (obj != nullptr && DecodeObj(e, obj) != nullptr &&
+        DecodeObj(e, obj)->klass != nullptr &&
+        DecodeObj(e, obj)->klass->descriptor.find("gmap/glyph") != std::string::npos))) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGlyphField",
+                        "GetObjectField %s.%s -> %p cls=%s", f->declaring->descriptor.c_str(),
+                        f->name.c_str(), (void*)value,
+                        value && value->klass ? value->klass->descriptor.c_str() : "null");
+  }
   jobject field_handle = EncodeObj(e, value);
   if (nestvm::runtime::ThrowProbeAllEnabled() &&
       NativeCurrentGuestMethod().find("cL") != std::string::npos) {
@@ -1969,6 +2053,11 @@ jboolean JniGetBooleanField(JNIEnv* env, jobject obj, jfieldID fid) {
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
   jboolean r = slot == nullptr ? JNI_FALSE : ((LoadSlot(slot) & 0xffu) != 0 ? JNI_TRUE : JNI_FALSE);
+  if (f != nullptr && f->declaring != nullptr &&
+      f->declaring->descriptor.find("gmap/glyph") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGlyphField", "GetBooleanField %s.%s -> %d",
+                        f->declaring->descriptor.c_str(), f->name.c_str(), (int)r);
+  }
   RecordJniOp("GetBooleanField " + (f ? std::string(f->name) : std::string("?")) + " -> " + (r ? "true" : "false"));
   return r;
 }
@@ -2021,6 +2110,11 @@ jint JniGetIntField(JNIEnv* env, jobject obj, jfieldID fid) {
   VField* f = DecodeFieldId(fid);
   uint8_t* slot = (f != nullptr) ? InstanceSlot(e, obj, f) : nullptr;
   jint r = slot == nullptr ? 0 : static_cast<jint>(LoadSlot(slot));
+  if (f != nullptr && f->declaring != nullptr &&
+      f->declaring->descriptor.find("gmap/glyph") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGlyphField", "GetIntField %s.%s -> %d",
+                        f->declaring->descriptor.c_str(), f->name.c_str(), (int)r);
+  }
   RecordJniOp("GetIntField " + (f ? std::string(f->name) : std::string("?")) + " -> " + std::to_string(r));
   return r;
 }
@@ -2392,8 +2486,10 @@ const jchar* JniGetStringChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   size_t n = static_cast<size_t>(s->length);
   const size_t alloc_size = (n + 1) * sizeof(jchar);
-  jchar* buf = static_cast<jchar*>(std::malloc(alloc_size));
+  jchar* buf = static_cast<jchar*>(
+      std::malloc(alloc_size + kHostJniOverrunGuard));
   if (buf == nullptr) return nullptr;
+  FillHostJniGuard(buf, alloc_size);
   nestvm::mem::RegisterHostAccessibleRange(
       reinterpret_cast<uintptr_t>(buf), alloc_size);
   std::memcpy(buf, s->chars(), n * sizeof(jchar));
@@ -2401,7 +2497,12 @@ const jchar* JniGetStringChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   return buf;
 }
 
-void JniReleaseStringChars(JNIEnv*, jstring, const jchar* chars) {
+void JniReleaseStringChars(JNIEnv* env, jstring str, const jchar* chars) {
+  if (chars == nullptr) return;
+  VString* s = DecodeString(Ext(env), str);
+  const size_t n = s != nullptr ? static_cast<size_t>(s->length) : 0;
+  CheckHostJniGuard(chars, (n + 1) * sizeof(jchar), "string-chars", n,
+                    sizeof(jchar));
   nestvm::mem::UnregisterHostAccessibleRange(
       reinterpret_cast<uintptr_t>(chars));
   std::free(const_cast<jchar*>(chars));
@@ -2439,8 +2540,10 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   if (isCopy != nullptr) *isCopy = JNI_TRUE;
   const size_t len = static_cast<size_t>(s->length);
   const size_t utf8_size = Mutf8EncodedLength(s->chars(), len);
-  char* buf = static_cast<char*>(std::malloc(utf8_size + 1));
+  char* buf = static_cast<char*>(
+      std::malloc(utf8_size + 1 + kHostJniOverrunGuard));
   if (buf == nullptr) return nullptr;
+  FillHostJniGuard(buf, utf8_size + 1);
   nestvm::mem::RegisterHostAccessibleRange(
       reinterpret_cast<uintptr_t>(buf), utf8_size + 1);
   char* end = EncodeMutf8(s->chars(), len, buf);
@@ -2460,7 +2563,15 @@ const char* JniGetStringUTFChars(JNIEnv* env, jstring str, jboolean* isCopy) {
   return buf;
 }
 
-void JniReleaseStringUTFChars(JNIEnv*, jstring, const char* chars) {
+void JniReleaseStringUTFChars(JNIEnv* env, jstring str, const char* chars) {
+  if (chars == nullptr) return;
+  VString* s = DecodeString(Ext(env), str);
+  size_t used = 1;
+  if (s != nullptr && s->length >= 0 && s->length <= 10000000) {
+    used = Mutf8EncodedLength(s->chars(), static_cast<size_t>(s->length)) + 1;
+  }
+  CheckHostJniGuard(chars, used, "string-utf8",
+                    s != nullptr ? static_cast<size_t>(s->length) : 0, 1);
   nestvm::mem::UnregisterHostAccessibleRange(
       reinterpret_cast<uintptr_t>(chars));
   std::free(const_cast<char*>(chars));

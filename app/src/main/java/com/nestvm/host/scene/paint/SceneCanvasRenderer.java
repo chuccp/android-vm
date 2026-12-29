@@ -59,6 +59,8 @@ public final class SceneCanvasRenderer {
     private final SceneStore store;
     private final SceneGeometry geometry;
     private final SceneDiagnostics diagnostics;
+    public static volatile boolean DEBUG_TRACE = false;
+    private long lastTraceCheckMs = 0;
     private final Paint paint =
             new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final LinkedHashMap<Long, Bitmap> bitmapCache =
@@ -146,6 +148,41 @@ public final class SceneCanvasRenderer {
         if (diagnostics != null) diagnostics.recordNodeError(node, message);
     }
 
+    private boolean debugTrace() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastTraceCheckMs >= 400) {
+            lastTraceCheckMs = now;
+            try {
+                DEBUG_TRACE = new java.io.File(context.getFilesDir(), "btrace").exists();
+            } catch (Throwable ignored) {
+                DEBUG_TRACE = false;
+            }
+        }
+        return DEBUG_TRACE;
+    }
+
+    static boolean traceable(SceneNode node) {
+        if (node == null) return false;
+        int w = node.bounds[2] - node.bounds[0];
+        int h = node.bounds[3] - node.bounds[1];
+        if (w <= 0 || h <= 0) return false;
+        return node.guestBackgroundResource != 0 || node.backgroundResourceId != 0
+                || node.drawResourceId != 0 || node.imageResourceId != 0
+                || node.guestImageResource != 0 || node.kind == SceneSemantics.NODE_IMAGE;
+    }
+
+    private void traceNode(String phase, SceneNode node, Object detail) {
+        android.util.Log.i("NestVmBgTrace", phase + " id=" + node.objectId
+                + " k=" + node.kind + " r=" + node.semanticRole + " p=" + node.renderPath
+                + " b=" + node.bounds[0] + "," + node.bounds[1] + ","
+                + node.bounds[2] + "," + node.bounds[3]
+                + " o=" + geometry.originX(node) + "," + geometry.originY(node)
+                + " gr=" + node.guestBackgroundResource + " br=" + node.backgroundResourceId
+                + " dr=" + node.drawResourceId + " ir=" + node.imageResourceId
+                + " gir=" + node.guestImageResource + " a=" + node.alpha
+                + " fl=" + node.flags + " d=" + detail);
+    }
+
     void setApkPath(String apkPath) {
         if (drawableLoader != null) drawableLoader.close();
         drawableLoader = apkPath == null
@@ -203,7 +240,9 @@ public final class SceneCanvasRenderer {
     }
 
     void draw(Canvas canvas, SceneNode node) {
+        boolean trace = debugTrace();
         float effectiveAlpha = geometry.effectiveAlpha(node);
+        if (trace && traceable(node)) traceNode("draw", node, "eff=" + effectiveAlpha);
         if (effectiveAlpha <= 0f) return;
         final int width = Math.max(0, node.bounds[2] - node.bounds[0]);
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
@@ -628,6 +667,11 @@ public final class SceneCanvasRenderer {
         if (background == null && backgroundAttempted) {
             markError(node, "canvas background resource failed");
         }
+        if (DEBUG_TRACE && traceable(node)) {
+            traceNode("bg", node, background == null ? "null" : background.getClass().getSimpleName()
+                    + " bounds=" + background.getBounds().toShortString()
+                    + " alpha=" + background.getAlpha());
+        }
         if (background != null) {
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
             applyGuestDrawableState(background, node);
@@ -655,6 +699,15 @@ public final class SceneCanvasRenderer {
         // path is drawn by its single host adapter, never by the painter.
         if (!node.isCanvasPath()) return;
         SceneResource draw = resource(node.drawResourceId);
+        if (DEBUG_TRACE && traceable(node)) {
+            Drawable existing = null;
+            if (draw != null) {
+                long ck = resourceCacheKey(node.drawResourceId, draw.generation);
+                existing = drawStreamCache.get(ck);
+            }
+            traceNode("content", node, "drawRes=" + (draw != null)
+                    + " cached=" + (existing == null ? "null" : existing.getClass().getSimpleName()));
+        }
         if (draw != null) {
             long cacheKey = resourceCacheKey(node.drawResourceId, draw.generation);
             Drawable drawable = drawStreamCache.get(cacheKey);
@@ -1051,7 +1104,10 @@ public final class SceneCanvasRenderer {
     Bitmap bitmapForResource(int resourceId) {
         if (resourceId == 0) return null;
         SceneResource res = resource(resourceId);
-        if (res == null) return null;
+        if (res == null) {
+            if (DEBUG_TRACE) android.util.Log.i("NestVmBgTrace", "bm-miss rid=" + resourceId + " res=null");
+            return null;
+        }
         long key = res.contentHash != 0
                 ? res.contentHash
                 : resourceCacheKey(res.resourceId, res.generation);
@@ -1116,6 +1172,10 @@ public final class SceneCanvasRenderer {
         }
         if (bitmap == null && imageAttempted) {
             markError(node, "canvas image decode failed");
+        }
+        if (bitmap == null && DEBUG_TRACE) {
+            android.util.Log.i("NestVmBgTrace", "img-miss node=" + node.objectId
+                    + " ir=" + node.imageResourceId + " res=" + (resource(node.imageResourceId) != null));
         }
         return bitmap;
     }

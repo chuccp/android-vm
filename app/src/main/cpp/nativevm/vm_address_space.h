@@ -77,6 +77,10 @@ class GuestAddressSpace {
   bool Unmap(uintptr_t begin, size_t size, std::string* error);
   bool Protect(uintptr_t begin, size_t size, int protection,
                std::string* error);
+  // 把已经可读、非可写、非可执行的一页原子快照为私有 RX 页：整个过程持有地址空间
+  // 独占锁，避免其它 JIT/翻译线程在 mmap MAP_FIXED 替换页面的瞬间从旧页取指。
+  // 仅用于 native 模块纯可执行代码页的按需直执行提升。
+  bool SnapshotExecutablePage(uintptr_t begin, size_t size, std::string* error);
   bool InvalidateCode(uintptr_t begin, uintptr_t end, std::string* error);
   // 会话挂起时使该地址空间全部 JIT 块代次失效（不改变任何 guest 内存内容）。
   void InvalidateAllCode();
@@ -87,8 +91,10 @@ class GuestAddressSpace {
   bool IsWritable(uintptr_t address, size_t size = 1) const;
   size_t WritableBytesFrom(uintptr_t address) const;
   bool HasExecutableRange() const;
+  bool IsExecutable(uintptr_t address) const;
   uint64_t CodeEpoch() const;
   uint64_t CodeEpochFor(uintptr_t address) const;
+  uint64_t CodeTouchSeq() const;
   uint64_t MemoryEpoch() const;
   void NoteMemoryWrite();
   void AcquireExclusiveMonitor();
@@ -147,6 +153,7 @@ class GuestAddressSpace {
 
   mutable std::shared_mutex mutex_;
   std::atomic<uint64_t> code_epoch_{0};
+  std::atomic<uint64_t> code_touch_seq_{0};
   std::atomic<uint64_t> memory_epoch_{0};
   std::atomic<uint32_t> exclusive_monitors_{0};
   std::atomic<uint64_t> range_generation_{0};

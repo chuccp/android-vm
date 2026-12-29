@@ -10,7 +10,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.nestvm.host"
+        applicationId = if (nestvmFlag("nestvmTestSuffix")) "com.bench.vmhost" else "com.nestvm.host"
         minSdk = 31
         targetSdk = 35
         versionCode = 1

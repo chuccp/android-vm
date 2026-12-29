@@ -68,6 +68,16 @@ public final class SurfaceController {
         return entries.containsKey(objectId);
     }
 
+    /**
+     * 该插件节点是否由宿主视图直接消费触摸（WebView/VideoView 或外部激活的
+     * Surface 呈现）。guest 自绘的 Surface 外壳（TextureView 仅作占位）不能
+     * 吃掉触摸，否则地图/相机等 SurfaceView 手势永远收不到。
+     */
+    public boolean hostConsumesTouch(SceneNode node) {
+        if (node == null || !entries.containsKey(node.objectId)) return false;
+        return SurfaceHostView.usesPlatformContent(node);
+    }
+
     public void sync() {
         Set<Integer> wanted = new HashSet<>();
         java.util.List<SceneNode> pluginNodes = store.index().nodesWithRenderPath(

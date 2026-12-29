@@ -20,6 +20,7 @@ SMC_LIBRARY="$OUT/libhardened_smc.so"
 SIGNAL_LIBRARY="$OUT/libhardened_signal.so"
 CYCLE_A="$OUT/libcycle_a.so"
 CYCLE_B="$OUT/libcycle_b.so"
+DIRECT_LIBRARY="$OUT/libdirect_native_fixture.so"
 CYCLE_STUBS="$OUT/cycle-stubs"
 
 NDK_CLANG="$(find "$ANDROID_SDK_ROOT/ndk" \
@@ -49,6 +50,13 @@ mkdir -p "$CYCLE_STUBS"
 "$NDK_CLANG" --target=aarch64-linux-android26 -fPIC -shared -nostdlib++ \
   -Wl,-soname,libcycle_b.so -L"$CYCLE_STUBS" -Wl,--no-as-needed -lcycle_a \
   "$CPP/tests/nativevm/fixtures/cycle_b.cpp" -o "$CYCLE_B"
+
+# 原生直执行试点 fixture：纯 C，无 libc/外部符号/TLS/栈保护。
+"$NDK_CLANG" -x c --target=aarch64-linux-android26 -O2 -fPIC -shared -nostdlib \
+  -ffreestanding -fno-stack-protector \
+  -Wl,-soname,libdirect_native_fixture.so \
+  "$CPP/tests/nativevm/fixtures/direct_native_fixture.c" -o "$DIRECT_LIBRARY"
+test -s "$DIRECT_LIBRARY"
 
 if [ ! -f "$TARGET_APK" ]; then
   echo "==== build target-app ===="
@@ -444,6 +452,29 @@ echo "==== compile nativevm payload smoke ===="
   "$CPP/tests/nativevm/advanced_load_smoke.cc" \
   -lm \
   -o "$OUT/advanced_load_smoke"
+
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/vm_address_space.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/vm_string.cc" \
+  "$CPP/tests/nativevm/direct_exec_smoke.cc" \
+  -lm \
+  -o "$OUT/direct_exec_smoke"
+
+"$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
+  -Wall -Wextra -Wno-unused-parameter \
+  -pthread \
+  -I "$CPP" \
+  "$CPP/nativevm/native_runtime.cc" \
+  "$CPP/nativevm/module_loader.cc" \
+  "$CPP/nativevm/elf_image.cc" \
+  "$CPP/nativevm/vm_address_space.cc" \
+  "$CPP/tests/nativevm/direct_native_runtime_smoke.cc" \
+  -lm \
+  -o "$OUT/direct_native_runtime_smoke"
 
 "$NESTVM_CXX" -std=c++20 -fno-exceptions -fno-rtti -g -O1 \
   -Wall -Wextra -Wno-unused-parameter \
@@ -993,6 +1024,7 @@ if nm -u "$OUT/a64_payload_smoke" "$OUT/a64_decode_smoke" \
     "$OUT/a64_extended_smoke" "$OUT/fixture_load_smoke" \
     "$OUT/vm_thread_smoke" "$OUT/runtime_pthread_smoke" \
     "$OUT/advanced_load_smoke" \
+    "$OUT/direct_native_runtime_smoke" \
     "$OUT/android_packed_load_smoke" \
     "$OUT/tls_load_smoke" \
     "$OUT/smc_load_smoke" \
@@ -1032,6 +1064,10 @@ echo "==== guest pthread synchronization ===="
 echo "==== Guest RELR/IFUNC/dynamic symbols ===="
 "$OUT/advanced_load_smoke" "$IFUNC_PROVIDER" "$ADVANCED" "$ANDROID_PACKED" \
   "$CYCLE_A" "$CYCLE_B"
+echo "==== direct native hot-library pilot ===="
+"$OUT/direct_exec_smoke" "$DIRECT_LIBRARY"
+"$OUT/direct_exec_smoke" "$DIRECT_LIBRARY" "$DIRECT_LIBRARY"
+"$OUT/direct_native_runtime_smoke" "$DIRECT_LIBRARY"
 echo "==== Guest native namespace search ===="
 "$OUT/vm_native_search_smoke"
 

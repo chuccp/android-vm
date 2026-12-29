@@ -13,6 +13,7 @@
 // VM 会话（AppProcessManager 只有单个 active_id_），各 Carrier 线程读到同一份
 // 会话态。读点经 g_ctx_state_mutex 取快照（声明见 framework/intrinsics/framework_api/misc.h）。
 #include "core/builtins_api/common.h"
+#include "core/process_context.h"
 #include "core/font_worker.h"
 #include "framework/intrinsics/framework_builtins.h"
 #include "framework/intrinsics/framework_api/os.h"
@@ -537,9 +538,20 @@ Value VmHostFontsCreateFromFile(VMState& state, VObject* self, const Value* args
   Value r{};
   if (n < 2 || args[0].ref == nullptr) return r;
   std::string path = static_cast<VString*>(args[0].ref)->ToModifiedUtf8();
+  // Guest 字体路径（/data/user/0/<pkg>/...、/storage/emulated/0/Android/data/<pkg>/...
+  // 或 app 虚拟数据根）需投影到宿主真实路径，否则宿主 Typeface.createFromFile
+  // 找不到文件，图标字体/地图自定义字体全部退化为空。
+  const std::string host_path = VmPathToHost(path);
   int64_t handle = 0;
-  RequestHostFont(kFontOpCreateFile, args[1].i, 0.0f, 0, path, std::u16string(), &handle,
+  RequestHostFont(kFontOpCreateFile, args[1].i, 0.0f, 0, host_path, std::u16string(), &handle,
                   nullptr, nullptr, nullptr);
+  static std::atomic<int> file_log_n{0};
+  if (file_log_n.fetch_add(1) < 40) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFont",
+                        "createFromFile guest='%s' host='%s' style=%lld handle=%lld",
+                        path.c_str(), host_path.c_str(), (long long)args[1].i,
+                        (long long)handle);
+  }
   r.l = handle;
   return r;
 }
@@ -570,7 +582,17 @@ Value VmHostFontsMaterializeAssetFont(VMState& state, VObject* self, const Value
   std::snprintf(name, sizeof(name), "asset_%016llx_%zu.font",
                 static_cast<unsigned long long>(h), bytes.size());
   std::string path;
-  if (!WriteFontFile(name, bytes, &path) || path.empty()) return r;
+  if (!WriteFontFile(name, bytes, &path) || path.empty()) {
+    __android_log_print(ANDROID_LOG_WARN, "NestVmFont",
+                        "materialize asset='%s' FAILED bytes=%zu", asset.c_str(), bytes.size());
+    return r;
+  }
+  static std::atomic<int> asset_log_n{0};
+  if (asset_log_n.fetch_add(1) < 40) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFont",
+                        "materialize asset='%s' -> '%s' bytes=%zu",
+                        asset.c_str(), path.c_str(), bytes.size());
+  }
   r.ref = reinterpret_cast<ObjHeader*>(
       state.linker->AllocString(std::u16string(path.begin(), path.end())));
   return r;

@@ -242,6 +242,11 @@ public final class InputRouter {
     public boolean onInterceptTouchEvent(MotionEvent event) {
         if (event == null) return true;
         int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            android.util.Log.i("NestVmInputRoute", "intercept-down xy=" + event.getX() + "," + event.getY()
+                    + " frame=" + (store.frame() != null) + " overlay=" + (overlay.activeOverlayLayer() != null)
+                    + " activePlugin=" + activePlugin);
+        }
         if (activePlugin != null) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 activePlugin = null;
@@ -250,7 +255,15 @@ public final class InputRouter {
         }
         if (action == MotionEvent.ACTION_DOWN) {
             SceneNode hit = hitTester.hitTest(event.getX(), event.getY());
-            if (hit != null && hit.isPluginPath()) {
+            if (hit != null) {
+                android.util.Log.i("NestVmInputRoute", "intercept-hit id=" + hit.objectId + " cls=" + hit.className
+                        + " rp=" + hit.renderPath + " plugin=" + hit.isPluginPath()
+                        + " hct=" + surfaces.hostConsumesTouch(hit) + " role=" + hit.semanticRole);
+            } else {
+                android.util.Log.i("NestVmInputRoute", "intercept-hit null");
+            }
+            if (hit != null && hit.isPluginPath()
+                    && surfaces.hostConsumesTouch(hit)) {
                 View plugin = surfaces.viewFor(hit.objectId);
                 if (plugin != null) {
                     activePlugin = plugin;
@@ -258,7 +271,10 @@ public final class InputRouter {
                 }
             }
         }
-        if (editor.isVisibleAt(event.getX(), event.getY())) return false;
+        if (editor.isVisibleAt(event.getX(), event.getY())) {
+            android.util.Log.i("NestVmInputRoute", "intercept-editor-visible");
+            return false;
+        }
         return true;
     }
 
@@ -375,6 +391,7 @@ public final class InputRouter {
     }
 
     public boolean onTouchEvent(MotionEvent event) {
+        if (event != null) android.util.Log.i("NestVmInputRoute", "onTouch action=" + event.getActionMasked() + " frame=" + (store.frame() != null));
         if (store.frame() == null || event == null) return false;
         int action = event.getActionMasked();
         boolean drawerPointerGesture = false;
@@ -642,6 +659,10 @@ public final class InputRouter {
                     }
                     pressHostView(hit);
                     gestureHitObjectId = hit.objectId;
+                    android.util.Log.i("NestVmInputRoute", "hit id=" + hit.objectId + " cls=" + hit.className
+                            + " rp=" + hit.renderPath + " click=" + hit.isClickable() + " flags=" + hit.flags
+                            + " role=" + hit.semanticRole + " bounds=" + java.util.Arrays.toString(hit.bounds)
+                            + " modal=" + modalGesture + " layer=" + hit.layerId);
                     if (IME_DBG) {
                         android.util.Log.i("NestVmImeDbg", "down xy=" + event.getX() + "," + event.getY()
                                 + " hit=" + hit.objectId + " cls=" + hit.className
@@ -828,6 +849,11 @@ public final class InputRouter {
             android.util.Log.i("NestVmImeDbg", "up action=" + action + " scroll="
                     + scrollGestureConsumed + " cancelled=" + rawTouchCancelled
                     + " suppressed=" + rawTouchSuppressed + " rawGuest=" + rawGuestGesture);
+        }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
+            android.util.Log.i("NestVmInputRoute", "end-down action=" + action + " consumed=" + scrollGestureConsumed
+                    + " cancelled=" + rawTouchCancelled + " suppressed=" + rawTouchSuppressed
+                    + " rawGuest=" + rawGuestGesture + " owner=" + activeOwner + " target=" + (scrollTarget != null));
         }
         if (!scrollGestureConsumed && !rawTouchCancelled
                 && !rawTouchSuppressed) {
@@ -1161,6 +1187,7 @@ public final class InputRouter {
             ys[i] = event.getY(i);
             ids[i] = event.getPointerId(i);
         }
+        android.util.Log.i("NestVmInputRoute", "dispatchRaw action=" + event.getAction() + " xy=" + xs[0] + "," + ys[0]);
         long start = System.nanoTime();
         NativeBridge.nativeDispatchTouch(event.getAction(), count,
                 event.getDownTime(), event.getEventTime(), xs, ys, ids,

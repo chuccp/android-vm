@@ -6,6 +6,7 @@
 //   -> launcher Activity -> attach -> onCreate -> onStart -> onResume -> onPostResume。
 // 失败即停：Guest 异常记录诊断后终止（S5：不可重试），后续阶段不再执行。
 #include "framework/lifecycle_driver.h"
+#include "runtime_lib/diag_log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -427,7 +428,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     auto now = std::chrono::steady_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - step_t).count();
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+    NESTVM_DEBUG_LOGI("NestVmProgress",
                         "launch step %s %lld ms", step, static_cast<long long>(ms));
 #endif
     step_t = now;
@@ -1314,7 +1315,7 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
       }
       activity_ = next_activity;
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+      NESTVM_DEBUG_LOGI("NestVmProgress",
                           "contentWait switch activity -> %s",
                           launch_cls.c_str());
 #endif
@@ -1329,7 +1330,7 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
     if (!reported) {
       reported = true;
 #if defined(__ANDROID__)
-      __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+      NESTVM_DEBUG_LOGI("NestVmProgress",
                           "activity content pending; pumping main looper");
 #endif
     }
@@ -1342,7 +1343,7 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
 #if defined(__ANDROID__)
       bool has_msg = false;
       const int64_t msg_delay = nestvm::runtime::NextLooperMessageDelayMs(state_, &has_msg);
-      __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+      NESTVM_DEBUG_LOGI("NestVmProgress",
                           "contentWait t=%lldms pumped_total=%zu last_pumped=%zu has_msg=%d delay=%lld err=%s",
                           static_cast<long long>(waited_ms), total_pumped, pumped,
                           has_msg ? 1 : 0, static_cast<long long>(msg_delay),
@@ -1410,7 +1411,7 @@ void LifecycleDriver::RunDeferredActivityRetire() {
                                   t1 - t0).count();
     const long long destroy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - t1).count();
-    __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+    NESTVM_DEBUG_LOGI("NestVmProgress",
                         "retire step %s stop=%lld ms destroy=%lld ms",
                         entry.destroy ? "stop.destroy" : "stop", stop_ms, destroy_ms);
 #endif

@@ -108,6 +108,11 @@ public final class PropertyValuesHolder {
         return mLastValue;
     }
 
+    /** ValueAnimator 使用：不依赖 target/Property，直接求当前插值。 */
+    Object valueAtFraction(float fraction) {
+        return valueAt(fraction);
+    }
+
     private Object valueAt(float fraction) {
         if (mMode == MODE_INT) {
             if (mIntValues == null || mIntValues.length == 0) return Integer.valueOf(0);

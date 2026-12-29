@@ -596,7 +596,7 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
     }
     if (result_events == 0) continue;
     GuestEpollEvent output{
-        result_events | (candidates[index].events & 0x80000000u),
+        result_events | (candidates[index].events & 0x80000000u), 0,
         candidates[index].data};
     address_space_.Write(
         events + static_cast<uint64_t>(written) * sizeof(GuestEpollEvent),

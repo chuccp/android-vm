@@ -49,6 +49,103 @@
 #include "nativevm/native_types.h"
 
 
+#if defined(__aarch64__) && defined(__ELF__)
+// 所有不带 guest x18 别名的 JIT 块共享同一段退出代码（epilogue）。块尾只
+// 保留 2 条跳转指令，完整保存 guest 状态、按帧槽 248 处理 FP/向量状态并
+// 恢复宿主现场的逻辑集中在这里。这样既保留链式执行“命中时不写 context”
+// 的语义（退出时仍完整写回全部 29 个 GPR + 链上累积的 FP 状态），又能从
+// 每个 JIT 块削掉约 20 条指令（64MB 预算下相当于省数 MB JIT 代码）。
+//
+// 帧布局（x18 指向宿主 256B 帧）：
+//   0..103   host x18-x30 / context 指针
+//   112/120  guest x29/x30 溢出槽
+//   128..191 host q8-q15 低 64 位（AAPCS64 callee-saved，StpD 紧凑存储）
+//   192/196  host FPCR/FPSR
+//   200      target guest pc
+//   208/216/224/232/240/248 由链式执行代码维护
+// A64ThreadContext 偏移与本文件 Prologue 使用的 kThread*Offset 一致。
+extern "C" void NestVmJitSharedEpilogue();
+asm(
+    ".text\n"
+    ".p2align 2\n"
+    ".global NestVmJitSharedEpilogue\n"
+    ".type NestVmJitSharedEpilogue,%function\n"
+    "NestVmJitSharedEpilogue:\n"
+    // x30 的 guest 值已经溢写在帧槽 120，这里可安全用作 context 指针。
+    "ldr x30, [x18, #104]\n"
+    "mov x29, sp\n"
+    "str x29, [x30, #248]\n"
+    "stp x0, x1, [x30, #0]\n"
+    "stp x2, x3, [x30, #16]\n"
+    "stp x4, x5, [x30, #32]\n"
+    "stp x6, x7, [x30, #48]\n"
+    "stp x8, x9, [x30, #64]\n"
+    "stp x10, x11, [x30, #80]\n"
+    "stp x12, x13, [x30, #96]\n"
+    "stp x14, x15, [x30, #112]\n"
+    "stp x16, x17, [x30, #128]\n"
+    "stp x19, x20, [x30, #152]\n"
+    "stp x21, x22, [x30, #168]\n"
+    "stp x23, x24, [x30, #184]\n"
+    "stp x25, x26, [x30, #200]\n"
+    "stp x27, x28, [x30, #216]\n"
+    "ldr x29, [x18, #112]\n"
+    "str x29, [x30, #232]\n"
+    "ldr x29, [x18, #120]\n"
+    "str x29, [x30, #240]\n"
+    "mrs x29, nzcv\n"
+    "lsr w29, w29, #28\n"
+    "str w29, [x30, #264]\n"
+    "ldr x29, [x18, #200]\n"
+    "str x29, [x30, #256]\n"
+    "ldr x29, [x18, #248]\n"
+    "cbz x29, .Lnestvm_ep_skip_fp\n"
+    "stp q0, q1, [x30, #304]\n"
+    "stp q2, q3, [x30, #336]\n"
+    "stp q4, q5, [x30, #368]\n"
+    "stp q6, q7, [x30, #400]\n"
+    "stp q8, q9, [x30, #432]\n"
+    "stp q10, q11, [x30, #464]\n"
+    "stp q12, q13, [x30, #496]\n"
+    "stp q14, q15, [x30, #528]\n"
+    "stp q16, q17, [x30, #560]\n"
+    "stp q18, q19, [x30, #592]\n"
+    "stp q20, q21, [x30, #624]\n"
+    "stp q22, q23, [x30, #656]\n"
+    "stp q24, q25, [x30, #688]\n"
+    "stp q26, q27, [x30, #720]\n"
+    "stp q28, q29, [x30, #752]\n"
+    "stp q30, q31, [x30, #784]\n"
+    "mrs x29, fpcr\n"
+    "str w29, [x30, #268]\n"
+    "mrs x29, fpsr\n"
+    "str w29, [x30, #272]\n"
+    "ldr w29, [x18, #192]\n"
+    "msr fpcr, x29\n"
+    "ldr w29, [x18, #196]\n"
+    "msr fpsr, x29\n"
+    "mov sp, x18\n"
+    "ldp d8, d9, [sp, #128]\n"
+    "ldp d10, d11, [sp, #144]\n"
+    "ldp d12, d13, [sp, #160]\n"
+    "ldp d14, d15, [sp, #176]\n"
+    "b .Lnestvm_ep_restore_gprs\n"
+    ".Lnestvm_ep_skip_fp:\n"
+    "mov sp, x18\n"
+    ".Lnestvm_ep_restore_gprs:\n"
+    "ldp x28, x29, [sp, #80]\n"
+    "ldp x26, x27, [sp, #64]\n"
+    "ldp x24, x25, [sp, #48]\n"
+    "ldp x22, x23, [sp, #32]\n"
+    "ldp x20, x21, [sp, #16]\n"
+    "ldp x18, x19, [sp, #0]\n"
+    "ldr x30, [sp, #96]\n"
+    "add sp, sp, #256\n"
+    "ret\n"
+    ".size NestVmJitSharedEpilogue, .-NestVmJitSharedEpilogue\n");
+#endif
+
+
 namespace nestvm::nativevm {
 using namespace a64_internal;
 
@@ -67,12 +164,24 @@ bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size,
                                             size_t max_evictions,
                                             bool require_cold) {
   // 近似 LRU：从队首采样，淘汰 last_use_tick 最小者，其余重新排到队尾。
-  // 原实现是纯 FIFO（按编译时间），热点老块先被淘汰、随后立刻重编译
-  // （run138：重编译 59%、budget_refusals 1600 万、淘汰 10 万次）。预算回收
-  // （require_cold）时把样本从 8 放宽到 128：队首 8 项常是线程常驻热循环块，
-  // 只看 8 个会在它们身上卡死后一直拒绝新块（run224 实测头 8 项全热后淘汰
-  // 停摆、30s 内 210 万次拒绝），多扫一些才能翻到早期已冷的初始化路径块。
+  // 不再因为共享块还被其他线程租约引用就跳过：先摘掉本线程租约，所有线程
+  // 都摘除后全局 LRU 即可回收该块；否则 200+ 线程时任何共享块都 ref_count>1，
+  // 块名额打满后整个进程永久退回解释器（曾导致地图初始化卡死）。
+  (void)aligned_size;
+  uint32_t cold_gap = 65536;
+#if defined(__ANDROID__)
+  {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.nestvm.jitcoldgap", value) > 0) {
+      const long parsed = std::strtol(value, nullptr, 10);
+      if (parsed > 0 && parsed <= (1L << 30)) {
+        cold_gap = static_cast<uint32_t>(parsed);
+      }
+    }
+  }
+#endif
   size_t evicted_count = 0;
+  std::vector<NativeBlock*> release_batch;
   while (!native_block_order_.empty()) {
     if (evicted_count >= max_evictions) break;
     uint64_t victim_pc = 0;
@@ -92,54 +201,17 @@ bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size,
       if (it == native_blocks_.end() || it->second.compile_id != id) {
         continue;
       }
-      const uint32_t tick = it->second.last_use_tick;
-      // 其他线程仍持有该共享块的租约时，释放本线程租约不会归还全局名额；
-      // 若把它计作一次成功淘汰，后续重编译会反复摘除/重挂同一共享块，
-      // 多 App 切换时表现为 evictions/budget_refusals 持续飙升而块驻留不降。
-      // 这类块留给最后一个持有者释放（或其挂起时统一 Purge），这里只挑
-      // 本线程独占（ref_count==1）的块作为 victim。
-      if (it->second.block != nullptr &&
-          it->second.block->ref_count.load(std::memory_order_relaxed) > 1) {
+      if (it->second.mandatory) {
         native_block_order_.push_back({pc, id});
         continue;
       }
+      const uint32_t tick = it->second.last_use_tick;
       if (require_cold) {
-        // 预算回收只淘汰本线程确实已冷的块：刚执行过的块（tick 差距小于一个
-        // 活跃工作集窗口）保留，宁可直接拒绝新块留在解释器，也不要把热块
-        // 挤掉后立刻重编译（此前会在 200+ 线程间形成重编译风暴）。
-        // tick 按「块执行次数」在单线程内递增；8192 对高频循环线程只相当于
-        // 几毫秒，会把仍在周期执行的工作集误判为冷块。取 ~1M 次块执行作为
-        // 冷窗口（线程真正切换阶段/空闲后才回收），配合拒绝编译避免抖动。
-        if (it->second.mandatory) {
-          native_block_order_.push_back({pc, id});
-          continue;
-        }
-        // tick==0 表示编译后从未再次执行（典型的一次性初始化路径），按最冷
-        // 处理；此前跳过 tick==0，配合 1M 的冷窗口导致新线程/短命线程在全局
-        // 块上限后永远回收不出名额，所有新代码退回解释器（doCommandNative
-        // 单次 6 秒）。冷窗口改为可调（debug.nestvm.jitcoldgap，默认 4096 次
-        // 块执行），按块执行次数衡量最近活跃工作集，避免把 1M 次当阈值。
-        const uint32_t cold_gap = [] {
-          uint32_t gap = 65536;
-#if defined(__ANDROID__)
-          char value[PROP_VALUE_MAX] = {};
-          if (__system_property_get("debug.nestvm.jitcoldgap", value) > 0) {
-            const long parsed = std::strtol(value, nullptr, 10);
-            if (parsed > 0 && parsed <= (1L << 30)) {
-              gap = static_cast<uint32_t>(parsed);
-            }
-          }
-#endif
-          return gap;
-        }();
         const uint32_t tick_gap =
             tick == 0 ? 0xFFFFFFFFu
                       : (jit_use_tick_ >= tick ? jit_use_tick_ - tick : jit_use_tick_);
         if (tick_gap < cold_gap) {
           native_block_order_.push_back({pc, id});
-          // 冷窗口内没有冷块时退化为采样 LRU（见循环后的兜底）：只要不是
-          // mandatory 块，仍可淘汰本线程最久未执行的块，避免线程在全局上限
-          // 处完全退回解释器（此前高德 doCommandNative 单次 6 秒）。
           if (!have_hot || tick < hot_tick) {
             hot_pc = pc;
             hot_id = id;
@@ -147,14 +219,6 @@ bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size,
             have_hot = true;
           }
           continue;
-        }
-        // 冷块优先按实际 tick 排序：tick==0 最冷（victim_tick=0）。
-        if (tick == 0) {
-          victim_pc = pc;
-          victim_id = id;
-          victim_tick = 0;
-          have_victim = true;
-          break;
         }
       }
       if (!have_victim || tick < victim_tick) {
@@ -167,31 +231,34 @@ bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size,
         native_block_order_.push_back({pc, id});
       }
     }
-    if (!have_victim) {
-      // 全局/预算上限时绝不退化为淘汰热块：热块被挤出后立刻重编译，多 App
-      // 并发下会形成持续 thrash（实测 compiles 42 万、recompiles 70%）。
-      // 没有冷块就拒绝新编译，让新热点暂留在解释器，等本线程/其他后台会话
-      // 挂起释放租约后再恢复 JIT。
-      (void)have_hot;
-      break;
+    if (!have_victim && have_hot) {
+      // 最近工作集内没有冷块时退化为采样 LRU：允许摘除非 mandatory 的最久
+      // 未用块，避免在全局上限处完全停止编译。该块仍在队列里留有旧条目，
+      // 之后按 compile_id 不匹配跳过即可。
+      victim_pc = hot_pc;
+      victim_id = hot_id;
+      have_victim = true;
     }
+    if (!have_victim) break;
     auto evicted = native_blocks_.find(victim_pc);
     if (evicted == native_blocks_.end() ||
         evicted->second.compile_id != victim_id) {
       continue;
     }
     NativeBlock* evicted_block = evicted->second.block;
-    const uint64_t key = evicted_block->meta.chain_key;
-    const size_t index = ChainCacheIndex(key);
-    if (chain_cache_ != nullptr) {
-      ChainCacheEntry& entry = chain_cache_[index];
-      if (entry.meta == &evicted_block->meta) {
-        entry.key = 0;
-        entry.meta = nullptr;
-        entry.entry = 0;
+    if (evicted_block != nullptr) {
+      const uint64_t key = evicted_block->meta.chain_key;
+      const size_t index = ChainCacheIndex(key);
+      if (chain_cache_ != nullptr) {
+        ChainCacheEntry& entry = chain_cache_[index];
+        if (entry.meta == &evicted_block->meta) {
+          entry.key = 0;
+          entry.meta = nullptr;
+          entry.entry = 0;
+        }
       }
+      release_batch.push_back(evicted_block);
     }
-    ReleaseSharedNativeBlock(evicted_block);
     native_blocks_.erase(evicted);
     g_jit_block_evictions.fetch_add(1, std::memory_order_relaxed);
     if (t_jit_evict_reason == 0) g_jit_shape.evict_budget.fetch_add(1, std::memory_order_relaxed);
@@ -200,8 +267,73 @@ bool A64Cpu::EvictOldestNativeBlockForSpace(size_t aligned_size,
     ++evicted_count;
     ++native_block_table_epoch_;
   }
-  (void)aligned_size;
+  if (!release_batch.empty()) ReleaseSharedNativeBlocks(release_batch);
   return evicted_count != 0;
+}
+
+// 每线程租约表必须有界：共享块表把块留在全局 LRU 供复用即可，线程长期持有
+// 数万块租约会让所有块 ref_count>1，全局块上限处无法回收任何块，最终永久
+// 退回解释器（doCommandNative 单次数秒、地图线程饿死）。超上限时按旧到新释放
+// 一批本线程租约，块仍留在共享缓存里，其他线程/本线程再次命中只会重新加租约。
+void A64Cpu::TouchChainResidentSharedBlocks() {
+  if (chain_cache_ == nullptr || native_blocks_.empty()) return;
+  auto& hot_metas = jit_hot_meta_scratch_;
+  auto& blocks = jit_hot_block_scratch_;
+  hot_metas.clear();
+  blocks.clear();
+  if (hot_metas.capacity() < kChainCacheSize) hot_metas.reserve(kChainCacheSize);
+  for (size_t i = 0; i < kChainCacheSize; ++i) {
+    if (chain_cache_[i].meta != nullptr) hot_metas.push_back(chain_cache_[i].meta);
+  }
+  if (hot_metas.empty()) return;
+  std::sort(hot_metas.begin(), hot_metas.end());
+  hot_metas.erase(std::unique(hot_metas.begin(), hot_metas.end()),
+                  hot_metas.end());
+  if (blocks.capacity() < hot_metas.size()) blocks.reserve(hot_metas.size());
+  for (const auto& kv : native_blocks_) {
+    NativeBlock* block = kv.second.block;
+    if (block != nullptr &&
+        std::binary_search(hot_metas.begin(), hot_metas.end(), &block->meta)) {
+      blocks.push_back(block);
+    }
+  }
+  TouchSharedNativeBlocks(blocks);
+}
+
+void A64Cpu::TrimLocalNativeBlockTable() {
+  if (native_blocks_.size() <= kA64JitNativeBlockLimit) return;
+  // 仍在链缓存里的块是当前最热的工作集：刷新其本地租约时间戳，让本线程
+  // 优先摘除不在链缓存里的冷租约，避免把正在链式执行的块摘掉后反复重编译。
+  if (chain_cache_ != nullptr) {
+    auto& hot_metas = jit_hot_meta_scratch_;
+    hot_metas.clear();
+    if (hot_metas.capacity() < kChainCacheSize) hot_metas.reserve(kChainCacheSize);
+    for (size_t i = 0; i < kChainCacheSize; ++i) {
+      if (chain_cache_[i].meta != nullptr) {
+        hot_metas.push_back(chain_cache_[i].meta);
+      }
+    }
+    if (!hot_metas.empty()) {
+      std::sort(hot_metas.begin(), hot_metas.end());
+      for (auto& kv : native_blocks_) {
+        NativeBlock* block = kv.second.block;
+        if (block != nullptr &&
+            std::binary_search(hot_metas.begin(), hot_metas.end(), &block->meta)) {
+          kv.second.last_use_tick = ++jit_use_tick_;
+        }
+      }
+    }
+  }
+  const size_t target = kA64JitNativeBlockLimit * 3 / 4;
+  size_t excess = native_blocks_.size() - target;
+  t_jit_evict_reason = 2;
+  while (excess > 0 && native_blocks_.size() > target) {
+    const size_t before = native_blocks_.size();
+    EvictOldestNativeBlockForSpace(1, excess, /*require_cold=*/false);
+    if (native_blocks_.size() >= before) break;
+    excess = native_blocks_.size() > target ? native_blocks_.size() - target : 0;
+  }
+  t_jit_evict_reason = 0;
 }
 
 bool A64Cpu::AllocateNativeCode(size_t code_size, uint8_t** code,
@@ -214,14 +346,25 @@ bool A64Cpu::AllocateNativeCode(size_t code_size, uint8_t** code,
                               mapped_size, dual_mapped, error)) {
       return true;
     }
-    // 预算满：只尝试回收本线程确实已冷的租约（共享块可能仍被其他线程持有，
-    // 只有引用计数归零才会真正释放代码内存与全局名额）。回收不到就拒绝。
-    if (!mandatory && JitBudgetEvictEnabled() &&
-        error != nullptr &&
+    // 预算满：先从全局共享缓存 LRU 淘汰纯缓存块释放代码区间；不足时再
+    // 回收本线程冷租约后再淘汰。仍不足则拒绝，避免把热块挤出造成抖动。
+    if (!mandatory && error != nullptr &&
         error->find("budget exhausted") != std::string::npos) {
-      if (EvictOldestNativeBlockForSpace(1, 1, /*require_cold=*/true)) {
-        continue;
+      const uintptr_t space_key = reinterpret_cast<uintptr_t>(&address_space_);
+      const int64_t live =
+          A64JitCodeLiveBytesStorage().load(std::memory_order_relaxed);
+      int64_t need64 = live + static_cast<int64_t>(code_size) + 64 -
+                       A64JitCodeBudget();
+      if (need64 < 256) need64 = 256;
+      const size_t need = static_cast<size_t>(need64);
+      bool reclaimed = EvictSharedJitCache(space_key, 0, need) != 0;
+      if (!reclaimed) reclaimed = EvictSharedJitCache(0, 0, need) != 0;
+      if (!reclaimed && JitBudgetEvictEnabled() &&
+          EvictOldestNativeBlockForSpace(1, 1, /*require_cold=*/true)) {
+        reclaimed = EvictSharedJitCache(space_key, 0, need) != 0 ||
+                    EvictSharedJitCache(0, 0, need) != 0;
       }
+      if (reclaimed) continue;
     }
     break;
   }
@@ -242,7 +385,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
            (instruction & 0x7E000000u) == 0x34000000u ||
            (instruction & 0x7E000000u) == 0x36000000u;
   };
-  const uint64_t shared_epoch = address_space_.CodeEpoch();
+  const uint64_t shared_epoch = address_space_.CodeEpochFor(guest_pc);
   const uintptr_t space_key = reinterpret_cast<uintptr_t>(&address_space_);
   // 编译期初始 tick 用当前执行计数而非 0：0 语义是"编译后从未执行"的最冷块，
   // 新编译块尚未跑第一遍前会在下一轮上限回收中被当成最冷 victim 立即淘汰，
@@ -274,6 +417,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     }
     ++native_block_table_epoch_;
     native_block_order_.push_back({guest_pc, compile_id});
+    TrimLocalNativeBlockTable();
     g_jit_shape.shared_hits.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
@@ -284,19 +428,25 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       A64JitBlockCountStorage().load(std::memory_order_relaxed) >=
           A64JitGlobalBlockLimit()) {
     t_jit_evict_reason = 0;
-    bool reclaimed = false;
-    if (JitBudgetEvictEnabled() &&
-        EvictOldestNativeBlockForSpace(1, 4, /*require_cold=*/true) &&
-        A64JitBlockCountStorage().load(std::memory_order_relaxed) <
-            A64JitGlobalBlockLimit()) {
-      reclaimed = true;
-      ++native_block_table_epoch_;
+    // 全局共享表现在持有强缓存引用：先在 LRU 尾部淘汰无租约块腾出块名额；
+    // 若全是活跃租约，再尝试回收本线程冷租约后重新淘汰。
+    // 批式回收：满额时一次腾出 64 个块名额，避免每编译一块都进全局表
+    // 淘汰/加锁，显著降低多线程 JIT 共享锁 convoy 与重编译抖动。
+    constexpr size_t kBlockEvictBatch = 64;
+    bool reclaimed = EvictSharedJitCache(space_key, kBlockEvictBatch, 0) != 0;
+    if (!reclaimed)
+      reclaimed = EvictSharedJitCache(0, kBlockEvictBatch, 0) != 0;
+    if (!reclaimed && JitBudgetEvictEnabled() &&
+        EvictOldestNativeBlockForSpace(1, 4, /*require_cold=*/true)) {
+      reclaimed = EvictSharedJitCache(space_key, kBlockEvictBatch, 0) != 0 ||
+                  EvictSharedJitCache(0, kBlockEvictBatch, 0) != 0;
     }
     if (!reclaimed) {
       A64JitBudgetRefusalStorage().fetch_add(1, std::memory_order_relaxed);
       if (error != nullptr) *error = "nativevm: JIT block budget exhausted";
       return false;
     }
+    ++native_block_table_epoch_;
   }
   // 编译热点的临时缓冲按线程复用：收紧后的块预算会持续淘汰/重编，每次编译
   // 都新分配 guest_instructions/code 两个 vector 会在多线程下制造每秒数万个
@@ -308,6 +458,9 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   bool runtime_boundary = false;
   bool uses_fp_or_vector = false;
   for (size_t count = 0; count < max_instructions; ++count) {
+    // 块不跨 4KB 页边界：GuestRange 的 code_epoch 以 range 为单位，跨页块可能
+    // 横跨两个不同 range，只校验起始 range 会漏掉后继 range 的代码改写。
+    if (count != 0 && (pc & 0xFFFu) == 0) break;
     uint32_t instruction = 0;
     if (!address_space_.ReadU32(pc, &instruction)) break;
     if (!IsNativeCompilableInstruction(instruction)) {
@@ -406,12 +559,22 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   if (!mandatory) {
     const size_t est_bytes =
         4 * (90 + 10 * static_cast<size_t>(guest_instructions.size()));
-    if (A64JitCodeLiveBytesStorage().load(std::memory_order_relaxed) +
-            static_cast<int64_t>(est_bytes) >
-        A64JitCodeBudget()) {
+    const int64_t live =
+        A64JitCodeLiveBytesStorage().load(std::memory_order_relaxed);
+    if (live + static_cast<int64_t>(est_bytes) > A64JitCodeBudget()) {
       t_jit_evict_reason = 0;
-      if (!(JitBudgetEvictEnabled() &&
-            EvictOldestNativeBlockForSpace(1, 1, /*require_cold=*/true))) {
+      const int64_t need64 =
+          live + static_cast<int64_t>(est_bytes) - A64JitCodeBudget();
+      const size_t need =
+          static_cast<size_t>(need64 > 256 ? need64 : 256);
+      bool reclaimed = EvictSharedJitCache(space_key, 0, need) != 0;
+      if (!reclaimed) reclaimed = EvictSharedJitCache(0, 0, need) != 0;
+      if (!reclaimed && JitBudgetEvictEnabled() &&
+          EvictOldestNativeBlockForSpace(1, 1, /*require_cold=*/true)) {
+        reclaimed = EvictSharedJitCache(space_key, 0, need) != 0 ||
+                    EvictSharedJitCache(0, 0, need) != 0;
+      }
+      if (!reclaimed) {
         g_jit_code_budget_refusals.fetch_add(1, std::memory_order_relaxed);
         if (error != nullptr) *error = "nativevm: JIT code budget exhausted";
         return false;
@@ -448,10 +611,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(EncodeStrX(30, 31, 96));
   emit(EncodeStrX(0, 31, 104));
   if (uses_fp_or_vector) {
-    emit(EncodeStpQ(8, 9, 31, 128));
-    emit(EncodeStpQ(10, 11, 31, 144));
-    emit(EncodeStpQ(12, 13, 31, 160));
-    emit(EncodeStpQ(14, 15, 31, 176));
+    // AAPCS64 只要求保存 v8-v15 的低 64 位（callee-saved）；用 D 对紧凑
+    // 存入 128..191，与 192/196 的 FPCR/FPSR 不重叠。
+    emit(EncodeStpD(8, 9, 31, 128));
+    emit(EncodeStpD(10, 11, 31, 144));
+    emit(EncodeStpD(12, 13, 31, 160));
+    emit(EncodeStpD(14, 15, 31, 176));
     emit(EncodeMrsX(0xDA20, 2));
     emit(EncodeStrW(2, 31, 192));
     emit(EncodeMrsX(0xDA21, 2));
@@ -541,10 +706,10 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     const size_t fp_trap_abort_cbnz = code.size();
     emit(EncodeCbz(30, 0, true, true));  // cbnz w30 -> abort stub
     // 保存宿主 q8-q15 与 FPCR/FPSR 到当前帧（上一块可能是整数块，尚未保存）。
-    emit(EncodeStpQ(8, 9, 18, 128));
-    emit(EncodeStpQ(10, 11, 18, 144));
-    emit(EncodeStpQ(12, 13, 18, 160));
-    emit(EncodeStpQ(14, 15, 18, 176));
+    emit(EncodeStpD(8, 9, 18, 128));
+    emit(EncodeStpD(10, 11, 18, 144));
+    emit(EncodeStpD(12, 13, 18, 160));
+    emit(EncodeStpD(14, 15, 18, 176));
     emit(EncodeMrsX(0xDA20, 30));
     emit(EncodeStrW(30, 18, 192));
     emit(EncodeMrsX(0xDA21, 30));
@@ -685,12 +850,16 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           emit_mov_wide(rt, constant);
           continue;
         }
+        // MRS NZCV 必须读取宿主当前活动标志位，而不是 context 里只在块
+        // 边界同步的快照：同一块内 adds/adcs 之后紧跟 mrs NZCV/msr NZCV
+        // （OpenSSL bn_add_words 等）会依赖这一语义，读快照会丢掉块内
+        // 刚产生的进位并算错大整数高位。
+        if (system_id == 0xDA10) {
+          emit(0xD53B4200u | static_cast<uint32_t>(rt));  // mrs xN, nzcv
+          continue;
+        }
         emit(EncodeLdrX(rt, 18, 104));
         switch (system_id) {
-        case 0xDA10:
-          emit(EncodeLdrW(rt, rt, kThreadNzcvOffset));
-          emit(EncodeLslW(rt, rt, 28));
-          break;
         case 0xDA11:
           emit(EncodeLdrW(rt, rt, kThreadDaifOffset));
           break;
@@ -1034,6 +1203,38 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeEorX(30, 30, 29));
     const size_t key_cbnz_index = code.size();
     emit(EncodeCbz(30, 0, true, true));
+    // 直执行入口布隆检查：目标 PC 已是原生直执行入口（热点函数/改写导入）时
+    // 不复用旧 JIT 块链，直接回到 C++ 顶层分派走直执行。
+    std::vector<size_t> bloom_exit_branches;
+    emit(EncodeLdrX(29, 18, 104));  // context
+    emit(EncodeLdrX(29, 29, kThreadDirectBloomOffset));
+    const size_t bloom_null_branch_index = code.size();
+    emit(EncodeCbz(29, 0, true, false));  // cbz x29, skip bloom check
+    // hash1: idx1 = ((pc ^ (pc >> 13)) >> 2) & 0x3FFF
+    emit(EncodeLdrX(30, 18, 200));  // target guest pc
+    emit(0xCA000000u | (1u << 22) | (30u << 16) | (13u << 10) |
+         (30u << 5) | 30u);  // eor x30, x30, x30, lsr #13
+    emit(0xD3400000u | (2u << 16) | (15u << 10) | (30u << 5) |
+         30u);  // ubfx x30, x30, #2, #14
+    emit(0x38606800u | (30u << 16) | (29u << 5) | 30u);  // ldrb w30,[x29,x30]
+    bloom_exit_branches.push_back(code.size());
+    emit(EncodeCbz(30, 0, false, true));  // cbnz w30, epilogue
+    // hash2: idx2 = ((pc >> 7) ^ (pc >> 25)) & 0x3FFF
+    emit(EncodeLdrX(30, 18, 200));
+    emit(0xD3400000u | (7u << 16) | (63u << 10) | (30u << 5) |
+         30u);  // lsr x30, x30, #7
+    emit(0xCA000000u | (1u << 22) | (30u << 16) | (18u << 10) |
+         (30u << 5) | 30u);  // eor x30, x30, x30, lsr #18
+    emit(0xD3400000u | (0u << 16) | (13u << 10) | (30u << 5) |
+         30u);  // ubfx x30, x30, #0, #14
+    emit(0x38606800u | (30u << 16) | (29u << 5) | 30u);  // ldrb w30,[x29,x30]
+    bloom_exit_branches.push_back(code.size());
+    emit(EncodeCbz(30, 0, false, true));  // cbnz w30, epilogue
+    const size_t bloom_skip_index = code.size();
+    code[bloom_null_branch_index] = EncodeCbz(
+        29,
+        static_cast<int32_t>((bloom_skip_index - bloom_null_branch_index) * 4),
+        true, false);
     emit(EncodeLdrX(29, 18, 208));  // slot
     emit(EncodeStrX(29, 18, 240));  // 暂存 slot 指针（240 空闲）
     emit(EncodeLdrX(29, 29, 8));    // meta
@@ -1058,85 +1259,109 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
           30, static_cast<int32_t>((epilogue_index - fp_trap_guard_index) * 4),
           true, true);
     }
+    for (size_t bloom_index : bloom_exit_branches) {
+      code[bloom_index] = EncodeCbz(
+          30, static_cast<int32_t>((epilogue_index - bloom_index) * 4),
+          false, true);
+    }
   }
   const size_t guest_code_start =
       instruction_locations.empty()
           ? code.size() * sizeof(uint32_t)
           : instruction_locations.front().code_offset;
   const size_t guest_code_end = code.size() * sizeof(uint32_t);
-  emit(EncodeLdrX(30, 18, 104));  // context
-  emit(0x91000000u | (31u << 5) | 29u);  // mov x29, sp
-  emit(EncodeStrX(29, 30, kThreadSpOffset));
-  for (int reg = 0; reg <= 16; reg += 2) {
-    if (guest_x18_alias == reg) {
-      emit(EncodeStrX(reg + 1, 30, (reg + 1) * 8));
-      emit(EncodeStrX(reg, 30, 18 * 8));
-    } else if (guest_x18_alias == reg + 1) {
-      emit(EncodeStrX(reg, 30, reg * 8));
-      emit(EncodeStrX(reg + 1, 30, 18 * 8));
-    } else {
-      emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
-    }
-  }
-  for (int reg = 19; reg <= 28; ++reg) {
-    if (guest_x18_alias == reg) {
-      emit(EncodeStrX(reg, 30, 18 * 8));
-    } else {
-      emit(EncodeStrX(reg, 30, reg * 8));
-    }
-  }
-  emit(EncodeLdrX(29, 18, 112));
-  emit(EncodeStrX(29, 30, 29 * 8));
-  emit(EncodeLdrX(29, 18, 120));
-  emit(EncodeStrX(29, 30, 30 * 8));
-  emit(EncodeMrsX(0xDA10, 29));
-  emit(EncodeLsrW(29, 29, 28));
-  emit(EncodeStrW(29, 30, kThreadNzcvOffset));
-  emit(EncodeLdrX(29, 18, 200));
-  emit(EncodeStrX(29, 30, kThreadPcOffset));
+  // 没有 guest x18 别名的块使用全局共享 epilogue：块尾只留
+  // mov_wide + br 两条跳转（约 5 条指令），由共享 helper 完整写回 context
+  // 并按帧槽 248 处理 FP/向量现场；含 guest x18 别名的块保留内联 epilogue。
+#if defined(__aarch64__) && defined(__ELF__)
+  const bool use_shared_epilogue = (guest_x18_alias < 0);
+#else
+  const bool use_shared_epilogue = false;
+#endif
   size_t epilogue_finish_index = 0;
-  if (uses_fp_or_vector) {
-    // FP/向量块：无条件回写 guest q0-q31 与 FPCR/FPSR，并恢复宿主 q8-q15
-    // 与宿主 FPCR/FPSR。链式入口保证进入本块前宿主 FP 槽位已保存（flag 248
-    // 只用于链式入口决定是否装载 guest FP 状态）。
-    for (int reg = 0; reg < 32; ++reg) {
-      emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
-    }
-    emit(EncodeMrsX(0xDA20, 2));
-    emit(EncodeStrW(2, 30, kThreadFpcrOffset));
-    emit(EncodeMrsX(0xDA21, 2));
-    emit(EncodeStrW(2, 30, kThreadFpsrOffset));
-    emit(EncodeLdrW(2, 18, 192));
-    emit(EncodeMsrX(0xDA20, 2));
-    emit(EncodeLdrW(2, 18, 196));
-    emit(EncodeMsrX(0xDA21, 2));
-    emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
-    emit(EncodeLdpQ(14, 15, 31, 176));
-    emit(EncodeLdpQ(12, 13, 31, 160));
-    emit(EncodeLdpQ(10, 11, 31, 144));
-    emit(EncodeLdpQ(8, 9, 31, 128));
-    epilogue_finish_index = code.size();
-    emit(EncodeLdpX(28, 29, 31, 80));
-    emit(EncodeLdpX(26, 27, 31, 64));
-    emit(EncodeLdpX(24, 25, 31, 48));
-    emit(EncodeLdpX(22, 23, 31, 32));
-    emit(EncodeLdpX(20, 21, 31, 16));
-    emit(EncodeLdpX(18, 19, 31, 0));
-    emit(EncodeLdrX(30, 31, 96));
-    emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
-    emit(0xD65F03C0u);                                     // ret
+  if (use_shared_epilogue) {
+#if defined(__aarch64__) && defined(__ELF__)
+    const size_t stub_index = code.size();
+    emit_mov_wide(29,
+                  reinterpret_cast<uint64_t>(&NestVmJitSharedEpilogue));
+    emit(0xD61F03A0u);  // br x29
+    // 帧槽 216 保存 epilogue 跳板入口：链式 FP trap 中止时也走完整状态写回。
+    epilogue_finish_index = stub_index;
+#endif
   } else {
-    emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
-    epilogue_finish_index = code.size();
-    emit(EncodeLdpX(28, 29, 31, 80));
-    emit(EncodeLdpX(26, 27, 31, 64));
-    emit(EncodeLdpX(24, 25, 31, 48));
-    emit(EncodeLdpX(22, 23, 31, 32));
-    emit(EncodeLdpX(20, 21, 31, 16));
-    emit(EncodeLdpX(18, 19, 31, 0));
-    emit(EncodeLdrX(30, 31, 96));
-    emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
-    emit(0xD65F03C0u);                                     // ret
+    emit(EncodeLdrX(30, 18, 104));  // context
+    emit(0x91000000u | (31u << 5) | 29u);  // mov x29, sp
+    emit(EncodeStrX(29, 30, kThreadSpOffset));
+    for (int reg = 0; reg <= 16; reg += 2) {
+      if (guest_x18_alias == reg) {
+        emit(EncodeStrX(reg + 1, 30, (reg + 1) * 8));
+        emit(EncodeStrX(reg, 30, 18 * 8));
+      } else if (guest_x18_alias == reg + 1) {
+        emit(EncodeStrX(reg, 30, reg * 8));
+        emit(EncodeStrX(reg + 1, 30, 18 * 8));
+      } else {
+        emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
+      }
+    }
+    for (int reg = 19; reg <= 28; ++reg) {
+      if (guest_x18_alias == reg) {
+        emit(EncodeStrX(reg, 30, 18 * 8));
+      } else {
+        emit(EncodeStrX(reg, 30, reg * 8));
+      }
+    }
+    emit(EncodeLdrX(29, 18, 112));
+    emit(EncodeStrX(29, 30, 29 * 8));
+    emit(EncodeLdrX(29, 18, 120));
+    emit(EncodeStrX(29, 30, 30 * 8));
+    emit(EncodeMrsX(0xDA10, 29));
+    emit(EncodeLsrW(29, 29, 28));
+    emit(EncodeStrW(29, 30, kThreadNzcvOffset));
+    emit(EncodeLdrX(29, 18, 200));
+    emit(EncodeStrX(29, 30, kThreadPcOffset));
+    if (uses_fp_or_vector) {
+      // FP/向量块：无条件回写 guest q0-q31 与 FPCR/FPSR，并恢复宿主 q8-q15
+      // 与宿主 FPCR/FPSR。链式入口保证进入本块前宿主 FP 槽位已保存（flag 248
+      // 只用于链式入口决定是否装载 guest FP 状态）。
+      for (int reg = 0; reg < 32; ++reg) {
+        emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
+      }
+      emit(EncodeMrsX(0xDA20, 2));
+      emit(EncodeStrW(2, 30, kThreadFpcrOffset));
+      emit(EncodeMrsX(0xDA21, 2));
+      emit(EncodeStrW(2, 30, kThreadFpsrOffset));
+      emit(EncodeLdrW(2, 18, 192));
+      emit(EncodeMsrX(0xDA20, 2));
+      emit(EncodeLdrW(2, 18, 196));
+      emit(EncodeMsrX(0xDA21, 2));
+      emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
+      emit(EncodeLdpD(14, 15, 31, 176));
+      emit(EncodeLdpD(12, 13, 31, 160));
+      emit(EncodeLdpD(10, 11, 31, 144));
+      emit(EncodeLdpD(8, 9, 31, 128));
+      epilogue_finish_index = code.size();
+      emit(EncodeLdpX(28, 29, 31, 80));
+      emit(EncodeLdpX(26, 27, 31, 64));
+      emit(EncodeLdpX(24, 25, 31, 48));
+      emit(EncodeLdpX(22, 23, 31, 32));
+      emit(EncodeLdpX(20, 21, 31, 16));
+      emit(EncodeLdpX(18, 19, 31, 0));
+      emit(EncodeLdrX(30, 31, 96));
+      emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
+      emit(0xD65F03C0u);                                     // ret
+    } else {
+      emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
+      epilogue_finish_index = code.size();
+      emit(EncodeLdpX(28, 29, 31, 80));
+      emit(EncodeLdpX(26, 27, 31, 64));
+      emit(EncodeLdpX(24, 25, 31, 48));
+      emit(EncodeLdpX(22, 23, 31, 32));
+      emit(EncodeLdpX(20, 21, 31, 16));
+      emit(EncodeLdpX(18, 19, 31, 0));
+      emit(EncodeLdrX(30, 31, 96));
+      emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
+      emit(0xD65F03C0u);                                     // ret
+    }
   }
   {
     // 回填 prologue 里 adr x2, <epilogue> 的 PC 相对偏移。
@@ -1188,6 +1413,22 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     if (error != nullptr) *error = "nativevm: JIT code mprotect failed";
     return false;
   }
+  const uint64_t seq_before = address_space_.CodeTouchSeq();
+  const uint64_t final_epoch = address_space_.CodeEpochFor(guest_pc);
+  bool code_changed = final_epoch != shared_epoch;
+  const uint64_t seq_after = address_space_.CodeTouchSeq();
+  if (!code_changed && seq_after != seq_before &&
+      address_space_.CodeEpochFor(guest_pc) != final_epoch) {
+    code_changed = true;
+  }
+  if (code_changed) {
+    // 编译期间该 guest 代码范围被改写（如动态补丁/自修改代码），丢弃候选块，
+    // 让调用方下次以新代次重新编译，避免把混合/过期指令缓存到新代次。
+    ReleaseNativeCodeExtent(code_ptr, mapped_size);
+    if (error != nullptr) *error = "nativevm: guest code changed during JIT compile";
+    return false;
+  }
+  const uint32_t validated_seq = static_cast<uint32_t>(seq_after);
   auto invalidate_chain_cache = [&](const A64JitBlockMeta* meta) {
     if (chain_cache_ == nullptr) return;
     // 每个块只可能插入以其 guest PC 哈希得到的唯一直接映射槽位，失效只需
@@ -1212,7 +1453,8 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   block->code = code_ptr;
   block->code_size = mapped_size;
   block->dual_mapped = dual_mapped;
-  block->code_epoch = address_space_.CodeEpoch();
+  block->code_epoch = shared_epoch;
+  block->validated_touch_seq.store(validated_seq, std::memory_order_relaxed);
   block->uses_fp_or_vector = uses_fp_or_vector;
   block->instruction_count = guest_instructions.size();
   block->native_instruction_count =
@@ -1250,6 +1492,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       guest_pc, NativeBlockLease{shared, compile_id, initial_tick, mandatory});
   ++native_block_table_epoch_;
   native_block_order_.push_back({guest_pc, compile_id});
+  TrimLocalNativeBlockTable();
   NoteJitPcGlobal(guest_pc | (uses_fp_or_vector ? 1ull : 0ull));
   if (NoteJitPc(guest_pc)) {
     g_jit_shape.recompiles.fetch_add(1, std::memory_order_relaxed);

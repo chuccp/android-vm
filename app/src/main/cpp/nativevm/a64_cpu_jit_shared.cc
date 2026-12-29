@@ -70,6 +70,10 @@ struct SharedJitState {
   std::mutex mu;
   std::vector<SharedCodeChunk> chunks;
   std::unordered_map<SharedBlockKey, NativeBlock*, SharedBlockKeyHash> blocks;
+  // 全局块缓存 LRU：head 最新、tail 最旧。表自身持有一份强引用，线程退出
+  // 不再释放热块，避免新线程/短生命周期线程重复编译同一批 guest 代码。
+  NativeBlock* lru_head = nullptr;
+  NativeBlock* lru_tail = nullptr;
   size_t bump_hint = 0;
 };
 
@@ -82,6 +86,54 @@ SharedJitState& SharedState() {
 
 SharedBlockKey MakeKey(const NativeBlock* block) {
   return SharedBlockKey{block->address_space_key, block->guest_pc};
+}
+
+void LruUnlinkLocked(SharedJitState& state, NativeBlock* block) {
+  if (block == nullptr) return;
+  if (block->cache_prev != nullptr) {
+    block->cache_prev->cache_next = block->cache_next;
+  } else if (state.lru_head == block) {
+    state.lru_head = block->cache_next;
+  }
+  if (block->cache_next != nullptr) {
+    block->cache_next->cache_prev = block->cache_prev;
+  } else if (state.lru_tail == block) {
+    state.lru_tail = block->cache_prev;
+  }
+  block->cache_prev = nullptr;
+  block->cache_next = nullptr;
+}
+
+void LruPushHeadLocked(SharedJitState& state, NativeBlock* block) {
+  block->cache_prev = nullptr;
+  block->cache_next = state.lru_head;
+  if (state.lru_head != nullptr) state.lru_head->cache_prev = block;
+  state.lru_head = block;
+  if (state.lru_tail == nullptr) state.lru_tail = block;
+}
+
+void LruTouchLocked(SharedJitState& state, NativeBlock* block) {
+  if (block == nullptr || state.lru_head == block) return;
+  LruUnlinkLocked(state, block);
+  LruPushHeadLocked(state, block);
+}
+
+// 释放表持有的缓存强引用；返回 true 表示没有任何线程租约，可立即回收。
+bool DropCacheRefLocked(NativeBlock* block) {
+  const uint32_t after =
+      block->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+  return after == 0;
+}
+
+void FreeDeadSharedBlocks(std::vector<NativeBlock*>& dead) {
+  for (NativeBlock* block : dead) {
+    if (block == nullptr) continue;
+    if (block->code != nullptr) {
+      ReleaseSharedJitCodeExtent(block->code, block->code_size);
+    }
+    NativeBlock::Free(block);
+  }
+  dead.clear();
 }
 
 bool GrowChunkLocked(SharedJitState& state, size_t need, uint8_t** code,
@@ -288,41 +340,80 @@ void ReleaseSharedJitCodeExtent(uint8_t* code, size_t size) {
 NativeBlock* LookupSharedNativeBlock(uintptr_t address_space_key,
                                      uint64_t guest_pc, uint64_t code_epoch) {
   SharedJitState& state = SharedState();
-  std::lock_guard<std::mutex> lock(state.mu);
-  auto it = state.blocks.find(SharedBlockKey{address_space_key, guest_pc});
-  if (it == state.blocks.end()) return nullptr;
-  NativeBlock* block = it->second;
-  if (block == nullptr || block->code_epoch != code_epoch) {
-    if (block != nullptr) {
-      block->retired = 1;
-      block->code_epoch = 0;
-      A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+  NativeBlock* dead = nullptr;
+  NativeBlock* result = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state.mu);
+    auto it = state.blocks.find(SharedBlockKey{address_space_key, guest_pc});
+    if (it != state.blocks.end()) {
+      NativeBlock* block = it->second;
+      if (block == nullptr || block->retired ||
+          block->code_epoch != code_epoch) {
+        state.blocks.erase(it);
+        if (block != nullptr) {
+          LruUnlinkLocked(state, block);
+          block->retired = 1;
+          block->code_epoch = 0;
+          A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+          if (DropCacheRefLocked(block)) dead = block;
+        }
+      } else {
+        block->ref_count.fetch_add(1, std::memory_order_relaxed);
+        LruTouchLocked(state, block);
+        result = block;
+      }
     }
-    state.blocks.erase(it);
-    return nullptr;
   }
-  block->ref_count.fetch_add(1, std::memory_order_relaxed);
-  return block;
+  if (dead != nullptr) {
+    if (dead->code != nullptr) {
+      ReleaseSharedJitCodeExtent(dead->code, dead->code_size);
+    }
+    NativeBlock::Free(dead);
+  }
+  return result;
 }
 
 NativeBlock* PublishSharedNativeBlock(NativeBlock* candidate) {
   if (candidate == nullptr) return nullptr;
   SharedJitState& state = SharedState();
   NativeBlock* existing = nullptr;
+  NativeBlock* stale_dead = nullptr;
   {
     std::lock_guard<std::mutex> lock(state.mu);
     const SharedBlockKey key = MakeKey(candidate);
     auto it = state.blocks.find(key);
     if (it != state.blocks.end() && it->second != nullptr &&
+        !it->second->retired &&
         it->second->code_epoch == candidate->code_epoch) {
       existing = it->second;
       existing->ref_count.fetch_add(1, std::memory_order_relaxed);
+      LruTouchLocked(state, existing);
     } else {
+      if (it != state.blocks.end()) {
+        NativeBlock* old = it->second;
+        state.blocks.erase(it);
+        if (old != nullptr) {
+          LruUnlinkLocked(state, old);
+          old->retired = 1;
+          old->code_epoch = 0;
+          A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+          if (DropCacheRefLocked(old)) stale_dead = old;
+        }
+      }
       state.blocks[key] = candidate;
-      candidate->ref_count.fetch_add(1, std::memory_order_relaxed);
+      // 表缓存持一份强引用 + 编译线程租约一份。
+      candidate->ref_count.fetch_add(2, std::memory_order_relaxed);
+      LruPushHeadLocked(state, candidate);
     }
   }
+  if (stale_dead != nullptr) {
+    if (stale_dead->code != nullptr) {
+      ReleaseSharedJitCodeExtent(stale_dead->code, stale_dead->code_size);
+    }
+    NativeBlock::Free(stale_dead);
+  }
   if (existing != nullptr) {
+    g_publish_dups.fetch_add(1, std::memory_order_relaxed);
     // 并发编译同一 PC：丢弃本次候选代码，复用先发布者的块。
     ReleaseSharedJitCodeExtent(candidate->code, candidate->code_size);
     NativeBlock::Free(candidate);
@@ -332,54 +423,167 @@ NativeBlock* PublishSharedNativeBlock(NativeBlock* candidate) {
   return candidate;
 }
 
-void ReleaseSharedNativeBlock(NativeBlock* block) {
-  if (block == nullptr) return;
+void TouchSharedNativeBlocks(const std::vector<NativeBlock*>& blocks) {
+  if (blocks.empty()) return;
   SharedJitState& state = SharedState();
-  bool last = false;
+  std::lock_guard<std::mutex> lock(state.mu);
+  for (NativeBlock* block : blocks) {
+    if (block == nullptr || block->retired != 0) continue;
+    auto it = state.blocks.find(MakeKey(block));
+    if (it == state.blocks.end() || it->second != block) continue;
+    LruTouchLocked(state, block);
+  }
+}
+
+static void ReleaseSharedNativeBlocksImpl(NativeBlock* const* blocks,
+                                          size_t count) {
+  if (blocks == nullptr || count == 0) return;
+  SharedJitState& state = SharedState();
+  std::vector<NativeBlock*> dead;
   {
     std::lock_guard<std::mutex> lock(state.mu);
-    // 引用计数递减与全局表摘除必须在同一临界区内完成，否则与 Lookup 并发
-    // 时可能出现 refs 已归零但表项仍被查到并“复活”的竞态。
-    const uint32_t prev =
-        block->ref_count.fetch_sub(1, std::memory_order_acq_rel);
-    if (prev != 1) return;
-    if (!block->retired) {
-      auto it = state.blocks.find(MakeKey(block));
-      if (it != state.blocks.end() && it->second == block) {
+    for (size_t i = 0; i < count; ++i) {
+      NativeBlock* block = blocks[i];
+      if (block == nullptr) continue;
+      // 线程租约释放只递减引用；只要块仍在全局表中，表自身的强引用让它继续
+      // 作为缓存留在 LRU 中，供后续线程/新线程直接命中，不再退出即重编译。
+      const uint32_t prev =
+          block->ref_count.fetch_sub(1, std::memory_order_acq_rel);
+      if (prev == 1) {
+        // 已 retired 的块最后一个租约释放；或异常情况下脱离了表。
+        if (!block->retired) {
+          auto it = state.blocks.find(MakeKey(block));
+          if (it != state.blocks.end() && it->second == block) {
+            state.blocks.erase(it);
+            A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+          }
+          LruUnlinkLocked(state, block);
+          block->retired = 1;
+        }
+        dead.push_back(block);
+      }
+      // 注意：这里不再在每次释放租约时把块提到 MRU。本地租约表裁剪会批量
+      // 释放大量冷块；逐个提 MRU 会把冷块顶到队首、反而把真正热的块挤到
+      // LRU 尾部淘汰（实测 61% 重编译）。LRU 只由真实命中（Lookup）和
+      // 链缓存 TouchSharedNativeBlocks 更新。批量释放还把这 N 次全局锁
+      // 合并为一次，消除多线程裁剪时在共享表锁上的 convoy。
+    }
+  }
+  for (NativeBlock* block : dead) {
+    if (block->code != nullptr) {
+      ReleaseSharedJitCodeExtent(block->code, block->code_size);
+    }
+    NativeBlock::Free(block);
+  }
+}
+
+void ReleaseSharedNativeBlocks(const std::vector<NativeBlock*>& blocks) {
+  ReleaseSharedNativeBlocksImpl(blocks.data(), blocks.size());
+}
+
+void ReleaseSharedNativeBlock(NativeBlock* block) {
+  ReleaseSharedNativeBlocksImpl(&block, 1);
+}
+
+size_t EvictSharedJitCache(uintptr_t address_space_key, size_t min_blocks,
+                           size_t min_bytes) {
+  SharedJitState& state = SharedState();
+  std::vector<NativeBlock*> dead;
+  size_t freed_blocks = 0;
+  size_t freed_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(state.mu);
+    auto evict_node = [&](NativeBlock* cur) {
+      auto it = state.blocks.find(MakeKey(cur));
+      if (it != state.blocks.end() && it->second == cur) {
         state.blocks.erase(it);
       }
+      LruUnlinkLocked(state, cur);
+      cur->retired = 1;
+      cur->code_epoch = 0;
+      const size_t bytes = cur->code_size;
       A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+      if (DropCacheRefLocked(cur)) {
+        dead.push_back(cur);
+        freed_bytes += bytes;
+      }
+      ++freed_blocks;
+    };
+    const size_t initial_blocks = state.blocks.size();
+    // 第一轮只回收无租约的纯缓存块，代码立即归还。扫描必须有预算：
+    // 65k 块里绝大多数被各线程本地租约持有的时候，从 LRU 尾部线性扫完整表
+    // 会把全局 JIT 锁按住数毫秒甚至更久，所有线程在共享表锁上排队，
+    // 表现为主线程 UI 卡死（NestVmNativeStuck/top 400%+）。这里只快速看
+    // 最近一段 LRU；找不到足够无租约块就交给下面的“摘表 retired”快路径。
+    const size_t scan_limit =
+        min_blocks > 0 ? std::min<size_t>(initial_blocks, 1024)
+                       : std::min<size_t>(initial_blocks, 16384);
+    size_t scanned = 0;
+    NativeBlock* cur = state.lru_tail;
+    while (cur != nullptr && scanned < scan_limit &&
+           (freed_blocks < min_blocks || freed_bytes < min_bytes)) {
+      ++scanned;
+      NativeBlock* newer = cur->cache_prev;
+      if (address_space_key != 0 &&
+          cur->address_space_key != address_space_key) {
+        cur = newer;
+        continue;
+      }
+      if (cur->retired ||
+          cur->ref_count.load(std::memory_order_acquire) != 1) {
+        cur = newer;
+        continue;
+      }
+      evict_node(cur);
+      cur = newer;
     }
-    last = true;
+    // 第二淘汰轮：全局块名额已满但没有足够的无租约块时，按 LRU 摘表并
+    // 标记 retired，让块名额先释放；代码由最后一个租约释放时真正回收。
+    // guard 防止任何异常链表损坏导致持锁死循环。
+    if (freed_blocks < min_blocks) {
+      size_t guard = initial_blocks + 8;
+      cur = state.lru_tail;
+      while (cur != nullptr && freed_blocks < min_blocks && guard-- > 0) {
+        NativeBlock* newer = cur->cache_prev;
+        if (cur->retired ||
+            (address_space_key != 0 &&
+             cur->address_space_key != address_space_key)) {
+          cur = newer;
+          continue;
+        }
+        evict_node(cur);
+        cur = newer;
+      }
+    }
   }
-  if (!last) return;
-  if (block->code != nullptr) {
-    ReleaseSharedJitCodeExtent(block->code, block->code_size);
-  }
-  NativeBlock::Free(block);
+  FreeDeadSharedBlocks(dead);
+  return freed_blocks;
 }
 
 void RetireSharedNativeBlocksForAddressSpace(uintptr_t address_space_key) {
   if (address_space_key == 0) return;
   SharedJitState& state = SharedState();
-  std::lock_guard<std::mutex> lock(state.mu);
-  for (auto it = state.blocks.begin(); it != state.blocks.end();) {
-    if (it->first.space != address_space_key) {
-      ++it;
-      continue;
+  std::vector<NativeBlock*> dead;
+  {
+    std::lock_guard<std::mutex> lock(state.mu);
+    for (auto it = state.blocks.begin(); it != state.blocks.end();) {
+      if (it->first.space != address_space_key) {
+        ++it;
+        continue;
+      }
+      NativeBlock* block = it->second;
+      it = state.blocks.erase(it);
+      if (block == nullptr) continue;
+      // 摘表并标记 retired；代码页必须等最后一个租约（ref_count）释放后
+      // 才能回收。若当前没有租约，表缓存引用一释放即可立即回收代码。
+      LruUnlinkLocked(state, block);
+      block->retired = 1;
+      block->code_epoch = 0;
+      A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
+      if (DropCacheRefLocked(block)) dead.push_back(block);
     }
-    NativeBlock* block = it->second;
-    it = state.blocks.erase(it);
-    if (block == nullptr) continue;
-    // 只摘表并标记 retired；代码页必须等最后一个租约（ref_count）释放后
-    // 才能回收。挂起时可能仍有线程处于 JIT 块中（未及时到安全点），若这里
-    // 立即 punch-hole/复用代码区间，该线程恢复后会执行已被覆盖的机器码，
-    // 表现为 guest 堆元数据被随机写坏。ReleaseSharedNativeBlock 在 ref=1→0
-    // 时会统一释放代码 extent。
-    block->retired = 1;
-    block->code_epoch = 0;
-    A64JitBlockCountStorage().fetch_sub(1, std::memory_order_relaxed);
   }
+  FreeDeadSharedBlocks(dead);
 }
 
 void PrivatizeSharedJitCodeAfterForkChild() {

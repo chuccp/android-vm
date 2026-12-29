@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -24,6 +25,8 @@
 #include "nativevm/syscall_runtime.h"
 
 namespace nestvm::nativevm {
+
+class DirectGuestAutoOptimizer;
 
 bool HostGraphicsSymbolAvailable(const std::string &name);
 
@@ -49,6 +52,7 @@ struct NativeCallResult {
 };
 
 class NativeRuntime {
+  friend class DirectGuestAutoOptimizer;
  public:
   static bool CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
                                         std::string* error);
@@ -76,6 +80,58 @@ public:
                                         bool run_initializers = true);
   NativeCallResult CallExport(const std::string &name,
                               const std::vector<uint64_t> &arguments);
+  // 原生热点库直执行试点（用户态 ELF loader + 宿主 AArch64 ABI 直调）：
+  // EnableDirectNativeModule 在模块重定位/初始化完成后把 PT_LOAD 页按
+  // R/RX/RW 上权限并登记为可直执行；之后 CallExportDirect 直接以原生
+  // 函数指针调用导出函数（x0-x7 整数参数，x0 返回值），不进入 JIT。
+  // 仅适用于无 TLS 依赖、无外部调用、无栈保护的纯计算热点函数/库试点；
+  // 普通 CallExport 路径保持不变。
+  bool EnableDirectNativeModule(uint64_t module_base, std::string *error);
+  NativeCallResult CallExportDirect(const std::string &name,
+                                    const std::vector<uint64_t> &arguments);
+  // 混合模式 per-function 白名单：模块已 EnableDirectNativeModule 后，把
+  // guest 内部 bl/blr 跳转到该导出入口的调用改走原生直执行跳板（guest
+  // GPR/FP/SP/TLS 由跳板切换，返回后继续原 JIT/解释路径）。需调用方保证
+  // 目标函数不依赖外部 PLT/JNI/GL/syscall；未登记函数保持原路径。
+  bool EnableDirectGuestFunction(uint64_t module_base,
+                                 const std::string &name, std::string *error);
+  // 细粒度按地址启用（用于静态分析选出的内部热点函数/任意入口，无需整库
+  // 上 RX）：只快照目标所在 4KB 代码页为匿名 RX，然后登记 guest 直执行入口。
+  bool EnableDirectGuestAddress(uint64_t address, std::string *error);
+  // 批量登记多个已验证的 guest 直执行入口（跨模块 callee / guest PLT stub），
+  // 只发布一次入口表快照，避免逐条拷贝 O(n²)。
+  bool EnableDirectGuestAddresses(const std::vector<uint64_t> &addresses,
+                                  std::string *error);
+  // 只快照并设为 RX，不登记直执行入口（用于热点函数内部 callee 所在页；
+  // 这些 callee 只能由已登记的直执行函数原生 bl 进入，不需要 JIT 分派）。
+  bool EnableDirectGuestPage(uint64_t address, std::string *error);
+  // 兼容加速：把 guest PLT stub（16 字节）改写成
+  //   ldr x16, #8; br x16; .quad host_target
+  // 并把该 PLT 地址登记为直执行入口；仅用于 memcpy/memset/memmove/strcmp
+  // 等纯内存/字符串函数，host 与 guest 指针同 VA，不涉及 guest TLS/堆语义。
+  bool EnableDirectGuestImport(uint64_t plt_address, void *host_target,
+                               std::string *error);
+  // 批量版本：一次快照/改写同一模块 PLT 页并只发布一次入口表，避免逐条
+  // 登记产生 O(n²) 表拷贝和多次 mprotect/代码缓存失效。
+  bool EnableDirectGuestImports(
+      const std::vector<std::pair<uint64_t, void *>> &imports,
+      std::string *error);
+  // 通用 compat 导入：PLT stub -> 宿主 compat stub -> NestVmDirectCompatBridge
+  // -> NativeRuntime::HandleExternal。imports 的 second 是完整 external token。
+  // 桥接会保存 guest 参数/FP 状态，切回宿主 TLS，分派后把返回值写回 guest。
+  bool EnableDirectGuestExternalImports(
+      const std::vector<std::pair<uint64_t, uint64_t>> &imports,
+      std::string *error);
+  // 查询符号在当前运行时外部符号表中的函数 token（数据符号/未注册返回 false）。
+  bool ResolveDirectGuestImportToken(const std::string &name,
+                                     uint64_t *token);
+  bool ReadGuestU64(uint64_t address, uint64_t *value) const;
+  // 通用模块注册：任何 guest 原生库加载完成后调用，解析自身 ELF/PLT 并把
+  // 纯内存字符串导入切到 host 实现；后续由热点采样自动提升安全函数。
+  void RegisterDirectGuestModule(uint64_t module_base,
+                                 const std::string &host_path);
+  void UnregisterDirectGuestModule(uint64_t module_base);
+  size_t DirectGuestFunctionCount() const;
   NativeCallResult CallAddress(uint64_t address,
                                const std::vector<uint64_t> &arguments);
   NativeCallResult CallInternal(uint64_t address,
@@ -237,6 +293,11 @@ private:
   std::unordered_map<nestvm::runtime::VmString, const GuestSymbol*,
                      TransparentStringHash, std::equal_to<>>
       exports_;
+  std::set<uint64_t> direct_guest_entries_;
+  std::deque<std::vector<uint64_t>> direct_guest_tables_;
+  std::unordered_map<uint64_t, void *> direct_external_stubs_;
+  const std::vector<uint64_t> *direct_guest_table_ = nullptr;
+  std::unique_ptr<DirectGuestAutoOptimizer> direct_auto_optimizer_;
   std::unique_ptr<GuestThreadManager> threads_;
   std::unique_ptr<GuestSignalDispatcher> signals_;
   std::unique_ptr<GuestSyscallDispatcher> syscalls_;

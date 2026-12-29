@@ -27,6 +27,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <map>
 #include <mutex>
 #include <string>
@@ -248,6 +251,106 @@ Java_com_nestvm_host_NativeBridge_nativeDecodeSceneResourceBitmap(JNIEnv* env, j
   }
   AndroidBitmap_unlockPixels(env, bitmap);
   return bitmap;
+}
+
+// 把 [ARGB little-endian] 像素负载（payload->data()+offset）写入宿主 Bitmap。
+static jobject DecodeArgbPayloadToHostBitmap(JNIEnv* env,
+                                             const uint8_t* src_argb,
+                                             int32_t width, int32_t height) {
+  if (src_argb == nullptr || width <= 0 || height <= 0) return nullptr;
+  const uint64_t count =
+      static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+  if (count == 0 || count > (16ull << 20)) return nullptr;
+  static std::mutex init_mu;
+  static jclass bitmap_class = nullptr;
+  static jmethodID create_bitmap = nullptr;
+  static jobject config_argb8888 = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(init_mu);
+    if (bitmap_class == nullptr) {
+      jclass local_bitmap = env->functions->FindClass(env, "android/graphics/Bitmap");
+      jclass local_config =
+          env->functions->FindClass(env, "android/graphics/Bitmap$Config");
+      if (local_bitmap == nullptr || local_config == nullptr) return nullptr;
+      jfieldID field = env->functions->GetStaticFieldID(
+          env, local_config, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
+      if (field == nullptr) return nullptr;
+      jobject local_argb = env->functions->GetStaticObjectField(env, local_config, field);
+      jmethodID mid = env->functions->GetStaticMethodID(
+          env, local_bitmap, "createBitmap",
+          "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
+      if (local_argb == nullptr || mid == nullptr) return nullptr;
+      bitmap_class = static_cast<jclass>(env->functions->NewGlobalRef(env, local_bitmap));
+      config_argb8888 = env->functions->NewGlobalRef(env, local_argb);
+      create_bitmap = mid;
+      env->functions->DeleteLocalRef(env, local_bitmap);
+      env->functions->DeleteLocalRef(env, local_config);
+      env->functions->DeleteLocalRef(env, local_argb);
+    }
+  }
+  jobject bitmap = env->functions->CallStaticObjectMethod(
+      env, bitmap_class, create_bitmap, static_cast<jint>(width),
+      static_cast<jint>(height), config_argb8888);
+  if (bitmap == nullptr) return nullptr;
+  AndroidBitmapInfo info{};
+  if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    return nullptr;
+  }
+  void* dst = nullptr;
+  if (AndroidBitmap_lockPixels(env, bitmap, &dst) != ANDROID_BITMAP_RESULT_SUCCESS ||
+      dst == nullptr) {
+    return nullptr;
+  }
+  const size_t row_bytes = static_cast<size_t>(width) * 4;
+  for (int32_t y = 0; y < height; ++y) {
+    const uint8_t* src_row = src_argb + static_cast<size_t>(y) * row_bytes;
+    uint8_t* dst_row = static_cast<uint8_t*>(dst) +
+                        static_cast<size_t>(y) * info.stride;
+    int32_t x = 0;
+#if defined(__aarch64__)
+    for (; x + 16 <= width; x += 16) {
+      uint8x16x4_t in = vld4q_u8(src_row + static_cast<size_t>(x) * 4);
+      uint8x16x4_t out;
+      out.val[0] = in.val[2];
+      out.val[1] = in.val[1];
+      out.val[2] = in.val[0];
+      out.val[3] = in.val[3];
+      vst4q_u8(dst_row + static_cast<size_t>(x) * 4, out);
+    }
+#endif
+    for (; x < width; ++x) {
+      const uint8_t* p = src_row + static_cast<size_t>(x) * 4;
+      uint8_t* q = dst_row + static_cast<size_t>(x) * 4;
+      q[0] = p[2];  // R
+      q[1] = p[1];  // G
+      q[2] = p[0];  // B
+      q[3] = p[3];  // A
+    }
+  }
+  AndroidBitmap_unlockPixels(env, bitmap);
+  return bitmap;
+}
+
+// 整屏像素型 Drawable 规格（[kind=5][w][h][ARGB]）直接由 native 解码成宿主
+// Bitmap，绕过 Java byte[] 回取 + int[] 中转，消除 ART/bionic large-object
+// 分配器的数十 MB 常驻空闲块与每规格 10MB 级拷贝。
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_nestvm_host_NativeBridge_nativeDecodeDrawableSpecBitmap(
+    JNIEnv* env, jclass, jlong id) {
+  auto spec = nestvm::framework::GetDrawableSpecByHandle(static_cast<uint64_t>(id));
+  if (!spec || spec->size() < 9 || spec->data()[0] != 5) return nullptr;
+  int32_t width = 0;
+  int32_t height = 0;
+  std::memcpy(&width, spec->data() + 1, sizeof(width));
+  std::memcpy(&height, spec->data() + 5, sizeof(height));
+  if (width <= 0 || height <= 0) return nullptr;
+  const uint64_t count =
+      static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+  if (count == 0 || count > (16ull << 20) ||
+      spec->size() != 9 + static_cast<size_t>(count) * sizeof(uint32_t)) {
+    return nullptr;
+  }
+  return DecodeArgbPayloadToHostBitmap(env, spec->data() + 9, width, height);
 }
 
 // 常驻会话点击入队（runtime_contract.cpp：活会话内由会话线程派发 guest

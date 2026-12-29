@@ -24,6 +24,9 @@
 #include <unistd.h>
 #include <utility>
 
+static_assert(offsetof(nestvm::nativevm::A64ThreadContext, direct_call_lr) == 872);
+static_assert(offsetof(nestvm::nativevm::A64ThreadContext, direct_call_sp) == 880);
+
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <sys/system_properties.h>
@@ -34,7 +37,333 @@
 
 
 namespace nestvm::nativevm {
+namespace {
+alignas(64) uint8_t g_native_direct_bloom[kNativeDirectBloomSize] = {};
+}  // namespace
+
+uint8_t* NativeDirectBloomTable() { return g_native_direct_bloom; }
+
+void NoteNativeDirectEntry(uint64_t pc) {
+  const uint64_t m1 = pc ^ (pc >> 13);
+  const uint32_t i1 = static_cast<uint32_t>((m1 >> 2) & 0x3FFFu);
+  const uint64_t m2 = (pc >> 7) ^ (pc >> 25);
+  const uint32_t i2 = static_cast<uint32_t>(m2 & 0x3FFFu);
+  __atomic_store_n(&g_native_direct_bloom[i1], static_cast<uint8_t>(1),
+                   __ATOMIC_RELEASE);
+  __atomic_store_n(&g_native_direct_bloom[i2], static_cast<uint8_t>(1),
+                   __ATOMIC_RELEASE);
+}
+}  // namespace nestvm::nativevm
+
+#if defined(__aarch64__)
+extern "C" void NestVmDirectGuestCall(nestvm::nativevm::A64ThreadContext* ctx, uint64_t target);
+extern "C" void NestVmDirectCompatBridge();
+extern "C" int NestVmDirectCompatDispatch(
+    nestvm::nativevm::A64ThreadContext* ctx, uint64_t token);
+#if defined(__APPLE__)
+#define NESTVM_DIRECT_GUEST_CALL_SYMBOL "_NestVmDirectGuestCall"
+#define NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL "_NestVmDirectCompatBridge"
+#else
+#define NESTVM_DIRECT_GUEST_CALL_SYMBOL "NestVmDirectGuestCall"
+#define NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL "NestVmDirectCompatBridge"
+#endif
+#if defined(__APPLE__)
+#define NESTVM_DIRECT_CALL_RETURN_SYMBOL "_NestVmDirectGuestCallReturn"
+#else
+#define NESTVM_DIRECT_CALL_RETURN_SYMBOL "NestVmDirectGuestCallReturn"
+#endif
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".global " NESTVM_DIRECT_GUEST_CALL_SYMBOL "\n"
+    NESTVM_DIRECT_GUEST_CALL_SYMBOL ":\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  sub sp, sp, #256\n"
+    "  stp x19, x20, [sp, #0]\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n"
+    "  stp x27, x28, [sp, #64]\n"
+    "  stp q8, q9, [sp, #80]\n"
+    "  stp q10, q11, [sp, #112]\n"
+    "  stp q12, q13, [sp, #144]\n"
+    "  stp q14, q15, [sp, #176]\n"
+    "  mrs x9, fpcr\n"
+    "  str w9, [sp, #208]\n"
+    "  mrs x10, fpsr\n"
+    "  str w10, [sp, #212]\n"
+    "  str x18, [sp, #216]\n"
+    "  mov x19, x0\n"
+    "  mov x20, x1\n"
+    "  mrs x21, tpidr_el0\n"
+    "  ldr x9, [x19, #280]\n"
+    "  ldr x10, [x9, #-32]\n"
+    "  ldr x11, [x9, #-40]\n"
+    "  ldr x12, [x9, #-48]\n"
+    "  str x10, [sp, #224]\n"
+    "  str x11, [sp, #232]\n"
+    "  str x12, [sp, #240]\n"
+    "  str x20, [sp, #248]\n"
+    "  mov x13, sp\n"
+    "  str x21, [x9, #-32]\n"
+    "  str x19, [x9, #-40]\n"
+    "  str x13, [x9, #-48]\n"
+    "  msr tpidr_el0, x9\n"
+    "  ldr w9, [x19, #268]\n"
+    "  msr fpcr, x9\n"
+    "  ldr w9, [x19, #272]\n"
+    "  msr fpsr, x9\n"
+    "  ldr w9, [x19, #264]\n"
+    "  lsl w9, w9, #28\n"
+    "  msr nzcv, x9\n"
+    "  ldp q0, q1, [x19, #304]\n"
+    "  ldp q2, q3, [x19, #336]\n"
+    "  ldp q4, q5, [x19, #368]\n"
+    "  ldp q6, q7, [x19, #400]\n"
+    "  ldp q8, q9, [x19, #432]\n"
+    "  ldp q10, q11, [x19, #464]\n"
+    "  ldp q12, q13, [x19, #496]\n"
+    "  ldp q14, q15, [x19, #528]\n"
+    "  ldp q16, q17, [x19, #560]\n"
+    "  ldp q18, q19, [x19, #592]\n"
+    "  ldp q20, q21, [x19, #624]\n"
+    "  ldp q22, q23, [x19, #656]\n"
+    "  ldp q24, q25, [x19, #688]\n"
+    "  ldp q26, q27, [x19, #720]\n"
+    "  ldp q28, q29, [x19, #752]\n"
+    "  ldp q30, q31, [x19, #784]\n"
+    "  ldp x0, x1, [x19, #0]\n"
+    "  ldp x2, x3, [x19, #16]\n"
+    "  ldp x4, x5, [x19, #32]\n"
+    "  ldp x6, x7, [x19, #48]\n"
+    "  ldr x8, [x19, #64]\n"
+    "  ldr x9, [x19, #248]\n"
+    "  mov sp, x9\n"
+    "  ldp x9, x10, [x19, #72]\n"
+    "  ldp x11, x12, [x19, #88]\n"
+    "  ldp x13, x14, [x19, #104]\n"
+    "  ldp x15, x16, [x19, #120]\n"
+    "  ldr x17, [x19, #136]\n"
+    "  ldr x18, [x19, #144]\n"
+    "  mov x30, x19\n"
+    "  ldp x19, x20, [x30, #152]\n"
+    "  ldp x21, x22, [x30, #168]\n"
+    "  ldp x23, x24, [x30, #184]\n"
+    "  ldp x25, x26, [x30, #200]\n"
+    "  ldp x27, x28, [x30, #216]\n"
+    "  ldr x29, [x30, #232]\n"
+    "  mrs x30, tpidr_el0\n"
+    "  ldr x30, [x30, #-48]\n"
+    "  ldr x30, [x30, #248]\n"
+    "  blr x30\n"
+    "  .global " NESTVM_DIRECT_CALL_RETURN_SYMBOL "\n"
+    NESTVM_DIRECT_CALL_RETURN_SYMBOL ":\n"
+    "  mrs x30, tpidr_el0\n"
+    "  ldr x30, [x30, #-40]\n"
+    "  stp x0, x1, [x30, #0]\n"
+    "  stp x2, x3, [x30, #16]\n"
+    "  stp x4, x5, [x30, #32]\n"
+    "  stp x6, x7, [x30, #48]\n"
+    "  str x8, [x30, #64]\n"
+    "  stp x9, x10, [x30, #72]\n"
+    "  stp x11, x12, [x30, #88]\n"
+    "  stp x13, x14, [x30, #104]\n"
+    "  stp x15, x16, [x30, #120]\n"
+    "  str x17, [x30, #136]\n"
+    "  str x18, [x30, #144]\n"
+    "  stp x19, x20, [x30, #152]\n"
+    "  stp x21, x22, [x30, #168]\n"
+    "  stp x23, x24, [x30, #184]\n"
+    "  stp x25, x26, [x30, #200]\n"
+    "  stp x27, x28, [x30, #216]\n"
+    "  str x29, [x30, #232]\n"
+    "  mov x9, sp\n"
+    "  str x9, [x30, #248]\n"
+    "  mrs x9, fpcr\n"
+    "  str w9, [x30, #268]\n"
+    "  mrs x9, fpsr\n"
+    "  str w9, [x30, #272]\n"
+    "  mrs x9, nzcv\n"
+    "  lsr w9, w9, #28\n"
+    "  str w9, [x30, #264]\n"
+    "  add x9, x30, #304\n"
+    "  stp q0, q1, [x9, #0]\n"
+    "  stp q2, q3, [x9, #32]\n"
+    "  stp q4, q5, [x9, #64]\n"
+    "  stp q6, q7, [x9, #96]\n"
+    "  stp q8, q9, [x9, #128]\n"
+    "  stp q10, q11, [x9, #160]\n"
+    "  stp q12, q13, [x9, #192]\n"
+    "  stp q14, q15, [x9, #224]\n"
+    "  stp q16, q17, [x9, #256]\n"
+    "  stp q18, q19, [x9, #288]\n"
+    "  stp q20, q21, [x9, #320]\n"
+    "  stp q22, q23, [x9, #352]\n"
+    "  stp q24, q25, [x9, #384]\n"
+    "  stp q26, q27, [x9, #416]\n"
+    "  stp q28, q29, [x9, #448]\n"
+    "  stp q30, q31, [x9, #480]\n"
+    "  mrs x9, tpidr_el0\n"
+    "  ldr x10, [x9, #-48]\n"
+    "  ldr x13, [x9, #-32]\n"
+    "  ldr x11, [x10, #232]\n"
+    "  ldr x12, [x10, #240]\n"
+    "  str x11, [x9, #-40]\n"
+    "  str x12, [x9, #-48]\n"
+    "  ldr x12, [x10, #224]\n"
+    "  str x12, [x9, #-32]\n"
+    "  ldp q8, q9, [x10, #80]\n"
+    "  ldp q10, q11, [x10, #112]\n"
+    "  ldp q12, q13, [x10, #144]\n"
+    "  ldp q14, q15, [x10, #176]\n"
+    "  ldr w9, [x10, #208]\n"
+    "  msr fpcr, x9\n"
+    "  ldr w9, [x10, #212]\n"
+    "  msr fpsr, x9\n"
+    "  ldr x18, [x10, #216]\n"
+    "  ldp x19, x20, [x10, #0]\n"
+    "  ldp x21, x22, [x10, #16]\n"
+    "  ldp x23, x24, [x10, #32]\n"
+    "  ldp x25, x26, [x10, #48]\n"
+    "  ldp x27, x28, [x10, #64]\n"
+    "  msr tpidr_el0, x13\n"
+    "  ldr x9, [x10, #256]\n"
+    "  ldr x11, [x10, #264]\n"
+    "  add sp, x10, #272\n"
+    "  mov x29, x9\n"
+    "  mov x30, x11\n"
+    "  ret\n"
+);
+#undef NESTVM_DIRECT_GUEST_CALL_SYMBOL
+// 直执行 guest 代码通过 compat PLT 调用外部符号时的宿主桥接。
+// guest TLS 保留槽：[-40]=A64ThreadContext*, [-32]=宿主 TPIDR_EL0,
+// [-48]=trampoline 的宿主栈指针。桥接先把 guest 参数/向量寄存器写入 context，
+// 随后立刻切换到宿主栈上保存 callee-saved 状态并运行宿主 C++ 分发；绝不能
+// 在 guest 栈上运行宿主 C++（handler 可能 CallNested 重入 guest 回调，会覆盖
+// 宿主栈帧和 canary）。返回前恢复 guest 栈、寄存器、FP 状态与 TPIDR_EL0。
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".global " NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL "\n"
+    NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL ":\n"
+    "  mov x14, sp\n"
+    "  mrs x9, tpidr_el0\n"
+    "  ldr x10, [x9, #-40]\n"
+    "  ldr x11, [x9, #-32]\n"
+    "  ldr x12, [x9, #-48]\n"
+    "  str x30, [x10, #872]\n"
+    "  str x14, [x10, #880]\n"
+    "  stp x0, x1, [x10, #0]\n"
+    "  stp x2, x3, [x10, #16]\n"
+    "  stp x4, x5, [x10, #32]\n"
+    "  stp x6, x7, [x10, #48]\n"
+    "  str x8, [x10, #64]\n"
+    "  str x18, [x10, #144]\n"
+    "  add x15, x10, #304\n"
+    "  stp q0, q1, [x15, #0]\n"
+    "  stp q2, q3, [x15, #32]\n"
+    "  stp q4, q5, [x15, #64]\n"
+    "  stp q6, q7, [x15, #96]\n"
+    "  ldr x13, [x10, #248]\n"
+    "  mov sp, x12\n"
+    "  sub sp, sp, #192\n"
+    "  stp x19, x20, [sp, #0]\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n"
+    "  stp x27, x28, [sp, #64]\n"
+    "  stp x29, x30, [sp, #80]\n"
+    "  str x9, [sp, #96]\n"
+    "  str x10, [sp, #104]\n"
+    "  str x11, [sp, #112]\n"
+    "  str x13, [sp, #120]\n"
+    "  str x14, [sp, #128]\n"
+    "  str x16, [sp, #136]\n"
+    "  mrs x15, fpcr\n"
+    "  mrs x0, fpsr\n"
+    "  stp x15, x0, [sp, #144]\n"
+    "  str x14, [x10, #248]\n"
+    "  msr tpidr_el0, x11\n"
+    "  msr fpcr, xzr\n"
+    "  msr fpsr, xzr\n"
+    "  mov x0, x10\n"
+    "  mov x1, x16\n"
+    "  bl NestVmDirectCompatDispatch\n"
+    "  cmp w0, #1\n"
+    "  b.eq 2f\n"
+    "  ldr x10, [sp, #104]\n"
+    "  ldr x9, [sp, #96]\n"
+    "  msr tpidr_el0, x9\n"
+    "  ldp x15, x0, [sp, #144]\n"
+    "  msr fpcr, x15\n"
+    "  msr fpsr, x0\n"
+    "  ldr x15, [sp, #120]\n"
+    "  str x15, [x10, #248]\n"
+    "  ldp x0, x1, [x10, #0]\n"
+    "  ldp x2, x3, [x10, #16]\n"
+    "  ldp x4, x5, [x10, #32]\n"
+    "  ldp x6, x7, [x10, #48]\n"
+    "  ldr x8, [x10, #64]\n"
+    "  ldr x18, [x10, #144]\n"
+    "  add x15, x10, #304\n"
+    "  ldp q0, q1, [x15, #0]\n"
+    "  ldp q2, q3, [x15, #32]\n"
+    "  ldp q4, q5, [x15, #64]\n"
+    "  ldp q6, q7, [x15, #96]\n"
+    "  ldp x29, x30, [sp, #80]\n"
+    "  ldp x27, x28, [sp, #64]\n"
+    "  ldp x25, x26, [sp, #48]\n"
+    "  ldp x23, x24, [sp, #32]\n"
+    "  ldp x21, x22, [sp, #16]\n"
+    "  ldp x19, x20, [sp, #0]\n"
+    "  ldr x9, [sp, #128]\n"
+    "  mov sp, x9\n"
+    "  ret\n"
+    "2:\n"
+    // abort()/exit()/pthread_exit() 在直执行 compat 路径上不能返回 guest：
+    // 恢复 guest TPIDR 后直接跳到外层直执行 trampoline 的返回点，由 C++
+    // 分派循环看到 termination_requested_ 正常退出线程，避免 abort 的
+    // noreturn 冷路径 fallthrough 到下一个函数形成 LR==entry 死循环。
+    "  ldr x9, [sp, #96]\n"
+    "  msr tpidr_el0, x9\n"
+    "  b " NESTVM_DIRECT_CALL_RETURN_SYMBOL "\n"
+);
+#undef NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL
+#undef NESTVM_DIRECT_CALL_RETURN_SYMBOL
+#else
+extern "C" void NestVmDirectCompatBridge() {}
+#endif
+
+namespace nestvm::nativevm {
 using namespace a64_internal;
+
+namespace {
+std::atomic<uint64_t> g_direct_guest_calls{0};
+}
+
+uint64_t A64DirectGuestCallCount() {
+  return g_direct_guest_calls.load(std::memory_order_relaxed);
+}
+
+#if defined(__aarch64__)
+extern "C" int NestVmDirectCompatDispatch(A64ThreadContext* ctx,
+                                           uint64_t token) {
+  if (ctx == nullptr || ctx->direct_cpu == nullptr) return -1;
+  auto* cpu = static_cast<A64Cpu*>(ctx->direct_cpu);
+  if (cpu->PollDirectCancellation()) return 1;
+  std::string error;
+  if (cpu->DispatchDirectExternal(token, &error)) {
+    return cpu->IsTerminationRequested() ? 1 : 0;
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmDirect",
+                      "direct compat external failed token=0x%llx err=%s",
+                      static_cast<unsigned long long>(token), error.c_str());
+#endif
+  return -1;
+}
+#endif
 extern "C" void NestVmBlockRingDump();
 uint64_t g_debug_watch_lo = 0;
 uint64_t g_debug_watch_hi = 0;
@@ -199,7 +528,9 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
   *executed = 0;
   if (!A64BlockCacheEnabled()) return BlockRunResult::kNotApplicable;
   const uint64_t start = context_.pc;
-  const uint64_t code_epoch = address_space_.CodeEpoch();
+  const uint64_t code_epoch = address_space_.CodeEpochFor(start);
+  const uint32_t touch_seq =
+      static_cast<uint32_t>(address_space_.CodeTouchSeq());
   if (decoded_block_cache_ == nullptr) {
     decoded_block_cache_ = static_cast<DecodedBlockCacheSlot*>(
         std::calloc(kDecodedBlockLimit, sizeof(DecodedBlockCacheSlot)));
@@ -210,12 +541,22 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
   const uint64_t hash = (start >> 2) * 0x9E3779B97F4A7C15ull;
   DecodedBlockCacheSlot& slot =
       decoded_block_cache_[(hash >> 58) & (kDecodedBlockLimit - 1)];
-  if (slot.block.count == 0 || slot.pc != start ||
-      slot.block.code_epoch != code_epoch) {
+  bool slot_valid = slot.block.count != 0 && slot.pc == start &&
+                    slot.block.code_epoch == code_epoch;
+  if (slot_valid && slot.block.touch_seq != touch_seq) {
+    if (address_space_.CodeEpochFor(start) != slot.block.code_epoch) {
+      slot_valid = false;
+    } else {
+      slot.block.touch_seq = touch_seq;
+    }
+  }
+  if (!slot_valid) {
     DecodedBlock block;
     block.code_epoch = code_epoch;
+    block.touch_seq = touch_seq;
     uint64_t pc = start;
     for (size_t count = 0; count < DecodedBlock::kMaxInstructions; ++count) {
+      if (count != 0 && (pc & 0xFFFu) == 0) break;
       uint32_t instruction = 0;
       if (!address_space_.ReadU32(pc, &instruction)) break;
       block.instructions[block.count++] = instruction;
@@ -229,7 +570,7 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
     slot.pc = start;
     slot.block = block;
   }
-  const DecodedBlock& block = slot.block;
+  DecodedBlock& block = slot.block;
   size_t instruction_index = 0;
   for (size_t insn_index = 0; insn_index < block.count; ++insn_index) {
     const uint32_t instruction = block.instructions[insn_index];
@@ -245,9 +586,14 @@ A64Cpu::BlockRunResult A64Cpu::ExecuteDecodedBlock(size_t* executed,
     ++instruction_index;
     injected_instruction_active_ = false;
     ++*executed;
-    if (context_.pc != expected_pc + 4 ||
-        address_space_.CodeEpoch() != block.code_epoch) {
-      break;
+    if (context_.pc != expected_pc + 4) break;
+    const uint32_t now_seq =
+        static_cast<uint32_t>(address_space_.CodeTouchSeq());
+    if (now_seq != block.touch_seq) {
+      if (address_space_.CodeEpochFor(expected_pc) != block.code_epoch) {
+        break;
+      }
+      block.touch_seq = now_seq;
     }
   }
   A64BlockExecutionStorage().fetch_add(1, std::memory_order_relaxed);
@@ -1946,6 +2292,69 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       }
       return result;
     }
+#if defined(__aarch64__)
+    // 混合直执行：guest 代码（JIT 块尾或解释器）跳转到已登记的原生热点
+    // 函数入口时，在 C++ 分派点用 AArch64 跳板带入 guest 寄存器/栈/TLS 直接
+    // 执行；返回后用 guest LR 继续走原 JIT/解释路径。未登记普通 PC 时这里
+    // 只有一次 atomic 判空 + 一次二分查找。
+    if (const std::vector<uint64_t>* direct_entries =
+            direct_guest_entries_.load(std::memory_order_acquire)) {
+      if (!direct_entries->empty() &&
+          std::binary_search(direct_entries->begin(), direct_entries->end(),
+                             context_.pc)) {
+        // 直执行入口不经过 Step/JIT 块边界的取消检查；频繁在
+        // JIT 块尾与直执行热点函数之间往返的线程在 VM 收卷或
+        // pthread_cancel 时必须在这里响应取消，否则会持续空转并
+        // 阻断新 App 的启动。
+        if (PollCancellation()) continue;
+        const uint64_t target = context_.pc;
+        const uint64_t return_pc = context_.x[30];
+        NestVmDirectGuestCall(&context_, target);
+        if (termination_requested_) {
+          context_.pc = kReturnSentinel;
+          continue;
+        }
+        if (return_pc == target) {
+          // 正常调用指令不可能把 LR 设成函数入口本身；若出现（例如 guest
+          // noreturn 调用意外返回后 fallthrough 到下一函数），直接退出该
+          // guest 线程而不是原地无限直执行。
+#if defined(__ANDROID__)
+          __android_log_print(ANDROID_LOG_WARN, "NestVmDirect",
+                              "invalid self-return target=0x%llx; exiting thread",
+                              static_cast<unsigned long long>(target));
+#endif
+          RequestThreadExit(134);
+          context_.pc = kReturnSentinel;
+          continue;
+        }
+        context_.pc = return_pc;
+        const uint64_t direct_calls =
+            g_direct_guest_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+#if defined(__ANDROID__)
+        // 计数每 4M 次抽查一次，最多每 5 秒落一行；此前每 200k 次打印在
+        // AutoDirect 全开后刷出上万行 logd，本身成为 UI 卡顿源之一。
+        if ((direct_calls & 0x3fffffu) == 0) {
+          static std::atomic<int64_t> last_log_ns{0};
+          const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          int64_t prev = last_log_ns.load(std::memory_order_relaxed);
+          if (now_ns - prev >= 5000000000ll &&
+              last_log_ns.compare_exchange_strong(prev, now_ns,
+                                                  std::memory_order_relaxed)) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmDirect",
+                                "guest direct calls=%llu last=0x%llx ret=0x%llx",
+                                static_cast<unsigned long long>(direct_calls),
+                                static_cast<unsigned long long>(target),
+                                static_cast<unsigned long long>(return_pc));
+          }
+        }
+#endif
+        result.steps = step + 1;
+        result.last_pc = context_.pc;
+        continue;
+      }
+    }
+#endif
     size_t native_operations = 0;
     std::string native_error;
     const BlockRunResult native_result =

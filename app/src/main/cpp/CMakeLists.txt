@@ -213,6 +213,7 @@ add_library(nestvm_nativevm STATIC
   nativevm/vm_math.cc
   nativevm/vm_string.cc
   nativevm/module_loader.cc
+  nativevm/direct_guest_auto.cc
   nativevm/native_runtime.cc
   nativevm/process_fs.cc
   nativevm/syscall_dispatch.cc

@@ -2734,6 +2734,12 @@ Value CanvasCtorBitmap(VMState& state, VObject* self, const Value* args, size_t 
     VObject* bmp = reinterpret_cast<VObject*>(args[0].ref);
     EnsureBitmapPixels(state, bmp);
     if (BitmapRead(bmp, &w, &h, &buf) && buf != nullptr) {
+      static std::atomic<int> cb_n{0};
+      if (cb_n.fetch_add(1) < 40) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGlyph",
+                            "Canvas(Bitmap) %dx%d buf=%p", w, h,
+                            static_cast<const void*>(buf));
+      }
       cx->SetExternalPixels(reinterpret_cast<uint32_t*>(const_cast<int32_t*>(buf)), w, h);
       cx->SetBitmapOwner(bmp);
       MarkGuestBitmapVolatile(bmp);
@@ -5618,7 +5624,7 @@ void RunPostFirstFrameFocusDispatch(VMState& state, VObject* activity, VObject* 
 #if defined(__ANDROID__)
   const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - t0).count();
-  __android_log_print(ANDROID_LOG_INFO, "NestVmProgress",
+  NESTVM_DEBUG_LOGI("NestVmProgress",
                       "postframe.focus ok (%lld ms)", ms);
 #endif
 }

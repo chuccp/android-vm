@@ -1,4 +1,5 @@
 #include "diagnostics/progress_log.h"
+#include "runtime_lib/diag_log.h"
 
 #include <mutex>
 
@@ -31,7 +32,7 @@ void AppendProgress(const std::string& line) {
       process->progress += '\n';
     }
 #if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "NestVmProgress", "%s", line.c_str());
+    NESTVM_DEBUG_LOGI("NestVmProgress", "%s", line.c_str());
 #endif
     return;
   }
@@ -44,7 +45,7 @@ void AppendProgress(const std::string& line) {
     g_progress_log += '\n';
   }
 #if defined(__ANDROID__)
-  __android_log_print(ANDROID_LOG_INFO, "NestVmProgress", "%s", line.c_str());
+  NESTVM_DEBUG_LOGI("NestVmProgress", "%s", line.c_str());
 #endif
 }
 

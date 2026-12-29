@@ -682,7 +682,17 @@ uint64_t CachedContentHash(const std::shared_ptr<const std::vector<uint8_t>>& by
       if (owner && owner.get() == key) return found->second.hash;
     }
   }
-  const uint64_t hash = HashResourceBytes(*bytes);
+  uint64_t hash = 0;
+  if (bytes->size() >= (1u << 20)) {
+    // 大图像资源（整屏 Surface/像素）每帧都换新 payload：用同一 shared_ptr
+    // 生命期内稳定的唯一身份值代替全量扫描哈希（10MB 哈希在多线程抢占下
+    // 单次 5~17ms），避免主线程阻塞；逐字节去重由前级像素缓存完成。
+    static std::atomic<uint64_t> large_seq{0};
+    hash = (large_seq.fetch_add(1, std::memory_order_relaxed) + 1) |
+           0x8000000000000000ull;
+  } else {
+    hash = HashResourceBytes(*bytes);
+  }
   {
     std::lock_guard<std::mutex> lock(g_content_hash_cache_mu);
     if (g_content_hash_cache.size() > 1024) {
@@ -843,6 +853,7 @@ struct SceneResourceAllocator {
   uint32_t next_resource_id = 1;
   std::unordered_map<uint64_t, uint32_t> prev_by_key;
   std::unordered_map<uint32_t, const render::SceneResource*> prev_by_id;
+  std::unordered_map<const void*, const render::SceneResource*> prev_by_bytes;
   std::unordered_set<uint32_t> used_rids;
   std::unordered_map<uint64_t, uint32_t> content_to_rid;
   long long debug_alloc_us = 0, debug_finalize_us = 0, debug_alloc_bytes = 0;
@@ -856,10 +867,12 @@ struct SceneResourceAllocator {
     if (prev == nullptr) return;
     prev_by_id.reserve(prev->resources.size());
     prev_by_key.reserve(prev->resources.size());
+    prev_by_bytes.reserve(prev->resources.size());
     for (const render::SceneResource& resource : prev->resources) {
       if (!resource.bytes) continue;
       prev_by_id.emplace(resource.resource_id, &resource);
       prev_by_key.emplace(Key(resource), resource.resource_id);
+      prev_by_bytes.emplace(resource.bytes.get(), &resource);
     }
   }
 
@@ -895,6 +908,35 @@ struct SceneResourceAllocator {
   uint32_t Allocate(render::SceneResource resource) {
     if (!resource.bytes) return 0;
     const auto alloc_t0 = std::chrono::steady_clock::now();
+    // 指针同一即内容同一：快照缓存复用的 payload 不重新全量哈希/逐字节比较。
+    // 整屏像素资源每帧可达 30MB+，此前 FinalizeResource 全量哈希 + SameContent
+    // 全量 memcmp 占满主线程 17~25ms。
+    if (previous != nullptr) {
+      auto pit = prev_by_bytes.find(resource.bytes.get());
+      if (pit != prev_by_bytes.end() && pit->second != nullptr) {
+        const render::SceneResource& prior = *pit->second;
+        if (prior.kind == resource.kind &&
+            prior.generation == resource.generation &&
+            prior.dimensions[0] == resource.dimensions[0] &&
+            prior.dimensions[1] == resource.dimensions[1] &&
+            prior.density == resource.density &&
+            prior.color_space == resource.color_space &&
+            used_rids.find(prior.resource_id) == used_rids.end()) {
+          const uint32_t rid = prior.resource_id;
+          resource.resource_id = rid;
+          resource.process_id = prior.process_id;
+          resource.content_hash = prior.content_hash;
+          resource.bytes = prior.bytes;
+          frame->resources.push_back(std::move(resource));
+          used_rids.insert(rid);
+          content_to_rid.emplace(Key(frame->resources.back()), rid);
+          debug_alloc_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - alloc_t0)
+                                .count();
+          return rid;
+        }
+      }
+    }
     if (resource.content_hash == 0) ++debug_hash_calls;
     ++debug_alloc_calls;
     if (static_cast<size_t>(resource.kind) < 16) ++debug_kind_calls[static_cast<size_t>(resource.kind)];

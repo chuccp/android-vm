@@ -92,6 +92,7 @@ libnestvm.so
 | `docs/ui-architecture.md` | UI 最终架构规范、组件边界和兼容性验收要求 |
 | `docs/platform-capabilities.md` | 网络、蓝牙、传感器、GPS 和系统能力规范 |
 | `docs/runtime-implementation.md` | Guest 运行时实施文档：去协程化、OS 线程与当前已知缺口 |
+| `docs/direct-execution-plan.md` | Guest Native 从 A64 JIT 迁移到直执行的方案与分阶段门禁 |
 
 顶层 `multi-app-a/`、`multi-app-b/` 当前没有加入根
 `settings.gradle.kts`，不属于默认 Gradle 构建图。
@@ -247,6 +248,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 - [当前框架说明](docs/framework.md)
 - [Guest Native 运行时](docs/native-runtime.md)
 - [Guest 运行时实施文档（去协程化与已知缺口）](docs/runtime-implementation.md)
+- [Guest Native 直执行迁移方案](docs/direct-execution-plan.md)
 - [UI 架构规范（最终版）](docs/ui-architecture.md)
 - [平台能力框架](docs/platform-capabilities.md)
 - [Native 接口](app/src/main/java/com/nestvm/host/NativeBridge.java)

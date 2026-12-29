@@ -50,7 +50,8 @@ public class ValueAnimator extends Animator {
         }
     };
 
-    private float[] mValues;
+    private float[] mFloatValues;
+    private PropertyValuesHolder[] mHolderValues;
     private int[] mIntValues;
     private Object[] mObjectValues;
     private TypeEvaluator mEvaluator;
@@ -113,9 +114,13 @@ public class ValueAnimator extends Animator {
         return a;
     }
 
+    /** 内部浮点动画值设置（不是 AOSP 公开签名，保留兼容已有调用）。 */
     public void setValues(float... values) {
         mValueMode = VALUE_FLOAT;
-        mValues = values;
+        mFloatValues = values;
+        mHolderValues = values != null
+                ? new PropertyValuesHolder[] { PropertyValuesHolder.ofFloat("", values) }
+                : null;
     }
 
     public void setFloatValues(float... values) {
@@ -125,10 +130,30 @@ public class ValueAnimator extends Animator {
     public void setIntValues(int... values) {
         mValueMode = VALUE_INT;
         mIntValues = values;
+        mHolderValues = values != null
+                ? new PropertyValuesHolder[] { PropertyValuesHolder.ofInt("", values) }
+                : null;
     }
 
-    public float[] getValues() {
-        return mValues;
+    /** AOSP 公开签名：ValueAnimator.setValues(PropertyValuesHolder...)。 */
+    public void setValues(PropertyValuesHolder... values) {
+        mHolderValues = values;
+        if (values != null && values.length > 0 && values[0] != null) {
+            mValueMode = VALUE_OBJECT;
+        } else {
+            mFloatValues = null;
+            mIntValues = null;
+            mObjectValues = null;
+        }
+    }
+
+    /** AOSP 公开签名：返回 PropertyValuesHolder[]，不是 float[]。 */
+    public PropertyValuesHolder[] getValues() {
+        if (mHolderValues == null && mFloatValues != null) {
+            mHolderValues = new PropertyValuesHolder[] {
+                    PropertyValuesHolder.ofFloat("", mFloatValues) };
+        }
+        return mHolderValues;
     }
 
     public Object getAnimatedValue() {
@@ -397,6 +422,23 @@ public class ValueAnimator extends Animator {
     }
 
     private Object valueAt(float fraction) {
+        if (mValueMode == VALUE_OBJECT) {
+            if (mHolderValues != null && mHolderValues.length > 0
+                    && mHolderValues[0] != null) {
+                Object v = mHolderValues[0].valueAtFraction(fraction);
+                if (v != null) return v;
+            }
+            if (mObjectValues != null && mObjectValues.length > 0 && mEvaluator != null) {
+                if (mObjectValues.length == 1) return mObjectValues[0];
+                float scaled = fraction * (mObjectValues.length - 1);
+                int index = (int) scaled;
+                if (index >= mObjectValues.length - 1) {
+                    return mObjectValues[mObjectValues.length - 1];
+                }
+                return mEvaluator.evaluate(scaled - index,
+                        mObjectValues[index], mObjectValues[index + 1]);
+            }
+        }
         if (mValueMode == VALUE_INT) {
             if (mIntValues == null || mIntValues.length == 0) return Integer.valueOf(0);
             if (mIntValues.length == 1) return Integer.valueOf(mIntValues[0]);
@@ -417,30 +459,20 @@ public class ValueAnimator extends Animator {
             return interpolateColor(mIntValues[index], mIntValues[index + 1],
                     scaled - index);
         }
-        if (mValueMode == VALUE_OBJECT && mObjectValues != null
-                && mObjectValues.length > 0 && mEvaluator != null) {
-            if (mObjectValues.length == 1) return mObjectValues[0];
-            float scaled = fraction * (mObjectValues.length - 1);
-            int index = (int) scaled;
-            if (index >= mObjectValues.length - 1) {
-                return mObjectValues[mObjectValues.length - 1];
-            }
-            return mEvaluator.evaluate(scaled - index,
-                    mObjectValues[index], mObjectValues[index + 1]);
-        }
-        if (mValues == null || mValues.length == 0) {
+        if (mFloatValues == null || mFloatValues.length == 0) {
             return fraction;
         }
-        if (mValues.length == 1) {
-            return mValues[0];
+        if (mFloatValues.length == 1) {
+            return mFloatValues[0];
         }
-        float scaled = fraction * (mValues.length - 1);
+        float scaled = fraction * (mFloatValues.length - 1);
         int index = (int) scaled;
-        if (index >= mValues.length - 1) {
-            return mValues[mValues.length - 1];
+        if (index >= mFloatValues.length - 1) {
+            return mFloatValues[mFloatValues.length - 1];
         }
         float local = scaled - index;
-        return mValues[index] + (mValues[index + 1] - mValues[index]) * local;
+        return mFloatValues[index]
+                + (mFloatValues[index + 1] - mFloatValues[index]) * local;
     }
 
     private static int interpolateColor(int start, int end, float fraction) {

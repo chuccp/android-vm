@@ -25,6 +25,17 @@ struct A64ThreadContext {
   uint64_t diag_chain_src_meta = 0;
   uint64_t diag_chain_dst_pc = 0;
   uint64_t diag_chain_seq = 0;
+  // 原生直执行入口布隆表指针（由 A64Cpu::SetDirectGuestEntries 发布）。
+  // JIT 内联链式出口在跳转到下一块前检查，命中布隆就退回 C++ 分派，
+  // 让已登记的直执行入口优先于旧的 JIT 块执行。
+  uint64_t direct_entry_bloom = 0;
+  // 关联的 A64Cpu（由 A64Cpu 构造时写入），供直执行代码内调用的宿主
+  // 兼容桥接（PLT -> compat stub -> bridge）找到当前 CPU/运行时上下文。
+  void* direct_cpu = nullptr;
+  // 直执行 compat 桥接最近一次调用点的 guest LR/SP（仅用于崩溃/abort 诊断；
+  // 硬件直执行时 pc 不写回 context，context.pc 不能代表真实调用点）。
+  uint64_t direct_call_lr = 0;
+  uint64_t direct_call_sp = 0;
 };
 
 }  // namespace nestvm::nativevm

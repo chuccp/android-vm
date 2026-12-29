@@ -336,6 +336,38 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   运行/兼容性缺口也一并记录在
   [Guest 运行时实施文档](runtime-implementation.md)。
 
+### 3.8 原生热点库直执行试点（2026-12-28）
+
+- 目标：在 Android/Linux arm64 上复用同 ISA 优势，让纯计算热点库不再经过
+  A64 JIT/解释器，直接以宿主 AArch64 ABI 执行；不替代现有 JIT，只做显式
+  opt-in。
+- 已实现接口：
+  - `ElfImage::ApplyFinalProtections`：按 PT_LOAD 的 PF_R/W/X 把镜像页设为
+    R / RX / RW，拒绝同页 W+X；若 Android SELinux 拒绝对 app 数据目录的
+    MAP_PRIVATE 文件映射 `mprotect(PROT_EXEC)`（execmod），自动把该段复制到
+    同地址匿名页（appdomain JIT execmem）后再设 RX，保留已重定位/初始化字节。
+  - `NativeRuntime::EnableDirectNativeModule(module_base, error)`：模块重定位与
+    initializer 完成后开启直执行；当前拒绝带 PT_TLS 的模块（试点边界）。
+  - `NativeRuntime::CallExportDirect(name, args)`：校验导出地址处于 EXEC 范围后
+    以原生函数指针直接调用，支持最多 8 个整数（x0-x7）参数、x0 返回值；
+    未 opt-in 的导出会被拒绝。
+  - `GuestAddressSpace::IsExecutable` 用于校验直执行地址。
+- 设备验证（emulator-5554，arm64 user 版，Enforcing）：`direct_exec_smoke`
+  在 shell 域与 `run-as com.nestvm.host` 的 app 域均通过，覆盖匿名映射与
+  `host_image_path` 文件映射两条加载路径、W^X 写拒绝、50M 迭代纯计算热点
+  （约 120ms）；`direct_native_runtime_smoke` 验证 JIT 与直执行结果一致、
+  未 opt-in 拒绝、两者共存于同一模块；短函数 `direct_mix` 2 万次调用
+  直执行约 1ms，JIT 约 5.3ms（边界调用开销约 5 倍收益）；长循环稳态 JIT
+  生成质量接近 clang -O2（约 52ms vs 51ms），直执行主要收益在跳过 JIT 编译/
+  解释与调用分发、以及可预测的启动/内存开销。
+- 已知边界（后续推进）：尚不支持 FP/SIMD 参数与返回值、TLS（TPIDR_EL0）、
+  外部符号（bionic/libm/liblog/JNI/GL）直接调用；真实热点库（如 libamapr）
+  需要补齐 compat libc/libm/TLS/JNI/GL 间接表与 per-module 白名单后，才能把
+  guest 内调用点替换为直执行入口。当前 API 适合 host 侧边界的热点纯计算库/
+  回调函数试点。
+- 从试点扩展到模块级默认直执行的完整改造范围、关键设计、分阶段门禁与信任
+  边界决策见 [直执行迁移方案](direct-execution-plan.md)。
+
 ## 4. 建议后续顺序
 
 1. 在真实设备上生成完整 ABI 布局和 `public.libraries` 清单；用真实 APK 收集

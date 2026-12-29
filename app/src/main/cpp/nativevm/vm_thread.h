@@ -183,6 +183,14 @@ class GuestThread {
   GuestTlsState tls_;
   uint64_t stack_base_ = 0;
   uint64_t stack_size_ = 0;
+  // 宿主为 guest pthread 分配的 TLS / JNIEnv 小映射；线程退出后随 stack
+  // 一并 Unmap，否则每次线程创建都会永久留下 1MB+ guest 映射（长跑泄漏）。
+  // 可 join 线程必须等 pthread_join/pthread_detach 回收时才释放：pthread_t
+  // 指向 TLS 内的 identity，提前释放会让 libc++ thread::join 拿到 ESRCH。
+  uint64_t tls_base_ = 0;
+  uint64_t jni_env_base_ = 0;
+  bool owns_stack_ = true;
+  std::atomic<bool> address_resources_released_{false};
   uint32_t carrier_id_ = 0;
   std::atomic<int> host_tid_{-1};
   GuestThreadAttributes attributes_;
@@ -238,6 +246,7 @@ class GuestThreadManager {
   void SetCurrentThread(GuestThread* thread);
   // 宿主机线程退出：运行清理处理器、释放 guest TLS/栈/同步资源并置 terminated。
   bool FinishHostThread(GuestThread* thread, std::string* error);
+  void ReleaseGuestThreadAddressSpace(GuestThread* thread);
 
   bool Start(GuestThread* thread, uint64_t pc,
              const std::vector<uint64_t>& arguments, std::string* error);
@@ -387,6 +396,8 @@ class GuestThreadManager {
   }
   void SetBoundaryCheck(A64Cpu::BoundaryCheck check, void* ctx = nullptr);
   void SetFaultHandler(A64Cpu::FaultHandler handler);
+  void SetDirectGuestEntries(const std::vector<uint64_t>* entries);
+  void SetDirectHotCallback(A64Cpu::DirectHotCallback callback, void* ctx);
   void StopAll() { Shutdown(); }
   // 仅取消本管理器的全部 guest 线程（单会话收卷/停止），不影响同进程内
   // 其它 AppProcess 会话的线程。置每线程持久取消标志并唤醒所有阻塞原语，
@@ -416,7 +427,9 @@ class GuestThreadManager {
   A64Cpu::ExternalCall external_call_;
   A64Cpu::SyscallHandler syscall_handler_;
   std::mutex mutex_;
-  std::map<uint32_t, std::unique_ptr<GuestThread>> threads_;
+  // 用 shared_ptr 持有线程对象：Shutdown/取消路径会跨锁快照活跃线程，
+  // detached 线程完成后会从表里摘除自身；shared_ptr 防止快照出现悬空指针。
+  std::map<uint32_t, std::shared_ptr<GuestThread>> threads_;
   mutable std::mutex sync_mutex_;
   std::map<uint64_t, GuestThreadAttributes> thread_attributes_;
   std::map<uint64_t, GuestMutexAttributes> mutex_attributes_;
@@ -437,6 +450,9 @@ class GuestThreadManager {
   A64Cpu::BoundaryCheck boundary_check_ = nullptr;
   void* boundary_check_ctx_ = nullptr;
   A64Cpu::FaultHandler fault_handler_;
+  const std::vector<uint64_t>* direct_guest_entries_ = nullptr;
+  A64Cpu::DirectHotCallback direct_hot_callback_ = nullptr;
+  void* direct_hot_ctx_ = nullptr;
   uint32_t next_tid_ = 1;
   uint32_t main_tid_ = 0;
   uint32_t next_carrier_id_ = 1;

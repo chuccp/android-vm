@@ -120,6 +120,17 @@ class ElfImage {
   // libnesec 的符号加密壳）。AOSP dlopen 在构造器之后才 dlsym JNI_OnLoad/
   // Java_*，因此在构造器执行后从 guest 内存重读符号名并刷新导出表。
   bool RefreshSymbolsFromMemory(GuestAddressSpace& address_space);
+  // 试点原生直执行：按 PT_LOAD 的 PF_R/W/X 重新设置各页宿主权限
+  // （代码页 RX、只读数据 R、可写数据 RW），拒绝同一页同时可写可执行。
+  // 必须在重定位与初始化完成后调用；之后 JIT 仍可读代码页并继续执行。
+  bool ApplyFinalProtections(GuestAddressSpace& address_space,
+                             std::string* error) const;
+  // 混合直执行细粒度页启用：只把 [begin,end) 覆盖的工作页从文件/匿名 RW 映射
+  // 快照成同地址匿名 RX（每页 4KB COW，避免整个 32MB 库复制成匿名 RSS）；
+  // 要求每个页都落在唯一可执行 PT_LOAD 中且不与其他可写段共享。
+  bool ApplyExecutablePages(uintptr_t begin, uintptr_t end,
+                            GuestAddressSpace& address_space,
+                            std::string* error) const;
   uint64_t dynstr_addr() const { return dynstr_addr_; }
   uint64_t dynstr_size() const { return dynstr_size_; }
 

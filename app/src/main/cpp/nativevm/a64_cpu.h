@@ -45,6 +45,9 @@ inline std::atomic<uint64_t>& A64BlockExecutionStorage() {
   static std::atomic<uint64_t> executions{0};
   return executions;
 }
+uint64_t A64DirectGuestCallCount();
+// 直执行 guest 调用字：NativeRuntime 拥有并只追加发布不可变 vector；
+// A64Cpu 只读指针（原子替换），未启用直执行时每个 Run 循环只多一次判空。
 inline void SetA64BlockCacheEnabled(bool enabled) {
   A64BlockCacheEnabledStorage().store(enabled, std::memory_order_release);
 }
@@ -113,6 +116,8 @@ inline std::atomic<int64_t>& A64JitCodeLiveBytesStorage() {
 // 进程级 JIT 代码预算：每个 guest 线程原本各占一份代码缓存，几十个线程叠加
 // 后常驻代码可达数百 MB（直装同一份 native 代码只映射一次）。超预算后新块
 // 不再编译，回落解释执行，保证 JIT 代码总量有上限。
+// 实测 32MB 预算即可完整加载高德等大型 app 首页/地图，且 JIT PSS
+// 比 64MB 默认低约 11MB（冷块会按预算淘汰，不触发上限冻结）。
 inline constexpr int64_t kA64JitCodeBudgetBytes = 64 * 1024 * 1024;
 // 实际生效的进程级代码预算（字节）：默认取 kA64JitCodeBudgetBytes，可用
 // debug.nestvm.jitbudget=<MB>（64..1024）覆盖，用于设备侧量化「代码预算 vs 帧率」。
@@ -161,15 +166,13 @@ inline uint64_t A64JitCompiledBlockCount() {
 // 每线程块上限：32768 块，防止单线程把全局块额度吃满。实测 8192 时热线程
 // 会在每线程表上反复 FIFO 淘汰 + 重编译（09:46 实验 90s 内 9 万次淘汰），
 // 实际常驻由全局块上限与代码预算约束，每线程上限只需防止独占。
-inline constexpr size_t kA64JitNativeBlockLimit = 32768;
-// 进程级块上限：块元数据实测 ~530B/块（NativeBlock 176B + 指令定位项 + map/deque），
-// 33 万块即 ~177MB 常驻。全局封顶后超限的块不再编译，回落解释执行；
-// 到达上限时只拒绝新块，不淘汰本线程热块——实测淘汰加重编译会退化成抖动。
-inline constexpr size_t kA64JitGlobalBlockLimit = 32768;
-// 全局块上限可由 debug.nestvm.jitblocks 覆盖。知乎实测活跃唯一 PC ~4.6 万：
-// 与热阈值 4096 配合：32768 块（约 17MB JIT 代码 + 块元数据）已覆盖知乎/高德
-// 热工作集；到达上限只拒绝新块并回落解释器（无淘汰风暴）。实测 32768 相对
-// 65536 降低 JIT 代码/元数据约 12MB，启动/滑动无异常。
+inline constexpr size_t kA64JitNativeBlockLimit = 4096;
+// 进程级块上限：块元数据实测 ~136B(NativeBlock)+map/deque 项，JIT 代码 ~0.7KB/块。
+// 采用带租约摘除的近似 LRU 淘汰。32768 可省 ~35MB 代码/元数据，但持续运行
+// 遇到大工作集时重编译停顿明显（实测 max_gap 8.7s / mean 29ms）；65536 在
+// 16384 热度门槛下稳态 mean_gap 22ms，内存仍显著低于直装，故保留 65536。
+inline constexpr size_t kA64JitGlobalBlockLimit = 65536;
+// 可由 debug.nestvm.jitblocks 覆盖。
 size_t A64JitGlobalBlockLimit();
 // JIT 热度门槛：guest PC 需解释执行达到该次数才编译；0 表示执行即编译。
 // 默认 4096：冷代码留在解释器里，不占代码页与块元数据。实测（高德启动 40s）：
@@ -177,7 +180,7 @@ size_t A64JitGlobalBlockLimit();
 // 门槛 16 时编译降到 19.6 万次、JIT 代码 89MB，内存与 CPU 抖动同时大幅下降。
 // 解释器不认识的指令由 TryArmInterpreterJitFallback 强制编译并重试；
 // debug.nestvm.jitthreshold=N 可覆盖（0 = 恢复执行即编译）。
-inline constexpr uint32_t kA64JitHotnessThreshold = 4096;
+inline constexpr uint32_t kA64JitHotnessThreshold = 16384;
 uint32_t A64JitHotnessThreshold();
 // 因热度不足而推迟编译的次数，以及因全局块预算被拒绝编译的次数。
 inline std::atomic<uint64_t>& A64JitDeferredStorage() {
@@ -250,6 +253,11 @@ struct NativeBlock {
   uint8_t runtime_boundary = 0;
   uint8_t uses_fp_or_vector = 0;
   uint8_t retired = 0;  // 已从全局表摘除、仅等各线程租约释放后回收元数据
+  // 最近一次确认该块所在 GuestRange 代码代次仍有效的 touch 序号（快速校验用）。
+  std::atomic<uint32_t> validated_touch_seq{0};
+  // 全局共享缓存的 LRU 链表（仅在表中时挂接；cache_prev 朝更新端）。
+  NativeBlock* cache_prev = nullptr;
+  NativeBlock* cache_next = nullptr;
 
   NativeInstructionLocation* instructions_data() {
     return reinterpret_cast<NativeInstructionLocation*>(this + 1);
@@ -283,6 +291,12 @@ struct NativeBlockLease {
 };
 static_assert(sizeof(NativeBlockLease) == 16, "NativeBlockLease compact layout");
 
+
+// 直执行入口布隆过滤器：JIT 内联链式出口用同一张表快速判断目标 PC 是否
+// 已是原生直执行入口；只增不减（无假阴性），误报只多一次 C++ 分派。
+constexpr size_t kNativeDirectBloomSize = 16384;
+uint8_t* NativeDirectBloomTable();
+void NoteNativeDirectEntry(uint64_t pc);
 
 class A64Cpu {
 public:
@@ -346,6 +360,10 @@ public:
     termination_requested_ = true;
     requested_return_value_ = value;
   }
+  bool IsTerminationRequested() const { return termination_requested_; }
+  // 直执行 compat 桥接内轮询取消：guest 热点函数内部循环频繁调用外部导入时，
+  // 也能在会话关闭/切换时及时退出，而不是无限占用 carrier 线程。
+  bool PollDirectCancellation() { return termination_requested_ || PollCancellation(); }
   void RequestCancellation() {
     requested_termination_ = A64CallTermination::kCancelled;
     termination_requested_ = true;
@@ -372,9 +390,35 @@ public:
   void SetFaultHandler(FaultHandler handler) {
     fault_handler_ = std::move(handler);
   }
+  // 原生直执行入口表（升序、不可变 vector，由 NativeRuntime 持有生命周期）。
+  void SetDirectGuestEntries(const std::vector<uint64_t>* entries) {
+    direct_guest_entries_.store(entries, std::memory_order_release);
+    const uint64_t bloom =
+        (entries != nullptr && !entries->empty())
+            ? reinterpret_cast<uint64_t>(NativeDirectBloomTable())
+            : 0;
+    __atomic_store_n(&context_.direct_entry_bloom, bloom,
+                     __ATOMIC_RELEASE);
+  }
+  // 通用热函数发现采样钩子：JIT 块分派循环每 64 个块回调一次块入口 PC，
+  // 由 NativeRuntime 侧的 DirectGuestAutoOptimizer 做热点统计与安全函数提升。
+  using DirectHotCallback = void (*)(void*, uint64_t);
+  void SetDirectHotCallback(DirectHotCallback callback, void* ctx) {
+    direct_hot_callback_ = callback;
+    direct_hot_ctx_ = ctx;
+  }
   A64FaultKind LastFault() const { return fault_kind_; }
   uint64_t FaultAddress() const { return fault_address_; }
   A64ThreadContext &context() { return context_; }
+  // 直执行 guest 代码内命中 compat 导入时，由宿主桥接恢复 guest 参数到
+  // context 后调用这里，复用解释器/JIT 的完整外部符号分派表。
+  bool DispatchDirectExternal(uint64_t token, std::string *error) {
+    if (!external_call_) {
+      if (error != nullptr) *error = "nativevm: external call unavailable";
+      return false;
+    }
+    return external_call_(token, *this, error);
+  }
   bool IsNativeCompilableInstruction(uint32_t instruction) const;
 
 private:
@@ -390,6 +434,7 @@ private:
     static constexpr size_t kMaxInstructions = 32;
     uint64_t code_epoch = 0;
     uint32_t count = 0;
+    uint32_t touch_seq = 0;
     uint32_t instructions[kMaxInstructions] = {};
   };
   bool Step(std::string *error, bool check_boundary = true);
@@ -398,6 +443,7 @@ private:
   bool CompileNativeBlock(uint64_t guest_pc, size_t max_instructions,
                           std::string *error);
   void PurgeNativeBlocks();
+  bool IsNativeBlockCodeValid(NativeBlock* block);
   bool HandleExternal(uint64_t token, std::string *error);
   bool PollCancellation();
   bool ReadMemoryValue(uint64_t address, size_t size, uint64_t *value,
@@ -470,6 +516,10 @@ private:
   BoundaryCheck boundary_check_ = nullptr;
   void *boundary_check_ctx_ = nullptr;
   FaultHandler fault_handler_;
+  std::atomic<const std::vector<uint64_t>*> direct_guest_entries_{nullptr};
+  DirectHotCallback direct_hot_callback_ = nullptr;
+  void* direct_hot_ctx_ = nullptr;
+  uint32_t direct_hot_tick_ = 0;
   A64FaultKind fault_kind_ = A64FaultKind::kNone;
   uint64_t fault_address_ = 0;
   CancellationCheck cancellation_check_ = nullptr;
@@ -510,6 +560,7 @@ private:
   std::unordered_map<uint64_t, NativeBlockLease> native_blocks_;
   std::deque<std::pair<uint64_t, uint32_t>> native_block_order_;
   uint32_t jit_use_tick_ = 0;
+  uint32_t chain_touch_tick_ = 0;
   uint32_t native_block_compile_seq_ = 0;
   struct ChainCacheEntry {
     uint64_t key;
@@ -522,6 +573,11 @@ private:
   // 首次编译前 calloc 一次：大块 calloc 走匿名映射，未触碰的页不常驻。
   static constexpr size_t kChainCacheSize = 256;
   ChainCacheEntry* chain_cache_ = nullptr;
+  // 复用的临时向量：TouchChainResidentSharedBlocks / TrimLocalNativeBlockTable
+  // 在热路径上被调用数万次，之前每次 reserve(256) 产生 200+MB/30s 的
+  // malloc/free 抖动（bigalloc 实测），并把 scudo 的 PSS 撑大。
+  std::vector<const A64JitBlockMeta*> jit_hot_meta_scratch_;
+  std::vector<NativeBlock*> jit_hot_block_scratch_;
   struct NativeBlockCacheEntry {
     uint64_t epoch;
     uint64_t pc;
@@ -562,6 +618,8 @@ private:
   bool EvictOldestNativeBlockForSpace(
       size_t aligned_size, size_t max_evictions = static_cast<size_t>(-1),
       bool require_cold = false);
+  void TrimLocalNativeBlockTable();
+  void TouchChainResidentSharedBlocks();
   uint64_t native_code_epoch_ = 0;
   bool injected_instruction_active_ = false;
   uint32_t injected_instruction_ = 0;

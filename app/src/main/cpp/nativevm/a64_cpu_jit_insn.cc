@@ -695,6 +695,157 @@ uint32_t NativeInstructionGprUsageMask(uint32_t instruction) {
   return mask;
 }
 
+uint32_t NativeInstructionWrittenGprMask(uint32_t instruction) {
+  constexpr uint32_t kAllGprs = (1u << 29) - 1u;  // x0-x28（x29/x30 由尾部固定槽处理）
+  if (IsNativeNoOpInstruction(instruction) ||
+      IsNativeBarrierInstruction(instruction)) {
+    return 0;
+  }
+  const bool pc_relative_address =
+      (instruction & 0x1F000000u) == 0x10000000u;
+  const bool literal_load =
+      (instruction & 0x3B000000u) == 0x18000000u;
+  if (pc_relative_address) {
+    const uint32_t rd = instruction & 0x1Fu;
+    return rd < 31 ? (1u << rd) : 0;
+  }
+  if (literal_load) {
+    const unsigned opc = instruction >> 30;
+    if (opc == 3u) return kAllGprs;
+    if ((instruction & 0x04000000u) == 0) {
+      const uint32_t rt = instruction & 0x1Fu;
+      return rt < 31 ? (1u << rt) : 0;
+    }
+    return 0;
+  }
+  if (IsNativeSystemRegisterInstruction(instruction)) {
+    // 只有 MRS 写 GPR；MSR 的 Rt 是源寄存器。
+    const bool read = (instruction & 0x00200000u) != 0;
+    const uint32_t rt = instruction & 0x1Fu;
+    return (read && rt < 31) ? (1u << rt) : 0;
+  }
+  if (IsNativeTerminator(instruction) ||
+      (instruction & 0xFF000010u) == 0x54000000u ||
+      (instruction & 0x7E000000u) == 0x34000000u ||
+      (instruction & 0x7E000000u) == 0x36000000u) {
+    // 分支/返回/条件分支不写 x0-x28；BL/BLR 写的 x30 由公共尾部固定槽写回。
+    return 0;
+  }
+  const bool vector_data = (instruction & 0x04000000u) != 0;
+  const bool add_sub_immediate = (instruction & 0x1F000000u) == 0x11000000u;
+  const bool add_sub_shifted =
+      ((instruction & 0x1F200000u) == 0x0B000000u ||
+       (instruction & 0x1F200000u) == 0x0B200000u);
+  const bool add_sub_carry = (instruction & 0x1FE00000u) == 0x1A000000u;
+  const bool conditional_compare =
+      (instruction & 0x7FE00C10u) == 0x3A400800u ||
+      (instruction & 0x7FE00C10u) == 0x7A400800u ||
+      (instruction & 0x7FE00C10u) == 0x3A400000u ||
+      (instruction & 0x7FE00C10u) == 0x7A400000u ||
+      (instruction & 0x7FE00800u) == 0x7A400000u;
+  const bool conditional_select = (instruction & 0x1FE00000u) == 0x1A800000u;
+  const bool multiply_add = (instruction & 0x7FE00000u) == 0x1B000000u;
+  const bool long_multiply =
+      (instruction & 0x7FE08000u) == 0x1B200000u ||
+      (instruction & 0x7FE08000u) == 0x1BA00000u;
+  const bool high_multiply =
+      (instruction & 0x7FE0FC00u) == 0x1B407C00u ||
+      (instruction & 0x7FE0FC00u) == 0x1BC07C00u;
+  const bool divide =
+      (instruction & 0x7FE0FC00u) == 0x1AC00800u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC00C00u;
+  const bool variable_shift =
+      (instruction & 0x7FE0FC00u) == 0x1AC02000u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC02400u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC02800u ||
+      (instruction & 0x7FE0FC00u) == 0x1AC02C00u;
+  const bool extract =
+      (instruction & 0x7FE00000u) == 0x13800000u ||
+      (instruction & 0x7FE00000u) == 0x13C00000u;
+  const bool logical_shifted = (instruction & 0x1F000000u) == 0x0A000000u;
+  const bool logical_immediate = (instruction & 0x1F800000u) == 0x12000000u;
+  const bool move_wide = (instruction & 0x1F800000u) == 0x12800000u;
+  const bool bitfield =
+      (instruction & 0x7F800000u) == 0x13000000u ||
+      (instruction & 0x7F800000u) == 0x53000000u ||
+      (instruction & 0x7F800000u) == 0x33000000u;
+  const bool one_source =
+      (instruction & 0xFFFF0000u) == 0x5AC00000u ||
+      (instruction & 0xFFFF0000u) == 0xDAC00000u;
+  const bool sign_extend_word = (instruction & 0xFFFFFC00u) == 0x93407C00u;
+  const bool crc =
+      (instruction & 0x7FE0C000u) == 0x1AC04000u &&
+      (((instruction >> 10) & 0x1Fu) >= 16) &&
+      (((instruction >> 10) & 0x1Fu) <= 23);
+  const bool scalar_pair = (instruction & 0x3A000000u) == 0x28000000u;
+  const bool scalar_unsigned = (instruction & 0x3B000000u) == 0x39000000u;
+  const bool scalar_register = (instruction & 0x3B200C00u) == 0x38200800u;
+  const bool scalar_unscaled = (instruction & 0x3B200000u) == 0x38000000u;
+  const bool scalar_memory =
+      scalar_pair || scalar_unsigned || scalar_register || scalar_unscaled;
+  const bool load_store_atomic =
+      (instruction & 0x3F000000u) == 0x08000000u ||
+      (instruction & 0x3B200C00u) == 0x38200000u;
+  const bool scalar_fp = IsNativeScalarFpInstruction(instruction);
+  const bool integer_vector = IsNativeIntegerVectorInstruction(instruction);
+  const bool safe_vector_fp = IsNativeSafeVectorFpInstruction(instruction);
+  const bool general_vector_fp = IsNativeGeneralVectorFpInstruction(instruction);
+  const bool crypto = IsNativeCryptoInstruction(instruction);
+  const bool vector_memory = (instruction & 0x0E000000u) == 0x0C000000u;
+
+  auto rd_bit = [&](void) -> uint32_t {
+    const uint32_t rd = instruction & 0x1Fu;
+    return rd < 31 ? (1u << rd) : 0;
+  };
+  if (add_sub_immediate || add_sub_shifted || add_sub_carry ||
+      logical_shifted || logical_immediate || move_wide || bitfield ||
+      one_source || sign_extend_word || conditional_select || multiply_add ||
+      long_multiply || high_multiply || divide || variable_shift || extract ||
+      crc) {
+    return rd_bit();
+  }
+  if (conditional_compare) return 0;  // 只写 NZCV
+  if (scalar_memory) {
+    uint32_t mask = 1u << ((instruction >> 5) & 0x1Fu);  // Rn 可能 writeback
+    if (((instruction >> 5) & 0x1Fu) == 31u) mask = 0;
+    // 普通 load/store 的 opc 在 [23:22]：00=store，01=LDR，10/11=LDRS/SB/SH/SW。
+    // 符号扩展 load 的 bit22 为 0，不能只用 bit22 判断是否 load。
+    const bool load = scalar_pair ? ((instruction & 0x00400000u) != 0)
+                                  : ((instruction & 0x00C00000u) != 0);
+    if (scalar_pair) {
+      if (!vector_data && load) {
+        const uint32_t rt = instruction & 0x1Fu;
+        const uint32_t rt2 = (instruction >> 10) & 0x1Fu;
+        if (rt < 31) mask |= (1u << rt);
+        if (rt2 < 31) mask |= (1u << rt2);
+      }
+    } else if (!vector_data && load) {
+      const uint32_t rt = instruction & 0x1Fu;
+      if (rt < 31) mask |= (1u << rt);
+    }
+    return mask;
+  }
+  if (load_store_atomic) {
+    // 独占/原子指令的 Rt/状态寄存器语义复杂，保守全部写回。
+    return kAllGprs;
+  }
+  if (scalar_fp) {
+    // GPR 目标一定是 Rd(bits0..4)；对只写 FP 的标量指令多算一个 Rd 只会
+    // 多写回一次未变化的 GPR，语义安全，且能覆盖 FP16 FMOV 等编码。
+    return rd_bit();
+  }
+  if (integer_vector) {
+    // UMOV/SMOV 等 vector->GPR 写 Rd；其他向量指令多算 Rd 也是无害的。
+    return rd_bit();
+  }
+  if (safe_vector_fp || general_vector_fp || crypto) return rd_bit();
+  if (vector_memory) {
+    const uint32_t rn = (instruction >> 5) & 0x1Fu;
+    return rn < 31 ? (1u << rn) : 0;
+  }
+  return kAllGprs;  // 未知编码不冒险：整组写回
+}
+
 uint32_t RewriteNativeInstructionGprs(uint32_t instruction, int alias) {
   if (alias < 0) return instruction;
   NativeGprPlan plan;

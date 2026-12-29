@@ -11,6 +11,7 @@
 #include "nativevm/a64_crypto.h"
 
 #include <algorithm>
+#include <vector>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -93,6 +94,82 @@ extern "C" void NestVmBlockTraceDump() {
 #endif
   g_block_trace_count = 0;
 }
+bool PcProfileEnabled() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.pcprof", value) > 0 &&
+           value[0] == '1';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+
+// 轻量临时热点采样：debug.nestvm.pcprof=1 时按 JIT 块入口 PC 做 32K 直接
+// 映射计数，每 2M 次采样把 Top 64 打到 logcat（NestVmPcProf）；默认关闭。
+struct PcProfSlot {
+  std::atomic<uint64_t> pc{0};
+  std::atomic<uint32_t> count{0};
+};
+constexpr size_t kPcProfSlots = 32768;
+PcProfSlot g_pc_prof[kPcProfSlots];
+std::atomic<uint64_t> g_pc_prof_samples{0};
+std::mutex g_pc_prof_dump_mutex;
+
+void DumpPcProfile() {
+  std::lock_guard<std::mutex> lock(g_pc_prof_dump_mutex);
+  std::vector<std::pair<uint32_t, uint64_t>> items;
+  items.reserve(kPcProfSlots);
+  for (const auto& slot : g_pc_prof) {
+    const uint32_t c = slot.count.load(std::memory_order_relaxed);
+    const uint64_t pc = slot.pc.load(std::memory_order_relaxed);
+    if (c != 0 && pc != 0) items.emplace_back(c, pc);
+  }
+  std::sort(items.begin(), items.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+  const size_t limit = std::min<size_t>(items.size(), 64);
+  for (size_t i = 0; i < limit; i += 8) {
+    char line[512];
+    size_t at = 0;
+    for (size_t k = i; k < limit && k < i + 8; ++k) {
+      const int n = std::snprintf(
+          line + at, sizeof(line) - at, "%s%llx:%u", k == i ? "" : " ",
+          static_cast<unsigned long long>(items[k].second), items[k].first);
+      if (n > 0) at += static_cast<size_t>(n);
+      if (at + 64 >= sizeof(line)) break;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPcProf", "%s", line);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmPcProf", "samples=%llu slots=%zu",
+                      static_cast<unsigned long long>(
+                          g_pc_prof_samples.load(std::memory_order_relaxed)),
+                      items.size());
+  for (auto& slot : g_pc_prof) {
+    slot.count.store(0, std::memory_order_relaxed);
+    slot.pc.store(0, std::memory_order_relaxed);
+  }
+}
+
+inline void RecordPcProfile(uint64_t pc) {
+  if (!PcProfileEnabled()) return;
+  const uint32_t hash = static_cast<uint32_t>(pc >> 2) * 2654435761u;
+  PcProfSlot& slot = g_pc_prof[hash & (kPcProfSlots - 1)];
+  uint64_t expected = slot.pc.load(std::memory_order_relaxed);
+  if (expected != pc) {
+    if (expected == 0) {
+      slot.pc.compare_exchange_strong(expected, pc, std::memory_order_relaxed);
+    } else {
+      slot.count.store(0, std::memory_order_relaxed);
+      slot.pc.store(pc, std::memory_order_relaxed);
+    }
+  }
+  slot.count.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t total = g_pc_prof_samples.fetch_add(1, std::memory_order_relaxed) + 1;
+  if ((total & 0x1fffff) == 0) DumpPcProfile();
+}
+
 inline void NestVmBlockTraceRecord(uint64_t pc) {
   if (!g_block_trace_on.load(std::memory_order_relaxed)) return;
   // 开关是全局的，但轨迹缓冲是 per-thread 且只在 Begin 所属线程分配：
@@ -394,6 +471,20 @@ static void DumpMapPtsProbe(const GuestAddressSpace& as,
 }
 #endif
 
+bool A64Cpu::IsNativeBlockCodeValid(NativeBlock* block) {
+  if (block == nullptr) return false;
+  const uint32_t seq =
+      static_cast<uint32_t>(address_space_.CodeTouchSeq());
+  if (block->validated_touch_seq.load(std::memory_order_relaxed) == seq) {
+    return true;
+  }
+  if (address_space_.CodeEpochFor(block->guest_pc) != block->code_epoch) {
+    return false;
+  }
+  block->validated_touch_seq.store(seq, std::memory_order_relaxed);
+  return true;
+}
+
 A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
                                                     std::string* error) {
   if (executed == nullptr) return BlockRunResult::kNotApplicable;
@@ -420,11 +511,6 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       ec->state->native_address_space == nullptr) {
     ec->state->native_address_space = &address_space_;
   }
-  const uint64_t code_epoch = address_space_.CodeEpoch();
-  if (native_code_epoch_ != code_epoch) {
-    PurgeNativeBlocks();
-    native_code_epoch_ = code_epoch;
-  }
   if (!EnsureJitTables()) return BlockRunResult::kNotApplicable;
   NativeBlock* block = nullptr;
   NativeBlockLease* lease = nullptr;
@@ -434,7 +520,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     if (cache_slot.epoch == native_block_table_epoch_ &&
         cache_slot.pc == guest_pc && cache_slot.block != nullptr &&
         cache_slot.lease != nullptr &&
-        cache_slot.block->code_epoch == code_epoch) {
+        IsNativeBlockCodeValid(cache_slot.block)) {
       block = cache_slot.block;
       lease = cache_slot.lease;
     }
@@ -442,7 +528,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
   if (block == nullptr) {
     auto found = native_blocks_.find(guest_pc);
     if (found == native_blocks_.end() || found->second.block == nullptr ||
-        found->second.block->code_epoch != code_epoch) {
+        !IsNativeBlockCodeValid(found->second.block)) {
       // 命中已编译块时不需要再读 guest 指令判定边界；仅在未命中/失效时
       // 检查入口是否为 runtime boundary（boundary 指令永远不会被编译成块）。
       uint32_t entry_instruction = 0;
@@ -465,92 +551,138 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
             entry_instruction, std::memory_order_relaxed);
         return BlockRunResult::kNotApplicable;
       }
-      // 热度门槛：冷块先在解释器里跑够次数再编译。实测唯一 guest PC 约 21.9 万，
-      // 而活跃块上限只有 13.1 万——一次性代码进 JIT 既占代码页又占每块约 530B
-      // 元数据，还会把热块挤出去重编译。计数在决定编译时清零，块被淘汰后必须
-      // 重新积累热度，进一步抑制淘汰/重编译抖动。
-      // 解释器在 JIT 可编译的指令上报过 kIll：本次强制编译，不再受热度门槛约束。
-      const bool force_jit = force_jit_armed_ && force_jit_pc_ == guest_pc;
-#if defined(__ANDROID__)
-      static const bool hot_compile_off = [] {
-        char off_value[PROP_VALUE_MAX] = {};
-        return __system_property_get("debug.nestvm.jitoff", off_value) > 0 &&
-               off_value[0] == '1';
-      }();
-      if (!force_jit && hot_compile_off) {
-        return BlockRunResult::kNotApplicable;
-      }
-#endif
-      if (force_jit) {
-        force_jit_armed_ = false;
-        compile_mandatory_ = true;
-      }
-      const uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
-      JitHotnessEntry* hot_entry = nullptr;
-      if (hotness_threshold != 0) {
-        constexpr uint32_t kHotnessBits = 9;
-        static_assert(A64Cpu::kJitHotnessSize == (size_t{1} << kHotnessBits),
-                      "hotness slot bits must match kJitHotnessSize");
-        const uint32_t hash =
-            static_cast<uint32_t>(guest_pc >> 2) * 2654435761u;
-        JitHotnessEntry& hot = jit_hotness_[hash >> (32 - kHotnessBits)];
-        if (hot.pc != guest_pc) {
-          hot.pc = guest_pc;
-          hot.count = 0;
-          hot.deferrable = 0;
+      // 共享缓存快速挂接：其他线程（或已退出线程）编译过的块直接在
+      // 这里租用执行，不再先解释 4096 次热度门槛后才在 CompileNativeBlock
+      // 里发现共享命中。用只读布隆过滤器过滤冷 PC，避免每次解释执行都抢
+      // 全局共享表互斥锁。
+      const uint64_t guest_epoch = address_space_.CodeEpochFor(guest_pc);
+      bool attached_shared = false;
+      if (MaybeJitPcGlobal(guest_pc)) {
+        if (NativeBlock* shared = LookupSharedNativeBlock(
+                reinterpret_cast<uintptr_t>(&address_space_), guest_pc,
+                guest_epoch)) {
+          const uint32_t shared_compile_id = ++native_block_compile_seq_;
+          auto old = native_blocks_.find(guest_pc);
+          if (old != native_blocks_.end()) {
+            if (old->second.block != nullptr) {
+              NativeBlock* old_block = old->second.block;
+              const size_t old_index =
+                  ChainCacheIndex(old_block->meta.chain_key);
+              if (chain_cache_ != nullptr &&
+                  chain_cache_[old_index].meta == &old_block->meta) {
+                chain_cache_[old_index].key = 0;
+                chain_cache_[old_index].meta = nullptr;
+                chain_cache_[old_index].entry = 0;
+              }
+              ReleaseSharedNativeBlock(old_block);
+            }
+            old->second =
+                NativeBlockLease{shared, shared_compile_id, 0, compile_mandatory_};
+          } else {
+            native_blocks_.insert_or_assign(
+                guest_pc,
+                NativeBlockLease{shared, shared_compile_id, 0, compile_mandatory_});
+          }
+          ++native_block_table_epoch_;
+          native_block_order_.push_back({guest_pc, shared_compile_id});
+          g_jit_shape.shared_hits.fetch_add(1, std::memory_order_relaxed);
+          attached_shared = true;
         }
-        if (hot.deferrable == 0) {
-          // 与解释器解码块同宽（32 条）预扫一次：整块都落在成熟指令族才允许 defer。
-          bool cold_safe = true;
-          for (size_t offset = 0; offset < 32; ++offset) {
-            uint32_t scanned = 0;
-            if (!address_space_.ReadU32(guest_pc + offset * 4, &scanned) ||
-                !IsInterpreterColdSafe(scanned)) {
-              cold_safe = false;
-              break;
+      }
+      if (attached_shared) {
+        found = native_blocks_.find(guest_pc);
+        if (found == native_blocks_.end() || found->second.block == nullptr) {
+          return BlockRunResult::kNotApplicable;
+        }
+      } else {
+        // 热度门槛：冷块先在解释器里跑够次数再编译。实测唯一 guest PC 约 21.9 万，
+        // 而活跃块上限只有 13.1 万——一次性代码进 JIT 既占代码页又占每块约 530B
+        // 元数据，还会把热块挤出去重编译。计数在决定编译时清零，块被淘汰后必须
+        // 重新积累热度，进一步抑制淘汰/重编译抖动。
+        // 解释器在 JIT 可编译的指令上报过 kIll：本次强制编译，不再受热度门槛约束。
+        const bool force_jit = force_jit_armed_ && force_jit_pc_ == guest_pc;
+  #if defined(__ANDROID__)
+        static const bool hot_compile_off = [] {
+          char off_value[PROP_VALUE_MAX] = {};
+          return __system_property_get("debug.nestvm.jitoff", off_value) > 0 &&
+                 off_value[0] == '1';
+        }();
+        if (!force_jit && hot_compile_off) {
+          return BlockRunResult::kNotApplicable;
+        }
+  #endif
+        if (force_jit) {
+          force_jit_armed_ = false;
+          compile_mandatory_ = true;
+        }
+        const uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
+        JitHotnessEntry* hot_entry = nullptr;
+        if (hotness_threshold != 0) {
+          constexpr uint32_t kHotnessBits = 9;
+          static_assert(A64Cpu::kJitHotnessSize == (size_t{1} << kHotnessBits),
+                        "hotness slot bits must match kJitHotnessSize");
+          const uint32_t hash =
+              static_cast<uint32_t>(guest_pc >> 2) * 2654435761u;
+          JitHotnessEntry& hot = jit_hotness_[hash >> (32 - kHotnessBits)];
+          if (hot.pc != guest_pc) {
+            hot.pc = guest_pc;
+            hot.count = 0;
+            hot.deferrable = 0;
+          }
+          if (hot.deferrable == 0) {
+            // 与解释器解码块同宽（32 条）预扫一次：整块都落在成熟指令族才允许 defer。
+            bool cold_safe = true;
+            for (size_t offset = 0; offset < 32; ++offset) {
+              uint32_t scanned = 0;
+              if (!address_space_.ReadU32(guest_pc + offset * 4, &scanned) ||
+                  !IsInterpreterColdSafe(scanned)) {
+                cold_safe = false;
+                break;
+              }
+            }
+            hot.deferrable = cold_safe ? 1u : 2u;
+          }
+          hot_entry = &hot;
+          if (hot.deferrable == 1u || hot.deferrable == 3u) {
+            // deferrable==3：此前已因进程 JIT 预算满被拒绝过，退避 8 倍门槛
+            // 再试，避免每个热点块隔一小会就重新走一遍完整编译路径。
+            const uint32_t effective =
+                hot.deferrable == 3u ? hotness_threshold * 8u : hotness_threshold;
+            if (++hot.count < effective) {
+              A64JitDeferredStorage().fetch_add(1, std::memory_order_relaxed);
+              return BlockRunResult::kNotApplicable;
+            }
+            hot.count = 0;
+          }
+        }
+        if (!CompileNativeBlock(guest_pc, 64, error)) {
+          if (hot_entry != nullptr && error != nullptr &&
+              error->find("budget exhausted") != std::string::npos) {
+            hot_entry->deferrable = 3u;
+            hot_entry->count = 0;
+          }
+  #if defined(__ANDROID__)
+          static std::atomic<uint32_t> compile_fail_logs{0};
+          if (compile_fail_logs.fetch_add(1, std::memory_order_relaxed) < 16 ||
+              force_jit) {
+            static std::atomic<uint32_t> forced_fail_logs{0};
+            if (!force_jit ||
+                forced_fail_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+              __android_log_print(
+                  ANDROID_LOG_WARN, "NestVmJitCompileFail",
+                  "pc=0x%llx forced=%d err=%s",
+                  static_cast<unsigned long long>(guest_pc), force_jit ? 1 : 0,
+                  error != nullptr ? error->c_str() : "");
             }
           }
-          hot.deferrable = cold_safe ? 1u : 2u;
+  #endif
+          return BlockRunResult::kNotApplicable;
         }
-        hot_entry = &hot;
-        if (hot.deferrable == 1u || hot.deferrable == 3u) {
-          // deferrable==3：此前已因进程 JIT 预算满被拒绝过，退避 8 倍门槛
-          // 再试，避免每个热点块隔一小会就重新走一遍完整编译路径。
-          const uint32_t effective =
-              hot.deferrable == 3u ? hotness_threshold * 8u : hotness_threshold;
-          if (++hot.count < effective) {
-            A64JitDeferredStorage().fetch_add(1, std::memory_order_relaxed);
-            return BlockRunResult::kNotApplicable;
-          }
-          hot.count = 0;
+        found = native_blocks_.find(guest_pc);
+        if (found == native_blocks_.end() || found->second.block == nullptr) {
+          return BlockRunResult::kNotApplicable;
         }
-      }
-      if (!CompileNativeBlock(guest_pc, 64, error)) {
-        if (hot_entry != nullptr && error != nullptr &&
-            error->find("budget exhausted") != std::string::npos) {
-          hot_entry->deferrable = 3u;
-          hot_entry->count = 0;
-        }
-#if defined(__ANDROID__)
-        static std::atomic<uint32_t> compile_fail_logs{0};
-        if (compile_fail_logs.fetch_add(1, std::memory_order_relaxed) < 16 ||
-            force_jit) {
-          static std::atomic<uint32_t> forced_fail_logs{0};
-          if (!force_jit ||
-              forced_fail_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
-            __android_log_print(
-                ANDROID_LOG_WARN, "NestVmJitCompileFail",
-                "pc=0x%llx forced=%d err=%s",
-                static_cast<unsigned long long>(guest_pc), force_jit ? 1 : 0,
-                error != nullptr ? error->c_str() : "");
-          }
-        }
-#endif
-        return BlockRunResult::kNotApplicable;
-      }
-      found = native_blocks_.find(guest_pc);
-      if (found == native_blocks_.end() || found->second.block == nullptr) {
-        return BlockRunResult::kNotApplicable;
+
       }
     }
     block = found->second.block;
@@ -644,6 +776,11 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     for (size_t chained = 0;; ++chained) {
       maybe_promote_chain(current_block);
       NestVmBlockTraceRecord(current_block->meta.block_pc);
+      RecordPcProfile(current_block->meta.block_pc);
+      if (direct_hot_callback_ != nullptr &&
+          ((++direct_hot_tick_ & 63u) == 0)) {
+        direct_hot_callback_(direct_hot_ctx_, current_block->meta.block_pc);
+      }
       if (block_ring) RecordBlockRing(current_block->meta.block_pc, context_);
       if (__builtin_expect(NestVmWatchActive(), 0)) {
         NestVmWatchBlockDump(current_block->meta.block_pc, context_);
@@ -668,6 +805,11 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       if (__builtin_expect(current_lease != nullptr, 1)) {
         current_lease->last_use_tick = ++jit_use_tick_;
       }
+      // 链式执行不回到 C++，共享 LRU 看不到链缓存里持续运行的块；周期性
+      // 把本线程链缓存驻留块 touch 到共享 LRU 头，避免热块被当冷块退休重编。
+      if (__builtin_expect((++chain_touch_tick_ & 4095u) == 0, 0)) {
+        TouchChainResidentSharedBlocks();
+      }
       make_entry(current_block)(&context_, chain_cache_);
       total_ops += current_block->native_instruction_count;
       ++pending_jit_execs_;
@@ -688,7 +830,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
             !boundary_check_(boundary_check_ctx_, *this, error)) {
           break;
         }
-        if (address_space_.CodeEpoch() != code_epoch) break;
+        if (!IsNativeBlockCodeValid(current_block)) break;
       }
       const uint64_t next_pc = context_.pc;
       auto& next_slot =
@@ -696,7 +838,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       if (next_slot.epoch != native_block_table_epoch_ ||
           next_slot.pc != next_pc || next_slot.block == nullptr ||
           next_slot.lease == nullptr ||
-          next_slot.block->code_epoch != code_epoch) {
+          !IsNativeBlockCodeValid(next_slot.block)) {
         break;
       }
       NativeBlock* next_block = next_slot.block;

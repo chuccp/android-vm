@@ -719,7 +719,7 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
       jclass found = Env()->functions->FindClass(host_env, name);
 #if defined(__ANDROID__)
       if (found == nullptr) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmFindClass",
+        NESTVM_DEBUG_LOGI("NestVmFindClass",
                             "miss %s", GuestString(cpu.ReadX(1)).c_str());
       }
 #endif
@@ -1747,7 +1747,7 @@ int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
                                                     std::string* error) {
   VClass* klass = reinterpret_cast<VClass*>(
       DecodeJObject(Env(), reinterpret_cast<jobject>(cpu.ReadX(1))));
-  __android_log_print(ANDROID_LOG_INFO, "NestVmRegNative",
+  NESTVM_DEBUG_LOGI("NestVmRegNative",
                       "entry classarg=0x%llx klass=%p count=%d methods=0x%llx desc=%s",
                       static_cast<unsigned long long>(cpu.ReadX(1)),
                       static_cast<void*>(klass),
@@ -1789,7 +1789,7 @@ int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
     if (klass->descriptor.find("LocusModule") != std::string::npos ||
         klass->descriptor.find("BadgeModule") != std::string::npos ||
         name.find("nativeCreate") != std::string::npos) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmRegNative",
+      NESTVM_DEBUG_LOGI("NestVmRegNative",
                           "klass=%p desc=%s name=%s sig=%s method=%p fn=0x%llx",
                           static_cast<void*>(klass), klass->descriptor.c_str(),
                           name.c_str(), signature.c_str(),
@@ -1799,7 +1799,7 @@ int32_t GuestNativeJniRuntime::RegisterGuestNatives(nativevm::A64Cpu& cpu,
   }
   if (klass->descriptor.find("LocusModule") != std::string::npos ||
       klass->descriptor.find("BadgeModule") != std::string::npos) {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmRegNative",
+    NESTVM_DEBUG_LOGI("NestVmRegNative",
                         "done klass=%p desc=%s count=%d", static_cast<void*>(klass),
                         klass->descriptor.c_str(), count);
   }

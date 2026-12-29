@@ -36,6 +36,8 @@ inline bool PerfDiagnosticsEnabled() {
       __android_log_print(ANDROID_LOG_INFO, tag, __VA_ARGS__);        \
     }                                                                 \
   } while (0)
+#define NESTVM_DEBUG_LOGI(tag, ...) NESTVM_VERBOSE_LOGI(tag, __VA_ARGS__)
 #else
 #define NESTVM_VERBOSE_LOGI(tag, ...) ((void)0)
+#define NESTVM_DEBUG_LOGI(tag, ...) ((void)0)
 #endif
