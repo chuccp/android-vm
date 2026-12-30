@@ -1,3 +1,4 @@
+#include <chrono>
 #include "nativevm/vm_address_space.h"
 #include "nativevm/a64_cpu_jit_internal.h"
 
@@ -33,6 +34,14 @@
 #include <sys/syscall.h>
 #endif
 namespace nestvm::nativevm {
+
+namespace {
+uint64_t RetireNowMs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
 extern thread_local uint64_t g_nestvm_watch_pc;
 extern std::atomic<uint64_t> g_nestvm_stack_watch_lo;
 extern std::atomic<uint64_t> g_nestvm_stack_watch_hi;
@@ -322,6 +331,7 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
                                  GuestMemoryKind kind, uint32_t generation,
                                  size_t page_size) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
+  EraseRetiredOverlappingLocked(begin, begin + size);
   return RegisterLocked(begin, size, protection, name, kind, generation,
                         page_size, error);
 }
@@ -339,6 +349,8 @@ bool GuestAddressSpace::Adopt(void* base, size_t size, int protection,
                       name, kind, generation, page_size, error)) {
     return false;
   }
+  EraseRetiredOverlappingLocked(reinterpret_cast<uintptr_t>(base),
+                                reinterpret_cast<uintptr_t>(base) + size);
   mappings_.push_back(GuestMapping{base, size, protection, kind, page_size,
                                    generation, name});
   return true;
@@ -368,7 +380,25 @@ bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
     }
     const uintptr_t cut_begin = std::max(mapping_begin, begin);
     const uintptr_t cut_end = std::min(mapping_end, end);
-    if (::munmap(reinterpret_cast<void*>(cut_begin), cut_end - cut_begin) != 0) {
+    const size_t cut_size = cut_end - cut_begin;
+    const GuestRange* cut_range = FindRangeLocked(cut_begin);
+    const bool tiny_exec_rwx =
+        cut_size <= 65536 && mapping.kind == GuestMemoryKind::kGeneric &&
+        mapping.name.rfind("guest-mmap", 0) == 0 && cut_range != nullptr &&
+        cut_range->end >= cut_end &&
+        (cut_range->protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+            (PROT_READ | PROT_WRITE | PROT_EXEC);
+    if (tiny_exec_rwx) {
+      ReapRetiredLocked(false);
+      if (::mprotect(reinterpret_cast<void*>(cut_begin), cut_size,
+                     PROT_READ) == 0) {
+        retired_ranges_[cut_begin] =
+            RetiredRange{cut_end, RetireNowMs() + 2000};
+        retired_bytes_ += cut_size;
+      } else if (::munmap(reinterpret_cast<void*>(cut_begin), cut_size) != 0) {
+        host_error = true;
+      }
+    } else if (::munmap(reinterpret_cast<void*>(cut_begin), cut_size) != 0) {
       host_error = true;
     }
     changed = true;
@@ -694,6 +724,51 @@ bool GuestAddressSpace::RegisterLocked(
   return true;
 }
 
+void GuestAddressSpace::ReapRetiredLocked(bool expire_all) {
+  if (retired_ranges_.empty()) return;
+  const uint64_t now = RetireNowMs();
+  for (auto it = retired_ranges_.begin(); it != retired_ranges_.end();) {
+    const bool expired = expire_all || now >= it->second.deadline_ms;
+    const bool too_many = retired_ranges_.size() > 256;
+    const bool too_big = retired_bytes_ > (2u << 20);
+    if (!expired && !too_many && !too_big) { ++it; continue; }
+    const size_t len = it->second.end - it->first;
+    ::munmap(reinterpret_cast<void*>(it->first), len);
+    if (retired_bytes_ >= len) retired_bytes_ -= len; else retired_bytes_ = 0;
+    it = retired_ranges_.erase(it);
+  }
+}
+
+bool GuestAddressSpace::RetiredReadableLocked(uintptr_t address,
+                                              size_t size) const {
+  if (size == 0 || AddOverflows(address, size)) return false;
+  auto it = retired_ranges_.upper_bound(address);
+  if (it == retired_ranges_.begin()) return false;
+  --it;
+  return address >= it->first && address + size <= it->second.end;
+}
+
+void GuestAddressSpace::EraseRetiredOverlappingLocked(uintptr_t begin,
+                                                      uintptr_t end) {
+  if (retired_ranges_.empty()) return;
+  for (auto it = retired_ranges_.begin(); it != retired_ranges_.end();) {
+    if (it->second.end <= begin || it->first >= end) { ++it; continue; }
+    if (it->first >= begin && it->second.end <= end) {
+      const size_t len = it->second.end - it->first;
+      if (retired_bytes_ >= len) retired_bytes_ -= len; else retired_bytes_ = 0;
+      // MAP_FIXED 已覆盖或在 Adopt 前由调用方覆盖该地址，只清记录不再 munmap。
+      it = retired_ranges_.erase(it);
+    } else {
+      // 罕见的部分重叠：直接释放保留页，避免残留交集记录误放行。
+      ::munmap(reinterpret_cast<void*>(it->first),
+               it->second.end - it->first);
+      const size_t len = it->second.end - it->first;
+      if (retired_bytes_ >= len) retired_bytes_ -= len; else retired_bytes_ = 0;
+      it = retired_ranges_.erase(it);
+    }
+  }
+}
+
 void GuestAddressSpace::Clear() {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   for (const GuestMapping& mapping : mappings_) {
@@ -701,6 +776,7 @@ void GuestAddressSpace::Clear() {
       ::munmap(mapping.base, mapping.size);
     }
   }
+  ReapRetiredLocked(true);
   mappings_.clear();
   range_generation_.fetch_add(1, std::memory_order_acq_rel);
   ranges_.clear();
@@ -768,6 +844,7 @@ bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
     }
     return (range->protection & PROT_READ) != 0;
   }
+  if (RetiredReadableLocked(address, size)) return true;
   return nestvm::mem::HostAccessibleRangeCovers(address, size, false);
 }
 
@@ -985,6 +1062,10 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
       range_generation_.load(std::memory_order_acquire);
   const GuestRange* range = FindRangeLocked(address);
   if (range == nullptr || end > range->end) {
+    if (RetiredReadableLocked(address, size)) {
+      std::memcpy(out, reinterpret_cast<const void*>(address), size);
+      return true;
+    }
     if (nestvm::mem::HostAccessibleRangeCovers(address, size, false)) {
       std::memcpy(out, reinterpret_cast<const void*>(address), size);
       return true;
@@ -1029,6 +1110,13 @@ size_t GuestAddressSpace::ReadableBytesFrom(uintptr_t address,
   const uint64_t generation = range_generation_.load(std::memory_order_acquire);
   const GuestRange* range = FindRangeLocked(address);
   if (range == nullptr) {
+    auto rit = retired_ranges_.upper_bound(address);
+    if (rit != retired_ranges_.begin()) {
+      --rit;
+      if (address >= rit->first && address < rit->second.end) {
+        return std::min<size_t>(max_size, rit->second.end - address);
+      }
+    }
     return nestvm::mem::HostAccessibleSpanFrom(address, max_size, false);
   }
   if ((range->protection & PROT_READ) == 0) return 0;
@@ -1080,6 +1168,68 @@ uint64_t GuestAddressSpace::CStringLength(uintptr_t address,
     total += span;
   }
   return total;
+}
+
+bool GuestAddressSpace::MoveMemory(uintptr_t destination, uintptr_t source,
+                                   size_t size) {
+  if (size == 0) return true;
+  if (AddOverflows(destination, size) || AddOverflows(source, size)) return false;
+  if (!IsReadable(source, size) || !IsWritable(destination, size)) return false;
+  if (ReadableBytesFrom(source, size) >= size &&
+      WritableBytesFrom(destination) >= size &&
+      !IsExecutable(destination)) {
+    NoteMemoryWrite();
+    std::memmove(reinterpret_cast<void*>(destination),
+                 reinterpret_cast<const void*>(source), size);
+    return true;
+  }
+  const bool backwards = destination > source && destination < source + size;
+  uint8_t buffer[4096];
+  size_t processed = 0;
+  while (processed < size) {
+    const size_t remaining = size - processed;
+    const size_t want = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+    const size_t probe = backwards ? size - processed - want : processed;
+    const size_t rspan = ReadableBytesFrom(source + probe, want);
+    const size_t wspan = std::min<size_t>(WritableBytesFrom(destination + probe), want);
+    size_t n = rspan < wspan ? rspan : wspan;
+    if (n > want) n = want;
+    if (n == 0) return false;
+    const size_t off = backwards ? size - processed - n : processed;
+    if (!Read(source + off, buffer, n) ||
+        !Write(destination + off, buffer, n)) {
+      return false;
+    }
+    processed += n;
+  }
+  return true;
+}
+
+bool GuestAddressSpace::FillMemory(uintptr_t destination, uint8_t value,
+                                   size_t size) {
+  if (size == 0) return true;
+  if (AddOverflows(destination, size) || !IsWritable(destination, size)) {
+    return false;
+  }
+  if (WritableBytesFrom(destination) >= size &&
+      !IsExecutable(destination)) {
+    NoteMemoryWrite();
+    std::memset(reinterpret_cast<void*>(destination), value, size);
+    return true;
+  }
+  uint8_t buffer[4096];
+  std::memset(buffer, value, sizeof(buffer));
+  size_t processed = 0;
+  while (processed < size) {
+    const size_t remaining = size - processed;
+    const size_t wspan = std::min<size_t>(WritableBytesFrom(destination + processed), remaining);
+    if (wspan == 0) return false;
+    size_t n = wspan < remaining ? wspan : remaining;
+    if (n > sizeof(buffer)) n = sizeof(buffer);
+    if (!Write(destination + processed, buffer, n)) return false;
+    processed += n;
+  }
+  return true;
 }
 
 bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) {

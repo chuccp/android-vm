@@ -74,8 +74,8 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         *error = "nativevm: memset memory fault";
       return finish(false);
     }
-    std::memset(reinterpret_cast<void *>(destination),
-                static_cast<int>(cpu.ReadX(1)), count);
+    address_space_.FillMemory(destination,
+                              static_cast<uint8_t>(cpu.ReadX(1)), count);
     return finish(set_result(destination));
   }
   if (name == "memcpy" || name == "__memcpy_chk") {
@@ -99,8 +99,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
                           (unsigned long long)source, (unsigned long long)count);
     }
 #endif
-    std::memmove(reinterpret_cast<void *>(destination),
-                 reinterpret_cast<const void *>(source), count);
+    address_space_.MoveMemory(destination, source, count);
     return finish(set_result(destination));
   }
   if (name == "__strncpy_chk2" || name == "__strncpy_chk" ||
@@ -155,19 +154,20 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_syscall_error(EFAULT));
     }
     if (name == "wmemset") {
-      std::fill_n(reinterpret_cast<wchar_t *>(destination), count,
-                  static_cast<wchar_t>(cpu.ReadX(1)));
+      const uint32_t value = static_cast<uint32_t>(cpu.ReadX(1));
+      const uint8_t *vp = reinterpret_cast<const uint8_t *>(&value);
+      for (size_t i = 0; i < bytes; ++i) {
+        if (!address_space_.Write(destination + i, vp + (i % sizeof(wchar_t)), 1)) {
+          return finish(set_syscall_error(EFAULT));
+        }
+      }
     } else {
       const uint64_t source = cpu.ReadX(1);
       if (!address_space_.IsReadable(source, bytes)) {
         return finish(set_syscall_error(EFAULT));
       }
-      if (name == "wmemcpy") {
-        std::memcpy(reinterpret_cast<void *>(destination),
-                    reinterpret_cast<const void *>(source), bytes);
-      } else {
-        std::memmove(reinterpret_cast<void *>(destination),
-                     reinterpret_cast<const void *>(source), bytes);
+      if (!address_space_.MoveMemory(destination, source, bytes)) {
+        return finish(set_syscall_error(EFAULT));
       }
     }
     return finish(set_result(destination));
@@ -206,8 +206,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       }
       return finish(false);
     }
-    std::memmove(reinterpret_cast<void *>(destination),
-                 reinterpret_cast<const void *>(source), count);
+    address_space_.MoveMemory(destination, source, count);
     return finish(set_result(destination));
   }
   if (name == "memcmp" || name == "strcmp" || name == "strncmp") {

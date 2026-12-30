@@ -1027,6 +1027,10 @@ struct DirectGuestAutoOptimizer::Impl {
     ElfReader reader;
     bool reader_valid = false;
     bool module_direct = false;
+    // 整模块直执行判定失败（如运行时代码生成/自修改）的模块不允许热点页
+    // 局部提升：页内原生代码可能直接跳转到同模块其它尚未映射为可执行的页，
+    // 或运行期改写代码。整库保持 JIT 才能保证语义与可执行权限一致。
+    bool direct_blocked = false;
     bool funcs_tried = false;
     bool funcs_loaded = false;
     std::vector<FunctionRange> functions;  // 已按 start 升序去重
@@ -1220,6 +1224,7 @@ struct DirectGuestAutoOptimizer::Impl {
       if (has_mmap && has_mprotect && (has_cache_flush || has_memfd)) {
         AUTO_LOGI("module %s moduledirect=skip reason=runtime-codegen",
                   module.short_name.c_str());
+        module.direct_blocked = true;
         return false;
       }
     }
@@ -1231,6 +1236,7 @@ struct DirectGuestAutoOptimizer::Impl {
       if ((seg.flags & 2u) != 0) {
         AUTO_LOGI("module %s moduledirect=skip reason=W+X",
                   module.short_name.c_str());
+        module.direct_blocked = true;
         return false;
       }
       if (seg.memsz == 0) continue;
@@ -2169,7 +2175,7 @@ struct DirectGuestAutoOptimizer::Impl {
         }
       }
       if (pc_module == nullptr) continue;
-      if (pc_module->module_direct) continue;
+      if (pc_module->module_direct || pc_module->direct_blocked) continue;
       const uint32_t pc_offset = static_cast<uint32_t>(pc - pc_module->base);
       if (!EnsureFunctions(*pc_module)) continue;
       ModuleInfo* promote_module = pc_module;
@@ -2191,6 +2197,7 @@ struct DirectGuestAutoOptimizer::Impl {
           }
         }
         if (target_module == nullptr) continue;
+        if (target_module->direct_blocked) continue;
         const uint64_t target_off = target - target_module->base;
         if (target_off > 0xFFFFFFFFull) continue;
         if (!EnsureFunctions(*target_module)) continue;

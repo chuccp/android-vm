@@ -2594,6 +2594,23 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     }
     if (native_result == BlockRunResult::kFailed) {
       result.last_pc = context_.pc;
+      // guest 语义为 RWX 的页在宿主上只能映射为 RX（Android W^X），JIT 生成的
+      // 原生写指令直接写入这类页会触发 SEGV_ACCERR。这里不是真正的 guest 故障：
+      // 用解释器单步重放该指令，GuestAddressSpace::Write 会临时切 RW 写完再恢复
+      // RX（360 加固库 libjiagu 在 RWX 映射上解密/自修改代码时实测命中）。
+      if (fault_kind_ == A64FaultKind::kSegv && fault_address_ != 0 &&
+          address_space_.IsWritable(fault_address_) &&
+          address_space_.IsExecutable(fault_address_)) {
+        fault_kind_ = A64FaultKind::kNone;
+        fault_address_ = 0;
+        std::string step_error;
+        if (Step(&step_error)) {
+          result.steps = step + 1;
+          result.last_pc = context_.pc;
+          continue;
+        }
+        native_error = step_error;
+      }
       bool handled = false;
       A64CallResult failure = make_failure(std::move(native_error), &handled);
       if (handled) continue;

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -117,6 +118,11 @@ class GuestAddressSpace {
   uint64_t CStringLength(uintptr_t address, size_t max_len) const;
   size_t ReadableBytesFrom(uintptr_t address, size_t max_size) const;
   bool WriteU8(uintptr_t address, uint8_t value);
+  // guest 内部 memcpy/memmove/memset 安全路径：目标落在 guest RWX 页（宿主是
+  // RX 以满足 W^X）时不能直接对宿主地址 memmove/memset，必须走 Write 的临时
+  // 切 RW 慢路径；普通数据页保持零拷贝快路径。
+  bool MoveMemory(uintptr_t destination, uintptr_t source, size_t size);
+  bool FillMemory(uintptr_t destination, uint8_t value, size_t size);
   bool WriteU16(uintptr_t address, uint16_t value);
   bool WriteU32(uintptr_t address, uint32_t value);
   bool WriteU64(uintptr_t address, uint64_t value);
@@ -164,6 +170,20 @@ class GuestAddressSpace {
   std::atomic<uint64_t> range_generation_{0};
   std::vector<GuestMapping> mappings_;
   std::vector<GuestRange> ranges_;
+  // 已逻辑 munmap 的极小匿名 RWX 页短暂保留为只读宿主映射：加固壳/反调试类代码
+  // 会先读 /proc/self/maps 再逐个探测其中 rwxp 地址，其它线程的瞬态映射在
+  // munmap 后仍可能被旧快照解引用。保留 2 秒只读页可消除这种慢速 VM 下被放大的
+  // 竞态；只对 <=64KB 的 guest-mmap 匿名 RWX 生效，总量有上限，新映射复用地址
+  // 时会立即清除记录。
+  struct RetiredRange {
+    uintptr_t end = 0;
+    uint64_t deadline_ms = 0;
+  };
+  mutable std::map<uintptr_t, RetiredRange> retired_ranges_;
+  size_t retired_bytes_ = 0;
+  void ReapRetiredLocked(bool expire_all);
+  bool RetiredReadableLocked(uintptr_t address, size_t size) const;
+  void EraseRetiredOverlappingLocked(uintptr_t begin, uintptr_t end);
 };
 
 }  // namespace nestvm::nativevm

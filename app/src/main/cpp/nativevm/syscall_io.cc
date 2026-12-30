@@ -220,6 +220,10 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
     // /proc/self/maps 等延迟到首次 read() 再生成，避免 open 时快照过期。
     if (!ProcPathIsLiveMaps(guest_path)) {
       entry.virtual_data = std::move(projected);
+    } else {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmMapsIO",
+                          "open maps path=%s tid=%d",
+                          guest_path.c_str(), (int)::gettid());
     }
     entry.guest_path = guest_path;
 #if defined(__ANDROID__)
@@ -485,6 +489,10 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
                              virtual_guest_path.size() - 6, 6, "/smaps") == 0;
       virtual_data =
           syscall_internal::GuestMapsDocument(address_space_, smaps);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmMapsIO",
+                          "read maps fd=%llu path=%s len=%zu tid=%d",
+                          (unsigned long long)fd, virtual_guest_path.c_str(),
+                          virtual_data.size(), (int)::gettid());
       std::lock_guard<std::mutex> lock(fd_mutex_);
       auto found = files_.find(fd);
       if (found == files_.end()) return GuestSyscallResult::Error(EBADF);

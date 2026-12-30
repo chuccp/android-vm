@@ -1872,7 +1872,8 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     const uint64_t count = cpu.ReadX(2);
     if (count == 0) { cpu.SetReturnValue(destination); return true; }
     const bool fast = address_space_.ReadableBytesFrom(source, count) >= count &&
-                      address_space_.WritableBytesFrom(destination) >= count;
+                      address_space_.WritableBytesFrom(destination) >= count &&
+                      !address_space_.IsExecutable(destination);
     if (!fast && (!address_space_.IsReadable(source, count) ||
                   !address_space_.IsWritable(destination, count))) {
 #if defined(__ANDROID__)
@@ -1901,8 +1902,15 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       if (error != nullptr) *error = "nativevm: memcpy memory fault";
       return false;
     }
-    std::memmove(reinterpret_cast<void*>(destination),
-                 reinterpret_cast<const void*>(source), count);
+    if (!fast) {
+      if (!address_space_.MoveMemory(destination, source, count)) {
+        if (error != nullptr) *error = "nativevm: memcpy memory fault";
+        return false;
+      }
+    } else {
+      std::memmove(reinterpret_cast<void*>(destination),
+                   reinterpret_cast<const void*>(source), count);
+    }
     cpu.SetReturnValue(destination);
     return true;
   }
@@ -1912,13 +1920,22 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     const uint64_t destination = cpu.ReadX(0);
     const uint64_t count = cpu.ReadX(2);
     if (count == 0) { cpu.SetReturnValue(destination); return true; }
-    const bool fast = address_space_.WritableBytesFrom(destination) >= count;
+    const bool fast = address_space_.WritableBytesFrom(destination) >= count &&
+                      !address_space_.IsExecutable(destination);
     if (!fast && !address_space_.IsWritable(destination, count)) {
       if (error != nullptr) *error = "nativevm: memset memory fault";
       return false;
     }
-    std::memset(reinterpret_cast<void*>(destination),
-                static_cast<int>(cpu.ReadX(1)), count);
+    const uint8_t fill_value = static_cast<uint8_t>(cpu.ReadX(1));
+    if (!fast) {
+      if (!address_space_.FillMemory(destination, fill_value, count)) {
+        if (error != nullptr) *error = "nativevm: memset memory fault";
+        return false;
+      }
+    } else {
+      std::memset(reinterpret_cast<void*>(destination),
+                  static_cast<int>(fill_value), count);
+    }
     cpu.SetReturnValue(destination);
     return true;
   }
