@@ -336,37 +336,32 @@ DirectByteBuffer、RegisterNatives、loadLibrary/JNI_OnLoad 等语义；测试�
   运行/兼容性缺口也一并记录在
   [Guest 运行时实施文档](runtime-implementation.md)。
 
-### 3.8 原生热点库直执行试点（2026-12-28）
+### 3.8 原生直执行（2026-12-30 更新）
 
-- 目标：在 Android/Linux arm64 上复用同 ISA 优势，让纯计算热点库不再经过
-  A64 JIT/解释器，直接以宿主 AArch64 ABI 执行；不替代现有 JIT，只做显式
-  opt-in。
-- 已实现接口：
-  - `ElfImage::ApplyFinalProtections`：按 PT_LOAD 的 PF_R/W/X 把镜像页设为
-    R / RX / RW，拒绝同页 W+X；若 Android SELinux 拒绝对 app 数据目录的
-    MAP_PRIVATE 文件映射 `mprotect(PROT_EXEC)`（execmod），自动把该段复制到
-    同地址匿名页（appdomain JIT execmem）后再设 RX，保留已重定位/初始化字节。
-  - `NativeRuntime::EnableDirectNativeModule(module_base, error)`：模块重定位与
-    initializer 完成后开启直执行；当前拒绝带 PT_TLS 的模块（试点边界）。
-  - `NativeRuntime::CallExportDirect(name, args)`：校验导出地址处于 EXEC 范围后
-    以原生函数指针直接调用，支持最多 8 个整数（x0-x7）参数、x0 返回值；
-    未 opt-in 的导出会被拒绝。
-  - `GuestAddressSpace::IsExecutable` 用于校验直执行地址。
-- 设备验证（emulator-5554，arm64 user 版，Enforcing）：`direct_exec_smoke`
-  在 shell 域与 `run-as com.nestvm.host` 的 app 域均通过，覆盖匿名映射与
-  `host_image_path` 文件映射两条加载路径、W^X 写拒绝、50M 迭代纯计算热点
-  （约 120ms）；`direct_native_runtime_smoke` 验证 JIT 与直执行结果一致、
-  未 opt-in 拒绝、两者共存于同一模块；短函数 `direct_mix` 2 万次调用
-  直执行约 1ms，JIT 约 5.3ms（边界调用开销约 5 倍收益）；长循环稳态 JIT
-  生成质量接近 clang -O2（约 52ms vs 51ms），直执行主要收益在跳过 JIT 编译/
-  解释与调用分发、以及可预测的启动/内存开销。
-- 已知边界（后续推进）：尚不支持 FP/SIMD 参数与返回值、TLS（TPIDR_EL0）、
-  外部符号（bionic/libm/liblog/JNI/GL）直接调用；真实热点库（如 libamapr）
-  需要补齐 compat libc/libm/TLS/JNI/GL 间接表与 per-module 白名单后，才能把
-  guest 内调用点替换为直执行入口。当前 API 适合 host 侧边界的热点纯计算库/
-  回调函数试点。
-- 从试点扩展到模块级默认直执行的完整改造范围、关键设计、分阶段门禁与信任
-  边界决策见 [直执行迁移方案](direct-execution-plan.md)。
+- Android arm64 上默认启用模块级直执行（`debug.nestvm.moduledirect`）和
+  热点函数自动直执行（`debug.nestvm.autodirect`）。通过能力分析的普通
+  Guest 模块直接以宿主 AArch64 代码执行；不满足条件的模块继续走 A64 JIT。
+  两个开关可单独关闭，显式 API（`EnableDirectNativeModule`、
+  `EnableDirectGuestFunction` 等）继续保留。
+- 模块级路径：[direct_guest_auto.cc](../app/src/main/cpp/nativevm/direct_guest_auto.cc)
+  在加载期解析 `.eh_frame`/PLT（有 section 或无 section 的 ELF 都覆盖），
+  扫描 FDE 函数；没有 `.eh_frame`、运行期生成代码、W+X 段、不可处理系统
+  寄存器等模块整模块回退 JIT。通过后在 RX 页快照上登记函数/PLT 入口。
+- 导入与跨模块执行：外部 token 改写为 Guest 可执行 stub，JNIEnv/JavaVM
+  函数表已使用可执行 stub；直执行模块调用 JIT-only 模块时经 guest-call
+  stub 进入嵌套 `A64Cpu`，JIT 入口也能直接进入直执行函数。
+- TLS：直接入口会切换 Guest `TPIDR_EL0`，直执行 smoke 已验证读取 Guest TLS
+  且返回后宿主 TP 恢复；`MSR TPIDR_EL0`、`MRS TPIDRRO_EL0` 仍被模块扫描
+  拒绝。动态 TLS/TLSDESC 仍需专项回归。
+- 加固/运行期代码：无 `.eh_frame` 或运行期生成代码的模块保持 JIT，不修改
+  其 PLT/代码页。当前工作树对 Guest `mprotect(RWX)` 采用 RX 快照 +
+  写时临时 RW 的方式兼容运行期生成代码，宿主页仍保持 W^X。
+- 已知剩余项：直执行故障/Guest 信号、GC STW/session suspend/取消、
+  C++ 异常/`setjmp`/`longjmp`、完整 TLS/原子内存模型、模块卸载/fork
+  生命周期，以及模块级自动直执行的独立回归测试。
+- 安全隔离不是目标：单进程直执行允许 Guest Native 访问宿主地址空间；加固
+  模块只要求能运行并保留 JIT 兜底。完整现状、缺口和后续顺序见
+  [直执行现状与迁移方案](direct-execution-plan.md)。
 
 ## 4. 建议后续顺序
 

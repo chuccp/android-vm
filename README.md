@@ -1,3 +1,7 @@
+**README 语言 / Languages:** [简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [繁體中文](README.zh-TW.md)
+
+**直执行方案 / Direct execution plan:** [简体中文](docs/direct-execution-plan.md) · [English](docs/direct-execution-plan.en.md) · [日本語](docs/direct-execution-plan.ja.md) · [繁體中文](docs/direct-execution-plan.zh-TW.md)
+
 # nestVM
 
 NestVM 是一个运行在 Android 应用进程内的 Guest APK 运行时。它不把 Guest APK
@@ -92,7 +96,7 @@ libnestvm.so
 | `docs/ui-architecture.md` | UI 最终架构规范、组件边界和兼容性验收要求 |
 | `docs/platform-capabilities.md` | 网络、蓝牙、传感器、GPS 和系统能力规范 |
 | `docs/runtime-implementation.md` | Guest 运行时实施文档：去协程化、OS 线程与当前已知缺口 |
-| `docs/direct-execution-plan.md` | Guest Native 从 A64 JIT 迁移到直执行的方案与分阶段门禁 |
+| `docs/direct-execution-plan.md` | Guest Native 直执行现状与迁移方案（简体中文；可切换 English / 日本語 / 繁體中文） |
 
 顶层 `multi-app-a/`、`multi-app-b/` 当前没有加入根
 `settings.gradle.kts`，不属于默认 Gradle 构建图。
@@ -248,7 +252,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\device_tests.ps1
 - [当前框架说明](docs/framework.md)
 - [Guest Native 运行时](docs/native-runtime.md)
 - [Guest 运行时实施文档（去协程化与已知缺口）](docs/runtime-implementation.md)
-- [Guest Native 直执行迁移方案](docs/direct-execution-plan.md)
+- [Guest Native 直执行现状与迁移方案](docs/direct-execution-plan.md)（[English](docs/direct-execution-plan.en.md) · [日本語](docs/direct-execution-plan.ja.md) · [繁體中文](docs/direct-execution-plan.zh-TW.md)）
 - [UI 架构规范（最终版）](docs/ui-architecture.md)
 - [平台能力框架](docs/platform-capabilities.md)
 - [Native 接口](app/src/main/java/com/nestvm/host/NativeBridge.java)

@@ -81,7 +81,8 @@ class GuestAddressSpace {
   // 地址空间独占锁，避免其它 JIT/翻译线程在 mmap MAP_FIXED 替换页面的瞬间从
   // 旧页取指。按连续范围批量处理（单次 memfd/mmap + 单次 ranges 更新），
   // 避免大库整段代码逐页快照时 O(页数 × VMA 数) 的字符串拷贝开销。
-  bool SnapshotExecutableRange(uintptr_t begin, size_t size, std::string* error);
+  bool SnapshotExecutableRange(uintptr_t begin, size_t size, std::string* error,
+                               bool guest_writable = false);
   bool SnapshotExecutablePage(uintptr_t begin, size_t size, std::string* error) {
     return SnapshotExecutableRange(begin, size, error);
   }

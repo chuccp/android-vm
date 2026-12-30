@@ -521,7 +521,8 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
 }
 
 bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
-                                               std::string* error) {
+                                               std::string* error,
+                                               bool guest_writable) {
   const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
   if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
     if (error != nullptr) *error = "nativevm: invalid host page size";
@@ -554,7 +555,14 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
     if (error != nullptr) *error = "nativevm: page snapshot outside guest memory";
     return false;
   }
-  if (any_exec) return true;  // 已经可执行。
+  // 目标语义权限：guest 要求 RWX 时宿主页仍然只映射 RX（Android 应用域
+  // 不允许 W^X），但 ranges_ 记录 WRITE|EXEC，后续 guest 写入经
+  // GuestAddressSpace::Write 临时切 RW 写完再切回 RX。
+  const int target_protection =
+      PROT_READ | PROT_EXEC | (guest_writable ? PROT_WRITE : 0);
+  if (any_exec) {
+    // 已经处于可执行快照页：只需更新 guest 语义保护位（例如 RX->RWX）。
+  } else {
   std::vector<uint8_t> copy(size);
   std::memcpy(copy.data(), reinterpret_cast<const void*>(begin), size);
   // 不能 mmap(MAP_FIXED, 匿名 RW)+memcpy+再 mprotect RX：mmap 清零到 memcpy
@@ -606,6 +614,7 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
       return false;
     }
   }
+  }
   TouchCodeLocked(begin, size);
   std::vector<GuestRange> updated;
   updated.reserve(ranges_.size() + 2);
@@ -622,7 +631,7 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
     GuestRange changed = range;
     changed.begin = std::max(range.begin, begin);
     changed.end = std::min(range.end, end);
-    changed.protection = PROT_READ | PROT_EXEC;
+    changed.protection = target_protection;
     updated.push_back(std::move(changed));
     if (range.end > end) {
       GuestRange right = range;
@@ -1178,7 +1187,29 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
     return false;
   }
   NoteMemoryWrite();
-  std::memcpy(reinterpret_cast<void*>(address), data, size);
+  if ((range->protection & PROT_EXEC) != 0 &&
+      (range->protection & PROT_WRITE) != 0) {
+    // guest 语义 RWX 页：宿主页是只读+可执行（Android W^X），写时临时
+    // 切 RW，写完立刻恢复 RX，避免 execmod/WX 崩溃。
+    const uintptr_t host_page =
+        static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    if (host_page == 0 || (host_page & (host_page - 1)) != 0) {
+      return false;
+    }
+    const uintptr_t page_begin = address & ~(host_page - 1);
+    const uintptr_t page_end = (end + host_page - 1) & ~(host_page - 1);
+    if (::mprotect(reinterpret_cast<void*>(page_begin),
+                   page_end - page_begin, PROT_READ | PROT_WRITE) != 0) {
+      return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(address), data, size);
+    if (::mprotect(reinterpret_cast<void*>(page_begin),
+                   page_end - page_begin, PROT_READ | PROT_EXEC) != 0) {
+      return false;
+    }
+  } else {
+    std::memcpy(reinterpret_cast<void*>(address), data, size);
+  }
   // 只有可执行映射中的写入才可能修改 guest 指令，通用数据写入无需推进
   // code_epoch，否则会不必要地清空 JIT 块缓存。
   if ((range->protection & PROT_EXEC) != 0) {

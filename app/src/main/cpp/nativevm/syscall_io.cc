@@ -61,6 +61,18 @@ void NameAnonVma(void* base, size_t size, const char* name) {
 #endif
 }
 
+bool ProcPathIsLiveMaps(const std::string& path) {
+  if (path.rfind("/proc/", 0) != 0) return false;
+  // Linux 的 /proc/<pid>/maps 与 smaps 在 read() 时由 seq_file 即时生成，不能
+  // 在 open() 时快照：加固库会先 mmap 临时页、再读 /proc/self/maps，中间可能
+  // munmap；open 时快照会让它拿到已失效的 VMA 并解引用（宝宝巴士 libjiagu
+  // 实测就死在读取已 munmap 的匿名 RWX 页）。改成首次 read() 时生成快照。
+  const size_t n = path.size();
+  if (n >= 5 && path.compare(n - 5, 5, "/maps") == 0) return true;
+  if (n >= 6 && path.compare(n - 6, 6, "/smaps") == 0) return true;
+  return false;
+}
+
 bool SyscallCancelled(GuestThreadManager& threads) {
   GuestThread* thread = threads.Current();
   return thread != nullptr && thread->should_cancel_at_point();
@@ -205,7 +217,10 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
       ++guest_fd;
     FdEntry entry;
     entry.host_fd = -1;
-    entry.virtual_data = std::move(projected);
+    // /proc/self/maps 等延迟到首次 read() 再生成，避免 open 时快照过期。
+    if (!ProcPathIsLiveMaps(guest_path)) {
+      entry.virtual_data = std::move(projected);
+    }
     entry.guest_path = guest_path;
 #if defined(__ANDROID__)
     if (nestvm::runtime::VerboseDiagnosticsEnabled() && guest_path == "/proc/self/status") {
@@ -356,6 +371,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   int host_fd = -1;
   size_t virtual_offset = 0;
   std::string virtual_data;
+  std::string virtual_guest_path;
   int flags = 0;
   std::shared_ptr<EventState> event;
   std::shared_ptr<TimerState> timer;
@@ -375,6 +391,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
     if (host_fd < 0) {
       virtual_offset = found->second.virtual_offset;
       virtual_data = found->second.virtual_data;
+      virtual_guest_path = found->second.guest_path;
     }
   }
   if (count == 0)
@@ -461,6 +478,18 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
     return GuestSyscallResult::Ok(info.size());
   }
   if (host_fd < 0) {
+    if (ProcPathIsLiveMaps(virtual_guest_path) &&
+        (virtual_offset == 0 || virtual_data.empty())) {
+      const bool smaps = virtual_guest_path.size() >= 6 &&
+                         virtual_guest_path.compare(
+                             virtual_guest_path.size() - 6, 6, "/smaps") == 0;
+      virtual_data =
+          syscall_internal::GuestMapsDocument(address_space_, smaps);
+      std::lock_guard<std::mutex> lock(fd_mutex_);
+      auto found = files_.find(fd);
+      if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
+      found->second.virtual_data = virtual_data;
+    }
     const size_t available =
         virtual_data.size() - std::min(virtual_offset, virtual_data.size());
     const size_t copied =
@@ -643,6 +672,7 @@ GuestSyscallResult GuestSyscallDispatcher::Pread(uint64_t fd, uint64_t address,
                                                  uint64_t offset) {
   int host_fd = -1;
   std::string virtual_data;
+  std::string virtual_guest_path;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(fd);
@@ -650,6 +680,7 @@ GuestSyscallResult GuestSyscallDispatcher::Pread(uint64_t fd, uint64_t address,
       return GuestSyscallResult::Error(EBADF);
     host_fd = found->second.host_fd;
     virtual_data = found->second.virtual_data;
+    virtual_guest_path = found->second.guest_path;
   }
   if (count == 0)
     return GuestSyscallResult::Ok();
@@ -657,6 +688,13 @@ GuestSyscallResult GuestSyscallDispatcher::Pread(uint64_t fd, uint64_t address,
     return GuestSyscallResult::Error(EFAULT);
   }
   if (host_fd < 0) {
+    if (ProcPathIsLiveMaps(virtual_guest_path)) {
+      const bool smaps = virtual_guest_path.size() >= 6 &&
+                         virtual_guest_path.compare(
+                             virtual_guest_path.size() - 6, 6, "/smaps") == 0;
+      virtual_data =
+          syscall_internal::GuestMapsDocument(address_space_, smaps);
+    }
     if (offset >= virtual_data.size())
       return GuestSyscallResult::Ok();
     const size_t copied =
@@ -1713,6 +1751,12 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       size, anonymous ? requested_protection : (PROT_READ | PROT_WRITE),
       mmap_label.empty() ? "guest-mmap" : mmap_label.c_str(), &error,
       GuestMemoryKind::kGeneric, 0, guest_page_size_);
+  if ((arguments[2] & kLinuxProtExec) != 0) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmExecMap",
+                        "mmap result addr=%p size=%zu prot=%d err=%s",
+                        memory, size, static_cast<int>(arguments[2]),
+                        memory == nullptr ? error.c_str() : "");
+  }
   if (memory == nullptr)
     return GuestSyscallResult::Error(ENOMEM);
   if (!anonymous) {
@@ -1764,6 +1808,11 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
 GuestSyscallResult GuestSyscallDispatcher::Munmap(uint64_t address,
                                                   uint64_t length) {
   const size_t size = static_cast<size_t>(AlignUp(length, guest_page_size_));
+  if (size <= 65536) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmExecMap",
+                        "munmap addr=0x%llx len=%zu",
+                        (unsigned long long)address, size);
+  }
   return address_space_.Unmap(address, size, nullptr)
              ? GuestSyscallResult::Ok()
              : GuestSyscallResult::Error(EINVAL);
@@ -1827,18 +1876,29 @@ GuestSyscallResult GuestSyscallDispatcher::Mprotect(uint64_t address,
                           (unsigned long long)address,
                           (unsigned long long)length, protection);
     }
-    if ((protection & kLinuxProtWrite) == 0) {
-      std::string error;
-      if (address_space_.SnapshotExecutableRange(address, size, &error)) {
-        return GuestSyscallResult::Ok();
-      }
-      __android_log_print(ANDROID_LOG_WARN, "NestVmExecMap",
-                          "mprotect RX snapshot failed addr=0x%llx size=%zu %s",
-                          (unsigned long long)address, size, error.c_str());
-      return GuestSyscallResult::Error(EINVAL);
+    // 不管是否同时请求 WRITE，只要请求 PROT_EXEC 就不能直接对 app_data
+    // 文件映射做宿主 mprotect(PROT_EXEC)：Android untrusted_app 会拒绝
+    // execmod（宝宝巴士加固库 libjiagu_64.so 实测 mprotect(RWX) 失败后
+    // JNI_OnLoad 返回 -1）。统一走快照页；RWX 由 ranges_ 保留 guest 写权限，
+    // 写入时由 GuestAddressSpace::Write 临时切 RW 再恢复 RX。
+    const bool guest_writable = (protection & kLinuxProtWrite) != 0;
+    if (guest_writable && !address_space_.IsExecutable(address)) {
+      // 非直执行/JIT 代码页：宿主不能 W+X，Guest 也只需要可写内存来打补丁；
+      // 保留宿主 RW，让 libc memcpy 等兼容调用可直接写入，guest 取指仍走 JIT。
+      return address_space_.Protect(address, size, PROT_READ | PROT_WRITE,
+                                    nullptr)
+                 ? GuestSyscallResult::Ok()
+                 : GuestSyscallResult::Error(EINVAL);
     }
-    // RWX 明确需要可写可执行（部分 native 库的 JIT 只做一次 RWX mmap，
-    // 之后不再 mprotect），继续按原始保护交给 HostProtection。
+    std::string error;
+    if (address_space_.SnapshotExecutableRange(
+            address, size, &error, guest_writable)) {
+      return GuestSyscallResult::Ok();
+    }
+    __android_log_print(ANDROID_LOG_WARN, "NestVmExecMap",
+                        "mprotect exec snapshot failed addr=0x%llx size=%zu %s",
+                        (unsigned long long)address, size, error.c_str());
+    return GuestSyscallResult::Error(EINVAL);
   }
   return address_space_.Protect(address, size, HostProtection(protection),
                                 nullptr)
