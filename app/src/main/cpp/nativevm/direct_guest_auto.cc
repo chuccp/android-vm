@@ -1074,7 +1074,7 @@ struct DirectGuestAutoOptimizer::Impl {
 
   bool ModuleBounds(uint64_t base, uint64_t* mapped_size) const {
     if (runtime == nullptr || mapped_size == nullptr) return false;
-    std::lock_guard<std::recursive_mutex> lock(runtime->module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> lock(runtime->module_mutex_);
     for (const auto& module : runtime->modules_) {
       if (module != nullptr && module->base() == base) {
         *mapped_size = module->mapped_size();
@@ -1135,7 +1135,7 @@ struct DirectGuestAutoOptimizer::Impl {
         for (size_t off = 0; off + 8 <= want; off += 8) {
           uint64_t value = 0;
           std::memcpy(&value, buffer.data() + off, sizeof(value));
-          if (value >= kExternalThunkBase && value < kReturnSentinel &&
+          if (IsExternalThunkAddress(value) &&
               runtime->IsKnownExternalToken(value)) {
             patch_addrs.push_back(cursor + off);
             patch_tokens.push_back(value);
@@ -1200,8 +1200,8 @@ struct DirectGuestAutoOptimizer::Impl {
     // 运行时自生成代码的库会自带缓存刷新助手（__clear_cache /
     // __aarch64_sync_cache_range）并依赖可执行 mmap/mprotect：它们把机器码写进
     // mmap 后直接跳转，这段代码不在模块 FDE/PLT 重写范围内，且按 guest TLS
-    // 语义运行。整库直执行会读到宿主 TLS 并跳到无效地址（知乎
-    // libmsaoaidsec.so 实测 SIGBUS），因此这类库统一留在 JIT（由 VM 完整模拟）。
+    // 语义运行。整库直执行会读到宿主 TLS 并跳到无效地址（实测 SIGBUS），
+    // 因此这类库统一留在 JIT（由 VM 完整模拟）。
     // 只按运行时行为特征（缓存刷新助手 + 可执行映射）判定，不按库名。
     {
       bool has_mmap = false, has_mprotect = false, has_cache_flush = false;
@@ -1462,7 +1462,7 @@ struct DirectGuestAutoOptimizer::Impl {
   void HandleModuleRegistered(uint64_t module_base, const std::string& host_path) {
     uint64_t mapped_size = 0;
     if (!ModuleBounds(module_base, &mapped_size) || mapped_size == 0) return;
-    std::lock_guard<std::recursive_mutex> lock(mutex);
+    std::lock_guard<ForkSafeRecursiveMutex> lock(mutex);
     if (modules.find(module_base) != modules.end()) return;
     ModuleInfo info;
     info.base = module_base;
@@ -1563,7 +1563,7 @@ struct DirectGuestAutoOptimizer::Impl {
   }
 
   void HandleModuleUnloaded(uint64_t module_base) {
-    std::lock_guard<std::recursive_mutex> lock(mutex);
+    std::lock_guard<ForkSafeRecursiveMutex> lock(mutex);
     auto it = modules.find(module_base);
     if (it != modules.end()) {
       const uint64_t end = module_base + it->second.mapped_size;
@@ -2139,7 +2139,7 @@ struct DirectGuestAutoOptimizer::Impl {
   }
 
   void AnalyzeHot() {
-    std::unique_lock<std::recursive_mutex> lock(mutex, std::try_to_lock);
+    std::unique_lock<ForkSafeRecursiveMutex> lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     if (modules.empty()) return;
     struct Candidate {
@@ -2362,7 +2362,7 @@ struct DirectGuestAutoOptimizer::Impl {
   }
 
   NativeRuntime* runtime = nullptr;
-  std::recursive_mutex mutex;
+  ForkSafeRecursiveMutex mutex;
   std::unordered_map<uint64_t, ModuleInfo> modules;
   std::unordered_set<uint64_t> enabled_pages;
   std::atomic<size_t> module_count{0};
@@ -2392,6 +2392,10 @@ void DirectGuestAutoOptimizer::OnModuleRegistered(
 
 void DirectGuestAutoOptimizer::OnModuleUnloaded(uint64_t module_base) {
   if (impl_ != nullptr) impl_->HandleModuleUnloaded(module_base);
+}
+
+void DirectGuestAutoOptimizer::ResetMutexesAfterForkChild() {
+  if (impl_ != nullptr) impl_->mutex.ResetAfterForkChild();
 }
 
 void DirectGuestAutoOptimizer::HotPcThunk(void* ctx, uint64_t pc) {

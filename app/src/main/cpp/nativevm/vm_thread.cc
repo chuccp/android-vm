@@ -670,7 +670,7 @@ void GuestThreadManager::NotifyCancellationAll() {
 
 void GuestThreadManager::RequestSessionCancel() {
   // 必须先递增取消代次再置各线程取消标志：否则线程可能已看到取消并抛出
-  // InternalError 走 ReportUncaught（在高德会触发 JavaCrashHandler），而
+  // InternalError 走 ReportUncaught（在部分大型应用会触发 JavaCrashHandler），而
   // 此时 epoch 尚未变化，抑制逻辑检查不到。
   BumpNativeCancellationEpoch();
   std::vector<std::shared_ptr<GuestThread>> all;

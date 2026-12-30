@@ -454,7 +454,7 @@ bool A64Cpu::ExecuteVectorShiftNarrow(uint32_t instruction,
                                          operation == 0x2F008C00u;
   // SHRN/RSHRN：无符号输入 → 直接截断，不饱和。此前这两个编码漏判，
   // 且掩码把向量修改立即数（如 BIC Vd.4H,#imm）误当成移位窄化，导致
-  // libamapr GL 回调线程每条 BIC 都报 kIll，地图渲染线程反复失败。
+  // GL 回调线程每条 BIC 都报 kIll，渲染线程反复失败。
   const bool plain_unsigned = operation == 0x0F008400u ||
                               operation == 0x0F008C00u;
   if (!signed_result && !unsigned_source && !signed_source_to_unsigned &&
@@ -626,9 +626,9 @@ bool A64Cpu::ExecuteVectorLongMultiply(uint32_t instruction,
 // Advanced SIMD across-lane reductions:
 //   UMAXV/SMAXV, UMINV/SMINV, ADDV, UADDLV/SADDLV,
 //   FMAXV/FMINV, FMAXNMV/FMINNMV.
-// libamapr.so 的热点路径用 UMAXV 把比较结果归约成标量判断是否全部匹配；
+// 媒体/图形库的热点路径会用 UMAXV 把比较结果归约成标量判断是否全部匹配；
 // 解释器必须能独立执行这些指令，否则 JIT 淘汰该块后重入会退化成 guest
-// SIGILL（此前 run137 在 libamapr.so+0x1a7b88c 的 umaxv b0,v0.8b 上触发）。
+// SIGILL（实测在 `umaxv b0, v0.8b` 上触发过）。
 bool A64Cpu::ExecuteVectorAcrossLanes(uint32_t instruction,
                                       uint64_t current_pc, bool* handled,
                                       std::string* error) {

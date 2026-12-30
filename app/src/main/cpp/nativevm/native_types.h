@@ -5,8 +5,17 @@
 
 namespace nestvm::nativevm {
 
-inline constexpr uint64_t kExternalThunkBase = 0xdec0d00000000000ULL;
+// 兼容外部符号（libc/libm/liblog/JNI/GL 等）的地址空间起点。移动端运行时
+// 会把它改到平台 libc 映射的代码段内，使 dlsym 返回的地址、/proc/self/maps
+// 与内存可读性保持一致；宿主单元测试无平台库时保留占位地址。
+inline uint64_t g_external_thunk_base = 0xdec0d00000000000ULL;
+inline constexpr uint64_t kExternalTokenSpan = 0x40000;
 inline constexpr uint64_t kReturnSentinel = 0xdec0dfffffffffffULL;
+
+inline bool IsExternalThunkAddress(uint64_t address) {
+  return address >= g_external_thunk_base &&
+         address < g_external_thunk_base + kExternalTokenSpan;
+}
 
 struct GuestModuleId {
   uint32_t value = 0;

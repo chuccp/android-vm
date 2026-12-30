@@ -914,8 +914,19 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     }
     errno = 0;
     const pid_t pid = ::fork();
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFork",
+                        "fork child_guest=%u result=%d errno=%d parent_host=%d",
+                        child_pid, static_cast<int>(pid), errno,
+                        static_cast<int>(::getpid()));
+#endif
     if (pid == 0) {
       nestvm_mark_fork_child_logging_suppressed();
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFork",
+                          "child enter guest_pid=%u host=%d", child_pid,
+                          static_cast<int>(::getpid()));
+#endif
       cpu.PrivatizeJitCodeAfterForkChild();
       owner.ResetMutexesAfterForkChild();
       forked_child_process_ = true;
@@ -928,6 +939,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
           process_virtual_uid_, process_virtual_group_id_,
           process_virtual_session_id_);
       signals_->SetProcessIdentity(process_virtual_pid_);
+      signals_->SetForkedChild(true);
       syscalls_->SetForkedChild(true);
       A64CallResult called = cpu.CallNested(callback, {callback_argument});
       ::_exit(called.ok ? static_cast<int>(called.value & 0xff) : 127);
@@ -955,8 +967,19 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     }
     errno = 0;
     const pid_t pid = ::fork();
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmFork",
+                        "fork child_guest=%u result=%d errno=%d parent_host=%d",
+                        child_pid, static_cast<int>(pid), errno,
+                        static_cast<int>(::getpid()));
+#endif
     if (pid == 0) {
       nestvm_mark_fork_child_logging_suppressed();
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmFork",
+                          "child enter guest_pid=%u host=%d", child_pid,
+                          static_cast<int>(::getpid()));
+#endif
       cpu.PrivatizeJitCodeAfterForkChild();
       owner.ResetMutexesAfterForkChild();
       forked_child_process_ = true;
@@ -969,6 +992,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
           process_virtual_uid_, process_virtual_group_id_,
           process_virtual_session_id_);
       signals_->SetProcessIdentity(process_virtual_pid_);
+      signals_->SetForkedChild(true);
       syscalls_->SetForkedChild(true);
       return finish(set_result(0));
     } else if (pid > 0) {

@@ -1,5 +1,6 @@
 #include "runtime_lib/diag_log.h"
 #include "nativevm/native_runtime.h"
+#include "diagnostics/device_exam/device_exam_api.h"
 #include "nativevm/direct_guest_auto.h"
 #include "nativevm/fork_mutex_reset.h"
 
@@ -72,8 +73,12 @@ bool NativeRuntime::CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
 }
 
 void NativeRuntime::ResetMutexesAfterForkChild() {
-  // 注意：不重置 native_call_mutex_。fork 发生在当前线程持有的递归锁内，
-  // 该锁的 owner 就是 fork 后唯一存活的线程，保留它以便调用栈正常解锁。
+  // 递归锁在 fork 子进程里按 pthread_self() 保留当前线程持有状态；
+  // 普通锁与子对象锁继续按原逻辑重置。
+  native_call_mutex_.ResetAfterForkChild();
+  module_mutex_.ResetAfterForkChild();
+  if (direct_auto_optimizer_) direct_auto_optimizer_->ResetMutexesAfterForkChild();
+  nestvm::diagnostics::ResetDeviceLibraryLoaderMutexAfterForkChild();
   ResetMutexAfterForkChild(environment_mutex_);
   ResetMutexAfterForkChild(allocation_mutex_);
   ResetMutexAfterForkChild(file_mutex_);
@@ -124,6 +129,18 @@ NativeRuntime::NativeRuntime()
       [this](GuestThread &thread, A64Cpu &cpu, std::string *error) {
         return RunThreadKeyDestructors(thread, cpu, error);
       });
+  {
+    // 先把平台 libc 按真实 ELF 段投影进 guest 地址空间，再把外部兼容符号
+    // 地址放进 libc 的代码段里：dlsym 得到的函数指针、dladdr 基址、
+    // /proc/self/maps 与可读代码页随后全部自洽，而不是裸露在映射外的伪地址。
+    uint64_t libc_exec_base = 0;
+    ProjectPlatformLibrary("/apex/com.android.runtime/lib64/bionic/libc.so",
+                           &libc_exec_base);
+    if (libc_exec_base != 0) {
+      g_external_thunk_base = libc_exec_base;
+    }
+    next_external_token_ = g_external_thunk_base + 0x10001;
+  }
   const char *symbols[] = {
       "__cxa_finalize",
       "__cxa_atexit",
@@ -556,7 +573,7 @@ NativeRuntime::NativeRuntime()
       "__futex_wake_ex",
       "__futex_requeue",
   };
-  uint64_t token = kExternalThunkBase + 1;
+  uint64_t token = g_external_thunk_base + 1;
   for (const char *symbol : symbols) {
     external_symbols_[symbol] = token;
     SetExternalName(token, symbol);
@@ -1317,7 +1334,7 @@ bool NativeRuntime::PrepareJniShell(std::string *error) {
   if (java_vm_table == 0 || java_vm == 0 || jni_env == 0)
     return false;
   constexpr uint64_t kGetEnvOffset = 0x30;
-  const uint64_t get_env_token = kExternalThunkBase + 0x10000;
+  const uint64_t get_env_token = g_external_thunk_base + 0x10000;
   SetExternalName(get_env_token, "jni:GetEnv");
   if (!address_space_.WriteU64(java_vm, java_vm_table) ||
       !address_space_.WriteU64(java_vm_table + kGetEnvOffset, get_env_token)) {
@@ -1681,7 +1698,7 @@ void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
   } else {
     entry.fast_op = 0;
   }
-  const uint64_t offset = token - kExternalThunkBase;
+  const uint64_t offset = token - g_external_thunk_base;
   if (offset < kExternalFastLow) {
     external_fast_low_[offset] = &entry;
   } else if (offset >= 0x10000 && offset - 0x10000 < kExternalFastHigh) {
@@ -1752,7 +1769,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     kRouteFallback = 12,
   };
   ExternalNameEntry* entry = nullptr;
-  const uint64_t token_offset = token - kExternalThunkBase;
+  const uint64_t token_offset = token - g_external_thunk_base;
   if (token_offset < kExternalFastLow) {
     entry = external_fast_low_[token_offset];
   } else if (token_offset >= 0x10000 &&
@@ -2297,7 +2314,7 @@ bool NativeRuntime::OpenVirtualFile(const std::string &path, int flags,
 
 bool NativeRuntime::FindExport(const std::string &name,
                                GuestSymbol *symbol) const {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   auto it = exports_.find(name);
   if (it == exports_.end() || it->second == nullptr || symbol == nullptr)
     return false;
@@ -2308,7 +2325,7 @@ bool NativeRuntime::FindExport(const std::string &name,
 bool NativeRuntime::FindExportInModule(const std::string &name,
                                        uint32_t module_generation,
                                        GuestSymbol *symbol) const {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   if (symbol == nullptr) return false;
   // dlsym(handle, name) 语义：只在指定模块自身的导出表里查找，不受全局
   // 符号组中同名符号（例如多个库都导出的 JNI_OnLoad）影响。
@@ -2327,7 +2344,7 @@ NativeCallResult
 NativeRuntime::CallAddress(uint64_t address,
                            const std::vector<uint64_t> &arguments) {
   NativeCallResult result;
-  std::lock_guard<std::recursive_mutex> call_lock(native_call_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> call_lock(native_call_mutex_);
   if (main_thread_ == nullptr) {
     result.error = "nativevm: main guest thread is not initialized";
     return result;

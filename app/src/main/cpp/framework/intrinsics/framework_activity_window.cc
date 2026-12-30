@@ -5,6 +5,8 @@
 #include "core/builtins_api/classloader.h"
 #include "core/exception.h"
 #include "hostbridge/host_values.h"
+#include "hostbridge/display_metrics.h"
+#include "framework/intrinsics/framework_dialog.h"
 
 namespace nestvm::runtime {
 using namespace object_access;
@@ -972,6 +974,32 @@ Value ResGetConfiguration(VMState& state, VObject* self, const Value* args, size
   // 码按 SCREENLAYOUT_SIZE_MASK 判设备形态全部走错分支（如平板/展开框策略）。
   auto sync_host_config = [](VObject* cfg) {
     if (cfg == nullptr) return;
+    // 窗口配置随当前 guest 显示窗口实时同步：应用自建的 Resources/Configuration
+    // （如 createConfigurationContext 或框架侧包装对象）不会经过启动时的默认
+    // Resources 更新，screenWidthDp/densityDpi 会停在 0/160，应用据此算出的
+    // 缩放/字号比例与直装不同。AOSP 中每个 Resources 的 Configuration 都是
+    // 设备窗口配置的投影，这里在读取时统一对齐。
+    const int32_t gw = GuestWindowWidth();
+    const int32_t gh = GuestWindowHeight();
+    const float gdensity = GuestDensity();
+    if (gw > 0 && gh > 0 && gdensity > 0.01f) {
+      const int32_t dw = static_cast<int32_t>(gw / gdensity);
+      const int32_t dh = static_cast<int32_t>(gh / gdensity);
+      if (VField* f = FindInstanceField(cfg->klass, "screenWidthDp")) SetIField(cfg, f->offset, dw);
+      if (VField* f = FindInstanceField(cfg->klass, "screenHeightDp")) SetIField(cfg, f->offset, dh);
+      if (VField* f = FindInstanceField(cfg->klass, "smallestScreenWidthDp")) {
+        SetIField(cfg, f->offset, dw < dh ? dw : dh);
+      }
+      if (VField* f = FindInstanceField(cfg->klass, "orientation")) {
+        SetIField(cfg, f->offset, gw >= gh ? 2 : 1);
+      }
+      if (VField* f = FindInstanceField(cfg->klass, "densityDpi")) {
+        SetIField(cfg, f->offset, GuestDensityDpi());
+      }
+      if (VField* f = FindInstanceField(cfg->klass, "density")) {
+        SetFField(cfg, f->offset, gdensity);
+      }
+    }
     const char* pairs[][2] = {
         {"screenLayout", "config.screenLayout"},
         {"uiMode", "config.uiMode"},

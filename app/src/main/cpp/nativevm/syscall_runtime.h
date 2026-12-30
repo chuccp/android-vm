@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -28,6 +29,8 @@ inline constexpr uint64_t kEpollCtl = 21;
 inline constexpr uint64_t kEpollPwait = 22;
 inline constexpr uint64_t kPselect6 = 72;
 inline constexpr uint64_t kSignalFd4 = 74;
+inline constexpr uint64_t kRtSigaction = 134;
+inline constexpr uint64_t kRtSigprocmask = 135;
 inline constexpr uint64_t kTimerFdCreate = 85;
 inline constexpr uint64_t kTimerFdSettime = 86;
 inline constexpr uint64_t kTimerFdGettime = 87;
@@ -222,6 +225,10 @@ public:
   void SetSignalDispatcher(GuestSignalDispatcher *signals) {
     signals_ = signals;
   }
+  GuestSyscallResult RtSigaction(uint64_t signal_number, uint64_t act_address,
+                                 uint64_t old_address, uint64_t sigset_size);
+  GuestSyscallResult RtSigprocmask(uint64_t how, uint64_t set_address,
+                                   uint64_t old_address, uint64_t sigset_size);
   GuestSyscallResult PSelect(uint64_t nfds, uint64_t read_set,
                              uint64_t write_set, uint64_t except_set,
                              uint64_t timeout, bool timeout_is_timespec,
@@ -477,6 +484,10 @@ private:
   // PTRACE_TRACEME state: an untraced guest process may hand itself to its
   // parent once; a second TRACEME reports EPERM like Linux.
   bool ptrace_self_traced_ = false;
+  // Guest children currently attached through ptrace (SEIZE/ATTACH until
+  // DETACH). Guest pids are virtualized, so the VM models the attach state
+  // instead of handing host processes to the host tracer.
+  std::set<uint32_t> ptrace_attached_children_;
   uint32_t process_virtual_uid_ = 0;
   uint32_t process_virtual_group_id_ = 0;
   uint32_t process_virtual_session_id_ = 0;

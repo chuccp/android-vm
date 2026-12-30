@@ -1,4 +1,5 @@
 #include "runtime_lib/diag_log.h"
+#include "nativevm/fork_safe_mutex.h"
 #include "core/thread_runtime.h"
 #include "diagnostics/device_exam/device_exam_api.h"
 #include "core/session_hooks.h"
@@ -98,6 +99,9 @@ bool GuestDrawRequestPending(VMState& state);
 }  // namespace nestvm::runtime
 
 namespace nestvm::diagnostics {
+namespace {
+nestvm::nativevm::ForkSafeRecursiveMutex g_device_library_load_mutex;
+}  // namespace
 
 namespace nestvm = ::nestvm;
 
@@ -4826,6 +4830,31 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
             g_session_state.pending_focus_value = 0;
             stop = g_session_state.stop_requested;
           }
+          if (resize_width > 0 && resize_height > 0 && content != nullptr) {
+            run->width = resize_width;
+            run->height = resize_height;
+            nestvm::runtime::SetDialogHostView(content, resize_width, resize_height);
+            semface::VObject* configuration =
+                nestvm::runtime::UpdateGuestWindowConfiguration(s, resize_width, resize_height);
+            if (configuration != nullptr && activity != nullptr) {
+              semface::Value cfg_arg{};
+              cfg_arg.ref = reinterpret_cast<semface::ObjHeader*>(configuration);
+              if (!nestvm::runtime::CallVirtual(
+                      s, activity, "onConfigurationChanged",
+                      {"Landroid/content/res/Configuration;"}, "V", &cfg_arg, 1, nullptr)) {
+                s.ClearException();
+              }
+            }
+            nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            nestvm::runtime::DispatchViewTreeGlobalLayout(s, content);
+            nestvm::runtime::DispatchViewTreePreDraw(s, content);
+            nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
+            // 尺寸变更后统一走下面的 reset_ui 重基：按新宽高导出全量帧，
+            // 避免旧尺寸全量帧与随后重置的协议各发一次。
+            reset_ui = true;
+            ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
+                           std::to_string(resize_height));
+          }
           if (reset_ui) {
             nestvm::bridge::ResetUiBridgeProtocol();
             last_snap = nestvm::framework::BuildSnapshotFromGuest(s, content);
@@ -4843,29 +4872,6 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                 g_session_state.frames.push_back(std::move(full));
               }
             }
-          }
-          if (resize_width > 0 && resize_height > 0 && content != nullptr) {
-            run->width = resize_width;
-            run->height = resize_height;
-            nestvm::runtime::SetDialogHostView(content, resize_width, resize_height);
-            semface::VObject* configuration =
-                nestvm::runtime::UpdateGuestWindowConfiguration(s, resize_width, resize_height);
-            if (configuration != nullptr && activity != nullptr) {
-              semface::Value cfg_arg{};
-              cfg_arg.ref = reinterpret_cast<semface::ObjHeader*>(configuration);
-              if (!nestvm::runtime::CallVirtual(
-                      s, activity, "onConfigurationChanged",
-                      {"Landroid/content/res/Configuration;"}, "V", &cfg_arg, 1, nullptr)) {
-                s.ClearException();
-              }
-            }
-            nestvm::bridge::ResetUiBridgeProtocol();
-            nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
-            nestvm::runtime::DispatchViewTreeGlobalLayout(s, content);
-            nestvm::runtime::DispatchViewTreePreDraw(s, content);
-            nestvm::framework::PerformTraversals(s, content, resize_width, resize_height);
-            ProgressAppend("session window resize=" + std::to_string(resize_width) + "x" +
-                           std::to_string(resize_height));
           }
           {
             static std::chrono::steady_clock::time_point beat_last{};
@@ -5798,13 +5804,17 @@ std::string DescribeGuestException(nestvm::runtime::ObjHeader* ex) {
   return out;
 }
 
+void ResetDeviceLibraryLoaderMutexAfterForkChild() {
+  g_device_library_load_mutex.ResetAfterForkChild();
+}
+
 // LibraryLoader 实装（docs 07 章 16.2 设备端）：真 loader，不伪造。
 bool DeviceLibraryLoader(const std::string& name, std::string* error) {
   // System.loadLibrary 可能被多个 guest 线程并发调用（如 provider 初始化期与
   // 启动工作线程同时触发）。AOSP linker 对 dlopen 串行化并支持同线程重入；
   // 这里同样串行化整段解析/提取/加载，避免并发修改已加载库表与 ELF 重定位。
-  static std::recursive_mutex load_mutex;
-  std::lock_guard<std::recursive_mutex> load_lock(load_mutex);
+  std::lock_guard<nestvm::nativevm::ForkSafeRecursiveMutex> load_lock(
+      g_device_library_load_mutex);
   ExamDeviceContext* ctx = CurrentExam();
   LibLoadRecord rec;
   rec.name = name;

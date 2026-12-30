@@ -657,7 +657,7 @@ bool A64Cpu::ExecuteFpScalar(uint32_t instruction, uint64_t current_pc,
   // 写 D/S 低 64/32 位并清零寄存器其余字节；向量形式按 Q 与元素宽度逐 lane。
   // 统一覆盖标量（0x5E.../0x7E...）与向量（0x0E/0x4E/0x6E...）形式：
   // 旧掩码 0xCFBFFFFF 锁死 bit28=0（排除标量）且 bit22=0（排除 D/2D），
-  // 导致 libamap 热路径上的 `fcvtzs s1, s9`（0x5EA1B921）报 unsupported。
+  // 导致大型应用热路径上的 `fcvtzs s1, s9`（0x5EA1B921）报 unsupported。
   // 0x8FBFFC00 去掉 Q(30)/U(29)/sz(22)/Rd(4:0)/Rn(9:5) 字段。
   if ((instruction & 0x8FBFFC00u) == 0x0EA1B800u) {
     const bool scalar_form = (instruction & 0x10000000u) != 0;
@@ -725,7 +725,7 @@ bool A64Cpu::ExecuteFpScalar(uint32_t instruction, uint64_t current_pc,
   }
   // 向量定点转换（带 #fbits 的 FCVTZS/FCVTZU/SCVTF/UCVTF，Q=0/1 向量形式）：
   // 布局 0 Q U 011110 immh immb opcode[15:10] Rn Rd，immh:immb(7bit)=2*esize-fbits；
-  // opcode=0x3F 是 FCVTZS/U，0x39 是 SCVTF/UCVTF。libamap 色彩/坐标换算热路径
+  // opcode=0x3F 是 FCVTZS/U，0x39 是 SCVTF/UCVTF。渲染类应用色彩/坐标换算热路径
   // 使用 `fcvtzu.2s v0, v0, #0x1`(0x2F3FFC00) 等指令。
   {
     const uint32_t fixed_mask = instruction & 0x9F80FC00u;

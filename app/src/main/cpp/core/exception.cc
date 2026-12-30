@@ -400,6 +400,22 @@ void ThrowOutOfMemoryError(VMState& state, std::string_view msg) {
 }
 
 void ThrowArithmeticException(VMState& state, std::string_view msg) {
+#if defined(__ANDROID__)
+  if (msg == "divide by zero") {
+    int index = 0;
+    for (auto it = state.frame_stack.rbegin();
+         it != state.frame_stack.rend() && index < 20; ++it) {
+      const Frame* f = *it;
+      if (f == nullptr || f->method == nullptr) continue;
+      const VMethod* m = f->method;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDiv0",
+                          "#%d %s.%s pc=%u owner=%p", index++,
+                          m->declaring != nullptr
+                              ? m->declaring->descriptor.c_str() : "?",
+                          m->name.c_str(), f->dex_pc, f->owner);
+    }
+  }
+#endif
   state.ThrowNew("Ljava/lang/ArithmeticException;", msg);
 }
 

@@ -24,7 +24,8 @@ public final class SurfaceHost {
 
     // 与 NativeSetGuestWindowSize / NativeSetAppProcessWindowSize 的钳制口径一致。
     public static final int MIN_GUEST_WIDTH = 320;
-    public static final int MAX_GUEST_WIDTH = 2048;
+    // 与物理屏幕常见宽度对齐（超过 2048 的 2K/2400 级面板不压缩 guest 布局）。
+    public static final int MAX_GUEST_WIDTH = 4096;
     public static final int MIN_GUEST_HEIGHT = 480;
     public static final int MAX_GUEST_HEIGHT = 4096;
 
@@ -120,7 +121,10 @@ public final class SurfaceHost {
         return sceneView != null && sceneView.hideIme();
     }
 
+    private boolean fullSceneRequestPending;
     public void requestFullScene() {
+        if (fullSceneRequestPending) return;
+        fullSceneRequestPending = true;
         try {
             if (processId > 0) {
                 NativeBridge.nativeRequestAppProcessSnapshot(processId);
@@ -148,9 +152,15 @@ public final class SurfaceHost {
             if (width <= 0 || height <= 0) return;
             boolean viewportChanged = lastViewportWidth > 0 && lastViewportHeight > 0
                     && (width != lastViewportWidth || height != lastViewportHeight);
+            boolean firstLayout = lastViewportWidth == 0 || lastViewportHeight == 0;
+            boolean windowMismatch = width != windowWidth || height != windowHeight;
             lastViewportWidth = width;
             lastViewportHeight = height;
-            if (viewportChanged && listener.canResize()) {
+            // 首次布局也要校正：会话按状态栏显示时的视口创建，guest 进入全屏
+            // 隐藏状态栏后视口可能已经变大；只等“下一次变化”会永远保持旧尺寸，
+            // 画面被居中/黑边或按旧宽高比排版。
+            if ((viewportChanged || (firstLayout && windowMismatch))
+                    && listener.canResize()) {
                 resizeForViewport(view, width, height);
             }
             view.setPivotX(0f);
@@ -258,7 +268,9 @@ public final class SurfaceHost {
             sceneView = new SceneView(activity);
             sceneView.setApkPath(apkPath);
         }
+        boolean fullFrame = SceneCodec.frameKind(data, offset, length) == SceneCodec.KIND_FULL;
         if (!sceneView.setScene(data, offset, length)) return false;
+        if (fullFrame) fullSceneRequestPending = false;
         if (root != sceneView) {
             root = sceneView;
             showSurface(sceneView);

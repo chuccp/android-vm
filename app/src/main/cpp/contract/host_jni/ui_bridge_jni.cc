@@ -242,12 +242,22 @@ Java_com_nestvm_host_NativeBridge_nativeDecodeSceneResourceBitmap(JNIEnv* env, j
   const uint32_t* src =
       reinterpret_cast<const uint32_t*>(payload->data() + 8);
   uint32_t* out = static_cast<uint32_t*>(dst);
-  // Android ARGB_8888 内存字节序为 R,G,B,A（小端 u32=0xAABBGGRR）；
-  // guest payload 是 Java int 像素 0xAARRGGBB（小端内存 B,G,R,A），交换 R/B。
+  // Android ARGB_8888 位图内部要求 premultiplied alpha，内存字节序 R,G,B,A；
+  // guest 侧像素为 straight alpha 的 Java int 0xAARRGGBB（小端 B,G,R,A）。
+  // 交换 R/B 的同时按 alpha 预乘，否则透明的白色像素在宿主合成时会被当成
+  // 未预乘的亮色叠加出来（白底/白边瑕疵）。
   for (uint64_t i = 0; i < count; ++i) {
     const uint32_t px = src[i];
-    out[i] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) |
-             ((px & 0x000000FFu) << 16);
+    const uint32_t a = px >> 24;
+    uint32_t r = (px >> 16) & 0xFFu;
+    uint32_t g = (px >> 8) & 0xFFu;
+    uint32_t b = px & 0xFFu;
+    if (a != 255u) {
+      r = (r * a + 127u) / 255u;
+      g = (g * a + 127u) / 255u;
+      b = (b * a + 127u) / 255u;
+    }
+    out[i] = (a << 24) | (b << 16) | (g << 8) | r;
   }
   AndroidBitmap_unlockPixels(env, bitmap);
   return bitmap;
@@ -306,25 +316,27 @@ static jobject DecodeArgbPayloadToHostBitmap(JNIEnv* env,
     const uint8_t* src_row = src_argb + static_cast<size_t>(y) * row_bytes;
     uint8_t* dst_row = static_cast<uint8_t*>(dst) +
                         static_cast<size_t>(y) * info.stride;
-    int32_t x = 0;
-#if defined(__aarch64__)
-    for (; x + 16 <= width; x += 16) {
-      uint8x16x4_t in = vld4q_u8(src_row + static_cast<size_t>(x) * 4);
-      uint8x16x4_t out;
-      out.val[0] = in.val[2];
-      out.val[1] = in.val[1];
-      out.val[2] = in.val[0];
-      out.val[3] = in.val[3];
-      vst4q_u8(dst_row + static_cast<size_t>(x) * 4, out);
-    }
-#endif
-    for (; x < width; ++x) {
+    // 源为 straight ARGB（内存 B,G,R,A），宿主 Bitmap 需要 premul RGBA。
+    for (int32_t x = 0; x < width; ++x) {
       const uint8_t* p = src_row + static_cast<size_t>(x) * 4;
       uint8_t* q = dst_row + static_cast<size_t>(x) * 4;
-      q[0] = p[2];  // R
-      q[1] = p[1];  // G
-      q[2] = p[0];  // B
-      q[3] = p[3];  // A
+      const uint32_t a = p[3];
+      if (a == 255u) {
+        q[0] = p[2];  // R
+        q[1] = p[1];  // G
+        q[2] = p[0];  // B
+        q[3] = 255u;
+      } else if (a == 0u) {
+        q[0] = 0u;
+        q[1] = 0u;
+        q[2] = 0u;
+        q[3] = 0u;
+      } else {
+        q[0] = static_cast<uint8_t>((p[2] * a + 127u) / 255u);
+        q[1] = static_cast<uint8_t>((p[1] * a + 127u) / 255u);
+        q[2] = static_cast<uint8_t>((p[0] * a + 127u) / 255u);
+        q[3] = static_cast<uint8_t>(a);
+      }
     }
   }
   AndroidBitmap_unlockPixels(env, bitmap);

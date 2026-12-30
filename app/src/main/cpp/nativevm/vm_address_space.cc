@@ -339,7 +339,10 @@ bool GuestAddressSpace::Register(uintptr_t begin, size_t size, int protection,
 bool GuestAddressSpace::Adopt(void* base, size_t size, int protection,
                               const std::string& name, std::string* error,
                               GuestMemoryKind kind, uint32_t generation,
-                              size_t page_size) {
+                              size_t page_size, uint64_t file_offset,
+                              bool file_backed, bool has_file_identity,
+                              uint32_t dev_major, uint32_t dev_minor,
+                              uint64_t inode) {
   if (base == nullptr) {
     if (error != nullptr) *error = "nativevm: cannot adopt null mapping";
     return false;
@@ -348,6 +351,16 @@ bool GuestAddressSpace::Adopt(void* base, size_t size, int protection,
   if (!RegisterLocked(reinterpret_cast<uintptr_t>(base), size, protection,
                       name, kind, generation, page_size, error)) {
     return false;
+  }
+  for (GuestRange& range : ranges_) {
+    if (range.begin != reinterpret_cast<uintptr_t>(base)) continue;
+    range.file_offset = file_offset;
+    range.file_backed = file_backed;
+    range.has_file_identity = has_file_identity;
+    range.dev_major = dev_major;
+    range.dev_minor = dev_minor;
+    range.inode = inode;
+    break;
   }
   EraseRetiredOverlappingLocked(reinterpret_cast<uintptr_t>(base),
                                 reinterpret_cast<uintptr_t>(base) + size);
@@ -451,6 +464,18 @@ bool GuestAddressSpace::Unmap(uintptr_t begin, size_t size,
   return true;
 }
 
+namespace {
+void SliceGuestRange(const GuestRange& source, uintptr_t new_begin,
+                     uintptr_t new_end, GuestRange* out) {
+  *out = source;
+  out->begin = new_begin;
+  out->end = new_end;
+  if (source.kind == GuestMemoryKind::kModuleImage && source.file_backed) {
+    out->file_offset = source.file_offset + (new_begin - source.begin);
+  }
+}
+}  // namespace
+
 bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
                                 std::string* error) {
   if (size == 0 || AddOverflows(begin, size)) {
@@ -508,18 +533,21 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
       continue;
     }
     if (range.begin < begin) {
-      GuestRange left = range;
-      left.end = begin;
+      GuestRange left;
+      SliceGuestRange(range, range.begin, begin, &left);
       updated.push_back(std::move(left));
     }
-    GuestRange changed = range;
-    changed.begin = std::max(range.begin, begin);
-    changed.end = std::min(range.end, end);
+    GuestRange changed;
+    SliceGuestRange(range, std::max(range.begin, begin),
+                    std::min(range.end, end), &changed);
     changed.protection = protection;
+    changed.host_writable = (protection & (PROT_WRITE | PROT_EXEC)) ==
+                            (PROT_WRITE | PROT_EXEC);
+    changed.visible_only = false;
     updated.push_back(std::move(changed));
     if (range.end > end) {
-      GuestRange right = range;
-      right.begin = end;
+      GuestRange right;
+      SliceGuestRange(range, end, range.end, &right);
       updated.push_back(std::move(right));
     }
   }
@@ -535,7 +563,14 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
             last.protection == range.protection && last.kind == range.kind &&
             last.page_size == range.page_size &&
             last.generation == range.generation &&
-            last.code_epoch == range.code_epoch && last.name == range.name) {
+            last.code_epoch == range.code_epoch && last.name == range.name &&
+            last.host_writable == range.host_writable &&
+            last.visible_only == range.visible_only &&
+            (last.kind != GuestMemoryKind::kModuleImage ||
+             (last.file_backed == range.file_backed &&
+              (!last.file_backed ||
+               last.file_offset + (last.end - last.begin) ==
+                   range.file_offset)))) {
           last.end = range.end;
           continue;
         }
@@ -548,6 +583,132 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
   ranges_ = std::move(updated);
   range_generation_.fetch_add(1, std::memory_order_release);
   return true;
+}
+
+bool GuestAddressSpace::ProtectVisible(uintptr_t begin, size_t size,
+                                       int protection, std::string* error,
+                                       uint64_t file_offset, const char* label,
+                                       bool file_backed) {
+  if (size == 0 || AddOverflows(begin, size)) {
+    if (error != nullptr) *error = "nativevm: invalid visible mprotect range";
+    return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  const uintptr_t span_end = begin + size;
+  uintptr_t covered = begin;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= covered) continue;
+    if (range.begin > covered) break;
+    if (range.end > covered) covered = range.end;
+    if (covered >= span_end) break;
+  }
+  if (covered < span_end) {
+    if (error != nullptr) *error = "nativevm: visible mprotect outside guest memory";
+    return false;
+  }
+  const uintptr_t end = begin + size;
+  bool code_affecting = (protection & PROT_EXEC) != 0;
+  bool protection_changed = false;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= begin || range.begin >= end) continue;
+    if ((range.protection & PROT_EXEC) != 0) code_affecting = true;
+    if (range.protection != protection) protection_changed = true;
+  }
+  if (code_affecting && protection_changed) TouchCodeLocked(begin, size);
+  std::vector<GuestRange> updated;
+  updated.reserve(ranges_.size() + 2);
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= begin || range.begin >= end) {
+      updated.push_back(range);
+      continue;
+    }
+    if (range.begin < begin) {
+      GuestRange left;
+      SliceGuestRange(range, range.begin, begin, &left);
+      updated.push_back(std::move(left));
+    }
+    GuestRange changed;
+    SliceGuestRange(range, std::max(range.begin, begin),
+                    std::min(range.end, end), &changed);
+    changed.protection = protection;
+    changed.host_writable = true;
+    changed.visible_only = true;
+    if (label != nullptr) {
+      changed.name = label;
+      changed.kind = GuestMemoryKind::kGeneric;
+    }
+    if (file_backed) {
+      if (file_offset != ~uint64_t{0}) {
+        changed.file_offset = file_offset + (changed.begin - begin);
+      }
+    } else {
+      changed.file_backed = false;
+      changed.file_offset = 0;
+    }
+    updated.push_back(std::move(changed));
+    if (range.end > end) {
+      GuestRange right;
+      SliceGuestRange(range, end, range.end, &right);
+      updated.push_back(std::move(right));
+    }
+  }
+  std::vector<GuestRange> merged;
+  merged.reserve(updated.size());
+  for (GuestRange& range : updated) {
+    if (!merged.empty()) {
+      GuestRange& last = merged.back();
+      if (last.end == range.begin &&
+          last.protection == range.protection && last.kind == range.kind &&
+          last.page_size == range.page_size &&
+          last.generation == range.generation &&
+          last.code_epoch == range.code_epoch && last.name == range.name &&
+          last.host_writable == range.host_writable &&
+            last.visible_only == range.visible_only &&
+            (last.kind != GuestMemoryKind::kModuleImage ||
+             (last.file_backed == range.file_backed &&
+              (!last.file_backed ||
+               last.file_offset + (last.end - last.begin) ==
+                   range.file_offset)))) {
+        last.end = range.end;
+        continue;
+      }
+    }
+    merged.push_back(std::move(range));
+  }
+  range_generation_.fetch_add(1, std::memory_order_acq_rel);
+  ranges_ = std::move(merged);
+  range_generation_.fetch_add(1, std::memory_order_release);
+  return true;
+}
+
+bool GuestAddressSpace::IsVisibleOnlyRange(uintptr_t begin, size_t size) const {
+  if (size == 0 || AddOverflows(begin, size)) return false;
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const uintptr_t end = begin + size;
+  uintptr_t covered = begin;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= covered) continue;
+    if (range.begin > covered) return false;
+    if (!range.visible_only) return false;
+    if (range.end > covered) covered = range.end;
+    if (covered >= end) return true;
+  }
+  return covered >= end;
+}
+
+bool GuestAddressSpace::IsHostExecutableRange(uintptr_t begin, size_t size) const {
+  if (size == 0 || AddOverflows(begin, size)) return false;
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const uintptr_t end = begin + size;
+  uintptr_t covered = begin;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= covered) continue;
+    if (range.begin > covered) return false;
+    if ((range.protection & PROT_EXEC) == 0 || range.visible_only) return false;
+    if (range.end > covered) covered = range.end;
+    if (covered >= end) return true;
+  }
+  return covered >= end;
 }
 
 bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
@@ -569,7 +730,8 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
   // 校验整段已被映射、可读、非可写、非可执行（调用方已按 ELF PT_LOAD 检查过，
   // 这里在锁内再校验一次，防止并发 Protect/Unmap 改变状态）。
   uintptr_t covered = begin;
-  bool any_exec = false;
+  bool any_host_exec = false;
+  bool any_visible_only = false;
   for (const GuestRange& range : ranges_) {
     if (range.end <= covered) continue;
     if (range.begin > covered) break;
@@ -577,7 +739,13 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
       if (error != nullptr) *error = "nativevm: page snapshot not readable";
       return false;
     }
-    if ((range.protection & PROT_EXEC) != 0) any_exec = true;
+    if ((range.protection & PROT_EXEC) != 0) {
+      if (range.visible_only) {
+        any_visible_only = true;
+      } else {
+        any_host_exec = true;
+      }
+    }
     if (range.end > covered) covered = range.end;
     if (covered >= end) break;
   }
@@ -590,14 +758,14 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
   // GuestAddressSpace::Write 临时切 RW 写完再切回 RX。
   const int target_protection =
       PROT_READ | PROT_EXEC | (guest_writable ? PROT_WRITE : 0);
-  if (any_exec) {
+  if (any_host_exec && !any_visible_only) {
     // 已经处于可执行快照页：只需更新 guest 语义保护位（例如 RX->RWX）。
   } else {
   std::vector<uint8_t> copy(size);
   std::memcpy(copy.data(), reinterpret_cast<const void*>(begin), size);
   // 不能 mmap(MAP_FIXED, 匿名 RW)+memcpy+再 mprotect RX：mmap 清零到 memcpy
   // 完成之间存在零指令窗口，其它解释/JIT 线程读到 0x00000000 会触发 guest
-  // SIGILL（高德 AutoDirect 提升 libamaploc.so 页时实测命中）。也不能直接
+  // SIGILL（直执行提升可执行页时实测命中）。也不能直接
   // 对 app_data 文件映射 mprotect(PROT_EXEC)（SELinux 禁止）。这里先把有效
   // 指令写入 memfd，再用 MAP_FIXED 直接映射成 RX：VA 原子切换到已填充内容
   // 的可执行页，无零窗口，且与 JIT 的 execmem 映射同一放行路径。整个连续段
@@ -654,19 +822,20 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
       continue;
     }
     if (range.begin < begin) {
-      GuestRange left = range;
-      left.end = begin;
+      GuestRange left;
+      SliceGuestRange(range, range.begin, begin, &left);
       updated.push_back(std::move(left));
     }
-    GuestRange changed = range;
-    changed.begin = std::max(range.begin, begin);
-    changed.end = std::min(range.end, end);
+    GuestRange changed;
+    SliceGuestRange(range, std::max(range.begin, begin),
+                    std::min(range.end, end), &changed);
     changed.protection = target_protection;
+    changed.host_writable = false;
+    changed.visible_only = false;
     updated.push_back(std::move(changed));
     if (range.end > end) {
-      GuestRange right = range;
-      right.begin = end;
-      right.begin = end;
+      GuestRange right;
+      SliceGuestRange(range, end, range.end, &right);
       updated.push_back(std::move(right));
     }
   }
@@ -679,7 +848,14 @@ bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
           last.protection == range.protection && last.kind == range.kind &&
           last.page_size == range.page_size &&
           last.generation == range.generation &&
-          last.code_epoch == range.code_epoch && last.name == range.name) {
+          last.code_epoch == range.code_epoch && last.name == range.name &&
+            last.host_writable == range.host_writable &&
+            last.visible_only == range.visible_only &&
+            (last.kind != GuestMemoryKind::kModuleImage ||
+             (last.file_backed == range.file_backed &&
+              (!last.file_backed ||
+               last.file_offset + (last.end - last.begin) ==
+                   range.file_offset)))) {
         last.end = range.end;
         continue;
       }
@@ -714,7 +890,9 @@ bool GuestAddressSpace::RegisterLocked(
   // range_generation_ 去失效全局缓存：新增映射只影响全新地址，旧缓存项
   // 仍然有效。仅 Unmap/Protect/Clear 改变既有区间时才递增 generation。
   GuestRange range{begin, end, protection, kind, page_size,
-                   generation, code_epoch_.load(std::memory_order_relaxed), name};
+                   generation, code_epoch_.load(std::memory_order_relaxed), name,
+                   (protection & (PROT_WRITE | PROT_EXEC)) ==
+                       (PROT_WRITE | PROT_EXEC)};
   const auto position = std::lower_bound(
       ranges_.begin(), ranges_.end(), begin,
       [](const GuestRange& existing, uintptr_t value) {
@@ -925,6 +1103,26 @@ bool GuestAddressSpace::IsExecutable(uintptr_t address) const {
   return range != nullptr && (range->protection & PROT_EXEC) != 0;
 }
 
+bool GuestAddressSpace::HostWritableExecutableRange(uintptr_t address,
+                                                    size_t size) const {
+  if (size == 0 || AddOverflows(address, size)) return false;
+  const uintptr_t end = address + size;
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  uintptr_t covered = address;
+  for (const GuestRange& range : ranges_) {
+    if (range.end <= covered) continue;
+    if (range.begin > covered) break;
+    if ((range.protection & (PROT_WRITE | PROT_EXEC)) !=
+            (PROT_WRITE | PROT_EXEC) ||
+        !range.host_writable) {
+      return false;
+    }
+    if (range.end > covered) covered = range.end;
+    if (covered >= end) break;
+  }
+  return covered >= end;
+}
+
 bool GuestAddressSpace::HasExecutableRange() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   for (const GuestRange& range : ranges_) {
@@ -954,6 +1152,15 @@ uint64_t GuestAddressSpace::CodeEpochFor(uintptr_t address) const {
   }
   return range->code_epoch;
 }
+
+bool GuestAddressSpace::IsRuntimeGeneratedExecutable(
+    uintptr_t address) const {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  const GuestRange* range = FindRangeLocked(address);
+  return range != nullptr && (range->protection & PROT_EXEC) != 0 &&
+         !range->file_backed;
+}
+
 
 uint64_t GuestAddressSpace::CodeTouchSeq() const {
   return code_touch_seq_.load(std::memory_order_acquire);
@@ -1177,7 +1384,8 @@ bool GuestAddressSpace::MoveMemory(uintptr_t destination, uintptr_t source,
   if (!IsReadable(source, size) || !IsWritable(destination, size)) return false;
   if (ReadableBytesFrom(source, size) >= size &&
       WritableBytesFrom(destination) >= size &&
-      !IsExecutable(destination)) {
+      (!IsExecutable(destination) ||
+       HostWritableExecutableRange(destination, size))) {
     NoteMemoryWrite();
     std::memmove(reinterpret_cast<void*>(destination),
                  reinterpret_cast<const void*>(source), size);
@@ -1212,7 +1420,8 @@ bool GuestAddressSpace::FillMemory(uintptr_t destination, uint8_t value,
     return false;
   }
   if (WritableBytesFrom(destination) >= size &&
-      !IsExecutable(destination)) {
+      (!IsExecutable(destination) ||
+       HostWritableExecutableRange(destination, size))) {
     NoteMemoryWrite();
     std::memset(reinterpret_cast<void*>(destination), value, size);
     return true;
@@ -1338,9 +1547,10 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
   }
   NoteMemoryWrite();
   if ((range->protection & PROT_EXEC) != 0 &&
-      (range->protection & PROT_WRITE) != 0) {
-    // guest 语义 RWX 页：宿主页是只读+可执行（Android W^X），写时临时
-    // 切 RW，写完立刻恢复 RX，避免 execmod/WX 崩溃。
+      (range->protection & PROT_WRITE) != 0 && !range->host_writable) {
+    // guest 语义 RWX 页但宿主页是只读+可执行（memfd 快照/Android W^X）：
+    // 写时临时切 RW，写完立刻恢复 RX，避免 execmod/WX 崩溃。匿名 execmem
+    // 页宿主本身保持 RWX（host_writable=true），走下面的直接 memcpy 快路径。
     const uintptr_t host_page =
         static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
     if (host_page == 0 || (host_page & (host_page - 1)) != 0) {

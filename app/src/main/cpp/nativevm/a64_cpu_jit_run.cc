@@ -635,7 +635,15 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
           force_jit_armed_ = false;
           compile_mandatory_ = true;
         }
-        const uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
+        uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
+        if (!force_jit && hotness_threshold != 0 &&
+            address_space_.IsRuntimeGeneratedExecutable(guest_pc)) {
+          // 运行时生成/解密出的可执行页通常是线性一次性执行的代码（例如
+          // 启动期解密、动态代码生成），重放次数远达不到常规热块门槛；
+          // 留在解释器会把启动拖慢一个数量级。这类页首次执行即编译，
+          // 内存仍由全局 JIT 代码预算与 LRU 淘汰兜底。
+          hotness_threshold = 0;
+        }
         if (hotness_threshold != 0) {
           std::atomic<uint32_t>& counter =
               g_jit_hotness_counters[JitHotnessSlot(guest_pc)];

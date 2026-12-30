@@ -23,6 +23,7 @@
 #include "nativevm/vm_signal.h"
 #include "nativevm/vm_thread.h"
 #include "nativevm/syscall_runtime.h"
+#include "nativevm/fork_safe_mutex.h"
 
 namespace nestvm::nativevm {
 
@@ -294,6 +295,8 @@ private:
   void ReleaseGuestAllocation(uint64_t address);
   uint64_t AllocateGuestString(const std::string &value, std::string *error);
   uint64_t ResolveDlopen(uint64_t path_address, int flags);
+  uint64_t ProjectPlatformLibrary(const std::string& guest_path,
+                                  uint64_t* exec_base_out);
   uint64_t ResolveDlsym(uint64_t handle, uint64_t name_address);
   int ResolveDlclose(uint64_t handle, A64Cpu &cpu, std::string *error);
   std::vector<uint64_t> DlopenModuleScope(uint64_t root_base) const;
@@ -312,11 +315,11 @@ private:
   std::unique_ptr<GuestHeapAllocator> guest_heap_;
   // Android/bionic 动态链接器全局锁语义：ELF 装载、重定位、模块表与导出表
   // 更新必须串行；recursive 以允许 JNI_OnLoad/构造函数/回调内重入 dlopen。
-  mutable std::recursive_mutex module_mutex_;
+  mutable ForkSafeRecursiveMutex module_mutex_;
   std::vector<std::unique_ptr<ElfImage>> modules_;
   // 全局导出表只存指向各 ElfImage::symbols_ 稳定节点的指针（unordered_map
   // 节点地址不随 rehash 失效；模块卸载时先 erase），避免每符号重复一份 24B
-  // GuestSymbol（知乎/高德多库合计 ~10 万导出，省 ~1.5MB+缓存）。
+  // GuestSymbol（大型多库应用合计 ~10 万导出，省 ~1.5MB+缓存）。
   std::unordered_map<nestvm::runtime::VmString, const GuestSymbol*,
                      TransparentStringHash, std::equal_to<>>
       exports_;
@@ -369,7 +372,7 @@ private:
   // Guest Java threads can invoke guest native methods concurrently. All
   // top-level calls currently share main_thread_'s A64 context and stack, so
   // serialize access until per-thread native contexts exist.
-  std::recursive_mutex native_call_mutex_;
+  ForkSafeRecursiveMutex native_call_mutex_;
   std::mutex environment_mutex_;
   std::map<std::string, std::string> environment_;
   std::map<std::string, uint64_t, std::less<>> environment_strings_;
@@ -392,6 +395,8 @@ private:
   std::set<uint64_t> dl_owned_modules_;
   std::set<uint64_t> dl_global_modules_;
   std::set<uint64_t> dl_platform_handles_;
+  std::map<std::string, uint64_t> platform_library_bases_;
+  std::map<std::string, uint64_t> platform_library_exec_bases_;
   std::map<uint64_t, uint64_t> dl_phdr_infos_;
   std::map<uint64_t, GuestTlsdescRelocation> tlsdesc_entries_;
   std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>>
@@ -417,7 +422,7 @@ private:
   std::mutex pthread_key_mutex_;
   std::map<uint32_t, uint64_t> pthread_key_destructors_;
   A64Cpu::ExternalCall external_fallback_;
-  uint64_t next_external_token_ = kExternalThunkBase + 0x10001;
+  uint64_t next_external_token_ = 0;
   uint32_t next_module_generation_ = 1;
   uint32_t next_pthread_key_ = 0;
   uint64_t guest_java_vm_ = 0;

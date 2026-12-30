@@ -203,7 +203,7 @@ inline int HostProtection(int guest_protection) {
   if ((guest_protection & kLinuxProtExec) != 0) {
     // guest 也可能请求可执行映射（例如 native 库自己的 JIT/自修改代码）：
     // 直执行模块会真的跳进这块内存，必须保留 PROT_EXEC，否则库写入合法代码后
-    // 跳转会以 SEGV_ACCERR 崩溃（知乎 libmsaoaidsec.so 实测）。
+    // 跳转会以 SEGV_ACCERR 崩溃（实测）。
     protection |= PROT_READ | PROT_EXEC;
   }
   return protection;
@@ -269,25 +269,34 @@ inline std::string ReadHostText(const std::string &path) {
 }
 
 inline std::string GuestMappingLabel(const GuestRange &range) {
+  auto visible_label = [](const std::string &name) -> std::string {
+    if (name.empty()) return "";
+    if (name.find("@classes.dex") != std::string::npos) {
+      return "[anon:dalvik-classes.dex extracted in memory from base.apk]";
+    }
+    if (name.rfind("guest-", 0) == 0 || name.find("nestvm") != std::string::npos) {
+      return "[anon:libc_malloc]";
+    }
+    return name;
+  };
   switch (range.kind) {
   case GuestMemoryKind::kModuleImage:
-    return range.name.empty() ? "[anon:guest-module]" : range.name;
+    return range.name.empty() ? "" : visible_label(range.name);
   case GuestMemoryKind::kStack:
-    return "[stack]";
+    return "[anon:stack_and_tls]";
   case GuestMemoryKind::kHeap:
     return "[heap]";
   case GuestMemoryKind::kTls:
-    return "[anon:guest-tls]";
+    return "[anon:stack_and_tls]";
   case GuestMemoryKind::kJitMetadata:
-    return "[anon:nestvm-jit]";
+    return "[anon:dalvik-jit-code-cache]";
   case GuestMemoryKind::kGuard:
-    return "[anon:guest-guard]";
   case GuestMemoryKind::kIo:
-    return "[anon:guest-io]";
+    return "[anon:libc_malloc]";
   case GuestMemoryKind::kGeneric:
-    return range.name.empty() ? "[anon:nestvm]" : range.name;
+    return visible_label(range.name);
   }
-  return "[anon:nestvm]";
+  return "[anon:libc_malloc]";
 }
 
 inline std::string GuestMapsDocument(const GuestAddressSpace &space,
@@ -296,16 +305,34 @@ inline std::string GuestMapsDocument(const GuestAddressSpace &space,
   const std::vector<GuestRange> ranges = space.SnapshotRanges();
   for (const GuestRange &range : ranges) {
     if (range.begin >= range.end) continue;
+    const bool module_hole =
+        range.kind == GuestMemoryKind::kModuleImage && range.protection == 0;
     char permissions[5] = {(range.protection & PROT_READ) != 0 ? 'r' : '-',
                            (range.protection & PROT_WRITE) != 0 ? 'w' : '-',
                            (range.protection & PROT_EXEC) != 0 ? 'x' : '-',
                            'p', '\0'};
-    char prefix[96];
-    std::snprintf(prefix, sizeof(prefix),
-                  "%012llx-%012llx %s 00000000 00:00 0 ",
-                  static_cast<unsigned long long>(range.begin),
-                  static_cast<unsigned long long>(range.end), permissions);
-    output << prefix << GuestMappingLabel(range) << '\n';
+    char prefix[160];
+    if (module_hole || !range.has_file_identity) {
+      std::snprintf(prefix, sizeof(prefix),
+                    "%012llx-%012llx %s %08llx 00:00 0 ",
+                    static_cast<unsigned long long>(range.begin),
+                    static_cast<unsigned long long>(range.end), permissions,
+                    module_hole
+                        ? 0ULL
+                        : static_cast<unsigned long long>(range.file_offset));
+    } else {
+      std::snprintf(prefix, sizeof(prefix),
+                    "%012llx-%012llx %s %08llx %02x:%02x %llu ",
+                    static_cast<unsigned long long>(range.begin),
+                    static_cast<unsigned long long>(range.end), permissions,
+                    static_cast<unsigned long long>(range.file_offset),
+                    range.dev_major, range.dev_minor,
+                    static_cast<unsigned long long>(range.inode));
+    }
+    // 真实内核保留的 PT_LOAD 保护空洞显示为独立的 ---p 匿名 VMA（无路径），
+    // 与文件映射段之间的地址间隙一致。
+    output << prefix << (module_hole ? std::string() : GuestMappingLabel(range))
+           << '\n';
     if (smaps) {
       output << "Size:              " << ((range.end - range.begin) / 1024)
              << " kB\n"

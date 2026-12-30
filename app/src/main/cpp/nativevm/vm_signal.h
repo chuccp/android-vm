@@ -25,12 +25,21 @@ class GuestSignalDispatcher {
   ~GuestSignalDispatcher();
 
   static bool IsSignalSymbol(const std::string& name);
+  void SetForkedChild(bool forked_child) { forked_child_process_ = forked_child; }
+
   void SetProcessIdentity(uint32_t process_id) {
     process_id_ = process_id != 0 ? process_id
                                   : static_cast<uint32_t>(::getpid());
   }
   bool HandleExternal(const std::string& name, A64Cpu& cpu,
                       std::string* error);
+  // rt_sigaction/rt_sigprocmask 原始系统调用（arm64 kernel struct sigaction 布局）。
+  bool SyscallRtSigaction(uint64_t signal_number, uint64_t act_address,
+                          uint64_t old_address, uint64_t sigset_size,
+                          int* out_errno);
+  bool SyscallRtSigprocmask(uint64_t how, uint64_t set_address,
+                            uint64_t old_address, uint64_t sigset_size,
+                            GuestThread* caller, int* out_errno);
   bool SendProcessSignal(int signal_number);
   bool HasPendingSignal(uint64_t mask);
   bool WaitForPendingSignal(uint64_t mask, bool nonblocking,
@@ -104,6 +113,7 @@ class GuestSignalDispatcher {
   std::mutex stop_mutex_;
   std::condition_variable stop_cv_;
   uint32_t process_id_ = 0;
+  bool forked_child_process_ = false;
 };
 
 }  // namespace nestvm::nativevm

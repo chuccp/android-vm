@@ -21,6 +21,7 @@ class DirectGuestAutoOptimizer {
 
   void OnModuleRegistered(uint64_t module_base, const std::string& host_path);
   void OnModuleUnloaded(uint64_t module_base);
+  void ResetMutexesAfterForkChild();
 
   static void HotPcThunk(void* ctx, uint64_t pc);
   void OnHotPc(uint64_t pc);

@@ -1410,6 +1410,20 @@ bool NativeManager::LoadGuestNativeLibrary(
                                      : library_path.substr(basename_slash + 1);
     guest_virtual_path =
         "/data/app/" + guest_process_package_ + "/lib/arm64/" + basename;
+    const std::string app_prefix =
+        "/files/apps/" + guest_process_package_ + "/";
+    const size_t app_pos = library_path.find(app_prefix);
+    if (app_pos != std::string::npos) {
+      const std::string suffix =
+          library_path.substr(app_pos + app_prefix.size());
+      if (suffix.rfind("nativeLibDir/", 0) != 0 && !suffix.empty()) {
+        // 从应用数据目录（安装时解压/释放）加载的库，真实设备上其映射
+        // 路径就是 /data/data/<pkg>/<suffix>；只有 APK nativeLibDir 的库
+        // 才呈现为 /data/app/<pkg>/lib/arm64/<basename>。
+        guest_virtual_path = "/data/data/" + guest_process_package_ + "/" +
+                             suffix;
+      }
+    }
   }
   const auto load_started = std::chrono::steady_clock::now();
   nativevm::NativeLoadResult loaded =

@@ -7,11 +7,20 @@
 #include <chrono>
 #include <poll.h>
 #include <thread>
+#include <unistd.h>
 
 namespace nestvm::nativevm {
 namespace {
 
 constexpr uint64_t kGuestTmSize = 56;
+
+// 取消唤醒管道只用于打断阻塞睡眠；若读到残留字节却未处于取消状态，
+// 必须排空，否则 poll 会立刻返回可读，睡眠循环会满核空转。
+void DrainWakePipe(int wake_fd) {
+  char drain[64];
+  while (::read(wake_fd, drain, sizeof(drain)) > 0) {
+  }
+}
 
 bool ReadGuestTm(const GuestAddressSpace &space, uint64_t address,
                  struct tm *result) {
@@ -85,7 +94,15 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
       if (wake_fd >= 0) {
         struct pollfd pfd { wake_fd, POLLIN, 0 };
         int r = ::poll(&pfd, 1, timeout_ms);
-        if (r > 0) continue;  // 顶层 should_cancel_at_point 会立刻返回
+        if (r > 0) {
+          if ((pfd.revents & POLLIN) != 0) {
+            DrainWakePipe(wake_fd);
+          } else {
+            // 管道异常（HUP/ERR/NVAL）时 poll 会持续立即返回，退化为定时睡眠。
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+          }
+          continue;
+        }
         if (r < 0 && errno != EINTR) {
           std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
         }
@@ -173,7 +190,15 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
       if (wake_fd >= 0) {
         struct pollfd pfd { wake_fd, POLLIN, 0 };
         int r = ::poll(&pfd, 1, timeout_ms);
-        if (r > 0) continue;
+        if (r > 0) {
+          if ((pfd.revents & POLLIN) != 0) {
+            DrainWakePipe(wake_fd);
+          } else {
+            const struct timespec delay{0, static_cast<long>(timeout_ms * 1000)};
+            ::nanosleep(&delay, nullptr);
+          }
+          continue;
+        }
         if (r < 0 && errno != EINTR) {
           const struct timespec delay{0, static_cast<long>(timeout_ms * 1000)};
           ::nanosleep(&delay, nullptr);

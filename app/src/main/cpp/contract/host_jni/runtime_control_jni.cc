@@ -454,10 +454,8 @@ void NativeSetGuestWindowSize(JNIEnv*, jclass, jint width, jint height) {
   nestvm::session::SessionState& session =
       nestvm::session::CurrentSessionState();
   std::lock_guard<std::mutex> lock(session.mu);
-  if (session.active) {
-    session.pending_window_width = w;
-    session.pending_window_height = h;
-  }
+  session.pending_window_width = w;
+  session.pending_window_height = h;
 }
 
 void NativeSetGuestTrace(JNIEnv* env, jclass, jstring patterns) {

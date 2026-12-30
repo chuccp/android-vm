@@ -178,6 +178,22 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
     *ok = false;
     return Value{};
   }
+#if defined(__ANDROID__)
+  if (desc == "Landroid/os/Process;" || desc == "Landroid/internal/os/BinderInternal;") {
+    dex::DexFile* tmp_dex = nullptr;
+    int boot_idx = state.linker->loaders().FindClassDef(
+        state.linker->loaders().boot(), desc, &tmp_dex);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCLDiag",
+                        "desc=%s self=%s st=%p parent=%p p_obj=%p boot_dexes=%zu "
+                        "boot_idx=%d boot_tbl=%d",
+                        desc.c_str(),
+                        (self && self->klass) ? self->klass->descriptor.c_str() : "-",
+                        (void*)st, st ? (void*)st->parent : nullptr,
+                        (parent && parent->loader_object) ? (void*)parent->loader_object : nullptr,
+                        state.linker->loaders().boot()->dex_files.size(), boot_idx,
+                        state.linker->FindBootClass(&state, "Landroid/os/Process;") ? 1 : 0);
+  }
+#endif
 
   // 2. 自身 findClass
   if (VClass* k = FindClassOwnDex(state, self, desc)) {

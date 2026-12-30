@@ -2,6 +2,10 @@
 #include <stdarg.h>
 
 #include <atomic>
+#if defined(__ANDROID__)
+#include <cstring>
+#include <sys/system_properties.h>
+#endif
 
 // fork() 子进程只保留当前线程；父进程其他线程在 fork 瞬间可能正持有
 // ART/liblog 的日志互斥锁，子进程若继续走 __android_log_print 会永久死锁
@@ -11,6 +15,13 @@
 static std::atomic<bool> g_nestvm_fork_child{false};
 
 extern "C" void nestvm_mark_fork_child_logging_suppressed() {
+#if defined(__ANDROID__)
+  char buf[PROP_VALUE_MAX] = {};
+  if (__system_property_get("debug.nestvm.forklog", buf) > 0 &&
+      std::strcmp(buf, "1") == 0) {
+    return;
+  }
+#endif
   g_nestvm_fork_child.store(true, std::memory_order_release);
 }
 

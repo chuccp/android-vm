@@ -9,8 +9,14 @@
 #include <unistd.h>
 #endif
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -31,7 +37,7 @@ extern "C" void NestVmSetDirectStubOwner(NativeRuntime* owner) {
   g_direct_stub_owner.store(owner, std::memory_order_release);
 }
 extern "C" uint64_t NestVmResolveDirectExternalStub(uint64_t token) {
-  if (token < kExternalThunkBase || token >= kReturnSentinel) return 0;
+  if (!IsExternalThunkAddress(token)) return 0;
   NativeRuntime* owner = g_direct_stub_owner.load(std::memory_order_acquire);
   if (owner == nullptr) return 0;
   return owner->EnsureExternalGuestStub(token);
@@ -129,7 +135,7 @@ bool PathMatchesLibrary(const std::string &candidate, const std::string &name) {
 
 std::vector<uint64_t>
 NativeRuntime::DlopenModuleScope(uint64_t root_base) const {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   std::vector<uint64_t> scope;
   std::set<uint64_t> visited;
   std::deque<uint64_t> pending;
@@ -162,8 +168,266 @@ NativeRuntime::DlopenModuleScope(uint64_t root_base) const {
   return scope;
 }
 
+uint64_t NativeRuntime::ProjectPlatformLibrary(const std::string& guest_path,
+                                               uint64_t* exec_base_out) {
+  {
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
+    auto found = platform_library_bases_.find(guest_path);
+    if (found != platform_library_bases_.end()) {
+      if (exec_base_out != nullptr) {
+        auto exec_found = platform_library_exec_bases_.find(guest_path);
+        *exec_base_out = exec_found != platform_library_exec_bases_.end()
+                             ? exec_found->second
+                             : 0;
+      }
+      return found->second;
+    }
+  }
+  const int fd = ::open(guest_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size < 64) {
+    ::close(fd);
+    return 0;
+  }
+  struct LoadSegment {
+    uint64_t offset = 0;
+    uint64_t vaddr = 0;
+    uint64_t filesz = 0;
+    uint64_t memsz = 0;
+    uint32_t flags = 0;
+  };
+  std::vector<LoadSegment> loads;
+  uint64_t relro_start = 0;
+  uint64_t relro_end = 0;
+  {
+    struct Elf64Header {
+      unsigned char ident[16];
+      uint16_t type;
+      uint16_t machine;
+      uint32_t version;
+      uint64_t entry;
+      uint64_t phoff;
+      uint64_t shoff;
+      uint32_t flags;
+      uint16_t ehsize;
+      uint16_t phentsize;
+      uint16_t phnum;
+      uint16_t shentsize;
+      uint16_t shnum;
+      uint16_t shstrndx;
+    };
+    struct Elf64ProgramHeader {
+      uint32_t type;
+      uint32_t flags;
+      uint64_t offset;
+      uint64_t vaddr;
+      uint64_t paddr;
+      uint64_t filesz;
+      uint64_t memsz;
+      uint64_t align;
+    };
+    Elf64Header header {};
+    if (::pread(fd, &header, sizeof(header), 0) !=
+            static_cast<ssize_t>(sizeof(header)) ||
+        std::memcmp(header.ident, "\x7f" "ELF", 4) != 0 ||
+        header.ident[4] != 2 || header.ident[5] != 1 ||
+        header.machine != 183 || header.phentsize != sizeof(Elf64ProgramHeader) ||
+        header.phnum == 0 || header.phnum > 64) {
+      ::close(fd);
+      return 0;
+    }
+    std::vector<Elf64ProgramHeader> phdrs(header.phnum);
+    const size_t ph_bytes =
+        static_cast<size_t>(header.phnum) * sizeof(Elf64ProgramHeader);
+    if (::pread(fd, phdrs.data(), ph_bytes,
+                static_cast<off_t>(header.phoff)) !=
+        static_cast<ssize_t>(ph_bytes)) {
+      ::close(fd);
+      return 0;
+    }
+    for (const auto& ph : phdrs) {
+      if (ph.type == 1 && ph.memsz != 0) {
+        LoadSegment load;
+        load.offset = ph.offset;
+        load.vaddr = ph.vaddr;
+        load.filesz = ph.filesz;
+        load.memsz = ph.memsz;
+        load.flags = ph.flags;
+        loads.push_back(load);
+      } else if (ph.type == 0x6474e552 /* PT_GNU_RELRO */) {
+        relro_start = ph.vaddr;
+        relro_end = ph.vaddr + ph.memsz;
+      }
+    }
+  }
+  if (loads.empty()) {
+    ::close(fd);
+    return 0;
+  }
+  const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  const auto align_down = [page](uint64_t value) {
+    return value & ~static_cast<uint64_t>(page - 1);
+  };
+  const auto align_up = [page](uint64_t value) {
+    return (value + page - 1) & ~static_cast<uint64_t>(page - 1);
+  };
+  uint64_t min_vaddr = UINT64_MAX;
+  uint64_t max_end = 0;
+  for (const auto& load : loads) {
+    min_vaddr = std::min(min_vaddr, align_down(load.vaddr));
+    max_end = std::max(max_end, align_up(load.vaddr + load.memsz));
+  }
+  if (min_vaddr >= max_end) {
+    ::close(fd);
+    return 0;
+  }
+  const uint64_t span = max_end - min_vaddr;
+  void* reservation =
+      ::mmap(nullptr, static_cast<size_t>(span), PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (reservation == MAP_FAILED) {
+    ::close(fd);
+    return 0;
+  }
+  const uintptr_t base = reinterpret_cast<uintptr_t>(reservation);
+  struct ProjectedRange {
+    uintptr_t begin = 0;
+    size_t size = 0;
+    int protection = 0;
+    uint64_t file_offset = 0;
+    bool file_backed = true;
+    std::string label;
+  };
+  std::vector<ProjectedRange> ranges;
+  bool ok = true;
+  uint64_t exec_base = 0;
+  for (const auto& load : loads) {
+    const int prot = ((load.flags & 4) ? PROT_READ : 0) |
+                     ((load.flags & 2) ? (PROT_READ | PROT_WRITE) : 0) |
+                     ((load.flags & 1) ? (PROT_READ | PROT_EXEC) : 0);
+    const uint64_t seg_begin =
+        align_down(load.vaddr - min_vaddr);
+    const uint64_t seg_end =
+        align_up(load.vaddr - min_vaddr + load.memsz);
+    const uint64_t file_page_off = align_down(load.offset);
+    const uint64_t page_delta = load.offset - file_page_off;
+    const uint64_t file_begin =
+        align_down(load.vaddr - min_vaddr - page_delta);
+    uint64_t file_len = align_up(page_delta + load.filesz);
+    if (file_begin + file_len > seg_end) file_len = seg_end - file_begin;
+    const uint64_t map_len = seg_end - file_begin;
+    if (map_len == 0) continue;
+    int map_prot = prot;
+    // GNU_RELRO 区间由加载器在重定位后降为只读，map 时直接给只读权限，
+    // 同时避免后续需要协调写入。
+    if (relro_end > relro_start && load.vaddr < relro_end &&
+        load.vaddr + load.memsz > relro_start) {
+      // 对完全落在 RELRO 中的页按 RELRO 处理；跨越边界的则仍按段权限映射。
+      const uint64_t relro_begin = align_down(relro_start - min_vaddr);
+      const uint64_t relro_finish = align_up(relro_end - min_vaddr);
+      if (file_begin >= relro_begin && file_begin + map_len <= relro_finish) {
+        map_prot = (prot & ~(PROT_WRITE | PROT_EXEC)) | PROT_READ;
+      }
+    }
+    if (map_prot == 0) map_prot = PROT_READ;
+    if (load.flags & 1) {
+      if (exec_base == 0) exec_base = base + file_begin;
+    }
+    if (file_len != 0) {
+      void* mapped = ::mmap(reinterpret_cast<void*>(base + file_begin),
+                            static_cast<size_t>(file_len), map_prot,
+                            MAP_PRIVATE | MAP_FIXED, fd,
+                            static_cast<off_t>(file_page_off));
+      if (mapped == MAP_FAILED) {
+        ok = false;
+        break;
+      }
+      ProjectedRange r;
+      r.begin = base + file_begin;
+      r.size = static_cast<size_t>(file_len);
+      r.protection = map_prot;
+      r.file_offset = file_page_off;
+      r.file_backed = true;
+      r.label = guest_path;
+      ranges.push_back(std::move(r));
+    }
+    const uint64_t anon_begin = file_begin + file_len;
+    if (anon_begin < seg_end) {
+      void* mapped = ::mmap(reinterpret_cast<void*>(base + anon_begin),
+                            static_cast<size_t>(seg_end - anon_begin), prot,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (mapped == MAP_FAILED) {
+        ok = false;
+        break;
+      }
+      ProjectedRange r;
+      r.begin = base + anon_begin;
+      r.size = static_cast<size_t>(seg_end - anon_begin);
+      r.protection = prot;
+      r.file_offset = 0;
+      r.file_backed = false;
+      r.label = "[anon:.bss]";
+      ranges.push_back(std::move(r));
+    }
+  }
+  if (!ok) {
+    ::munmap(reservation, static_cast<size_t>(span));
+    ::close(fd);
+    return 0;
+  }
+  // 释放段间空洞，保持与真实加载器一致的无 VMA 间隙。
+  uintptr_t cursor = base;
+  for (const auto& r : ranges) {
+    if (r.begin > cursor) {
+      ::munmap(reinterpret_cast<void*>(cursor),
+               static_cast<size_t>(r.begin - cursor));
+    }
+    cursor = r.begin + r.size;
+  }
+  if (cursor < base + span) {
+    ::munmap(reinterpret_cast<void*>(cursor),
+             static_cast<size_t>(base + span - cursor));
+  }
+  const uint32_t dev_major =
+      static_cast<uint32_t>((st.st_dev >> 8) & 0xfff);
+  const uint32_t dev_minor = static_cast<uint32_t>(
+      (st.st_dev & 0xff) | ((st.st_dev >> 12) & 0xfff00));
+  bool register_ok = true;
+  for (const auto& r : ranges) {
+    std::string adopt_error;
+    if (!address_space_.Adopt(reinterpret_cast<void*>(r.begin), r.size,
+                              r.protection, r.label, &adopt_error,
+                              GuestMemoryKind::kGeneric, 1, page,
+                              r.file_offset, r.file_backed, r.file_backed,
+                              dev_major, dev_minor,
+                              static_cast<uint64_t>(st.st_ino))) {
+      register_ok = false;
+      break;
+    }
+  }
+  ::close(fd);
+  if (!register_ok) {
+    return 0;
+  }
+  {
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
+    platform_library_bases_[guest_path] = base;
+    platform_library_exec_bases_[guest_path] = exec_base;
+  }
+  if (exec_base_out != nullptr) *exec_base_out = exec_base;
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmPlatformMap",
+                      "path=%s base=0x%llx exec=0x%llx span=0x%llx",
+                      guest_path.c_str(), (unsigned long long)base,
+                      (unsigned long long)exec_base,
+                      (unsigned long long)span);
+#endif
+  return base;
+}
+
 uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   constexpr int kRtldGlobal = 0x100;
   dl_error_ = 0;
   const std::string path = path_address == 0 ? std::string() : [&] {
@@ -213,9 +477,12 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
                 : art ? "/apex/com.android.art/lib64/"
                       : "/system/lib64/") +
         path;
-    std::string reserve_error;
-    address_space_.Reserve(0x1000, PROT_READ, projected, &reserve_error,
-                           GuestMemoryKind::kGeneric, 1);
+    if (ProjectPlatformLibrary(projected, nullptr) == 0) {
+      // 宿主缺少对应平台库文件（例如单测环境）时退回一页只读占位。
+      std::string reserve_error;
+      address_space_.Reserve(0x1000, PROT_READ, projected, &reserve_error,
+                             GuestMemoryKind::kGeneric, 1);
+    }
 #if defined(__ANDROID__)
 #endif
     return handle;
@@ -310,7 +577,7 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
 }
 
 uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   dl_error_ = 0;
   if (name_address == 0) {
     dl_error_ = AllocateGuestString("nativevm: dlsym null symbol", nullptr);
@@ -348,7 +615,7 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
   } else {
     // RTLD_DEFAULT/RTLD_NEXT：平台兼容库（libc/libm/libz 等）属于系统
     // 全局符号组，优先级高于后加载并设为 GLOBAL 的 App 模块。否则像
-    // libsgmain 这样运行时 dlsym("inflate") 的库可能拿到 libXcdnEngine
+    // 某些运行时 dlsym("inflate") 的库可能拿到其它模块的符号
     // 自带的同名 zlib 实现，与 compat zlib 的 state 哨兵不兼容而崩溃。
     uint64_t platform_symbol = 0;
     if (FindExternalSymbol(name, &platform_symbol)) return platform_symbol;
@@ -369,7 +636,7 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
 
 int NativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
                                   std::string *error) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   dl_error_ = 0;
   if (handle == 0 || handle == 1)
     return 0;
@@ -440,7 +707,7 @@ int NativeRuntime::ResolveDlclose(uint64_t handle, A64Cpu &cpu,
 
 bool NativeRuntime::UnloadGuestLibrary(uint64_t module_base,
                                        std::string *error) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   auto module = std::find_if(
       modules_.begin(), modules_.end(),
       [&](const auto &candidate) { return candidate->base() == module_base; });
@@ -614,7 +881,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
                                      bool allow_unresolved_symbols,
                                      const std::string *host_image_path,
                                      bool defer_direct_registration) {
-  std::unique_lock<std::recursive_mutex> module_lock(module_mutex_);
+  std::unique_lock<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   NativeLoadResult result;
   std::string error;
   if (next_module_generation_ == 0) {
@@ -714,7 +981,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     }
   }
   // libart 公共 C++ ABI 数据符号：OatHeader::kOatVersion 与系统 oat 版本一致
-  // （Android 15 / API 35 为 "244"）。libjiagu 等原生壳通过 dlsym(libart.so)
+  // （Android 15 / API 35 为 "244"）。部分原生加固壳通过 dlsym(libart.so)
   // 读取该符号来判断 ART oat 格式版本。
   if (external_symbols_.find("_ZN3art9OatHeader11kOatVersionE") ==
       external_symbols_.end()) {
@@ -761,7 +1028,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
         }
         // 平台兼容符号（libc/libm/libz/liblog 等）必须优先于无关
         // 模块的全局导出：例如 libXcdnEngine.so 自带了一份 zlib 并导出
-        // inflate，而 libsgmain 需要的是系统 libz 的 inflate；若后者被
+        // inflate，而调用方需要的是系统 libz 的 inflate；若后者被
         // 全局导出抢先绑定，就会把 compat zlib 的哨兵 state=1 当成
         // 真实 z_stream 指针解引用并崩溃。本模块自身符号与 DT_NEEDED
         // 闭包已在前面的 local_modules/自身符号表阶段处理。
@@ -1082,7 +1349,7 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
 NativeLoadResult NativeRuntime::LoadWithDependencies(
     const std::vector<uint8_t> &elf, const std::string &guest_path,
     GuestLibraryResolver resolver, bool run_initializers) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   NativeLoadResult result;
   if (!resolver) {
     result.error = "nativevm: null Guest dependency resolver";
@@ -1405,7 +1672,7 @@ NativeRuntime::CallInternal(uint64_t address,
 
 bool NativeRuntime::EnableDirectNativeModule(uint64_t module_base,
                                              std::string *error) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   for (const auto &module : modules_) {
     if (module == nullptr || module->base() != module_base) continue;
     return module->ApplyFinalProtections(address_space_, error);
@@ -1420,7 +1687,7 @@ bool NativeRuntime::EnableDirectGuestFunction(uint64_t module_base,
                                               std::string *error) {
   std::vector<uint64_t> table;
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     const ElfImage *found = nullptr;
     for (const auto &module : modules_) {
       if (module != nullptr && module->base() == module_base) {
@@ -1471,7 +1738,7 @@ bool NativeRuntime::EnableDirectGuestAddress(uint64_t address,
   const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
   uint64_t module_base = 0;
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     ElfImage* found = nullptr;
     for (const auto& module : modules_) {
       if (module != nullptr && address >= module->base() &&
@@ -1522,7 +1789,7 @@ bool NativeRuntime::EnableDirectGuestAddresses(
   size_t added = 0;
   size_t skipped = 0;
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     for (uint64_t address : addresses) {
       if (address == 0 || (address & 3u) != 0 ||
           !address_space_.IsExecutable(address)) {
@@ -1554,7 +1821,7 @@ bool NativeRuntime::EnableDirectGuestPage(uint64_t address, std::string* error) 
   const uintptr_t page_begin =
       static_cast<uintptr_t>(address & ~(page_size - 1));
   const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   ElfImage* found = nullptr;
   uint64_t module_base = 0;
   for (const auto& module : modules_) {
@@ -1618,7 +1885,7 @@ bool NativeRuntime::EnableDirectGuestImports(
     page_entries[page_begin].push_back(item);
   }
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     ElfImage* found = nullptr;
     for (const auto& item : imports) {
       ElfImage* owner = nullptr;
@@ -1645,7 +1912,7 @@ bool NativeRuntime::EnableDirectGuestImports(
     for (const auto& page : page_entries) {
       const uintptr_t page_begin = page.first;
       const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
-      if (!address_space_.IsExecutable(page_begin)) {
+      if (!address_space_.IsHostExecutableRange(page_begin, page_end)) {
         if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
                                          error)) {
           return false;
@@ -1703,10 +1970,10 @@ bool NativeRuntime::ReadGuestU64(uint64_t address, uint64_t *value) const {
 bool NativeRuntime::ResolveDirectGuestImportToken(const std::string &name,
                                                    uint64_t *token) {
   if (token == nullptr) return false;
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   uint64_t value = 0;
   if (!FindExternalSymbol(name, &value)) return false;
-  if (value < kExternalThunkBase || value >= kReturnSentinel) return false;
+  if (!IsExternalThunkAddress(value)) return false;
   *token = value;
   return true;
 }
@@ -1742,7 +2009,7 @@ bool NativeRuntime::EnableDirectGuestExternalImports(
   const size_t page_size = static_cast<size_t>(page_size64);
   const size_t stub_size = 32;
   const size_t stub_capacity = page_size / stub_size;
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   std::vector<std::pair<uint64_t, void *>> resolved;
   resolved.reserve(imports.size());
   size_t page_used = stub_capacity;  // 强制首批分配新页（不修改已 RX 的旧页）
@@ -1762,7 +2029,7 @@ bool NativeRuntime::EnableDirectGuestExternalImports(
   for (const auto &item : imports) {
     const uint64_t plt_address = item.first;
     const uint64_t token = item.second;
-    if (token < kExternalThunkBase || token >= kReturnSentinel) {
+    if (!IsExternalThunkAddress(token)) {
       if (error != nullptr) *error = "nativevm: invalid direct compat token";
       return false;
     }
@@ -1816,8 +2083,8 @@ bool NativeRuntime::WriteGuestU64(uint64_t address, uint64_t value) {
 }
 
 bool NativeRuntime::IsKnownExternalToken(uint64_t token) const {
-  if (token < kExternalThunkBase || token >= kReturnSentinel) return false;
-  const uint64_t offset = token - kExternalThunkBase;
+  if (!IsExternalThunkAddress(token)) return false;
+  const uint64_t offset = token - g_external_thunk_base;
   if (offset < kExternalFastLow && external_fast_low_[offset] != nullptr) {
     return true;
   }
@@ -1825,7 +2092,7 @@ bool NativeRuntime::IsKnownExternalToken(uint64_t token) const {
       external_fast_high_[offset - 0x10000] != nullptr) {
     return true;
   }
-  std::lock_guard<std::recursive_mutex> lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> lock(module_mutex_);
   return external_names_.find(token) != external_names_.end();
 }
 
@@ -1857,7 +2124,7 @@ bool NativeRuntime::EnsureExternalGuestStubs(const std::vector<uint64_t> &tokens
       reinterpret_cast<uint64_t>(&NestVmDirectCompatBridge);
   for (size_t i = 0; i < tokens.size(); ++i) {
     const uint64_t token = tokens[i];
-    if (token < kExternalThunkBase || token >= kReturnSentinel) continue;
+    if (!IsExternalThunkAddress(token)) continue;
     auto found = guest_external_stubs_.find(token);
     if (found != guest_external_stubs_.end()) (*stubs)[i] = found->second;
   }
@@ -1880,7 +2147,7 @@ bool NativeRuntime::EnsureExternalGuestStubs(const std::vector<uint64_t> &tokens
     for (size_t i = 0; i < tokens.size(); ++i) {
       if ((*stubs)[i] != 0) continue;
       const uint64_t token = tokens[i];
-      if (token < kExternalThunkBase || token >= kReturnSentinel) continue;
+      if (!IsExternalThunkAddress(token)) continue;
       auto found = guest_external_stubs_.find(token);
       if (found != guest_external_stubs_.end()) {
         (*stubs)[i] = found->second;
@@ -1948,7 +2215,7 @@ bool NativeRuntime::EnableDirectGuestModule(
   size_t added = 0;
   bool publish = false;
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     ElfImage *found = nullptr;
     for (const auto &module : modules_) {
       if (module != nullptr && module->base() == module_base) {
@@ -2018,7 +2285,7 @@ uint64_t NativeRuntime::EnsureDirectGuestCallStub(uint64_t guest_target) {
   return 0;
 #else
   const size_t page_size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   auto found = direct_guest_call_stubs_.find(guest_target);
   if (found != direct_guest_call_stubs_.end()) return found->second;
   void *page = ::mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
@@ -2070,7 +2337,7 @@ bool NativeRuntime::EnableDirectGuestCallImport(uint64_t plt_address,
 }
 
 void NativeRuntime::NoteNonDirectGuestModule(uint64_t module_base) {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   std::vector<NonDirectCodeRange> ranges;
   if (const auto *old = non_direct_ranges_.load(std::memory_order_acquire)) {
     ranges = *old;
@@ -2151,7 +2418,7 @@ void NativeRuntime::RegisterDirectGuestModule(uint64_t module_base,
 void NativeRuntime::UnregisterDirectGuestModule(uint64_t module_base) {
   uint64_t mapped_size = 0;
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     for (const auto& module : modules_) {
       if (module != nullptr && module->base() == module_base) {
         mapped_size = module->mapped_size();
@@ -2167,7 +2434,7 @@ void NativeRuntime::UnregisterDirectGuestModule(uint64_t module_base) {
   bool changed = false;
   bool publish = false;
   {
-    std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+    std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
     for (auto it = direct_guest_entries_.begin();
          it != direct_guest_entries_.end();) {
       if (*it >= module_base && *it < module_end) {
@@ -2191,7 +2458,7 @@ void NativeRuntime::UnregisterDirectGuestModule(uint64_t module_base) {
 }
 
 size_t NativeRuntime::DirectGuestFunctionCount() const {
-  std::lock_guard<std::recursive_mutex> module_lock(module_mutex_);
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
   return direct_guest_entries_.size();
 }
 

@@ -1085,10 +1085,10 @@ void NativeSetAppProcessWindowSize(JNIEnv*, jclass, jint id, jint width, jint he
   if (process == nullptr) return;
   nestvm::session::AppProcessManager::Instance().SetWindowSize(id, w, h);
   std::lock_guard<std::mutex> lk(process->session.mu);
-  if (process->session.active) {
-    process->session.pending_window_width = w;
-    process->session.pending_window_height = h;
-  }
+  // 启动期也可能发生尺寸校正：即使会话尚未激活，也保留待处理尺寸，
+  // 由常驻会话循环在接管后立即重排，避免 guest 停在旧视口尺寸。
+  process->session.pending_window_width = w;
+  process->session.pending_window_height = h;
 }
 
 // 设备 TLS 桥接自检：引导 runtime.dex 后调用 guest TlsSelfTest.run(host,port)。

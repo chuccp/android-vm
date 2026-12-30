@@ -69,6 +69,30 @@ void GuestSyscallDispatcher::SetGuestPageSize(uint32_t page_size) {
   }
 }
 
+GuestSyscallResult GuestSyscallDispatcher::RtSigaction(
+    uint64_t signal_number, uint64_t act_address, uint64_t old_address,
+    uint64_t sigset_size) {
+  if (signals_ == nullptr) return GuestSyscallResult::Error(ENOSYS);
+  int err = 0;
+  if (!signals_->SyscallRtSigaction(signal_number, act_address, old_address,
+                                    sigset_size, &err)) {
+    return GuestSyscallResult::Error(err != 0 ? err : EINVAL);
+  }
+  return GuestSyscallResult::Ok(0);
+}
+
+GuestSyscallResult GuestSyscallDispatcher::RtSigprocmask(
+    uint64_t how, uint64_t set_address, uint64_t old_address,
+    uint64_t sigset_size) {
+  if (signals_ == nullptr) return GuestSyscallResult::Error(ENOSYS);
+  int err = 0;
+  if (!signals_->SyscallRtSigprocmask(how, set_address, old_address,
+                                      sigset_size, threads_.Current(), &err)) {
+    return GuestSyscallResult::Error(err != 0 ? err : EINVAL);
+  }
+  return GuestSyscallResult::Ok(0);
+}
+
 GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
                                                     const Arguments &arguments,
                                                     A64Cpu &cpu,
@@ -151,6 +175,10 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
   case kSignalFd4:
     return SignalFd(static_cast<int>(arguments[0]), arguments[1],
                     static_cast<int>(arguments[2]));
+  case kRtSigaction:
+    return RtSigaction(arguments[0], arguments[1], arguments[2], arguments[3]);
+  case kRtSigprocmask:
+    return RtSigprocmask(arguments[0], arguments[1], arguments[2], arguments[3]);
   case kInotifyInit:
     return InotifyInit(static_cast<int>(arguments[0]));
   case kInotifyAddWatch:
@@ -400,18 +428,28 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
     }
 #endif
     constexpr int64_t kPtraceTraceme = 0;
+    constexpr int64_t kPtracePeekText = 2;
+    constexpr int64_t kPtraceCont = 7;
     constexpr int64_t kPtraceDetach = 17;
     constexpr int64_t kPtraceAttach = 16;
+    constexpr int64_t kPtraceInterrupt = 0x4207;
+    constexpr int64_t kPtraceSetOptions = 0x4200;
     constexpr int64_t kPtraceSeize = 0x4206;
     if (request == kPtraceTraceme) {
+      // 普通应用域在 SELinux 下无法让 zygote 父进程跟踪自己，真实设备返回 EPERM。
       if (ptrace_self_traced_) return GuestSyscallResult::Error(EPERM);
-      ptrace_self_traced_ = true;
-      return GuestSyscallResult::Ok(0);
+      return GuestSyscallResult::Error(EPERM);
     }
     if (request == kPtraceDetach) {
-      if (!ptrace_self_traced_) return GuestSyscallResult::Error(ESRCH);
-      ptrace_self_traced_ = false;
-      return GuestSyscallResult::Ok(0);
+      if (ptrace_self_traced_) {
+        ptrace_self_traced_ = false;
+        return GuestSyscallResult::Ok(0);
+      }
+      const uint32_t child = static_cast<uint32_t>(target_pid);
+      if (ptrace_attached_children_.erase(child) != 0) {
+        return GuestSyscallResult::Ok(0);
+      }
+      return GuestSyscallResult::Error(ESRCH);
     }
     if (request == kPtraceAttach || request == kPtraceSeize) {
       if (target_pid == static_cast<int64_t>(self_pid) ||
@@ -419,11 +457,24 @@ GuestSyscallResult GuestSyscallDispatcher::Dispatch(uint64_t number,
           target_pid <= 0) {
         return GuestSyscallResult::Error(EPERM);
       }
+      // 与真实 Android 上普通应用域的行为保持一致：SELinux 禁止应用域
+      // ptrace 其它进程（即使是自己 fork 的子进程），内核返回 EPERM。
+      // 若伪造成成功，探测逻辑会进入“已被跟踪”分支并稍后终止自身。
+      return GuestSyscallResult::Error(EPERM);
+    }
+    if (request == kPtraceCont || request == kPtraceInterrupt ||
+        request == kPtraceSetOptions) {
+      if (ptrace_attached_children_.count(static_cast<uint32_t>(target_pid)) != 0) {
+        return GuestSyscallResult::Ok(0);
+      }
       return GuestSyscallResult::Error(ESRCH);
     }
-    // Other requests operate on a tracee owned by the caller. The VM does not
-    // hand guest children to a tracer, so no such tracee exists.
-    (void)target_pid;
+    if (request == kPtracePeekText &&
+        ptrace_attached_children_.count(static_cast<uint32_t>(target_pid)) != 0) {
+      return GuestSyscallResult::Ok(0);
+    }
+    // Other requests operate on a tracee owned by the caller. Attached guest
+    // children have no inspectable host memory window; report no such tracee.
     return GuestSyscallResult::Error(ESRCH);
   }
   case kNewfstatat:
@@ -779,8 +830,28 @@ GuestSyscallResult GuestSyscallDispatcher::ClockGettime(int clock_id,
     nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
                       now - std::chrono::seconds(seconds))
                       .count();
+  } else if (clock_id == 2 || clock_id == 3) {
+    // Linux CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID：应用会拿它
+    // 做运行耗时/反调试计时，缺失会直接触发异常分支。映射到宿主对应时钟。
+    clockid_t host_id = clock_id == 2 ? CLOCK_PROCESS_CPUTIME_ID
+                                      : CLOCK_THREAD_CPUTIME_ID;
+    struct timespec ts {};
+    if (::clock_gettime(host_id, &ts) != 0) {
+      return GuestSyscallResult::Error(errno != 0 ? errno : EINVAL);
+    }
+    seconds = static_cast<int64_t>(ts.tv_sec);
+    nanoseconds = static_cast<int64_t>(ts.tv_nsec);
+  } else if (clock_id == 5 || clock_id == 6 || clock_id == 7) {
+    const bool realtime = clock_id == 5;
+    struct timespec ts {};
+    if (::clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts) !=
+        0) {
+      return GuestSyscallResult::Error(errno != 0 ? errno : EINVAL);
+    }
+    seconds = static_cast<int64_t>(ts.tv_sec);
+    nanoseconds = static_cast<int64_t>(ts.tv_nsec);
   } else {
-    return GuestSyscallResult::Error(ENOTSUP);
+    return GuestSyscallResult::Error(EINVAL);
   }
   address_space_.WriteU64(output, static_cast<uint64_t>(seconds));
   address_space_.WriteU64(output + 8, static_cast<uint64_t>(nanoseconds));
@@ -798,15 +869,27 @@ GuestSyscallResult GuestSyscallDispatcher::ClockGettime(int clock_id,
 
 GuestSyscallResult GuestSyscallDispatcher::ClockGetres(int clock_id,
                                                        uint64_t output) {
-  if (clock_id != 0 && clock_id != 1 && clock_id != 4) {
+  if (clock_id != 0 && clock_id != 1 && clock_id != 2 && clock_id != 3 &&
+      clock_id != 4 && clock_id != 5 && clock_id != 6 && clock_id != 7) {
     return GuestSyscallResult::Error(EINVAL);
   }
   if (output != 0 && !address_space_.IsWritable(output, 16)) {
     return GuestSyscallResult::Error(EFAULT);
   }
   if (output != 0) {
-    address_space_.WriteU64(output, 0);
-    address_space_.WriteU64(output + 8, 1);
+    int64_t seconds = 0;
+    int64_t nanoseconds = 1;
+    if (clock_id == 2 || clock_id == 3) {
+      clockid_t host_id = clock_id == 2 ? CLOCK_PROCESS_CPUTIME_ID
+                                        : CLOCK_THREAD_CPUTIME_ID;
+      struct timespec ts {};
+      if (::clock_gettime(host_id, &ts) == 0) {
+        seconds = 0;
+        nanoseconds = 1;
+      }
+    }
+    address_space_.WriteU64(output, static_cast<uint64_t>(seconds));
+    address_space_.WriteU64(output + 8, static_cast<uint64_t>(nanoseconds));
   }
   return GuestSyscallResult::Ok();
 }

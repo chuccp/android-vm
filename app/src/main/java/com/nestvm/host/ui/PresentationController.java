@@ -152,6 +152,10 @@ final class PresentationController {
     }
 
     void reapplySystemBarsIfRunning() {
+        // 回到桌面时后台任务仍处于 running/sessionMode（进程只是被挂起），但
+        // runningView 已隐藏；此时焦点变化不能把 guest 的全屏状态栏底色重新
+        // 应用到桌面，否则桌面渐变背景会被替换成 guest 的主题色（常见是黑色）。
+        if (shell.runningView.getVisibility() != View.VISIBLE) return;
         if (running.getAsBoolean() && sessionMode.getAsBoolean()) applyRunningSystemBars();
     }
 

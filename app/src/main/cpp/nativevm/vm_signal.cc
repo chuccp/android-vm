@@ -501,6 +501,12 @@ void GuestSignalDispatcher::TerminateThreadGroup(int signal_number) {
                       "TerminateThreadGroup sig=%d from_tid=%u", signal_number,
                       current != nullptr ? current->tid() : 0u);
 #endif
+  // fork 出来的真实子进程必须按内核语义以信号终止，父进程 wait4 才能看到
+  // WIFSIGNALED/WTERMSIG，而不是伪装成 exit(128+sig) 的正常退出码。
+  if (forked_child_process_ && signal_number == kSigKill) {
+    ::kill(::getpid(), SIGKILL);
+    ::_exit(128 + signal_number);
+  }
   ContinueThreadGroup();
   const uint64_t status = static_cast<uint64_t>(128 + signal_number);
   for (GuestThread* thread : threads_.SnapshotThreads()) {
@@ -635,6 +641,105 @@ bool GuestSignalDispatcher::WaitForPendingSignal(uint64_t mask,
   return true;
 }
 
+bool GuestSignalDispatcher::SyscallRtSigaction(uint64_t signal_number,
+                                               uint64_t act_address,
+                                               uint64_t old_address,
+                                               uint64_t sigset_size,
+                                               int* out_errno) {
+  if (out_errno != nullptr) *out_errno = 0;
+  // arm64 内核 sigset_t = 8 字节；sigsetsize 必须是 8（兼容传 0 的旧调用）。
+  if (sigset_size != 0 && sigset_size != 8) {
+    if (out_errno != nullptr) *out_errno = EINVAL;
+    return false;
+  }
+  if (signal_number == 0 || signal_number >= 64) {
+    if (out_errno != nullptr) *out_errno = EINVAL;
+    return false;
+  }
+  SignalAction next;
+  const bool has_new = act_address != 0;
+  if (has_new) {
+    uint64_t handler = 0;
+    uint64_t flags = 0;
+    uint64_t restorer = 0;
+    uint64_t mask = 0;
+    if (!address_space_.ReadU64(act_address, &handler) ||
+        !address_space_.ReadU64(act_address + 8, &flags) ||
+        !address_space_.ReadU64(act_address + 16, &restorer) ||
+        !address_space_.ReadU64(act_address + 24, &mask)) {
+      if (out_errno != nullptr) *out_errno = EFAULT;
+      return false;
+    }
+    next.handler = handler;
+    next.flags = static_cast<uint32_t>(flags);
+    next.restorer = restorer;
+    next.mask = mask;
+  }
+  SignalAction previous;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto found = actions_.find(static_cast<int>(signal_number));
+    if (found != actions_.end()) previous = found->second;
+    if (has_new) actions_[static_cast<int>(signal_number)] = next;
+  }
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSigDiag",
+                      "rt_sigaction sig=%llu set=%d handler=0x%llx flags=0x%x old=%d",
+                      (unsigned long long)signal_number, has_new ? 1 : 0,
+                      (unsigned long long)next.handler, next.flags,
+                      old_address != 0 ? 1 : 0);
+#endif
+  if (old_address != 0) {
+    if (!address_space_.WriteU64(old_address, previous.handler) ||
+        !address_space_.WriteU64(old_address + 8, previous.flags) ||
+        !address_space_.WriteU64(old_address + 16, previous.restorer) ||
+        !address_space_.WriteU64(old_address + 24, previous.mask)) {
+      if (out_errno != nullptr) *out_errno = EFAULT;
+      return false;
+    }
+  }
+  return true;
+}
+
+bool GuestSignalDispatcher::SyscallRtSigprocmask(uint64_t how,
+                                                 uint64_t set_address,
+                                                 uint64_t old_address,
+                                                 uint64_t sigset_size,
+                                                 GuestThread* caller,
+                                                 int* out_errno) {
+  if (out_errno != nullptr) *out_errno = 0;
+  if (sigset_size != 0 && sigset_size != 8) {
+    if (out_errno != nullptr) *out_errno = EINVAL;
+    return false;
+  }
+  if (how > 2) {
+    if (out_errno != nullptr) *out_errno = EINVAL;
+    return false;
+  }
+  uint64_t set = 0;
+  if (set_address != 0 && !address_space_.ReadU64(set_address, &set)) {
+    if (out_errno != nullptr) *out_errno = EFAULT;
+    return false;
+  }
+  GuestThread* current = caller != nullptr ? caller : threads_.Current();
+  uint64_t old = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ThreadState& state = StateFor(current);
+    old = state.blocked;
+    if (set_address != 0) {
+      if (how == 0) state.blocked |= set;          // SIG_BLOCK
+      else if (how == 1) state.blocked &= ~set;   // SIG_UNBLOCK
+      else state.blocked = set;                   // SIG_SETMASK
+    }
+  }
+  if (old_address != 0 && !address_space_.WriteU64(old_address, old)) {
+    if (out_errno != nullptr) *out_errno = EFAULT;
+    return false;
+  }
+  return true;
+}
+
 bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
                                            std::string* error) {
   GuestThread* current = threads_.Current();
@@ -690,6 +795,17 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
           actions_[signal_number] = action;
         }
       }
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "NestVmSigDiag",
+                          "sigaction sig=%d set=%d handler=0x%llx flags=0x%x",
+                          signal_number, cpu.ReadX(1) != 0 ? 1 : 0,
+                          (unsigned long long)(cpu.ReadX(1) != 0
+                              ? [&] { uint64_t h = 0; address_space_.ReadU64(cpu.ReadX(1) + 8, &h); return h; }()
+                              : old_handler),
+                          cpu.ReadX(1) != 0
+                              ? [&] { uint32_t f = 0; address_space_.ReadU32(cpu.ReadX(1), &f); return f; }()
+                              : static_cast<uint32_t>(old_flags));
+#endif
       if (cpu.ReadX(2) != 0) {
         address_space_.WriteU32(cpu.ReadX(2), static_cast<uint32_t>(old_flags));
         address_space_.WriteU64(cpu.ReadX(2) + 8, old_handler);
@@ -738,6 +854,51 @@ bool GuestSignalDispatcher::HandleExternal(const std::string& name, A64Cpu& cpu,
                           static_cast<unsigned>(::gettid()),
                           (unsigned long long)cpu.context().pc,
                           (unsigned long long)cpu.ReadX(30));
+#endif
+#if defined(__ANDROID__)
+      if (signal_number == kSigKill) {
+        uint64_t fp = cpu.ReadX(29);
+        for (int i = 0; i < 24 && fp != 0; ++i) {
+          uint64_t next = 0, ret = 0;
+          if (!address_space_.ReadU64(fp, &next) ||
+              !address_space_.ReadU64(fp + 8, &ret)) break;
+          __android_log_print(ANDROID_LOG_INFO, "NestVmSigBT",
+                              "frame=%d fp=0x%llx ret=0x%llx", i,
+                              (unsigned long long)fp,
+                              (unsigned long long)ret);
+          if (next <= fp || (next - fp) > (1u << 20)) break;
+          fp = next;
+        }
+        const A64ThreadContext& c = cpu.context();
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSigCtx",
+                            "sp=0x%llx x0=0x%llx x1=0x%llx x8=0x%llx "
+                            "x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx "
+                            "x23=0x%llx x24=0x%llx x25=0x%llx x26=0x%llx",
+                            (unsigned long long)c.sp,
+                            (unsigned long long)c.x[0],
+                            (unsigned long long)c.x[1],
+                            (unsigned long long)c.x[8],
+                            (unsigned long long)c.x[19],
+                            (unsigned long long)c.x[20],
+                            (unsigned long long)c.x[21],
+                            (unsigned long long)c.x[22],
+                            (unsigned long long)c.x[23],
+                            (unsigned long long)c.x[24],
+                            (unsigned long long)c.x[25],
+                            (unsigned long long)c.x[26]);
+        std::string stack_words;
+        for (int i = 0; i < 96; ++i) {
+          uint64_t w = 0;
+          if (!address_space_.ReadU64(c.sp + static_cast<uint64_t>(i) * 8,
+                                      &w)) break;
+          char buf[32];
+          std::snprintf(buf, sizeof(buf), "%02d:%llx ", i,
+                        (unsigned long long)w);
+          stack_words += buf;
+        }
+        __android_log_print(ANDROID_LOG_INFO, "NestVmSigStack", "%s",
+                            stack_words.c_str());
+      }
 #endif
       if (signal_number <= 0 || signal_number >= 64) {
         SetErrno(current, EINVAL);

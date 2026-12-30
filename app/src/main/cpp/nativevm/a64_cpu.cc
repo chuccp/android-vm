@@ -488,7 +488,6 @@ extern "C" void NestVmDirectCompatBridge() {}
 
 namespace nestvm::nativevm {
 using namespace a64_internal;
-
 namespace {
 std::atomic<uint64_t> g_direct_guest_calls{0};
 }
@@ -792,10 +791,10 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
     instruction = injected_instruction_;
     injected_instruction_active_ = false;
   } else {
+    if (IsExternalThunkAddress(context_.pc)) {
+      return HandleExternal(context_.pc, error);
+    }
     if (!address_space_.ReadU32(context_.pc, &instruction)) {
-      if (context_.pc >= kExternalThunkBase && context_.pc < kReturnSentinel) {
-        return HandleExternal(context_.pc, error);
-      }
       fault_kind_ = A64FaultKind::kSegv;
       fault_address_ = context_.pc;
       if (error != nullptr) {
@@ -2468,6 +2467,20 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       }
       return result;
     }
+    if (IsExternalThunkAddress(context_.pc)) {
+      if (PollCancellation()) continue;
+      std::string external_error;
+      if (!HandleExternal(context_.pc, &external_error)) {
+        result.last_pc = context_.pc;
+        result.error = external_error.empty()
+                           ? "nativevm: external call failed"
+                           : external_error;
+        return result;
+      }
+      result.steps = step + 1;
+      result.last_pc = context_.pc;
+      continue;
+    }
 #if defined(__aarch64__)
     // guest 外部/JNI stub 尾跳宿主 compat bridge（ldr x16, token;
     // ldr x17, bridge; br x17）：JIT 执行到宿主函数地址时在这里分派外部
@@ -2597,7 +2610,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       // guest 语义为 RWX 的页在宿主上只能映射为 RX（Android W^X），JIT 生成的
       // 原生写指令直接写入这类页会触发 SEGV_ACCERR。这里不是真正的 guest 故障：
       // 用解释器单步重放该指令，GuestAddressSpace::Write 会临时切 RW 写完再恢复
-      // RX（360 加固库 libjiagu 在 RWX 映射上解密/自修改代码时实测命中）。
+      // RX（运行时生成/自修改代码页在 RWX 语义下会命中该路径）。
       if (fault_kind_ == A64FaultKind::kSegv && fault_address_ != 0 &&
           address_space_.IsWritable(fault_address_) &&
           address_space_.IsExecutable(fault_address_)) {

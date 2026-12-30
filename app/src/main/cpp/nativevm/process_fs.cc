@@ -27,6 +27,13 @@ bool ReadHostFile(const std::string &path, std::string *bytes) {
   return ok;
 }
 
+std::string GuestCommName(const std::string &package_name) {
+  // Android 进程 comm 上限 15 字节，包名超长时内核/框架保留尾部。
+  constexpr size_t kMaxComm = 15;
+  if (package_name.size() <= kMaxComm) return package_name;
+  return package_name.substr(package_name.size() - kMaxComm);
+}
+
 std::string ReplaceStatusIdentity(const std::string &input,
                                   const std::string &package_name,
                                   uint32_t tgid, uint32_t pid,
@@ -47,7 +54,9 @@ std::string ReplaceStatusIdentity(const std::string &input,
   std::string line;
   while (std::getline(lines, line)) {
     if (line.rfind("Name:", 0) == 0) {
-      output << "Name:\t" << (thread_name.empty() ? package_name : thread_name)
+      output << "Name:\t"
+             << (thread_name.empty() ? GuestCommName(package_name)
+                                     : thread_name)
              << '\n';
     } else if (line.rfind("Tgid:", 0) == 0) {
       output << "Tgid:\t" << tgid << '\n';
@@ -83,7 +92,9 @@ std::string GuestStatusDocument(const std::string &package_name, uint32_t tgid,
   if (!ReadHostFile("/proc/self/status", &status)) {
     const uint32_t gid = uid;
     std::ostringstream fallback;
-    fallback << "Name:\t" << (thread_name.empty() ? package_name : thread_name)
+    fallback << "Name:\t"
+             << (thread_name.empty() ? GuestCommName(package_name)
+                                     : thread_name)
              << "\nState:\tS (sleeping)\nTgid:\t" << tgid << "\nPid:\t" << pid
              << "\nPPid:\t" << parent_pid << "\nTracerPid:\t0\nUid:\t" << uid
              << '\t' << uid << '\t' << uid << '\t' << uid << "\nGid:\t" << gid
@@ -146,7 +157,7 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
       return true;
     }
     if (process_suffix == "/comm") {
-      *bytes = process_package_name_ + "\n";
+      *bytes = GuestCommName(process_package_name_) + "\n";
       return true;
     }
     if (process_suffix == "/status") {
@@ -231,7 +242,7 @@ bool NativeRuntime::ProjectVirtualFile(const std::string &path,
       (effective_path.rfind("/proc/self/task/", 0) == 0 && effective_path.size() >= 5 &&
        effective_path.compare(effective_path.size() - 5, 5, "/comm") == 0);
   if (comm_effective_path) {
-    *bytes = process_package_name_ + "\n";
+    *bytes = GuestCommName(process_package_name_) + "\n";
     return true;
   }
   const bool attr_effective_path =

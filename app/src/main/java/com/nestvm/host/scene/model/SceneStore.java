@@ -23,6 +23,11 @@ public final class SceneStore {
     private int revision;
     private int generation;
     private String lastError = "";
+    private boolean lastPatchStale;
+
+    public boolean wasStalePatch() {
+        return lastPatchStale;
+    }
 
     public SceneCommittedEvent commitFrame(SceneFrame candidate) {
         if (candidate == null) {
@@ -36,6 +41,14 @@ public final class SceneStore {
             return null;
         }
         candidate.layers.sort(Comparator.comparingInt(layer -> layer.zOrder));
+        if (frame != null && frame.revision > 0
+                && candidate.revision <= frame.revision) {
+            // 迟到的全量帧（重基请求与连续 patch 并发时旧全量后到）不能把已提交的
+            // 新 revision 倒回去，否则后续 patch 的 base 与 frame 不再匹配。
+            lastError = "";
+            return new SceneCommittedEvent(frame.revision, generation, false,
+                    frame, frame, new ArrayList<>(), false, true);
+        }
         SceneFrame previous = frame;
         frame = candidate;
         index = new SceneIndex(candidate);
@@ -64,16 +77,24 @@ public final class SceneStore {
     }
 
     public SceneCommittedEvent commitPatch(ScenePatch patch) {
+        lastPatchStale = false;
         if (patch == null) {
             lastError = "null scene patch";
             return null;
         }
         if (frame == null) {
-            lastError = "scene patch without baseline";
+            lastError = "scene patch without baseline next=" + patch.revision;
             return null;
         }
         if (patch.baseRevision != frame.revision) {
-            lastError = "scene patch revision mismatch";
+            if (patch.revision <= frame.revision) {
+                lastPatchStale = true;
+                lastError = "scene patch stale base=" + patch.baseRevision
+                        + " next=" + patch.revision + " frame=" + frame.revision;
+            } else {
+                lastError = "scene patch revision mismatch base=" + patch.baseRevision
+                        + " next=" + patch.revision + " frame=" + frame.revision;
+            }
             return null;
         }
         if (patch.processId != 0 && frame.processId != 0

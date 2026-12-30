@@ -4095,7 +4095,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     // ::localeconv() 返回宿主 libc 的静态 struct lconv*（宿主地址，不在 guest
     // 地址空间内）：guest 原生代码（如 libc++ locale 初始化读 decimal_point /
     // thousands_sep）解引用就是 load fault，被 app 自己的信号处理器记成 native
-    // crash（高德 libamaplog 每次启动稳定复现，偶发升级为进程级崩溃）。
+    // crash（部分大型应用每次启动稳定复现，偶发升级为进程级崩溃）。
     // 把结构体及其字符串字段镜像到 guest 堆再返回 guest 地址。
     const struct lconv *host_lconv = ::localeconv();
     struct lconv mirror {};
@@ -5212,7 +5212,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     // bionic __system_property_read 按传统契约截断：name 最多 PROP_NAME_MAX-1=31
     // 字节，value 最多 PROP_VALUE_MAX-1=91 字节。模拟器上存在超长属性
     // ro.boot.qemu.adb.pubkey(712B)，直接全量 strcpy 会写穿 guest 固定 348B
-    // 缓冲（高德 libsciexp 属性采集，曾导致约 60% 运行随机堆损坏 SIGSEGV）。
+    // 缓冲（属性采集类组件曾导致约 60% 运行随机堆损坏 SIGSEGV）。
     const std::string name_clamped = prop_name.substr(0, 31);
     const std::string value_clamped = prop_value.substr(0, 91);
     if (name_out != 0 &&
@@ -5236,7 +5236,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     int out_events = 0;
     void *out_data = nullptr;
     // 宿主 ::ALooper_pollOnce(-1) 会永久睡在宿主 epoll_wait 上，无法被 guest
-    // 线程取消路径唤醒（实测高德 basic_sensor_th 会话收尾卡死）。这里改为
+    // 线程取消路径唤醒（实测部分会话收尾场景卡死）。这里改为
     // <=50ms 分片轮询，片间检查本 guest 线程取消标志；取消时返回
     // ALOOPER_POLL_WAKE 让控制流回到 A64 执行循环完成线程退栈。
     const bool cancellable = current_thread != nullptr;

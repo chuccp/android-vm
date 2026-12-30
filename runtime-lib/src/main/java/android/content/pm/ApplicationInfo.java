@@ -55,6 +55,26 @@ public class ApplicationInfo implements Parcelable {
     public boolean persistent;
     public boolean largeHeap;
 
+    public static final int FLAG_SYSTEM = 1;
+    public static final int FLAG_DEBUGGABLE = 2;
+    public static final int FLAG_HAS_CODE = 4;
+    public static final int FLAG_PERSISTENT = 8;
+    public static final int FLAG_FACTORY_TEST = 16;
+    public static final int FLAG_ALLOW_TASK_REPARENTING = 32;
+    public static final int FLAG_ALLOW_CLEAR_USER_DATA = 64;
+    public static final int FLAG_UPDATED_SYSTEM_APP = 128;
+    public static final int FLAG_TEST_ONLY = 256;
+    public static final int FLAG_SUPPORTS_SCREEN_DENSITIES = 1024;
+    public static final int FLAG_VM_SAFE_MODE = 2048;
+    public static final int FLAG_ALLOW_BACKUP = 32768;
+    public static final int FLAG_KILL_AFTER_RESTORE = 65536;
+    public static final int FLAG_RESTORE_ANY_VERSION = 131072;
+    public static final int FLAG_EXTERNAL_STORAGE = 262144;
+    public static final int FLAG_LARGE_HEAP = 1048576;
+    public static final int FLAG_IS_DATA_ONLY = 1073741824;
+    public static final int FLAG_SYSTEM_EXT = 536870912;
+    public static final int FLAG_NOT_INSTALLED = 0;
+
     public ApplicationInfo() {
     }
 

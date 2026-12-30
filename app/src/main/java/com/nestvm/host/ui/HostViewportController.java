@@ -41,7 +41,9 @@ final class HostViewportController {
     void reset() {
         landscape = false;
         try {
-            activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            // 宿主桌面固定竖屏：退出 guest / 回到桌面时立刻恢复竖屏，避免上一款
+            // 横屏应用把桌面留在横屏。重新打开横屏应用时 applyOrientation 会再切回。
+            activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } catch (Throwable ignored) {
         }
     }
@@ -61,25 +63,53 @@ final class HostViewportController {
             int orientation = selected.screenOrientation;
             if (orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                     || orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    || orientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE) {
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE) {
                 landscape = true;
                 activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
             } else if (orientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     || orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    || orientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT) {
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT) {
+                landscape = false;
+                activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            } else if (orientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_USER
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_NOSENSOR
+                    || orientation == ActivityInfo.SCREEN_ORIENTATION_BEHIND) {
+                // 未声明/跟随传感器的应用交还系统默认：若上一款是横屏，
+                // 必须显式解除横屏锁，否则会沿用旧方向。
+                landscape = false;
+                activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            } else {
+                landscape = false;
                 activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             }
-            Log.i(TAG, "guest orientation apk=" + apkPath + " value=" + orientation);
+            Log.i(TAG, "guest orientation apk=" + apkPath + " value=" + orientation
+                    + " landscape=" + landscape);
         } catch (Throwable error) {
             Log.w(TAG, "guest orientation unavailable", error);
         }
     }
 
-    void startWhenReady(ApkEntry entry, String apkPath, String label) {
-        waitForStableViewport(entry, apkPath, label, 0, -1, -1, 0);
+    interface ViewportReady {
+        void onReady(int width, int height);
     }
 
-    private void waitForStableViewport(ApkEntry entry, String apkPath, String label,
+    void startWhenReady(ApkEntry entry, String apkPath, String label) {
+        whenViewportReady((width, height) ->
+                startAtViewport(entry, apkPath, label, width, height));
+    }
+
+    /** 等待宿主视口切到目标朝向并稳定后回调；用于新启动与后台任务恢复。 */
+    void whenViewportReady(ViewportReady callback) {
+        waitForStableViewport(callback, 0, -1, -1, 0);
+    }
+
+    private void waitForStableViewport(ViewportReady callback,
                                        int attempt, int lastWidth, int lastHeight,
                                        int stableCount) {
         viewport.post(() -> {
@@ -97,20 +127,18 @@ final class HostViewportController {
             if (nextStable >= 3) {
                 Log.i(TAG, "viewport ready " + width + "x" + height
                         + " landscape=" + landscape + " attempt=" + attempt);
-                startAtViewport(entry, apkPath, label, width, height);
+                callback.onReady(width, height);
                 return;
             }
             if (attempt < 60) {
                 viewport.postDelayed(() -> waitForStableViewport(
-                        entry, apkPath, label, attempt + 1, width, height, nextStable), 32);
+                        callback, attempt + 1, width, height, nextStable), 32);
             } else if (width > 0 && height > 0) {
                 Log.w(TAG, "viewport settle timeout " + width + "x" + height
                         + " landscape=" + landscape);
-                startAtViewport(entry, apkPath, label, width, height);
+                callback.onReady(width, height);
             } else {
-                surfaceHost.setWindowSize(720, 1600);
-                listener.showSplash(entry);
-                listener.startSession(apkPath, label);
+                callback.onReady(720, 1600);
             }
         });
     }

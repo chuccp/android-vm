@@ -125,6 +125,10 @@ class ElfImage {
   // 必须在重定位与初始化完成后调用；之后 JIT 仍可读代码页并继续执行。
   bool ApplyFinalProtections(GuestAddressSpace& address_space,
                              std::string* error) const;
+  // 只投影 guest 可见的 PT_LOAD 页权限（不改宿主页保护），供解释器/JIT-only
+  // 模块在 /proc/self/maps 中保持真实加载器布局。
+  bool ApplyVisibleProtections(GuestAddressSpace& address_space,
+                               std::string* error) const;
   // 混合直执行细粒度页启用：只把 [begin,end) 覆盖的工作页从文件/匿名 RW 映射
   // 快照成同地址匿名 RX（每页 4KB COW，避免整个 32MB 库复制成匿名 RSS）；
   // 要求每个页都落在唯一可执行 PT_LOAD 中且不与其他可写段共享。

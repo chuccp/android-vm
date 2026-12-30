@@ -636,7 +636,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
       // PAC/MTE 等特性我们的 JIT 不完整支持，不能对外宣称，避免库切到未
       // 被模拟的指令路径触发非法指令。旧实现直接返回 0 会让 bionic 及其
       // 调用方认为 CPU 连 ASIMD 都没有，安全/媒体/渲染库会落入极慢的软件
-      // 分支（实测高德 libsgmain 的字节码 VM 在无 HWCAP 下长时间空转）。
+      // 分支（实测某安全组件的字节码 VM 在无 HWCAP 下长时间空转）。
       constexpr uint64_t kSafeHwcap =
           (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 3) |
           (1ull << 4) | (1ull << 5) | (1ull << 6) | (1ull << 7) |
@@ -771,7 +771,8 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
     const uint64_t info = cpu.ReadX(1);
     uint64_t begin = 0;
     uint64_t end = 0;
-    if (!ResolveGuestRam(address, &begin, &end)) {
+    if (IsExternalThunkAddress(address) ||
+        !ResolveGuestRam(address, &begin, &end)) {
       // 外部 thunk / 平台符号：必须完全停留在 guest 地址域，绝不能把宿主
       // libc/libart 的 dladdr 结果（宿主 fbase/saddr）回传给 guest，否则
       // 壳会把它当作可调用宿主函数指针并跳进宿主 libc 触发崩溃。

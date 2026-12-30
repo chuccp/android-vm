@@ -378,6 +378,16 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
       owned_dex.push_back(std::move(dex));
     }
     if (result.rfind("FAIL", 0) == 0) break;
+#if defined(__ANDROID__)
+    {
+      dex::DexFile* tmp_dex = nullptr;
+      int idx = linker.loaders().FindClassDef(linker.loaders().boot(),
+                                              "Landroid/os/Process;", &tmp_dex);
+      __android_log_print(ANDROID_LOG_INFO, "NestVmBootDiag",
+                          "boot_dexes=%zu process_idx=%d", 
+                          linker.loaders().boot()->dex_files.size(), idx);
+    }
+#endif
 
     // 反射借用已停用（见上方 SetBridgeClassResolver 注释），启动期宿主类
     // 元数据 dump 不再被任何链接路径消费；此前它会同步解压并扫描整个目标
@@ -604,12 +614,32 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     // 之前只在运行期 resize 时更新，启动阶段 orientation 恒为 UNDEFINED，
     // 按方向二选一 Activity（横/竖屏两套页面）的应用会选错布局变体。
     nestvm::runtime::UpdateGuestWindowConfiguration(state, guest_w, guest_h);
+    // 常驻会话使用真实宿主网络状态。Android 应用在首帧前同样可以访问网络；
+    // 不能为了缩短首帧把在线宿主投影成断网。
+    nestvm::session::SessionRun run;
+    run.state = &state;
+    run.linker = &linker;
+    run.manifest = &sessions.back()->manifest();
+    run.cfg = &cfg;
+    run.driver = &driver;
+    run.target_apk = app_path;
+    run.files_dir = DirName(app_path);
+    run.app_dex_blobs = &sessions.back()->dex_blobs();
+    run.app_loader = app_loader;
+    run.keep_alive = true;
+    run.ui = &ui;
+    run.activity_slot = &guest_activity;
+    run.width = guest_w;
+    run.height = guest_h;
     driver.set_first_frame_presenter([&](nestvm::runtime::VObject* activity,
                                     const nestvm::framework::PhaseRunner& run_phase,
                                     std::string* error) {
       guest_activity = activity;
-      bool ok = nestvm::framework::RunFirstFramePipeline(state, activity, &ui, guest_w, guest_h,
-                                                        run_phase, error);
+      // 全屏/旋转造成的宿主视口 resize 会更新 run.width/height；后续 Activity
+      // 的首帧必须按当前会话窗口导出，不能沿用会话创建时捕获的旧宽高，
+      // 否则新页面会按旧视口排版并被宿主裁切。
+      bool ok = nestvm::framework::RunFirstFramePipeline(state, activity, &ui, run.width,
+                                                        run.height, run_phase, error);
       // 首帧已出现：恢复网络。启动期的离线快失败只服务于“先出基础界面”；
       // 会话 tick 里 app 的重试/配置请求正常走宿主网络。
       nestvm::runtime::SetBootNetworkOffline(false);
@@ -618,24 +648,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     // 生命周期全链 + 首帧：main GuestTask 上跑（semface Context 单例装配 +
     // 协程调度器；Thread/Handler/Looper 语义前提）
     {
-      // 常驻会话使用真实宿主网络状态。Android 应用在首帧前同样可以访问网络；
-      // 不能为了缩短首帧把在线宿主投影成断网。
       nestvm::runtime::SetBootNetworkOffline(false);
-      nestvm::session::SessionRun run;
-      run.state = &state;
-      run.linker = &linker;
-      run.manifest = &sessions.back()->manifest();
-      run.cfg = &cfg;
-      run.driver = &driver;
-      run.target_apk = app_path;
-      run.files_dir = DirName(app_path);
-      run.app_dex_blobs = &sessions.back()->dex_blobs();
-      run.app_loader = app_loader;
-      run.keep_alive = true;
-      run.ui = &ui;
-      run.activity_slot = &guest_activity;
-      run.width = guest_w;
-      run.height = guest_h;
       std::string guest_err;
       if (!nestvm::session::RunSession(&run, &guest_err)) {
         if (nestvm::runtime::GuestExecutionCancelled()) {

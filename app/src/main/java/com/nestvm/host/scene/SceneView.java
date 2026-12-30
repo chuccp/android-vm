@@ -291,6 +291,9 @@ public final class SceneView extends FrameLayout implements PressFeedbackHost {
                 ? store.commitFrame(decodedFrame)
                 : store.commitPatch(decodedPatch);
         long storeElapsed = System.nanoTime() - storeStart;
+        if (event == null && kind == SceneCodec.KIND_PATCH && store.wasStalePatch()) {
+            return true;
+        }
         if (event == null) {
             diagnostics.recordProtocolError(store.lastError());
             android.util.Log.w("NestVmScene", "scene commit rejected kind=" + kind

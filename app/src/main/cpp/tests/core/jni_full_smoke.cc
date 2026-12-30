@@ -931,8 +931,7 @@ int main(int argc, char** argv) {
       if (slot < 4) {
         reserved_zero &= value == 0;
       } else {
-        callable_tokens &= value > kExternalThunkBase &&
-                           value < kReturnSentinel;
+        callable_tokens &= IsExternalThunkAddress(value);
       }
     }
     CHECK(reserved_zero && callable_tokens,
@@ -947,8 +946,7 @@ int main(int argc, char** argv) {
       if (slot < 3) {
         reserved_zero &= value == 0;
       } else {
-        callable_tokens &= value > kExternalThunkBase &&
-                           value < kReturnSentinel;
+        callable_tokens &= IsExternalThunkAddress(value);
       }
     }
     CHECK(reserved_zero && callable_tokens,

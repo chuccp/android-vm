@@ -682,7 +682,7 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
   // 延迟文件映射：guest 库镜像的 PT_LOAD 文件部分优先直接 MAP_PRIVATE 到宿主
   // 真实 ELF 文件上。旧实现把整库（包括绝大多数从未被解释/JIT 读取的代码页）
   // 用 Write 整段拷进匿名 RW 区，smaps 里每个大库都是整份 Pss_Dirty：例如
-  // libamapr 33MB、libamaptbt 15MB、libamaphorus 14MB、libamaploc 9MB。
+  // 多个大型原生库单库镜像可达 9~33MB。
   // 改成文件映射后只有真正读到的页才缺页常驻，且未写页是干净可回收的文件页；
   // 重定位/初始化写入走内核写时 COW。任何条件不满足的段保持原有拷贝语义。
   int lazy_fd = -1;
@@ -733,7 +733,7 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
         if (got == reinterpret_cast<void *>(target)) {
           // 关掉文件映射的预读/fault-around：默认 16 页 fault-around + 文件
           // readahead 会把稀疏访问放大成整库常驻（实测不关时 32MB 的
-          // libamapr 全部缺页进来）。MADV_RANDOM 后只有真正被读的页常驻。
+          // 单个大库会全部缺页进来）。MADV_RANDOM 后只有真正被读的页常驻。
           ::madvise(reinterpret_cast<void *>(target),
                     static_cast<size_t>(map_len), MADV_RANDOM);
           lazily_mapped = true;
@@ -1518,6 +1518,11 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
     if (address != 0)
       image->finalizers_.push_back(address);
   }
+  std::string visible_error;
+  if (!image->ApplyVisibleProtections(address_space, &visible_error)) {
+    if (error != nullptr) *error = visible_error;
+    return nullptr;
+  }
   return image;
 }
 
@@ -1662,7 +1667,8 @@ bool ElfImage::ApplyExecutablePages(uintptr_t begin, uintptr_t end,
       }
       return false;
     }
-    if (address_space.IsExecutable(page)) {
+    if (address_space.IsExecutable(page) &&
+        !address_space.IsVisibleOnlyRange(page, page_size)) {
       if (!flush_run()) return false;
       continue;
     }
@@ -1675,6 +1681,111 @@ bool ElfImage::ApplyExecutablePages(uintptr_t begin, uintptr_t end,
     }
   }
   return flush_run();
+}
+
+bool ElfImage::ApplyVisibleProtections(GuestAddressSpace& address_space,
+                                       std::string* error) const {
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
+    if (error != nullptr) *error = "nativevm: invalid host page size";
+    return false;
+  }
+  const uintptr_t span_begin = base_;
+  const uintptr_t span_end = base_ + mapped_size_;
+  uintptr_t run_begin = 0;
+  int run_prot = -1;
+  auto flush = [&]() -> bool {
+    if (run_begin == 0 || run_prot < 0) return true;
+    const uintptr_t run_end = run_begin + page_size;
+    (void)run_end;
+    return true;
+  };
+  (void)flush;
+  struct VisiblePage {
+    uintptr_t address = 0;
+    int protection = 0;
+    uint64_t file_offset = 0;
+    bool file_backed = true;
+  };
+  std::vector<VisiblePage> pages;
+  pages.reserve(mapped_size_ / page_size);
+  for (uintptr_t page = span_begin; page < span_end; page += page_size) {
+    int prot = 0;
+    uint64_t file_offset = 0;
+    bool file_backed = false;
+    for (const GuestProgramHeader& header : program_headers_) {
+      if (header.type != kPtLoad || header.memsz == 0) continue;
+      const uintptr_t begin = static_cast<uintptr_t>(AlignDown(
+          load_bias_ + header.vaddr, page_size));
+      const uintptr_t end = static_cast<uintptr_t>(AlignUp(
+          load_bias_ + header.vaddr + header.memsz, page_size));
+      if (page < begin || page >= end) continue;
+      if ((header.flags & 4u) != 0) prot |= PROT_READ;
+      if ((header.flags & 2u) != 0) prot |= PROT_WRITE;
+      if ((header.flags & 1u) != 0) prot |= PROT_EXEC;
+      // 内核只把 PT_LOAD 的 p_filesz 内有文件页的页算作文件映射；
+      // p_filesz 之外直到 p_memsz 的页是匿名 BSS（/proc/self/maps 中为
+      // [anon:.bss]、文件偏移 0）。不能继续沿用文件偏移，否则运行时解密到
+      // BSS 并执行时会暴露成带可疑偏移的模块文件映射。
+      const uintptr_t file_end = static_cast<uintptr_t>(AlignUp(
+          load_bias_ + header.vaddr + header.filesz, page_size));
+      const uint64_t page_delta = (header.vaddr & (page_size - 1));
+      const uint64_t candidate =
+          (header.offset >= page_delta ? header.offset - page_delta : 0) +
+          (page - begin);
+      if (page < file_end) {
+        file_backed = true;
+        if (file_offset == 0) file_offset = candidate;
+      } else if (!file_backed) {
+        file_offset = 0;
+      }
+    }
+    if (!prot) {
+      prot = PROT_NONE;
+      file_offset = 0;
+      file_backed = false;
+    }
+    if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+      prot &= ~PROT_EXEC;
+    }
+    pages.push_back(VisiblePage{page, prot, file_offset, file_backed});
+  }
+  size_t index = 0;
+  while (index < pages.size()) {
+    size_t run = index + 1;
+    while (run < pages.size() &&
+           pages[run].address == pages[run - 1].address + page_size &&
+           pages[run].protection == pages[index].protection &&
+           pages[run].file_backed == pages[index].file_backed &&
+           (pages[index].protection == PROT_NONE ||
+            !pages[index].file_backed ||
+            pages[run].file_offset ==
+                pages[run - 1].file_offset + page_size)) {
+      ++run;
+    }
+    const uintptr_t begin = pages[index].address;
+    const size_t length = (run - index) * static_cast<size_t>(page_size);
+    if (pages[index].file_backed) {
+      if (!address_space.ProtectVisible(begin, length,
+                                        pages[index].protection, error,
+                                        pages[index].file_offset)) {
+        return false;
+      }
+    } else if (pages[index].protection != PROT_NONE) {
+      if (!address_space.ProtectVisible(begin, length,
+                                        pages[index].protection, error, 0,
+                                        "[anon:.bss]", false)) {
+        return false;
+      }
+    } else {
+      if (!address_space.ProtectVisible(begin, length, PROT_NONE, error, 0,
+                                        nullptr, false)) {
+        return false;
+      }
+    }
+    index = run;
+  }
+  return true;
 }
 
 bool ElfImage::ApplyFinalProtections(GuestAddressSpace& address_space,

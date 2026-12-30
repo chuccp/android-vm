@@ -117,7 +117,7 @@ inline std::atomic<int64_t>& A64JitCodeLiveBytesStorage() {
 // 进程级 JIT 代码预算：每个 guest 线程原本各占一份代码缓存，几十个线程叠加
 // 后常驻代码可达数百 MB（直装同一份 native 代码只映射一次）。超预算后新块
 // 不再编译，回落解释执行，保证 JIT 代码总量有上限。
-// 实测 32MB 预算即可完整加载高德等大型 app 首页/地图，且 JIT PSS
+// 实测 32MB 预算即可完整加载大型应用首页/地图，且 JIT PSS
 // 比 64MB 默认低约 11MB（冷块会按预算淘汰，不触发上限冻结）。
 inline constexpr int64_t kA64JitCodeBudgetBytes = 64 * 1024 * 1024;
 // 实际生效的进程级代码预算（字节）：默认取 kA64JitCodeBudgetBytes，可用
@@ -176,7 +176,7 @@ inline constexpr size_t kA64JitGlobalBlockLimit = 65536;
 // 可由 debug.nestvm.jitblocks 覆盖。
 size_t A64JitGlobalBlockLimit();
 // JIT 热度门槛：guest PC 需解释执行达到该次数才编译；0 表示执行即编译。
-// 默认 4096：冷代码留在解释器里，不占代码页与块元数据。实测（高德启动 40s）：
+// 默认 4096：冷代码留在解释器里，不占代码页与块元数据。实测（大型应用启动 40s）：
 // 执行即编译时 387 万次编译、92% 是淘汰后的重编译、JIT 代码 267MB；
 // 门槛 16 时编译降到 19.6 万次、JIT 代码 89MB，内存与 CPU 抖动同时大幅下降。
 // 解释器不认识的指令由 TryArmInterpreterJitFallback 强制编译并重试；
@@ -431,8 +431,7 @@ public:
     if (!external_call_(token, *this, error)) return false;
     // 直执行代码不能跳到裸 token 伪地址；兼容实现若返回外部函数指针
     // （eglGetProcAddress/dlsym/GL 过程地址等），统一替换成 guest 可执行 stub。
-    if (context_.x[0] >= kExternalThunkBase &&
-        context_.x[0] < kReturnSentinel) {
+    if (IsExternalThunkAddress(context_.x[0])) {
       const uint64_t stub = NestVmResolveDirectExternalStub(context_.x[0]);
       if (stub != 0) context_.x[0] = stub;
     }

@@ -10,7 +10,7 @@ AppWindowSize CurrentAppWindowSize();
 void SetAppWindowSize(int32_t width, int32_t height);
 
 inline int32_t ClampWindowWidth(int32_t width) {
-  return width < 320 ? 320 : (width > 2048 ? 2048 : width);
+  return width < 320 ? 320 : (width > 4096 ? 4096 : width);
 }
 
 inline int32_t ClampWindowHeight(int32_t height) {

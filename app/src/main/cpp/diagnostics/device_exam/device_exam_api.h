@@ -11,6 +11,8 @@ void InstallDeviceExamServices();
 // new guest VM/session starts. Their cached VObject* pointers belong to the
 // previous Heap and must never survive a session restart.
 void ResetAppModeDeviceContext();
+// fork 子进程里复位 System.loadLibrary 串行锁，避免继承的持有者 tid 失效后死锁。
+void ResetDeviceLibraryLoaderMutexAfterForkChild();
 std::string RunDeviceExam(const std::string& runtime_dex_path,
                           const std::string& apk_path);
 std::string DescribeGuestException(nestvm::runtime::ObjHeader* exception);

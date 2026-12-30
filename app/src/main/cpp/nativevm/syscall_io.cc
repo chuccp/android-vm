@@ -65,8 +65,7 @@ bool ProcPathIsLiveMaps(const std::string& path) {
   if (path.rfind("/proc/", 0) != 0) return false;
   // Linux 的 /proc/<pid>/maps 与 smaps 在 read() 时由 seq_file 即时生成，不能
   // 在 open() 时快照：加固库会先 mmap 临时页、再读 /proc/self/maps，中间可能
-  // munmap；open 时快照会让它拿到已失效的 VMA 并解引用（宝宝巴士 libjiagu
-  // 实测就死在读取已 munmap 的匿名 RWX 页）。改成首次 read() 时生成快照。
+  // munmap；open 时快照会让它拿到已失效的 VMA 并解引用（某加固壳实测就死在读取已 munmap 的匿名 RWX 页）。改成首次 read() 时生成快照。
   const size_t n = path.size();
   if (n >= 5 && path.compare(n - 5, 5, "/maps") == 0) return true;
   if (n >= 6 && path.compare(n - 6, 6, "/smaps") == 0) return true;
@@ -493,6 +492,20 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
                           "read maps fd=%llu path=%s len=%zu tid=%d",
                           (unsigned long long)fd, virtual_guest_path.c_str(),
                           virtual_data.size(), (int)::gettid());
+#if defined(__ANDROID__)
+      if (virtual_data.size() < 6000) {
+        static std::atomic<int> map_dumps{0};
+        if (map_dumps.fetch_add(1) < 4) {
+          std::string flat;
+          flat.reserve(virtual_data.size());
+          for (char c : virtual_data) flat.push_back(c == '\n' ? '|' : c);
+          for (size_t off = 0; off < flat.size(); off += 700) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmMapsDump", "part=%zu %s",
+                                off, flat.substr(off, 700).c_str());
+          }
+        }
+      }
+#endif
       std::lock_guard<std::mutex> lock(fd_mutex_);
       auto found = files_.find(fd);
       if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
@@ -507,19 +520,6 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
                               copied)) {
       return GuestSyscallResult::Error(EFAULT);
     }
-#if defined(__ANDROID__)
-    if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
-        virtual_data.rfind("Name:\tcom.sinyee", 0) == 0) {
-      static std::atomic<int> status_read_logs{0};
-      if (status_read_logs.fetch_add(1) < 12) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmStatLog",
-                            "read status fd=%llu off=%zu count=%llu copied=%zu tid=%d first=%.32s",
-                            (unsigned long long)fd, virtual_offset,
-                            (unsigned long long)count, copied, (int)::gettid(),
-                            virtual_data.c_str());
-      }
-    }
-#endif
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(fd);
     if (found == files_.end())
@@ -1552,6 +1552,14 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       }
       return "/dev/ashmem";
     }
+    // 普通文件映射在真实 /proc/self/maps 中显示 guest 路径（例如 base.apk、
+    // 字体或 .so），而不是匿名标记；否则依赖 maps 路径的完整性检查会失败。
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    auto found = files_.find(guest_fd);
+    if (found != files_.end() && !found->second.guest_path.empty() &&
+        found->second.guest_path[0] == '/') {
+      return found->second.guest_path;
+    }
     return fallback;
   };
   const std::string mmap_label =
@@ -1690,8 +1698,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
   // 里整段 pread 一份。旧行为只覆盖 PROT_READ，其它保护（常见的是 ashmem 里
   // 整份 .so 的 PROT_READ|PROT_WRITE 自查/重定位映射）会落到下面「Reserve 匿名
   // 区 + pread 整段 + mprotect」的慢路径：把几十 MB 文件内容提前拷成匿名脏页，
-  // 宿主不访问的页也全部常驻（实测 libamapr/libamaphorus/libamaptbt/libamaploc
-  // 等合计约 100MB 的 Pss_Dirty 匿名副本）。改成真正的文件映射后：
+  // 宿主不访问的页也全部常驻（实测多个大型原生库合计约 100MB 的 Pss_Dirty 匿名副本）。改成真正的文件映射后：
   //   - 未触碰页不常驻，触碰后是可回收的干净文件页（只读）；
   //   - 可写映射由内核按页 COW，只有真正写过的页才变脏，语义与 Linux 一致。
   if (!anonymous && (flags & kLinuxMapShared) == 0 && size != 0) {
@@ -1725,7 +1732,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
                            mmap_file_label.empty() ? "guest-mmap-file"
                                                    : mmap_file_label.c_str(),
                            nullptr, GuestMemoryKind::kGeneric, 0,
-                           guest_page_size_)) {
+                           guest_page_size_, arguments[5])) {
               ::munmap(memory, size);
               return GuestSyscallResult::Error(ENOMEM);
             } else {
@@ -1876,6 +1883,14 @@ GuestSyscallResult GuestSyscallDispatcher::Mprotect(uint64_t address,
                                                     uint64_t length,
                                                     int protection) {
   const size_t size = static_cast<size_t>(AlignUp(length, guest_page_size_));
+  if (address_space_.IsVisibleOnlyRange(address, size)) {
+    // 解释器/JIT-only 模块的宿主页始终可写，不参与宿主执行权限；
+    // mprotect 只更新 guest 可见 VMA 语义（避免 execmod 失败或多余快照）。
+    return address_space_.ProtectVisible(address, size,
+                                         HostProtection(protection), nullptr)
+               ? GuestSyscallResult::Ok()
+               : GuestSyscallResult::Error(EINVAL);
+  }
   if ((protection & kLinuxProtExec) != 0) {
     static std::atomic<uint32_t> exec_logs{0};
     if (exec_logs.fetch_add(1) < 16) {
@@ -1884,15 +1899,21 @@ GuestSyscallResult GuestSyscallDispatcher::Mprotect(uint64_t address,
                           (unsigned long long)address,
                           (unsigned long long)length, protection);
     }
-    // 不管是否同时请求 WRITE，只要请求 PROT_EXEC 就不能直接对 app_data
-    // 文件映射做宿主 mprotect(PROT_EXEC)：Android untrusted_app 会拒绝
-    // execmod（宝宝巴士加固库 libjiagu_64.so 实测 mprotect(RWX) 失败后
-    // JNI_OnLoad 返回 -1）。统一走快照页；RWX 由 ranges_ 保留 guest 写权限，
-    // 写入时由 GuestAddressSpace::Write 临时切 RW 再恢复 RX。
+    // 优先尝试宿主直接 mprotect 成 guest 请求的权限：匿名 execmem 映射
+    // （加固壳/运行时解密出的 RWX 代码页）在 Android 应用域是允许的，宿主
+    // 页保持 RWX 后 JIT/宿主 memcpy 写入不再逐字节 SEGV，避免慢路径把
+    // 加密库启动拖慢几个数量级。
+    // 文件映射请求 PROT_EXEC 时 Android untrusted_app 会拒绝 execmod
+    // （某加固壳实测 mprotect(RWX) 失败后 JNI_OnLoad
+    // 返回 -1），此时再回退到 memfd 快照 RX + GuestAddressSpace::Write 临时
+    // 切 RW 的兼容路径。
+    if (address_space_.Protect(address, size, HostProtection(protection),
+                               nullptr)) {
+      return GuestSyscallResult::Ok();
+    }
     const bool guest_writable = (protection & kLinuxProtWrite) != 0;
     if (guest_writable && !address_space_.IsExecutable(address)) {
-      // 非直执行/JIT 代码页：宿主不能 W+X，Guest 也只需要可写内存来打补丁；
-      // 保留宿主 RW，让 libc memcpy 等兼容调用可直接写入，guest 取指仍走 JIT。
+      // 宿主拒绝 W+X 且原页不是可执行页：至少保留 RW，guest 取指走 JIT。
       return address_space_.Protect(address, size, PROT_READ | PROT_WRITE,
                                     nullptr)
                  ? GuestSyscallResult::Ok()

@@ -2418,9 +2418,13 @@ std::unordered_map<const uint8_t*, uint64_t> g_res_handle_ids;
 std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>
     g_res_handle_payloads;
 std::deque<uint64_t> g_res_handle_order;
+// 句柄最近一次被下发/回取的时间：宿主渲染可能落后 guest 数帧，句柄负载不能
+// 在模型切换时立刻销毁，否则宿主解码/绘制时回取失败触发全量重基风暴。
+std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> g_res_handle_last_use;
+constexpr auto kResHandleRetention = std::chrono::seconds(3);
 size_t g_res_handle_bytes = 0;
 uint64_t g_res_handle_seq = 0;
-constexpr size_t kResHandleMaxBytes = 48u << 20;   // 句柄表总字节上限（超出按 FIFO 淘汰）
+constexpr size_t kResHandleMaxBytes = 128u << 20;   // 句柄表总字节上限（超出按 FIFO 淘汰）
 constexpr size_t kResHandleMinBytes = 256u << 10;  // 小资源不值得走句柄
 constexpr uint8_t kResourcePayloadInline = 0;
 constexpr uint8_t kResourcePayloadHandle = 1;
@@ -2477,11 +2481,13 @@ uint64_t ResourceHandleFor(const std::shared_ptr<const std::vector<uint8_t>>& by
         g_res_handle_bytes -= vit->second->size();
         g_res_handle_ids.erase(vit->second->data());
         g_res_handle_payloads.erase(vit);
+        g_res_handle_last_use.erase(victim);
         g_res_handle_evicts.fetch_add(1, std::memory_order_relaxed);
       }
       g_res_handle_misses.fetch_add(1, std::memory_order_relaxed);
       *first = true;
     }
+    g_res_handle_last_use[id] = std::chrono::steady_clock::now();
     cached_bytes = g_res_handle_bytes;
     cached_entries = g_res_handle_payloads.size();
   }
@@ -2523,14 +2529,22 @@ void PruneSceneResourceHandlesToModelsLocked(
   };
   add_model(current);
   add_model(previous);
+  const auto now = std::chrono::steady_clock::now();
   for (auto it = g_res_handle_payloads.begin();
        it != g_res_handle_payloads.end();) {
     if (it->second != nullptr && live_ptrs.count(it->second.get()) != 0) {
       ++it;
       continue;
     }
+    auto used = g_res_handle_last_use.find(it->first);
+    if (used != g_res_handle_last_use.end() &&
+        now - used->second < kResHandleRetention) {
+      ++it;
+      continue;
+    }
     g_res_handle_bytes -= it->second ? it->second->size() : 0;
     if (it->second != nullptr) g_res_handle_ids.erase(it->second->data());
+    g_res_handle_last_use.erase(it->first);
     it = g_res_handle_payloads.erase(it);
   }
 }
@@ -2604,7 +2618,9 @@ std::shared_ptr<const std::vector<uint8_t>> GetSceneResourcePayloadByHandle(
   g_res_handle_used.store(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(g_res_handle_mu);
   auto it = g_res_handle_payloads.find(handle);
-  return it == g_res_handle_payloads.end() ? nullptr : it->second;
+  if (it == g_res_handle_payloads.end()) return nullptr;
+  g_res_handle_last_use[handle] = std::chrono::steady_clock::now();
+  return it->second;
 }
 
 void WriteResource(std::vector<uint8_t>* out,
@@ -3391,7 +3407,9 @@ bool ApplyScenePatch(const render::SceneFrame& base,
 
 std::vector<uint8_t> SubmitSceneFrame(render::SceneFrame next) {
   std::lock_guard<std::mutex> lock(g_scene_cache_mu);
-  next.revision = g_has_scene_baseline ? g_last_scene_revision + 1 : 1;
+  // revision 在进程内单调递增：重基后的全量帧也必须拿到比此前所有帧都新的
+  // revision，避免旧队列里残留的 patch 与新基线 revision 撞号。
+  next.revision = g_last_scene_revision + 1;
   std::vector<uint8_t> bytes;
   bool layers_removed = false;
   if (g_has_scene_baseline) {
@@ -3450,7 +3468,8 @@ void ResetSceneFrameCache() {
   g_prev_scene_model.reset();
   g_last_scene_model.reset();
   g_has_scene_baseline = false;
-  g_last_scene_revision = 0;
+  // 保留 g_last_scene_revision：下一个全量帧继续用更大的 revision，
+  // 旧基线下的 patch 只会因过期被忽略，不会与新基线产生 revision 歧义。
 }
 
 uint32_t LastSceneRevision() {

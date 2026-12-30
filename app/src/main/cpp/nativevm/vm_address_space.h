@@ -32,6 +32,22 @@ struct GuestRange {
   uint32_t generation = 0;
   uint64_t code_epoch = 0;
   std::string name;
+  // 为 true 表示宿主映射本身已是可写+可执行（匿名 execmem 或宿主允许 RWX），
+  // 写 RWX 页时可直接 memcpy，不需要 mprotect 临时切 RW。
+  bool host_writable = false;
+  // 为 true 表示该区间的权限只投影在 guest VMA 元数据里，宿主页保持可写但
+  // 不要求宿主可执行（解释器/JIT-only 模块）。mprotect 只需更新元数据。
+  bool visible_only = false;
+  // 模块镜像在 guest /proc/self/maps 中呈现的文件页偏移（字节，页对齐）。
+  uint64_t file_offset = 0;
+  // 为 false 表示这是模块镜像内不属于文件映射的匿名 BSS 页（真实内核在
+  // /proc/self/maps 中显示为 [anon:.bss]、偏移 0，且不随区间切分累加偏移）。
+  bool file_backed = true;
+  // 真实文件映射的 dev/inode（/proc/self/maps 中 07:58 24 等字段）。
+  bool has_file_identity = false;
+  uint32_t dev_major = 0;
+  uint32_t dev_minor = 0;
+  uint64_t inode = 0;
 };
 
 struct GuestMapping {
@@ -74,10 +90,23 @@ class GuestAddressSpace {
   bool Adopt(void* base, size_t size, int protection, const std::string& name,
              std::string* error,
              GuestMemoryKind kind = GuestMemoryKind::kGeneric,
-             uint32_t generation = 0, size_t page_size = 0);
+             uint32_t generation = 0, size_t page_size = 0,
+             uint64_t file_offset = 0, bool file_backed = true,
+             bool has_file_identity = false, uint32_t dev_major = 0,
+             uint32_t dev_minor = 0, uint64_t inode = 0);
   bool Unmap(uintptr_t begin, size_t size, std::string* error);
   bool Protect(uintptr_t begin, size_t size, int protection,
                std::string* error);
+  // 只更新 guest 可见 VMA 权限，不改宿主页保护：用于仅由解释器/JIT 读取的
+  // 模块镜像（宿主无需执行页权限），/proc/self/maps 与 mprotect 语义保持
+  // 与真实加载器一致，同时避免无谓的宿主 mprotect/execmod 失败。
+  bool ProtectVisible(uintptr_t begin, size_t size, int protection,
+                      std::string* error, uint64_t file_offset = ~uint64_t{0},
+                      const char* label = nullptr, bool file_backed = true);
+  // 判断整段是否都处于 visible_only 元数据投影模式。
+  bool IsVisibleOnlyRange(uintptr_t begin, size_t size) const;
+  // 判断整段 guest 语义可执行且宿主页真的可执行（非 visible_only 投影）。
+  bool IsHostExecutableRange(uintptr_t begin, size_t size) const;
   // 把已经可读、非可写、非可执行的连续页原子快照为私有 RX 页：整个过程持有
   // 地址空间独占锁，避免其它 JIT/翻译线程在 mmap MAP_FIXED 替换页面的瞬间从
   // 旧页取指。按连续范围批量处理（单次 memfd/mmap + 单次 ranges 更新），
@@ -98,8 +127,11 @@ class GuestAddressSpace {
   size_t WritableBytesFrom(uintptr_t address) const;
   bool HasExecutableRange() const;
   bool IsExecutable(uintptr_t address) const;
+  bool HostWritableExecutableRange(uintptr_t address, size_t size) const;
   uint64_t CodeEpoch() const;
   uint64_t CodeEpochFor(uintptr_t address) const;
+  // 地址落在可执行且非文件映射的页内（guest 运行时生成/解密出的代码）。
+  bool IsRuntimeGeneratedExecutable(uintptr_t address) const;
   uint64_t CodeTouchSeq() const;
   uint64_t MemoryEpoch() const;
   void NoteMemoryWrite();

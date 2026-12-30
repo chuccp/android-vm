@@ -825,11 +825,26 @@ Value VersionCompareTo(VMState& state, VObject* self, const Value* args, size_t 
   return r;
 }
 // ---- java.lang.Enum ----
+// 枚举子类可以声明与 Enum 内部字段同名的业务字段（例如自定义展示名 "name"），
+// 字段查找若从子类开始会命中遮蔽字段；Enum 的 name/ordinal 必须固定读取
+// java.lang.Enum 自身声明的槽位，保证 name()/ordinal()/valueOf 与静态常量
+// 字段名一致。
+static VField* EnumBaseField(VObject* self, const char* field_name) {
+  if (self == nullptr || self->klass == nullptr || field_name == nullptr) return nullptr;
+  for (VClass* k = self->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor != "Ljava/lang/Enum;") continue;
+    for (auto& f : k->instance_fields) {
+      if (!f.is_static && f.name == field_name) return &f;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
 Value EnumInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)ok;
   // protected Enum(String name, int ordinal)：name @0、ordinal @8
-  VField* nf = FindInstField(self->klass, "name");
-  VField* of = FindInstField(self->klass, "ordinal");
+  VField* nf = EnumBaseField(self, "name");
+  VField* of = EnumBaseField(self, "ordinal");
   if (nf != nullptr) {
     ObjHeader** slot = reinterpret_cast<ObjHeader**>(self->field_data() + nf->offset);
     *slot = (n > 0) ? args[0].ref : nullptr;
@@ -846,7 +861,7 @@ Value EnumInit(VMState& state, VObject* self, const Value* args, size_t n, bool*
 Value EnumName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n; (void)ok;
   Value r{};
-  VField* nf = FindInstField(self->klass, "name");
+  VField* nf = EnumBaseField(self, "name");
   if (nf != nullptr) {
     std::memcpy(&r.ref, self->field_data() + nf->offset, sizeof(r.ref));
   }
@@ -856,7 +871,7 @@ Value EnumName(VMState& state, VObject* self, const Value* args, size_t n, bool*
 Value EnumOrdinal(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state; (void)args; (void)n; (void)ok;
   Value r{};
-  VField* of = FindInstField(self->klass, "ordinal");
+  VField* of = EnumBaseField(self, "ordinal");
   if (of != nullptr) {
     int32_t v = 0;
     std::memcpy(&v, self->field_data() + of->offset, sizeof(v));
@@ -867,7 +882,7 @@ Value EnumOrdinal(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value EnumToString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)args; (void)n;
   Value r{};
-  VField* nf = FindInstField(self->klass, "name");
+  VField* nf = EnumBaseField(self, "name");
   if (nf != nullptr) {
     std::memcpy(&r.ref, self->field_data() + nf->offset, sizeof(r.ref));
     if (r.ref != nullptr) return r;

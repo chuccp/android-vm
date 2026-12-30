@@ -575,6 +575,9 @@ public class MainActivity extends Activity {
 
     private void showDesktop() {
         if (hostShell != null) hostShell.closeSettings();
+        // 宿主桌面是竖屏布局：回到桌面立刻解除 guest 的横屏请求并恢复竖屏，
+        // 后台 guest 进程保持挂起，稍后从桌面重新进入时再按其方向切回。
+        if (viewportController != null) viewportController.reset();
         // 回到宿主桌面即前台切走：与任务切换/最近任务一致，协作挂起当前 guest
         // 会话并归还其 JIT 块租约（NativeSuspendAppProcess），否则高德等后台
         // 进程仍会在桌面下满速跑渲染/网络线程，CPU 与 Native Heap 持续增长。
@@ -731,23 +734,48 @@ public class MainActivity extends Activity {
         sessionExitRequested = false;
         running = true;
         final boolean wasStarting = task.state == TaskState.STARTING;
+        if (viewportController != null) viewportController.applyOrientation(app.apk.getAbsolutePath());
         try {
             surfaceHost.setApkPath(app.apk.getAbsolutePath());
             surfaceHost.setProcessId(task.processId);
             NativeBridge.nativeSetActiveAppProcess(task.processId);
-            NativeBridge.nativeSetAppProcessWindowSize(
-                    task.processId, surfaceHost.windowWidth(), surfaceHost.windowHeight());
             NativeBridge.nativeRequestAppProcessSnapshot(task.processId);
-            NativeBridge.nativeResumeAppProcess(task.processId);
         } catch (Throwable ignored) {
         }
-        if (viewportController != null) viewportController.applyOrientation(app.apk.getAbsolutePath());
         presentation.resumeBackgroundGuest(app.label);
         if (wasStarting && runStatusView != null) runStatusView.setText("启动中…");
         startProgressPoll();
         startSessionPoll();
         if (hostShell != null) hostShell.notifyAppsChanged();
         refreshApps();
+        final int resumeProcessId = task.processId;
+        if (viewportController != null) {
+            viewportController.whenViewportReady((width, height) -> {
+                if (!running || sessionExitRequested || taskManager.getActiveTask() != task
+                        || task.processId != resumeProcessId) {
+                    return;
+                }
+                resumeGuestAtViewport(task, width, height);
+            });
+        } else {
+            resumeGuestAtViewport(task, surfaceHost.windowWidth(), surfaceHost.windowHeight());
+        }
+    }
+
+    /** 视口稳定后按新朝向设置 guest 窗口尺寸并恢复后台 Guest 任务。 */
+    private void resumeGuestAtViewport(final AppTask task, int viewportWidth,
+                                       int viewportHeight) {
+        if (task == null || !task.hasLiveProcess()) return;
+        surfaceHost.setWindowSize(SurfaceHost.clampGuestWidth(viewportWidth),
+                SurfaceHost.clampGuestHeight(viewportHeight));
+        try {
+            NativeBridge.nativeSetAppProcessWindowSize(
+                    task.processId, surfaceHost.windowWidth(), surfaceHost.windowHeight());
+            NativeBridge.nativeRequestAppProcessSnapshot(task.processId);
+            NativeBridge.nativeResumeAppProcess(task.processId);
+        } catch (Throwable error) {
+            presentation.appendError("恢复会话失败: " + error);
+        }
     }
 
     private void activateGuestTask(final AppTask task) {

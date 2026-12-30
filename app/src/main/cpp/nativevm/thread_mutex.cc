@@ -203,7 +203,7 @@ int GuestThreadManager::AcquireMutex(
       // pthread_mutex_t 在首 32 位里编码类型（PTHREAD_MUTEX_KIND_OFFSET_NP=14，
       // PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP = (1<<14)）。锁字低 14 位为 0
       // 表示尚未被使用，据此还原递归/错误检查类型，避免递归静态锁被当成普通锁
-      // 返回 EDEADLK（实证：libsgmainso 的递归静态锁 pthread_mutex_lock 自锁）。
+      // 返回 EDEADLK（实证：递归静态锁 pthread_mutex_lock 自锁时会命中）。
       uint32_t raw = 0;
       if (thread->cpu().ReadGuestMemory(address, &raw, 4) &&
           (raw & 0x3FFFu) == 0) {

@@ -1,7 +1,7 @@
 // 全局共享 JIT 块缓存与代码池。
 //
 // 背景：此前每个 A64Cpu（每个 guest 线程）都维护独立的 native_blocks_ 代码
-// 表与 memfd 代码池。高德启动后 ~200 个 guest 线程，实测唯一 guest PC 仅
+// 表与 memfd 代码池。大型应用启动后 ~200 个 guest 线程，实测唯一 guest PC 仅
 // ~17.6 万，但累计编译超 120 万块、存活块顶满上限后互相淘汰热块重编译
 // （doCommandNative 单次 6 秒、帧间隔 10 秒以上）。本文件提供进程级共享：
 //   - 同一 (GuestAddressSpace, guest_pc, code_epoch) 只编译一份机器码；

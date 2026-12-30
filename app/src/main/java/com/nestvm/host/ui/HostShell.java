@@ -203,8 +203,21 @@ final class HostShell {
         root.addView(debugOverlay, debugParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             HostServiceSnapshot.updateWindowInsets(insets);
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            // Guest 画面是独立显示器：逻辑视口必须始终等于整块屏幕（与直装 Activity
+            // 的窗口口径一致），系统栏只以 inset 方式下发给 guest 自行处理，不能把
+            // 宿主根布局 padding 后再把缩小后的区域当成 guest 窗口尺寸——那会让 guest
+            // 在启动瞬间按“屏幕减状态栏”的尺寸计算密度/布局，随后全屏又变更尺寸，
+            // 缓存了旧尺寸的自适应布局就会整体放大或偏移。这里只给宿主桌面/设置页
+            // 让出系统栏，运行中的 guest 容器保持全屏尺寸。
+            view.setPadding(0, 0, 0, 0);
+            int l = insets.getSystemWindowInsetLeft();
+            int t = insets.getSystemWindowInsetTop();
+            int r = insets.getSystemWindowInsetRight();
+            int b = insets.getSystemWindowInsetBottom();
+            desktopView.setPadding(l, t, r, b);
+            if (settingsView != null && settingsView.root != null) {
+                settingsView.root.setPadding(l, t, r, b);
+            }
             return insets;
         });
         root.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {

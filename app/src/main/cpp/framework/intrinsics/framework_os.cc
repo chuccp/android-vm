@@ -8,6 +8,7 @@
 // 读写由 g_ctx_state_mutex 保护（声明见 framework/intrinsics/framework_api/misc.h）。
 
 #include "runtime_lib/diag_log.h"
+#include "diagnostics/device_exam/device_exam_api.h"
 #include "core/event_loop.h"
 #include "core/thread_runtime.h"
 #include "core/session_hooks.h"
@@ -810,10 +811,17 @@ bool PumpDueQueue(VMState& state, VObject* q, size_t* dispatched,
     const bool dispatched_ok = DispatchMessage(state, target, msg);
     if (!dispatched_ok) {
       ObjHeader* pex = state.pending_exception;
+      std::string pex_desc = "unknown";
+      if (pex != nullptr) {
+        pex_desc = nestvm::diagnostics::DescribeGuestException(pex);
+      }
       __android_log_print(ANDROID_LOG_INFO, "NestVmPumpErr",
                           "dispatch failed target=%s pending=%s",
                           target->klass != nullptr ? target->klass->descriptor.c_str() : "?",
-                          pex != nullptr && pex->klass != nullptr ? pex->klass->descriptor.c_str() : "(none)");
+                          pex_desc.c_str());
+      for (const std::string& frame : state.last_throw_backtrace) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmPumpErr", "  at %s", frame.c_str());
+      }
       if (error != nullptr) {
         *error = std::string("message dispatch failed in pump: ") +
                  (state.HasPendingException() ? "(guest exception pending)" : "invoke failed");

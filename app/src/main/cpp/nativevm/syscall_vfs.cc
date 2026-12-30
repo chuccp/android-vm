@@ -1007,8 +1007,7 @@ GuestSyscallDispatcher::LinkAt(const Arguments &arguments) {
     return GuestSyscallResult::Error(destination.error);
   }
   // Android O_TMPFILE 落盘标准路径：linkat(tmp_fd, "", dirfd, name,
-  // AT_EMPTY_PATH)。旧实现直接 EINVAL，高德 xcdn 下载几十 MB 的 AJX/地图
-  // 资源包明明写成功却无法链接到最终文件名，最终包体/图片/样式全部缺失。
+  // AT_EMPTY_PATH)。旧实现直接 EINVAL，大型应用 CDN 下载几十 MB 的资源包明明写成功却无法链接到最终文件名，最终包体/图片/样式全部缺失。
   if ((flags & kLinuxAtEmptyPath) != 0 && source_guest_path.empty()) {
     const int host_fd = IsAtFdcwd(arguments[0]) ? -1 : HostFd(arguments[0]);
     if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
