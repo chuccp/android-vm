@@ -72,8 +72,7 @@ Guest APK
   represents staged coverage; uncovered APIs, syscalls, Native ABI, and UI
   behaviors are compatibility gaps to be closed over time.
 - Guest Apps are not independent OS processes; Guest PID, UID, parent/child
-  processes, and PGID are mainly VM semantic projections. This project is not
-  a security sandbox for isolating untrusted apps.
+  processes, and PGID are mainly VM semantic projections.
 - Multiple Guest Apps can retain tasks, but the host currently has only one
   foreground display slot.
 - The target host is an ARM64 device running Android 12 (API 31) or later.

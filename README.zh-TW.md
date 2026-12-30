@@ -59,7 +59,7 @@ Guest APK
 - 專案仍在持續開發中。目前的測試通過率代表階段性涵蓋，未涵蓋的 API、syscall、
   Native ABI 與 UI 行為都屬於相容性缺口，後續持續補齊。
 - Guest App 不是獨立的 OS 處理程序；Guest PID、UID、父子處理程序與 PGID 主要屬於
-  VM 的語意投影。本專案不是用於隔離不受信任應用程式的安全沙箱。
+  VM 的語意投影。
 - 多個 Guest App 可以保留任務，但目前宿主只有一個前景顯示槽。
 - 目標宿主為 Android 12（API 31）及以上的 ARM64 裝置。
 
