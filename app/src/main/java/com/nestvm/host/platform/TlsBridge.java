@@ -48,7 +48,7 @@ import javax.net.ssl.SSLSocketFactory;
  * <p>线格式（小端，见 core/tls_bridge.h）：
  * <pre>
  * op = kind:u8 | id:i64 | handle:i64 | port:i32 | timeout:i32 |
- *      maxBytes:i32 | hostLen:i32 | dataLen:i32 | host[hostLen] | data[dataLen]
+ *      maxBytes:i32 | rawFd:i32 | hostLen:i32 | dataLen:i32 | host[hostLen] | data[dataLen]
  * OPEN 成功回复 data = 文本元数据（key=value 行：protocol/cipher/subject/
  * issuer/san=type|value/spki=alg|hex/addr=ip）。
  * </pre>
@@ -78,9 +78,23 @@ public final class TlsBridge {
             ThreadLocal.withInitial(() -> new byte[MAX_REPLY_BYTES]);
 
     // 桥接层连接上限与空闲回收（见 reapLoop 注释）。
+    // 空闲阈值需长于常见 HTTP 客户端连接池（OkHttp 默认 5 分钟），否则宿主
+    // 会在 guest 仍把连接视为健康空闲时把底层 TLS 句柄关掉，下一次复用请求
+    // 会撞到 "TLS handle is closed"；泄漏兜底主要靠空闲阈值 + 上限。
     private static final int MAX_LIVE_CONNS = 128;
-    private static final long IDLE_REAP_NANOS = 60L * 1000 * 1000 * 1000;
+    private static final java.util.concurrent.atomic.AtomicBoolean DEBUG_OPEN_FAIL_STACK = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long IDLE_REAP_NANOS = 360L * 1000 * 1000 * 1000;
+    // 超过上限时只回收至少空闲一段时间的连接，避免把正在下载/流式读取的
+    // 连接误杀（旧逻辑按最久未活跃直接淘汰，活跃连接也会被关）。
+    private static final long OVER_CAP_MIN_IDLE_NANOS = 5L * 1000 * 1000 * 1000;
     private static final long REAP_INTERVAL_MS = 2000L;
+
+    /** 连接数偏高时缩短空闲回收阈值，兼顾复用与内存/端口占用。 */
+    private static long idleReapNanosFor(int live) {
+        if (live > 96) return 20L * 1000 * 1000 * 1000;
+        if (live > 64) return 90L * 1000 * 1000 * 1000;
+        return IDLE_REAP_NANOS;
+    }
 
     private static final Object START_LOCK = new Object();
     private static Thread bridgeThread;
@@ -105,10 +119,28 @@ public final class TlsBridge {
     private TlsBridge() {
     }
 
+    /**
+     * 宿主默认 SSLContext 开启客户端会话缓存（TLS ticket/会话复用）。直装
+     * 应用重复建连时可恢复会话；不加这层缓存则 VM 每次 TLS 握手都是完整
+     * 握手，地图/图片等短连接场景延迟差距明显。
+     */
+    private static void configureClientSessionCache() {
+        try {
+            javax.net.ssl.SSLContext def = javax.net.ssl.SSLContext.getDefault();
+            javax.net.ssl.SSLSessionContext client = def.getClientSessionContext();
+            if (client != null) {
+                client.setSessionCacheSize(64);
+                client.setSessionTimeout(3600);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 幂等启动（宿主进程生命周期常驻；Activity onCreate 调用）。 */
     public static void start() {
         synchronized (START_LOCK) {
             if (bridgeThread != null && bridgeThread.isAlive()) return;
+            configureClientSessionCache();
             bridgeThread = new Thread(TlsBridge::bridgeLoop, "nestvm-tls-bridge");
             bridgeThread.setDaemon(true);
             bridgeThread.start();
@@ -145,12 +177,13 @@ public final class TlsBridge {
 
     private static void reapOnce() {
         final long now = System.nanoTime();
+        final long idleLimit = idleReapNanosFor(CONNS.size());
         int idleReaped = 0;
         int overReaped = 0;
         for (java.util.Map.Entry<Long, Conn> e : new java.util.ArrayList<>(CONNS.entrySet())) {
             Conn conn = e.getValue();
             if (conn == null) continue;
-            if (now - conn.lastActivityNanos > IDLE_REAP_NANOS && CONNS.remove(e.getKey(), conn)) {
+            if (now - conn.lastActivityNanos > idleLimit && CONNS.remove(e.getKey(), conn)) {
                 conn.closeQuietly();
                 idleReaped++;
             }
@@ -163,7 +196,9 @@ public final class TlsBridge {
             for (java.util.Map.Entry<Long, Conn> e : rest) {
                 if (CONNS.size() <= MAX_LIVE_CONNS) break;
                 Conn conn = e.getValue();
-                if (conn != null && CONNS.remove(e.getKey(), conn)) {
+                if (conn == null) continue;
+                if (now - conn.lastActivityNanos < OVER_CAP_MIN_IDLE_NANOS) continue;
+                if (CONNS.remove(e.getKey(), conn)) {
                     conn.closeQuietly();
                     overReaped++;
                 }
@@ -199,7 +234,7 @@ public final class TlsBridge {
     }
 
     private static void dispatch(byte[] op) {
-        if (op == null || op.length < 1 + 8 + 8 + 4 + 4 + 4 + 4 + 4) {
+        if (op == null || op.length < 1 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 4) {
             Log.w(TAG, "malformed op (" + (op == null ? -1 : op.length) + " bytes)");
             return;
         }
@@ -210,6 +245,7 @@ public final class TlsBridge {
         int port = buf.getInt();
         int timeoutMs = buf.getInt();
         int maxBytes = buf.getInt();
+        int rawFd = buf.getInt();
         int hostLen = buf.getInt();
         int dataLen = buf.getInt();
         if (hostLen < 0 || dataLen < 0 || hostLen > buf.remaining()
@@ -229,9 +265,10 @@ public final class TlsBridge {
                 final String target = host;
                 final int targetPort = port;
                 final int connectTimeout = timeoutMs;
+                final int guestFd = kind == OP_OPEN ? rawFd : -1;
                 final String alpn = dataLen <= 0 ? ""
                         : new String(op, dataOffset, dataLen, StandardCharsets.UTF_8);
-                IO_POOL.execute(() -> doOpen(id, target, targetPort, connectTimeout, alpn));
+                IO_POOL.execute(() -> doOpen(id, target, targetPort, connectTimeout, alpn, guestFd));
                 break;
             }
             case OP_WRITE: {
@@ -313,30 +350,338 @@ public final class TlsBridge {
         }
     }
 
+    // ---- guest raw socket fd 原地升级 TLS ----
+    // 宿主与 guest runtime 在同一 Android 进程内，guest PlainSocketImpl.fd
+    // 就是本进程的真实 fd。dup 一份挂到宿主 SocketImpl（字段名由 Android
+    // libcore 决定；反射失败则返回 null，doOpen 回落新开 TCP）。
+    private static volatile java.lang.reflect.Field sSocketImplField;
+    private static volatile java.lang.reflect.Field sImplFdField;
+    private static volatile java.lang.reflect.Field sImplAddressField;
+    private static volatile java.lang.reflect.Field sImplPortField;
+    private static volatile java.lang.reflect.Field sImplLocalPortField;
+    private static volatile java.lang.reflect.Field sFdDescriptorField;
+    private static volatile boolean sAdoptProbed;
+
+    private static java.lang.reflect.Field hostField(Class<?> type, String name) {
+        for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static void probeAdoptFields() {
+        if (sAdoptProbed) return;
+        synchronized (TlsBridge.class) {
+            if (sAdoptProbed) return;
+            try {
+                sSocketImplField = hostField(Socket.class, "impl");
+                Class<?> implClass = java.net.SocketImpl.class;
+                sImplFdField = hostField(implClass, "fd");
+                sImplAddressField = hostField(implClass, "address");
+                sImplPortField = hostField(implClass, "port");
+                sImplLocalPortField = hostField(implClass, "localport");
+                sFdDescriptorField = hostField(java.io.FileDescriptor.class, "descriptor");
+            } catch (Throwable ignored) {
+            }
+            sAdoptProbed = true;
+        }
+    }
+
+    /**
+     * 宿主 Socket 子类：Android 15 的 connected/closed/address/port 等状态在
+     * Socket 私有 hidden 字段里（反射被 hidden-api 过滤），但 fd 仍在
+     * SocketImpl.fd（可反射设置）。这里覆盖公有状态/流方法，让 Conscrypt 的
+     * SSLSocketFactory 接受这个已连接 fd 的原始 socket。
+     */
+    private static final class AdoptedSocket extends Socket {
+        private final java.io.FileDescriptor fd;
+        private final java.net.InetAddress address;
+        private final int targetPort;
+        private final java.net.InetAddress localAddress;
+        private volatile boolean closed;
+        private boolean inputShutdown;
+        private boolean outputShutdown;
+        private int soTimeout;
+        private boolean tcpNoDelay = true;
+        private boolean keepAlive;
+        private java.io.InputStream in;
+        private java.io.OutputStream out;
+
+        AdoptedSocket(java.io.FileDescriptor fd, java.net.InetAddress address, int port) {
+            super();
+            this.fd = fd;
+            this.address = address;
+            this.targetPort = port;
+            java.net.InetAddress local = null;
+            try {
+                java.net.SocketAddress sa = android.system.Os.getsockname(fd);
+                if (sa instanceof java.net.InetSocketAddress) {
+                    local = ((java.net.InetSocketAddress) sa).getAddress();
+                }
+            } catch (Throwable ignored) {
+            }
+            this.localAddress = local != null ? local : java.net.InetAddress.getLoopbackAddress();
+        }
+
+        @Override public boolean isConnected() { return !closed; }
+        @Override public boolean isBound() { return true; }
+        @Override public boolean isClosed() { return closed; }
+        @Override public java.net.InetAddress getInetAddress() { return address; }
+        @Override public int getPort() { return targetPort; }
+        @Override public java.net.InetAddress getLocalAddress() { return localAddress; }
+        @Override public int getLocalPort() { return 0; }
+
+        @Override public synchronized java.io.InputStream getInputStream() throws java.io.IOException {
+            if (closed) throw new java.net.SocketException("Socket is closed");
+            if (in == null) {
+                in = new java.io.FileInputStream(fd) {
+                    @Override public void close() { AdoptedSocket.this.closeQuietly(); }
+                };
+            }
+            return in;
+        }
+
+        @Override public synchronized java.io.OutputStream getOutputStream() throws java.io.IOException {
+            if (closed) throw new java.net.SocketException("Socket is closed");
+            if (out == null) {
+                out = new java.io.FileOutputStream(fd) {
+                    @Override public void close() { AdoptedSocket.this.closeQuietly(); }
+                };
+            }
+            return out;
+        }
+
+        @Override public synchronized void close() {
+            closeQuietly();
+        }
+
+        private void closeQuietly() {
+            if (closed) return;
+            closed = true;
+            try {
+                android.system.Os.close(fd);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override public synchronized void shutdownInput() throws java.io.IOException {
+            if (closed || inputShutdown) return;
+            try {
+                android.system.Os.shutdown(fd, android.system.OsConstants.SHUT_RD);
+                inputShutdown = true;
+            } catch (android.system.ErrnoException e) {
+                throw new java.net.SocketException("shutdownInput failed: " + e);
+            }
+        }
+
+        @Override public synchronized void shutdownOutput() throws java.io.IOException {
+            if (closed || outputShutdown) return;
+            try {
+                android.system.Os.shutdown(fd, android.system.OsConstants.SHUT_WR);
+                outputShutdown = true;
+            } catch (android.system.ErrnoException e) {
+                throw new java.net.SocketException("shutdownOutput failed: " + e);
+            }
+        }
+
+        @Override public boolean isInputShutdown() { return inputShutdown; }
+        @Override public boolean isOutputShutdown() { return outputShutdown; }
+
+        @Override public synchronized void setSoTimeout(int timeout) throws java.net.SocketException {
+            if (timeout < 0) throw new java.net.SocketException("timeout < 0");
+            soTimeout = timeout;
+            if (closed) return;
+            try {
+                android.system.Os.setsockoptTimeval(fd, android.system.OsConstants.SOL_SOCKET,
+                        android.system.OsConstants.SO_RCVTIMEO,
+                        android.system.StructTimeval.fromMillis(timeout));
+            } catch (android.system.ErrnoException e) {
+                throw new java.net.SocketException("setSoTimeout failed: " + e);
+            }
+        }
+
+        @Override public int getSoTimeout() { return soTimeout; }
+
+        @Override public void setTcpNoDelay(boolean on) throws java.net.SocketException {
+            setIntOption(android.system.OsConstants.IPPROTO_TCP,
+                    android.system.OsConstants.TCP_NODELAY, on ? 1 : 0);
+            tcpNoDelay = on;
+        }
+
+        @Override public boolean getTcpNoDelay() { return tcpNoDelay; }
+
+        @Override public void setKeepAlive(boolean on) throws java.net.SocketException {
+            setIntOption(android.system.OsConstants.SOL_SOCKET,
+                    android.system.OsConstants.SO_KEEPALIVE, on ? 1 : 0);
+            keepAlive = on;
+        }
+
+        @Override public boolean getKeepAlive() { return keepAlive; }
+
+        private void setIntOption(int level, int option, int value) throws java.net.SocketException {
+            if (closed) throw new java.net.SocketException("Socket is closed");
+            try {
+                android.system.Os.setsockoptInt(fd, level, option, value);
+            } catch (android.system.ErrnoException e) {
+                throw new java.net.SocketException("setsockopt failed: " + e);
+            }
+        }
+
+    }
+
+    private static String fdState(java.io.FileDescriptor fd) {
+        try {
+            int n = sFdDescriptorField.getInt(fd);
+            String link = android.system.Os.readlink("/proc/self/fd/" + n);
+            int lb = link.indexOf('['), rb = link.indexOf(']');
+            if (lb < 0 || rb <= lb) return "inode=?";
+            String inode = link.substring(lb + 1, rb);
+            StringBuilder sb = new StringBuilder("inode=").append(inode);
+            try {
+                byte[] fi = java.nio.file.Files.readAllBytes(
+                        java.nio.file.Paths.get("/proc/self/fdinfo/" + n));
+                sb.append(" fdinfo=").append(new String(fi, java.nio.charset.StandardCharsets.UTF_8)
+                        .replace("\n", " ").trim());
+            } catch (Throwable t) {
+                sb.append(" fdinfoerr=").append(t.getClass().getSimpleName());
+            }
+            try {
+                sb.append(" mode=").append(Integer.toOctalString(android.system.Os.fstat(fd).st_mode));
+            } catch (Throwable t) {
+                sb.append(" modeerr=").append(t);
+            }
+            try {
+                sb.append(" diag=").append(com.nestvm.host.NativeBridge.nativeSocketDiag(n));
+            } catch (Throwable t) {
+                sb.append(" diagerr=").append(t);
+            }
+            try {
+                java.lang.reflect.Method m = android.system.Os.class.getDeclaredMethod(
+                        "getsockoptInt", java.io.FileDescriptor.class, int.class, int.class);
+                m.setAccessible(true);
+                int soerr = (int) m.invoke(null, fd, 1, 4);
+                sb.append(" soerr=").append(soerr);
+            } catch (Throwable t) {
+                sb.append(" soerrq=").append(t.getClass().getSimpleName());
+            }
+            for (String path : new String[]{"/proc/net/tcp6", "/proc/net/tcp"}) {
+                try {
+                    java.util.List<String> lines = java.nio.file.Files.readAllLines(java.nio.file.Paths.get(path));
+                    for (String line : lines) {
+                        String[] p = line.trim().split("\\s+");
+                        if (p.length > 9 && p[9].equals(inode)) {
+                            sb.append(" state=").append(p[3]).append(" txrx=").append(p[4]);
+                            return sb.toString();
+                        }
+                    }
+                    sb.append(" ").append(path.substring(10)).append(":").append(lines.size());
+                } catch (Throwable t) {
+                    sb.append(" err=").append(t.getClass().getSimpleName());
+                }
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "stateerr=" + t;
+        }
+    }
+
+    /** dup guest 已连接的 host fd 并包成宿主 java.net.Socket；失败返回 null。 */
+    private static Socket adoptGuestFd(int guestFd, String host, int port) {
+        probeAdoptFields();
+        if (!(sSocketImplField != null && sImplFdField != null && sFdDescriptorField != null)) {
+            return null;
+        }
+        java.io.FileDescriptor dupFd = null;
+        try {
+            java.io.FileDescriptor guestFdObj = new java.io.FileDescriptor();
+            sFdDescriptorField.setInt(guestFdObj, guestFd);
+            dupFd = android.system.Os.dup(guestFdObj);
+            if (dupFd == null) return null;
+            String peer = "";
+            try { peer = " peer=" + android.system.Os.getpeername(dupFd) + " local=" + android.system.Os.getsockname(dupFd); } catch (Throwable pt) { peer = " sockerr=" + pt; }
+            Log.i(TAG, "adopt fd guest=" + guestFd + " dup=" + sFdDescriptorField.getInt(dupFd) + " " + fdState(dupFd) + " host=" + host + ":" + port + peer);
+            java.net.InetAddress address = null;
+            try {
+                address = java.net.InetAddress.getByName(host);
+            } catch (Throwable ignored) {
+            }
+            Socket socket = new AdoptedSocket(dupFd, address, port);
+            Object impl = sSocketImplField.get(socket);
+            if (impl == null) {
+                android.system.Os.close(dupFd);
+                return null;
+            }
+            sImplFdField.set(impl, dupFd);
+            if (sImplPortField != null) sImplPortField.setInt(impl, port);
+            if (sImplLocalPortField != null) sImplLocalPortField.setInt(impl, 0);
+            if (sImplAddressField != null && address != null) {
+                try {
+                    sImplAddressField.set(impl, address);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (DEBUG_IO) {
+                Log.d(TAG, "adopt rawfd ok host=" + host + ":" + port + " fd=" + guestFd);
+            }
+            return socket;
+        } catch (Throwable t) {
+            if (dupFd != null) {
+                try {
+                    android.system.Os.close(dupFd);
+                } catch (Throwable ignored) {
+                }
+            }
+            Log.w(TAG, "adopt rawfd failed host=" + host + " fd=" + guestFd + " " + describeError(t));
+            return null;
+        }
+    }
+
     private static void doOpen(long id, String host, int port, int connectTimeoutMs,
-            String alpnProtocols) {
+            String alpnProtocols, int guestFd) {
+        if (guestFd >= 0) {
+            try {
+                if (openAttempt(id, host, port, connectTimeoutMs, alpnProtocols, guestFd)) {
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "adopt path failed, fallback fresh tcp " + host + ":" + port + " "
+                        + describeError(t));
+            }
+            if (openAttempt(id, host, port, connectTimeoutMs, alpnProtocols, -1)) return;
+            reply(id, STATUS_IO_ERROR, 0, "open failed");
+            return;
+        }
+        if (!openAttempt(id, host, port, connectTimeoutMs, alpnProtocols, -1)) {
+            reply(id, STATUS_IO_ERROR, 0, "open failed");
+        }
+    }
+
+    /** 尝试建立一条 TLS 连接；成功时回复 OK 并返回 true。guestFd>=0 时优先复用。 */
+    private static boolean openAttempt(long id, String host, int port, int connectTimeoutMs,
+            String alpnProtocols, int guestFd) {
         SSLSocket socket = null;
         Socket raw = null;
         try {
             SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
             int timeout = connectTimeoutMs > 0 ? connectTimeoutMs : 15000;
-            // 先建裸 TCP（保留连接超时），再【带主机名】分层包 TLS：
-            // createSocket() + connect(InetSocketAddress) 不带 peerHost，ClientHello 无
-            // SNI 扩展、主机名校验也无从做起——多域名 CDN 会直接断开握手
-            // （实证 static.zhihu.com:443 "connection closed"）。
-            // createSocket(Socket, host, port, autoClose) 按平台 HTTPS 客户端同口径
-            // 带上 SNI 与 peerHost。
-            raw = new Socket();
-            raw.connect(new InetSocketAddress(host, port), timeout);
+            if (guestFd >= 0) {
+                raw = adoptGuestFd(guestFd, host, port);
+            }
+            if (raw == null) {
+                raw = new Socket();
+                raw.connect(new InetSocketAddress(host, port), timeout);
+            }
             socket = (SSLSocket) factory.createSocket(raw, host, port, true);
-            // 宿主栈做真证书链 + HTTPS 主机名校验（与平台 HTTPS 客户端同口径）
             SSLParameters parameters = socket.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
-            // 按 guest 请求的协议优先级向服务端做 ALPN 协商（h2 可多路复用同一
-            // TLS 连接；未设置时与服务端默认回落 http/1.1 一致）。
             String[] requestedAlpn = parseAlpnProtocols(alpnProtocols);
-            // HTTP/2 帧层在本 VM 的 guest 侧会发生 protocol error（RST_STREAM），
-            // 这里显式只协商 HTTP/1.1，避免图片等请求在 h2 连接上失败后不回落。
             java.util.ArrayList<String> alpnList = new java.util.ArrayList<>();
             for (String p : requestedAlpn) {
                 if ("h2".equals(p) || "h2c".equals(p)) continue;
@@ -359,6 +704,7 @@ public final class TlsBridge {
             Conn conn = new Conn(handle, socket, host);
             CONNS.put(handle, conn);
             reply(id, STATUS_OK, handle, describeSession(conn));
+            return true;
         } catch (Throwable t) {
             String resolved = "?";
             try {
@@ -367,11 +713,16 @@ public final class TlsBridge {
                 }
             } catch (Throwable ignored) {
             }
+            if (DEBUG_OPEN_FAIL_STACK.compareAndSet(false, true)) {
+                Log.w(TAG, "open failed " + host + ":" + port + " addr=" + resolved + " "
+                        + describeError(t));
+                Log.e(TAG, "open failed stack", t);
+            }
             closeQuietly(socket);
             if (socket == null) closeQuietly(raw);
-            Log.w(TAG, "open failed " + host + ":" + port + " addr=" + resolved + " "
-                    + describeError(t));
+            if (guestFd >= 0) throw new RuntimeException(describeError(t), t);
             reply(id, statusFor(t), 0, describeError(t));
+            return false;
         }
     }
 
@@ -727,7 +1078,7 @@ public final class TlsBridge {
             this.session = socket.getSession();
         }
 
-        void write(byte[] data, int offset, int length) throws IOException {
+        synchronized void write(byte[] data, int offset, int length) throws IOException {
             if (DEBUG_IO && data != null && length > 0) {
                 if (host != null && host.contains("render-prod") && length > 0) {
                     try {

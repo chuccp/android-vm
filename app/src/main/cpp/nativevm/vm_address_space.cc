@@ -520,9 +520,16 @@ bool GuestAddressSpace::Protect(uintptr_t begin, size_t size, int protection,
   return true;
 }
 
-bool GuestAddressSpace::SnapshotExecutablePage(uintptr_t begin, size_t size,
+bool GuestAddressSpace::SnapshotExecutableRange(uintptr_t begin, size_t size,
                                                std::string* error) {
-  if (size == 0 || AddOverflows(begin, size) || (begin % size) != 0) {
+  const uint64_t page_size = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+  if (page_size == 0 || (page_size & (page_size - 1)) != 0) {
+    if (error != nullptr) *error = "nativevm: invalid host page size";
+    return false;
+  }
+  if (size == 0 || AddOverflows(begin, size) ||
+      (begin % static_cast<uintptr_t>(page_size)) != 0 ||
+      (size % static_cast<size_t>(page_size)) != 0) {
     if (error != nullptr) *error = "nativevm: invalid page snapshot range";
     return false;
   }
@@ -555,7 +562,8 @@ bool GuestAddressSpace::SnapshotExecutablePage(uintptr_t begin, size_t size,
   // SIGILL（高德 AutoDirect 提升 libamaploc.so 页时实测命中）。也不能直接
   // 对 app_data 文件映射 mprotect(PROT_EXEC)（SELinux 禁止）。这里先把有效
   // 指令写入 memfd，再用 MAP_FIXED 直接映射成 RX：VA 原子切换到已填充内容
-  // 的可执行页，无零窗口，且与 JIT 的 execmem 映射同一放行路径。
+  // 的可执行页，无零窗口，且与 JIT 的 execmem 映射同一放行路径。整个连续段
+  // 只创建一个 memfd 并一次映射，避免大库逐页 syscall。
   bool mapped_ready = false;
 #if defined(__linux__) && defined(SYS_memfd_create)
   {
@@ -618,6 +626,7 @@ bool GuestAddressSpace::SnapshotExecutablePage(uintptr_t begin, size_t size,
     updated.push_back(std::move(changed));
     if (range.end > end) {
       GuestRange right = range;
+      right.begin = end;
       right.begin = end;
       updated.push_back(std::move(right));
     }

@@ -81,6 +81,7 @@
 #include "classpath/loader_registry.h"
 #include "apk_resources/session.h"
 #include "native_binding/native_manager.h"
+#include "nativevm/a64_cpu.h"
 #include "nativevm/elf_image.h"
 #include "runtime_session/presentation_state.h"
 #include "runtime_session/session.h"
@@ -4883,6 +4884,44 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
                   (int)g_session_state.active, touch_events.size(), key_events.size(),
                   generic_motion_events.size(), webview_events.size());
             }
+          }
+          {
+#if defined(__ANDROID__)
+            // 诊断：debug.nestvm.jitlookup=hex1,hex2,... 查询宿主地址对应的
+            // JIT 块 guest PC（配合 simpleperf 定位热点 JIT 块来源）。默认关闭。
+            char lookup[PROP_VALUE_MAX] = {};
+            if (__system_property_get("debug.nestvm.jitlookup", lookup) > 0 &&
+                lookup[0] != '\0') {
+              static std::string last_lookup;
+              if (last_lookup != lookup) {
+                last_lookup = lookup;
+                const char* p = lookup;
+                while (*p != '\0') {
+                  while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+                  if (*p == '\0') break;
+                  char* end = nullptr;
+                  const uint64_t addr = std::strtoull(p, &end, 16);
+                  if (end == p) { ++p; continue; }
+                  p = end;
+                  uint64_t gpc = 0, base = 0, bsize = 0;
+                  if (nestvm::nativevm::NestVmLookupJitCodeAddress(addr, &gpc, &base, &bsize)) {
+                    __android_log_print(
+                        ANDROID_LOG_INFO, "NestVmJitLookup",
+                        "addr=0x%llx guest=0x%llx block=0x%llx off=0x%llx size=0x%llx",
+                        static_cast<unsigned long long>(addr),
+                        static_cast<unsigned long long>(gpc),
+                        static_cast<unsigned long long>(base),
+                        static_cast<unsigned long long>(addr - base),
+                        static_cast<unsigned long long>(bsize));
+                  } else {
+                    __android_log_print(ANDROID_LOG_INFO, "NestVmJitLookup",
+                                        "addr=0x%llx not-jit",
+                                        static_cast<unsigned long long>(addr));
+                  }
+                }
+              }
+            }
+#endif
           }
           nestvm::runtime::JavaJitMaybeDumpStats();
           if (focus_object != 0) {

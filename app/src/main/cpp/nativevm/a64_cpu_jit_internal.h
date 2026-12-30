@@ -103,7 +103,7 @@ extern std::atomic<uint64_t> g_code_epoch_bumps;
 extern std::atomic<uint64_t> g_publish_dups;
 extern std::atomic<uint64_t> g_epoch_full;
 extern std::atomic<uint64_t> g_epoch_range;
-constexpr uint32_t kChainCacheBits = 8;
+constexpr uint32_t kChainCacheBits = 12;
 size_t ChainCacheIndex(uint64_t key);
 bool NoteJitPc(uint64_t pc);
 bool NoteJitPcGlobal(uint64_t pc);
@@ -184,7 +184,7 @@ inline bool IsInterpreterColdSafe(uint32_t instruction) {
 }
 
 inline size_t NativeBlockCacheSlot(uint64_t pc) {
-  constexpr uint32_t bits = 8;  // 2^8 == A64Cpu::kNativeBlockCacheSize
+  constexpr uint32_t bits = 9;  // 2^9 == A64Cpu::kNativeBlockCacheSize
   const uint32_t hash =
       static_cast<uint32_t>(pc >> 2) * 2654435761u;
   return static_cast<size_t>(hash >> (32 - bits));

@@ -145,6 +145,45 @@ bool GuestNativeJniRuntime::Initialize(std::string* error) {
        offset < sizeof(JNIInvokeInterface); offset += sizeof(void *)) {
     if (!InstallJavaVmFunction(offset, error)) return false;
   }
+  // JNIEnv/JavaVM 函数表槽位改写为 guest 可执行桥接 stub（token 在 stub
+  // 字面量里，尾跳宿主 compat bridge）。JIT 走 stub 时在宿主 bridge 地址
+  // 被 A64Cpu 主循环拦截分派；直执行代码则原生执行 stub 进入同一桥接，
+  // 因而两种执行模式都不会跳到 fake token 地址（NX）。
+  {
+    std::vector<uint64_t> tokens;
+    std::vector<uint64_t> targets;
+    tokens.reserve(token_targets_.size());
+    targets.reserve(token_targets_.size());
+    for (const auto& item : token_targets_) {
+      tokens.push_back(item.first);
+      targets.push_back(item.second);
+    }
+    std::vector<uint64_t> stubs;
+    std::string stub_error;
+    const bool stubs_ok =
+        runtime_->EnsureExternalGuestStubs(tokens, &stubs, &stub_error);
+    if (!stubs_ok) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "NestVmJniStub",
+                          "jni stub generation failed: %s",
+                          stub_error.c_str());
+#endif
+    }
+    constexpr uint64_t kJavaVmTargetBit = uint64_t{1} << 63;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const uint64_t slot_value =
+          (stubs_ok && i < stubs.size() && stubs[i] != 0) ? stubs[i] : tokens[i];
+      const uint64_t target = targets[i];
+      const uint64_t address =
+          (target & kJavaVmTargetBit) != 0
+              ? java_vm_table_ + (target & ~kJavaVmTargetBit)
+              : jni_function_table_ + target;
+      if (!runtime_->address_space().WriteU64(address, slot_value)) {
+        if (error != nullptr) *error = "nativevm: failed to publish JNI stub";
+        return false;
+      }
+    }
+  }
   runtime_->SetExternalFallback(
       [this](uint64_t token, nativevm::A64Cpu& cpu, std::string* dispatch_error) {
         std::string name;
@@ -160,27 +199,19 @@ bool GuestNativeJniRuntime::Initialize(std::string* error) {
 }
 
 bool GuestNativeJniRuntime::InstallFunction(size_t offset, std::string* error) {
+  (void)error;
   const uint64_t token =
       runtime_->RegisterExternalThunk("jni:" + std::to_string(offset));
   token_targets_[token] = offset;
-  if (!runtime_->address_space().WriteU64(jni_function_table_ + offset, token)) {
-    if (error != nullptr) *error = "nativevm: failed to install JNI function";
-    return false;
-  }
   return true;
 }
 
 bool GuestNativeJniRuntime::InstallJavaVmFunction(size_t offset,
                                                   std::string* error) {
+  (void)error;
   const uint64_t token =
       runtime_->RegisterExternalThunk("javavm:" + std::to_string(offset));
   token_targets_[token] = kJavaVmTarget | offset;
-  if (!runtime_->address_space().WriteU64(java_vm_table_ + offset, token)) {
-    if (error != nullptr) {
-      *error = "nativevm: failed to install JavaVM function";
-    }
-    return false;
-  }
   return true;
 }
 

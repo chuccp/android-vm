@@ -54,6 +54,7 @@ struct TlsRequest {
   int32_t port = 0;
   int32_t timeout_ms = 0;  // OPEN: connect timeout；READ: SO_TIMEOUT；0=无限
   int32_t max_bytes = 0;   // READ
+  int32_t raw_fd = -1;     // OPEN: guest 已连接的明文 socket host fd（宿主 dup 后原地 TLS），-1=不存在
   std::string data;        // WRITE 字节 / OPEN: 逗号分隔的 ALPN 协议列表
 };
 
@@ -69,7 +70,7 @@ bool TlsBridgeAvailable();
 
 // 入队（非阻塞；返回请求 id）。
 int64_t TlsQueueOpen(const std::string& host, int port, int connect_timeout_ms,
-                     const std::string& alpn_protocols);
+                     const std::string& alpn_protocols, int raw_fd = -1);
 int64_t TlsQueueWrite(int64_t handle, const std::string& data);
 int64_t TlsQueueRead(int64_t handle, int max_bytes, int so_timeout_ms);
 int64_t TlsQueueClose(int64_t handle);

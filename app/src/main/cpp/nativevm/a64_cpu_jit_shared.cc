@@ -638,4 +638,21 @@ void PrivatizeSharedJitCodeAfterForkChild() {
 #endif
 }
 
+bool NestVmLookupJitCodeAddress(uint64_t host_address, uint64_t* guest_pc,
+                                uint64_t* block_base, uint64_t* block_size) {
+  SharedJitState& state = SharedState();
+  std::lock_guard<std::mutex> lock(state.mu);
+  for (const auto& kv : state.blocks) {
+    NativeBlock* block = kv.second;
+    if (block == nullptr || block->code == nullptr || block->retired) continue;
+    const uint64_t base = reinterpret_cast<uint64_t>(block->code);
+    if (host_address < base || host_address >= base + block->code_size) continue;
+    if (guest_pc != nullptr) *guest_pc = block->guest_pc;
+    if (block_base != nullptr) *block_base = base;
+    if (block_size != nullptr) *block_size = block->code_size;
+    return true;
+  }
+  return false;
+}
+
 }  // namespace nestvm::nativevm

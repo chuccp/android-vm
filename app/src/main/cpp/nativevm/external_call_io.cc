@@ -1,6 +1,8 @@
 // External ABI dispatch: DispatchFileThreadDl.
 #include "nativevm/external_call.h"
 #include <dlfcn.h>
+#include <sys/random.h>
+#include <chrono>
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -618,10 +620,63 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
     constexpr uint64_t kAtEuid = 12;
     constexpr uint64_t kAtGid = 13;
     constexpr uint64_t kAtEgid = 14;
+    constexpr uint64_t kAtPlatform = 15;
+    constexpr uint64_t kAtHwcap = 16;
+    constexpr uint64_t kAtClktck = 17;
     constexpr uint64_t kAtSecure = 23;
+    constexpr uint64_t kAtRandom = 25;
+    constexpr uint64_t kAtHwcap2 = 26;
     const uint64_t key = cpu.ReadX(0);
     if (key == kAtPagesz) {
       return finish(set_result(syscalls_->guest_page_size()));
+    }
+    if (key == kAtHwcap) {
+      // 与现代 arm64 Android 一致的稳定特性集：FP/ASIMD/事件流、AES/PMULL、
+      // SHA1/SHA2、CRC32、LSE 原子、FP16。宿主/模拟器额外暴露的 SVE/SME/
+      // PAC/MTE 等特性我们的 JIT 不完整支持，不能对外宣称，避免库切到未
+      // 被模拟的指令路径触发非法指令。旧实现直接返回 0 会让 bionic 及其
+      // 调用方认为 CPU 连 ASIMD 都没有，安全/媒体/渲染库会落入极慢的软件
+      // 分支（实测高德 libsgmain 的字节码 VM 在无 HWCAP 下长时间空转）。
+      constexpr uint64_t kSafeHwcap =
+          (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 3) |
+          (1ull << 4) | (1ull << 5) | (1ull << 6) | (1ull << 7) |
+          (1ull << 8) | (1ull << 9) | (1ull << 10);
+      return finish(set_result(kSafeHwcap));
+    }
+    if (key == kAtHwcap2) {
+      return finish(set_result(0));
+    }
+    if (key == kAtClktck) {
+      return finish(set_result(100));
+    }
+    if (key == kAtPlatform) {
+      return finish(set_result(AllocateGuestString("aarch64", error)));
+    }
+    if (key == kAtRandom) {
+      if (guest_auxv_random_ == 0) {
+        const uint64_t address = AllocateGuest(16, 8, error);
+        if (address == 0) return finish(false);
+        uint8_t bytes[16] = {0};
+        if (::getrandom(bytes, sizeof(bytes), 0) !=
+            static_cast<ssize_t>(sizeof(bytes))) {
+          uint64_t seed = static_cast<uint64_t>(::getpid()) * 0x9e3779b97f4a7c15ull ^
+                          static_cast<uint64_t>(
+                              std::chrono::steady_clock::now()
+                                  .time_since_epoch()
+                                  .count());
+          for (size_t i = 0; i < sizeof(bytes); ++i) {
+            seed ^= seed << 7;
+            seed ^= seed >> 9;
+            bytes[i] = static_cast<uint8_t>(seed);
+          }
+        }
+        if (!address_space_.Write(address, bytes, sizeof(bytes))) {
+          if (error != nullptr) *error = "nativevm: auxv random fault";
+          return finish(false);
+        }
+        guest_auxv_random_ = address;
+      }
+      return finish(set_result(guest_auxv_random_));
     }
     const uint32_t virtual_uid = process_virtual_uid_ != 0
                                      ? process_virtual_uid_
@@ -634,7 +689,7 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
     if (key == kAtGid || key == kAtEgid)
       return finish(set_result(virtual_gid));
     if (key == kAtSecure)
-      return finish(set_result(1));
+      return finish(set_result(0));
     if (key == kAtExecfn) {
       return finish(
           set_result(AllocateGuestString("/system/bin/app_process64", error)));

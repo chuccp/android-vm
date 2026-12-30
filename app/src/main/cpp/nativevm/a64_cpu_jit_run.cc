@@ -62,6 +62,19 @@ namespace {
 std::atomic<bool> g_block_trace_on{false};
 thread_local uint64_t* g_block_trace = nullptr;
 thread_local size_t g_block_trace_count = 0;
+
+// 进程级共享 JIT 热度计数表（1M 槽 × 4B = 4MB 静态 BSS，零初始化、按需
+// 触页）。旧实现是每线程 4096 项 4 路组相联（每线程 64KB + 触页，几百个
+// guest 线程最多十几 MB）：4 路组相联在启动期 20 万唯一 PC 下会互相踢出，
+// 热点计数永远到不了门槛，只能退回解释器空转；换成共享哈希计数后，同一
+// 基本块的所有线程/所有调用累计同一槽位，冷块执行一次仍留在解释器，热块
+// 很快达到门槛编译一次全局共享。
+constexpr size_t kJitHotnessSlots = 1u << 20;
+std::atomic<uint32_t> g_jit_hotness_counters[kJitHotnessSlots];
+inline size_t JitHotnessSlot(uint64_t pc) {
+  return static_cast<size_t>(
+      (static_cast<uint32_t>(pc >> 2) * 2654435761u) >> 12);
+}
 }
 extern "C" void NestVmBlockTraceBegin() {
   if (g_block_trace == nullptr) g_block_trace = new uint64_t[4096];
@@ -253,6 +266,14 @@ bool WatchOffset(uint64_t off, uint64_t* out) {
 }
 }
 extern "C" void NestVmWatchSetBase(uint64_t base) {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.watch", value) > 0 &&
+           value[0] == '1';
+  }();
+  if (!enabled) return;
+#endif
   g_watch_base.store(base, std::memory_order_relaxed);
   g_watch_seq.store(0, std::memory_order_relaxed);
 }
@@ -511,7 +532,6 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       ec->state->native_address_space == nullptr) {
     ec->state->native_address_space = &address_space_;
   }
-  if (!EnsureJitTables()) return BlockRunResult::kNotApplicable;
   NativeBlock* block = nullptr;
   NativeBlockLease* lease = nullptr;
   if (native_block_cache_ != nullptr) {
@@ -616,72 +636,25 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
           compile_mandatory_ = true;
         }
         const uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
-        JitHotnessEntry* hot_entry = nullptr;
         if (hotness_threshold != 0) {
-          static_assert(A64Cpu::kJitHotnessSize ==
-                            A64Cpu::kJitHotnessSets * A64Cpu::kJitHotnessWays,
-                        "hotness set/way counts must match kJitHotnessSize");
-          constexpr uint32_t kHotnessSetBits = 10;
-          const uint32_t hash =
-              static_cast<uint32_t>(guest_pc >> 2) * 2654435761u;
-          const size_t set_base =
-              static_cast<size_t>(hash >> (32 - kHotnessSetBits)) *
-              A64Cpu::kJitHotnessWays;
-          JitHotnessEntry* hot = nullptr;
-          for (size_t way = 0; way < A64Cpu::kJitHotnessWays; ++way) {
-            if (jit_hotness_[set_base + way].pc == guest_pc) {
-              hot = &jit_hotness_[set_base + way];
-              break;
-            }
-          }
-          if (hot == nullptr) {
-            // 4 路组相联：优先空槽，其次覆盖计数最小的槽，避免直接映射下
-            // 多基本块循环互相踢出、热度永远达不到编译门槛。
-            hot = &jit_hotness_[set_base];
-            for (size_t way = 1; way < A64Cpu::kJitHotnessWays; ++way) {
-              JitHotnessEntry& candidate = jit_hotness_[set_base + way];
-              if (candidate.pc == 0) {
-                hot = &candidate;
-                break;
+          std::atomic<uint32_t>& counter =
+              g_jit_hotness_counters[JitHotnessSlot(guest_pc)];
+          uint32_t count = counter.load(std::memory_order_relaxed);
+          if (count < hotness_threshold) {
+            count = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count < hotness_threshold) {
+              static thread_local uint32_t tl_deferred = 0;
+              if ((++tl_deferred & 0x3FFu) == 0) {
+                A64JitDeferredStorage().fetch_add(1024, std::memory_order_relaxed);
               }
-              if (candidate.count < hot->count) hot = &candidate;
-            }
-            hot->pc = guest_pc;
-            hot->count = 0;
-            hot->deferrable = 0;
-          }
-          if (hot->deferrable == 0) {
-            // 与解释器解码块同宽（32 条）预扫一次：整块都落在成熟指令族才允许 defer。
-            bool cold_safe = true;
-            for (size_t offset = 0; offset < 32; ++offset) {
-              uint32_t scanned = 0;
-              if (!address_space_.ReadU32(guest_pc + offset * 4, &scanned) ||
-                  !IsInterpreterColdSafe(scanned)) {
-                cold_safe = false;
-                break;
-              }
-            }
-            hot->deferrable = cold_safe ? 1u : 2u;
-          }
-          hot_entry = hot;
-          if (hot->deferrable == 1u || hot->deferrable == 3u) {
-            // deferrable==3：此前已因进程 JIT 预算满被拒绝过，退避 8 倍门槛
-            // 再试，避免每个热点块隔一小会就重新走一遍完整编译路径。
-            const uint32_t effective =
-                hot->deferrable == 3u ? hotness_threshold * 8u : hotness_threshold;
-            if (++hot->count < effective) {
-              A64JitDeferredStorage().fetch_add(1, std::memory_order_relaxed);
               return BlockRunResult::kNotApplicable;
             }
-            hot->count = 0;
+            // 本轮达到门槛：清零，编译失败/被淘汰后需重新积累一轮热度，
+            // 避免在全局块上限处对同一个块反复重试编译。
+            counter.store(0, std::memory_order_relaxed);
           }
         }
         if (!CompileNativeBlock(guest_pc, 64, error)) {
-          if (hot_entry != nullptr && error != nullptr &&
-              error->find("budget exhausted") != std::string::npos) {
-            hot_entry->deferrable = 3u;
-            hot_entry->count = 0;
-          }
   #if defined(__ANDROID__)
           static std::atomic<uint32_t> compile_fail_logs{0};
           if (compile_fail_logs.fetch_add(1, std::memory_order_relaxed) < 16 ||

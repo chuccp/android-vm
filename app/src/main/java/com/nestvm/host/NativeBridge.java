@@ -10,6 +10,8 @@ public final class NativeBridge {
 
     public static native String nativeVmVersion();
 
+    public static native String nativeSocketDiag(int fd);
+
     /** 设置下一次启动该 APK 时使用的快捷方式 Intent（空串清除覆盖）。 */
     public static native void nativeSetPendingLaunchIntent(String apkPath, String action,
                                                             String data, String targetPackage,

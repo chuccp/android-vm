@@ -367,6 +367,10 @@ bool NativeRuntime::ExternalCallContext::DispatchTimeRuntime(bool *handled) {
     }
     // HandleExternal 返回后会把 pc 设为 x30（setjmp 保存的返回地址），
     // 因此恢复 x30 即可回到 setjmp 调用点，并把 setjmp 的返回值置为 val。
+    // 直执行 compat 桥接不经过 HandleExternal，需显式标记控制流已改变并
+    // 给出目标 pc，由桥接恢复完整 guest 状态后直接跳转。
+    cpu.context().pc = state[12];
+    cpu.context().direct_control_changed = 1;
     return finish(set_result(value == 0 ? 1 : value));
   }
   if (name == "sysconf") {

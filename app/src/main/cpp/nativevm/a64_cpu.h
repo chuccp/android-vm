@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "nativevm/a64_thread_context.h"
+#include "nativevm/native_types.h"
 #include "nativevm/vm_address_space.h"
 
 namespace nestvm::nativevm {
@@ -280,6 +281,10 @@ struct NativeBlock {
 // 会话挂起时回收该 GuestAddressSpace 的全部共享块（代码页 punch-hole 归还，
 // 仍被线程本地租约引用的 NativeBlock 元数据延后到租约释放再 free）。
 void RetireSharedNativeBlocksForAddressSpace(uintptr_t address_space_key);
+// 诊断：查询宿主地址落在哪个共享 JIT 块的代码区间，返回 guest_pc 与块起址/大小。
+// 仅由显式诊断开关调用，不参与热路径。
+bool NestVmLookupJitCodeAddress(uint64_t host_address, uint64_t* guest_pc,
+                                uint64_t* block_base, uint64_t* block_size);
 
 // 每线程对共享块的租约：LRU 时间戳、编译序号与 mandatory 标记是本线程私有的。
 struct NativeBlockLease {
@@ -294,9 +299,12 @@ static_assert(sizeof(NativeBlockLease) == 16, "NativeBlockLease compact layout")
 
 // 直执行入口布隆过滤器：JIT 内联链式出口用同一张表快速判断目标 PC 是否
 // 已是原生直执行入口；只增不减（无假阴性），误报只多一次 C++ 分派。
-constexpr size_t kNativeDirectBloomSize = 16384;
+constexpr size_t kNativeDirectBloomSize = 131072;
 uint8_t* NativeDirectBloomTable();
 void NoteNativeDirectEntry(uint64_t pc);
+
+extern "C" uint64_t NestVmResolveDirectExternalStub(uint64_t token);
+extern "C" uint64_t NestVmRewriteDirectGuestCodePointer(uint64_t value);
 
 class A64Cpu {
 public:
@@ -339,6 +347,9 @@ public:
                            uint64_t max_steps = 1000000);
   A64CallResult CallNested(uint64_t guest_pc, const uint64_t *arguments,
                            size_t count, uint64_t max_steps = 1000000);
+  bool CallNestedFromContext(uint64_t target, uint64_t stack_pointer,
+                             uint64_t out_x[2], uint8_t out_v0[16],
+                             A64CallResult *result);
   A64CallResult CallNested(uint64_t guest_pc,
                            std::initializer_list<uint64_t> arguments,
                            uint64_t max_steps = 1000000) {
@@ -417,7 +428,18 @@ public:
       if (error != nullptr) *error = "nativevm: external call unavailable";
       return false;
     }
-    return external_call_(token, *this, error);
+    if (!external_call_(token, *this, error)) return false;
+    // 直执行代码不能跳到裸 token 伪地址；兼容实现若返回外部函数指针
+    // （eglGetProcAddress/dlsym/GL 过程地址等），统一替换成 guest 可执行 stub。
+    if (context_.x[0] >= kExternalThunkBase &&
+        context_.x[0] < kReturnSentinel) {
+      const uint64_t stub = NestVmResolveDirectExternalStub(context_.x[0]);
+      if (stub != 0) context_.x[0] = stub;
+    }
+    // dlsym/回调查询等兼容实现也可能返回指向 JIT-only/加固 guest 模块的
+    // 函数地址；直执行代码不能直接跳未 RX 页，统一改写成 guest-call stub。
+    context_.x[0] = NestVmRewriteDirectGuestCodePointer(context_.x[0]);
+    return true;
   }
   bool IsNativeCompilableInstruction(uint32_t instruction) const;
 
@@ -571,7 +593,7 @@ private:
   // 直接映射链缓存：256 槽 × 32B = 8KB/线程（原 512 槽 = 16KB/线程）。
   // 链缓存只是块间直接跳转的快速通道，未命中会回落到 C++ 块查找（同样正确）。
   // 首次编译前 calloc 一次：大块 calloc 走匿名映射，未触碰的页不常驻。
-  static constexpr size_t kChainCacheSize = 256;
+  static constexpr size_t kChainCacheSize = 4096;
   ChainCacheEntry* chain_cache_ = nullptr;
   // 复用的临时向量：TouchChainResidentSharedBlocks / TrimLocalNativeBlockTable
   // 在热路径上被调用数万次，之前每次 reserve(256) 产生 200+MB/30s 的
@@ -585,29 +607,14 @@ private:
     NativeBlockLease* lease;
   };
   // 256 槽 × 32B = 8KB/线程（原 512 槽 = 16KB/线程），按需分配。
-  static constexpr size_t kNativeBlockCacheSize = 256;
+  static constexpr size_t kNativeBlockCacheSize = 512;
   NativeBlockCacheEntry* native_block_cache_ = nullptr;
-  // JIT 热度表：4 路组相联（1024 组 × 4 路），记录每个 guest PC 的解释执行
-  // 次数，达到门槛才编译。此前 512 项直接映射：热循环被拆成多个基本块时，
-  // 两个 PC 哈希到同一槽会互相清零计数，永远到不了门槛，该线程此后全速在
-  // 解释器里空转（实测多个 guest 线程 80-90% CPU 卡在 Step 忙等）。
-  static constexpr size_t kJitHotnessSize = 4096;
-  static constexpr size_t kJitHotnessSets = 1024;
-  static constexpr size_t kJitHotnessWays = 4;
-  struct JitHotnessEntry {
-    uint64_t pc;
-    uint32_t count;
-    // 0=未判定，1=可交给解释器（成熟指令族），2=必须立即编译。
-    uint32_t deferrable;
-  };
-  JitHotnessEntry* jit_hotness_ = nullptr;
-  bool EnsureJitTables();
   bool EnsureExecutionTables();
   // 解释器在 JIT 可编译的指令上报 kIll 时，改为强制编译该块并原地重试：
   // 热度门槛把冷代码交给解释器后，解释器缺口不能再以 guest SIGILL 暴露。
   uint64_t force_jit_pc_ = 0;
   bool force_jit_armed_ = false;
-  uint32_t interpreter_fallback_retries_ = 64;
+  uint32_t interpreter_fallback_retries_ = 65536;
   // 本次编译是否为「必须编译」（解释器跑不了该块）。必须编译的块不受任何
   // 预算约束：拒绝它们等于让解释器以 guest SIGILL 结束。
   bool compile_mandatory_ = false;

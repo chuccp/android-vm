@@ -70,7 +70,8 @@ public:
                         bool run_initializers = true,
                         bool exported_initializers_only = false,
                         bool allow_unresolved_symbols = false,
-                        const std::string *host_image_path = nullptr);
+                        const std::string *host_image_path = nullptr,
+                        bool defer_direct_registration = false);
   using GuestLibraryResolver =
       std::function<bool(const std::string &guest_path,
                          std::vector<uint8_t> *elf, std::string *error)>;
@@ -126,6 +127,32 @@ public:
   bool ResolveDirectGuestImportToken(const std::string &name,
                                      uint64_t *token);
   bool ReadGuestU64(uint64_t address, uint64_t *value) const;
+  bool ReadGuestRange(uint64_t address, void *out, size_t size) const;
+  bool WriteGuestU64(uint64_t address, uint64_t value);
+  bool IsKnownExternalToken(uint64_t token) const;
+  // 为外部 compat/JNI token 生成 guest 可执行 stub（guest PLT/JNI 函数表在
+  // 直执行与 JIT 两种模式下都能进入兼容桥接通路）。按批分配新页并在注册到
+  // 地址空间前一次性写入/置 RX，避免未写满页被二次 mprotect。
+  bool EnsureExternalGuestStubs(const std::vector<uint64_t> &tokens,
+                                std::vector<uint64_t> *stubs,
+                                std::string *error);
+  uint64_t EnsureExternalGuestStub(uint64_t token);
+  // 整模块直执行：校验可执行段均为纯 RX 后把所有可执行页原子快照为可执行
+  // 页并批量登记入口（函数起点/PLT stub）。调用方已完成安全指令扫描及数据
+  // token 改写；失败时模块保持 JIT 路径不变。
+  bool EnableDirectGuestModule(uint64_t module_base,
+                               const std::vector<uint64_t> &entries,
+                               std::string *error);
+  // 为直执行 guest 代码自身调用 JIT-only 模块函数生成 host 侧 guest-call
+  // stub（保存 guest 参数/栈，经 NestVmDirectGuestCallBridge 进入 JIT）。
+  bool EnableDirectGuestCallImport(uint64_t plt_address, uint64_t guest_target,
+                                   std::string *error);
+  // 返回 guest_target 对应的 host 侧 guest-call stub（不存在则创建）；用于
+  // 运行时把指向 JIT-only/加固模块的函数指针改写成可安全调用的入口。
+  uint64_t EnsureDirectGuestCallStub(uint64_t guest_target);
+  void NoteNonDirectGuestModule(uint64_t module_base);
+  bool IsNonDirectGuestCodePointer(uint64_t value) const;
+  uint64_t RewriteDirectGuestCodePointer(uint64_t value);
   // 通用模块注册：任何 guest 原生库加载完成后调用，解析自身 ELF/PLT 并把
   // 纯内存字符串导入切到 host 实现；后续由热点采样自动提升安全函数。
   void RegisterDirectGuestModule(uint64_t module_base,
@@ -296,6 +323,22 @@ private:
   std::set<uint64_t> direct_guest_entries_;
   std::deque<std::vector<uint64_t>> direct_guest_tables_;
   std::unordered_map<uint64_t, void *> direct_external_stubs_;
+  std::unordered_map<uint64_t, uint64_t> direct_guest_call_stubs_;
+  struct NonDirectCodeRange {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+  };
+  std::deque<std::vector<NonDirectCodeRange>> non_direct_range_tables_;
+  std::atomic<const std::vector<NonDirectCodeRange>*> non_direct_ranges_{
+      nullptr};
+  std::unordered_map<uint64_t, uint64_t> guest_external_stubs_;
+  struct GuestExternalStubPage {
+    uintptr_t base = 0;
+    size_t size = 0;
+    size_t used = 0;
+  };
+  std::vector<GuestExternalStubPage> guest_external_stub_pages_;
+  std::mutex guest_external_stub_mutex_;
   const std::vector<uint64_t> *direct_guest_table_ = nullptr;
   std::unique_ptr<DirectGuestAutoOptimizer> direct_auto_optimizer_;
   std::unique_ptr<GuestThreadManager> threads_;

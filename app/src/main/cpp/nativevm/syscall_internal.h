@@ -200,7 +200,12 @@ inline int HostProtection(int guest_protection) {
     // 为不可读（实证：libAliHALogEngine cache mmap 614400 后 memcpy fault）。
     protection |= PROT_READ;
   }
-  if ((guest_protection & kLinuxProtExec) != 0) protection |= PROT_READ;
+  if ((guest_protection & kLinuxProtExec) != 0) {
+    // guest 也可能请求可执行映射（例如 native 库自己的 JIT/自修改代码）：
+    // 直执行模块会真的跳进这块内存，必须保留 PROT_EXEC，否则库写入合法代码后
+    // 跳转会以 SEGV_ACCERR 崩溃（知乎 libmsaoaidsec.so 实测）。
+    protection |= PROT_READ | PROT_EXEC;
+  }
   return protection;
 }
 

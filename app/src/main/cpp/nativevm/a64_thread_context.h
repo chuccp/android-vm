@@ -36,6 +36,9 @@ struct A64ThreadContext {
   // 硬件直执行时 pc 不写回 context，context.pc 不能代表真实调用点）。
   uint64_t direct_call_lr = 0;
   uint64_t direct_call_sp = 0;
+  // 直执行 compat 调用期间，外部兼容实现修改了控制流（longjmp/siglongjmp
+  // 等）：桥接返回时不再走普通 ret，而是恢复完整 guest 寄存器/SP/PC 跳转。
+  uint64_t direct_control_changed = 0;
 };
 
 }  // namespace nestvm::nativevm

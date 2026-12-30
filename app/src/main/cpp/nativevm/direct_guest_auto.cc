@@ -1,9 +1,11 @@
 #include "nativevm/direct_guest_auto.h"
 
 #include "nativevm/native_runtime.h"
+#include "classpath/loader_registry.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -190,57 +192,83 @@ class ElfReader {
       if (!ReadAt(phoff, ph.data(), ph.size())) return false;
       for (uint16_t i = 0; i < phnum; ++i) {
         const uint8_t* p = ph.data() + static_cast<size_t>(i) * phentsize;
-        if (ReadU32(p) != 1 /* PT_LOAD */) continue;
-        Segment seg;
-        seg.flags = ReadU32(p + 4);
-        seg.offset = ReadU64(p + 8);
-        seg.vaddr = ReadU64(p + 16);
-        seg.filesz = ReadU64(p + 32);
-        seg.memsz = ReadU64(p + 40);
-        segments_.push_back(seg);
+        const uint32_t type = ReadU32(p);
+        if (type == 1 /* PT_LOAD */) {
+          Segment seg;
+          seg.flags = ReadU32(p + 4);
+          seg.offset = ReadU64(p + 8);
+          seg.vaddr = ReadU64(p + 16);
+          seg.filesz = ReadU64(p + 32);
+          seg.memsz = ReadU64(p + 40);
+          segments_.push_back(seg);
+        } else if (type == 0x6474e550u /* PT_GNU_EH_FRAME */) {
+          gnu_eh_frame_vaddr_ = ReadU64(p + 16);
+          gnu_eh_frame_size_ = ReadU64(p + 32);
+        } else if (type == 2 /* PT_DYNAMIC */) {
+          dynamic_vaddr_ = ReadU64(p + 16);
+          dynamic_size_ = ReadU64(p + 32);
+        }
       }
     }
-    if (shnum == 0 || shstrndx >= shnum) return false;
-    if (shoff > file_size_ ||
-        static_cast<uint64_t>(shnum) * shentsize > file_size_ - shoff) {
-      return false;
-    }
-    std::vector<uint8_t> sh(static_cast<size_t>(shnum) * shentsize);
-    if (!ReadAt(shoff, sh.data(), sh.size())) return false;
-    sections_.resize(shnum);
-    for (uint16_t i = 0; i < shnum; ++i) {
-      const uint8_t* p = sh.data() + static_cast<size_t>(i) * shentsize;
-      Section& s = sections_[i];
-      s.name_off = ReadU32(p);
-      s.type = ReadU32(p + 4);
-      s.flags = ReadU64(p + 8);
-      s.addr = ReadU64(p + 16);
-      s.offset = ReadU64(p + 24);
-      s.size = ReadU64(p + 32);
-      s.link = ReadU32(p + 40);
-      s.entsize = ReadU64(p + 56);
-      if (s.type == 8 /* SHT_NOBITS */) {
-        s.offset = 0;
-        s.size = 0;
-      } else if (s.offset > file_size_ ||
-                 s.size > file_size_ - s.offset) {
-        return false;
+    // 部分加固库（运行时自解密/反调试）会故意破坏/加密 section table，
+    // 但 program header（PT_LOAD/PT_GNU_EH_FRAME/PT_DYNAMIC）必须保持有效
+    // 才能被动态加载器加载。此时不要放弃整个 host ELF，否则会退化为纯 JIT；
+    // 后续 .eh_frame 和 PLT 解析会分别走 PT_GNU_EH_FRAME / PT_DYNAMIC 回退。
+    bool sections_ok =
+        shnum != 0 && shstrndx < shnum && shoff <= file_size_ &&
+        static_cast<uint64_t>(shnum) * shentsize <= file_size_ - shoff;
+    if (sections_ok) {
+      std::vector<uint8_t> sh(static_cast<size_t>(shnum) * shentsize);
+      if (!ReadAt(shoff, sh.data(), sh.size())) {
+        sections_ok = false;
+      } else {
+        sections_.resize(shnum);
+        for (uint16_t i = 0; i < shnum && sections_ok; ++i) {
+          const uint8_t* p = sh.data() + static_cast<size_t>(i) * shentsize;
+          Section& s = sections_[i];
+          s.name_off = ReadU32(p);
+          s.type = ReadU32(p + 4);
+          s.flags = ReadU64(p + 8);
+          s.addr = ReadU64(p + 16);
+          s.offset = ReadU64(p + 24);
+          s.size = ReadU64(p + 32);
+          s.link = ReadU32(p + 40);
+          s.entsize = ReadU64(p + 56);
+          if (s.type == 8 /* SHT_NOBITS */) {
+            s.offset = 0;
+            s.size = 0;
+          } else if (s.offset > file_size_ ||
+                     s.size > file_size_ - s.offset) {
+            sections_ok = false;
+          }
+        }
+      }
+      if (sections_ok) {
+        std::vector<uint8_t> shstr;
+        if (!ReadSection(&sections_[shstrndx], &shstr)) {
+          sections_ok = false;
+        } else {
+          section_names_.reserve(shnum);
+          for (const Section& s : sections_) {
+            std::string name;
+            if (s.name_off < shstr.size()) {
+              const char* begin =
+                  reinterpret_cast<const char*>(shstr.data() + s.name_off);
+              size_t remain = shstr.size() - s.name_off;
+              size_t len = 0;
+              while (len < remain && begin[len] != '\0') ++len;
+              name.assign(begin, len);
+            }
+            section_names_.push_back(std::move(name));
+          }
+        }
       }
     }
-    std::vector<uint8_t> shstr;
-    if (!ReadSection(&sections_[shstrndx], &shstr)) return false;
-    section_names_.reserve(shnum);
-    for (const Section& s : sections_) {
-      std::string name;
-      if (s.name_off < shstr.size()) {
-        const char* begin = reinterpret_cast<const char*>(shstr.data() + s.name_off);
-        size_t remain = shstr.size() - s.name_off;
-        size_t len = 0;
-        while (len < remain && begin[len] != '\0') ++len;
-        name.assign(begin, len);
-      }
-      section_names_.push_back(std::move(name));
+    if (!sections_ok) {
+      sections_.clear();
+      section_names_.clear();
     }
+    sections_valid_ = sections_ok;
     return true;
   }
 
@@ -283,6 +311,17 @@ class ElfReader {
     }
     return false;
   }
+  // 供跳转表等只读常量校验：必须完整落在非可写 PT_LOAD 段内，避免 guest
+  // 运行时改写表项后把直执行导向未验证目标。
+  bool IsReadOnlyRange(uint64_t vaddr, uint64_t size) const {
+    if (size == 0 || vaddr + size < vaddr) return false;
+    for (const Segment& seg : segments_) {
+      if (vaddr >= seg.vaddr && vaddr + size <= seg.vaddr + seg.filesz) {
+        return (seg.flags & 2u) == 0;
+      }
+    }
+    return false;
+  }
   bool VaddrToFile(uint64_t vaddr, uint64_t* file_offset) const {
     for (const Segment& seg : segments_) {
       if (vaddr >= seg.vaddr && vaddr < seg.vaddr + seg.filesz) {
@@ -303,10 +342,20 @@ class ElfReader {
   uint64_t file_size() const { return file_size_; }
   const std::vector<Section>& sections() const { return sections_; }
   const std::vector<Segment>& segments() const { return segments_; }
+  bool sections_valid() const { return sections_valid_; }
+  uint64_t gnu_eh_frame_vaddr() const { return gnu_eh_frame_vaddr_; }
+  uint64_t gnu_eh_frame_size() const { return gnu_eh_frame_size_; }
+  uint64_t dynamic_vaddr() const { return dynamic_vaddr_; }
+  uint64_t dynamic_size() const { return dynamic_size_; }
 
  private:
   std::string path_;
   uint64_t file_size_ = 0;
+  uint64_t gnu_eh_frame_vaddr_ = 0;
+  uint64_t gnu_eh_frame_size_ = 0;
+  uint64_t dynamic_vaddr_ = 0;
+  uint64_t dynamic_size_ = 0;
+  bool sections_valid_ = false;
   std::vector<Section> sections_;
   std::vector<std::string> section_names_;
   std::vector<Segment> segments_;
@@ -319,13 +368,51 @@ const std::set<std::string>& PureMemoryImportWhitelist() {
   return names;
 }
 
+
+bool HasDefinedFunctionSymbol(const ElfReader& reader, const char* wanted) {
+  const int dynsym_idx = reader.FindSectionIndex(".dynsym");
+  if (dynsym_idx < 0) return false;
+  const ElfReader::Section& dynsym = reader.sections()[dynsym_idx];
+  if (dynsym.entsize < 24 || dynsym.link >= reader.sections().size()) {
+    return false;
+  }
+  const ElfReader::Section& dynstr = reader.sections()[dynsym.link];
+  std::vector<uint8_t> sym_data;
+  std::vector<uint8_t> str_data;
+  if (!reader.ReadSection(&dynsym, &sym_data) ||
+      !reader.ReadSection(&dynstr, &str_data)) {
+    return false;
+  }
+  struct Elf64Sym {
+    uint32_t name;
+    uint8_t info;
+    uint8_t other;
+    uint16_t shndx;
+    uint64_t value;
+    uint64_t size;
+  };
+  for (uint64_t off = 0; off + sizeof(Elf64Sym) <= sym_data.size();
+       off += dynsym.entsize) {
+    Elf64Sym sym{};
+    std::memcpy(&sym, sym_data.data() + off, sizeof(sym));
+    if (sym.shndx == 0) continue;
+    const uint8_t type = sym.info & 0x0Fu;
+    if (type != 2u && type != 10u) continue;
+    if (sym.name >= str_data.size()) continue;
+    const char* s = reinterpret_cast<const char*>(str_data.data() + sym.name);
+    const size_t max_len = str_data.size() - sym.name;
+    if (std::strncmp(s, wanted, max_len) == 0) return true;
+  }
+  return false;
+}
+
 struct PltImport {
   std::string name;
   uint64_t plt_offset = 0;
   uint64_t got_vaddr = 0;
 };
 
-std::vector<PltImport> ParsePltImports(const ElfReader& reader) {
+std::vector<PltImport> ParsePltImportsFromSections(const ElfReader& reader) {
   std::vector<PltImport> result;
   const int rela_idx = reader.FindSectionIndex(".rela.plt");
   const int plt_idx = reader.FindSectionIndex(".plt");
@@ -428,15 +515,232 @@ std::vector<PltImport> ParsePltImports(const ElfReader& reader) {
   return result;
 }
 
+// 无有效 section table（加固库故意破坏 / 加密 section headers）时，用
+// PT_DYNAMIC + PT_LOAD 还原 PLT 导入：DT_JMPREL/DT_PLTRELSZ 拿 RELA 表，
+// DT_SYMTAB/DT_STRTAB 解析符号名，再在可执行段里扫描标准 AArch64 PLT
+// 指令序列（adrp x16; ldr x17; add x16; br x17）反查 GOT 槽。完全基于
+// program header，不依赖任何 section 名称或头部。
+std::vector<PltImport> ParsePltImportsFromDynamic(const ElfReader& reader) {
+  std::vector<PltImport> result;
+  if (reader.dynamic_vaddr() == 0 || reader.dynamic_size() < 16) return result;
+  std::vector<uint8_t> dyn;
+  if (!reader.ReadVaddr(reader.dynamic_vaddr(),
+                        static_cast<size_t>(std::min<uint64_t>(
+                            reader.dynamic_size(), 64u << 10)), &dyn)) {
+    return result;
+  }
+  uint64_t symtab = 0, strtab = 0, strsz = 0, jmprel = 0, pltrelsz = 0;
+  uint64_t pltrel = 7;  // DT_RELA
+  for (size_t off = 0; off + 16 <= dyn.size(); off += 16) {
+    const int64_t tag = static_cast<int64_t>(ReadU64(dyn.data() + off));
+    const uint64_t val = ReadU64(dyn.data() + off + 8);
+    if (tag == 0) break;
+    switch (tag) {
+      case 5: strtab = val; break;     // DT_STRTAB
+      case 6: symtab = val; break;     // DT_SYMTAB
+      case 10: strsz = val; break;     // DT_STRSZ
+      case 23: jmprel = val; break;    // DT_JMPREL
+      case 2: pltrelsz = val; break;   // DT_PLTRELSZ
+      case 20: pltrel = val; break;    // DT_PLTREL
+      default: break;
+    }
+  }
+  if (symtab == 0 || strtab == 0 || jmprel == 0 || pltrelsz < 24 ||
+      pltrel != 7 || strsz == 0 || strsz > (4ull << 20) ||
+      pltrelsz > (4ull << 20)) {
+    AUTO_LOGW("parse plt dynamic: missing/unsupported tags");
+    return result;
+  }
+  std::vector<uint8_t> strtab_data;
+  std::vector<uint8_t> rela_data;
+  if (!reader.ReadVaddr(strtab, static_cast<size_t>(strsz), &strtab_data) ||
+      !reader.ReadVaddr(jmprel, static_cast<size_t>(pltrelsz), &rela_data)) {
+    AUTO_LOGW("parse plt dynamic: strtab/rela read failed");
+    return result;
+  }
+  auto string_at = [&](uint32_t offset) -> std::string {
+    if (offset >= strtab_data.size()) return {};
+    const char* begin =
+        reinterpret_cast<const char*>(strtab_data.data() + offset);
+    size_t max_len =
+        std::min<size_t>(strtab_data.size() - offset, 256);
+    size_t len = 0;
+    while (len < max_len && begin[len] != '\0') ++len;
+    return std::string(begin, len);
+  };
+  struct RelocTarget {
+    uint64_t got_offset;
+    std::string name;
+    bool matched = false;
+  };
+  std::vector<RelocTarget> targets;
+  std::unordered_map<uint64_t, size_t> targets_by_got;
+  const uint64_t count = pltrelsz / 24;
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint64_t entry = i * 24;
+    if (entry + 24 > rela_data.size()) break;
+    const uint64_t got_offset = ReadU64(rela_data.data() + entry);
+    const uint64_t sym_index = ReadU64(rela_data.data() + entry + 8) >> 32;
+    if (sym_index == 0 || sym_index > 500000) continue;
+    uint64_t sym_off = 0;
+    if (!reader.VaddrToFile(symtab + sym_index * 24, &sym_off)) continue;
+    uint8_t sym[24] = {};
+    if (!reader.ReadAt(sym_off, sym, sizeof(sym))) continue;
+    const uint32_t name_index = ReadU32(sym);
+    std::string name = string_at(name_index);
+    const size_t at = name.find('@');
+    if (at != std::string::npos) name.resize(at);
+    if (name.empty()) continue;
+    const uint8_t sym_type = sym[4] & 0x0Fu;
+    if (sym_type != 2u && sym_type != 10u) continue;
+    targets.push_back({got_offset, std::move(name), false});
+    targets_by_got[got_offset] = targets.size() - 1;
+  }
+  if (targets.empty()) return result;
+  for (const ElfReader::Segment& seg : reader.segments()) {
+    if ((seg.flags & 1u) == 0 || seg.filesz < 16 ||
+        seg.filesz > (64ull << 20)) {
+      continue;
+    }
+    std::vector<uint8_t> code(static_cast<size_t>(seg.filesz));
+    if (!reader.ReadAt(seg.offset, code.data(), code.size())) continue;
+    for (size_t off = 0; off + 16 <= code.size(); off += 4) {
+      const uint32_t w0 = ReadU32(code.data() + off);
+      if ((w0 & 0x9F00001Fu) != 0x90000010u) continue;  // adrp x16
+      const uint32_t w1 = ReadU32(code.data() + off + 4);
+      if ((w1 & 0xFFC003FFu) != 0xF9400211u) continue;  // ldr x17,[x16,#imm]
+      const uint32_t w2 = ReadU32(code.data() + off + 8);
+      if ((w2 & 0xFF8003FFu) != 0x91000210u) continue;  // add x16,x16,#imm
+      const uint32_t w3 = ReadU32(code.data() + off + 12);
+      if (w3 != 0xD61F0220u) continue;                  // br x17
+      const uint32_t immlo = (w0 >> 29) & 3u;
+      const uint32_t immhi = (w0 >> 5) & 0x7FFFFu;
+      int64_t imm21 = static_cast<int64_t>((immhi << 2) | immlo);
+      if (imm21 & (1ll << 20)) imm21 -= (1ll << 21);
+      const uint64_t pc_vaddr = seg.vaddr + off;
+      const uint64_t pc_page = pc_vaddr & ~0xFFFULL;
+      const uint64_t ldr_imm = static_cast<uint64_t>((w1 >> 10) & 0xFFFu) * 8u;
+      const uint64_t got_target =
+          pc_page + static_cast<uint64_t>(imm21 << 12) + ldr_imm;
+      auto found = targets_by_got.find(got_target);
+      if (found == targets_by_got.end()) continue;
+      RelocTarget& target = targets[found->second];
+      if (target.matched) continue;
+      target.matched = true;
+      result.push_back({target.name, pc_vaddr, got_target});
+    }
+  }
+  std::sort(result.begin(), result.end(),
+            [](const PltImport& a, const PltImport& b) {
+              return a.plt_offset < b.plt_offset;
+            });
+  return result;
+}
+
+std::vector<PltImport> ParsePltImports(const ElfReader& reader) {
+  if (reader.sections_valid()) {
+    std::vector<PltImport> parsed = ParsePltImportsFromSections(reader);
+    if (!parsed.empty()) return parsed;
+  }
+  return ParsePltImportsFromDynamic(reader);
+}
+
 // 解析 .eh_frame：CIE/FDE 指针编码按 DW_EH_PE_* 解码，FDE 给出精确函数
 // [start, start+size) 边界。只在模块首次出现热点候选时调用一次。
 bool ParseEhFrameFunctions(const ElfReader& reader,
                            std::vector<std::pair<uint32_t, uint32_t>>* out) {
-  const ElfReader::Section* eh = reader.FindSection(".eh_frame");
-  if (eh == nullptr || eh->size == 0 || eh->size > (64ull << 20)) return false;
   std::vector<uint8_t> data;
-  if (!reader.ReadSection(eh, &data)) return false;
-  const uint64_t section_vaddr = eh->addr;
+  uint64_t section_vaddr = 0;
+  const ElfReader::Section* eh = reader.FindSection(".eh_frame");
+  if (eh != nullptr && eh->size != 0 && eh->size <= (64ull << 20)) {
+    if (!reader.ReadSection(eh, &data)) return false;
+    section_vaddr = eh->addr;
+  } else {
+    // section table 缺失/损坏时，通过 PT_GNU_EH_FRAME 的 .eh_frame_hdr
+    // 读取 eh_frame_ptr，再从该 vaddr 向后扫描 .eh_frame 记录直到终止项。
+    if (reader.gnu_eh_frame_vaddr() == 0 || reader.gnu_eh_frame_size() < 4) {
+      return false;
+    }
+    std::vector<uint8_t> hdr;
+    if (!reader.ReadVaddr(
+            reader.gnu_eh_frame_vaddr(),
+            static_cast<size_t>(std::min<uint64_t>(reader.gnu_eh_frame_size(),
+                                                  64u << 10)),
+            &hdr) ||
+        hdr.size() < 4 || hdr[0] != 1) {
+      return false;
+    }
+    auto decode_hdr_ptr = [&](uint8_t enc, size_t field_off,
+                              uint64_t* out) -> bool {
+      const uint8_t fmt = enc & 0x0Fu;
+      const uint8_t app = enc & 0x70u;
+      const size_t p = field_off;
+      uint64_t uval = 0;
+      int64_t sval = 0;
+      bool is_signed = false;
+      switch (fmt) {
+        case 0x00:
+        case 0x04:
+          if (p + 8 > hdr.size()) return false;
+          uval = ReadU64(hdr.data() + p);
+          sval = static_cast<int64_t>(uval);
+          break;
+        case 0x0C:
+          if (p + 8 > hdr.size()) return false;
+          sval = static_cast<int64_t>(ReadU64(hdr.data() + p));
+          uval = static_cast<uint64_t>(sval);
+          is_signed = true;
+          break;
+        case 0x02:
+        case 0x0A:
+          if (p + 2 > hdr.size()) return false;
+          uval = ReadU16(hdr.data() + p);
+          sval = fmt == 0x0A ? static_cast<int16_t>(uval)
+                             : static_cast<int64_t>(uval);
+          is_signed = fmt == 0x0A;
+          break;
+        case 0x03:
+        case 0x0B:
+          if (p + 4 > hdr.size()) return false;
+          uval = ReadU32(hdr.data() + p);
+          sval = fmt == 0x0B ? static_cast<int32_t>(uval)
+                             : static_cast<int64_t>(uval);
+          is_signed = fmt == 0x0B;
+          break;
+        default:
+          return false;
+      }
+      if (app == 0x00) {
+        *out = is_signed ? static_cast<uint64_t>(sval) : uval;
+        return true;
+      }
+      if (app == 0x10) {
+        const int64_t base =
+            static_cast<int64_t>(reader.gnu_eh_frame_vaddr() + field_off);
+        const int64_t delta =
+            is_signed ? sval : static_cast<int64_t>(uval);
+        *out = static_cast<uint64_t>(base + delta);
+        return true;
+      }
+      return false;
+    };
+    uint64_t eh_ptr = 0;
+    if (!decode_hdr_ptr(hdr[1], 4, &eh_ptr) || eh_ptr == 0) return false;
+    uint64_t seg_end = 0;
+    for (const ElfReader::Segment& seg : reader.segments()) {
+      const uint64_t vaddr_end = seg.vaddr + seg.filesz;
+      if (eh_ptr >= seg.vaddr && eh_ptr < vaddr_end) {
+        seg_end = vaddr_end;
+        break;
+      }
+    }
+    if (seg_end <= eh_ptr || seg_end - eh_ptr > (64ull << 20)) return false;
+    if (!reader.ReadVaddr(eh_ptr, static_cast<size_t>(seg_end - eh_ptr),
+                          &data)) {
+      return false;
+    }
+    section_vaddr = eh_ptr;
+  }
 
   auto decode_pointer = [&](uint8_t enc, uint64_t field_off, const uint8_t* d,
                             size_t end, size_t* pos, uint64_t* out) -> bool {
@@ -658,6 +962,51 @@ inline int64_t SignExtend(uint64_t value, unsigned bits) {
   return static_cast<int64_t>((value ^ sign) - sign);
 }
 
+// 解码 ADR Xd, label（返回模块内相对地址）。仅支持标准 ADR 编码。
+inline bool DecodeAdr(uint32_t pc, uint32_t word, uint32_t* out) {
+  if (out == nullptr || (word & 0x9F000000u) != 0x10000000u) return false;
+  const uint32_t immlo = (word >> 29) & 3u;
+  const uint32_t immhi = (word >> 5) & 0x7FFFFu;
+  const int64_t imm = SignExtend((static_cast<uint64_t>(immhi) << 2) | immlo, 21);
+  const int64_t target = static_cast<int64_t>(pc) + imm;
+  if (target < 0 || target > 0xFFFFFFFFll) return false;
+  *out = static_cast<uint32_t>(target);
+  return true;
+}
+
+// 解码 32 位逻辑立即数（AND/ORR/EOR 立即数使用），用于识别 clang 为
+// switch 索引生成的 `and wIdx, wSrc, #mask` 上界。
+inline bool DecodeLogicalImm32(uint32_t n, uint32_t immr, uint32_t imms,
+                               uint32_t* out) {
+  if (out == nullptr || n != 0) return false;
+  const uint32_t combined = (~imms) & 0x3Fu;
+  int len = 0;
+  for (int bit = 5; bit >= 0; --bit) {
+    if ((combined >> bit) & 1u) {
+      len = bit;
+      break;
+    }
+  }
+  if (len < 1) return false;
+  const uint32_t esize = 1u << len;
+  const uint32_t levels = esize - 1u;
+  const uint32_t s = imms & levels;
+  const uint32_t r = immr & levels;
+  if (s == levels) return false;  // 保留编码（全 1）
+  uint64_t welem = (s + 1u >= 32u) ? 0xFFFFFFFFull : ((1ull << (s + 1u)) - 1ull);
+  // 在 esize 位宽内循环右移 r 位。
+  const uint64_t mask = (esize >= 64u) ? ~0ull : ((1ull << esize) - 1ull);
+  if (r != 0) {
+    welem = ((welem >> r) | ((welem << (esize - r)) & mask)) & mask;
+  }
+  uint32_t result = 0;
+  for (uint32_t shift = 0; shift < 32u; shift += esize) {
+    result |= static_cast<uint32_t>(welem << shift);
+  }
+  *out = result;
+  return true;
+}
+
 }  // namespace
 
 struct DirectGuestAutoOptimizer::Impl {
@@ -677,11 +1026,18 @@ struct DirectGuestAutoOptimizer::Impl {
     std::unordered_map<uint64_t, uint64_t> guest_plt_targets;
     ElfReader reader;
     bool reader_valid = false;
+    bool module_direct = false;
     bool funcs_tried = false;
     bool funcs_loaded = false;
     std::vector<FunctionRange> functions;  // 已按 start 升序去重
     std::unordered_set<uint32_t> analyzed_entries;
     std::unordered_set<uint64_t> enabled_pages;
+    // 仅在确认整模块可直执行后才写入 PLT；跳过直执行的模块保持原生态
+    // PLT/GOT，交给 JIT/解释器按普通外部 token 路径处理。
+    std::vector<std::pair<uint64_t, void*>> pending_raw_imports;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_compat_imports;
+    size_t pending_import_total = 0;
+    size_t pending_unresolved_imports = 0;
     std::unordered_map<uint32_t, std::vector<uint8_t>> code_cache;
     size_t reject_logs = 0;
     size_t promoted = 0;
@@ -724,6 +1080,379 @@ struct DirectGuestAutoOptimizer::Impl {
     return false;
   }
 
+  static bool ModuleDirectEnabled() {
+#if defined(__ANDROID__)
+    static const bool enabled = [] {
+      char value[PROP_VALUE_MAX] = {};
+      if (__system_property_get("debug.nestvm.moduledirect", value) > 0) {
+        return value[0] != '0';
+      }
+      return true;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+  }
+
+  static const char* ModuleDirectForbiddenInstruction(uint32_t w) {
+    if ((w & 0xFFE0001Fu) == 0xD4000001u) return "svc";
+    if ((w & 0xFFE0001Fu) == 0xD4000003u) return "smc";
+    if ((w & 0xFFE0001Fu) == 0xD4400000u) return "hlt";
+    if ((w & 0xFFFFFFE0u) == 0xD51BD040u) return "msr-tpidr";
+    if ((w & 0xFFFFFFE0u) == 0xD53BD060u) return "mrs-tpidrro";
+    return nullptr;
+  }
+
+  bool ReplaceModuleDataTokens(ModuleInfo& module, size_t* replaced,
+                               std::string* error) {
+    if (replaced != nullptr) *replaced = 0;
+    std::vector<uint64_t> patch_addrs;
+    std::vector<uint64_t> patch_tokens;
+    std::vector<uint64_t> patch_code_targets;
+    std::vector<uint64_t> patch_code_addrs;
+    const uint64_t mod_end = module.base + module.mapped_size;
+    const std::vector<GuestRange> ranges =
+        runtime->address_space().SnapshotRanges();
+    constexpr size_t kChunk = 64 * 1024;
+    std::vector<uint8_t> buffer(kChunk);
+    for (const GuestRange& range : ranges) {
+      if (range.end <= module.base || range.begin >= mod_end) continue;
+      if ((range.protection & PROT_READ) == 0) continue;
+      // 只扫描数据/只读段：代码页里偶然出现的 8 字节字面量不能被当作指针改写。
+      if ((range.protection & PROT_EXEC) != 0) continue;
+      uint64_t begin = std::max<uint64_t>(range.begin, module.base);
+      uint64_t end = std::min<uint64_t>(range.end, mod_end);
+      begin = (begin + 7u) & ~uint64_t{7};
+      for (uint64_t cursor = begin; cursor + 8 <= end;) {
+        size_t want = static_cast<size_t>(
+            std::min<uint64_t>(kChunk, end - cursor));
+        if (!runtime->ReadGuestRange(cursor, buffer.data(), want)) break;
+        for (size_t off = 0; off + 8 <= want; off += 8) {
+          uint64_t value = 0;
+          std::memcpy(&value, buffer.data() + off, sizeof(value));
+          if (value >= kExternalThunkBase && value < kReturnSentinel &&
+              runtime->IsKnownExternalToken(value)) {
+            patch_addrs.push_back(cursor + off);
+            patch_tokens.push_back(value);
+          } else if (runtime->IsNonDirectGuestCodePointer(value)) {
+            patch_code_addrs.push_back(cursor + off);
+            patch_code_targets.push_back(value);
+          }
+        }
+        cursor += want;
+      }
+    }
+    if (patch_addrs.empty() && patch_code_addrs.empty()) return true;
+    std::vector<uint64_t> stubs;
+    std::string stub_error;
+    if (!patch_tokens.empty() &&
+        !runtime->EnsureExternalGuestStubs(patch_tokens, &stubs, &stub_error)) {
+      if (error != nullptr) *error = "external stub: " + stub_error;
+      return false;
+    }
+    size_t ok = 0;
+    size_t failed = 0;
+    for (size_t i = 0; i < patch_addrs.size(); ++i) {
+      const uint64_t stub = i < stubs.size() ? stubs[i] : 0;
+      if (stub == 0 || !runtime->WriteGuestU64(patch_addrs[i], stub)) {
+        ++failed;
+      } else {
+        ++ok;
+      }
+    }
+    for (size_t i = 0; i < patch_code_addrs.size(); ++i) {
+      const uint64_t stub =
+          runtime->EnsureDirectGuestCallStub(patch_code_targets[i]);
+      if (stub == 0 || !runtime->WriteGuestU64(patch_code_addrs[i], stub)) {
+        ++failed;
+      } else {
+        ++ok;
+      }
+    }
+    if (replaced != nullptr) *replaced = ok;
+    if (failed != 0) {
+      if (error != nullptr) {
+        *error = "token/callable patch failed=" + std::to_string(failed);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  // 整模块直执行：匹配 .eh_frame 且可执行段全为纯 RX、函数体内无 svc/smc/
+  // brk/hlt/tpidr 写入等危险指令的普通 guest 原生库，把所有可执行页原子快照
+  // 为 RX 并登记全部 FDE 函数入口/PLT stub。无 .eh_frame 的加固/混淆库
+  // （运行时解密、自定义字节码分派）自然留在 JIT，不针对库名特判。
+  bool TryEnableModuleDirect(uint64_t module_base, ModuleInfo& module) {
+    if (module.module_direct) return true;
+    if (!ModuleDirectEnabled()) return false;
+    if (!module.reader_valid) return false;
+    if (!EnsureFunctions(module)) {
+      AUTO_LOGI("module %s moduledirect=skip reason=no-eh_frame",
+                module.short_name.c_str());
+      return false;
+    }
+    // 运行时自生成代码的库会自带缓存刷新助手（__clear_cache /
+    // __aarch64_sync_cache_range）并依赖可执行 mmap/mprotect：它们把机器码写进
+    // mmap 后直接跳转，这段代码不在模块 FDE/PLT 重写范围内，且按 guest TLS
+    // 语义运行。整库直执行会读到宿主 TLS 并跳到无效地址（知乎
+    // libmsaoaidsec.so 实测 SIGBUS），因此这类库统一留在 JIT（由 VM 完整模拟）。
+    // 只按运行时行为特征（缓存刷新助手 + 可执行映射）判定，不按库名。
+    {
+      bool has_mmap = false, has_mprotect = false, has_cache_flush = false;
+      bool has_memfd = false;
+      for (const PltImport& item : ParsePltImports(module.reader)) {
+        if (item.name == "mmap" || item.name == "mmap64") has_mmap = true;
+        else if (item.name == "mprotect") has_mprotect = true;
+        else if (item.name == "memfd_create") has_memfd = true;
+        else if (item.name == "__clear_cache" ||
+                 item.name == "__aarch64_sync_cache_range") {
+          has_cache_flush = true;
+        }
+      }
+      if (!has_cache_flush &&
+          (HasDefinedFunctionSymbol(module.reader, "__clear_cache") ||
+           HasDefinedFunctionSymbol(module.reader,
+                                    "__aarch64_sync_cache_range"))) {
+        has_cache_flush = true;
+      }
+      if (has_mmap && has_mprotect && (has_cache_flush || has_memfd)) {
+        AUTO_LOGI("module %s moduledirect=skip reason=runtime-codegen",
+                  module.short_name.c_str());
+        return false;
+      }
+    }
+    bool saw_exec = false;
+    std::vector<std::pair<uint64_t, uint64_t>> exec_segments;
+    for (const ElfReader::Segment& seg : module.reader.segments()) {
+      if ((seg.flags & 1u) == 0) continue;
+      saw_exec = true;
+      if ((seg.flags & 2u) != 0) {
+        AUTO_LOGI("module %s moduledirect=skip reason=W+X",
+                  module.short_name.c_str());
+        return false;
+      }
+      if (seg.memsz == 0) continue;
+      if (seg.vaddr + seg.memsz > module.mapped_size) {
+        AUTO_LOGI("module %s moduledirect=skip reason=segment-bounds",
+                  module.short_name.c_str());
+        return false;
+      }
+      exec_segments.emplace_back(seg.vaddr, seg.vaddr + seg.memsz);
+    }
+    if (!saw_exec) return false;
+    // 扫描每个 FDE 函数范围，防止把未模拟特权/系统指令带进直执行。
+    // guest 模块镜像始终映射在宿主地址空间内且整段可读，直接按 4 字节扫描，
+    // 避免每个小函数一次 ReadGuestRange 的锁/查表/拷贝开销（十万函数级大库
+    // 以前逐函数拷贝耗时数秒）。
+    const auto t_scan_begin = std::chrono::steady_clock::now();
+    size_t scanned_functions = 0;
+    size_t scanned_words = 0;
+    // 加固库的无效/反调试死代码里常见 svc / smc / hlt（例如安全 SDK 的
+    // 混淆函数：整个库只有 1 条 hlt 也足以让整库退回 JIT）。这些指令在
+    // 正常路径上不可达（JIT 也没有注册 svc handler），但若直接执行到会触发
+    // 宿主内核系统调用或非法指令。快照前把它们就地替换为安全等价的单条
+    // 指令：svc/smc -> movn x0,#37 (-ENOSYS)，hlt -> nop。仅改写 FDE 函数
+    // 范围内的指令槽，不改代码段中的字面量池之外的数据段；tpidr 语义相关
+    // 指令仍保持跳过。
+    std::vector<std::pair<uint32_t, uint32_t>> code_patches;
+    constexpr uint32_t kPatchEnosys = 0x928004A0u;  // movn x0, #37 => -ENOSYS
+    constexpr uint32_t kPatchNop = 0xD503201Fu;
+    const uint8_t* module_mem =
+        reinterpret_cast<const uint8_t*>(module.base);
+    for (const FunctionRange& fn : module.functions) {
+      uint64_t seg_end = 0;
+      for (const auto& seg : exec_segments) {
+        if (fn.start >= seg.first && fn.start < seg.second) {
+          seg_end = seg.second;
+          break;
+        }
+      }
+      if (seg_end == 0) continue;
+      const uint64_t fn_limit =
+          std::min<uint64_t>(static_cast<uint64_t>(fn.start) + fn.size,
+                             seg_end);
+      if (fn_limit <= fn.start) continue;
+      ++scanned_functions;
+      const uint32_t fn_bytes =
+          static_cast<uint32_t>((fn_limit - fn.start) & ~uint64_t{3});
+      scanned_words += fn_bytes / 4u;
+      const uint8_t* fn_code = module_mem + fn.start;
+      for (uint32_t off = 0; off + 4u <= fn_bytes; off += 4u) {
+        uint32_t word = 0;
+        std::memcpy(&word, fn_code + off, sizeof(word));
+        const char* forbidden = ModuleDirectForbiddenInstruction(word);
+        if (forbidden != nullptr) {
+          uint32_t replacement = 0;
+          if (std::strcmp(forbidden, "hlt") == 0) {
+            replacement = kPatchNop;
+          } else if (std::strcmp(forbidden, "svc") == 0 ||
+                     std::strcmp(forbidden, "smc") == 0) {
+            replacement = kPatchEnosys;
+          } else {
+            AUTO_LOGI("module %s moduledirect=skip reason=forbidden:%s fn=0x%x off=0x%x word=0x%08x",
+                      module.short_name.c_str(), forbidden, fn.start,
+                      fn.start + off, word);
+            return false;
+          }
+          code_patches.emplace_back(fn.start + off, replacement);
+        }
+      }
+    }
+    const auto t_scan_end = std::chrono::steady_clock::now();
+    const long long scan_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        t_scan_end - t_scan_begin).count();
+    if (scanned_functions == 0) {
+      AUTO_LOGI("module %s moduledirect=skip reason=no-exec-functions",
+                module.short_name.c_str());
+      return false;
+    }
+    // 只有在通过上面的可直执行性检查后才改写 PLT：若模块最终留在
+    // JIT（例如含 hlt 的运行时解密库），它必须继续使用原始 guest PLT，
+    // 否则会跳到仅直执行可用的宿主 stub 地址，JIT 取指会越界崩溃。
+    const auto t_import_begin = std::chrono::steady_clock::now();
+    bool raw_ok = module.pending_raw_imports.empty() ||
+                  runtime->EnableDirectGuestImports(module.pending_raw_imports,
+                                                    nullptr);
+    if (!raw_ok) {
+      AUTO_LOGW("module %s raw imports failed during direct enable",
+                module.short_name.c_str());
+      return false;
+    }
+    bool compat_ok =
+        module.pending_compat_imports.empty() ||
+        runtime->EnableDirectGuestExternalImports(
+            module.pending_compat_imports, nullptr);
+    if (!compat_ok) {
+      AUTO_LOGW("module %s compat imports failed during direct enable",
+                module.short_name.c_str());
+      return false;
+    }
+    for (const auto& raw_item : module.pending_raw_imports) {
+      module.patched_plt_offsets.insert(raw_item.first - module_base);
+    }
+    for (const auto& compat_item : module.pending_compat_imports) {
+      module.patched_plt_offsets.insert(compat_item.first - module_base);
+    }
+    const size_t patched_imports = module.patched_plt_offsets.size();
+    const size_t raw_imports = module.pending_raw_imports.size();
+    const size_t compat_imports = module.pending_compat_imports.size();
+    module.pending_raw_imports.clear();
+    module.pending_compat_imports.clear();
+    module.pending_raw_imports.shrink_to_fit();
+    module.pending_compat_imports.shrink_to_fit();
+    // 直执行 PLT 调用到 JIT-only 模块（例如无 .eh_frame 的加固库）时，
+    // 在该模块直执行快照前把对应 PLT 改为 guest-call 桥接，进入 JIT 嵌套
+    // 调用。目标已整模块直执行的跨库调用保留原生 PLT 分支。
+    size_t bridged_plts = 0;
+    for (const auto& plt_item : module.guest_plt_targets) {
+      const uint64_t target = plt_item.second;
+      const bool same_module =
+          target >= module_base && target < module_base + module.mapped_size;
+      bool target_direct = same_module;
+      if (!same_module) {
+        for (const auto& kv : modules) {
+          if (target >= kv.second.base &&
+              target < kv.second.base + kv.second.mapped_size) {
+            target_direct = kv.second.module_direct;
+            break;
+          }
+        }
+      }
+      if (target_direct) continue;
+      std::string call_error;
+      if (runtime->EnableDirectGuestCallImport(
+              module_base + plt_item.first, target, &call_error)) {
+        ++bridged_plts;
+      } else {
+        AUTO_LOGW("module %s guest plt bridge failed off=0x%llx: %s",
+                  module.short_name.c_str(),
+                  static_cast<unsigned long long>(plt_item.first),
+                  call_error.c_str());
+        return false;
+      }
+    }
+    const auto t_import_end = std::chrono::steady_clock::now();
+    size_t replaced_tokens = 0;
+    std::string token_error;
+    if (!ReplaceModuleDataTokens(module, &replaced_tokens, &token_error)) {
+      AUTO_LOGW("module %s moduledirect=skip reason=token-rewrite:%s",
+                module.short_name.c_str(), token_error.c_str());
+      return false;
+    }
+    std::vector<uint64_t> entries;
+    entries.reserve(module.functions.size() + 64);
+    for (const FunctionRange& fn : module.functions) {
+      bool in_exec = false;
+      for (const auto& seg : exec_segments) {
+        if (fn.start >= seg.first && fn.start < seg.second) {
+          in_exec = true;
+          break;
+        }
+      }
+      if (in_exec) entries.push_back(module_base + fn.start);
+    }
+    for (const auto& plt_item : module.guest_plt_targets) {
+      entries.push_back(module_base + plt_item.first);
+    }
+    const auto t_token_end = std::chrono::steady_clock::now();
+    if (!code_patches.empty()) {
+      bool patch_ok = true;
+      for (const auto& patch : code_patches) {
+        if (!runtime->address_space().WriteU32(module_base + patch.first,
+                                               patch.second)) {
+          patch_ok = false;
+          break;
+        }
+      }
+      if (!patch_ok) {
+        AUTO_LOGW("module %s moduledirect=skip reason=sanitize-write-failed",
+                  module.short_name.c_str());
+        return false;
+      }
+#if defined(__aarch64__)
+      for (const auto& seg : exec_segments) {
+        __builtin___clear_cache(
+            reinterpret_cast<char*>(module_base + seg.first),
+            reinterpret_cast<char*>(module_base + seg.second));
+      }
+#endif
+    }
+    std::string enable_error;
+    if (!runtime->EnableDirectGuestModule(module_base, entries,
+                                          &enable_error)) {
+      AUTO_LOGW("module %s moduledirect=skip reason=enable:%s",
+                module.short_name.c_str(), enable_error.c_str());
+      return false;
+    }
+    const auto t_enable_end = std::chrono::steady_clock::now();
+    const long long import_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        t_import_end - t_import_begin).count();
+    const long long token_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        t_token_end - t_import_end).count();
+    const long long enable_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        t_enable_end - t_token_end).count();
+    module.module_direct = true;
+    for (const auto& seg : exec_segments) {
+      for (uint64_t page = (module_base + seg.first) & ~uint64_t{4095};
+           page < module_base + seg.second; page += 4096) {
+        module.enabled_pages.insert(page);
+        enabled_pages.insert(page);
+      }
+    }
+    AUTO_LOGI("module %s moduledirect=on functions=%zu scanned=%s bytes=%s entries=%zu bridged_plt=%zu tokens=%zu sanitized=%zu patched_imports=%zu/%zu raw=%zu compat=%zu guest_plt=%zu unresolved=%zu ms={scan:%lld,import:%lld,token:%lld,enable:%lld}",
+              module.short_name.c_str(), module.functions.size(),
+              std::to_string(scanned_functions).c_str(),
+              std::to_string(scanned_words * 4).c_str(), entries.size(),
+              bridged_plts, replaced_tokens, code_patches.size(),
+              patched_imports, module.pending_import_total, raw_imports,
+              compat_imports, module.guest_plt_targets.size(),
+              module.pending_unresolved_imports, scan_ms, import_ms, token_ms,
+              enable_ms);
+    return true;
+  }
+
   void HandleModuleRegistered(uint64_t module_base, const std::string& host_path) {
     uint64_t mapped_size = 0;
     if (!ModuleBounds(module_base, &mapped_size) || mapped_size == 0) return;
@@ -737,13 +1466,27 @@ struct DirectGuestAutoOptimizer::Impl {
     info.short_name = slash == std::string::npos ? host_path
                                                   : host_path.substr(slash + 1);
     std::vector<PltImport> imports;
-    if (!host_path.empty() && info.reader.Open(host_path)) {
-      info.reader_valid = true;
-      imports = ParsePltImports(info.reader);
+    if (!host_path.empty()) {
+      std::string open_path = host_path;
+      bool opened = info.reader.Open(open_path);
+      if (!opened) {
+        const std::string resolved = nestvm::classpath::ResolveHostPath(host_path);
+        if (resolved != host_path) {
+          open_path = resolved;
+          opened = info.reader.Open(open_path);
+        }
+      }
+      if (opened) {
+        info.reader_valid = true;
+        imports = ParsePltImports(info.reader);
+      }
+    }
+    if (!info.reader_valid) {
+      AUTO_LOGI("module %s moduledirect=skip reason=no-host-elf path=%s",
+                info.short_name.c_str(), host_path.c_str());
     }
     std::vector<std::pair<uint64_t, void*>> raw_batch;
     std::vector<std::pair<uint64_t, uint64_t>> compat_batch;
-    std::vector<uint64_t> patched_offsets;
     std::unordered_map<uint64_t, uint64_t> guest_targets;
     size_t unresolved_imports = 0;
     const auto& pure_memory = PureMemoryImportWhitelist();
@@ -754,7 +1497,6 @@ struct DirectGuestAutoOptimizer::Impl {
         void* host_target = ::dlsym(RTLD_DEFAULT, item.name.c_str());
         if (host_target != nullptr) {
           raw_batch.emplace_back(module_base + item.plt_offset, host_target);
-          patched_offsets.push_back(item.plt_offset);
           info.plt_imports[item.name] = item.plt_offset;
           continue;
         }
@@ -765,7 +1507,6 @@ struct DirectGuestAutoOptimizer::Impl {
       if (runtime != nullptr &&
           runtime->ResolveDirectGuestImportToken(item.name, &token)) {
         compat_batch.emplace_back(module_base + item.plt_offset, token);
-        patched_offsets.push_back(item.plt_offset);
         info.plt_imports[item.name] = item.plt_offset;
         continue;
       }
@@ -796,36 +1537,22 @@ struct DirectGuestAutoOptimizer::Impl {
       ++unresolved_imports;
     }
     info.guest_plt_targets = std::move(guest_targets);
+    info.pending_import_total = imports.size();
+    info.pending_unresolved_imports = unresolved_imports;
+    info.pending_raw_imports = std::move(raw_batch);
+    info.pending_compat_imports = std::move(compat_batch);
     ModuleInfo& inserted = modules.emplace(module_base, std::move(info)).first->second;
     module_count.store(modules.size(), std::memory_order_release);
-    std::string error;
-    bool raw_ok = raw_batch.empty() ||
-                  runtime->EnableDirectGuestImports(raw_batch, &error);
-    if (!raw_ok) {
-      AUTO_LOGW("module %s raw imports failed: %s", inserted.short_name.c_str(),
-                error.c_str());
-    }
-    std::string compat_error;
-    bool compat_ok = compat_batch.empty() ||
-                     runtime->EnableDirectGuestExternalImports(compat_batch,
-                                                               &compat_error);
-    if (!compat_ok) {
-      AUTO_LOGW("module %s compat imports failed: %s",
-                inserted.short_name.c_str(), compat_error.c_str());
-    }
-    if (raw_ok && compat_ok) {
-      for (uint64_t offset : patched_offsets) {
-        inserted.patched_plt_offsets.insert(offset);
+    if (!(ModuleDirectEnabled() && TryEnableModuleDirect(module_base, inserted))) {
+      // 保持 JIT/运行时解密的模块：未改动任何 PLT，记录其可执行范围，
+      // 后续直执行代码通过函数指针调用这里时改写成 guest-call stub。
+      runtime->NoteNonDirectGuestModule(module_base);
+      if (!inserted.guest_plt_targets.empty()) {
+        AUTO_LOGI("module %s base=0x%llx jit-only imports=%zu guest_plt=%zu unresolved=%zu",
+                  inserted.short_name.c_str(),
+                  static_cast<unsigned long long>(module_base), imports.size(),
+                  inserted.guest_plt_targets.size(), unresolved_imports);
       }
-    }
-    if (!raw_batch.empty() || !compat_batch.empty() ||
-        !inserted.guest_plt_targets.empty()) {
-      AUTO_LOGI("module %s base=0x%llx patched_imports=%zu/%zu (raw=%zu compat=%zu guest_plt=%zu unresolved=%zu)",
-                inserted.short_name.c_str(),
-                static_cast<unsigned long long>(module_base),
-                patched_offsets.size(), imports.size(), raw_batch.size(),
-                compat_batch.size(), inserted.guest_plt_targets.size(),
-                unresolved_imports);
     }
   }
 
@@ -893,6 +1620,240 @@ struct DirectGuestAutoOptimizer::Impl {
     return true;
   }
 
+  // 读取 guest 运行时映射内存（优先）或 ELF 文件镜像，供跳转表常量校验。
+  bool ReadGuestBytes(ModuleInfo& module, uint32_t offset, uint8_t* out,
+                      size_t size) {
+    if (out == nullptr || size == 0) return false;
+    if (runtime != nullptr) {
+      uint64_t cur = module.base + offset;
+      uint8_t* dst = out;
+      size_t remaining = size;
+      bool ok = true;
+      while (remaining > 0) {
+        const uint64_t aligned = cur & ~7ull;
+        uint64_t v = 0;
+        if (!runtime->ReadGuestU64(aligned, &v)) {
+          ok = false;
+          break;
+        }
+        const size_t in_word = static_cast<size_t>(cur - aligned);
+        const size_t take = std::min(remaining, 8u - in_word);
+        std::memcpy(dst, reinterpret_cast<const uint8_t*>(&v) + in_word, take);
+        dst += take;
+        cur += take;
+        remaining -= take;
+      }
+      if (ok) return true;
+    }
+    std::vector<uint8_t> data;
+    if (!module.reader.ReadVaddr(offset, size, &data) || data.size() < size) {
+      return false;
+    }
+    std::memcpy(out, data.data(), size);
+    return true;
+  }
+
+  // 判断一条指令是否明确不写 NZCV（用于 cmp 与条件越界分支之间允许被
+  // 调度穿插的 load/store/地址计算指令；不确定的一律返回 false）。
+  static bool DoesNotClobberFlags(uint32_t w) {
+    if ((w & 0x9F000000u) == 0x10000000u) return true;  // ADR/ADRP
+    if (w == 0xD503201Fu) return true;                   // NOP
+    // LDR/STR (unsigned offset / unscaled immediate)
+    if ((w & 0x3B000000u) == 0x39000000u ||
+        (w & 0x3B000000u) == 0x38000000u) {
+      return true;
+    }
+    // LDP/STP（通用寄存器）
+    if ((w & 0x3A000000u) == 0x28000000u && (w & 0x04000000u) == 0) {
+      return true;
+    }
+    // MOVZ/MOVN/MOVK（32/64 位 opc=10/00/11）
+    const uint32_t mov_mask = 0x9F800000u;
+    const uint32_t mov_base = w & mov_mask;
+    if (mov_base == 0x12800000u || mov_base == 0x92800000u ||
+        mov_base == 0x52800000u || mov_base == 0xD2800000u ||
+        mov_base == 0x72800000u || mov_base == 0xF2800000u) {
+      return true;
+    }
+    return false;
+  }
+
+  // 在 ldr 指令之前寻找 switch 索引寄存器的静态上界：clang 常见形式为
+  //   and wIdx, wSrc, #(2^n-1)   或   ubfx wIdx, wSrc, #0, #n
+  // 或
+  //   cmp wIdx, #N ; b.hi/b.hs default   （越界分支跳过 switch）
+  bool FindSwitchIndexBound(ModuleInfo& module, uint32_t anchor_pc,
+                            uint32_t index_reg, uint32_t* bound) {
+    if (bound == nullptr || index_reg >= 31u) return false;
+    for (uint32_t back = 4; back <= 192u; back += 4) {
+      if (anchor_pc < back) break;
+      const uint32_t pc = anchor_pc - back;
+      uint32_t w = 0;
+      if (!ReadCodeWord(module, pc, &w)) break;
+      // AND (immediate, 32-bit): 0x12000000
+      if ((w & 0x7F800000u) == 0x12000000u && (w & 31u) == index_reg) {
+        const uint32_t n = (w >> 22) & 1u;
+        const uint32_t immr = (w >> 16) & 0x3Fu;
+        const uint32_t imms = (w >> 10) & 0x3Fu;
+        uint32_t val = 0;
+        if (DecodeLogicalImm32(n, immr, imms, &val) && val > 0 && val <= 95u &&
+            (val & (val + 1u)) == 0) {
+          *bound = val;
+          return true;
+        }
+      }
+      // UBFX Wd, Wn, #immr, #width（UBFM 32-bit 编码 0x53000000）
+      if ((w & 0x7F800000u) == 0x53000000u && (w & 31u) == index_reg) {
+        const uint32_t immr = (w >> 16) & 0x3Fu;
+        const uint32_t imms = (w >> 10) & 0x3Fu;
+        if (imms >= immr && imms < 31u) {
+          const uint32_t width = imms - immr + 1u;
+          if (width <= 6u + 1u) {
+            *bound = (1u << width) - 1u;
+            return true;
+          }
+        }
+      }
+      // CMP Windex/Xindex, #imm（SUBS WZR/XZR, index, #imm）后接
+      // b.hi / b.hs 跳过 switch；32 位与 64 位编码都支持。
+      if (((w & 0x7F800000u) == 0x71000000u ||
+           (w & 0xFF800000u) == 0xF1000000u) &&
+          (w & 31u) == 31u && ((w >> 5) & 31u) == index_reg) {
+        const uint32_t imm12 = (w >> 10) & 0xFFFu;
+        const uint32_t shift = (w >> 22) & 1u;
+        const uint32_t val = imm12 << (shift ? 12u : 0u);
+        if (val <= 95u) {
+          // cmp 与条件跳转之间允许编译器穿插 1~3 条不写 NZCV 的指令
+          // （例如先把上一个结果 store 掉），逐条检查后再看条件分支。
+          for (uint32_t delta = 4; delta <= 16u; delta += 4) {
+            uint32_t w2 = 0;
+            if (!ReadCodeWord(module, pc + delta, &w2)) break;
+            if ((w2 & 0xFF000010u) == 0x54000000u) {
+              const int64_t branch_off =
+                  SignExtend((w2 >> 5) & 0x7FFFFu, 19) << 2;
+              const uint32_t cond = w2 & 0xFu;
+              // 越界分支向前跳过 switch 主体时，落入表的分支条件：
+              //   b.hi -> index <= val；b.hs -> index < val。
+              if (branch_off > 0 && cond == 8u) {
+                *bound = val;
+                return true;
+              }
+              if (branch_off > 0 && cond == 2u && val > 0) {
+                *bound = val - 1u;
+                return true;
+              }
+              break;
+            }
+            if (!DoesNotClobberFlags(w2)) break;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // 通用识别 clang/LLVM 为 C/C++ switch 生成的有界跳转表：
+  //   adr  xTable, table        （可在更早的基本块中）
+  //   ...
+  //   adr  xBase, label_base
+  //   ldrb wOff, [xTable, xIndex]   （或 ldrh）
+  //   add  xTarget, xBase, wOff, lsl #2
+  //   br   xTarget
+  // 仅当索引有静态上界、表项完整位于只读段、且枚举出的全部目标都落在
+  // 本模块可执行段内时才接受；目标指令随后仍由 CFG 工作队列逐条校验。
+  bool TryDecodeSwitchJumpTable(ModuleInfo& module, uint32_t br_pc,
+                                uint32_t br_word,
+                                std::vector<uint32_t>* targets) {
+    if (targets == nullptr || (br_word & 0xFFFFFC1Fu) != 0xD61F0000u) {
+      return false;
+    }
+    const uint32_t reg = (br_word >> 5) & 31u;
+    if (reg == 31u || br_pc < 12u) return false;
+    uint32_t w_add = 0;
+    uint32_t w_ldr = 0;
+    uint32_t w_adr = 0;
+    if (!ReadCodeWord(module, br_pc - 4u, &w_add) ||
+        !ReadCodeWord(module, br_pc - 8u, &w_ldr) ||
+        !ReadCodeWord(module, br_pc - 12u, &w_adr)) {
+      return false;
+    }
+    // ADD Xd, Xn, Xm, LSL #2
+    if ((w_add & 0xFF000000u) != 0x8B000000u) return false;
+    if (((w_add >> 22) & 3u) != 0u || ((w_add >> 21) & 1u) != 0u ||
+        ((w_add >> 10) & 0x3Fu) != 2u) {
+      return false;
+    }
+    if ((w_add & 31u) != reg) return false;
+    const uint32_t add_rn = (w_add >> 5) & 31u;
+    const uint32_t add_rm = (w_add >> 16) & 31u;
+    // LDRB/LDRH (register) with option=011 (LSL), S=0
+    const uint32_t size_code = w_ldr >> 30;
+    if (size_code > 1u) return false;
+    if ((w_ldr & 0xFFA00000u) != ((size_code << 30) | 0x38200000u)) {
+      return false;
+    }
+    if ((w_ldr & 0x0000EC00u) != 0x00006800u) return false;
+    if ((w_ldr & 31u) != add_rm) return false;
+    const uint32_t table_reg = (w_ldr >> 5) & 31u;
+    const uint32_t index_reg = (w_ldr >> 16) & 31u;
+    if (table_reg == 31u || index_reg == 31u) return false;
+    // ADR Xbase, label
+    uint32_t label_base = 0;
+    if ((w_adr & 31u) != add_rn ||
+        !DecodeAdr(br_pc - 12u, w_adr, &label_base)) {
+      return false;
+    }
+    if (!module.reader.IsExecutableVaddr(label_base)) return false;
+    // 向前找最近的 ADR xTable, table_addr（clang 常在函数序言中一次性取表基址）。
+    uint32_t table_addr = 0;
+    bool found_table = false;
+    for (uint32_t back = 16; back <= 512u && br_pc >= back; back += 4) {
+      uint32_t w = 0;
+      if (!ReadCodeWord(module, br_pc - back, &w)) break;
+      uint32_t tgt = 0;
+      if ((w & 31u) == table_reg &&
+          DecodeAdr(br_pc - back, w, &tgt)) {
+        table_addr = tgt;
+        found_table = true;
+        break;
+      }
+    }
+    if (!found_table) return false;
+    uint32_t bound = 0;
+    if (!FindSwitchIndexBound(module, br_pc - 8u, index_reg, &bound)) {
+      return false;
+    }
+    const uint32_t count = bound + 1u;
+    if (count == 0 || count > 96u) return false;
+    const uint32_t entry_size = (size_code == 0u) ? 1u : 2u;
+    const uint64_t bytes = static_cast<uint64_t>(count) * entry_size;
+    if (static_cast<uint64_t>(table_addr) + bytes > module.mapped_size) {
+      return false;
+    }
+    if (!module.reader.IsReadOnlyRange(table_addr, bytes)) return false;
+    std::vector<uint8_t> data(static_cast<size_t>(bytes), 0);
+    if (!ReadGuestBytes(module, table_addr, data.data(), data.size())) {
+      return false;
+    }
+    std::vector<uint32_t> result;
+    result.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t off =
+          (entry_size == 1u) ? data[i]
+                             : (static_cast<uint32_t>(data[i * 2u]) |
+                                (static_cast<uint32_t>(data[i * 2u + 1u]) << 8));
+      const uint64_t target =
+          static_cast<uint64_t>(label_base) + static_cast<uint64_t>(off) * 4u;
+      if (target >= module.mapped_size || (target & 3u) != 0 ||
+          !module.reader.IsExecutableVaddr(target)) {
+        return false;
+      }
+      result.push_back(static_cast<uint32_t>(target));
+    }
+    *targets = std::move(result);
+    return true;
+  }
+
   // 通用 AArch64 安全扫描：从任意 guest 代码地址出发做 CFG 可达分析。
   // 不再要求目标落在 .eh_frame FDE 内：编译器冷块/outlined helper/无 FDE 的
   // 本地函数只要全部可达指令安全、分支目标仍在可执行段内即可直执行。
@@ -907,7 +1868,7 @@ struct DirectGuestAutoOptimizer::Impl {
       if (memo_it->second == 1u || memo_it->second == 2u) return true;
       return false;
     }
-    if (budget->functions >= 40) {
+    if (budget->functions >= 192) {
       *reason = "function-closure-too-large";
       return false;
     }
@@ -921,7 +1882,7 @@ struct DirectGuestAutoOptimizer::Impl {
     auto add_code_page = [&](uint32_t pc) -> bool {
       const uint64_t page = module.base + (pc & ~0xFFFu);
       budget->page_offsets.insert(page);
-      if (budget->page_offsets.size() > 32) {
+      if (budget->page_offsets.size() > 64) {
         *reason = "too-many-pages";
         return false;
       }
@@ -946,7 +1907,7 @@ struct DirectGuestAutoOptimizer::Impl {
         return false;
       }
       if (!add_code_page(node.pc)) return false;
-      if (++local_insns > 8192 || ++budget->instructions > 24000) {
+      if (++local_insns > 16384 || ++budget->instructions > 100000) {
         *reason = "instruction-budget";
         return false;
       }
@@ -1009,6 +1970,24 @@ struct DirectGuestAutoOptimizer::Impl {
         if ((word & 0xFFFFFC1Fu) == 0xD65F0000u) {
           *reason = "ret-non-lr";
           return false;
+        }
+        if ((word & 0xFFFFFC1Fu) == 0xD61F0000u) {
+          std::vector<uint32_t> switch_targets;
+          if (TryDecodeSwitchJumpTable(module, node.pc, word,
+                                       &switch_targets)) {
+            for (uint32_t target : switch_targets) {
+              if (!module.reader.IsExecutableVaddr(target)) {
+                *reason = "switch-target-outside-executable";
+                return false;
+              }
+              work.push_back({target, node.lr_saved});
+            }
+            continue;
+          }
+          if (AutoDirectVerbose()) {
+            AUTO_LOGI("indirect-branch pc=%s+0x%x word=0x%08x",
+                      module.short_name.c_str(), node.pc, word);
+          }
         }
         *reason = "indirect-branch";
         return false;
@@ -1190,6 +2169,7 @@ struct DirectGuestAutoOptimizer::Impl {
         }
       }
       if (pc_module == nullptr) continue;
+      if (pc_module->module_direct) continue;
       const uint32_t pc_offset = static_cast<uint32_t>(pc - pc_module->base);
       if (!EnsureFunctions(*pc_module)) continue;
       ModuleInfo* promote_module = pc_module;
@@ -1221,6 +2201,14 @@ struct DirectGuestAutoOptimizer::Impl {
         fn = target_fn;
         via_plt_addr = pc;
       }
+      // 过小的叶子/工具函数留在 JIT 链式执行里更快：JIT 块之间可以直接
+      // 链式跳转，而进入直执行入口要走一次完整跳板+C++ 分派，调用越频繁
+      // 反而越慢（实测一个 3 指令的堆栈检查辅助函数被提升后产生了数亿次
+      // 跳板往返）。这里统一按函数体大小过滤，不针对具体模块或函数。
+      if (fn->size < 128) {
+        ++reject_reasons["too-small"];
+        continue;
+      }
       if (promote_module->analyzed_entries.size() >= 4096) continue;
       if (promote_module->analyzed_entries.find(fn->start) !=
           promote_module->analyzed_entries.end()) {
@@ -1246,7 +2234,7 @@ struct DirectGuestAutoOptimizer::Impl {
       }
       if (via_plt_addr != 0) {
         budget.page_offsets.insert(via_plt_addr & ~0xFFFull);
-        if (budget.page_offsets.size() > 32) continue;
+        if (budget.page_offsets.size() > 64) continue;
       }
       if (runtime == nullptr) continue;
       bool ok = true;

@@ -1,6 +1,8 @@
 #include "nativevm/vm_thread.h"
 
 #include <cerrno>
+#include <sys/prctl.h>
+#include <unistd.h>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -318,6 +320,13 @@ int GuestThreadManager::SetThreadName(GuestThread *thread,
   if (name.size() >= kThreadNameMax)
     return ERANGE;
   thread->SetName(name);
+  // 同步到宿主内核 comm：与真实 Android 一致，便于日志/trace/性能采样看到
+  // guest 线程真正的名字（Map-1-0、AMDC 等），而不是创建时的 Java 默认名。
+  if (thread->host_tid() == static_cast<int>(::gettid())) {
+    char host_name[16] = {0};
+    std::strncpy(host_name, name.c_str(), sizeof(host_name) - 1);
+    ::prctl(PR_SET_NAME, host_name, 0, 0, 0);
+  }
   return 0;
 }
 

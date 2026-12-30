@@ -1447,6 +1447,17 @@ GuestSyscallResult GuestSyscallDispatcher::Statx(const Arguments &arguments) {
 }
 
 GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
+  if ((arguments[2] & kLinuxProtExec) != 0) {
+    static std::atomic<uint32_t> exec_mmap_logs{0};
+    if (exec_mmap_logs.fetch_add(1) < 16) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmExecMap",
+                          "mmap addr=0x%llx len=%llu prot=0x%llx flags=0x%llx",
+                          (unsigned long long)arguments[0],
+                          (unsigned long long)arguments[1],
+                          (unsigned long long)arguments[2],
+                          (unsigned long long)arguments[3]);
+    }
+  }
   const int flags = static_cast<int>(arguments[3]);
   const bool fixed = (flags & kLinuxMapFixed) != 0;
   const bool anonymous = (flags & kLinuxMapAnonymous) != 0;
@@ -1808,6 +1819,27 @@ GuestSyscallResult GuestSyscallDispatcher::Mprotect(uint64_t address,
                                                     uint64_t length,
                                                     int protection) {
   const size_t size = static_cast<size_t>(AlignUp(length, guest_page_size_));
+  if ((protection & kLinuxProtExec) != 0) {
+    static std::atomic<uint32_t> exec_logs{0};
+    if (exec_logs.fetch_add(1) < 16) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmExecMap",
+                          "mprotect addr=0x%llx len=%llu prot=0x%x",
+                          (unsigned long long)address,
+                          (unsigned long long)length, protection);
+    }
+    if ((protection & kLinuxProtWrite) == 0) {
+      std::string error;
+      if (address_space_.SnapshotExecutableRange(address, size, &error)) {
+        return GuestSyscallResult::Ok();
+      }
+      __android_log_print(ANDROID_LOG_WARN, "NestVmExecMap",
+                          "mprotect RX snapshot failed addr=0x%llx size=%zu %s",
+                          (unsigned long long)address, size, error.c_str());
+      return GuestSyscallResult::Error(EINVAL);
+    }
+    // RWX 明确需要可写可执行（部分 native 库的 JIT 只做一次 RWX mmap，
+    // 之后不再 mprotect），继续按原始保护交给 HostProtection。
+  }
   return address_space_.Protect(address, size, HostProtection(protection),
                                 nullptr)
              ? GuestSyscallResult::Ok()

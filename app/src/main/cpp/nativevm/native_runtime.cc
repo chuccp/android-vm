@@ -56,6 +56,7 @@
 extern "C" __attribute__((weak)) void NestVmGuestSafepointPollIfNeeded();
 
 namespace nestvm::nativevm {
+extern "C" void NestVmSetDirectStubOwner(NativeRuntime* owner);
 
 bool NativeRuntime::CheckPendingBoundaryThunk(void* ctx, A64Cpu& cpu,
                                               std::string* error) {
@@ -95,6 +96,7 @@ NativeRuntime::NativeRuntime()
           [this](A64Cpu &cpu, std::string *error) {
             return HandleGuestSyscall(cpu, error);
           })) {
+  NestVmSetDirectStubOwner(this);
   direct_auto_optimizer_ = std::make_unique<DirectGuestAutoOptimizer>(this);
   if (threads_ != nullptr) {
     threads_->SetDirectHotCallback(&DirectGuestAutoOptimizer::HotPcThunk,
@@ -2145,6 +2147,7 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
       process_virtual_pid_,
       process_virtual_parent_pid_,
       process_virtual_uid_,
+      0,
       process_virtual_group_id_,
       process_virtual_session_id_,
       child_pid_allocator_,

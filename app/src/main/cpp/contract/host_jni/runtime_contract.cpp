@@ -1200,9 +1200,13 @@ jstring NativeRunTlsSelfTest(JNIEnv* env, jclass, jstring runtime_dex_path, jstr
   return env->functions->NewStringUTF(env, result.c_str());
 }
 
+extern "C" jstring Java_com_nestvm_host_NativeBridge_nativeSocketDiag(JNIEnv*, jclass, jint);
+
 const JNINativeMethod kMethods[] = {
     {"nativeVmVersion", "()Ljava/lang/String;",
      reinterpret_cast<void*>(nestvm::contract::NativeVmVersion)},
+    {"nativeSocketDiag", "(I)Ljava/lang/String;",
+     reinterpret_cast<void*>(Java_com_nestvm_host_NativeBridge_nativeSocketDiag)},
     {"nativeGetRunProgress", "()Ljava/lang/String;",
      reinterpret_cast<void*>(nestvm::contract::NativeGetRunProgress)},
     {"nativeClearRunProgress", "()V",

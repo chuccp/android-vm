@@ -1820,6 +1820,54 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       }
       return finish(set_result(0));
     }
+    if (is("glProgramUniform4f")) {
+      {
+        char dpp[8] = {0};
+        if (__system_property_get("debug.nestvm.gfxdbg", dpp) > 0 && dpp[0] == '1') {
+          static std::atomic<int> n{0};
+          if (n.fetch_add(1) < 1000) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDbgUni",
+                "glProgramUniform4f prog=%lld loc=%lld v=%.4f,%.4f,%.4f,%.4f",
+                (long long)static_cast<int32_t>(cpu.ReadX(0)),
+                (long long)static_cast<int32_t>(cpu.ReadX(1)), ReadVectorFloat(cpu, 0),
+                ReadVectorFloat(cpu, 1), ReadVectorFloat(cpu, 2), ReadVectorFloat(cpu, 3));
+          }
+        }
+      }
+      auto fn = reinterpret_cast<void (*)(uint32_t, int32_t, float, float,
+                                          float, float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        fn(static_cast<uint32_t>(cpu.ReadX(0)),
+           static_cast<int32_t>(cpu.ReadX(1)), ReadVectorFloat(cpu, 0),
+           ReadVectorFloat(cpu, 1), ReadVectorFloat(cpu, 2),
+           ReadVectorFloat(cpu, 3));
+      }
+      return finish(set_result(0));
+    }
+    if (is("glProgramUniform3f") || is("glProgramUniform2f") ||
+        is("glProgramUniform1f")) {
+      auto fn = reinterpret_cast<void (*)(uint32_t, int32_t, float, float,
+                                          float)>(
+          ResolveHostGraphicsSymbol(symbol));
+      if (fn != nullptr) {
+        if (symbol == "glProgramUniform1f") {
+          reinterpret_cast<void (*)(uint32_t, int32_t, float)>(fn)(
+              static_cast<uint32_t>(cpu.ReadX(0)),
+              static_cast<int32_t>(cpu.ReadX(1)), ReadVectorFloat(cpu, 0));
+        } else if (symbol == "glProgramUniform2f") {
+          reinterpret_cast<void (*)(uint32_t, int32_t, float, float)>(fn)(
+              static_cast<uint32_t>(cpu.ReadX(0)),
+              static_cast<int32_t>(cpu.ReadX(1)), ReadVectorFloat(cpu, 0),
+              ReadVectorFloat(cpu, 1));
+        } else {
+          fn(static_cast<uint32_t>(cpu.ReadX(0)),
+             static_cast<int32_t>(cpu.ReadX(1)), ReadVectorFloat(cpu, 0),
+             ReadVectorFloat(cpu, 1), ReadVectorFloat(cpu, 2));
+        }
+      }
+      return finish(set_result(0));
+    }
     if (GfxLogOn() && is("glPixelStorei")) {
       static std::atomic<int> pix_log_n{0};
       if (pix_log_n.fetch_add(1) < 64) {
@@ -2208,6 +2256,76 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       if (args[0] == 0xde1u && tr.active_unit < 16u) tr.tex[tr.active_unit] = static_cast<uint32_t>(args[1]);
     } else if (name == "glUseProgram") {
       tr.prog = static_cast<uint32_t>(args[0]);
+      if (tr.prog != 0) {
+        char lp[8] = {0};
+        if (__system_property_get("debug.nestvm.gfxlog", lp) > 0 && lp[0] == '1') {
+          static std::mutex prog_mu;
+          static std::unordered_set<uint32_t> logged_progs;
+          bool do_log = false;
+          {
+            std::lock_guard<std::mutex> lk(prog_mu);
+            if (logged_progs.size() < 512 && logged_progs.insert(tr.prog).second) do_log = true;
+          }
+          if (do_log) {
+            using GetProgramivFn = void (*)(uint32_t, uint32_t, int32_t *);
+            using GetActiveUniformFn = void (*)(uint32_t, uint32_t, int32_t, int32_t *, int32_t *, uint32_t *, char *);
+            using GetUniformLocFn = int32_t (*)(uint32_t, const char *);
+            using GetAttachedShadersFn = void (*)(uint32_t, int32_t, int32_t *, uint32_t *);
+            using GetShaderivFn = void (*)(uint32_t, uint32_t, int32_t *);
+            using GetShaderSourceFn = void (*)(uint32_t, int32_t, int32_t *, char *);
+            auto gpip = reinterpret_cast<GetProgramivFn>(ResolveHostGraphicsSymbol("glGetProgramiv"));
+            auto gaun = reinterpret_cast<GetActiveUniformFn>(ResolveHostGraphicsSymbol("glGetActiveUniform"));
+            auto guloc = reinterpret_cast<GetUniformLocFn>(ResolveHostGraphicsSymbol("glGetUniformLocation"));
+            auto gatt = reinterpret_cast<GetAttachedShadersFn>(ResolveHostGraphicsSymbol("glGetAttachedShaders"));
+            auto gshiv = reinterpret_cast<GetShaderivFn>(ResolveHostGraphicsSymbol("glGetShaderiv"));
+            auto gshsrc = reinterpret_cast<GetShaderSourceFn>(ResolveHostGraphicsSymbol("glGetShaderSource"));
+            const uint32_t prog = tr.prog;
+            if (gpip && gaun) {
+              int32_t nu = 0;
+              gpip(prog, 0x8B86, &nu);
+              __android_log_print(ANDROID_LOG_INFO, "NestVmGfxProg", "prog=%u uniforms=%d", prog, nu);
+              for (int32_t i = 0; i < nu && i < 64; ++i) {
+                char nb[128] = {0};
+                int32_t len = 0, size = 0;
+                uint32_t type = 0;
+                gaun(prog, static_cast<uint32_t>(i), 127, &len, &size, &type, nb);
+                int32_t loc = guloc ? guloc(prog, nb) : -1;
+                __android_log_print(ANDROID_LOG_INFO, "NestVmGfxProg", "uni %d loc=%d name=%s type=%#x size=%d",
+                    i, loc, nb, type, size);
+              }
+            }
+            if (gpip && gatt && gshiv && gshsrc) {
+              int32_t ns = 0;
+              gpip(prog, 0x8B89, &ns);
+              uint32_t shs[16] = {0};
+              int32_t got = 0;
+              gatt(prog, 16, &got, shs);
+              for (int32_t i = 0; i < got && i < 4; ++i) {
+                int32_t stype = 0, ok = 0, slen = 0;
+                gshiv(shs[i], 0x8B4F, &stype);
+                gshiv(shs[i], 0x8B81, &ok);
+                gshiv(shs[i], 0x8B88, &slen);
+                __android_log_print(ANDROID_LOG_INFO, "NestVmGfxProg", "prog=%u sh=%u type=%#x ok=%d len=%d",
+                    prog, shs[i], stype, ok, slen);
+                if (slen > 0 && slen < 65536) {
+                  std::string src(static_cast<size_t>(slen) + 1, '\0');
+                  int32_t glen = 0;
+                  gshsrc(shs[i], slen + 1, &glen, &src[0]);
+                  src.resize(static_cast<size_t>(glen > 0 ? glen : slen));
+                  for (size_t off = 0; off < src.size(); off += 700) {
+                    size_t n = src.size() - off;
+                    if (n > 700) n = 700;
+                    std::string part = src.substr(off, n);
+                    for (char &ch : part) if (ch == '\n') ch = ' ';
+                    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxProgSrc", "prog=%u sh=%u+%zu: %s",
+                        prog, shs[i], off, part.c_str());
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
     if (GfxFlowOn()) {
       static std::mutex dump_mu;
@@ -2419,6 +2537,54 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           memcpy(out, &b, 4);
           return true;
         };
+        if (name == "glTexImage2D" || name == "glCompressedTexImage2D" ||
+            name == "glTexSubImage2D" || name == "glCompressedTexSubImage2D" ||
+            name == "glBindTexture" || name == "glActiveTexture" ||
+            name == "glTexParameteri" || name == "glTexParameterf") {
+          static thread_local int tex_call_n = 0;
+          if (tex_call_n++ < 4000) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmTexCall",
+                "act=%u tex0=%u %s a0=%llu a1=%llu a2=%llu a3=%llu a4=%llu a5=%llu a6=%llu a7=%llu a8=%llu",
+                tr.active_unit, tr.tex[tr.active_unit < 16u ? tr.active_unit : 0],
+                name.c_str(),
+                (unsigned long long)args[0], (unsigned long long)args[1],
+                (unsigned long long)args[2], (unsigned long long)args[3],
+                (unsigned long long)args[4], (unsigned long long)args[5],
+                (unsigned long long)args[6], (unsigned long long)args[7],
+                (unsigned long long)args[8]);
+          }
+        }
+        if (name.rfind("glDraw", 0) == 0) {
+          static thread_local int draw_call_n = 0;
+          if (draw_call_n++ < 20000) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDrawCall",
+                "prog=%u %s a0=%llu a1=%llu a2=%llu a3=%llu a4=%llu a5=%llu",
+                tr.prog, name.c_str(), (unsigned long long)args[0],
+                (unsigned long long)args[1], (unsigned long long)args[2],
+                (unsigned long long)args[3], (unsigned long long)args[4],
+                (unsigned long long)args[5]);
+          }
+        }
+        if (name.find("Uniform") != std::string::npos) {
+          static thread_local int uni_call_n = 0;
+          if (uni_call_n++ < 20000) {
+            if (name == "glUniform4fv" || name == "glUniform1fv") {
+              const uint64_t vp = name == "glUniform4fv" ? args[2] : args[2];
+              float v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+              rdF(vp, &v0); rdF(vp + 4, &v1); rdF(vp + 8, &v2); rdF(vp + 12, &v3);
+              __android_log_print(ANDROID_LOG_INFO, "NestVmGfxUniCall",
+                  "prog=%u %s loc=%lld cnt=%lld v=[%.4g %.4g %.4g %.4g]",
+                  tr.prog, name.c_str(), (long long)args[0], (long long)args[1],
+                  v0, v1, v2, v3);
+            } else {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmGfxUniCall",
+                  "prog=%u %s a0=%llu a1=%llu a2=%llu a3=%llu a4=%llu",
+                  tr.prog, name.c_str(), (unsigned long long)args[0],
+                  (unsigned long long)args[1], (unsigned long long)args[2],
+                  (unsigned long long)args[3], (unsigned long long)args[4]);
+            }
+          }
+        }
         if (name == "glClear" || name == "glClearStencil" || name == "glColorMask" ||
             name == "glStencilMask" || name == "glStencilMaskSeparate" ||
             name == "glStencilFunc" || name == "glStencilFuncSeparate" ||
@@ -2474,6 +2640,24 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           DbgVec dv{};
           for (int i = 0; i < 4; ++i) rdF(args[2] + 4ull * i, &dv.v[i]);
           dbg_vecs[(static_cast<uint64_t>(prog) << 32) | static_cast<uint32_t>(loc)] = dv;
+        } else if (name == "glProgramUniform4fv") {
+          const uint32_t prog = static_cast<uint32_t>(args[0]);
+          const int32_t loc = static_cast<int32_t>(args[1]);
+          DbgVec dv{};
+          for (int i = 0; i < 4; ++i) rdF(args[3] + 4ull * i, &dv.v[i]);
+          dbg_vecs[(static_cast<uint64_t>(prog) << 32) | static_cast<uint32_t>(loc)] = dv;
+          static thread_local int pu4fv_log_n = 0;
+          if (pu4fv_log_n++ < 200) {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDbgUni",
+                "glProgramUniform4fv prog=%u loc=%d v=[%.4g %.4g %.4g %.4g]",
+                prog, loc, dv.v[0], dv.v[1], dv.v[2], dv.v[3]);
+          }
+        } else if (name == "glProgramUniformMatrix4fv") {
+          const uint32_t prog = static_cast<uint32_t>(args[0]);
+          const int32_t loc = static_cast<int32_t>(args[1]);
+          DbgMat dm{}; dm.tr = static_cast<int>(args[3]);
+          for (int i = 0; i < 16; ++i) rdF(args[4] + 4ull * i, &dm.m[i]);
+          dbg_mats[(static_cast<uint64_t>(prog) << 32) | static_cast<uint32_t>(loc)] = dm;
         } else if (name == "glBindFramebuffer") {
           dbg_fbo = static_cast<uint32_t>(args[1]);
         } else if (name == "glViewport") {
@@ -2574,14 +2758,204 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         } else if (name == "glDrawElements" || name == "glDrawArrays") {
           const uint32_t draw_first = name == "glDrawArrays" ? static_cast<uint32_t>(args[1]) : 0u;
           const uint32_t count = name == "glDrawArrays" ? static_cast<uint32_t>(args[2]) : static_cast<uint32_t>(args[1]);
-          if ((count >= 100 || tr.prog == 33) && tr.prog != 0) {
+          if (tr.prog != 0) {
             int &pd = dbg_prog_draws[tr.prog];
-            if (pd++ < 6) {
+            const bool first_dbg_draw = pd == 0;
+            const int pd_cur = pd++;
+            if (pd_cur < 1500) {
+              if (first_dbg_draw) {
+                using GetProgIvFn = void (*)(uint32_t, int32_t, int32_t *);
+                using GetActiveUniFn = void (*)(uint32_t, uint32_t, int32_t, int32_t *,
+                                                int32_t *, uint32_t *, char *);
+                using GetUniLocFn = int32_t (*)(uint32_t, const char *);
+                using GetUniFvFn = void (*)(uint32_t, int32_t, float *);
+                auto pGetProgIv = reinterpret_cast<GetProgIvFn>(
+                    ResolveHostGraphicsSymbol("glGetProgramiv"));
+                auto pGetActiveUni = reinterpret_cast<GetActiveUniFn>(
+                    ResolveHostGraphicsSymbol("glGetActiveUniform"));
+                auto pGetUniLoc = reinterpret_cast<GetUniLocFn>(
+                    ResolveHostGraphicsSymbol("glGetUniformLocation"));
+                auto pGetUniFv = reinterpret_cast<GetUniFvFn>(
+                    ResolveHostGraphicsSymbol("glGetUniformfv"));
+                if (pGetProgIv && pGetActiveUni && pGetUniLoc && pGetUniFv) {
+                  int32_t nact = 0, maxlen = 0;
+                  pGetProgIv(tr.prog, 0x8B86, &nact);
+                  pGetProgIv(tr.prog, 0x8B87, &maxlen);
+                  if (maxlen < 1) maxlen = 1;
+                  if (maxlen > 128) maxlen = 128;
+                  char ubuf[128];
+                  for (int32_t ui = 0; ui < nact && ui < 32; ++ui) {
+                    int32_t usize = 0, ulen = 0;
+                    uint32_t utype = 0;
+                    ubuf[0] = 0;
+                    pGetActiveUni(tr.prog, static_cast<uint32_t>(ui), maxlen,
+                                  &ulen, &usize, &utype, ubuf);
+                    ubuf[maxlen - 1] = 0;
+                    const int32_t uloc = pGetUniLoc(tr.prog, ubuf);
+                    float uv[16] = {0};
+                    pGetUniFv(tr.prog, uloc, uv);
+                    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxHostUni",
+                        "prog=%u idx=%d loc=%d type=%#x size=%d name=%s v=[%.5g %.5g %.5g %.5g %.5g %.5g %.5g %.5g]",
+                        tr.prog, ui, uloc, utype, usize, ubuf,
+                        uv[0], uv[1], uv[2], uv[3], uv[4], uv[5], uv[6], uv[7]);
+                  }
+                }
+              }
+              if (first_dbg_draw) {
+                using GetBufParamFn = void (*)(uint32_t, uint32_t, int32_t *);
+                using MapRangeFn = void *(*)(uint32_t, int64_t, int64_t, uint32_t);
+                using UnmapFn = bool (*)(uint32_t);
+                using GetIvFn2 = void (*)(uint32_t, int32_t *);
+                auto pGetBufParam = reinterpret_cast<GetBufParamFn>(
+                    ResolveHostGraphicsSymbol("glGetBufferParameteriv"));
+                auto pMapRange = reinterpret_cast<MapRangeFn>(
+                    ResolveHostGraphicsSymbol("glMapBufferRange"));
+                auto pUnmap = reinterpret_cast<UnmapFn>(
+                    ResolveHostGraphicsSymbol("glUnmapBuffer"));
+                auto pGetIv2 = reinterpret_cast<GetIvFn2>(
+                    ResolveHostGraphicsSymbol("glGetIntegerv"));
+                auto pBindBuf = reinterpret_cast<void (*)(uint32_t, uint32_t)>(
+                    ResolveHostGraphicsSymbol("glBindBuffer"));
+                if (pGetBufParam && pMapRange && pUnmap && pGetIv2 && pBindBuf) {
+                  int32_t prev_vbo = 0, prev_ibo = 0;
+                  pGetIv2(0x8892, &prev_vbo);
+                  pGetIv2(0x8893, &prev_ibo);
+                  const uint32_t vb = ThreadGfxFlow().array_buf;
+                  const uint32_t ib = ThreadGfxFlow().elem_buf;
+                  int32_t vsz = 0, isz = 0;
+                  if (vb != 0) {
+                    pBindBuf(0x8892, vb);
+                    pGetBufParam(0x8892, 0x8764, &vsz);
+                    if (vsz >= 36 && vsz <= (4 << 20)) {
+                      const void *mp = pMapRange(0x8892, 0, 4 * 36, 1);
+                      if (mp) {
+                        const float *f = static_cast<const float *>(mp);
+                        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxVboInfo",
+                            "prog=%u vbo=%u vsz=%d V0=[%.4g %.4g %.4g | n %.4g %.4g %.4g | t %.4g %.4g | d %.4g] V1=[%.4g %.4g %.4g | n %.4g %.4g %.4g | t %.4g %.4g | d %.4g] V2=[%.4g %.4g %.4g | n %.4g %.4g %.4g | t %.4g %.4g | d %.4g]",
+                            tr.prog, vb, vsz,
+                            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8],
+                            f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17],
+                            f[18], f[19], f[20], f[21], f[22], f[23], f[24], f[25], f[26]);
+                        pUnmap(0x8892);
+                      }
+                    }
+                  }
+                  if (ib != 0) {
+                    pBindBuf(0x8893, ib);
+                    pGetBufParam(0x8893, 0x8764, &isz);
+                    if (isz >= 12 && isz <= (4 << 20)) {
+                      const void *mpi = pMapRange(0x8893, 0, 12, 1);
+                      if (mpi) {
+                        const uint16_t *ix = static_cast<const uint16_t *>(mpi);
+                        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxIboInfo",
+                            "prog=%u ibo=%u isz=%d I=[%u %u %u %u %u %u]",
+                            tr.prog, ib, isz, ix[0], ix[1], ix[2], ix[3], ix[4], ix[5]);
+                        pUnmap(0x8893);
+                      }
+                    }
+                  }
+                  pBindBuf(0x8892, static_cast<uint32_t>(prev_vbo));
+                  pBindBuf(0x8893, static_cast<uint32_t>(prev_ibo));
+                }
+              }
+              if (first_dbg_draw && tr.tex[0] != 0) {
+                using GenFboFn = void (*)(int32_t, uint32_t *);
+                using BindFboFn = void (*)(uint32_t, uint32_t);
+                using FboTexFn = void (*)(uint32_t, uint32_t, uint32_t, uint32_t, int32_t);
+                using CheckFboFn = uint32_t (*)(uint32_t);
+                using DelFboFn = void (*)(int32_t, const uint32_t *);
+                using ReadPixFn = void (*)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, void *);
+                using GetIvFn = void (*)(uint32_t, int32_t *);
+                using GetTexLvlFn = void (*)(uint32_t, int32_t, uint32_t, int32_t *);
+                using GetErrFn = uint32_t (*)();
+                auto pGenFbo = reinterpret_cast<GenFboFn>(ResolveHostGraphicsSymbol("glGenFramebuffers"));
+                auto pBindFbo = reinterpret_cast<BindFboFn>(ResolveHostGraphicsSymbol("glBindFramebuffer"));
+                auto pFboTex = reinterpret_cast<FboTexFn>(ResolveHostGraphicsSymbol("glFramebufferTexture2D"));
+                auto pCheckFbo = reinterpret_cast<CheckFboFn>(ResolveHostGraphicsSymbol("glCheckFramebufferStatus"));
+                auto pDelFbo = reinterpret_cast<DelFboFn>(ResolveHostGraphicsSymbol("glDeleteFramebuffers"));
+                auto pReadPix = reinterpret_cast<ReadPixFn>(ResolveHostGraphicsSymbol("glReadPixels"));
+                auto pGetIv = reinterpret_cast<GetIvFn>(ResolveHostGraphicsSymbol("glGetIntegerv"));
+                auto pGetTexLvl = reinterpret_cast<GetTexLvlFn>(ResolveHostGraphicsSymbol("glGetTexLevelParameteriv"));
+                auto pGetErr = reinterpret_cast<GetErrFn>(ResolveHostGraphicsSymbol("glGetError"));
+                if (pGenFbo && pBindFbo && pFboTex && pCheckFbo && pDelFbo &&
+                    pReadPix && pGetIv && pGetTexLvl) {
+                  static thread_local uint32_t tex_info_seen = 0;
+                  const uint32_t tid_now = tr.tex[0];
+                  int32_t bound_tid = 0, prev_fbo = 0;
+                  pGetIv(0x8069, &bound_tid);
+                  pGetIv(0x8CA6, &prev_fbo);
+                  if (pGetErr) pGetErr();
+                  uint32_t gfbo = 0;
+                  pGenFbo(1, &gfbo);
+                  pBindFbo(0x8D40, gfbo);
+                  pFboTex(0x8D40, 0x8CE0, 0xDE1, tid_now, 0);
+                  const uint32_t fst = pCheckFbo(0x8D40);
+                  int32_t tw = 0, th = 0, tfmt = 0;
+                  pGetTexLvl(0xDE1, 0, 0x1000, &tw);
+                  pGetTexLvl(0xDE1, 0, 0x1001, &th);
+                  pGetTexLvl(0xDE1, 0, 0x1003, &tfmt);
+                  uint8_t px[4 * 4 * 4] = {0};
+                  int32_t a_zero = -1, a_pos = -1, a_max = -1, a_center = -1;
+                  uint32_t center_rgba = 0;
+                  if (fst == 0x8CD5u) {
+                    pReadPix(0, 0, 4, 4, 0x1908, 0x1401, px);
+                    if (tw > 0 && th > 0 && static_cast<int64_t>(tw) * th <= 65536) {
+                      static thread_local std::vector<uint8_t> tbuf;
+                      tbuf.assign(static_cast<size_t>(tw) * th * 4, 0);
+                      pReadPix(0, 0, tw, th, 0x1908, 0x1401, tbuf.data());
+                      int zero = 0, pos = 0, mx = 0;
+                      for (int i = 0; i < tw * th; ++i) {
+                        const int a = tbuf[static_cast<size_t>(i) * 4 + 3];
+                        if (a == 0) ++zero; else ++pos;
+                        if (a > mx) mx = a;
+                      }
+                      a_zero = zero; a_pos = pos; a_max = mx;
+                      const int ci = (th / 2) * tw + tw / 2;
+                      a_center = tbuf[static_cast<size_t>(ci) * 4 + 3];
+                      center_rgba = (tbuf[static_cast<size_t>(ci)*4]) |
+                          (tbuf[static_cast<size_t>(ci)*4+1] << 8) |
+                          (tbuf[static_cast<size_t>(ci)*4+2] << 16) |
+                          (tbuf[static_cast<size_t>(ci)*4+3] << 24);
+                      char tpath[160];
+                      snprintf(tpath, sizeof(tpath),
+                               "/data/user/0/com.bench.vmhost/files/tex_%u_%dx%d.rgba",
+                               tid_now, tw, th);
+                      if (FILE *tf = fopen(tpath, "wb")) {
+                        fwrite(tbuf.data(), 1, tbuf.size(), tf);
+                        fclose(tf);
+                        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTexDump",
+                            "path=%s bytes=%zu", tpath, tbuf.size());
+                      }
+                      const int sx1 = tw / 4, sx2 = tw / 8, sx3 = (3 * tw) / 8;
+                      const int sy = th / 2;
+                      const uint8_t *p1 = &tbuf[(static_cast<size_t>(sy) * tw + sx1) * 4];
+                      const uint8_t *p2 = &tbuf[(static_cast<size_t>(sy) * tw + sx2) * 4];
+                      const uint8_t *p3 = &tbuf[(static_cast<size_t>(sy) * tw + sx3) * 4];
+                      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTexRow",
+                          "tid=%u y=%d x%d=[%u,%u,%u,%u] x%d=[%u,%u,%u,%u] x%d=[%u,%u,%u,%u]",
+                          tid_now, sy, sx1, p1[0], p1[1], p1[2], p1[3],
+                          sx2, p2[0], p2[1], p2[2], p2[3],
+                          sx3, p3[0], p3[1], p3[2], p3[3]);
+                    }
+                  }
+                  const uint32_t gerr = pGetErr ? pGetErr() : 0;
+                  pBindFbo(0x8D40, static_cast<uint32_t>(prev_fbo));
+                  pDelFbo(1, &gfbo);
+                  if (tid_now != tex_info_seen) {
+                    tex_info_seen = tid_now;
+                    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxTexInfo",
+                        "prog=%u tid=%u bound=%d wh=%dx%d fmt=%#x fst=%#x err=%#x a0=%d apos=%d amax=%d acenter=%d center=%#x px0=[%u,%u,%u,%u] px5=[%u,%u,%u,%u]",
+                        tr.prog, tid_now, bound_tid, tw, th, tfmt, fst, gerr,
+                        a_zero, a_pos, a_max, a_center, center_rgba,
+                        px[0], px[1], px[2], px[3], px[20], px[21], px[22], px[23]);
+                  }
+                }
+              }
               auto lookup_name = [&](int32_t loc) -> const char * {
                 auto it = dbg_loc_names.find((static_cast<uint64_t>(tr.prog) << 32) | static_cast<uint32_t>(loc));
                 return it == dbg_loc_names.end() ? "?" : it->second.c_str();
               };
-              for (const auto &kv : dbg_mats) {
+              if (pd_cur < 20) for (const auto &kv : dbg_mats) {
                 if (static_cast<uint32_t>(kv.first >> 32) != tr.prog) continue;
                 const int32_t loc = static_cast<int32_t>(static_cast<uint32_t>(kv.first & 0xffffffffu));
                 __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDbgMat",
@@ -2592,7 +2966,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                     kv.second.m[8], kv.second.m[9], kv.second.m[10], kv.second.m[11],
                     kv.second.m[12], kv.second.m[13], kv.second.m[14], kv.second.m[15]);
               }
-              for (const auto &kv : dbg_vecs) {
+              if (pd_cur < 20) for (const auto &kv : dbg_vecs) {
                 if (static_cast<uint32_t>(kv.first >> 32) != tr.prog) continue;
                 const int32_t loc = static_cast<int32_t>(static_cast<uint32_t>(kv.first & 0xffffffffu));
                 __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDbgVec",
@@ -2619,7 +2993,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                     tr.prog, name.c_str(), s, (unsigned long long)vi, x, y, z);
               }
               __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDbg",
-                  "%s prog=%u cnt=%u type=%#x a0=%#llx sz=%d st=%llu fbo=%u vp=%d,%d,%d,%d vbo=%u ibo=%u vao=%u depth=%d dmask=%d blend=%d bf=%#x scissor=%d sc=%d,%d,%d,%d cull=%d stencil=%d sfunc=%#x sref=%u sop=%#x rast=%d flowvbo=%u flowibo=%u",
+                  "%s prog=%u cnt=%u type=%#x a0=%#llx sz=%d st=%llu fbo=%u vp=%d,%d,%d,%d vbo=%u ibo=%u vao=%u depth=%d dmask=%d blend=%d bf=%#x scissor=%d sc=%d,%d,%d,%d cull=%d stencil=%d sfunc=%#x sref=%u sop=%#x rast=%d flowvbo=%u flowibo=%u tex0=%u act=%u",
                   name.c_str(), tr.prog, count, static_cast<unsigned>(args[2]),
                   (unsigned long long)a0.ptr, a0.size,
                   (unsigned long long)a0.stride, dbg_fbo,
@@ -2628,7 +3002,8 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
                   dbg_scissor ? 1 : 0, dbg_sc[0], dbg_sc[1], dbg_sc[2], dbg_sc[3],
                   dbg_cull ? 1 : 0, dbg_stencil ? 1 : 0, dbg_sfunc, dbg_sref, dbg_sop,
                   dbg_rastdiscard ? 1 : 0,
-                  ThreadGfxFlow().array_buf, ThreadGfxFlow().elem_buf);
+                  ThreadGfxFlow().array_buf, ThreadGfxFlow().elem_buf,
+                  ThreadGfxFlow().tex[0], ThreadGfxFlow().active_unit);
               __android_log_print(ANDROID_LOG_INFO, "NestVmGfxDbgAtt",
                   "prog=%u en=%#x a0=%#llx/%d/%#x/%llu a1=%#llx/%d/%#x/%llu a2=%#llx/%d/%#x/%llu a3=%#llx/%d/%#x/%llu cm=%#x",
                   tr.prog, dbg_enabled_attribs,

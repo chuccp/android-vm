@@ -269,12 +269,13 @@ bool TlsBridgeAvailable() {
 }
 
 int64_t TlsQueueOpen(const std::string& host, int port, int connect_timeout_ms,
-                     const std::string& alpn_protocols) {
+                     const std::string& alpn_protocols, int raw_fd) {
   TlsRequest req;
   req.kind = kTlsOpOpen;
   req.host = host;
   req.port = port;
   req.timeout_ms = connect_timeout_ms;
+  req.raw_fd = raw_fd;
   req.data = alpn_protocols;
   return Enqueue(std::move(req));
 }
@@ -368,13 +369,14 @@ std::string TlsEncodeRequest(const TlsRequest& req) {
     for (int i = 0; i < 8; i++) out->push_back(static_cast<char>((u >> (8 * i)) & 0xFF));
   };
   std::string out;
-  out.reserve(1 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + req.host.size() + req.data.size());
+  out.reserve(1 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 4 + req.host.size() + req.data.size());
   out.push_back(static_cast<char>(req.kind));
   put_i64(&out, req.id);
   put_i64(&out, req.handle);
   put_u32(&out, static_cast<uint32_t>(req.port));
   put_u32(&out, static_cast<uint32_t>(req.timeout_ms));
   put_u32(&out, static_cast<uint32_t>(req.max_bytes));
+  put_u32(&out, static_cast<uint32_t>(req.raw_fd));
   put_u32(&out, static_cast<uint32_t>(req.host.size()));
   put_u32(&out, static_cast<uint32_t>(req.data.size()));
   out.append(req.host);
@@ -424,8 +426,9 @@ Value TlsNativeOpen(VMState& state, VObject* self, const Value* args, size_t n, 
   const int port = args[1].i;
   const int connect_timeout_ms = args[2].i;
   const std::string alpn = n >= 4 && args[3].ref != nullptr ? Mutf8Arg(args[3]) : std::string();
-  TLS_LOG("guest open %s:%d timeout=%d alpn=%s", host.c_str(), port, connect_timeout_ms,
-          alpn.c_str());
+  const int raw_fd = n >= 5 ? args[4].i : -1;
+  TLS_LOG("guest open %s:%d timeout=%d alpn=%s rawfd=%d", host.c_str(), port, connect_timeout_ms,
+          alpn.c_str(), raw_fd);
   if (!TlsBridgeAvailable()) {
     TLS_LOG("guest open %s:%d UNAVAILABLE (host bridge not started)", host.c_str(), port);
     state.ThrowNew("Ljava/io/IOException;",
@@ -433,7 +436,7 @@ Value TlsNativeOpen(VMState& state, VObject* self, const Value* args, size_t n, 
     *ok = false;
     return Value{};
   }
-  const int64_t id = TlsQueueOpen(host, port, connect_timeout_ms, alpn);
+  const int64_t id = TlsQueueOpen(host, port, connect_timeout_ms, alpn, raw_fd);
   TlsReply reply;
   if (!AwaitOk(state, id, WaitBudget(connect_timeout_ms, 60000), &reply, ok)) {
     TLS_LOG("guest open %s:%d reply timeout", host.c_str(), port);

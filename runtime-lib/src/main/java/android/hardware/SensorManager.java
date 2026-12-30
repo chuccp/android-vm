@@ -26,10 +26,14 @@ public class SensorManager {
     private static final Object sLock = new Object();
     private static final List<Record> sRecords = new ArrayList<>();
     private static final List<Sensor> sSensors = new ArrayList<>();
+    private static final Sensor[] sSensorByType = new Sensor[64];
     private static final float[] sValues = new float[16];
     private static final long[] sStamp = new long[2];
     private static boolean sSensorsLoaded;
     private static boolean sPumping;
+    private static boolean sRecordsDirty = true;
+    private static Record[] sSnapshot = new Record[0];
+    private static final SensorEvent[] sEventCache = new SensorEvent[64];
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
 
     private static final class Record {
@@ -81,12 +85,18 @@ public class SensorManager {
                     continue;
                 }
                 sSensors.add(s);
+                if (s.type >= 0 && s.type < sSensorByType.length) {
+                    sSensorByType[s.type] = s;
+                }
             }
         }
     }
 
     private static Sensor findSensor(int type) {
         synchronized (sLock) {
+            if (type >= 0 && type < sSensorByType.length) {
+                return sSensorByType[type];
+            }
             for (Sensor s : sSensors) {
                 if (s.type == type) return s;
             }
@@ -94,22 +104,46 @@ public class SensorManager {
         return null;
     }
 
+    private static Record[] snapshotLocked() {
+        if (sRecordsDirty) {
+            sSnapshot = sRecords.toArray(new Record[0]);
+            sRecordsDirty = false;
+        }
+        return sSnapshot;
+    }
+
     /** 宿主事件泵：一次排空队列，按注册类型派发（主 Looper 线程）。 */
     private static void dispatchPending() {
+        ensureSensors();
         while (true) {
             int type = VmHostSensors.pollEvent(sValues, sStamp);
             if (type < 0) break;
+            Record[] snapshot;
+            synchronized (sLock) {
+                snapshot = snapshotLocked();
+            }
+            boolean matched = false;
+            for (int i = 0; i < snapshot.length; i++) {
+                Record r = snapshot[i];
+                if (r.type == Sensor.TYPE_ALL || r.type == type) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
             int count = (int) sStamp[1];
             if (count < 0) count = 0;
             if (count > sValues.length) count = sValues.length;
-            float[] vals = new float[count > 0 ? count : 1];
-            System.arraycopy(sValues, 0, vals, 0, count);
+            int size = count > 0 ? count : 1;
             Sensor sensor = findSensor(type);
-            SensorEvent event = new SensorEvent(sensor, vals, 0, sStamp[0]);
-            Record[] snapshot;
-            synchronized (sLock) {
-                snapshot = sRecords.toArray(new Record[0]);
+            SensorEvent event = null;
+            if (type >= 0 && type < sEventCache.length) event = sEventCache[type];
+            if (event == null || event.values.length != size || event.sensor != sensor) {
+                event = new SensorEvent(sensor, new float[size], 0, 0);
+                if (type >= 0 && type < sEventCache.length) sEventCache[type] = event;
             }
+            System.arraycopy(sValues, 0, event.values, 0, count);
+            event.timestamp = sStamp[0];
             if (sEventLogCount < 3) {
                 sEventLogCount++;
                 try {
@@ -118,7 +152,8 @@ public class SensorManager {
                 } catch (Throwable ignored) {
                 }
             }
-            for (Record r : snapshot) {
+            for (int i = 0; i < snapshot.length; i++) {
+                Record r = snapshot[i];
                 if (r.type != Sensor.TYPE_ALL && r.type != type) continue;
                 try {
                     r.listener.onSensorChanged(event);
@@ -174,6 +209,7 @@ public class SensorManager {
         final int type = sensor == null ? Sensor.TYPE_ALL : sensor.type;
         synchronized (sLock) {
             sRecords.add(new Record(listener, type));
+            sRecordsDirty = true;
             if (!sPumping) {
                 sPumping = true;
                 sHandler.post(sPump);
@@ -191,7 +227,10 @@ public class SensorManager {
         if (listener == null) return;
         synchronized (sLock) {
             for (int i = sRecords.size() - 1; i >= 0; i--) {
-                if (sRecords.get(i).listener == listener) sRecords.remove(i);
+                if (sRecords.get(i).listener == listener) {
+                    sRecords.remove(i);
+                    sRecordsDirty = true;
+                }
             }
         }
     }
@@ -202,7 +241,10 @@ public class SensorManager {
         synchronized (sLock) {
             for (int i = sRecords.size() - 1; i >= 0; i--) {
                 Record r = sRecords.get(i);
-                if (r.listener == listener && r.type == type) sRecords.remove(i);
+                if (r.listener == listener && r.type == type) {
+                    sRecords.remove(i);
+                    sRecordsDirty = true;
+                }
             }
         }
     }
@@ -212,7 +254,10 @@ public class SensorManager {
         synchronized (sLock) {
             for (int i = sRecords.size() - 1; i >= 0; i--) {
                 Record r = sRecords.get(i);
-                if (r.listener == listener && r.type == sensorType) sRecords.remove(i);
+                if (r.listener == listener && r.type == sensorType) {
+                    sRecords.remove(i);
+                    sRecordsDirty = true;
+                }
             }
         }
     }

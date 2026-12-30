@@ -93,23 +93,12 @@ bool A64Cpu::TryArmInterpreterJitFallback(const std::string& error) {
   return true;
 }
 
-// 每线程 JIT 表按需分配：链缓存 64KB + 块缓存 24KB + 热度表 64KB。calloc 的
-// 大块走匿名映射，只有真正写入的槽位才常驻，空闲 guest 线程不付物理内存。
-bool A64Cpu::EnsureJitTables() {
-  // 热路径每次进入 JIT 都需要热度表；链缓存 / 块缓存只有真正命中或编译出
-  // 共享块后才需要。把 64KB 热度表和 32KB 执行表拆开，绝大多数只做解释器
-  // 冷代码或挂起后的空闲线程不再为 chain/native cache 付物理页。
-  if (jit_hotness_ == nullptr) {
-    jit_hotness_ = static_cast<JitHotnessEntry*>(
-        std::calloc(kJitHotnessSize, sizeof(JitHotnessEntry)));
-    if (jit_hotness_ == nullptr) return false;
-  }
-  return true;
-}
-
+// 每线程执行表按需分配：链缓存 64KB + 块缓存 32KB。calloc 的大块走匿名
+// 映射，只有真正写入的槽位才常驻，空闲 guest 线程不付物理内存。JIT 热度
+// 计数已改为进程级共享表（a64_cpu_jit_run.cc），不再为每线程付 64KB。
 bool A64Cpu::EnsureExecutionTables() {
   static_assert(kChainCacheSize == (size_t{1} << kChainCacheBits) &&
-                    kNativeBlockCacheSize == (size_t{1} << 8),
+                    kNativeBlockCacheSize == (size_t{1} << 9),
                 "generated chain hash/ubfx and NativeBlockCacheSlot assume "
                 "these table sizes");
   if (chain_cache_ == nullptr) {
@@ -137,8 +126,6 @@ A64Cpu::~A64Cpu() {
   native_block_cache_ = nullptr;
   std::free(decoded_block_cache_);
   decoded_block_cache_ = nullptr;
-  std::free(jit_hotness_);
-  jit_hotness_ = nullptr;
   A64CpuLiveCountStorage().fetch_sub(1, std::memory_order_relaxed);
 }
 

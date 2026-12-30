@@ -46,6 +46,32 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <jni.h>
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nestvm_host_NativeBridge_nativeSocketDiag(JNIEnv* env, jclass, jint fd) {
+  int soerr = -1; socklen_t sl = sizeof(soerr);
+  int rc = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+  int flags = ::fcntl(fd, F_GETFL, 0);
+  int fderr = errno;
+  int type = -1; sl = sizeof(type);
+  ::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &sl);
+  struct tcp_info ti{};
+  socklen_t tl = sizeof(ti);
+  int trc = ::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tl);
+  struct linger lg{};
+  socklen_t ll = sizeof(lg);
+  ::getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &ll);
+  char buf[512];
+  std::snprintf(buf, sizeof(buf),
+                "getsockopt_rc=%d soerr=%d flags=%x(ferr=%d) type=%d tcp_rc=%d state=%u "
+                "rto=%u rcv_ssthresh=%u snd_cwnd=%u linger=%d,%d",
+                rc, soerr, flags, fderr, type, trc, (unsigned)ti.tcpi_state,
+                (unsigned)ti.tcpi_rto, (unsigned)ti.tcpi_rcv_ssthresh,
+                (unsigned)ti.tcpi_snd_cwnd, (int)lg.l_onoff, (int)lg.l_linger);
+  return env->NewStringUTF(buf);
+}
+
 #endif
 
 #include "core/exception.h"
@@ -1724,12 +1750,12 @@ Value NetSocketClose0(VMState& state, VObject* self, const Value* args, size_t n
   if (fdobj == nullptr) return Value{};
   int fd = FDHostFd(fdobj);
   if (fd < 0) return Value{};
-  if (deferred) {
-    ::shutdown(fd, SHUT_RDWR);
-  } else {
-    ::close(fd);
-    FDSetHostFd(fdobj, -1);
-  }
+  // AOSP closeAndSignalBlockedThreads 语义：通知等待者后关闭 fd（dup 出去的
+  // 同一连接不受影响；shutdown 会连带杀掉 dup 的 TLS 连接，必须避免）。
+  __android_log_print(ANDROID_LOG_INFO, "NestVmSock", "close0 fd=%d deferred=%d", fd, deferred ? 1 : 0);
+  (void)deferred;
+  ::close(fd);
+  FDSetHostFd(fdobj, -1);
   (void)state;
   return Value{};
 }
@@ -1740,6 +1766,7 @@ Value NetSocketShutdown(VMState& state, VObject* self, const Value* args, size_t
   int fd = fdobj != nullptr ? FDHostFd(fdobj) : -1;
   if (fd >= 0) {
     int howto = n >= 1 ? args[0].i : 2;
+    __android_log_print(ANDROID_LOG_INFO, "NestVmSock", "shutdown fd=%d how=%d", fd, howto);
     ::shutdown(fd, howto == 0 ? SHUT_RD : howto == 1 ? SHUT_WR : SHUT_RDWR);
   }
   (void)state;

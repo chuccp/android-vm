@@ -1160,7 +1160,7 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     GuestFileState *file = guest_file(cpu.ReadX(3));
     const uint64_t buffer_capacity =
         name == "__fread_chk" ? cpu.ReadX(4) : UINT64_MAX;
-    if (file == nullptr || (size != 0 && count > (1u << 20) / size) ||
+    if (file == nullptr || (size != 0 && count > UINT64_MAX / size) ||
         size * count > buffer_capacity ||
         !address_space_.IsWritable(
             buffer, std::min<uint64_t>(size * count, buffer_capacity))) {
@@ -1168,7 +1168,10 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     }
     if (size == 0 || count == 0)
       return finish(set_result(0));
-    const size_t requested = std::min<uint64_t>(size * count, buffer_capacity);
+    const uint64_t requested64 =
+        std::min<uint64_t>(size * count, buffer_capacity);
+    if (requested64 > SIZE_MAX) return finish(set_result(0));
+    const size_t requested = static_cast<size_t>(requested64);
     size_t read = 0;
     if (file->funopen_file) {
       if (file->funopen_read == 0) {
@@ -1203,14 +1206,22 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       file->error = std::ferror(file->stream) != 0;
     } else {
       errno = 0;
-      const ssize_t result =
-          ::read(file->fd, reinterpret_cast<void *>(buffer), requested);
-      if (result < 0) {
-        file->error = true;
-      } else {
-        read = static_cast<size_t>(result);
-        file->eof = result == 0;
+      while (read < requested) {
+        const ssize_t result = ::read(
+            file->fd, reinterpret_cast<void *>(buffer + read),
+            requested - read);
+        if (result < 0) {
+          if (errno == EINTR) continue;
+          file->error = true;
+          break;
+        }
+        if (result == 0) {
+          file->eof = true;
+          break;
+        }
+        read += static_cast<size_t>(result);
       }
+      if (read > 0) file->eof = false;
     }
 #if defined(__ANDROID__)
     {

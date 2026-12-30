@@ -77,10 +77,14 @@ class GuestAddressSpace {
   bool Unmap(uintptr_t begin, size_t size, std::string* error);
   bool Protect(uintptr_t begin, size_t size, int protection,
                std::string* error);
-  // 把已经可读、非可写、非可执行的一页原子快照为私有 RX 页：整个过程持有地址空间
-  // 独占锁，避免其它 JIT/翻译线程在 mmap MAP_FIXED 替换页面的瞬间从旧页取指。
-  // 仅用于 native 模块纯可执行代码页的按需直执行提升。
-  bool SnapshotExecutablePage(uintptr_t begin, size_t size, std::string* error);
+  // 把已经可读、非可写、非可执行的连续页原子快照为私有 RX 页：整个过程持有
+  // 地址空间独占锁，避免其它 JIT/翻译线程在 mmap MAP_FIXED 替换页面的瞬间从
+  // 旧页取指。按连续范围批量处理（单次 memfd/mmap + 单次 ranges 更新），
+  // 避免大库整段代码逐页快照时 O(页数 × VMA 数) 的字符串拷贝开销。
+  bool SnapshotExecutableRange(uintptr_t begin, size_t size, std::string* error);
+  bool SnapshotExecutablePage(uintptr_t begin, size_t size, std::string* error) {
+    return SnapshotExecutableRange(begin, size, error);
+  }
   bool InvalidateCode(uintptr_t begin, uintptr_t end, std::string* error);
   // 会话挂起时使该地址空间全部 JIT 块代次失效（不改变任何 guest 内存内容）。
   void InvalidateAllCode();

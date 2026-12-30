@@ -9,8 +9,11 @@ import java.net.Socket;
 import java.net.URL;
 import java.security.Principal;
 import java.security.cert.Certificate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -52,6 +55,151 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     private String responseMessage = "";
     private final Map<String, List<String>> responseHeaders = new LinkedHashMap<>();
     private InputStream bodyStream;
+
+    // HTTP/1.1 持久连接（keep-alive）复用。宿主真机/OkHttp 默认按主机复用
+    // TLS/TCP 连接；VM 早先每个请求强制 Connection: close，导致每个 API/瓦片
+    // 都重新建 TCP+TLS（高德等应用表现为请求慢、并发连接堆积、地图资源加载
+    // 不完整）。这里使用通用空闲连接池：响应体完整读完后归还，下一次同
+    // scheme/host/port/SNI 请求优先复用，失败时自动回退到新建连接。
+    private boolean responseReusable;
+    private boolean releasedToPool;
+    private boolean socketReused;
+    private boolean retriedFresh;
+    private boolean requestClose;
+    private boolean skipPoolOnce;
+    private boolean httpsConnection;
+    private String poolKey;
+
+    private static final class IdleConnection {
+        final Socket socket;
+        final InputStream in;
+        final OutputStream out;
+        final long idleSinceNanos;
+        final boolean https;
+
+        IdleConnection(Socket socket, InputStream in, OutputStream out, boolean https) {
+            this.socket = socket;
+            this.in = in;
+            this.out = out;
+            this.https = https;
+            this.idleSinceNanos = System.nanoTime();
+        }
+    }
+
+    private static final class ConnectionPool {
+        static final int MAX_IDLE_PER_HOST = 5;
+        static final int MAX_IDLE_TOTAL = 24;
+        // 目标对齐常见客户端 keep-alive 窗口；宿主 TLS 桥空闲回收阈值更长
+        // （360 秒），这里取 180 秒，限制 24 条空闲连接控制内存。
+        static final long MAX_IDLE_NANOS = 180L * 1000L * 1000L * 1000L;
+
+        private static final Map<String, Deque<IdleConnection>> IDLE = new HashMap<>();
+        private static int total;
+
+        static synchronized IdleConnection acquire(String key) {
+            pruneLocked();
+            Deque<IdleConnection> q = IDLE.get(key);
+            if (q == null) return null;
+            while (!q.isEmpty()) {
+                IdleConnection c = q.pollLast();
+                total--;
+                if (isUsable(c)) {
+                    if (q.isEmpty()) IDLE.remove(key);
+                    return c;
+                }
+                closeQuietly(c.socket);
+            }
+            if (q.isEmpty()) IDLE.remove(key);
+            return null;
+        }
+
+        static synchronized void release(String key, Socket socket, InputStream in,
+                                         OutputStream out, boolean https) {
+            if (key == null || socket == null) {
+                closeQuietly(socket);
+                return;
+            }
+            pruneLocked();
+            if (socket.isClosed() || socket.isInputShutdown() || socket.isOutputShutdown()) {
+                closeQuietly(socket);
+                return;
+            }
+            Deque<IdleConnection> q = IDLE.get(key);
+            if (q == null) {
+                q = new ArrayDeque<>();
+                IDLE.put(key, q);
+            }
+            if (q.size() >= MAX_IDLE_PER_HOST) {
+                IdleConnection old = q.pollFirst();
+                if (old != null) {
+                    total--;
+                    closeQuietly(old.socket);
+                }
+            }
+            q.addLast(new IdleConnection(socket, in, out, https));
+            total++;
+            while (total > MAX_IDLE_TOTAL) {
+                String victimKey = null;
+                IdleConnection victim = null;
+                long oldest = Long.MAX_VALUE;
+                for (Map.Entry<String, Deque<IdleConnection>> e : IDLE.entrySet()) {
+                    IdleConnection head = e.getValue().peekFirst();
+                    if (head != null && head.idleSinceNanos < oldest) {
+                        oldest = head.idleSinceNanos;
+                        victimKey = e.getKey();
+                        victim = head;
+                    }
+                }
+                if (victim == null) break;
+                Deque<IdleConnection> vq = IDLE.get(victimKey);
+                if (vq != null) {
+                    vq.pollFirst();
+                    if (vq.isEmpty()) IDLE.remove(victimKey);
+                }
+                total--;
+                closeQuietly(victim.socket);
+            }
+        }
+
+        private static boolean isUsable(IdleConnection c) {
+            if (System.nanoTime() - c.idleSinceNanos > MAX_IDLE_NANOS) return false;
+            Socket s = c.socket;
+            if (!(s instanceof SSLSocket) && c.https) return false;
+            if (s.isClosed() || s.isInputShutdown() || s.isOutputShutdown()) return false;
+            try {
+                // 空闲连接上不应有未读字节；有数据说明对端已发送 FIN/错包或
+                // 上一响应未读干净，直接丢弃最安全。
+                if (c.in.available() > 0) return false;
+            } catch (IOException ignored) {
+                return false;
+            }
+            return true;
+        }
+
+        private static void pruneLocked() {
+            long now = System.nanoTime();
+            java.util.Iterator<Map.Entry<String, Deque<IdleConnection>>> it =
+                    IDLE.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Deque<IdleConnection>> e = it.next();
+                Deque<IdleConnection> q = e.getValue();
+                while (!q.isEmpty()) {
+                    IdleConnection head = q.peekFirst();
+                    if (head == null || now - head.idleSinceNanos > MAX_IDLE_NANOS
+                            || head.socket.isClosed()) {
+                        IdleConnection old = q.pollFirst();
+                        if (old != null) {
+                            total--;
+                            closeQuietly(old.socket);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if (q.isEmpty()) it.remove();
+            }
+        }
+    }
 
     public BridgedHttpURLConnection(URL url, String scheme) {
         super(url);
@@ -120,9 +268,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     @Override
     public void connect() throws IOException {
         if (connected) return;
-        if (url.getPath() != null && url.getPath().contains("/render/api/data")) {
-            android.util.Log.i("NestVmHttp", "data-req host=" + url.getHost() + " pathlen=" + url.getPath().length() + " querylen=" + (url.getQuery() != null ? url.getQuery().length() : 0) + " method=" + getRequestMethod() + " output=" + doOutput + " headers=" + requestHeaders);
-        }
         try {
             doConnect(url, 0);
         } catch (IOException e) {
@@ -133,26 +278,35 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     }
 
     private void doConnect(URL target, int redirects) throws IOException {
-        android.util.Log.i("NestVmHttp", "connect " + target.getHost() + target.getPath());
         String host = target.getHost();
         int port = target.getPort() != -1 ? target.getPort() : target.getDefaultPort();
         int connectTimeout = getConnectTimeout();
         int readTimeout = getReadTimeout();
         int connTimeout = connectTimeout > 0 ? connectTimeout : 15000;
         int readTimeoutMs = readTimeout > 0 ? readTimeout : 30000;
-        Socket s;
-        if ("https".equals(target.getProtocol())) {
+        boolean https = "https".equals(target.getProtocol());
+        String method = getRequestMethod();
+        String connHdr = firstHeaderValue("connection");
+        requestClose = connHdr != null
+                && connHdr.toLowerCase(Locale.ROOT).contains("close");
+
+        SSLSocketFactory factory = null;
+        boolean factoryPoolable = true;
+        String tlsHost = host;
+        if (https) {
             // AOSP HttpsURLConnection 语义：使用 connection 上设置的
             // SSLSocketFactory（如 SSLCertificateSocketFactory / TlsSniSocketFactory），
             // 先在带 connectTimeout 的明文 Socket 上连接，再由工厂包成 SSLSocket。
             // VM 自带桥接工厂直接走宿主 TLS 栈，避免多余明文连接。
-            SSLSocketFactory factory = getSSLSocketFactory();
+            factory = getSSLSocketFactory();
             if (factory == null) {
                 factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
             }
+            // 自定义 SSLSocketFactory（如 anet 的 TlsSniSocketFactory）只是包装
+            // SNI/握手；连接建立后仍是标准 SSLSocket，可按同一主机+工厂类别复用。
+            factoryPoolable = true;
             // HTTPDNS/IP 直连 URL + 显式 Host 头：TLS SNI/证书校验必须使用 Host 的
             // 主机名而不是 IP 字面量，否则网关后端按 SNI 路由/校验失败（render api 500）。
-            String tlsHost = host;
             String explicitHost = firstHeaderValue("host");
             if (explicitHost != null && isIpLiteral(host)) {
                 String h = explicitHost.trim();
@@ -160,9 +314,126 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                 if (colon > 0 && h.indexOf(':') == colon) h = h.substring(0, colon);
                 if (!h.isEmpty()) tlsHost = h;
             }
-            if (target.getPath() != null && target.getPath().contains("/render/api/data")) {
-                android.util.Log.i("NestVmHttp", "data-ssl factory=" + factory.getClass().getName() + " host=" + host + " tlsHost=" + tlsHost + " port=" + port);
+        }
+
+        String explicitHost = firstHeaderValue("host");
+        String virtualHost = host;
+        if (explicitHost != null && !explicitHost.trim().isEmpty()) {
+            String h = explicitHost.trim().toLowerCase(Locale.ROOT);
+            int colon = h.lastIndexOf(':');
+            if (colon > 0 && h.indexOf(':') == colon) h = h.substring(0, colon);
+            if (!h.isEmpty()) virtualHost = h;
+        } else {
+            virtualHost = host == null ? "" : host.toLowerCase(Locale.ROOT);
+        }
+        String tlsKey = https ? (tlsHost == null ? "" : tlsHost.toLowerCase(Locale.ROOT)) : "";
+        // HTTPDNS 时 URL 可能是 IP + 显式 Host: render.amap.com；与直连
+        // https://render.amap.com 的 SNI/虚拟主机相同，必须落进同一池键，
+        // 否则两类请求交替时仍会每个请求新建 TLS 连接。
+        String key = (https ? "https" : "http") + "|" + (https ? tlsKey : host) + "|"
+                + virtualHost + "|" + port + "|"
+                + (https && factory != null ? factory.getClass().getName() : "");
+        poolKey = key;
+        requestOut = null;
+        chunkedRequest = false;
+        deferredRequest = false;
+        pendingHead = null;
+        requestFinished = false;
+        releasedToPool = false;
+        responseReusable = false;
+        socketReused = false;
+        responseParsed = false;
+        responseCode = -1;
+        responseMessage = "";
+        responseHeaders.clear();
+        headerKeyOrder.clear();
+        headerValueOrder.clear();
+        bodyStream = null;
+
+        boolean allowKeepAlive = !requestClose && factoryPoolable && !skipPoolOnce;
+        skipPoolOnce = false;
+        httpsConnection = https;
+        if (allowKeepAlive) {
+            IdleConnection idle = ConnectionPool.acquire(key);
+            if (idle != null) {
+                socket = idle.socket;
+                socketIn = idle.in;
+                socketOut = idle.out;
+                socketReused = true;
+                try {
+                    socket.setSoTimeout(readTimeoutMs);
+                } catch (IOException ignored) {
+                }
             }
+        }
+
+        if (socket != null) {
+            android.util.Log.i("NestVmHttp", "reuse " + target.getHost() + target.getPath()
+                    + " tls=" + (socket instanceof SSLSocket));
+        } else {
+            android.util.Log.i("NestVmHttp", "connect " + target.getHost() + target.getPath());
+            Socket fresh = openFreshSocket(host, port, https, factory, tlsHost,
+                    connTimeout, readTimeoutMs);
+            socket = fresh;
+            socketIn = fresh.getInputStream();
+            socketOut = fresh.getOutputStream();
+        }
+
+        boolean hasContentLength = firstHeaderValue("content-length") != null;
+        boolean hasTransferEncoding = firstHeaderValue("transfer-encoding") != null;
+        pendingHead = buildRequestHead(method, target, host);
+        if (doOutput && !hasContentLength && !hasTransferEncoding) {
+            // AOSP/OkHttp HttpURLConnection 语义：未显式指定 Content-Length/chunked
+            // 时先缓冲请求体，getResponseCode() 前统一补 Content-Length 再发送。
+            deferredRequest = true;
+            requestOut = new DebugBAOS();
+            return;
+        }
+        if (hasTransferEncoding) {
+            String te = firstHeaderValue("transfer-encoding");
+            chunkedRequest = te != null && te.toLowerCase(Locale.ROOT).contains("chunked");
+        }
+        try {
+            writeRequestHead();
+        } catch (IOException e) {
+            // 复用池里的连接可能已被对端静默关闭；只对可安全重试的无请求体
+            // 幂等请求回退为新建连接，POST/有 body 不做隐式重放。
+            if (socketReused && !doOutput && isIdempotentMethod(method)) {
+                android.util.Log.i("NestVmHttp", "reuse-stale retry-fresh " + host + target.getPath());
+                closeActiveSocket();
+                Socket fresh = openFreshSocket(host, port, https, factory, tlsHost,
+                        connTimeout, readTimeoutMs);
+                socket = fresh;
+                socketIn = fresh.getInputStream();
+                socketOut = fresh.getOutputStream();
+                socketReused = false;
+                writeRequestHead();
+            } else {
+                closeActiveSocket();
+                throw e;
+            }
+        }
+        if (doOutput) {
+            requestOut = chunkedRequest ? new ChunkedOutputStream(socketOut)
+                    : new RequestOutputStream(socketOut);
+        } else {
+            requestOut = socketOut;
+        }
+        // 响应不在 connect 阶段读取：POST 需要调用方先通过 getOutputStream()
+        // 写请求体，再调用 getResponseCode()/getInputStream() 触发响应解析。
+        // 旧实现 connect 即 parseResponseHead()，POST 时服务端在等 body、客户端
+        // 在等响应头，直至 readTimeout（anet amdc 策略请求 20s 超时的根因）。
+    }
+
+    private static boolean isIdempotentMethod(String method) {
+        return "GET".equals(method) || "HEAD".equals(method) || "OPTIONS".equals(method);
+    }
+
+    private Socket openFreshSocket(String host, int port, boolean https,
+                                   SSLSocketFactory factory, String tlsHost,
+                                   int connTimeout, int readTimeoutMs) throws IOException {
+        Socket s;
+        if (https) {
             if (factory instanceof javax.net.ssl.BridgedSSLSocketFactory) {
                 s = factory.createSocket(tlsHost, port);
             } else {
@@ -178,56 +449,29 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             }
         } else {
             s = new Socket();
-            s.connect(new InetSocketAddress(host, port), connTimeout);
-        }
-        s.setSoTimeout(readTimeoutMs);
-        if (s instanceof SSLSocket) {
             try {
-                ((SSLSocket) s).startHandshake();
+                s.connect(new InetSocketAddress(host, port), connTimeout);
             } catch (IOException e) {
                 closeQuietly(s);
                 throw e;
             }
         }
-        socket = s;
-        socketIn = s.getInputStream();
-        socketOut = s.getOutputStream();
-        requestOut = null;
-        chunkedRequest = false;
-        deferredRequest = false;
-        pendingHead = null;
-        requestFinished = false;
+        try {
+            s.setSoTimeout(readTimeoutMs);
+            if (s instanceof SSLSocket) ((SSLSocket) s).startHandshake();
+        } catch (IOException e) {
+            closeQuietly(s);
+            throw e;
+        }
+        return s;
+    }
 
-        String method = getRequestMethod();
-        boolean hasContentLength = firstHeaderValue("content-length") != null;
-        boolean hasTransferEncoding = firstHeaderValue("transfer-encoding") != null;
-        pendingHead = buildRequestHead(method, target, host);
-        if (doOutput && !hasContentLength && !hasTransferEncoding) {
-            // AOSP/OkHttp HttpURLConnection 语义：未显式指定 Content-Length/chunked
-            // 时先缓冲请求体，getResponseCode() 前统一补 Content-Length 再发送。
-            deferredRequest = true;
-            requestOut = new DebugBAOS();
-            return;
-        }
-        if (hasTransferEncoding) {
-            String te = firstHeaderValue("transfer-encoding");
-            chunkedRequest = te != null && te.toLowerCase(Locale.ROOT).contains("chunked");
-        }
+    private void writeRequestHead() throws IOException {
         StringBuilder head = new StringBuilder(pendingHead);
         if (chunkedRequest) head.append("Transfer-Encoding: chunked\r\n");
         head.append("\r\n");
         socketOut.write(head.toString().getBytes("ISO-8859-1"));
         socketOut.flush();
-        if (doOutput) {
-            requestOut = chunkedRequest ? new ChunkedOutputStream(socketOut)
-                    : new RequestOutputStream(socketOut);
-        } else {
-            requestOut = socketOut;
-        }
-        // 响应不在 connect 阶段读取：POST 需要调用方先通过 getOutputStream()
-        // 写请求体，再调用 getResponseCode()/getInputStream() 触发响应解析。
-        // 旧实现 connect 即 parseResponseHead()，POST 时服务端在等 body、客户端
-        // 在等响应头，直至 readTimeout（anet amdc 策略请求 20s 超时的根因）。
     }
 
     private String buildRequestHead(String method, URL target, String host) {
@@ -236,14 +480,13 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         StringBuilder head = new StringBuilder();
         head.append(method).append(' ').append(file).append(" HTTP/1.1\r\n");
         String explicitHost = firstHeaderValue("host");
-        if (target.getPath() != null && target.getPath().contains("/render/api/data")) {
-            android.util.Log.i("NestVmHttp", "data-host explicitHost=" + explicitHost + " targetHost=" + host + " port=" + target.getPort());
-        }
         head.append("Host: ").append(explicitHost != null ? explicitHost
                 : (target.getPort() != -1 ? host + ":" + target.getPort() : host)).append("\r\n");
-        head.append("Connection: close\r\n");
+        head.append(requestClose ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
         if (firstHeaderValue("accept-encoding") == null) {
-            head.append("Accept-Encoding: identity\r\n");
+            // AOSP HttpURLConnection(OkHttp BridgeInterceptor) 默认透明 gzip；
+            // createBodyStream 已负责解压并剥离 Content-Encoding/Length。
+            head.append("Accept-Encoding: gzip\r\n");
         }
         if (firstHeaderValue("user-agent") == null) {
             head.append("User-Agent: nestvm/1.0\r\n");
@@ -269,9 +512,6 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         if (!hasCookie) {
             try {
                 java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
-                if (host.toString().contains("106.11") || (target.getHost() != null && target.getHost().contains("render"))) {
-                    android.util.Log.i("NestVmHttp", "cookie-get host=" + target.getHost() + " handler=" + (handler == null ? "null" : handler.getClass().getName()));
-                }
                 if (handler != null) {
                     Map<String, List<String>> cookies =
                             handler.get(target.toURI(), Collections.emptyMap());
@@ -345,54 +585,67 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     private void parseResponseOnce() throws IOException {
         connect();
         if (responseParsed) return;
-        finishRequest();
+        boolean canRetryStale = socketReused && !doOutput
+                && isIdempotentMethod(getRequestMethod());
         try {
+            finishRequest();
             parseResponseHead();
         } catch (IOException e) {
-            android.util.Log.w("NestVmHttp", "parse head failed " + url.getHost() + url.getPath() + ": " + e);
-            throw e;
+            if (canRetryStale && !retriedFresh) {
+                // 复用的空闲连接可能刚被服务端关闭：写成功但读响应头立即 EOF。
+                // 对无请求体的幂等请求自动换新连接重试一次（OkHttp 同款行为）。
+                retriedFresh = true;
+                skipPoolOnce = true;
+                android.util.Log.i("NestVmHttp", "reuse-read-retry " + url.getHost()
+                        + url.getPath() + ": " + e);
+                closeActiveSocket();
+                resetResponseState();
+                doConnect(url, 0);
+                connected = true;
+                finishRequest();
+                parseResponseHead();
+            } else {
+                closeActiveSocket();
+                android.util.Log.w("NestVmHttp", "parse head failed " + url.getHost() + url.getPath() + ": " + e);
+                throw e;
+            }
         }
         if (url.getPath() != null && (url.getPath().contains("render") || url.getPath().contains("mps"))) {
             android.util.Log.i("NestVmHttp", "resp " + url.getPath() + " code=" + responseCode
                     + " len=" + header("Content-Length") + " te=" + header("Transfer-Encoding")
-                    + " ce=" + header("Content-Encoding") + " body=" + (bodyStream != null ? bodyStream.available() : -1));
-            if (url.getPath().contains("/render/api/data")) {
-                if (bodyStream != null) {
-                    java.io.ByteArrayInputStream bis = (java.io.ByteArrayInputStream) bodyStream;
-                    byte[] all = new byte[bis.available()];
-                    bis.mark(all.length + 1);
-                    bis.read(all, 0, all.length);
-                    bis.reset();
-                    android.util.Log.i("NestVmHttp", "data-resp-headers=" + responseHeaders);
-                    android.util.Log.i("NestVmHttp", "data-resp-body=" + new String(all, "UTF-8"));
-                }
-            }
+                    + " ce=" + header("Content-Encoding") + " body=" + (bodyStream != null ? bodyStream.available() : -1)
+                    + " keepalive=" + responseReusable);
         }
         int redirects = 0;
         while (followRedirects && isRedirect(responseCode) && redirects < 5) {
             String location = header("location");
             if (location == null || location.isEmpty()) break;
             URL next = new URL(url, location);
-            closeQuietly(socket);
-            socket = null;
-            socketIn = null;
-            socketOut = null;
-            requestOut = null;
-            deferredRequest = false;
-            pendingHead = null;
-            requestFinished = false;
-            responseCode = -1;
-            responseMessage = "";
-            responseHeaders.clear();
-            headerKeyOrder.clear();
-            headerValueOrder.clear();
-            bodyStream = null;
-            responseParsed = false;
+            closeActiveSocket();
+            resetResponseState();
             doConnect(next, redirects + 1);
+            connected = true;
             finishRequest();
             parseResponseHead();
             redirects++;
         }
+    }
+
+    private void resetResponseState() {
+        requestOut = null;
+        deferredRequest = false;
+        pendingHead = null;
+        requestFinished = false;
+        responseCode = -1;
+        responseMessage = "";
+        responseHeaders.clear();
+        headerKeyOrder.clear();
+        headerValueOrder.clear();
+        bodyStream = null;
+        responseParsed = false;
+        responseReusable = false;
+        releasedToPool = false;
+        socketReused = false;
     }
 
     private static boolean isIpLiteral(String host) {
@@ -410,26 +663,41 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     }
 
     private void parseResponseHead() throws IOException {
+        responseHeaders.clear();
+        headerKeyOrder.clear();
+        headerValueOrder.clear();
+        responseParsed = false;
+        responseReusable = false;
+        bodyStream = null;
         String statusLine = readLine(socketIn);
-        if (statusLine == null) throw new EOFException("unexpected end of stream");
+        if (statusLine == null) {
+            closeActiveSocket();
+            throw new EOFException("unexpected end of stream");
+        }
         // "HTTP/1.1 200 OK"
         int sp1 = statusLine.indexOf(' ');
         if (sp1 < 0 || !statusLine.startsWith("HTTP/")) {
+            closeActiveSocket();
             throw new IOException("invalid HTTP response: " + statusLine);
         }
+        boolean http11 = statusLine.startsWith("HTTP/1.1");
         int sp2 = statusLine.indexOf(' ', sp1 + 1);
         String codeText = sp2 < 0 ? statusLine.substring(sp1 + 1)
                 : statusLine.substring(sp1 + 1, sp2);
         try {
             responseCode = Integer.parseInt(codeText.trim());
         } catch (NumberFormatException e) {
+            closeActiveSocket();
             throw new IOException("invalid status code: " + statusLine);
         }
         responseMessage = sp2 < 0 ? "" : statusLine.substring(sp2 + 1);
         // 响应头
         while (true) {
             String line = readLine(socketIn);
-            if (line == null) throw new EOFException("unexpected end of headers");
+            if (line == null) {
+                closeActiveSocket();
+                throw new EOFException("unexpected end of headers");
+            }
             if (line.isEmpty()) break;
             int colon = line.indexOf(':');
             if (colon <= 0) continue;
@@ -445,12 +713,20 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             headerKeyOrder.add(key);
             headerValueOrder.add(value);
         }
+        String respConnection = header("Connection");
+        String rcLower = respConnection == null ? "" : respConnection.toLowerCase(Locale.ROOT);
+        boolean respClose = rcLower.contains("close");
+        boolean respKeepAlive = rcLower.contains("keep-alive");
+        String teLower = header("Transfer-Encoding") == null ? ""
+                : header("Transfer-Encoding").toLowerCase(Locale.ROOT);
+        boolean framingKnown = "HEAD".equals(getRequestMethod()) || responseCode == 204
+                || responseCode == 304 || teLower.contains("chunked")
+                || header("Content-Length") != null;
+        responseReusable = !requestClose && !respClose
+                && (http11 || respKeepAlive) && framingKnown;
         responseParsed = true;
         try {
             java.net.CookieHandler handler = java.net.CookieHandler.getDefault();
-            if (url.getPath() != null && (url.getPath().contains("render") || url.getPath().contains("mps"))) {
-                android.util.Log.i("NestVmHttp", "resp-hdrs " + url.getPath() + " headers=" + responseHeaders);
-            }
             if (handler != null) handler.put(url.toURI(), responseHeaders);
         } catch (Exception ignored) {
         }
@@ -482,6 +758,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
 
     private InputStream createBodyStream() throws IOException {
         if ("HEAD".equals(getRequestMethod()) || responseCode == 204 || responseCode == 304) {
+            maybeReleaseToPool();
             return new java.io.ByteArrayInputStream(new byte[0]);
         }
         // 响应体立即完整读入内存：FileDownloader/zcloud 的落盘/MD5 校验依赖
@@ -493,9 +770,15 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             ChunkedInputStream chunked = new ChunkedInputStream(socketIn);
             byte[] buf = new byte[8192];
             int n;
-            while ((n = chunked.read(buf, 0, buf.length)) >= 0) {
-                if (n > 0) buffer.write(buf, 0, n);
+            try {
+                while ((n = chunked.read(buf, 0, buf.length)) >= 0) {
+                    if (n > 0) buffer.write(buf, 0, n);
+                }
+            } catch (IOException e) {
+                closeActiveSocket();
+                throw e;
             }
+            if (responseReusable) maybeReleaseToPool(); else closeActiveSocket();
             return new java.io.ByteArrayInputStream(buffer.toByteArray());
         }
         long want = -1;
@@ -508,20 +791,68 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         }
         byte[] buf = new byte[8192];
         long got = 0;
-        while (true) {
-            int ask = buf.length;
+        try {
             if (want >= 0) {
-                long left = want - got;
-                if (left <= 0) break;
-                if (left < ask) ask = (int) left;
+                while (got < want) {
+                    int ask = (int) Math.min(buf.length, want - got);
+                    int n = socketIn.read(buf, 0, ask);
+                    if (n < 0) break;
+                    if (n == 0) continue;
+                    buffer.write(buf, 0, n);
+                    got += n;
+                }
+            } else {
+                // 无 Content-Length 且非 chunked：只能读到 EOF，连接不可复用。
+                while (true) {
+                    int n = socketIn.read(buf, 0, buf.length);
+                    if (n < 0) break;
+                    if (n == 0) continue;
+                    buffer.write(buf, 0, n);
+                    got += n;
+                }
             }
-            int n = socketIn.read(buf, 0, ask);
-            if (n < 0) break;
-            if (n == 0) continue;
-            buffer.write(buf, 0, n);
-            got += n;
+        } catch (IOException e) {
+            closeActiveSocket();
+            throw e;
+        }
+        if (want >= 0 && got == want && responseReusable) {
+            maybeReleaseToPool();
+        } else {
+            // 长度不足（对端提前断）/close-delimited 响应：连接已不可复用。
+            closeActiveSocket();
         }
         return new java.io.ByteArrayInputStream(buffer.toByteArray());
+    }
+
+    private void maybeReleaseToPool() {
+        if (!responseReusable || releasedToPool) return;
+        Socket s = socket;
+        if (s == null) return;
+        if (s.isClosed() || s.isInputShutdown() || s.isOutputShutdown()) {
+            closeActiveSocket();
+            return;
+        }
+        ConnectionPool.release(poolKey, s, socketIn, socketOut, httpsConnection);
+        socket = null;
+        socketIn = null;
+        socketOut = null;
+        requestOut = null;
+        releasedToPool = true;
+    }
+
+    private void closeActiveSocket() {
+        if (releasedToPool) {
+            // 连接已经交给空闲池，这里不能再关闭池中的 socket。
+            socket = null;
+            socketIn = null;
+            socketOut = null;
+            releasedToPool = false;
+            return;
+        }
+        closeQuietly(socket);
+        socket = null;
+        socketIn = null;
+        socketOut = null;
     }
 
     private String header(String name) {
@@ -636,10 +967,19 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
     }
 
     private void disconnectSocket() {
-        closeQuietly(socket);
-        socket = null;
-        socketIn = null;
-        socketOut = null;
+        if (releasedToPool) {
+            // 响应已完整读完并交回空闲池：disconnect 不再杀掉可复用的 keep-alive
+            // 连接（与 OkHttp HttpURLConnection 语义一致），仅清理本连接对象。
+            socket = null;
+            socketIn = null;
+            socketOut = null;
+            releasedToPool = false;
+        } else {
+            closeQuietly(socket);
+            socket = null;
+            socketIn = null;
+            socketOut = null;
+        }
         requestOut = null;
         requestFinished = false;
     }

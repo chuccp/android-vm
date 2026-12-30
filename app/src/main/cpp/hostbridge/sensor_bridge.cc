@@ -65,6 +65,15 @@ void PushHostSensorEvent(int32_t type, const float* values, int32_t count, int64
   }
   SensorBridgeState& s = State();
   std::lock_guard<std::mutex> lock(s.mu);
+  // Android 传感器是“最新值”语义：guest 泵尚未消费期间，同一类型的旧样本
+  // 直接被新样本覆盖，避免高采样率传感器把队列塞满后造成 guest 侧回调
+  // 洪泛（每个回调还会带来大量临时对象，抬高 GC 频率）。
+  for (auto it = s.events.rbegin(); it != s.events.rend(); ++it) {
+    if (it->type == ev.type) {
+      *it = ev;
+      return;
+    }
+  }
   if (s.events.size() >= kMaxQueuedEvents) s.events.pop_front();
   s.events.push_back(ev);
 }

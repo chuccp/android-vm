@@ -53,12 +53,13 @@ public class BridgedSSLSocketFactory extends SSLSocketFactory {
     public Socket createSocket(Socket s, String host, int port, boolean autoClose)
             throws IOException {
         BridgedSSLSocket socket = new BridgedSSLSocket();
-        // 原始 guest 明文连接不承载 TLS 字节流（宿主对目标 host:port 新建
-        // TLS），但必须保持打开：OkHttp RealConnection.isHealthy() 读取
-        // rawSocket.isClosed 判定健康度。autoClose 语义延后到 SSLSocket.close()。
+        // 原始 guest 明文连接已经连到目标地址：把它的 host fd 交给宿主 dup
+        // 后在同一个 TCP 连接上做 TLS（少一次 TCP 建连/握手，连接数对齐直装）。
+        // 同时继续保留 raw socket 打开供 OkHttp RealConnection.isHealthy() 检查；
+        // 宿主 dup 的 fd 与原 fd 共享同一内核 socket，关闭时各自释放。
         // 延迟到 startHandshake/IO 再 OPEN，让 configureTlsExtensions 写入的
         // ALPN 协议列表参与真实握手。
-        socket.prepareDeferredConnect(host, port, 0, s, autoClose);
+        socket.prepareDeferredConnect(host, port, 0, s, autoClose, hostFdOf(s));
         return socket;
     }
 
@@ -88,6 +89,64 @@ public class BridgedSSLSocketFactory extends SSLSocketFactory {
     @Override
     public String[] getSupportedCipherSuites() {
         return BridgedSSLSocket.defaultCipherSuites();
+    }
+
+    private static volatile java.lang.reflect.Field sSocketImplField;
+    private static volatile java.lang.reflect.Field sImplFdField;
+    private static volatile java.lang.reflect.Field sFdIntField;
+    private static volatile boolean sFdReflectProbed;
+
+    private static java.lang.reflect.Field findField(Class<?> type, String name) {
+        for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 取 guest 已连接 Socket 的宿主 fd（VM 的 PlainSocketImpl.fd 存的就是宿主
+     * fd，与宿主 TlsBridge 同进程共享 fd 表）。任何失败返回 -1，调用方回落
+     * 到宿主新开 TCP 的原路径，不影响语义。
+     */
+    private static int hostFdOf(Socket s) {
+        if (s == null) return -1;
+        try {
+            if (s.isClosed() || !s.isConnected()) return -1;
+            if (!sFdReflectProbed) {
+                synchronized (BridgedSSLSocketFactory.class) {
+                    if (!sFdReflectProbed) {
+                        sSocketImplField = findField(Socket.class, "impl");
+                        sFdReflectProbed = true;
+                    }
+                }
+            }
+            if (sSocketImplField == null) return -1;
+            Object impl = sSocketImplField.get(s);
+            if (impl == null) return -1;
+            if (sImplFdField == null) {
+                java.lang.reflect.Field f = findField(impl.getClass(), "fd");
+                if (f == null) return -1;
+                sImplFdField = f;
+            }
+            Object fdObj = sImplFdField.get(impl);
+            if (fdObj == null) return -1;
+            if (sFdIntField == null) {
+                java.lang.reflect.Field f = findField(fdObj.getClass(), "fd");
+                if (f == null) return -1;
+                sFdIntField = f;
+            }
+            int fd = sFdIntField.getInt(fdObj);
+            return fd > 0 ? fd : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
     }
 
     private static String addressName(InetAddress address) {

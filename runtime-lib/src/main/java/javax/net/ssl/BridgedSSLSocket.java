@@ -84,6 +84,9 @@ final class BridgedSSLSocket extends OpenSSLSocketImpl {
     // startHandshake/IO 时再连接宿主 TLS 栈。
     private boolean deferredConnect;
     private int deferredTimeoutMs = 15000;
+    // createSocket(Socket,...) 传入的 guest 明文 socket host fd：宿主 dup 后
+    // 直接在同一 TCP 连接上做 TLS，避免每个 HTTPS 连接白开一条明文连接。
+    private int rawFd = -1;
     // ALPN（JSSE 9+ / OkHttp Jdk9Platform 语义）：guest 在握手前通过
     // SSLParameters.setApplicationProtocols 传入，宿主 TLS 栈协商并回传结果。
     private String[] applicationProtocols = new String[0];
@@ -113,7 +116,10 @@ final class BridgedSSLSocket extends OpenSSLSocketImpl {
                 alpn.append(p);
             }
         }
-        String metadata = VmTls.open(target, port, connectTimeoutMs, alpn.toString());
+        String metadata = rawFd > 0
+                ? VmTls.openWithFd(target, port, connectTimeoutMs, alpn.toString(), rawFd)
+                : VmTls.open(target, port, connectTimeoutMs, alpn.toString());
+        rawFd = -1;
         parseMetadata(metadata, target, port);
         this.connected = true;
     }
@@ -133,10 +139,16 @@ final class BridgedSSLSocket extends OpenSSLSocketImpl {
      */
     void prepareDeferredConnect(String host, int port, int timeoutMs, Socket raw,
             boolean autoClose) {
+        prepareDeferredConnect(host, port, timeoutMs, raw, autoClose, -1);
+    }
+
+    void prepareDeferredConnect(String host, int port, int timeoutMs, Socket raw,
+            boolean autoClose, int rawFd) {
         this.deferredConnect = true;
         this.deferredTimeoutMs = timeoutMs > 0 ? timeoutMs : 15000;
         this.host = (host == null || host.isEmpty()) ? "localhost" : host;
         this.port = port;
+        this.rawFd = rawFd > 0 ? rawFd : -1;
         attachWrappedSocket(raw, autoClose);
     }
 
@@ -347,6 +359,29 @@ final class BridgedSSLSocket extends OpenSSLSocketImpl {
         return outputStream;
     }
 
+    private static boolean isPeerClosedMessage(Throwable t) {
+        String m = t.getMessage();
+        if (m == null) return false;
+        String lower = m.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("closed") || lower.contains("tls handle");
+    }
+
+    /** 宿主连接已被关闭/回收：同步 guest 侧状态，让连接池健康检查能淘汰它。 */
+    private synchronized void markClosedFromPeer() {
+        if (closed) return;
+        closed = true;
+        if (session != null) session.invalidate();
+        Socket raw = wrappedSocket;
+        wrappedSocket = null;
+        if (raw != null && closeWrappedSocket) {
+            try {
+                raw.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        handle = 0;
+    }
+
     @Override
     public synchronized void close() throws IOException {
         if (closed) return;
@@ -436,7 +471,12 @@ final class BridgedSSLSocket extends OpenSSLSocketImpl {
             if (inputShutdown) return null;
             long current = handle;
             if (current == 0) return null;
-            return VmTls.read(current, soTimeoutMs, len);
+            try {
+                return VmTls.read(current, soTimeoutMs, len);
+            } catch (IOException e) {
+                if (isPeerClosedMessage(e)) markClosedFromPeer();
+                throw e;
+            }
         }
 
         @Override
@@ -523,7 +563,12 @@ final class BridgedSSLSocket extends OpenSSLSocketImpl {
                 }
             } catch (Throwable ignored) {
             }
-            VmTls.write(current, out, outOff, outLen);
+            try {
+                VmTls.write(current, out, outOff, outLen);
+            } catch (IOException e) {
+                if (isPeerClosedMessage(e)) markClosedFromPeer();
+                throw e;
+            }
         }
 
         @Override

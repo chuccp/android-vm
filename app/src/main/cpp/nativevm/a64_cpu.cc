@@ -26,6 +26,7 @@
 
 static_assert(offsetof(nestvm::nativevm::A64ThreadContext, direct_call_lr) == 872);
 static_assert(offsetof(nestvm::nativevm::A64ThreadContext, direct_call_sp) == 880);
+static_assert(offsetof(nestvm::nativevm::A64ThreadContext, direct_control_changed) == 888);
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -45,9 +46,9 @@ uint8_t* NativeDirectBloomTable() { return g_native_direct_bloom; }
 
 void NoteNativeDirectEntry(uint64_t pc) {
   const uint64_t m1 = pc ^ (pc >> 13);
-  const uint32_t i1 = static_cast<uint32_t>((m1 >> 2) & 0x3FFFu);
+  const uint32_t i1 = static_cast<uint32_t>((m1 >> 2) & 0x1FFFFu);
   const uint64_t m2 = (pc >> 7) ^ (pc >> 25);
-  const uint32_t i2 = static_cast<uint32_t>(m2 & 0x3FFFu);
+  const uint32_t i2 = static_cast<uint32_t>(m2 & 0x1FFFFu);
   __atomic_store_n(&g_native_direct_bloom[i1], static_cast<uint8_t>(1),
                    __ATOMIC_RELEASE);
   __atomic_store_n(&g_native_direct_bloom[i2], static_cast<uint8_t>(1),
@@ -58,8 +59,11 @@ void NoteNativeDirectEntry(uint64_t pc) {
 #if defined(__aarch64__)
 extern "C" void NestVmDirectGuestCall(nestvm::nativevm::A64ThreadContext* ctx, uint64_t target);
 extern "C" void NestVmDirectCompatBridge();
+extern "C" void NestVmDirectGuestCallBridge();
 extern "C" int NestVmDirectCompatDispatch(
     nestvm::nativevm::A64ThreadContext* ctx, uint64_t token);
+extern "C" int NestVmDirectGuestCallDispatch(
+    nestvm::nativevm::A64ThreadContext* ctx, uint64_t target);
 #if defined(__APPLE__)
 #define NESTVM_DIRECT_GUEST_CALL_SYMBOL "_NestVmDirectGuestCall"
 #define NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL "_NestVmDirectCompatBridge"
@@ -71,6 +75,11 @@ extern "C" int NestVmDirectCompatDispatch(
 #define NESTVM_DIRECT_CALL_RETURN_SYMBOL "_NestVmDirectGuestCallReturn"
 #else
 #define NESTVM_DIRECT_CALL_RETURN_SYMBOL "NestVmDirectGuestCallReturn"
+#endif
+#if defined(__APPLE__)
+#define NESTVM_DIRECT_GUEST_CALL_BRIDGE_SYMBOL "_NestVmDirectGuestCallBridge"
+#else
+#define NESTVM_DIRECT_GUEST_CALL_BRIDGE_SYMBOL "NestVmDirectGuestCallBridge"
 #endif
 __asm__(
     ".text\n"
@@ -254,6 +263,13 @@ __asm__(
     "  ldr x12, [x9, #-48]\n"
     "  str x30, [x10, #872]\n"
     "  str x14, [x10, #880]\n"
+    "  str xzr, [x10, #888]\n"
+    "  stp x19, x20, [x10, #152]\n"
+    "  stp x21, x22, [x10, #168]\n"
+    "  stp x23, x24, [x10, #184]\n"
+    "  stp x25, x26, [x10, #200]\n"
+    "  stp x27, x28, [x10, #216]\n"
+    "  stp x29, x30, [x10, #232]\n"
     "  stp x0, x1, [x10, #0]\n"
     "  stp x2, x3, [x10, #16]\n"
     "  stp x4, x5, [x10, #32]\n"
@@ -265,6 +281,12 @@ __asm__(
     "  stp q2, q3, [x15, #32]\n"
     "  stp q4, q5, [x15, #64]\n"
     "  stp q6, q7, [x15, #96]\n"
+    // q8-q15（低 64 位）在 AAPCS64 中是 callee-saved；宿主 C++ 分发或
+    // setjmp/longjmp 处理器保存/恢复上下文时需要看到 guest 当前真实值。
+    "  stp q8, q9, [x15, #128]\n"
+    "  stp q10, q11, [x15, #160]\n"
+    "  stp q12, q13, [x15, #192]\n"
+    "  stp q14, q15, [x15, #224]\n"
     "  ldr x13, [x10, #248]\n"
     "  mov sp, x12\n"
     "  sub sp, sp, #192\n"
@@ -293,6 +315,8 @@ __asm__(
     "  cmp w0, #1\n"
     "  b.eq 2f\n"
     "  ldr x10, [sp, #104]\n"
+    "  ldr x15, [x10, #888]\n"
+    "  cbnz x15, 4f\n"
     "  ldr x9, [sp, #96]\n"
     "  msr tpidr_el0, x9\n"
     "  ldp x15, x0, [sp, #144]\n"
@@ -320,6 +344,39 @@ __asm__(
     "  ldr x9, [sp, #128]\n"
     "  mov sp, x9\n"
     "  ret\n"
+    // 4: 外部兼容实现修改了 guest 控制流（longjmp 等）：按 context 中恢复的
+    // 完整 callee-saved/x0-x7/q0-q15/SP/PC 直接跳转，而非 ret 回旧调用点。
+    "4:\n"
+    "  ldr x9, [sp, #96]\n"
+    "  msr tpidr_el0, x9\n"
+    "  ldp x15, x0, [sp, #144]\n"
+    "  msr fpcr, x15\n"
+    "  msr fpsr, x0\n"
+    "  add x15, x10, #304\n"
+    "  ldp q0, q1, [x15, #0]\n"
+    "  ldp q2, q3, [x15, #32]\n"
+    "  ldp q4, q5, [x15, #64]\n"
+    "  ldp q6, q7, [x15, #96]\n"
+    "  ldp q8, q9, [x15, #128]\n"
+    "  ldp q10, q11, [x15, #160]\n"
+    "  ldp q12, q13, [x15, #192]\n"
+    "  ldp q14, q15, [x15, #224]\n"
+    "  ldp x0, x1, [x10, #0]\n"
+    "  ldp x2, x3, [x10, #16]\n"
+    "  ldp x4, x5, [x10, #32]\n"
+    "  ldp x6, x7, [x10, #48]\n"
+    "  ldr x8, [x10, #64]\n"
+    "  ldp x19, x20, [x10, #152]\n"
+    "  ldp x21, x22, [x10, #168]\n"
+    "  ldp x23, x24, [x10, #184]\n"
+    "  ldp x25, x26, [x10, #200]\n"
+    "  ldp x27, x28, [x10, #216]\n"
+    "  ldp x29, x30, [x10, #232]\n"
+    "  ldr x15, [x10, #248]\n"
+    "  mov sp, x15\n"
+    "  ldr x16, [x10, #256]\n"
+    "  ldr x18, [x10, #144]\n"
+    "  br x16\n"
     "2:\n"
     // abort()/exit()/pthread_exit() 在直执行 compat 路径上不能返回 guest：
     // 恢复 guest TPIDR 后直接跳到外层直执行 trampoline 的返回点，由 C++
@@ -329,6 +386,100 @@ __asm__(
     "  msr tpidr_el0, x9\n"
     "  b " NESTVM_DIRECT_CALL_RETURN_SYMBOL "\n"
 );
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".global " NESTVM_DIRECT_GUEST_CALL_BRIDGE_SYMBOL "\n"
+    NESTVM_DIRECT_GUEST_CALL_BRIDGE_SYMBOL ":\n"
+    "  mov x14, sp\n"
+    "  mrs x9, tpidr_el0\n"
+    "  ldr x10, [x9, #-40]\n"
+    "  ldr x11, [x9, #-32]\n"
+    "  ldr x12, [x9, #-48]\n"
+    "  str x30, [x10, #872]\n"
+    "  str x14, [x10, #880]\n"
+    "  stp x0, x1, [x10, #0]\n"
+    "  stp x2, x3, [x10, #16]\n"
+    "  stp x4, x5, [x10, #32]\n"
+    "  stp x6, x7, [x10, #48]\n"
+    "  str x8, [x10, #64]\n"
+    "  str x18, [x10, #144]\n"
+    "  stp x19, x20, [x10, #152]\n"
+    "  stp x21, x22, [x10, #168]\n"
+    "  stp x23, x24, [x10, #184]\n"
+    "  stp x25, x26, [x10, #200]\n"
+    "  stp x27, x28, [x10, #216]\n"
+    "  stp x29, x30, [x10, #232]\n"
+    "  add x15, x10, #304\n"
+    "  stp q0, q1, [x15, #0]\n"
+    "  stp q2, q3, [x15, #32]\n"
+    "  stp q4, q5, [x15, #64]\n"
+    "  stp q6, q7, [x15, #96]\n"
+    "  stp q8, q9, [x15, #128]\n"
+    "  stp q10, q11, [x15, #160]\n"
+    "  stp q12, q13, [x15, #192]\n"
+    "  stp q14, q15, [x15, #224]\n"
+    "  ldr x13, [x10, #248]\n"
+    "  mov sp, x12\n"
+    "  sub sp, sp, #192\n"
+    "  stp x19, x20, [sp, #0]\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n"
+    "  stp x27, x28, [sp, #64]\n"
+    "  stp x29, x30, [sp, #80]\n"
+    "  str x9, [sp, #96]\n"
+    "  str x10, [sp, #104]\n"
+    "  str x11, [sp, #112]\n"
+    "  str x13, [sp, #120]\n"
+    "  str x14, [sp, #128]\n"
+    "  str x16, [sp, #136]\n"
+    "  mrs x15, fpcr\n"
+    "  mrs x0, fpsr\n"
+    "  stp x15, x0, [sp, #144]\n"
+    "  str x14, [x10, #248]\n"
+    "  msr tpidr_el0, x11\n"
+    "  msr fpcr, xzr\n"
+    "  msr fpsr, xzr\n"
+    "  mov x0, x10\n"
+    "  mov x1, x16\n"
+    "  bl NestVmDirectGuestCallDispatch\n"
+    "  cmp w0, #1\n"
+    "  b.eq 3f\n"
+    "  ldr x10, [sp, #104]\n"
+    "  ldr x9, [sp, #96]\n"
+    "  msr tpidr_el0, x9\n"
+    "  ldp x15, x0, [sp, #144]\n"
+    "  msr fpcr, x15\n"
+    "  msr fpsr, x0\n"
+    "  ldr x15, [sp, #120]\n"
+    "  str x15, [x10, #248]\n"
+    "  ldp x0, x1, [x10, #0]\n"
+    "  ldp x2, x3, [x10, #16]\n"
+    "  ldp x4, x5, [x10, #32]\n"
+    "  ldp x6, x7, [x10, #48]\n"
+    "  ldr x8, [x10, #64]\n"
+    "  ldr x18, [x10, #144]\n"
+    "  add x15, x10, #304\n"
+    "  ldp q0, q1, [x15, #0]\n"
+    "  ldp q2, q3, [x15, #32]\n"
+    "  ldp q4, q5, [x15, #64]\n"
+    "  ldp q6, q7, [x15, #96]\n"
+    "  ldp x29, x30, [sp, #80]\n"
+    "  ldp x27, x28, [sp, #64]\n"
+    "  ldp x25, x26, [sp, #48]\n"
+    "  ldp x23, x24, [sp, #32]\n"
+    "  ldp x21, x22, [sp, #16]\n"
+    "  ldp x19, x20, [sp, #0]\n"
+    "  ldr x9, [sp, #128]\n"
+    "  mov sp, x9\n"
+    "  ret\n"
+    "3:\n"
+    "  ldr x9, [sp, #96]\n"
+    "  msr tpidr_el0, x9\n"
+    "  b " NESTVM_DIRECT_CALL_RETURN_SYMBOL "\n"
+);
+#undef NESTVM_DIRECT_GUEST_CALL_BRIDGE_SYMBOL
 #undef NESTVM_DIRECT_COMPAT_BRIDGE_SYMBOL
 #undef NESTVM_DIRECT_CALL_RETURN_SYMBOL
 #else
@@ -362,6 +513,31 @@ extern "C" int NestVmDirectCompatDispatch(A64ThreadContext* ctx,
                       static_cast<unsigned long long>(token), error.c_str());
 #endif
   return -1;
+}
+extern "C" int NestVmDirectGuestCallDispatch(A64ThreadContext* ctx,
+                                             uint64_t target) {
+  if (ctx == nullptr || ctx->direct_cpu == nullptr) return -1;
+  auto* cpu = static_cast<A64Cpu*>(ctx->direct_cpu);
+  if (cpu->PollDirectCancellation()) return 1;
+  uint64_t out_x[2] = {0, 0};
+  uint8_t out_v0[16] = {};
+  A64CallResult result;
+  const bool ok = cpu->CallNestedFromContext(
+      target, ctx->direct_call_sp, out_x, out_v0, &result);
+  if (cpu->IsTerminationRequested()) return 1;
+  if (!ok) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmDirect",
+                        "direct guest call failed target=0x%llx err=%s",
+                        static_cast<unsigned long long>(target),
+                        result.error.c_str());
+#endif
+    return -1;
+  }
+  ctx->x[0] = out_x[0];
+  ctx->x[1] = out_x[1];
+  std::memcpy(ctx->vector[0], out_v0, 16);
+  return 0;
 }
 #endif
 extern "C" void NestVmBlockRingDump();
@@ -2293,20 +2469,56 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       return result;
     }
 #if defined(__aarch64__)
+    // guest 外部/JNI stub 尾跳宿主 compat bridge（ldr x16, token;
+    // ldr x17, bridge; br x17）：JIT 执行到宿主函数地址时在这里分派外部
+    // token，并把 LR（x30）作为返回 PC。直执行侧由 NestVmDirectCompatBridge
+    // 汇编跳板完成同一语义。
+    if (context_.pc == reinterpret_cast<uint64_t>(&NestVmDirectCompatBridge)) {
+      if (PollCancellation()) continue;
+      std::string bridge_error;
+      if (!HandleExternal(context_.x[16], &bridge_error)) {
+        result.last_pc = context_.pc;
+        result.error = bridge_error.empty()
+                           ? "nativevm: direct compat bridge dispatch failed"
+                           : bridge_error;
+        return result;
+      }
+      result.steps = step + 1;
+      result.last_pc = context_.pc;
+      continue;
+    }
     // 混合直执行：guest 代码（JIT 块尾或解释器）跳转到已登记的原生热点
     // 函数入口时，在 C++ 分派点用 AArch64 跳板带入 guest 寄存器/栈/TLS 直接
     // 执行；返回后用 guest LR 继续走原 JIT/解释路径。未登记普通 PC 时这里
     // 只有一次 atomic 判空 + 一次二分查找。
     if (const std::vector<uint64_t>* direct_entries =
             direct_guest_entries_.load(std::memory_order_acquire)) {
-      if (!direct_entries->empty() &&
+      // 先用与 JIT 链式出口相同的 128KB 布隆表过滤绝大多数非直执行 PC，
+      // 避免每个 JIT 块分派都做一次 5000+ 项二分查找；布隆假阳性只会
+      // 多走一次二分查找，不影响正确性。
+      const uint64_t direct_pc = context_.pc;
+      const uint64_t db1 = direct_pc ^ (direct_pc >> 13);
+      const uint32_t di1 = static_cast<uint32_t>((db1 >> 2) & 0x1FFFFu);
+      const uint64_t db2 = (direct_pc >> 7) ^ (direct_pc >> 25);
+      const uint32_t di2 = static_cast<uint32_t>(db2 & 0x1FFFFu);
+      const bool maybe_direct =
+          __atomic_load_n(&g_native_direct_bloom[di1], __ATOMIC_RELAXED) != 0 &&
+          __atomic_load_n(&g_native_direct_bloom[di2], __ATOMIC_RELAXED) != 0;
+      if (!direct_entries->empty() && maybe_direct &&
           std::binary_search(direct_entries->begin(), direct_entries->end(),
-                             context_.pc)) {
+                             direct_pc)) {
         // 直执行入口不经过 Step/JIT 块边界的取消检查；频繁在
         // JIT 块尾与直执行热点函数之间往返的线程在 VM 收卷或
         // pthread_cancel 时必须在这里响应取消，否则会持续空转并
         // 阻断新 App 的启动。
         if (PollCancellation()) continue;
+        // 进入直执行 guest 前把参数里指向 JIT-only/加固模块的函数指针改写为
+        // guest-call stub（例如 JNI 传入的 jlong 回调地址），避免 native
+        // blr/br 跳到未 RX 页触发 SEGV_ACCERR。
+        for (int arg = 0; arg < 8; ++arg) {
+          context_.x[arg] =
+              NestVmRewriteDirectGuestCodePointer(context_.x[arg]);
+        }
         const uint64_t target = context_.pc;
         const uint64_t return_pc = context_.x[30];
         NestVmDirectGuestCall(&context_, target);
@@ -2472,6 +2684,47 @@ A64CallResult A64Cpu::CallNested(uint64_t guest_pc, const uint64_t* arguments,
   requested_termination_ = saved_termination;
   requested_return_value_ = saved_return_value;
   return result;
+}
+
+bool A64Cpu::CallNestedFromContext(uint64_t target, uint64_t stack_pointer,
+                                   uint64_t out_x[2], uint8_t out_v0[16],
+                                   A64CallResult* result) {
+  const A64ThreadContext saved_context = context_;
+  const bool saved_termination_requested = termination_requested_;
+  const A64CallTermination saved_termination = requested_termination_;
+  const uint64_t saved_return_value = requested_return_value_;
+  termination_requested_ = false;
+  requested_termination_ = A64CallTermination::kReturned;
+  context_.sp = stack_pointer;
+  uint64_t gp[8] = {};
+  for (int i = 0; i < 8; ++i) gp[i] = saved_context.x[i];
+  // 不传 fp 参数给 CallTyped（它只写 v0..v7 低 64 位）；当前 context_.vector
+  // 已保存完整 128-bit guest 参数，保持不动即可让嵌套 callee 读到完整值。
+  A64CallResult local =
+      CallTyped(target, gp, 8, nullptr, 0, nullptr, 0, 1ull << 40);
+  const bool nested_termination = termination_requested_;
+  const A64CallTermination nested_termination_kind = requested_termination_;
+  const uint64_t nested_return_value = requested_return_value_;
+  if (out_x != nullptr) {
+    out_x[0] = context_.x[0];
+    out_x[1] = context_.x[1];
+  }
+  if (out_v0 != nullptr) {
+    std::memcpy(out_v0, context_.vector[0], 16);
+  }
+  context_ = saved_context;
+  if (nested_termination) {
+    termination_requested_ = true;
+    requested_termination_ = nested_termination_kind;
+    requested_return_value_ = nested_return_value;
+    if (result != nullptr) *result = local;
+    return false;
+  }
+  termination_requested_ = saved_termination_requested;
+  requested_termination_ = saved_termination;
+  requested_return_value_ = saved_return_value;
+  if (result != nullptr) *result = local;
+  return local.ok && local.termination == A64CallTermination::kReturned;
 }
 
 } // namespace nestvm::nativevm

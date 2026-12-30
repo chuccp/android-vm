@@ -771,11 +771,17 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
   if (lazy_bytes >= (4u << 20)) {
     __android_log_print(
         ANDROID_LOG_INFO, "NestVmModuleLazy",
-        "guest=%s lazy_mb=%.1f image_mb=%.1f segs=%zu", guest_path.c_str(),
+        "guest=%s lazy_mb=%.1f image_mb=%.1f segs=%zu base=0x%llx", guest_path.c_str(),
         static_cast<double>(lazy_bytes) / 1048576.0,
         static_cast<double>(image->mapped_size_) / 1048576.0,
-        lazy_ranges.size());
+        lazy_ranges.size(), static_cast<unsigned long long>(image->base()));
   }
+#endif
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "NestVmModuleMap",
+                      "guest=%s base=0x%llx image_mb=%.2f", guest_path.c_str(),
+                      static_cast<unsigned long long>(image->base()),
+                      static_cast<double>(image->mapped_size_) / 1048576.0);
 #endif
 
 #if defined(__ANDROID__)
@@ -1623,6 +1629,20 @@ bool ElfImage::ApplyExecutablePages(uintptr_t begin, uintptr_t end,
       static_cast<uintptr_t>(AlignDown(begin, page_size));
   const uintptr_t page_end =
       static_cast<uintptr_t>(AlignUp(end, page_size));
+  // 连续的未快照纯可执行页合并成一段一次快照；大库 .text 段通常整段合并，
+  // 只需一次 memfd/mmap 和一次 VMA 表更新，避免逐页 O(页数 × VMA 数) 拷贝。
+  uintptr_t run_begin = 0;
+  uintptr_t run_end = 0;
+  auto flush_run = [&]() -> bool {
+    if (run_begin == run_end) return true;
+    if (!address_space.SnapshotExecutableRange(
+            run_begin, static_cast<size_t>(run_end - run_begin), error)) {
+      return false;
+    }
+    run_begin = 0;
+    run_end = 0;
+    return true;
+  };
   for (uintptr_t page = page_begin; page < page_end; page += page_size) {
     bool in_exec = false;
     bool in_write = false;
@@ -1642,14 +1662,19 @@ bool ElfImage::ApplyExecutablePages(uintptr_t begin, uintptr_t end,
       }
       return false;
     }
-    if (address_space.IsExecutable(page)) continue;
-    if (!address_space.SnapshotExecutablePage(page,
-                                              static_cast<size_t>(page_size),
-                                              error)) {
-      return false;
+    if (address_space.IsExecutable(page)) {
+      if (!flush_run()) return false;
+      continue;
+    }
+    if (run_end == page) {
+      run_end = page + page_size;
+    } else {
+      if (!flush_run()) return false;
+      run_begin = page;
+      run_end = page + page_size;
     }
   }
-  return true;
+  return flush_run();
 }
 
 bool ElfImage::ApplyFinalProtections(GuestAddressSpace& address_space,

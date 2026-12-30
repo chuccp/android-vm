@@ -149,6 +149,21 @@ asm(
 namespace nestvm::nativevm {
 using namespace a64_internal;
 
+namespace {
+bool JitChainDiagEnabled() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.chaindiag", value) > 0 &&
+           value[0] == '1';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
 // A64Cpu 的 JIT 代码块编译与代码内存（RX/RW 双映射、回收、淘汰）管理。
 
 void A64Cpu::PrivatizeJitCodeAfterForkChild() {
@@ -634,7 +649,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   // 含 FP/向量状态的块也走同一内联链式出口，因此同样需要初始化这两个槽。
   emit(EncodeMovzX(2, 0, 0));
   emit(EncodeStrX(2, 18, 208));  // 帧槽 208：链内当前块 meta 指针（0=用 context 默认）
-  emit(EncodeMovzX(2, 256, 0));
+  emit(EncodeMovzX(2, 2048, 0));
   emit(EncodeStrX(2, 18, 224));
   // 链式缓存基址由 C++ 分派时通过 x1 传入并写入帧槽 232：共享块可能在
   // 任意线程上执行，不能固化编译线程的 chain_cache_，也不能依赖会被
@@ -1153,16 +1168,24 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   }
 
   if (guest_x18_alias < 0 && !JitChainDisabled()) {
-    // 诊断：链式出口每次尝试前把源块 meta 指针、目标 guest PC 与序号写入
-    // context；仅用 scratch x29/x30（guest x29/x30 已在槽 112/120 溢出）。
-    emit(EncodeLdrX(29, 18, 104));  // context
-    emit(EncodeLdrX(30, 29, kThreadDiagChainSeqOffset));
-    emit(0x91000400u | (30u << 5) | 30u);  // add x30, x30, #1
-    emit(EncodeStrX(30, 29, kThreadDiagChainSeqOffset));
-    emit(EncodeLdrX(30, 18, 200));  // target guest pc
-    emit(EncodeStrX(30, 29, kThreadDiagChainDstOffset));
-    emit(EncodeLdrX(30, 18, 208));  // current (source) block meta or 0
-    emit(EncodeStrX(30, 29, kThreadDiagChainSrcMetaOffset));
+    const uint32_t last_guest_instruction =
+        guest_instructions.empty() ? 0u : guest_instructions.back();
+    const bool terminator_is_indirect_br =
+        has_terminator &&
+        (last_guest_instruction & 0xFFFFFC1Fu) == 0xD61F0000u;
+    if (JitChainDiagEnabled()) {
+      // 诊断（默认关闭）：链式出口每次尝试前把源块 meta 指针、目标 guest PC
+      // 与序号写入 context；仅用 scratch x29/x30（guest x29/x30 已在槽
+      // 112/120 溢出）。默认关闭时省掉每次链式跳转 8 条访存指令。
+      emit(EncodeLdrX(29, 18, 104));  // context
+      emit(EncodeLdrX(30, 29, kThreadDiagChainSeqOffset));
+      emit(0x91000400u | (30u << 5) | 30u);  // add x30, x30, #1
+      emit(EncodeStrX(30, 29, kThreadDiagChainSeqOffset));
+      emit(EncodeLdrX(30, 18, 200));  // target guest pc
+      emit(EncodeStrX(30, 29, kThreadDiagChainDstOffset));
+      emit(EncodeLdrX(30, 18, 208));  // current (source) block meta or 0
+      emit(EncodeStrX(30, 29, kThreadDiagChainSrcMetaOffset));
+    }
     // 公共链式出口：按目标 guest PC 查直接映射块缓存，命中则把目标块 meta
     // 指针写入帧槽 208（故障恢复用）后直接进入目标块指令体，省掉一轮 C++
     // 分派和整组寄存器 prologue/epilogue；预算耗尽/未命中落入 epilogue。
@@ -1210,28 +1233,32 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeCbz(30, 0, true, true));
     // 直执行入口布隆检查：目标 PC 已是原生直执行入口（热点函数/改写导入）时
     // 不复用旧 JIT 块链，直接回到 C++ 顶层分派走直执行。
+    // 对于 `br xN`（switch 跳转表/字节码 VM 调度）块，目标几乎总是同类块，
+    // 跳过布隆检查可给每次链式跳转省下约 12 条指令；即使偶尔命中直执行
+    // 入口，继续走 JIT 块也只是性能略差、语义不变。
     std::vector<size_t> bloom_exit_branches;
+    if (!terminator_is_indirect_br) {
     emit(EncodeLdrX(29, 18, 104));  // context
     emit(EncodeLdrX(29, 29, kThreadDirectBloomOffset));
     const size_t bloom_null_branch_index = code.size();
     emit(EncodeCbz(29, 0, true, false));  // cbz x29, skip bloom check
-    // hash1: idx1 = ((pc ^ (pc >> 13)) >> 2) & 0x3FFF
+    // hash1: idx1 = ((pc ^ (pc >> 13)) >> 2) & 0x1FFFF
     emit(EncodeLdrX(30, 18, 200));  // target guest pc
     emit(0xCA000000u | (1u << 22) | (30u << 16) | (13u << 10) |
          (30u << 5) | 30u);  // eor x30, x30, x30, lsr #13
-    emit(0xD3400000u | (2u << 16) | (15u << 10) | (30u << 5) |
-         30u);  // ubfx x30, x30, #2, #14
+    emit(0xD3400000u | (2u << 16) | (18u << 10) | (30u << 5) |
+         30u);  // ubfx x30, x30, #2, #17
     emit(0x38606800u | (30u << 16) | (29u << 5) | 30u);  // ldrb w30,[x29,x30]
     bloom_exit_branches.push_back(code.size());
     emit(EncodeCbz(30, 0, false, true));  // cbnz w30, epilogue
-    // hash2: idx2 = ((pc >> 7) ^ (pc >> 25)) & 0x3FFF
+    // hash2: idx2 = ((pc >> 7) ^ (pc >> 25)) & 0x1FFFF
     emit(EncodeLdrX(30, 18, 200));
     emit(0xD3400000u | (7u << 16) | (63u << 10) | (30u << 5) |
          30u);  // lsr x30, x30, #7
     emit(0xCA000000u | (1u << 22) | (30u << 16) | (18u << 10) |
          (30u << 5) | 30u);  // eor x30, x30, x30, lsr #18
-    emit(0xD3400000u | (0u << 16) | (13u << 10) | (30u << 5) |
-         30u);  // ubfx x30, x30, #0, #14
+    emit(0xD3400000u | (0u << 16) | (16u << 10) | (30u << 5) |
+         30u);  // ubfx x30, x30, #0, #17
     emit(0x38606800u | (30u << 16) | (29u << 5) | 30u);  // ldrb w30,[x29,x30]
     bloom_exit_branches.push_back(code.size());
     emit(EncodeCbz(30, 0, false, true));  // cbnz w30, epilogue
@@ -1240,17 +1267,14 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
         29,
         static_cast<int32_t>((bloom_skip_index - bloom_null_branch_index) * 4),
         true, false);
+    }
+    // 链式入口只做一次间接跳转；不再把 slot/entry 来回暂存到帧槽 240
+    // （382 个 guest 线程曾常驻块环诊断缓冲，给每次链式跳转增加 12 条访存
+    // 指令）。这里直接从 slot 取 meta/entry：x30=entry，x29=meta。
     emit(EncodeLdrX(29, 18, 208));  // slot
-    emit(EncodeStrX(29, 18, 240));  // 暂存 slot 指针（240 空闲）
-    emit(EncodeLdrX(29, 29, 8));    // meta
-    emit(EncodeStrX(29, 18, 208));  // 当前块 meta（覆盖 slot 指针）
-    // 链式入口只做一次间接跳转；不再维护每线程 32KB 块环诊断缓冲
-    // （382 个 guest 线程曾常驻 ~12.5MB，并给每次链式跳转增加 12 条
-    // 访存指令）。崩溃诊断改由 C++ 层块迹覆盖。
-    emit(EncodeLdrX(29, 18, 240));  // chain slot
-    emit(EncodeLdrX(29, 29, 16));   // entry
-    emit(EncodeStrX(29, 18, 240));  // 暂存 entry（240 改写为 entry）
-    emit(EncodeLdrX(30, 18, 240));  // entry
+    emit(EncodeLdrX(30, 29, 8));    // meta
+    emit(EncodeStrX(30, 18, 208));  // 当前块 meta（覆盖 slot 指针）
+    emit(EncodeLdrX(30, 29, 16));   // entry
     emit(0xD61F03C0u);  // br x30
     const size_t epilogue_index = code.size();
     code[budget_cbz_index] = EncodeCbz(

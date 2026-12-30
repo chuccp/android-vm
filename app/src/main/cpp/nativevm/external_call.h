@@ -170,6 +170,7 @@ struct NativeRuntime::ExternalCallContext {
   uint32_t &process_virtual_pid_;
   uint32_t &process_virtual_parent_pid_;
   uint32_t &process_virtual_uid_;
+  uint64_t guest_auxv_random_ = 0;
   uint32_t &process_virtual_group_id_;
   uint32_t &process_virtual_session_id_;
   NativeRuntime::GuestChildPidAllocator &child_pid_allocator_;
