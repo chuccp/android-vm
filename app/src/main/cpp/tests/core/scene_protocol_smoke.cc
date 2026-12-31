@@ -7,11 +7,9 @@
 #include "bridge/scene_protocol.h"
 #include "bridge/draw_image_registry.h"
 
-namespace nestvm::bridge {
-uint32_t RegisterDrawImageRaw(const uint32_t*, int32_t, int32_t) { return 0; }
-DrawImagePayload LookupDrawImagePayload(uint32_t) { return {}; }
-}  // namespace nestvm::bridge
-
+// draw-image 注册表的真实实现来自 bridge/ui_bridge_protocol.cc（scene_protocol.cc
+// 依赖其中的 ViewSnapshot 析构与 PruneExpiredDrawImages/BindDrawImageTokenOwner），
+// 这里不再重复定义桩函数，否则与真实实现符号冲突。
 namespace {
 
 void Check(bool condition, const char* message) {

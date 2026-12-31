@@ -187,6 +187,9 @@ struct AssetEntry {
   size_t offset = 0;
   uint64_t guest_buffer = 0;
   size_t guest_buffer_size = 0;
+  std::string name;                    // 诊断：资产名
+  uint64_t total_read = 0;             // 诊断：累计读出字节
+  uint64_t read_calls = 0;             // 诊断：读调用次数
 };
 
 std::mutex& AssetTableMutex() {
@@ -847,6 +850,7 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         }
         entry.guest_buffer = 0;
         entry.guest_buffer_size = 0;
+        entry.name = asset_name;
         AssetTable()[handle] = std::move(entry);
       }
       return finish(set_result(handle));
@@ -912,15 +916,30 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
   if (name == "AAsset_close") {
     const uint64_t handle = cpu.ReadX(0);
     uint64_t guest_buffer = 0;
+    std::string closed_name;
+    size_t closed_size = 0;
+    uint64_t closed_read = 0;
+    uint64_t closed_calls = 0;
     {
       std::lock_guard<std::mutex> lock(AssetTableMutex());
       auto it = AssetTable().find(handle);
       if (it != AssetTable().end()) {
         guest_buffer = it->second.guest_buffer;
+        closed_name = it->second.name;
+        closed_size = it->second.size;
+        closed_read = it->second.total_read;
+        closed_calls = it->second.read_calls;
         AssetTable().erase(it);
       }
     }
     if (guest_buffer != 0) ReleaseGuestAllocation(guest_buffer);
+    if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
+        closed_name.find("bundles.oajx") != std::string::npos) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAsset",
+                          "close asset='%s' read=%llu calls=%llu size=%zu",
+                          closed_name.c_str(), (unsigned long long)closed_read,
+                          (unsigned long long)closed_calls, closed_size);
+    }
     return finish(set_result(0));
   }
   if (name == "AAsset_getLength" || name == "AAsset_getLength64") {
@@ -969,11 +988,38 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     const size_t remaining =
         entry.offset >= entry.size ? 0 : entry.size - entry.offset;
     const size_t to_read = static_cast<size_t>(std::min<uint64_t>(count, remaining));
+    const bool trace_asset =
+        nestvm::runtime::VerboseDiagnosticsEnabled() &&
+        entry.name.find("bundles.oajx") != std::string::npos;
+    if (trace_asset && entry.read_calls < 8) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAsset",
+                          "read asset='%s' off=%zu count=%llu to_read=%zu", 
+                          entry.name.c_str(), entry.offset,
+                          (unsigned long long)count, to_read);
+    }
     if (to_read != 0 &&
         !address_space_.Write(buffer, entry.data + entry.offset, to_read)) {
+      if (trace_asset) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmAsset",
+                            "read FAIL asset='%s' off=%zu to_read=%zu buf=%llu", 
+                            entry.name.c_str(), entry.offset, to_read,
+                            (unsigned long long)buffer);
+      }
       return finish(set_result(static_cast<uint64_t>(-1)));
     }
+    if (trace_asset) {
+      const size_t before_off = entry.offset;
+      const size_t after_off = entry.offset + to_read;
+      if ((before_off >> 23) != (after_off >> 23) || after_off >= entry.size) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmAsset",
+                            "read progress asset='%s' off=%zu size=%zu calls=%llu", 
+                            entry.name.c_str(), after_off, entry.size,
+                            (unsigned long long)(entry.read_calls + 1));
+      }
+    }
     entry.offset += to_read;
+    entry.total_read += to_read;
+    entry.read_calls++;
     return finish(set_result(to_read));
   }
   if (name == "AAsset_seek" || name == "AAsset_seek64") {

@@ -39,8 +39,10 @@ final class HostViewSupport {
     static void applyBackground(View view, SceneNode node,
                                 SceneAdapterEnvironment environment) {
         if (view == null) return;
+        // 不用 node.generation：节点的代数每帧可能变化，但资源/颜色未变时
+        // 不应重新装载 Drawable（否则大图背景会反复解码/分配）。
         String key = node.processId + ":" + node.windowId + ":"
-                + node.backgroundResourceId + ":" + node.generation + ":"
+                + node.backgroundResourceId + ":"
                 + node.guestBackgroundResource + ":" + node.backgroundColor + ":"
                 + node.backgroundTint;
         String previous = BACKGROUND_KEYS.get(view);

@@ -1,7 +1,10 @@
 // External ABI dispatch: DispatchMemoryAndStdio.
 #include "runtime_lib/diag_log.h"
 #include "nativevm/external_call.h"
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace nestvm::nativevm {
@@ -19,6 +22,33 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     return address_space_.WritableBytesFrom(static_cast<uintptr_t>(address)) >=
                count ||
            address_space_.IsWritable(address, count);
+  };
+  auto cancel_requested = [&]() {
+    if (GuestExecutionCancellationRequested()) return true;
+    GuestThread* thread =
+        current_thread != nullptr
+            ? current_thread
+            : (threads_ != nullptr ? threads_->Current() : nullptr);
+    return thread != nullptr && thread->should_cancel_at_point();
+  };
+  // 非普通文件（管道/套接字/FIFO）的阻塞读必须可被会话取消唤醒；
+  // 普通文件 poll 始终就绪，直接跳过等待保持热路径开销。
+  auto wait_fd_ready = [&](int fd, short events) -> int {
+    struct stat st{};
+    if (fd < 0 || (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode))) return 1;
+    for (;;) {
+      if (cancel_requested()) return -1;
+      pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = events;
+      const int pr = ::poll(&pfd, 1, 20);
+      if (pr > 0) return 1;
+      if (pr < 0 && errno != EINTR) return -2;
+    }
+  };
+  auto wait_stream_ready = [&](FILE* stream) -> int {
+    if (stream == nullptr) return 1;
+    return wait_fd_ready(::fileno(stream), POLLIN);
   };
   auto finish = [&](bool value) {
     *handled = true;
@@ -646,6 +676,11 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     const int stream_fd = static_cast<int>(duplicate.value);
     errno = 0;
     FILE *stream = ::fdopen(stream_fd, mode.c_str());
+    if (stream != nullptr) {
+      // 关闭宿主 stdio 预读缓冲，保证轮询 fd 就绪后再取字符不会阻塞在
+      // 已缓冲数据的假象上，也让会话取消可以中断阻塞读。
+      ::setvbuf(stream, nullptr, _IONBF, 0);
+    }
     if (stream == nullptr) {
       const int saved_errno = errno == 0 ? EIO : errno;
       ::close(stream_fd);
@@ -696,6 +731,13 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         }
         byte = file->bytes[file->offset++];
       } else if (file->stream != nullptr) {
+        const int ready = wait_stream_ready(file->stream);
+        if (ready < 0) {
+          file->error = true;
+          errno = EINTR;
+          if (ready == -1) cpu.RequestCancellation();
+          break;
+        }
         const int value = std::fgetc(file->stream);
         if (value == EOF) {
           if (std::ferror(file->stream) != 0)
@@ -704,10 +746,16 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         }
         byte = static_cast<char>(value);
       } else {
+        const int ready = wait_fd_ready(file->fd, POLLIN);
+        if (ready < 0) {
+          file->error = true;
+          errno = EINTR;
+          if (ready == -1) cpu.RequestCancellation();
+          break;
+        }
         const ssize_t read = ::read(file->fd, &byte, 1);
         if (read < 0) {
           file->error = true;
-          errno = errno;
           break;
         }
         if (read == 0) {
@@ -1091,15 +1139,15 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
 #if defined(__ANDROID__)
     if (name == "crc32") {
       return finish(
-          set_result(::crc32(static_cast<uLong>(cpu.ReadX(2)),
-                             reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
-                             static_cast<uInt>(cpu.ReadX(1)))));
+          set_result(::crc32(static_cast<uLong>(cpu.ReadX(0)),
+                             reinterpret_cast<const Bytef *>(cpu.ReadX(1)),
+                             static_cast<uInt>(cpu.ReadX(2)))));
     }
     if (name == "adler32") {
       return finish(
-          set_result(::adler32(static_cast<uLong>(cpu.ReadX(2)),
-                               reinterpret_cast<const Bytef *>(cpu.ReadX(0)),
-                               static_cast<uInt>(cpu.ReadX(1)))));
+          set_result(::adler32(static_cast<uLong>(cpu.ReadX(0)),
+                               reinterpret_cast<const Bytef *>(cpu.ReadX(1)),
+                               static_cast<uInt>(cpu.ReadX(2)))));
     }
     if (name == "get_crc_table") {
       if (crc_table_guest_ == 0) {
@@ -1199,13 +1247,40 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       }
       file->offset += read;
     } else if (file->stream != nullptr) {
-      const size_t elements = std::fread(reinterpret_cast<void *>(buffer), size,
-                                         count, file->stream);
-      read = elements * size;
-      file->error = std::ferror(file->stream) != 0;
+      const int stream_fd = ::fileno(file->stream);
+      struct stat stream_stat{};
+      const bool non_regular =
+          stream_fd >= 0 && ::fstat(stream_fd, &stream_stat) == 0 &&
+          !S_ISREG(stream_stat.st_mode);
+      if (non_regular) {
+        uint8_t* out = reinterpret_cast<uint8_t*>(buffer);
+        while (read < requested) {
+          const int ready = wait_fd_ready(stream_fd, POLLIN);
+          if (ready < 0) {
+            file->error = true;
+            errno = EINTR;
+            if (ready == -1) cpu.RequestCancellation();
+            break;
+          }
+          const int value = std::fgetc(file->stream);
+          if (value == EOF) break;
+          out[read++] = static_cast<uint8_t>(value);
+        }
+      } else {
+        const size_t elements = std::fread(
+            reinterpret_cast<void *>(buffer), size, count, file->stream);
+        read = elements * size;
+        file->error = std::ferror(file->stream) != 0;
+      }
     } else {
-      errno = 0;
       while (read < requested) {
+        const int ready = wait_fd_ready(file->fd, POLLIN);
+        if (ready < 0) {
+          file->error = true;
+          errno = EINTR;
+          if (ready == -1) cpu.RequestCancellation();
+          break;
+        }
         const ssize_t result = ::read(
             file->fd, reinterpret_cast<void *>(buffer + read),
             requested - read);
@@ -1282,12 +1357,26 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
       return finish(set_result(byte));
     }
     if (file->stream != nullptr) {
+      const int ready = wait_stream_ready(file->stream);
+      if (ready < 0) {
+        file->error = true;
+        errno = EINTR;
+        if (ready == -1) cpu.RequestCancellation();
+        return finish(set_result(static_cast<uint64_t>(-1LL)));
+      }
       const int value = std::fgetc(file->stream);
       if (value == EOF) {
         file->error = std::ferror(file->stream) != 0;
         return finish(set_result(static_cast<uint64_t>(-1LL)));
       }
       return finish(set_result(static_cast<uint8_t>(value)));
+    }
+    const int ready = wait_fd_ready(file->fd, POLLIN);
+    if (ready < 0) {
+      file->error = true;
+      errno = EINTR;
+      if (ready == -1) cpu.RequestCancellation();
+      return finish(set_result(static_cast<uint64_t>(-1LL)));
     }
     uint8_t byte = 0;
     const ssize_t count = ::read(file->fd, &byte, 1);
@@ -1518,8 +1607,40 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         name == "vsnprintf" ? cpu.ReadX(3) : cpu.ReadX(5);
     std::string formatted;
     uint64_t result = 0;
-    if (!format_from_va_list(format_address, va_list_address, &formatted) ||
-        !store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
+    if (!format_from_va_list(format_address, va_list_address, &formatted)) {
+      uint64_t apw[3] = {0, 0, 0};
+      uint32_t apo[2] = {0, 0};
+      uint64_t slot[8] = {0};
+      uint64_t grbase = 0;
+      uint64_t stkbase = 0;
+      address_space_.ReadU64(va_list_address, &apw[0]);
+      address_space_.ReadU64(va_list_address + 8, &apw[1]);
+      address_space_.ReadU64(va_list_address + 16, &apw[2]);
+      address_space_.ReadU32(va_list_address + 24, &apo[0]);
+      address_space_.ReadU32(va_list_address + 28, &apo[1]);
+      grbase = apw[1] - static_cast<uint64_t>(-static_cast<int32_t>(apo[0]));
+      stkbase = apw[0];
+      for (int si = 0; si < 4; ++si) address_space_.ReadU64(grbase + si * 8, &slot[si]);
+      for (int si = 0; si < 4; ++si) address_space_.ReadU64(stkbase + si * 8, &slot[4 + si]);
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmExtFail",
+          "vsnchk fail fmt=0x%llx ap=0x%llx dst=0x%llx n=%llu fmt=[%s] err=%s "
+          "apw=%llx,%llx,%llx off=%x,%x x5=%llx x6=%llx "
+          "gr=[%llx,%llx,%llx,%llx] stk=[%llx,%llx,%llx,%llx] lr=%llx",
+          (unsigned long long)format_address, (unsigned long long)va_list_address,
+          (unsigned long long)cpu.ReadX(0), (unsigned long long)cpu.ReadX(1),
+          read_string(format_address).c_str(),
+          error != nullptr ? error->c_str() : "",
+          (unsigned long long)apw[0], (unsigned long long)apw[1],
+          (unsigned long long)apw[2], apo[0], apo[1],
+          (unsigned long long)cpu.ReadX(5), (unsigned long long)cpu.ReadX(6),
+          (unsigned long long)slot[0], (unsigned long long)slot[1],
+          (unsigned long long)slot[2], (unsigned long long)slot[3],
+          (unsigned long long)slot[4], (unsigned long long)slot[5],
+          (unsigned long long)slot[6], (unsigned long long)slot[7],
+          (unsigned long long)cpu.ReadX(30));
+      return finish(false);
+    }
+    if (!store_formatted(cpu.ReadX(0), cpu.ReadX(1), true, formatted,
                          &result)) {
       return finish(false);
     }

@@ -191,6 +191,7 @@ int GuestThreadManager::AcquireMutex(
     bool nonblocking) {
   if (address == 0 || thread == nullptr)
     return EINVAL;
+  GuestBlockRecordScope block_record(this, thread->tid(), "mutex", address, 0);
   std::unique_ptr<GuestBlockSafeScope> block_scope;
   if (!nonblocking) block_scope.reset(new GuestBlockSafeScope());
   std::shared_ptr<GuestMutexState> state;
@@ -252,6 +253,7 @@ int GuestThreadManager::AcquireMutex(
       ++state->depth;
     } else {
       state->owner_tid = thread->tid();
+      state->owner_host = static_cast<int>(::gettid());
       state->depth = 1;
     }
     ++g_diag_tls_held;

@@ -1413,6 +1413,9 @@ struct DirectGuestAutoOptimizer::Impl {
         }
       }
       if (!patch_ok) {
+        // 代码页受保护/自解密模块无法完成整模块净化，后续也不做函数级
+        // 热提升：逐页快照会在运行时改写代码或校验页内容时产生不一致。
+        module.direct_blocked = true;
         AUTO_LOGW("module %s moduledirect=skip reason=sanitize-write-failed",
                   module.short_name.c_str());
         return false;
@@ -2139,6 +2142,15 @@ struct DirectGuestAutoOptimizer::Impl {
   }
 
   void AnalyzeHot() {
+    // 锁序固定为 module_mutex_ -> mutex：模块加载路径已持有 module_mutex_
+    // 时回调 OnModuleRegistered，若分析线程反向先占 mutex 再去
+    // EnableDirectGuestPage/EnableDirectGuestAddresses 拿 module_mutex_，
+    // 会与加载线程形成 ABBA 死锁。这里先按相同顺序拿 module_mutex_。
+    std::unique_lock<ForkSafeRecursiveMutex> module_lock;
+    if (runtime != nullptr) {
+      module_lock = std::unique_lock<ForkSafeRecursiveMutex>(
+          runtime->module_mutex_);
+    }
     std::unique_lock<ForkSafeRecursiveMutex> lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     if (modules.empty()) return;

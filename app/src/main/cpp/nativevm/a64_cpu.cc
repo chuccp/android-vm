@@ -1591,6 +1591,9 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
   termination_requested_ = false;
   requested_termination_ = A64CallTermination::kReturned;
   requested_return_value_ = 0;
+  if (const uint64_t stub_target = NestVmResolveDirectGuestCallStub(guest_pc)) {
+    guest_pc = stub_target;
+  }
   result.first_pc = guest_pc;
   result.last_pc = guest_pc;
   context_.pc = guest_pc;
@@ -2441,7 +2444,36 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     }
     return result;
   };
+  struct RunStat {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    uint64_t iters = 0, jit_ok = 0, jit_boundary = 0, jit_fail = 0;
+    uint64_t decoded = 0, decoded_ops = 0, step_single = 0;
+    uint64_t ext_pc = 0, compat = 0, direct_stub = 0, direct = 0;
+    uint64_t start_pc = 0;
+    uint64_t t_jit_ns = 0, t_dec_ns = 0, t_ext_ns = 0, t_direct_ns = 0;
+    ~RunStat() {
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+      if (ms < 1000) return;
+      __android_log_print(
+          ANDROID_LOG_INFO, "NestVmRunStat",
+          "tid=%d start=%llx ms=%lld iters=%llu jit=%llu bnd=%llu jfail=%llu dec=%llu decops=%llu step=%llu extpc=%llu compat=%llu dstub=%llu direct=%llu tjit=%lld tdec=%lld text=%lld tdir=%lld",
+          static_cast<int>(::gettid()), (unsigned long long)start_pc,
+          static_cast<long long>(ms), (unsigned long long)iters,
+          (unsigned long long)jit_ok, (unsigned long long)jit_boundary,
+          (unsigned long long)jit_fail, (unsigned long long)decoded,
+          (unsigned long long)decoded_ops, (unsigned long long)step_single,
+          (unsigned long long)ext_pc, (unsigned long long)compat,
+          (unsigned long long)direct_stub, (unsigned long long)direct,
+          (long long)(t_jit_ns/1000000), (long long)(t_dec_ns/1000000),
+          (long long)(t_ext_ns/1000000), (long long)(t_direct_ns/1000000));
+    }
+  };
+  RunStat run_stat;
+  run_stat.start_pc = context_.pc;
   for (uint64_t step = 0; step < max_steps; ++step) {
+    ++run_stat.iters;
     result.steps = step + 1;
     result.last_pc = context_.pc;
     if (context_.pc == kReturnSentinel) {
@@ -2468,9 +2500,14 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       return result;
     }
     if (IsExternalThunkAddress(context_.pc)) {
+      ++run_stat.ext_pc;
       if (PollCancellation()) continue;
       std::string external_error;
-      if (!HandleExternal(context_.pc, &external_error)) {
+      const auto t_ext0 = std::chrono::steady_clock::now();
+      const bool ok_ext = HandleExternal(context_.pc, &external_error);
+      run_stat.t_ext_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - t_ext0).count();
+      if (!ok_ext) {
         result.last_pc = context_.pc;
         result.error = external_error.empty()
                            ? "nativevm: external call failed"
@@ -2487,9 +2524,14 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     // token，并把 LR（x30）作为返回 PC。直执行侧由 NestVmDirectCompatBridge
     // 汇编跳板完成同一语义。
     if (context_.pc == reinterpret_cast<uint64_t>(&NestVmDirectCompatBridge)) {
+      ++run_stat.compat;
       if (PollCancellation()) continue;
       std::string bridge_error;
-      if (!HandleExternal(context_.x[16], &bridge_error)) {
+      const auto t_ext0 = std::chrono::steady_clock::now();
+      const bool ok_bridge = HandleExternal(context_.x[16], &bridge_error);
+      run_stat.t_ext_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - t_ext0).count();
+      if (!ok_bridge) {
         result.last_pc = context_.pc;
         result.error = bridge_error.empty()
                            ? "nativevm: direct compat bridge dispatch failed"
@@ -2504,6 +2546,12 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     // 函数入口时，在 C++ 分派点用 AArch64 跳板带入 guest 寄存器/栈/TLS 直接
     // 执行；返回后用 guest LR 继续走原 JIT/解释路径。未登记普通 PC 时这里
     // 只有一次 atomic 判空 + 一次二分查找。
+    if (const uint64_t stub_target = NestVmResolveDirectGuestCallStub(context_.pc)) {
+      ++run_stat.direct_stub;
+      context_.pc = stub_target;
+      result.last_pc = context_.pc;
+      continue;
+    }
     if (const std::vector<uint64_t>* direct_entries =
             direct_guest_entries_.load(std::memory_order_acquire)) {
       // 先用与 JIT 链式出口相同的 128KB 布隆表过滤绝大多数非直执行 PC，
@@ -2524,6 +2572,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
         // JIT 块尾与直执行热点函数之间往返的线程在 VM 收卷或
         // pthread_cancel 时必须在这里响应取消，否则会持续空转并
         // 阻断新 App 的启动。
+        ++run_stat.direct;
         if (PollCancellation()) continue;
         // 进入直执行 guest 前把参数里指向 JIT-only/加固模块的函数指针改写为
         // guest-call stub（例如 JNI 传入的 jlong 回调地址），避免 native
@@ -2534,7 +2583,10 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
         }
         const uint64_t target = context_.pc;
         const uint64_t return_pc = context_.x[30];
+        const auto t_dir0 = std::chrono::steady_clock::now();
         NestVmDirectGuestCall(&context_, target);
+        run_stat.t_direct_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_dir0).count();
         if (termination_requested_) {
           context_.pc = kReturnSentinel;
           continue;
@@ -2591,21 +2643,27 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
 #endif
     size_t native_operations = 0;
     std::string native_error;
+    const auto t_jit0 = std::chrono::steady_clock::now();
     const BlockRunResult native_result =
         TryExecuteNativeBlock(&native_operations, &native_error);
+    run_stat.t_jit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t_jit0).count();
     if (context_.pc == kReturnSentinel) continue;
     if (native_result == BlockRunResult::kExecuted) {
+      ++run_stat.jit_ok;
       if (native_operations > 1) step += native_operations - 1;
       result.steps = step + 1;
       result.last_pc = context_.pc;
       continue;
     }
     if (native_result == BlockRunResult::kRuntimeBoundary) {
+      ++run_stat.jit_boundary;
       if (native_operations > 1) step += native_operations - 1;
       result.steps = step + 1;
       result.last_pc = context_.pc;
     }
     if (native_result == BlockRunResult::kFailed) {
+      ++run_stat.jit_fail;
       result.last_pc = context_.pc;
       // guest 语义为 RWX 的页在宿主上只能映射为 RX（Android W^X），JIT 生成的
       // 原生写指令直接写入这类页会触发 SEGV_ACCERR。这里不是真正的 guest 故障：
@@ -2632,8 +2690,11 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
     if (native_result != BlockRunResult::kRuntimeBoundary) {
       size_t block_operations = 0;
       std::string block_error;
+      const auto t_dec0 = std::chrono::steady_clock::now();
       const BlockRunResult block_result =
           ExecuteDecodedBlock(&block_operations, &block_error);
+      run_stat.t_dec_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - t_dec0).count();
       if (block_result == BlockRunResult::kFailed) {
         if (TryArmInterpreterJitFallback(block_error)) continue;
         result.last_pc = context_.pc;
@@ -2643,6 +2704,8 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
         return failure;
       }
       if (block_result == BlockRunResult::kExecuted) {
+        ++run_stat.decoded;
+        run_stat.decoded_ops += block_operations;
         if (block_operations > 1) step += block_operations - 1;
         result.steps = step + 1;
         result.last_pc = context_.pc;
@@ -2658,6 +2721,7 @@ A64CallResult A64Cpu::CallTyped(uint64_t guest_pc, const uint64_t* gp,
       ++recent_count;
     }
     std::string error;
+    ++run_stat.step_single;
     if (!Step(&error)) {
       if (TryArmInterpreterJitFallback(error)) continue;
       bool handled = false;

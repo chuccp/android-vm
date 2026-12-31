@@ -143,9 +143,14 @@ bool JitOverlapCheckEnabled() {
 // 链缓存槽位数（2^8 = 256 = A64Cpu::kChainCacheSize）。ChainCacheIndex 掩码与
 // 生成链式出口的 ubfx 位宽都必须取这个常量，否则 JIT 代码会读到越界槽位。
 size_t ChainCacheIndex(uint64_t key) {
-  // 哈希：index = ((pc ^ (pc >> 15)) >> 2) & (kChainCacheSize-1)
-  return static_cast<size_t>(((key ^ (key >> 15)) >> 2)) &
-         ((1u << kChainCacheBits) - 1u);
+  // 2 路组相联：每 2048 组 2 项，共 4096 槽。索引只用 hash 的 bit2..12，
+  // 路号取 bit13；两个不同模块/代码区的高位地址不再因为低 14 位相同而
+  // 在唯一的直接映射槽里互相逐出。槽号 = 组号 * 2 + 路号。
+  const uint64_t h = key ^ (key >> 15);
+  const size_t set =
+      static_cast<size_t>((h >> 2) & ((1u << kChainCacheSetBits) - 1u));
+  const size_t way = static_cast<size_t>((h >> (2 + kChainCacheSetBits)) & 1u);
+  return set * kChainCacheWays + way;
 }
 
 // 内存诊断：每个 A64Cpu（每 guest 线程）各自编译一份块，跨线程重复编译是

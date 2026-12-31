@@ -26,6 +26,15 @@ public class LinkProperties {
         return null;
     }
 
+    /** AOSP API 30+：IPv4/IPv6 是否已配置（连通性检查辅助）。 */
+    public boolean isIpv4Provisioned() {
+        return true;
+    }
+
+    public boolean isIpv6Provisioned() {
+        return true;
+    }
+
     public String getDomains() {
         return null;
     }

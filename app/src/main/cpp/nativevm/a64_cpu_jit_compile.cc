@@ -56,13 +56,14 @@
 // 的语义（退出时仍完整写回全部 29 个 GPR + 链上累积的 FP 状态），又能从
 // 每个 JIT 块削掉约 20 条指令（64MB 预算下相当于省数 MB JIT 代码）。
 //
-// 帧布局（x18 指向宿主 256B 帧）：
+// 帧布局（x18 指向宿主 272B 帧）：
 //   0..103   host x18-x30 / context 指针
 //   112/120  guest x29/x30 溢出槽
 //   128..191 host q8-q15 低 64 位（AAPCS64 callee-saved，StpD 紧凑存储）
 //   192/196  host FPCR/FPSR
 //   200      target guest pc
 //   208/216/224/232/240/248 由链式执行代码维护
+//   256      guest x18 别名块暂存的别名寄存器原值（跨块保持 guest GPR）
 // A64ThreadContext 偏移与本文件 Prologue 使用的 kThread*Offset 一致。
 extern "C" void NestVmJitSharedEpilogue();
 asm(
@@ -89,6 +90,8 @@ asm(
     "stp x23, x24, [x30, #184]\n"
     "stp x25, x26, [x30, #200]\n"
     "stp x27, x28, [x30, #216]\n"
+    "ldr x29, [x18, #240]\n"
+    "str x29, [x30, #144]\n"
     "ldr x29, [x18, #112]\n"
     "str x29, [x30, #232]\n"
     "ldr x29, [x18, #120]\n"
@@ -140,7 +143,7 @@ asm(
     "ldp x20, x21, [sp, #16]\n"
     "ldp x18, x19, [sp, #0]\n"
     "ldr x30, [sp, #96]\n"
-    "add sp, sp, #256\n"
+    "add sp, sp, #272\n"
     "ret\n"
     ".size NestVmJitSharedEpilogue, .-NestVmJitSharedEpilogue\n");
 #endif
@@ -621,7 +624,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   };
 
   // Host frame: save x18-x30, context pointer, and guest x29/x30 spill.
-  emit(0xD1000000u | (256u << 10) | (31u << 5) | 31u);  // sub sp, sp, #256
+  emit(0xD1000000u | (272u << 10) | (31u << 5) | 31u);  // sub sp, sp, #272
   emit(EncodeStpX(18, 19, 31, 0));
   emit(EncodeStpX(20, 21, 31, 16));
   emit(EncodeStpX(22, 23, 31, 32));
@@ -664,6 +667,10 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   emit(EncodeMovzX(2, uses_fp_or_vector ? 1 : 0, 0));
   emit(EncodeStrX(2, 18, 248));
   emit(EncodeMovX(30, 0));   // x30 initially holds A64ThreadContext*.
+  // 帧槽 240 保存链内最新的 guest x18：无 x18 别名块与有别名块之间链式
+  // 跳转时用它传递 guest x18，同时供共享 epilogue 回写 context.x18。
+  emit(EncodeLdrX(2, 30, 18 * 8));
+  emit(EncodeStrX(2, 18, 240));
 
   emit(EncodeLdrW(2, 30, kThreadNzcvOffset));
   emit(EncodeLslW(2, 2, 28));
@@ -674,12 +681,18 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeLdrW(2, 30, kThreadFpsrOffset));
     emit(EncodeMsrX(0xDA21, 2));
   }
+  // 别名寄存器必须先保存它原本承载的 guest GPR：别名块不读写该 guest 寄存器，
+  // 但它仍可能被前后的链式块使用，不能在块退出时被 guest x18 覆盖。
   for (int reg = 0; reg <= 16; reg += 2) {
     if (guest_x18_alias == reg) {
+      emit(EncodeLdrX(reg, 30, reg * 8));
+      emit(EncodeStrX(reg, 18, 256));
       emit(EncodeLdrX(reg, 30, 18 * 8));
       emit(EncodeLdrX(reg + 1, 30, (reg + 1) * 8));
     } else if (guest_x18_alias == reg + 1) {
       emit(EncodeLdrX(reg, 30, reg * 8));
+      emit(EncodeLdrX(reg + 1, 30, (reg + 1) * 8));
+      emit(EncodeStrX(reg + 1, 18, 256));
       emit(EncodeLdrX(reg + 1, 30, 18 * 8));
     } else {
       emit(EncodeLdpX(reg, reg + 1, 30, reg * 8));
@@ -689,6 +702,8 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   // dedicated alias register when referenced, otherwise stays in the context.
   for (int reg = 19; reg <= 28; ++reg) {
     if (guest_x18_alias == reg) {
+      emit(EncodeLdrX(reg, 30, reg * 8));
+      emit(EncodeStrX(reg, 18, 256));
       emit(EncodeLdrX(reg, 30, 18 * 8));
     } else {
       emit(EncodeLdrX(reg, 30, reg * 8));
@@ -765,6 +780,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
   }
   emit(EncodeLdrX(29, 18, 112));
   emit(EncodeLdrX(30, 18, 120));
+  if (guest_x18_alias >= 0) {
+    // 链式进入时宿主别名寄存器里是上一个块的 guest 值；先暂存原值，再装入
+    // 链内最新的 guest x18（帧槽 240）。
+    emit(EncodeStrX(guest_x18_alias, 18, 256));
+    emit(EncodeLdrX(guest_x18_alias, 18, 240));
+  }
   const size_t guest_body_index = code.size();
   code[skip_chain_entry_index] = EncodeB(static_cast<int32_t>(
       (guest_body_index - skip_chain_entry_index) * 4));
@@ -1167,12 +1188,19 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     }
   }
 
-  if (guest_x18_alias < 0 && !JitChainDisabled()) {
+  if (guest_x18_alias >= 0) {
+    // 块退出（链式出口、条件退出桩或 epilogue）前：写回块内更新后的 guest x18，
+    // 并恢复被临时借用的 guest 别名寄存器原值。
+    emit(EncodeStrX(guest_x18_alias, 18, 240));
+    emit(EncodeLdrX(guest_x18_alias, 18, 256));
+  }
+  if (!JitChainDisabled()) {
     const uint32_t last_guest_instruction =
         guest_instructions.empty() ? 0u : guest_instructions.back();
-    const bool terminator_is_indirect_br =
-        has_terminator &&
-        (last_guest_instruction & 0xFFFFFC1Fu) == 0xD61F0000u;
+    // 链式跳转直接进入已编译块，不需要在每次链式出口做直执行入口布隆过滤：
+    // 布隆表按全进程热点函数填充，误命中会让短块字节码分发循环频繁退回 C++，
+    // 把链式执行切成每次 2~3 个块。直执行入口仍由顶层 C++ 分派优先命中。
+    const bool terminator_is_indirect_br = true;
     if (JitChainDiagEnabled()) {
       // 诊断（默认关闭）：链式出口每次尝试前把源块 meta 指针、目标 guest PC
       // 与序号写入 context；仅用 scratch x29/x30（guest x29/x30 已在槽
@@ -1206,31 +1234,35 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     const size_t budget_cbz_index = code.size();
     emit(EncodeCbz(29, 0, true, false));
     emit(EncodeLdrX(29, 18, 200));  // guest.next pc (key)
-    if (uses_fp_or_vector) {
-      // ORR (imm): N=1, immr=0, imms=0 -> 掩码 #1（类型位）。之前误置 imms=1
-      // 编码成了 #3。
-      emit(0xB2400000u | (29u << 5) | 29u);  // orr x29, x29, #1
-    }
     // eor x30, x29, x29, lsr #15  (shift type LSR = 0b01 at bit22)
     emit(0xCA000000u | (1u << 22) | (29u << 16) | (15u << 10) | (29u << 5) |
          30u);
-    // ubfx x30, x30, #2, #kChainCacheBits
-    // 64-bit UBFM 基址 0xD3400000，imms = lsb + width - 1。
-    emit(0xD3400000u | (2u << 16) | ((2u + kChainCacheBits - 1u) << 10) |
+    // 2 路组相联：ubfx 取 11 位组号，乘 64 字节得到组基址；way0 在偏移 0，
+    // way1 在偏移 32。先用 way0 的 key 比较，未命中再探测 way1。
+    emit(0xD3400000u | (2u << 16) | ((2u + kChainCacheSetBits - 1u) << 10) |
          (30u << 5) | 30u);
     emit(EncodeLdrX(29, 18, 232));  // chain cache base
-    emit(EncodeAddXShifted(29, 29, 30, 5));
+    emit(EncodeAddXShifted(29, 29, 30, 6));  // set * 64 bytes
     emit(EncodeStrX(29, 18, 208));  // 帧槽 208 暂存 slot 指针
-    emit(EncodeLdrX(30, 29, 0));    // slot.key
+    emit(EncodeLdrX(30, 29, 0));    // way0.key
     emit(EncodeLdrX(29, 18, 200));  // pc
-    if (uses_fp_or_vector) {
-      // 比较也必须用带类型位的 key，否则 FP 块会链进同 pc 的纯整数块，
-      // 跳过本块 epilogue 导致 guest q/FPCR 状态丢失。
-      emit(0xB2400000u | (29u << 5) | 29u);  // orr x29, x29, #1
-    }
+    emit(EncodeEorX(30, 30, 29));
+    const size_t way0_hit_index = code.size();
+    emit(EncodeCbz(30, 0, true, true));  // 相等时 cbz 跳到命中
+    // way1 探测
+    emit(EncodeLdrX(29, 18, 208));
+    emit(0x91000000u | (32u << 10) | (29u << 5) | 29u);  // add x29, x29, #32
+    emit(EncodeStrX(29, 18, 208));
+    emit(EncodeLdrX(30, 29, 0));    // way1.key
+    emit(EncodeLdrX(29, 18, 200));  // pc
     emit(EncodeEorX(30, 30, 29));
     const size_t key_cbnz_index = code.size();
     emit(EncodeCbz(30, 0, true, true));
+    const size_t probe_done_index = code.size();
+    code[way0_hit_index] = EncodeCbz(
+        30,
+        static_cast<int32_t>((probe_done_index - way0_hit_index) * 4), true,
+        false);
     // 直执行入口布隆检查：目标 PC 已是原生直执行入口（热点函数/改写导入）时
     // 不复用旧 JIT 块链，直接回到 C++ 顶层分派走直执行。
     // 对于 `br xN`（switch 跳转表/字节码 VM 调度）块，目标几乎总是同类块，
@@ -1271,6 +1303,12 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     // 链式入口只做一次间接跳转；不再把 slot/entry 来回暂存到帧槽 240
     // （382 个 guest 线程曾常驻块环诊断缓冲，给每次链式跳转增加 12 条访存
     // 指令）。这里直接从 slot 取 meta/entry：x30=entry，x29=meta。
+    if (JitChainDiagEnabled()) {
+      emit(EncodeLdrX(29, 18, 104));
+      emit(EncodeLdrX(30, 29, kThreadInlineChainHitsOffset));
+      emit(0x91000400u | (30u << 5) | 30u);
+      emit(EncodeStrX(30, 29, kThreadInlineChainHitsOffset));
+    }
     emit(EncodeLdrX(29, 18, 208));  // slot
     emit(EncodeLdrX(30, 29, 8));    // meta
     emit(EncodeStrX(30, 18, 208));  // 当前块 meta（覆盖 slot 指针）
@@ -1319,25 +1357,18 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
 #endif
   } else {
     emit(EncodeLdrX(30, 18, 104));  // context
+    // 块尾 finalize 已把最新 guest x18 写入帧槽 240，并把别名寄存器恢复为
+    // 它原本承载的 guest GPR。这里必须把槽 240 写回 guest x18，把别名寄存器
+    // 写回它自己的 context 槽；否则会把别名寄存器原值误写进 guest x18。
+    emit(EncodeLdrX(29, 18, 240));
+    emit(EncodeStrX(29, 30, 18 * 8));
     emit(0x91000000u | (31u << 5) | 29u);  // mov x29, sp
     emit(EncodeStrX(29, 30, kThreadSpOffset));
     for (int reg = 0; reg <= 16; reg += 2) {
-      if (guest_x18_alias == reg) {
-        emit(EncodeStrX(reg + 1, 30, (reg + 1) * 8));
-        emit(EncodeStrX(reg, 30, 18 * 8));
-      } else if (guest_x18_alias == reg + 1) {
-        emit(EncodeStrX(reg, 30, reg * 8));
-        emit(EncodeStrX(reg + 1, 30, 18 * 8));
-      } else {
-        emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
-      }
+      emit(EncodeStpX(reg, reg + 1, 30, reg * 8));
     }
     for (int reg = 19; reg <= 28; ++reg) {
-      if (guest_x18_alias == reg) {
-        emit(EncodeStrX(reg, 30, 18 * 8));
-      } else {
-        emit(EncodeStrX(reg, 30, reg * 8));
-      }
+      emit(EncodeStrX(reg, 30, reg * 8));
     }
     emit(EncodeLdrX(29, 18, 112));
     emit(EncodeStrX(29, 30, 29 * 8));
@@ -1348,49 +1379,43 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
     emit(EncodeStrW(29, 30, kThreadNzcvOffset));
     emit(EncodeLdrX(29, 18, 200));
     emit(EncodeStrX(29, 30, kThreadPcOffset));
-    if (uses_fp_or_vector) {
-      // FP/向量块：无条件回写 guest q0-q31 与 FPCR/FPSR，并恢复宿主 q8-q15
-      // 与宿主 FPCR/FPSR。链式入口保证进入本块前宿主 FP 槽位已保存（flag 248
-      // 只用于链式入口决定是否装载 guest FP 状态）。
-      for (int reg = 0; reg < 32; ++reg) {
-        emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
-      }
-      emit(EncodeMrsX(0xDA20, 2));
-      emit(EncodeStrW(2, 30, kThreadFpcrOffset));
-      emit(EncodeMrsX(0xDA21, 2));
-      emit(EncodeStrW(2, 30, kThreadFpsrOffset));
-      emit(EncodeLdrW(2, 18, 192));
-      emit(EncodeMsrX(0xDA20, 2));
-      emit(EncodeLdrW(2, 18, 196));
-      emit(EncodeMsrX(0xDA21, 2));
-      emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
-      emit(EncodeLdpD(14, 15, 31, 176));
-      emit(EncodeLdpD(12, 13, 31, 160));
-      emit(EncodeLdpD(10, 11, 31, 144));
-      emit(EncodeLdpD(8, 9, 31, 128));
-      epilogue_finish_index = code.size();
-      emit(EncodeLdpX(28, 29, 31, 80));
-      emit(EncodeLdpX(26, 27, 31, 64));
-      emit(EncodeLdpX(24, 25, 31, 48));
-      emit(EncodeLdpX(22, 23, 31, 32));
-      emit(EncodeLdpX(20, 21, 31, 16));
-      emit(EncodeLdpX(18, 19, 31, 0));
-      emit(EncodeLdrX(30, 31, 96));
-      emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
-      emit(0xD65F03C0u);                                     // ret
-    } else {
-      emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
-      epilogue_finish_index = code.size();
-      emit(EncodeLdpX(28, 29, 31, 80));
-      emit(EncodeLdpX(26, 27, 31, 64));
-      emit(EncodeLdpX(24, 25, 31, 48));
-      emit(EncodeLdpX(22, 23, 31, 32));
-      emit(EncodeLdpX(20, 21, 31, 16));
-      emit(EncodeLdpX(18, 19, 31, 0));
-      emit(EncodeLdrX(30, 31, 96));
-      emit(0x91000000u | (256u << 10) | (31u << 5) | 31u);  // add sp, sp, #256
-      emit(0xD65F03C0u);                                     // ret
+    // 链式执行可能把 guest FP/向量状态常驻在宿主 q/FPCR/FPSR 中（帧槽 248
+    // 为 1），块本身是否使用 FP 不再能代表退出时的现场：按槽 248 动态决定
+    // 是否回写 guest q0-q31/FPCR/FPSR 并恢复宿主 FP 现场。
+    emit(EncodeLdrX(2, 18, 248));
+    const size_t skip_fp_index = code.size();
+    emit(EncodeCbz(2, 0, true, false));
+    for (int reg = 0; reg < 32; ++reg) {
+      emit(EncodeStrQ(reg, 30, kThreadVectorOffset + reg * 16));
     }
+    emit(EncodeMrsX(0xDA20, 2));
+    emit(EncodeStrW(2, 30, kThreadFpcrOffset));
+    emit(EncodeMrsX(0xDA21, 2));
+    emit(EncodeStrW(2, 30, kThreadFpsrOffset));
+    emit(EncodeLdrW(2, 18, 192));
+    emit(EncodeMsrX(0xDA20, 2));
+    emit(EncodeLdrW(2, 18, 196));
+    emit(EncodeMsrX(0xDA21, 2));
+    emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
+    emit(EncodeLdpD(14, 15, 31, 176));
+    emit(EncodeLdpD(12, 13, 31, 160));
+    emit(EncodeLdpD(10, 11, 31, 144));
+    emit(EncodeLdpD(8, 9, 31, 128));
+    const size_t fp_done_index = code.size();
+    code[skip_fp_index] = EncodeCbz(
+        2, static_cast<int32_t>((fp_done_index - skip_fp_index) * 4), true,
+        false);
+    epilogue_finish_index = fp_done_index;
+    emit(0x91000000u | (18u << 5) | 31u);  // mov sp, x18
+    emit(EncodeLdpX(28, 29, 31, 80));
+    emit(EncodeLdpX(26, 27, 31, 64));
+    emit(EncodeLdpX(24, 25, 31, 48));
+    emit(EncodeLdpX(22, 23, 31, 32));
+    emit(EncodeLdpX(20, 21, 31, 16));
+    emit(EncodeLdpX(18, 19, 31, 0));
+    emit(EncodeLdrX(30, 31, 96));
+    emit(0x91000000u | (272u << 10) | (31u << 5) | 31u);  // add sp, sp, #272
+    emit(0xD65F03C0u);                                     // ret
   }
   {
     // 回填 prologue 里 adr x2, <epilogue> 的 PC 相对偏移。
@@ -1510,7 +1535,7 @@ bool A64Cpu::CompileNativeBlock(uint64_t guest_pc,
       static_cast<uint32_t>(instruction_location_count);
   block->meta.block_pc = guest_pc;
   block->meta.guest_x18_host_reg = guest_x18_alias;
-  block->meta.chain_key = guest_pc | (uses_fp_or_vector ? 1ull : 0ull);
+  block->meta.chain_key = guest_pc;
   // 发布到全局共享表：若并发线程已先编译同一 PC，则采用其块并回收本次候选。
   NativeBlock* shared = PublishSharedNativeBlock(block);
   if (shared != block) {

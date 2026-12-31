@@ -295,6 +295,312 @@ bool MapPut(VMState& state, ObjHeader* map, ObjHeader* key, ObjHeader* val) {
   return HashMapPutRef(state, map, key, val);
 }
 
+
+inline bool XmlIsWs(char16_t c) {
+  return c == u' ' || c == u'\t' || c == u'\n' || c == u'\r';
+}
+
+void XmlSkipWs(const std::u16string& s, size_t& i) {
+  while (i < s.size() && XmlIsWs(s[i])) ++i;
+}
+
+std::u16string XmlTrim(const std::u16string& s, size_t b, size_t e) {
+  while (b < e && XmlIsWs(s[b])) ++b;
+  while (e > b && XmlIsWs(s[e - 1])) --e;
+  return s.substr(b, e - b);
+}
+
+std::u16string XmlDecodeRange(const std::u16string& s, size_t b, size_t e) {
+  bool has = false;
+  for (size_t i = b; i < e; ++i) {
+    if (s[i] == u'&') { has = true; break; }
+  }
+  if (!has) return s.substr(b, e - b);
+  std::u16string out;
+  out.reserve(e - b);
+  size_t i = b;
+  while (i < e) {
+    char16_t c = s[i++];
+    if (c != u'&') {
+      out.push_back(c);
+      continue;
+    }
+    size_t semi = s.find(u';', i);
+    if (semi == std::u16string::npos || semi >= e || semi - i > 12) {
+      out.push_back(u'&');
+      continue;
+    }
+    std::u16string ent = s.substr(i, semi - i);
+    i = semi + 1;
+    if (ent == u"amp") out.push_back(u'&');
+    else if (ent == u"lt") out.push_back(u'<');
+    else if (ent == u"gt") out.push_back(u'>');
+    else if (ent == u"quot") out.push_back(u'"');
+    else if (ent == u"apos") out.push_back(u'\'');
+    else if (!ent.empty() && ent[0] == u'#') {
+      bool hex = ent.size() > 1 && (ent[1] == u'x' || ent[1] == u'X');
+      uint32_t cp = 0;
+      bool oknum = ent.size() > (hex ? 2u : 1u);
+      for (size_t k = hex ? 2 : 1; oknum && k < ent.size(); ++k) {
+        char16_t d = ent[k];
+        int v = -1;
+        if (d >= u'0' && d <= u'9') v = d - u'0';
+        else if (hex && d >= u'a' && d <= u'f') v = d - u'a' + 10;
+        else if (hex && d >= u'A' && d <= u'F') v = d - u'A' + 10;
+        if (v < 0) { oknum = false; break; }
+        cp = cp * (hex ? 16u : 10u) + static_cast<uint32_t>(v);
+        if (cp > 0x10ffff) { oknum = false; break; }
+      }
+      if (oknum) {
+        if (cp <= 0xffff) {
+          out.push_back(static_cast<char16_t>(cp));
+        } else {
+          cp -= 0x10000;
+          out.push_back(static_cast<char16_t>(0xd800 + (cp >> 10)));
+          out.push_back(static_cast<char16_t>(0xdc00 + (cp & 0x3ff)));
+        }
+      } else {
+        out.push_back(u'&');
+        out.append(ent);
+        out.push_back(u';');
+      }
+    } else {
+      out.push_back(u'&');
+      out.append(ent);
+      out.push_back(u';');
+    }
+  }
+  return out;
+}
+
+bool XmlGetAttr(const std::u16string& tag, const std::u16string& attr, std::u16string* out) {
+  size_t from = 0;
+  while (from < tag.size()) {
+    size_t at = tag.find(attr, from);
+    if (at == std::u16string::npos) return false;
+    from = at + attr.size();
+    if (at > 0 && !XmlIsWs(tag[at - 1])) continue;
+    if (from >= tag.size() || !(XmlIsWs(tag[from]) || tag[from] == u'=')) continue;
+    size_t i = from;
+    XmlSkipWs(tag, i);
+    if (i >= tag.size() || tag[i] != u'=') continue;
+    ++i;
+    XmlSkipWs(tag, i);
+    if (i >= tag.size()) return false;
+    char16_t q = tag[i++];
+    if (q != u'"' && q != u'\'') continue;
+    size_t end = tag.find(q, i);
+    if (end == std::u16string::npos) return false;
+    *out = XmlDecodeRange(tag, i, end);
+    return true;
+  }
+  return false;
+}
+
+std::u16string XmlTagName(const std::u16string& tag) {
+  size_t i = 0;
+  XmlSkipWs(tag, i);
+  size_t start = i;
+  while (i < tag.size() && !XmlIsWs(tag[i]) && tag[i] != u'/') ++i;
+  return tag.substr(start, i - start);
+}
+
+size_t XmlFindClose(const std::u16string& raw, size_t from, const std::u16string& name) {
+  size_t i = from;
+  while (true) {
+    size_t lt = raw.find(u'<', i);
+    if (lt == std::u16string::npos) return std::u16string::npos;
+    size_t p = lt + 1;
+    XmlSkipWs(raw, p);
+    if (p < raw.size() && raw[p] == u'/') {
+      ++p;
+      XmlSkipWs(raw, p);
+      if (raw.compare(p, name.size(), name) == 0) {
+        size_t q = p + name.size();
+        XmlSkipWs(raw, q);
+        if (q < raw.size() && raw[q] == u'>') return lt;
+      }
+    }
+    i = lt + 1;
+  }
+}
+
+ObjHeader* PrefStringValue(VMState& state, const std::u16string& v) {
+  return AllocU16(state, v);
+}
+
+ObjHeader* PrefIntValue(VMState& state, const std::u16string& text) {
+  int32_t v = 0;
+  if (!ParseInt32(XmlTrim(text, 0, text.size()), &v)) return nullptr;
+  Value a{};
+  a.i = v;
+  ObjHeader* out = nullptr;
+  return BoxValue(state, "Ljava/lang/Integer;", "I", a, &out) ? out : nullptr;
+}
+
+ObjHeader* PrefLongValue(VMState& state, const std::u16string& text) {
+  int64_t v = 0;
+  if (!ParseSigned64(XmlTrim(text, 0, text.size()), &v)) return nullptr;
+  Value a{};
+  a.l = v;
+  ObjHeader* out = nullptr;
+  return BoxValue(state, "Ljava/lang/Long;", "J", a, &out) ? out : nullptr;
+}
+
+ObjHeader* PrefFloatValue(VMState& state, const std::u16string& text) {
+  float v = 0.0f;
+  if (!ParseFloat32(XmlTrim(text, 0, text.size()), &v)) return nullptr;
+  Value a{};
+  a.f = v;
+  ObjHeader* out = nullptr;
+  return BoxValue(state, "Ljava/lang/Float;", "F", a, &out) ? out : nullptr;
+}
+
+ObjHeader* PrefBoolValue(VMState& state, const std::u16string& text) {
+  std::u16string t = XmlTrim(text, 0, text.size());
+  bool v = (t == u"true" || t == u"1");
+  Value a{};
+  a.i = v ? 1 : 0;
+  ObjHeader* out = nullptr;
+  return BoxValue(state, "Ljava/lang/Boolean;", "Z", a, &out) ? out : nullptr;
+}
+
+void PutPrefEntry(VMState& state, ObjHeader* map_h, const std::u16string& key,
+                  ObjHeader* val) {
+  if (val == nullptr) return;
+  ObjHeader* key_obj = AllocU16(state, key);
+  if (key_obj == nullptr) return;
+  if (!MapPut(state, map_h, key_obj, val) && state.HasPendingException()) {
+    state.ClearException();
+  }
+}
+
+// 解析标准 Android SharedPreferences XML（<map> 子节点：string/int/long/float/
+// boolean/set/null；兼容属性值形态与文本内容形态）。
+void ParseXmlPrefs(VMState& state, const std::u16string& raw, ObjHeader* map_h) {
+  size_t pos = 0;
+  size_t len = raw.size();
+  if (len > 0 && raw[0] == 0xfeff) pos = 1;
+  size_t map_lt = raw.find(u"<map", pos);
+  if (map_lt == std::u16string::npos) return;
+  size_t map_gt = raw.find(u'>', map_lt);
+  if (map_gt == std::u16string::npos) return;
+  std::u16string map_tag = raw.substr(map_lt + 1, map_gt - map_lt - 1);
+  size_t map_tail = map_tag.find_last_not_of(u" \t\r\n");
+  if (map_tail != std::u16string::npos && map_tag[map_tail] == u'/') return;
+  pos = map_gt + 1;
+  while (pos < len) {
+    size_t lt = raw.find(u'<', pos);
+    if (lt == std::u16string::npos) break;
+    // 跳过注释/处理指令/DOCTYPE
+    if (lt + 1 < len && (raw[lt + 1] == u'!' || raw[lt + 1] == u'?')) {
+      size_t end = raw.find(u'>', lt + 1);
+      if (end == std::u16string::npos) break;
+      pos = end + 1;
+      continue;
+    }
+    size_t gt = raw.find(u'>', lt + 1);
+    if (gt == std::u16string::npos) break;
+    std::u16string tag = raw.substr(lt + 1, gt - lt - 1);
+    pos = gt + 1;
+    size_t b = 0;
+    XmlSkipWs(tag, b);
+    size_t e = tag.size();
+    while (e > b && XmlIsWs(tag[e - 1])) --e;
+    if (b >= e || tag[b] == u'/') continue;
+    bool self_close = tag[e - 1] == u'/';
+    if (self_close) {
+      --e;
+      while (e > b && XmlIsWs(tag[e - 1])) --e;
+    }
+    std::u16string body = tag.substr(b, e - b);
+    std::u16string name = XmlTagName(body);
+    if (name == u"map") continue;
+    std::u16string key;
+    if (!XmlGetAttr(body, u"name", &key)) continue;
+    if (name == u"null") continue;
+    if (name == u"set") {
+      size_t inner_begin = pos;
+      size_t inner_end = pos;
+      if (!self_close) {
+        inner_end = XmlFindClose(raw, pos, u"set");
+        if (inner_end == std::u16string::npos) break;
+        size_t close_gt = raw.find(u'>', inner_end);
+        pos = (close_gt == std::u16string::npos) ? len : close_gt + 1;
+      }
+      size_t count = 0;
+      size_t scan = inner_begin;
+      while (scan < inner_end) {
+        size_t s_lt = raw.find(u"<string", scan);
+        if (s_lt == std::u16string::npos || s_lt >= inner_end) break;
+        ++count;
+        scan = s_lt + 7;
+      }
+      ObjHeader* set = nullptr;
+      ObjHeader* set_map = nullptr;
+      ObjHeader* present = nullptr;
+      if (!MakeHashSetSized(state, count, &set, &set_map, &present)) return;
+      size_t from = inner_begin;
+      while (from < inner_end) {
+        size_t a = raw.find(u"<string", from);
+        if (a == std::u16string::npos || a >= inner_end) break;
+        size_t ab = raw.find(u'>', a + 7);
+        if (ab == std::u16string::npos || ab >= inner_end) break;
+        std::u16string stag = raw.substr(a + 1, ab - a - 1);
+        size_t se = stag.size();
+        while (se > 0 && XmlIsWs(stag[se - 1])) --se;
+        bool sself = se > 0 && stag[se - 1] == u'/';
+        std::u16string item;
+        if (sself) {
+          from = ab + 1;
+        } else {
+          size_t ce = XmlFindClose(raw, ab + 1, u"string");
+          if (ce == std::u16string::npos || ce > inner_end) break;
+          item = XmlDecodeRange(raw, ab + 1, ce);
+          size_t cgt = raw.find(u'>', ce);
+          from = (cgt == std::u16string::npos) ? inner_end : cgt + 1;
+        }
+        ObjHeader* is = AllocU16(state, item);
+        if (is != nullptr && !HashMapPutRef(state, set_map, is, present)) {
+          if (state.HasPendingException()) state.ClearException();
+        }
+      }
+      PutPrefEntry(state, map_h, key, set);
+      continue;
+    }
+    if (name != u"string" && name != u"int" && name != u"long" &&
+        name != u"float" && name != u"boolean") {
+      continue;
+    }
+    std::u16string text;
+    if (name == u"string") {
+      if (!self_close) {
+        size_t close = XmlFindClose(raw, pos, u"string");
+        if (close == std::u16string::npos) break;
+        text = XmlDecodeRange(raw, pos, close);
+        size_t cgt = raw.find(u'>', close);
+        pos = (cgt == std::u16string::npos) ? len : cgt + 1;
+      }
+    } else {
+      if (!XmlGetAttr(body, u"value", &text)) {
+        if (self_close) continue;
+        size_t close = XmlFindClose(raw, pos, name);
+        if (close == std::u16string::npos) break;
+        text = XmlDecodeRange(raw, pos, close);
+        size_t cgt = raw.find(u'>', close);
+        pos = (cgt == std::u16string::npos) ? len : cgt + 1;
+      }
+    }
+    ObjHeader* val = nullptr;
+    if (name == u"string") val = PrefStringValue(state, text);
+    else if (name == u"int") val = PrefIntValue(state, text);
+    else if (name == u"long") val = PrefLongValue(state, text);
+    else if (name == u"float") val = PrefFloatValue(state, text);
+    else if (name == u"boolean") val = PrefBoolValue(state, text);
+    PutPrefEntry(state, map_h, key, val);
+  }
+}
+
 Value PrefsLoad(VMState& state, VObject* self, const Value* a, size_t n, bool* ok) {
   (void)a;
   (void)n;
@@ -329,6 +635,11 @@ Value PrefsLoad(VMState& state, VObject* self, const Value* a, size_t n, bool* o
   if (raw_s->length <= 0) return Value{};
   std::u16string raw(reinterpret_cast<const char16_t*>(raw_s->chars()),
                      static_cast<size_t>(raw_s->length));
+  if (raw.find(u"<map") != std::u16string::npos ||
+      raw.find(u"<?xml") != std::u16string::npos) {
+    ParseXmlPrefs(state, raw, map_h);
+    return Value{};
+  }
   const bool v2 = raw.size() >= 3 && raw.compare(0, 3, u"v2\n") == 0;
   size_t nl = raw.find(u'\n');
   if (nl == std::u16string::npos) return Value{};

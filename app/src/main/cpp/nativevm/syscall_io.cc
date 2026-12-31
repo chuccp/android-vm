@@ -25,6 +25,27 @@
 #endif
 
 namespace nestvm::nativevm {
+static bool DbLogMatch(const std::string& p) {
+  return p.find("gb_v6.ans") != std::string::npos;
+}
+static void DbLog(const char* op, const std::string& path, long long a, long long b, long long rc) {
+  static std::mutex mu;
+  static std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+  static long long reads = 0, writes = 0, rbytes = 0, wbytes = 0;
+  static std::atomic<int> n{0};
+  std::lock_guard<std::mutex> lock(mu);
+  if (strcmp(op, "read") == 0) { ++reads; if (rc > 0) rbytes += rc; }
+  if (strcmp(op, "write") == 0) { ++writes; if (rc > 0) wbytes += rc; }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last >= std::chrono::seconds(1)) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDbgIO", "sum read=%lld rbytes=%lld write=%lld wbytes=%lld ms=%lld",
+        reads, rbytes, writes, wbytes, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count());
+    reads = writes = rbytes = wbytes = 0; last = now;
+  }
+  if ((strcmp(op, "read") != 0 && strcmp(op, "write") != 0) && n.fetch_add(1) < 100)
+    __android_log_print(ANDROID_LOG_INFO, "NestVmDbgIO", "%s %s a=%lld b=%lld rc=%lld", op, path.c_str(), a, b, rc);
+}
+
 using namespace syscall_internal;
 
 namespace {
@@ -255,9 +276,11 @@ GuestSyscallResult GuestSyscallDispatcher::OpenAt(const Arguments &arguments) {
       creating_new_file = true;
     }
   }
+  const bool odbg = DbLogMatch(guest_path);
   const int host_fd = ::openat(AT_FDCWD, resolved.host_path.c_str(),
                                HostOpenFlags(static_cast<int>(arguments[2])),
                                static_cast<mode_t>(arguments[3]));
+  if (odbg) DbLog("openat", guest_path, (long long)arguments[2], host_fd, host_fd < 0 ? -errno : host_fd);
 #if defined(__ANDROID__)
   if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
       (guest_path.find("/fonts/") != std::string::npos ||
@@ -375,6 +398,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   size_t virtual_offset = 0;
   std::string virtual_data;
   std::string virtual_guest_path;
+  std::string read_path;
   int flags = 0;
   std::shared_ptr<EventState> event;
   std::shared_ptr<TimerState> timer;
@@ -387,6 +411,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
       return GuestSyscallResult::Error(EBADF);
     host_fd = found->second.host_fd;
     flags = found->second.flags;
+    read_path = found->second.guest_path;
     event = found->second.event;
     timer = found->second.timer;
     signal_fd = found->second.signal_fd;
@@ -536,6 +561,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   }
   const ssize_t result =
       ::read(host_fd, reinterpret_cast<void *>(address), count);
+  if (DbLogMatch(read_path)) DbLog("read", read_path, (long long)count, (long long)fd, result < 0 ? -errno : result);
 #if defined(__ANDROID__)
   if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
     struct stat st{};
@@ -568,6 +594,7 @@ std::shared_ptr<EventState> event;
   int flags = 0;
   std::shared_ptr<MemfdState> memfd;
   VirtualDevice device = VirtualDevice::kNone;
+  std::string wr_path;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(fd);
@@ -578,6 +605,7 @@ std::shared_ptr<EventState> event;
       flags = found->second.flags;
       memfd = found->second.memfd;
       device = found->second.device;
+      wr_path = found->second.guest_path;
     }
   }
   if (timer || signal_fd) return GuestSyscallResult::Error(EINVAL);
@@ -651,6 +679,7 @@ std::shared_ptr<EventState> event;
   }
   const ssize_t result =
       ::write(host_fd, reinterpret_cast<const void *>(address), count);
+  if (DbLogMatch(wr_path)) DbLog("write", wr_path, (long long)count, (long long)fd, result < 0 ? -errno : result);
 #if defined(__ANDROID__)
   if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
     struct stat st{};
@@ -690,6 +719,7 @@ GuestSyscallResult GuestSyscallDispatcher::Pread(uint64_t fd, uint64_t address,
     virtual_data = found->second.virtual_data;
     virtual_guest_path = found->second.guest_path;
   }
+  const bool dbg_match = DbLogMatch(virtual_guest_path);
   if (count == 0)
     return GuestSyscallResult::Ok();
   if (count > SIZE_MAX || !address_space_.IsWritable(address, count)) {
@@ -714,6 +744,7 @@ GuestSyscallResult GuestSyscallDispatcher::Pread(uint64_t fd, uint64_t address,
   }
   const ssize_t result =
       ::pread(host_fd, reinterpret_cast<void *>(address), count, offset);
+  if (dbg_match) DbLog("pread", virtual_guest_path, (long long)count, (long long)offset, result < 0 ? -errno : result);
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
@@ -722,11 +753,13 @@ GuestSyscallResult GuestSyscallDispatcher::Pwrite(uint64_t fd, uint64_t address,
                                                   uint64_t count,
                                                   uint64_t offset) {
   std::shared_ptr<MemfdState> memfd;
+  std::string pw_path;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(fd);
     if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
     memfd = found->second.memfd;
+    pw_path = found->second.guest_path;
   }
   if (memfd != nullptr) {
     std::lock_guard<std::mutex> lock(memfd->mutex);
@@ -744,6 +777,7 @@ GuestSyscallResult GuestSyscallDispatcher::Pwrite(uint64_t fd, uint64_t address,
   }
   const ssize_t result =
       ::pwrite(host_fd, reinterpret_cast<const void *>(address), count, offset);
+  if (DbLogMatch(pw_path)) DbLog("pwrite", pw_path, (long long)count, (long long)offset, result < 0 ? -errno : result);
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
@@ -1218,10 +1252,12 @@ GuestSyscallResult GuestSyscallDispatcher::CloseRange(
 
 GuestSyscallResult GuestSyscallDispatcher::Lseek(uint64_t fd, int64_t offset,
                                                  int whence) {
+  std::string ls_path;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(fd);
     if (found == files_.end()) return GuestSyscallResult::Error(EBADF);
+    ls_path = found->second.guest_path;
     if (found->second.device == VirtualDevice::kFull) {
       return GuestSyscallResult::Ok();
     }
@@ -1230,6 +1266,7 @@ GuestSyscallResult GuestSyscallDispatcher::Lseek(uint64_t fd, int64_t offset,
   if (host_fd < 0)
     return GuestSyscallResult::Error(EBADF);
   const off_t result = ::lseek(host_fd, static_cast<off_t>(offset), whence);
+  if (DbLogMatch(ls_path)) DbLog("lseek", ls_path, offset, whence, result < 0 ? -errno : result);
   return result < 0 ? GuestSyscallResult::Error(errno)
                     : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
@@ -1564,6 +1601,8 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
   };
   const std::string mmap_label =
       anonymous ? std::string() : guest_mapping_name(arguments[4], "guest-mmap");
+  const bool mdbg = !anonymous && DbLogMatch(mmap_label);
+  if (mdbg) DbLog("mmap-entry", mmap_label, (long long)arguments[1], (long long)arguments[3], (long long)arguments[5]);
   const std::string mmap_file_label =
       anonymous ? std::string() : guest_mapping_name(arguments[4], "guest-mmap-file");
   if (fixed && (arguments[0] == 0 ||
@@ -1679,6 +1718,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
       return GuestSyscallResult::Error(EBADF);
     void *memory = ::mmap(nullptr, size, requested_protection, MAP_SHARED,
                           host_fd, static_cast<off_t>(arguments[5]));
+    if (mdbg) DbLog("mmap-shared", mmap_label, memory == MAP_FAILED ? -1 : (long long)size, memory == MAP_FAILED ? -(long long)errno : 0, (long long)arguments[5]);
     if (memory == MAP_FAILED)
       return GuestSyscallResult::Error(errno);
     if ((reinterpret_cast<uintptr_t>(memory) & (guest_page_size_ - 1)) != 0) {
@@ -1723,6 +1763,7 @@ GuestSyscallResult GuestSyscallDispatcher::Mmap(const Arguments &arguments) {
           void *memory = ::mmap(nullptr, size, requested_protection,
                                 MAP_PRIVATE, host_fd,
                                 static_cast<off_t>(arguments[5]));
+          if (mdbg) DbLog("mmap-private", mmap_label, memory == MAP_FAILED ? -1 : (long long)size, memory == MAP_FAILED ? -(long long)errno : 0, (long long)arguments[5]);
           if (memory != MAP_FAILED) {
             if ((reinterpret_cast<uintptr_t>(memory) &
                  (guest_page_size_ - 1)) != 0) {

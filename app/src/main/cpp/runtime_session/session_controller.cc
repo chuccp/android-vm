@@ -349,7 +349,18 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
     nestvm::runtime::ResetDeviceContextForSession();
     struct ShutdownHookScope {
       nestvm::runtime::VMState* state;
-      ~ShutdownHookScope() { nestvm::runtime::RunRuntimeShutdownHooks(*state); }
+      ~ShutdownHookScope() {
+        // 会话已请求停止或已进入收卷（quit/最近任务关闭等）时，guest 运行时与
+        // native 线程环境已在会话主体内销毁；此时再回调 guest Java 代码会触发
+        // 悬空 JNIEnv/NativeManager 崩溃（且收卷中调用也会立刻被取消拒绝）。
+        if (state == nullptr) return;
+        if (state->session_stop_requested.load(std::memory_order_acquire) ||
+            state->execution_cancel_requested.load(std::memory_order_acquire)) {
+          state->guest.services.shutdown_hooks.clear();
+          return;
+        }
+        nestvm::runtime::RunRuntimeShutdownHooks(*state);
+      }
     } shutdown_hooks{&state};
     state.heap = &heap;
     state.intern = &intern;

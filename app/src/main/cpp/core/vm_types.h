@@ -462,8 +462,10 @@ struct VClass : ObjHeader {
   // 虚调用派发缓存（ART vtable/IMT 等价最小面）：resolved method -> 实现。
   // 首次调用走 FindInterfaceImpl 线性签名查找，之后 O(1)/小表线性命中；
   // 多 Carrier 并发访问，interpreter.cc 按类地址条带加锁。上限 64 项，
-  // 满则清空重建。
-  std::vector<std::pair<const VMethod*, VMethod*>> dispatch_cache;
+  // 满后按 dispatch_cache_next 轮转覆盖最旧项（不再整表清空，避免该类
+  // 所有调用点周期性重新走一遍线性解析）。
+  std::vector<std::pair<VMethod*, VMethod*>> dispatch_cache;
+  uint32_t dispatch_cache_next = 0;  // 轮转覆盖下标（仅条带锁内读写）
   // GC 实例引用槽缓存（首次标记时沿 super_class 链预计算，避免每对象
   // 重复遍历字段表 + 逐字段字符串类型判别）。
   std::vector<uint32_t> gc_ref_field_offsets;

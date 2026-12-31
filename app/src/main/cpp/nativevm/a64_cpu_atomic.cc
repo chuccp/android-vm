@@ -157,7 +157,10 @@ bool A64Cpu::ExecuteAtomicMemory(uint32_t instruction,
       *handled = true; return Fault(A64FaultKind::kAlignment, address,
                    "unaligned atomic access", error);
     }
-    const uint64_t mask = WidthMask((encoded_size + 1) * 8);
+    // 掩码必须取操作宽度：size 已是 1<<encoded_size 字节，而 (encoded_size + 1) * 8
+    // 会把 32/64 位原子算成 24/32 位，0xFFFFFFFF 的操作数被截成 0x00FFFFFF
+    // （实测让 guest 的 fetch_add(-1) 变成 +0x00FFFFFF，引用计数每次漂移 2^24）。
+    const uint64_t mask = WidthMask(static_cast<unsigned>(size) * 8);
     const uint64_t operand = ReadZ(operand_register) & mask;
     GuestAtomicOperation atomic_operation;
     switch (operation) {
@@ -255,14 +258,20 @@ bool A64Cpu::ExecuteAtomicMemory(uint32_t instruction,
       *handled = true; return Fault(A64FaultKind::kAlignment, address,
                    "unaligned compare-exchange", error);
     }
-    const uint64_t mask = WidthMask((encoded_size + 1) * 8);
+    // 同 LSE 分支：CAS 的比较值与新值必须按操作宽度取掩码。
+    const uint64_t mask = WidthMask(static_cast<unsigned>(size) * 8);
     const uint64_t expected = ReadZ(expected_register) & mask;
     uint64_t old = 0;
     if (!address_space_.CompareExchange(address, size, expected,
                                         ReadZ(desired_register) & mask, &old)) {
       *handled = true; return MemoryFault(address, "compare-exchange", error);
     }
-    WriteZ(desired_register, old, encoded_size == 3);
+    // CAS <Xs>, <Xt>, [Xn]：比较值在 Xs、新值在 Xt，且无论成败 Xs 都必须接收
+    // 内存旧值（ARM ARM：X[s] = oldvalue；CASP 分支同理写回期望寄存器对）。
+    // 旧实现把旧值写进 Xt，调用方拿 Xs 判断 CAS 成败时就永远成立——无锁队列的
+    // 失败 CAS 被当成成功，同一个元素会被两个消费者同时取走并二次析构，
+    // 进而在对象析构路径踩到虚表 deleting-dtor 槽位触发 llvm.trap。
+    WriteZ(expected_register, old, encoded_size == 3);
     ClearExclusiveMonitor();
     context_.pc += 4;
     *handled = true; return true;

@@ -407,6 +407,21 @@ class GuestThreadManager {
   void ResetMutexesAfterForkChild();
   void DumpRunningThreadsPcDiag();
   void StartThreadPcDiagIfRequested();
+  // 临时诊断：debug.nestvm.gdump=1 时打印全部 guest 原生线程（含阻塞态）的
+  // pc/lr/sp 与 fp 链回溯，用于定位 guest 侧「既无请求也无崩溃」的静默卡死。
+  // describer 由 NativeRuntime 提供，把 guest 地址翻译成「模块+偏移」。
+  void SetModuleDescriber(std::function<std::string(uint64_t)> describer) {
+    module_describer_ = std::move(describer);
+  }
+  void DumpAllThreadsForDiag();
+  // 诊断：debug.nestvm.waitgraph=1 时登记/清除每线程当前阻塞原语，并周期打印
+  // 「谁持有哪把 guest mutex、持有者自己又在等什么」的等待图，用于定位跨层死锁
+  // （Java 监视器 ↔ guest pthread mutex 互等）。默认关闭。
+  bool WaitGraphDiagEnabled();
+  void SetBlockRecord(uint32_t tid, const char* kind, uint64_t address,
+                      uint64_t aux);
+  void ClearBlockRecord(uint32_t tid);
+  void DumpWaitGraphForDiag();
 
  private:
   GuestThread* CreateThread(bool main, const GuestThreadAttributes& attributes,
@@ -459,6 +474,19 @@ class GuestThreadManager {
   size_t active_carriers_ = 0;
   bool shutting_down_ = false;
   std::condition_variable carriers_finished_;
+  // 仅诊断用：地址 → 「模块+偏移」文本，缺省为空实现。
+  std::function<std::string(uint64_t)> module_describer_;
+  // 仅诊断用：每线程当前阻塞原语（debug.nestvm.waitgraph=1）。
+  struct BlockRecord {
+    const char* kind = nullptr;
+    uint64_t address = 0;
+    uint64_t aux = 0;
+    int64_t since_ms = 0;
+    // 阻塞发生时本线程的宿主 tid（Java 挂接线程的 host_tid_ 恒为 -1）。
+    int host = -1;
+  };
+  std::mutex block_diag_mutex_;
+  std::map<uint32_t, BlockRecord> block_records_;
 };
 
 }  // namespace nestvm::nativevm

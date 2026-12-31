@@ -426,19 +426,24 @@ Value VmDialogUpdateWindow(VMState& state, VObject* self, const Value* args, siz
   const int32_t width = static_cast<int32_t>(args[1].i);
   const int32_t height = static_cast<int32_t>(args[2].i);
   const int32_t gravity = static_cast<int32_t>(args[3].i);
+  float dim = n >= 5 ? args[4].f : 0.0f;
+  if (dim < 0.0f) dim = 0.0f;
+  if (dim > 1.0f) dim = 1.0f;
   bool found = false;
   DialogEntry updated;
   {
     std::lock_guard<std::mutex> lk(g_dialog_mu);
     for (auto& e : Registry()) {
       if (e.owner == &state && e.window == window) {
-        if (e.width == width && e.height == height && e.gravity == gravity) {
+        if (e.width == width && e.height == height && e.gravity == gravity &&
+            e.dim == dim) {
           found = true;
           break;
         }
         e.width = width;
         e.height = height;
         e.gravity = gravity;
+        e.dim = dim;
         updated = e;
         found = true;
         break;

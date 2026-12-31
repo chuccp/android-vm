@@ -181,7 +181,7 @@ size_t A64JitGlobalBlockLimit();
 // 门槛 16 时编译降到 19.6 万次、JIT 代码 89MB，内存与 CPU 抖动同时大幅下降。
 // 解释器不认识的指令由 TryArmInterpreterJitFallback 强制编译并重试；
 // debug.nestvm.jitthreshold=N 可覆盖（0 = 恢复执行即编译）。
-inline constexpr uint32_t kA64JitHotnessThreshold = 16384;
+inline constexpr uint32_t kA64JitHotnessThreshold = 64;
 uint32_t A64JitHotnessThreshold();
 // 因热度不足而推迟编译的次数，以及因全局块预算被拒绝编译的次数。
 inline std::atomic<uint64_t>& A64JitDeferredStorage() {
@@ -305,6 +305,7 @@ void NoteNativeDirectEntry(uint64_t pc);
 
 extern "C" uint64_t NestVmResolveDirectExternalStub(uint64_t token);
 extern "C" uint64_t NestVmRewriteDirectGuestCodePointer(uint64_t value);
+extern "C" uint64_t NestVmResolveDirectGuestCallStub(uint64_t stub);
 
 class A64Cpu {
 public:
@@ -594,6 +595,9 @@ private:
   // 首次编译前 calloc 一次：大块 calloc 走匿名映射，未触碰的页不常驻。
   static constexpr size_t kChainCacheSize = 4096;
   ChainCacheEntry* chain_cache_ = nullptr;
+  // 链式出口未命中目标的一次性编译提示：该目标已处于热点 JIT 循环中，
+  // 下一次分派直接绕过热度门槛编译，避免继续落回解码块解释器。
+  uint64_t chain_exit_hot_pc_ = 0;
   // 复用的临时向量：TouchChainResidentSharedBlocks / TrimLocalNativeBlockTable
   // 在热路径上被调用数万次，之前每次 reserve(256) 产生 200+MB/30s 的
   // malloc/free 抖动（bigalloc 实测），并把 scudo 的 PSS 撑大。

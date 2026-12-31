@@ -88,6 +88,24 @@ bool SameSignature(const VMethod& a, const VMethod& b) {
   return a.name == b.name && a.return_type == b.return_type && a.param_types == b.param_types;
 }
 
+// vtable 链接辅助键：按 (name, proto) 哈希，仅在大虚表时启用，避免 O(v²)。
+struct VMethodSigHash {
+  size_t operator()(const VMethod* m) const noexcept {
+    size_t h = std::hash<std::string_view>{}(m->name);
+    auto mix = [&h](size_t v) {
+      h ^= v + static_cast<size_t>(0x9e3779b97f4a7c15ull) + (h << 6) + (h >> 2);
+    };
+    mix(std::hash<std::string_view>{}(m->return_type));
+    for (const auto& p : m->param_types) mix(std::hash<std::string_view>{}(p));
+    return h;
+  }
+};
+struct VMethodSigEqual {
+  bool operator()(const VMethod* a, const VMethod* b) const noexcept {
+    return SameSignature(*a, *b);
+  }
+};
+
 // 接口方法解析闭包（JLS：方法解析含超接口）：invoke-interface 命中
 // 超接口声明（如 java.util.Set.iterator() 声明于 Collection——vendored
 // overlay 的 Set 只补静态面，抽象面沿 Collection 继承）时，super 链未命中
@@ -1058,16 +1076,34 @@ bool ClassLinker::LinkClass(VClass* klass) {
   // 预分配最终容量（父表 + 本类虚方法数上限）：避免 push_back 几何扩容
   // 留下 25%~50% 的容量浪费（Zhihu ~1000 个 vtable 合计多占 MB 级）。
   klass->vtable.reserve(klass->vtable.size() + klass->virtual_methods.size());
-  for (auto& m : klass->virtual_methods) {
-    bool replaced = false;
-    for (VMethod*& slot_m : klass->vtable) {
-      if (SameSignature(*slot_m, m)) {
-        slot_m = &m;
-        replaced = true;
-        break;
+  // 大虚表用一次性 (name, proto) -> 槽位哈希定位覆盖，避免逐方法线性扫表
+  // O(v²)；小表保持线性避免哈希开销倒挂。均保持「同签名覆盖既有槽位、
+  // 否则按声明顺序追加」语义。
+  if (klass->vtable.size() + klass->virtual_methods.size() > 32) {
+    std::unordered_map<const VMethod*, uint32_t, VMethodSigHash, VMethodSigEqual> slots;
+    slots.reserve(klass->vtable.size() + klass->virtual_methods.size());
+    for (uint32_t i = 0; i < klass->vtable.size(); ++i) slots.emplace(klass->vtable[i], i);
+    for (auto& m : klass->virtual_methods) {
+      auto it = slots.find(&m);
+      if (it != slots.end()) {
+        klass->vtable[it->second] = &m;
+      } else {
+        slots.emplace(&m, static_cast<uint32_t>(klass->vtable.size()));
+        klass->vtable.push_back(&m);
       }
     }
-    if (!replaced) klass->vtable.push_back(&m);
+  } else {
+    for (auto& m : klass->virtual_methods) {
+      bool replaced = false;
+      for (VMethod*& slot_m : klass->vtable) {
+        if (SameSignature(*slot_m, m)) {
+          slot_m = &m;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) klass->vtable.push_back(&m);
+    }
   }
 
   klass->status = ClassStatus::kResolved;

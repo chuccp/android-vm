@@ -17,14 +17,32 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
   // ---- android.util.Log（stderr 落点） ----
   VClass* log = MakeClass(linker, &all, "Landroid/util/Log;", object, 0, kAccPublic | kAccFinal);
   if (log != nullptr) {
-    AddIntrinsicMethod(log, "d", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogD);
-    AddIntrinsicMethod(log, "i", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogI);
-    AddIntrinsicMethod(log, "w", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogW);
-    AddIntrinsicMethod(log, "e", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogE);
-    AddIntrinsicMethod(log, "v", {"Ljava/lang/String;", "Ljava/lang/String;"}, "I", stat, LogV);
+    const std::vector<std::string> str2 = {"Ljava/lang/String;", "Ljava/lang/String;"};
+    const std::vector<std::string> str3 = {"Ljava/lang/String;", "Ljava/lang/String;",
+                                           "Ljava/lang/Throwable;"};
+    AddIntrinsicMethod(log, "d", str2, "I", stat, LogD);
+    AddIntrinsicMethod(log, "d", str3, "I", stat, LogD);
+    AddIntrinsicMethod(log, "i", str2, "I", stat, LogI);
+    AddIntrinsicMethod(log, "i", str3, "I", stat, LogI);
+    AddIntrinsicMethod(log, "w", str2, "I", stat, LogW);
+    AddIntrinsicMethod(log, "w", str3, "I", stat, LogW);
+    AddIntrinsicMethod(log, "w", {"Ljava/lang/String;", "Ljava/lang/Throwable;"}, "I",
+                       stat, LogWThrowable);
+    AddIntrinsicMethod(log, "e", str2, "I", stat, LogE);
+    AddIntrinsicMethod(log, "e", str3, "I", stat, LogE);
+    AddIntrinsicMethod(log, "v", str2, "I", stat, LogV);
+    AddIntrinsicMethod(log, "v", str3, "I", stat, LogV);
+    AddIntrinsicMethod(log, "wtf", str2, "I", stat, LogE);
+    AddIntrinsicMethod(log, "wtf", str3, "I", stat, LogE);
+    AddIntrinsicMethod(log, "wtf", {"Ljava/lang/String;", "Ljava/lang/Throwable;"}, "I",
+                       stat, LogWThrowable);
+    AddIntrinsicMethod(log, "isLoggable", {"Ljava/lang/String;", "I"}, "Z", stat,
+                       LogIsLoggable);
     AddIntrinsicMethod(log, "println", {"I", "Ljava/lang/String;", "Ljava/lang/String;"}, "I",
                        stat, LogPrintln);
     AddIntrinsicMethod(log, "getStackTraceString", {"Ljava/lang/Throwable;"},
+                       "Ljava/lang/String;", stat, LogGetStackTraceString);
+    AddIntrinsicMethod(log, "formatThrowable", {"Ljava/lang/Throwable;"},
                        "Ljava/lang/String;", stat, LogGetStackTraceString);
   }
 

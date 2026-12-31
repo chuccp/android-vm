@@ -77,4 +77,34 @@ public class Process {
     public static int[] getExclusiveCores() {
         return new int[0];
     }
+
+    /** AOSP 兼容：按字段名从 /proc 文件中读取对应行，缺失字段返回空串。 */
+    public static String[] readProcLines(String path, String[] reqFields) {
+        int n = reqFields == null ? 0 : reqFields.length;
+        String[] out = new String[n];
+        for (int i = 0; i < n; i++) out[i] = "";
+        if (n == 0 || path == null) return out;
+        java.io.BufferedReader reader = null;
+        try {
+            reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(path), "UTF-8"));
+            String line;
+            while ((line = reader.readLine()) != null) {
+                int colon = line.indexOf(':');
+                if (colon <= 0) continue;
+                String name = line.substring(0, colon).trim();
+                for (int i = 0; i < n; i++) {
+                    if (name.equals(reqFields[i])) {
+                        out[i] = line.substring(colon + 1).trim();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (reader != null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return out;
+    }
 }

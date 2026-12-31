@@ -128,9 +128,46 @@ uint64_t JitHostPc(const ucontext_t* context) {
 #endif
 }
 
+int ResolveActiveGuestX18Reg(const JitFaultScope* scope,
+                             const ucontext_t* context,
+                             uint64_t* out_spill_x18,
+                             bool* out_has_spill_x18) {
+  int reg = scope->guest_x18_host_reg;
+  *out_spill_x18 = 0;
+  *out_has_spill_x18 = false;
+  uint64_t frame = 0;
+#if defined(__APPLE__)
+  frame = context->uc_mcontext->__ss.__x[18];
+#elif defined(__ANDROID__)
+  frame = context->uc_mcontext.regs[18];
+#endif
+  if (frame > 0x1000u && (frame & 7u) == 0) {
+    uint64_t spill = 0;
+    std::memcpy(&spill, reinterpret_cast<const void*>(frame + 240),
+                sizeof(spill));
+    *out_spill_x18 = spill;
+    *out_has_spill_x18 = true;
+    uint64_t meta_ptr = 0;
+    std::memcpy(&meta_ptr, reinterpret_cast<const void*>(frame + 208),
+                sizeof(meta_ptr));
+    if (meta_ptr != 0) {
+      int32_t alias = -1;
+      std::memcpy(&alias,
+                  reinterpret_cast<const char*>(meta_ptr) +
+                      offsetof(A64JitBlockMeta, guest_x18_host_reg),
+                  sizeof(alias));
+      if (alias >= 0 && alias <= 28) reg = alias;
+    }
+  }
+  return reg;
+}
+
 void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
   A64ThreadContext& guest = scope->cpu->context();
-  const int guest_x18_host_reg = scope->guest_x18_host_reg;
+  uint64_t spill_x18 = 0;
+  bool has_spill_x18 = false;
+  const int guest_x18_host_reg =
+      ResolveActiveGuestX18Reg(scope, context, &spill_x18, &has_spill_x18);
 #if defined(__APPLE__)
   const auto& state = context->uc_mcontext->__ss;
   for (int index = 0; index <= 17; ++index) {
@@ -147,6 +184,8 @@ void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
   }
   if (guest_x18_host_reg >= 0 && guest_x18_host_reg <= 28) {
     guest.x[18] = state.__x[guest_x18_host_reg];
+  } else if (has_spill_x18) {
+    guest.x[18] = spill_x18;
   }
   guest.x[29] = state.__fp;
   guest.x[30] = state.__lr;
@@ -171,6 +210,8 @@ void CaptureJitFaultContext(JitFaultScope* scope, const ucontext_t* context) {
   }
   if (guest_x18_host_reg >= 0 && guest_x18_host_reg <= 28) {
     guest.x[18] = state.regs[guest_x18_host_reg];
+  } else if (has_spill_x18) {
+    guest.x[18] = spill_x18;
   }
   guest.x[29] = state.regs[29];
   guest.x[30] = state.regs[30];

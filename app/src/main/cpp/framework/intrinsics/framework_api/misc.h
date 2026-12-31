@@ -72,6 +72,8 @@ Value InstrNewApplication(VMState& state, VObject* self, const Value* args, size
 Value LogD(VMState& s, VObject* o, const Value* a, size_t n, bool* ok);
 Value LogE(VMState& s, VObject* o, const Value* a, size_t n, bool* ok);
 Value LogGetStackTraceString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LogIsLoggable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value LogWThrowable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value LogI(VMState& s, VObject* o, const Value* a, size_t n, bool* ok);
 Value LogPrintln(VMState& s, VObject* o, const Value* a, size_t n, bool* ok);
 Value LogV(VMState& s, VObject* o, const Value* a, size_t n, bool* ok);

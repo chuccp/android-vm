@@ -4,6 +4,7 @@
 #include "framework/intrinsics/framework_app_common.h"
 #include "common/text_utf.h"
 #include <chrono>
+#include <cstdio>
 #include <android/log.h>
 
 // 【GMP 多 Carrier】本文件内的会话上下文全局量（PackageManager/ApplicationInfo
@@ -1604,10 +1605,9 @@ Value CtxGetSharedPreferences(VMState& state, VObject* self, const Value* args, 
 }
 
 // ---- android.content.VmPrefsStore：SharedPreferencesImpl 落盘钩子 ----
-// lib SP 面（android.content.SharedPreferencesImpl）是进程内 Map；本钩子把
-// 键值表落到 <ctxDataRoot>/shared_prefs/<name>.xml（与 AOSP 路径同源），
-// 让 guest 账户/配置跨会话持久化——实测账户初始化依赖本地 guest 账户，不落盘
-// 则每次启动 currentAccount 为空，Zonfig 配置拉取失败（无首页 tab）。
+// 持久化到 <ctxDataRoot>/shared_prefs/<name>.xml（AOSP 路径与 XML 格式同源），
+// 采用临时文件 + rename 原子替换，让 guest 账户/配置跨会话可靠持久化，
+// 并可与外部标准 SharedPreferences XML 互操作。
 namespace {
 std::string PrefsStorePath(const std::string& name) {
   return CtxDataRoot() + "/shared_prefs/" + name + ".xml";
@@ -1649,11 +1649,31 @@ Value VmPrefsWrite(VMState& state, VObject*, const Value* args, size_t n, bool* 
   }
   EnsureDirPath(CtxDataRoot() + "/shared_prefs");
   std::string data = Mutf8Arg(args[1]);
-  std::ofstream out(PrefsStorePath(name), std::ios::binary | std::ios::trunc);
-  if (out) {
-    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  const std::string path = PrefsStorePath(name);
+  const std::string tmp = path + ".tmp";
+  bool ok_write = false;
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (out) {
+      out.write(data.data(), static_cast<std::streamsize>(data.size()));
+      out.flush();
+      ok_write = out.good();
+    }
   }
-  NESTVM_VERBOSE_LOGI("NestVmPrefsWr", "%s bytes=%zu", name.c_str(), data.size());
+  if (ok_write) {
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+      std::remove(tmp.c_str());
+      ok_write = false;
+    }
+  } else {
+    std::remove(tmp.c_str());
+  }
+  NESTVM_VERBOSE_LOGI("NestVmPrefsWr", "%s bytes=%zu ok=%d", name.c_str(), data.size(),
+                      ok_write ? 1 : 0);
+  if (name == "toolbox" || data.find("recommendTools") != std::string::npos) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmPrefsWr", "%s bytes=%zu ok=%d head=%.120s",
+                        name.c_str(), data.size(), ok_write ? 1 : 0, data.c_str());
+  }
   return Value{};
 }
 

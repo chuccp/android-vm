@@ -1,7 +1,7 @@
 # libnestvm.so —— DEX 运行时（无 ART/AOSP 编译依赖）
 # Targets follow dependency direction; directories are source organization.
 cmake_minimum_required(VERSION 3.22.1)
-project(nestvm CXX ASM)
+project(nestvm C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -110,6 +110,14 @@ add_library(nestvm_hostbridge STATIC
 )
 target_link_libraries(nestvm_hostbridge PRIVATE nestvm_model)
 
+# mbedTLS：静态内置，供 guest 进程内原生 TLS 传输使用。
+file(GLOB NESTVM_MBEDTLS_SOURCES
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/library/*.c)
+add_library(nestvm_mbedtls STATIC ${NESTVM_MBEDTLS_SOURCES})
+target_include_directories(nestvm_mbedtls PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include)
+target_compile_options(nestvm_mbedtls PRIVATE -w -O2)
+
 add_library(nestvm_runtime STATIC
   core/object_model.cc
   core/process_context.cc
@@ -161,13 +169,14 @@ add_library(nestvm_runtime STATIC
   core/builtins_exceptions.cc
   core/builtins_classloader.cc
   core/tls_bridge.cc
+  core/native_tls.cc
   core/skia_path_worker.cc
   core/sqlite_worker.cc
   core/intern_table.cc
   core/gc.cc
 )
 
-target_link_libraries(nestvm_runtime PUBLIC nestvm_model nestvm_classpath PRIVATE nestvm_hostbridge nestvm_runtime_primitives z)
+target_link_libraries(nestvm_runtime PUBLIC nestvm_model nestvm_classpath PRIVATE nestvm_hostbridge nestvm_runtime_primitives nestvm_mbedtls z)
 
 add_library(nestvm_jni STATIC
   native_binding/native_jni_runtime.cc

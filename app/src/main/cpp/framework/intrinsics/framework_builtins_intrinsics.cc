@@ -723,6 +723,7 @@ void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op)
     DestroyServiceIfIdle(state, op.descriptor);
     return;
   }
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "onBind binder=%p pending=%d", binder_value.ref, state.HasPendingException() ? 1 : 0);
   record.bindings.push_back({connection, static_cast<VObject*>(binder_value.ref), op.intent});
   record.last_bind_intent = op.intent;
   record.last_binder = static_cast<VObject*>(binder_value.ref);
@@ -730,9 +731,11 @@ void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op)
   connected_args[0].ref = op.component_name;
   connected_args[1].ref = binder_value.ref;
   Value connected_result{};
-  if (!CallVirtual(state, connection, "onServiceConnected",
+  bool connected = CallVirtual(state, connection, "onServiceConnected",
                    {"Landroid/content/ComponentName;", "Landroid/os/IBinder;"}, "V",
-                   connected_args, 2, &connected_result)) {
+                   connected_args, 2, &connected_result);
+  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "onServiceConnected ok=%d pending=%d", connected ? 1 : 0, state.HasPendingException() ? 1 : 0);
+  if (!connected) {
     record.bindings.pop_back();
     DestroyServiceIfIdle(state, op.descriptor);
     return;

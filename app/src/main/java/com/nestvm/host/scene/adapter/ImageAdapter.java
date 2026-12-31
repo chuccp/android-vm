@@ -49,7 +49,6 @@ public final class ImageAdapter implements HostWidgetAdapter {
         }
         String key = cacheKey(node);
         if (!key.equals(state.cacheKey)) {
-            Bitmap oldBitmap = state.bitmap;
             Bitmap bitmap = NodeImageSupport.load(environment,
                     view.getContext(), node);
             if (bitmap == null && (node.imageResourceId != 0
@@ -61,10 +60,6 @@ public final class ImageAdapter implements HostWidgetAdapter {
             }
             state.cacheKey = key;
             state.bitmap = bitmap;
-            if (oldBitmap != null && oldBitmap != bitmap
-                    && !oldBitmap.isRecycled()) {
-                oldBitmap.recycle();
-            }
         }
         view.setScaleType(scaleType(node.imageScaleType));
         int imageTint = node.imageTint != 0 ? node.imageTint : node.backgroundTint;
@@ -93,9 +88,7 @@ public final class ImageAdapter implements HostWidgetAdapter {
         }
         if (binding.adapterState instanceof State) {
             State state = (State) binding.adapterState;
-            if (state.bitmap != null && !state.bitmap.isRecycled()) {
-                state.bitmap.recycle();
-            }
+            // Bitmap 由 SceneAdapterEnvironment 共享缓存持有，会话收尾统一回收。
             state.bitmap = null;
         }
         binding.adapterState = null;
@@ -103,8 +96,7 @@ public final class ImageAdapter implements HostWidgetAdapter {
 
     private String cacheKey(SceneNode node) {
         if (node.guestImageResource != 0) {
-            return "guest:" + node.processId + ":" + node.windowId + ":"
-                    + node.guestImageResource + ":" + node.generation;
+            return "guest:" + node.guestImageResource;
         }
         if (node.imageResourceId != 0) {
             SceneResource resource = environment.resource(node.imageResourceId);
@@ -112,9 +104,7 @@ public final class ImageAdapter implements HostWidgetAdapter {
             long hash = resource.contentHash != 0
                     ? resource.contentHash
                     : resource.bytesHash();
-            return "resource:" + node.processId + ":" + node.windowId + ":"
-                    + resource.processId + ":" + node.imageResourceId + ":"
-                    + resource.generation + ":" + hash;
+            return "resource:" + hash;
         }
         return "none:" + node.processId + ":" + node.windowId + ":"
                 + node.generation;

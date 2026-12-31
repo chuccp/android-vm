@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <pthread.h>
 #include <thread>
@@ -130,8 +131,15 @@ class ForkSafeRecursiveMutex {
 
   void Wake() {
 #if defined(__linux__) || defined(__ANDROID__)
+    // 必须唤醒全部等待者：只唤醒 1 个会丢唤醒。等待者在睡之前把 state_ 从 1
+    // 置成 2；解锁时 previous==2 才 Wake(1)。被唤醒的那一个拿锁后 state_ 回到
+    // 1（没人再把它置回 2），它解锁时 previous==1 不触发 Wake，剩下的等待者
+    // 就再无唤醒来源，永久滞留在一把其实已经空闲的锁上。
+    // 实测 dlsym 路径 module_mutex_ 上出现两个等待者，后到者永久睡死，
+    // 而它当时持有 3 个 Java monitor，直接拖死 SecurityGuard 初始化与整条
+    // 网络请求链（地图瓦片因此一个都发不出去）。
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(&state_),
-            FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 #endif
   }
 

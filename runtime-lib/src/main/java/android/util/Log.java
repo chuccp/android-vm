@@ -96,6 +96,9 @@ public final class Log {
     }
 
     public static String getStackTraceString(Throwable tr) {
+        if (tr != null) {
+            try { Log.w("NestVmTrace", "stackstr " + tr); } catch (Throwable ignored) {}
+        }
         return tr == null ? "" : tr.toString();
     }
 }

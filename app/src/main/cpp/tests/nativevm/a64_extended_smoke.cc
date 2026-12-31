@@ -1764,6 +1764,19 @@ bool TestStructuredMemory(A64Cpu& cpu, GuestAddressSpace& memory,
   memory.ReadU32(acquire_data, &acquire_value);
   pass &= ldaddal.ok && cpu.context().x[1] == 5 && acquire_value == 8;
 
+  // 回归：32 位 LSE 原子的操作数必须按 32 位取掩码。曾被算成 24 位，把
+  // fetch_add(-1) 的 0xFFFFFFFF 截成 +0x00FFFFFF，引用计数每次漂移 2^24。
+  memory.WriteU32(acquire_data, 0x00F44E9Fu);
+  A64CallResult ldaddal_neg = Run(cpu, memory, base,
+                                  {
+                                      0xB8E00041u,  // ldaddal w0,w1,[x2]
+                                      0xD65F03C0u,
+                                  },
+                                  {0xFFFFFFFFu, 0, acquire_data});
+  memory.ReadU32(acquire_data, &acquire_value);
+  pass &= ldaddal_neg.ok && cpu.context().x[1] == 0x00F44E9Fu &&
+          acquire_value == 0x00F44E9Eu;
+
   memory.WriteU32(acquire_data, 8);
   A64CallResult swpal = Run(cpu, memory, base,
                             {
@@ -1773,6 +1786,46 @@ bool TestStructuredMemory(A64Cpu& cpu, GuestAddressSpace& memory,
                             {0x55, 0, acquire_data});
   memory.ReadU32(acquire_data, &acquire_value);
   pass &= swpal.ok && cpu.context().x[1] == 8 && acquire_value == 0x55;
+
+  // 回归：CAS 必须把内存旧值写回「期望寄存器 Xs」，而不是新值寄存器 Xt。旧实现
+  // 写错寄存器后，调用方拿 Xs 判断 CAS 成败就永远成立——无锁队列的失败 CAS 被
+  // 当成成功，同一个元素会被两个消费者同时取走并二次析构（实测高德地图引擎因此
+  // 在 libamapr.so 踩到虚表 deleting-dtor 槽位的 llvm.trap）。
+  memory.WriteU32(acquire_data, 7);
+  A64CallResult casal_hit = Run(cpu, memory, base,
+                                {
+                                    0x88E0FC41u,  // casal w0,w1,[x2]
+                                    0xD65F03C0u,
+                                },
+                                {7, 9, acquire_data});
+  memory.ReadU32(acquire_data, &acquire_value);
+  pass &= casal_hit.ok && acquire_value == 9 && cpu.context().x[0] == 7 &&
+          cpu.context().x[1] == 9;
+  if (!casal_hit.ok || acquire_value != 9 || cpu.context().x[0] != 7 ||
+      cpu.context().x[1] != 9) {
+    std::cerr << "casal hit: ok=" << casal_hit.ok << " mem=0x" << std::hex
+              << acquire_value << " x0=0x" << cpu.context().x[0] << " x1=0x"
+              << cpu.context().x[1] << std::dec
+              << " error=" << casal_hit.error << "\n";
+  }
+
+  memory.WriteU32(acquire_data, 7);
+  A64CallResult casal_miss = Run(cpu, memory, base,
+                                 {
+                                     0x88E0FC41u,  // casal w0,w1,[x2]
+                                     0xD65F03C0u,
+                                 },
+                                 {3, 9, acquire_data});
+  memory.ReadU32(acquire_data, &acquire_value);
+  pass &= casal_miss.ok && acquire_value == 7 && cpu.context().x[0] == 7 &&
+          cpu.context().x[1] == 9;
+  if (!casal_miss.ok || acquire_value != 7 || cpu.context().x[0] != 7 ||
+      cpu.context().x[1] != 9) {
+    std::cerr << "casal miss: ok=" << casal_miss.ok << " mem=0x" << std::hex
+              << acquire_value << " x0=0x" << cpu.context().x[0] << " x1=0x"
+              << cpu.context().x[1] << std::dec
+              << " error=" << casal_miss.error << "\n";
+  }
 
   A64CallResult aligned_fault = Run(cpu, memory, base,
                                     {

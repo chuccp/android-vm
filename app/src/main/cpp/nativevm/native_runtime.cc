@@ -96,7 +96,21 @@ NativeRuntime::NativeRuntime()
       threads_(std::make_unique<GuestThreadManager>(
           address_space_,
           [this](uint64_t token, A64Cpu &cpu, std::string *error) {
-            return HandleExternal(token, cpu, error);
+            const bool ok = HandleExternal(token, cpu, error);
+            if (!ok) {
+              std::string nm;
+              ExternalNameForToken(token, &nm);
+              __android_log_print(
+                  ANDROID_LOG_ERROR, "NestVmExtFail",
+                  "name=%s token=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx err=%s",
+                  nm.c_str(), (unsigned long long)token,
+                  (unsigned long long)cpu.ReadX(0),
+                  (unsigned long long)cpu.ReadX(1),
+                  (unsigned long long)cpu.ReadX(2),
+                  (unsigned long long)cpu.ReadX(3),
+                  error != nullptr ? error->c_str() : "");
+            }
+            return ok;
           },
           [this](A64Cpu &cpu, std::string *error) {
             return HandleGuestSyscall(cpu, error);
@@ -129,6 +143,18 @@ NativeRuntime::NativeRuntime()
       [this](GuestThread &thread, A64Cpu &cpu, std::string *error) {
         return RunThreadKeyDestructors(thread, cpu, error);
       });
+  // 诊断用：guest 地址 → 「模块+偏移」，供 gdump 打印可读回溯。
+  threads_->SetModuleDescriber([this](uint64_t address) {
+    const uint64_t base = FindModuleBaseAt(address);
+    if (base == 0) return std::string();
+    std::string path = FindModulePathAt(address);
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) path = path.substr(slash + 1);
+    char text[128];
+    std::snprintf(text, sizeof(text), "%s+0x%llx", path.c_str(),
+                  static_cast<unsigned long long>(address - base));
+    return std::string(text);
+  });
   {
     // 先把平台 libc 按真实 ELF 段投影进 guest 地址空间，再把外部兼容符号
     // 地址放进 libc 的代码段里：dlsym 得到的函数指针、dladdr 基址、
@@ -1189,13 +1215,8 @@ void NativeRuntime::SetProcessIdentity(
   process_virtual_session_id_ = process_virtual_pid_ != 0
                                     ? process_virtual_pid_
                                     : static_cast<uint32_t>(::getsid(0));
-  {
-    std::lock_guard<std::mutex> lock(process_children_mutex_);
-    guest_to_host_child_pid_.clear();
-    host_to_guest_child_pid_.clear();
-    guest_child_process_group_.clear();
-    guest_child_session_id_.clear();
-  }
+  // 不清理 guest_to_host_child_pid_：运行期进程身份可能被刷新，已 fork 的
+  // 子进程仍需保留跟踪，否则会话收尾时无法回收它们而留下僵尸进程。
   child_pid_allocator_ = child_pid_allocator;
   child_pid_allocator_ctx_ = child_pid_allocator_ctx;
   if (syscalls_ != nullptr) {
@@ -1213,6 +1234,41 @@ void NativeRuntime::SetProcessIdentity(
 NativeRuntime::~NativeRuntime() {
   __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
                       "native_runtime_dtor_enter host_tid=%d", (int)::gettid());
+  // 会话退出时回收 guest fork 出来的宿主子进程：它们继承整套 guest 堆，
+  // 不清理会随每次会话重开持续残留。先杀子进程也会关闭其持有的管道写端，
+  // 让仍阻塞在管道读上的 guest 线程收到 EOF 退出。
+  {
+    std::vector<pid_t> children;
+    {
+      std::lock_guard<std::mutex> lock(process_children_mutex_);
+      children.reserve(guest_to_host_child_pid_.size());
+      for (const auto &entry : guest_to_host_child_pid_) {
+        if (entry.second > 0) children.push_back(entry.second);
+      }
+      guest_to_host_child_pid_.clear();
+      host_to_guest_child_pid_.clear();
+      guest_child_process_group_.clear();
+      guest_child_session_id_.clear();
+    }
+    for (pid_t pid : children) {
+      int status = 0;
+      if (::waitpid(pid, &status, WNOHANG) == pid) continue;
+      ::kill(pid, SIGKILL);
+    }
+    for (pid_t pid : children) {
+      for (int attempt = 0; attempt < 50; ++attempt) {
+        int status = 0;
+        const pid_t result = ::waitpid(pid, &status, WNOHANG);
+        if (result == pid || (result < 0 && errno == ECHILD)) break;
+        ::usleep(2000);
+      }
+    }
+    if (!children.empty()) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmThreadDrain",
+                          "native_runtime_fork_children_cleaned count=%zu",
+                          children.size());
+    }
+  }
   // Workers capture signal/syscall seams owned by this runtime. Join them while
   // every dependency is still alive; reverse member destruction would otherwise
   // tear down those seams before the worker carriers stop.
@@ -1698,6 +1754,24 @@ void NativeRuntime::SetExternalName(uint64_t token, const std::string& name) {
   } else {
     entry.fast_op = 0;
   }
+  // 高频 C/C++ 运行时与线程运行时符号：按名字一次性分类，之后每跳直接执行。
+  if (name == "_Znwm" || name == "_Znam") {
+    entry.fast_dispatch = 1;
+  } else if (name == "_ZdlPv" || name == "_ZdaPv") {
+    entry.fast_dispatch = 2;
+  } else if (name == "pthread_mutex_lock") {
+    entry.fast_dispatch = 3;
+  } else if (name == "pthread_mutex_unlock") {
+    entry.fast_dispatch = 4;
+  } else if (name == "pthread_getspecific") {
+    entry.fast_dispatch = 5;
+  } else if (name == "pthread_self") {
+    entry.fast_dispatch = 6;
+  } else if (name == "pthread_setspecific") {
+    entry.fast_dispatch = 7;
+  } else {
+    entry.fast_dispatch = 0;
+  }
   const uint64_t offset = token - g_external_thunk_base;
   if (offset < kExternalFastLow) {
     external_fast_low_[offset] = &entry;
@@ -1787,6 +1861,62 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     entry = &it->second;
   }
   const std::string& name = entry->name;
+  // 高频运行时符号直通：不构造 ExternalCallContext、不做逐符号比较，
+  // 直接执行语义等价的运行时/线程操作。启用追踪或堆调试时保持原路径。
+  if (entry->fast_dispatch != 0 && !NativeExternalTraceEnabled() &&
+      !guest_heap_->DebugTrackingEnabled()) {
+    switch (entry->fast_dispatch) {
+      case 1: {  // operator new / new[]
+        const uint64_t address = guest_heap_->Allocate(
+            static_cast<size_t>(cpu.ReadX(0)), 16, error);
+        cpu.SetReturnValue(address);
+        return true;
+      }
+      case 2: {  // operator delete / delete[]
+        guest_heap_->Free(cpu.ReadX(0));
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      case 3: {  // pthread_mutex_lock
+        GuestThread *thread = threads_->Current();
+        const int status =
+            threads_->MutexLock(static_cast<uint64_t>(cpu.ReadX(0)), thread);
+        if (status == ECANCELED && thread != nullptr &&
+            thread->should_cancel_at_point()) {
+          cpu.RequestCancellation();
+          return true;
+        }
+        cpu.SetReturnValue(static_cast<uint64_t>(status));
+        return true;
+      }
+      case 4: {  // pthread_mutex_unlock
+        GuestThread *thread = threads_->Current();
+        cpu.SetReturnValue(static_cast<uint64_t>(
+            threads_->MutexUnlock(static_cast<uint64_t>(cpu.ReadX(0)), thread)));
+        return true;
+      }
+      case 5: {  // pthread_getspecific
+        GuestThread *thread = threads_->Current();
+        cpu.SetReturnValue(threads_->GetSpecific(
+            thread, static_cast<uint32_t>(cpu.ReadX(0))));
+        return true;
+      }
+      case 6: {  // pthread_self
+        GuestThread *thread = threads_->Current();
+        cpu.SetReturnValue(thread == nullptr ? 0 : thread->pthread_identity());
+        return true;
+      }
+      case 7: {  // pthread_setspecific
+        GuestThread *thread = threads_->Current();
+        threads_->SetSpecific(thread, static_cast<uint32_t>(cpu.ReadX(0)),
+                              cpu.ReadX(1));
+        cpu.SetReturnValue(0);
+        return true;
+      }
+      default:
+        break;
+    }
+  }
   if (entry->stack_chk) {
     __android_log_print(ANDROID_LOG_ERROR, "NestVmChkTrace",
                         "external name=%s token=0x%llx", name.c_str(),

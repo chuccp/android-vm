@@ -28,16 +28,32 @@ struct TransparentStringHash {
   }
 };
 
+// 允许 std::u16string_view 透明查找 uc16 键，Lookup 不再构造临时 u16string。
+struct TransparentU16StringHash {
+  using is_transparent = void;
+  size_t operator()(std::u16string_view s) const noexcept {
+    return std::hash<std::u16string_view>{}(s);
+  }
+};
+struct TransparentU16StringEqual {
+  using is_transparent = void;
+  bool operator()(std::u16string_view a, std::u16string_view b) const noexcept {
+    return a == b;
+  }
+};
+
 // 字符串驻留表
 class InternTable {
  public:
+  using Table = std::unordered_map<std::u16string, VString*, TransparentU16StringHash,
+                                   TransparentU16StringEqual>;
   VString* Intern(VString* str);  // 已存在返回既有，否则登记返回自身
   VString* Lookup(std::u16string_view chars) const;
-  const std::unordered_map<std::u16string, VString*>& entries() const { return table_; }
+  const Table& entries() const { return table_; }
 
  private:
   mutable std::mutex mutex_;
-  std::unordered_map<std::u16string, VString*> table_;
+  Table table_;
 };
 
 // 每 DexFile 一个的解析缓存（DexCache 等价物；ART 按 ClassLoader 分 DexCache，

@@ -358,8 +358,13 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
   if (name == "pthread_create") {
     const uint64_t thread_out = cpu.ReadX(0);
     const uint64_t attr_address = cpu.ReadX(1);
-    const uint64_t start_routine = cpu.ReadX(2);
+    uint64_t start_routine = cpu.ReadX(2);
     const uint64_t start_arg = cpu.ReadX(3);
+    // 直执行入口前会把指向 JIT-only 模块的函数指针参数改写成 guest-call
+    // stub；新线程入口需要的是原始 guest 地址，交由 JIT 路径从那里开始执行。
+    if (const uint64_t resolved = owner.ResolveDirectGuestCallStub(start_routine)) {
+      start_routine = resolved;
+    }
     GuestThreadAttributes attributes;
     if (!read_thread_attributes(attr_address, &attributes)) {
       return finish(set_result(static_cast<uint64_t>(EINVAL)));

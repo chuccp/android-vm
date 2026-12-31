@@ -13,13 +13,16 @@ package android.graphics;
  */
 public class Canvas {
     /**
-     * AOSP Canvas.isHardwareAccelerated：VM 的窗口画布由宿主 HWUI/Skia 轨合成，
-     * 与 View.isHardwareAccelerated() 一致返回 true（Compose 等库据此选择
-     * 硬件绘制路径）。
+     * AOSP Canvas.isHardwareAccelerated：窗口画布由宿主 HWUI/Skia 轨合成返回
+     * true；Canvas(Bitmap)/setBitmap(Bitmap) 建立的离屏像素画布属于软件画布，
+     * 按 AOSP 语义返回 false（依赖该判断选择录制/直接光栅化路径的库据此走软件轨）。
      */
     public boolean isHardwareAccelerated() {
-        return true;
+        return !nativeIsBitmap();
     }
+
+    /** 当前画布是否绑定到离屏位图像素面（软件画布）。 */
+    private native boolean nativeIsBitmap();
 
     /** VM 侧原生画布句柄（C++ Canvas*）。 */
     private long mNativePtr;
@@ -193,7 +196,19 @@ public class Canvas {
 
     /** AOSP Canvas.drawColor(int, PorterDuff.Mode)。 */
     public void drawColor(int color, PorterDuff.Mode mode) {
-        drawColor(color);
+        if (mode == null || mode == PorterDuff.Mode.SRC_OVER) {
+            drawColor(color);
+            return;
+        }
+        Paint paint = new Paint();
+        paint.setColor(color);
+        paint.setXfermode(new PorterDuffXfermode(mode));
+        Rect clip = getClipBounds();
+        if (clip != null && !clip.isEmpty()) {
+            drawRect(clip, paint);
+        } else {
+            drawRect(0, 0, getWidth(), getHeight(), paint);
+        }
     }
 
     public native int getWidth();

@@ -129,7 +129,9 @@ struct FlatPointerSet {
 
 struct Marker {
   mem::Heap* heap;
-  FlatPointerSet class_set;  // VClass 对象集合（判别类对象；null klass 兜底）
+  // VClass 对象集合（判别类对象；null klass 兜底）。指向跨轮缓存的 class_set：
+  // 类对象不卸载，集合内容仅随 DefineClass 追加，无需每轮拷贝/重建。
+  const FlatPointerSet* class_set = nullptr;
   ObjHeader* class_class = nullptr;     // Ljava/lang/Class; 镜像类（O(1) 判别）
   // 标记位直接落在 Heap Region 的 mark_bits 位图上（与 ART mark bitmap
   // 同量级：每槽 O(1) 位读写，无哈希探测、无每轮大数组清零/重建）。
@@ -163,7 +165,7 @@ struct Marker {
     // 类对象走 class_set 哈希兜底。
     if (class_class != nullptr && obj->klass == class_class) return true;
     if (obj->klass != nullptr) return false;
-    return class_set.Contains(const_cast<ObjHeader*>(obj)) != 0;
+    return class_set != nullptr && class_set->Contains(const_cast<ObjHeader*>(obj)) != 0;
   }
 
   void MarkClass(VClass* k) {
@@ -189,7 +191,7 @@ struct Marker {
     // worklist 中的 VClass 无需再次处理（省去每个类一次重复 MarkClass）。
     if (__builtin_expect(class_class != nullptr && k == class_class, 0)) return;
     if (__builtin_expect(k == nullptr, 0)) {
-      if (class_set.Contains(obj) != 0) return;  // 早期无 class_class 的类对象
+      if (class_set != nullptr && class_set->Contains(obj) != 0) return;  // 早期无 class_class 的类对象
       return;
     }
     const size_t cache_idx =
@@ -199,7 +201,8 @@ struct Marker {
       // 冷路径：校验 klass 形态（伪 VClass 指针防护）并准备/读取布局。
       const bool klass_ok = class_class != nullptr && heap->IsHeapStartLockedFast(k) &&
                             k->klass == class_class;
-      if (__builtin_expect(!klass_ok, 0) && class_set.Contains(k) == 0) {
+      if (__builtin_expect(!klass_ok, 0) &&
+          (class_set == nullptr || class_set->Contains(k) == 0)) {
         uint64_t w[6] = {0};
         std::memcpy(w, obj, sizeof(w));
         __android_log_print(ANDROID_LOG_ERROR, "NestVmGcBadClass",
@@ -324,6 +327,9 @@ struct ReadableVma {
   uintptr_t hi;
 };
 thread_local std::vector<ReadableVma> g_readable_vmas;
+// /proc/self/maps 文本缓冲跨轮复用（clear 保留 capacity），避免每轮 GC
+// 重新分配 ~64KB 临时串；内容仍每轮重读重建，不缓存区间表（防陈旧映射）。
+thread_local std::string g_maps_text;
 
 void LoadReadableVmas() {
   g_readable_vmas.clear();
@@ -333,19 +339,21 @@ void LoadReadableVmas() {
   // SIGSEGV_MAPERR）。失败时保留空表即可，但 ScanRangeWords 必须跳过而不是裸扫。
   int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
-  std::string data;
-  data.reserve(64 * 1024);
+  g_maps_text.clear();
+  if (g_maps_text.capacity() < 64 * 1024) g_maps_text.reserve(64 * 1024);
   char buf[16384];
   ssize_t n = 0;
-  while ((n = ::read(fd, buf, sizeof(buf))) > 0) data.append(buf, static_cast<size_t>(n));
+  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+    g_maps_text.append(buf, static_cast<size_t>(n));
+  }
   ::close(fd);
   // 手写十六进制解析：/proc/self/maps 每行 "lo-hi perms ..."。
   // 之前每行 sscanf+find 在 TCG 模拟下 ~35-40ms/GC，这里避免格式化解析与二次扫描。
   auto hex_digit = [](char c) -> unsigned {
     return static_cast<unsigned>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
   };
-  const char* p = data.c_str();
-  const char* end = p + data.size();
+  const char* p = g_maps_text.c_str();
+  const char* end = p + g_maps_text.size();
   while (p < end) {
     uintptr_t lo = 0, hi = 0;
     while (p < end && *p != '-') lo = (lo << 4) | hex_digit(*p++);
@@ -412,45 +420,60 @@ void AddStackRange(void* base, size_t bytes, void* arg) {
 }
 
 // ---- 静态根扫描（nestvm 模块 .data/.bss 全局；Boehm 静态根同款）----
+// 模块静态段区间在进程生命周期内不变：一次性枚举并缓存区间，每轮只按缓存
+// 区间扫描，省掉每轮 dl_iterate_phdr 遍历全部已加载模块的开销。
 #if defined(__APPLE__)
 void ScanImageStaticRoots(void (*visit)(void*, size_t, void*), void* arg) {
-  // 宿主测试：全 TU 链进主可执行；设备（bionic）走 dl_iterate 路径。
-  // 64 位进程：按 mach_header_64 取段（getsectiondata 仅 64 位签名可用）。
-  const mach_header* hdr = _dyld_get_image_header(0);
-  if (hdr == nullptr || hdr->magic != MH_MAGIC_64) return;
-  const mach_header_64* hdr64 = reinterpret_cast<const mach_header_64*>(hdr);
-  unsigned long sz = 0;
-  const char* sects[][2] = {{"__DATA", "__data"},
-                            {"__DATA", "__bss"},
-                            {"__DATA", "__common"},
-                            {"__DATA_CONST", "__data"}};
-  for (auto& s : sects) {
-    uint8_t* p = getsectiondata(hdr64, s[0], s[1], &sz);
-    if (p != nullptr && sz > 0) visit(p, sz, arg);
-  }
+  static std::vector<std::pair<void*, size_t>> ranges;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // 宿主测试：全 TU 链进主可执行；设备（bionic）走 dl_iterate 路径。
+    // 64 位进程：按 mach_header_64 取段（getsectiondata 仅 64 位签名可用）。
+    const mach_header* hdr = _dyld_get_image_header(0);
+    if (hdr == nullptr || hdr->magic != MH_MAGIC_64) return;
+    const mach_header_64* hdr64 = reinterpret_cast<const mach_header_64*>(hdr);
+    unsigned long sz = 0;
+    const char* sects[][2] = {{"__DATA", "__data"},
+                              {"__DATA", "__bss"},
+                              {"__DATA", "__common"},
+                              {"__DATA_CONST", "__data"}};
+    for (auto& s : sects) {
+      uint8_t* p = getsectiondata(hdr64, s[0], s[1], &sz);
+      if (p != nullptr && sz > 0) ranges.emplace_back(p, static_cast<size_t>(sz));
+    }
+  });
+  for (const auto& [b, n] : ranges) visit(b, n, arg);
 }
 #else
 int PhdrStaticRoots(dl_phdr_info* info, size_t, void* arg) {
   // 仅 nestvm 模块（设备全局在 libnestvm.so；避免扫 ART/libc 数据面噪声）
   if (info->dlpi_name == nullptr || std::strstr(info->dlpi_name, "nestvm") == nullptr) return 0;
-  auto* v = static_cast<std::pair<void (*)(void*, size_t, void*), void*>*>(arg);
+  auto* out = static_cast<std::vector<std::pair<void*, size_t>>*>(arg);
   for (int i = 0; i < info->dlpi_phnum; i++) {
     const ElfW(Phdr)& ph = info->dlpi_phdr[i];
     if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W) != 0 && ph.p_memsz > 0) {
-      v->first(reinterpret_cast<void*>(info->dlpi_addr + ph.p_vaddr), ph.p_memsz, v->second);
+      out->emplace_back(reinterpret_cast<void*>(info->dlpi_addr + ph.p_vaddr),
+                        static_cast<size_t>(ph.p_memsz));
     }
   }
   return 0;
 }
 void ScanImageStaticRoots(void (*visit)(void*, size_t, void*), void* arg) {
-  std::pair<void (*)(void*, size_t, void*), void*> p{visit, arg};
-  dl_iterate_phdr(PhdrStaticRoots, &p);
+  static std::vector<std::pair<void*, size_t>> ranges;
+  static std::once_flag once;
+  std::call_once(once, [] { dl_iterate_phdr(PhdrStaticRoots, &ranges); });
+  for (const auto& [b, n] : ranges) visit(b, n, arg);
 }
 #endif
 
-void VisitAsRange(void* base, size_t bytes, void* arg) {
-  auto* out = static_cast<std::vector<std::pair<void*, size_t>>*>(arg);
-  if (base != nullptr && bytes > 0) out->emplace_back(base, bytes);
+// 保守静态根扫描回调上下文：直接按缓存区间扫描，省去每轮临时 vector。
+struct StaticRootScanCtx {
+  Marker* m;
+};
+void ScanStaticRootsRange(void* base, size_t bytes, void* arg) {
+  if (base == nullptr || bytes == 0) return;
+  auto* ctx = static_cast<StaticRootScanCtx*>(arg);
+  ScanRangeWords(base, bytes, *ctx->m);
 }
 
 #endif  // !NESTVM_GC_ASAN
@@ -625,6 +648,20 @@ void RemoveExternalRootVisitor(ExternalRootVisitorFn fn, void* ctx) {
       g_external_root_visitors.end());
 }
 
+namespace {
+// 类对象不卸载（键为不卸载的 VClass*）：类快照、class_set 与 Class 镜像
+// 跨轮缓存，仅当快照内容变化（DefineClass 追加类）或换 VMState/linker 时
+// 重建，省去每轮复制全部类指针与重建数万槽位开放寻址表。GC 由
+// g_gc_serial_mu 串行执行，访问缓存无需额外加锁。
+struct ClassRootCache {
+  const void* linker = nullptr;
+  std::vector<VClass*> snapshot;
+  FlatPointerSet class_set;
+  ObjHeader* class_class = nullptr;
+};
+ClassRootCache g_class_root_cache;
+}  // namespace
+
 size_t CollectGarbage(VMState& state) {
   mem::Heap* heap = state.heap;
   if (heap == nullptr || state.linker == nullptr) return 0;
@@ -683,25 +720,34 @@ size_t CollectGarbage(VMState& state) {
   const auto t_after_lock = std::chrono::steady_clock::now();
   size_t used_before = heap->bytes_allocated_locked();
 
-  Marker m{heap, {}, nullptr, {}};
+  Marker m{heap, nullptr, nullptr, {}};
   heap->ClearMarkBitsLocked();
   const size_t live_before_gc = heap->live_count_locked();
 
   // 类对象集合（用于判别 VClass）。先取快照：并发 DefineClass 的
-  // all_classes_.push_back 可能重分配底层数组。
+  // all_classes_.push_back 可能重分配底层数组。快照与缓存完全一致时
+  // 直接复用缓存的 class_set/Class 镜像（结果等价于每轮重建）。
   std::vector<VClass*> all_classes_snapshot = state.linker->AllClassesSnapshot();
-  m.class_set.Init(all_classes_snapshot.size() + 64);
-  for (VClass* k : all_classes_snapshot) {
-    m.class_set.Insert(k);
-    if (k != nullptr && k->descriptor == "Ljava/lang/Class;") {
-      m.class_class = reinterpret_cast<ObjHeader*>(k);
+  ClassRootCache& class_cache = g_class_root_cache;
+  if (class_cache.linker != state.linker || class_cache.snapshot != all_classes_snapshot) {
+    class_cache.linker = state.linker;
+    class_cache.snapshot = all_classes_snapshot;
+    class_cache.class_set.Init(all_classes_snapshot.size() + 64);
+    class_cache.class_class = nullptr;
+    for (VClass* k : all_classes_snapshot) {
+      class_cache.class_set.Insert(k);
+      if (k != nullptr && k->descriptor == "Ljava/lang/Class;") {
+        class_cache.class_class = reinterpret_cast<ObjHeader*>(k);
+      }
     }
   }
+  m.class_set = &class_cache.class_set;
+  m.class_class = class_cache.class_class;
 
   const auto gct0 = std::chrono::steady_clock::now();
   // 类快照就绪后再预留 worklist 容量：此时 class_set 已含全部类对象，
   // 预留 = 上次存活数 + 本轮类对象数 + 余量，避免标记期 vector 扩容拷贝。
-  m.InitTables(live_before_gc + m.class_set.size() + 4096);
+  m.InitTables(live_before_gc + m.class_set->size() + 4096);
 
   // 根：全部类（含其静态引用 + class_loader）
   for (VClass* k : all_classes_snapshot) m.MarkClass(k);
@@ -808,9 +854,8 @@ size_t CollectGarbage(VMState& state) {
   // 根：保守静态根扫描（仍存在的纯宿主/兼容全局；Guest 侧表由
   // GuestVmState 拥有，池对象在回收入池时显式 Pin）。
   {
-    std::vector<std::pair<void*, size_t>> statics;
-    ScanImageStaticRoots(&VisitAsRange, &statics);
-    for (auto& [b, n] : statics) ScanRangeWords(b, n, m);
+    StaticRootScanCtx statics{&m};
+    ScanImageStaticRoots(&ScanStaticRootsRange, &statics);
   }
 #endif  // !NESTVM_GC_ASAN
   const auto gct_statics = std::chrono::steady_clock::now();

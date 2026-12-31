@@ -1,8 +1,10 @@
 // 对象模型辅助（docs 02 章布局语义）
 #include "core/vm_types.h"
+#include "core/java_jit.h"
 #include <android/log.h>
 
 #include <algorithm>
+#include <string_view>
 
 namespace nestvm::runtime {
 
@@ -82,7 +84,12 @@ VMethod::VMethod(const VMethod& other)
       code(other.code),
       access_flags(other.access_flags),
       method_idx(other.method_idx),
-      native_data(other.native_data ? new VMethodNativeData(*other.native_data) : nullptr) {}
+      native_data(other.native_data ? new VMethodNativeData(*other.native_data) : nullptr) {
+  // 复制会连 jit_entry 一起带过来：代码缓存必须知道多了一个共享者，否则淘汰
+  // 路径可能 munmap 另一方仍在用的代码块。
+  JavaJitCopyCodeRecord(&other, this,
+                        native_data != nullptr ? native_data->jit_entry : nullptr);
+}
 
 VMethod::VMethod(VMethod&& other) noexcept
     : declaring(other.declaring),
@@ -94,14 +101,20 @@ VMethod::VMethod(VMethod&& other) noexcept
       method_idx(other.method_idx),
       native_data(other.native_data) {
   other.native_data = nullptr;
+  // native_data（连同 jit_entry）搬到了本对象：代码缓存记录改键，否则记录里的
+  // 方法指针会指向已被搬空/随后析构的旧对象。
+  JavaJitMoveCodeRecord(&other, this);
 }
 
 VMethod& VMethod::operator=(const VMethod& other) {
   if (this == &other) return *this;
+  JavaJitForgetMethod(this);  // 本对象原有代码块退役（native_data 即将删除）
   VMethodNativeData* copied =
       other.native_data ? new VMethodNativeData(*other.native_data) : nullptr;
   delete native_data;
   native_data = copied;
+  JavaJitCopyCodeRecord(&other, this,
+                        native_data != nullptr ? native_data->jit_entry : nullptr);
   declaring = other.declaring;
   name = other.name;
   param_types = other.param_types;
@@ -114,9 +127,11 @@ VMethod& VMethod::operator=(const VMethod& other) {
 
 VMethod& VMethod::operator=(VMethod&& other) noexcept {
   if (this == &other) return *this;
+  JavaJitForgetMethod(this);  // 本对象原有代码块退役（native_data 即将删除）
   delete native_data;
   native_data = other.native_data;
   other.native_data = nullptr;
+  JavaJitMoveCodeRecord(&other, this);
   declaring = other.declaring;
   name = other.name;
   param_types = std::move(other.param_types);
@@ -127,7 +142,12 @@ VMethod& VMethod::operator=(VMethod&& other) noexcept {
   return *this;
 }
 
-VMethod::~VMethod() { delete native_data; }
+VMethod::~VMethod() {
+  // 记录里的方法指针即将失效：先让代码缓存退役对应记录，之后淘汰路径不再
+  // 解引用本对象（否则会踩已释放内存）。
+  JavaJitForgetMethod(this);
+  delete native_data;
+}
 
 VMethod* VClass::GetVTableEntry(uint32_t vtable_idx) const {
   if (vtable_idx >= vtable.size()) return nullptr;
@@ -152,16 +172,19 @@ bool CanOverride(const VMethod& base, const VClass* candidate_class) {
   if ((base.access_flags & 0x1) != 0 || (base.access_flags & 0x4) != 0) {
     return true;  // public / protected
   }
-  const std::string base_desc =
-      base.declaring != nullptr ? std::string(base.declaring->descriptor) : std::string();
-  const std::string cand_desc =
-      candidate_class != nullptr ? std::string(candidate_class->descriptor) : std::string();
+  // 直接用 string_view 截包前缀比较，避免每次命中构造 4 个临时 std::string。
+  const std::string_view base_desc = base.declaring->descriptor;
+  const std::string_view cand_desc =
+      candidate_class != nullptr ? std::string_view(candidate_class->descriptor)
+                                 : std::string_view();
   const size_t base_slash = base_desc.rfind('/');
   const size_t cand_slash = cand_desc.rfind('/');
-  const std::string base_pkg =
-      base_slash == std::string::npos ? std::string() : base_desc.substr(0, base_slash);
-  const std::string cand_pkg =
-      cand_slash == std::string::npos ? std::string() : cand_desc.substr(0, cand_slash);
+  const std::string_view base_pkg =
+      base_slash == std::string_view::npos ? std::string_view()
+                                           : base_desc.substr(0, base_slash);
+  const std::string_view cand_pkg =
+      cand_slash == std::string_view::npos ? std::string_view()
+                                           : cand_desc.substr(0, cand_slash);
   return base_pkg == cand_pkg;
 }
 
@@ -194,8 +217,12 @@ VMethod* VClass::FindInterfaceImpl(VMethod* interface_method) const {
   // No class implementation: search the interface closure. This preserves
   // Java 8+ default-method dispatch (Collection.stream on HashSet etc.).
   {
-    std::vector<VClass*> seen;
-    std::vector<VClass*> pending;
+    // 闭包遍历的 seen/pending 线程局部复用容量，避免每次派发都新建两个
+    // vector；clear() 后遍历顺序与原先完全一致。
+    thread_local std::vector<VClass*> seen;
+    thread_local std::vector<VClass*> pending;
+    seen.clear();
+    pending.clear();
     for (const VClass* k = this; k != nullptr; k = k->super_class) {
       for (VClass* iface : k->interfaces) {
         if (iface != nullptr &&

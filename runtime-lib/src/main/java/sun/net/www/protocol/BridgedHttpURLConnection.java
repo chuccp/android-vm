@@ -539,12 +539,42 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         return null;
     }
 
+    private boolean isSceneRecommendPath() {
+        String p = url.getPath();
+        return p != null && (p.contains("/ws/shield/scene/recommend") ||
+                p.contains("/ws/shield/nest/updatable/v2/scene") ||
+                p.contains("/ws/mps/scene"));
+    }
+
+    private void logScenePayload(String tag, byte[] data) {
+        try {
+            String text = data == null ? "" : new String(data, "UTF-8");
+            android.util.Log.i("NestVmSceneDbg", tag + " len=" + (data == null ? 0 : data.length)
+                    + " body=" + text.replace("\r", "").replace("\n", "|"));
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void finishRequest() throws IOException {
         if (requestFinished) return;
         requestFinished = true;
         OutputStream out = requestOut;
         if (deferredRequest && out instanceof java.io.ByteArrayOutputStream) {
             byte[] body = ((java.io.ByteArrayOutputStream) out).toByteArray();
+            if (isSceneRecommendPath()) {
+                try {
+                    android.util.Log.i("NestVmSceneDbg", "REQ head="
+                            + pendingHead.replace("\r", "").replace("\n", "|"));
+                    StringBuilder st = new StringBuilder();
+                    for (StackTraceElement e : new Throwable().getStackTrace()) {
+                        st.append(e.toString()).append(" <- ");
+                        if (st.length() > 1500) break;
+                    }
+                    android.util.Log.i("NestVmSceneDbg", "STACK " + st);
+                } catch (Throwable ignored) {
+                }
+                logScenePayload("REQ", body);
+            }
             if (url.getPath() != null && url.getPath().contains("/render/api/data")) {
                 try {
                     String b64 = android.util.Base64.encodeToString(body, android.util.Base64.NO_WRAP);
@@ -779,6 +809,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
                 throw e;
             }
             if (responseReusable) maybeReleaseToPool(); else closeActiveSocket();
+            if (isSceneRecommendPath()) logScenePayload("RESP", buffer.toByteArray());
             return new java.io.ByteArrayInputStream(buffer.toByteArray());
         }
         long want = -1;
@@ -821,6 +852,7 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             // 长度不足（对端提前断）/close-delimited 响应：连接已不可复用。
             closeActiveSocket();
         }
+        if (isSceneRecommendPath()) logScenePayload("RESP", buffer.toByteArray());
         return new java.io.ByteArrayInputStream(buffer.toByteArray());
     }
 

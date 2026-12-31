@@ -10,6 +10,7 @@ mkdir -p "$OUT"
 "$CXX" -std=c++20 -O1 -g \
   -I "$CPP" \
   "$CPP/bridge/scene_protocol.cc" \
+  "$CPP/bridge/ui_bridge_protocol.cc" \
   "$CPP/tests/core/scene_protocol_smoke.cc" \
   -o "$OUT/scene_protocol_smoke"
 

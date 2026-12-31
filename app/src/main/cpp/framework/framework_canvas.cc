@@ -362,8 +362,9 @@ int32_t Canvas::Save() {
   st.ox = origin_x_;
   st.oy = origin_y_;
   st.clip_mask = clip_mask_;
+  const int32_t save_count = static_cast<int32_t>(stack_.size()) + 1;
   stack_.push_back(st);
-  return static_cast<int32_t>(stack_.size());
+  return save_count;
 }
 
 int32_t Canvas::SaveLayerAlpha(float left, float top, float right, float bottom,
@@ -381,8 +382,9 @@ int32_t Canvas::SaveLayerAlpha(float left, float top, float right, float bottom,
   st.ox = origin_x_;
   st.oy = origin_y_;
   st.clip_mask = clip_mask_;
+  const int32_t save_count = static_cast<int32_t>(stack_.size()) + 1;
   stack_.push_back(st);
-  return static_cast<int32_t>(stack_.size());
+  return save_count;
 }
 
 void Canvas::Restore() {
@@ -401,7 +403,7 @@ void Canvas::Restore() {
 void Canvas::RestoreToCount(int32_t count) {
   if (sink_ != nullptr && !record_suppress_)
     sink_->OnRestoreToCount(count);
-  while (static_cast<int32_t>(stack_.size()) > count && !stack_.empty()) {
+  while (!stack_.empty() && static_cast<int32_t>(stack_.size()) >= count) {
     const SavedState &st = stack_.back();
     for (int i = 0; i < 6; i++)
       m_[i] = st.m[i];

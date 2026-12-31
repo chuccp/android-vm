@@ -1427,8 +1427,17 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
               }
             }
             if (!cached) {
-              if (rk->dispatch_cache.size() >= 64) rk->dispatch_cache.clear();
-              rk->dispatch_cache.emplace_back(resolved, target);
+              // 满表后轮转覆盖最旧项：旧实现整表 clear 会让该类全部调用点
+              // 重新走一遍 FindInterfaceImpl（周期性抖动），轮转只牺牲一项。
+              constexpr size_t kDispatchCacheCapacity = 64;
+              if (rk->dispatch_cache.size() < kDispatchCacheCapacity) {
+                rk->dispatch_cache.emplace_back(resolved, target);
+              } else {
+                rk->dispatch_cache[rk->dispatch_cache_next] = {resolved, target};
+                rk->dispatch_cache_next =
+                    (rk->dispatch_cache_next + 1) %
+                    static_cast<uint32_t>(kDispatchCacheCapacity);
+              }
             }
           }
         }
@@ -2660,10 +2669,74 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     char v[PROP_VALUE_MAX] = {0};
     return __system_property_get("debug.nestvm.mtrace", v) > 0 && v[0] == '1';
   }();
+  static const bool ajxlog = [] {
+    char v[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.ajxlog", v) > 0 && v[0] == '1';
+  }();
+  if (__builtin_expect(ajxlog, 0) && method != nullptr && method->declaring != nullptr) {
+    const std::string sig = MethodSigStr(method);
+    const bool is_scene = sig.find("scenerecommend/") != std::string::npos ||
+                          sig.find("AbstractModuleSceneRecommend") != std::string::npos;
+    const bool is_ajx_log = sig.find("AjxModuleLog;.info") != std::string::npos ||
+                            sig.find("AjxModuleLog;.warning") != std::string::npos ||
+                            sig.find("AjxModuleLog;.error") != std::string::npos ||
+                            sig.find("AMapLog;.g") != std::string::npos;
+    if (is_scene || is_ajx_log) {
+      std::string line = "AJX " + sig;
+      bool has_interesting = is_scene;
+      const size_t lim = method->param_types.size();
+      for (size_t pi = 0; pi < lim && pi < 4; pi++) {
+        if (method->param_types[pi] == "Ljava/lang/String;") {
+          const size_t ai = method->IsStatic() ? pi : pi + 1;
+          if (ai < arg_count && args[ai].ref != nullptr &&
+              args[ai].ref->klass != nullptr &&
+              args[ai].ref->klass->descriptor == "Ljava/lang/String;") {
+            std::string sv = GuestStringUtf8(args[ai].ref);
+            std::string lower = sv;
+            for (char& c : lower) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            if (lower.find("recommend") != std::string::npos ||
+                lower.find("scene") != std::string::npos ||
+                lower.find("tools") != std::string::npos) {
+              has_interesting = true;
+            }
+            if (sv.size() > 500) sv.resize(500);
+            line += " | ";
+            line += sv;
+          }
+        }
+      }
+      if (has_interesting) {
+        static std::atomic<int> ajxlog_n{0};
+        if (ajxlog_n.fetch_add(1, std::memory_order_relaxed) < 1200) {
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmAjxLog", "%s", line.c_str());
+        }
+      }
+    }
+  }
   if (__builtin_expect(mtrace, 0) && method != nullptr && method->declaring != nullptr) {
     char pat[PROP_VALUE_MAX] = {0};
     __system_property_get("debug.nestvm.mtrace.pat", pat);
     const std::string sig = MethodSigStr(method);
+    {
+      static thread_local int tr_remaining = 0;
+      static std::atomic<int> tr_starts{0};
+      if (sig.find("NativeCallback;.nativeOnSuccess") != std::string::npos) {
+        const int c = tr_starts.fetch_add(1, std::memory_order_relaxed);
+        if (c >= 6 && c < 8) tr_remaining = 1500;
+      } else if (tr_remaining > 0) {
+        --tr_remaining;
+        if (sig.rfind("Ljava/", 0) != 0 && sig.rfind("Landroid/", 0) != 0 &&
+            sig.rfind("Lsun/", 0) != 0 && sig.rfind("Lkotlin", 0) != 0 &&
+            sig.find("RequestStats") == std::string::npos &&
+            sig.find("NetworkTracer") == std::string::npos &&
+            sig.find("NetworkABTest") == std::string::npos &&
+            sig.find("ALCManager") == std::string::npos &&
+            sig.find("AMapLog") == std::string::npos &&
+            sig.find("SignalStrength") == std::string::npos &&
+            sig.find("LogService") == std::string::npos)
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmTR", "%s", sig.c_str());
+      }
+    }
     bool hit = pat[0] == 0;
     if (!hit) {
       std::string pats(pat);
@@ -2678,6 +2751,90 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     }
     if (hit) {
       __android_log_print(ANDROID_LOG_ERROR, "NestVmMT", "%s", sig.c_str());
+      if (sig.find("NativeCallback;.nativeOnSuccess") != std::string::npos && arg_count >= 4) {
+        static std::atomic<int> dbg_n{0};
+        if (dbg_n.fetch_add(1) < 400) {
+          ObjHeader* ra = args[2].ref;
+          ObjHeader* hr = nullptr;
+          if (ra != nullptr && ra->klass != nullptr) {
+            VField* fa = object_access::FindInstanceFieldLit(ra->klass, "a");
+            if (fa != nullptr) hr = object_access::GetRefField(reinterpret_cast<VObject*>(ra), fa->offset);
+          }
+          char db[192];
+          if (hr != nullptr && hr->klass != nullptr) {
+            VField* fz = object_access::FindInstanceFieldLit(hr->klass, "z");
+            ObjHeader* z = fz ? object_access::GetRefField(reinterpret_cast<VObject*>(hr), fz->offset) : nullptr;
+            if (z != nullptr && z->klass != nullptr) {
+              VArray* za = reinterpret_cast<VArray*>(z);
+              int n = za->length;
+              int show = n < 8 ? n : 8;
+              std::string hex;
+              for (int i = 0; i < show; i++) {
+                char hb[8];
+                std::snprintf(hb, sizeof(hb), "%02x", za->data()[i]);
+                hex += hb;
+              }
+              std::snprintf(db, sizeof(db), "  DBG z.len=%d head=%s", n, hex.c_str());
+            } else {
+              std::snprintf(db, sizeof(db), "  DBG z=null");
+            }
+          } else {
+            std::snprintf(db, sizeof(db), "  DBG hr=null");
+          }
+          std::string url;
+          ObjHeader* reqobj = nullptr;
+          if (hr != nullptr && hr->klass != nullptr) {
+            VField* fc = object_access::FindInstanceFieldLit(hr->klass, "C");
+            if (fc != nullptr) reqobj = object_access::GetRefField(reinterpret_cast<VObject*>(hr), fc->offset);
+          }
+          if (reqobj != nullptr && reqobj->klass != nullptr) {
+            VField* fu = object_access::FindInstanceFieldLit(reqobj->klass, "mUrl");
+            if (fu != nullptr) {
+              ObjHeader* uo = object_access::GetRefField(reinterpret_cast<VObject*>(reqobj), fu->offset);
+              if (uo != nullptr && uo->klass != nullptr && uo->klass->descriptor == "Ljava/lang/String;")
+                url = GuestStringUtf8(uo);
+            }
+          }
+          const char* rk = (ra && ra->klass) ? ra->klass->descriptor.c_str() : "?";
+          const char* hk = (hr && hr->klass) ? hr->klass->descriptor.c_str() : "?";
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmMT", "%s ra=%s hr=%s url=%.140s", db, rk, hk, url.c_str());
+        }
+      }
+      {
+        static const bool qdbg = [] {
+          char v[PROP_VALUE_MAX] = {0};
+          return __system_property_get("debug.nestvm.mtrace.q", v) > 0 && v[0] == '1';
+        }();
+        if (qdbg && arg_count >= 2 &&
+            (sig.find("NetworkClient;.send") != std::string::npos ||
+             sig.find("RequestTask;.run") != std::string::npos ||
+             sig.find("RequestTask;.g") != std::string::npos ||
+             sig.find("RequestTask;.h") != std::string::npos ||
+             sig.find("HurlNetworkImpl;.send") != std::string::npos ||
+             sig.find("NetworkClient;.b") != std::string::npos ||
+             sig.find("NetworkClient;.c") != std::string::npos)) {
+          ObjHeader* req = args[1].ref;
+          if (req != nullptr && req->klass != nullptr) {
+            std::string uy, uz;
+            VField* fy = object_access::FindInstanceFieldLit(req->klass, "y");
+            VField* fz = object_access::FindInstanceFieldLit(req->klass, "z");
+            if (fy) { ObjHeader* o = object_access::GetRefField(reinterpret_cast<VObject*>(req), fy->offset); if (o && o->klass && o->klass->descriptor == "Ljava/lang/String;") uy = GuestStringUtf8(o); }
+            if (fz) { ObjHeader* o = object_access::GetRefField(reinterpret_cast<VObject*>(req), fz->offset); if (o && o->klass && o->klass->descriptor == "Ljava/lang/String;") uz = GuestStringUtf8(o); }
+            if (uz.find("main-page") != std::string::npos || uz.find("aocs/updatable") != std::string::npos || uz.find("galaxy") != std::string::npos) {
+              char th[32] = {0}; pthread_getname_np(pthread_self(), th, sizeof(th));
+              const char* extra = "";
+              std::string extra_storage;
+              if (arg_count >= 3 && args[2].ref != nullptr && args[2].ref->klass != nullptr &&
+                  (sig.find("NetworkClient;.b") != std::string::npos ||
+                   sig.find("NetworkClient;.c") != std::string::npos)) {
+                extra_storage = args[2].ref->klass->descriptor;
+                extra = extra_storage.c_str();
+              }
+              __android_log_print(ANDROID_LOG_ERROR, "NestVmMT", "  QDBG sig=%s th=%s u=%s r=%s", sig.c_str(), th, uz.substr(0,140).c_str(), extra);
+            }
+          }
+        }
+      }
       static const bool mtrace_args = [] {
         char v[PROP_VALUE_MAX] = {0};
         return __system_property_get("debug.nestvm.mtrace.args", v) > 0 && v[0] == '1';
@@ -2698,7 +2855,7 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
           }
           const std::string& pt = method->param_types[pi];
           const char c = pt.empty() ? '\0' : pt[0];
-          char buf[192];
+          char buf[3200];
           if (c == 'Z' || c == 'I' || c == 'S' || c == 'B' || c == 'C') {
             std::snprintf(buf, sizeof(buf), "%d", args[ai].i);
           } else if (c == 'J') {
@@ -2714,7 +2871,17 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
             } else {
               const char* kd = (o->klass != nullptr) ? o->klass->descriptor.c_str() : "?";
               if (pt == "Ljava/lang/String;") {
-                std::snprintf(buf, sizeof(buf), "String(%s)", GuestStringUtf8(o).c_str());
+                std::string sv = GuestStringUtf8(o);
+                if (sv.size() > 700) {
+                  for (size_t off = 0; off < sv.size(); off += 700) {
+                    std::string chunk = sv.substr(off, 700);
+                    __android_log_print(ANDROID_LOG_ERROR, "NestVmMTS", "[%zu/%zu]%s",
+                                        off, sv.size(), chunk.c_str());
+                  }
+                  std::snprintf(buf, sizeof(buf), "String(long:%zu)", sv.size());
+                } else {
+                  std::snprintf(buf, sizeof(buf), "String(%s)", sv.c_str());
+                }
               } else if (pt == "Ljava/lang/Boolean;") {
                 int v = -1;
                 if (o->klass != nullptr) {
@@ -4285,6 +4452,10 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         Value call_result{};
         if (!ExecuteInvokeOpcode(state, context, frame, pc, op, ins, &call_result,
                                  pending_exception)) {
+          // 收卷时二次取消（ThreadDeath 已投递过）会让被调用方法静默返回 false
+          // 且没有 pending exception；此时本 pc 不能前进，若 `continue` 会在同一
+          // invoke 指令上无限空转（线程永远退不出 drain）。直接结束当前帧向上退栈。
+          if (pending_exception == nullptr) return false;
           continue;
         }
         pending_result = call_result;
@@ -4298,7 +4469,10 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
         bool is_range = op == dex::kInvokePolymorphicRange;
         CallSite cs = is_range ? DecodeCallSite3rc(ins) : DecodeCallSite35c(ins);
         Value call_result{};
-        if (!DoPolymorphicCall(state, frame, cs, ins[3], &call_result)) continue;
+        if (!DoPolymorphicCall(state, frame, cs, ins[3], &call_result)) {
+          if (pending_exception == nullptr) return false;
+          continue;
+        }
         pending_result = call_result;
         break;
       }

@@ -698,8 +698,17 @@ public final class TlsBridge {
                 parameters.setApplicationProtocols(alpn);
             }
             socket.setSSLParameters(parameters);
-            socket.setSoTimeout(0);
-            socket.startHandshake();
+            // TLS 握手同样必须受连接超时约束：服务端只接收 TCP 不完成握手时
+            // 无限阻塞会占死调用线程，导致后续请求排队超时。
+            socket.setSoTimeout(timeout);
+            try {
+                socket.startHandshake();
+            } finally {
+                try {
+                    socket.setSoTimeout(0);
+                } catch (Throwable ignored) {
+                }
+            }
             long handle = NEXT_HANDLE.incrementAndGet();
             Conn conn = new Conn(handle, socket, host);
             CONNS.put(handle, conn);

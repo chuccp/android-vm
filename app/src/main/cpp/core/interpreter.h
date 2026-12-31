@@ -90,6 +90,10 @@ struct Frame {
   // 所属 GuestTask（frame_stack 多任务共享；回溯按 owner 过滤，防止把
   // 其他协程的帧串进异常栈；不跟 caller 链——caller 可能跨 task/已回收）。
   void* owner = nullptr;
+  // 本帧正在执行 JIT 机器码（JavaJitRun 进入置位、返回清零）。代码缓存回收在
+  // 维护型 STW 下遍历各上下文帧栈，据此只保护在途方法对应的代码块，其余退役
+  // 块照常 munmap。仅执行线程写，STW 屏障内读（与 GC 读本结构其它字段同约定）。
+  bool in_jit = false;
 };
 
 struct VMState;

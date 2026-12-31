@@ -230,28 +230,6 @@ public final class SceneDrawCommandDrawable extends Drawable {
         }
     }
 
-    String describe() {
-        java.util.HashMap<Integer, Integer> hist = new java.util.HashMap<>();
-        StringBuilder sample = new StringBuilder();
-        for (Command c : commands) {
-            hist.merge(c.op, 1, Integer::sum);
-            if (sample.length() < 2200 && (c.op == OP_DRAW_TEXT || c.op == OP_DRAW_BITMAP
-                    || c.op == OP_FILL_RECT || c.op == OP_FILL_RECT_GRADIENT
-                    || c.op == OP_SAVE_LAYER_ALPHA)) {
-                sample.append("[op=").append(c.op);
-                if (c.op == OP_DRAW_TEXT) sample.append(" t=").append(c.text.length() > 12 ? c.text.substring(0, 12) : c.text);
-                if (c.op == OP_DRAW_BITMAP) sample.append(" bmp=").append(c.i[0]).append("x").append(c.i[1])
-                        .append("@").append(Math.round(c.f[0])).append(",").append(Math.round(c.f[1]))
-                        .append(",").append(Math.round(c.f[2])).append(",").append(Math.round(c.f[3]));
-                if (c.op == OP_FILL_RECT || c.op == OP_FILL_RECT_GRADIENT)
-                    sample.append(" f=").append(Math.round(c.f[0])).append(",").append(Math.round(c.f[1])).append(",").append(Math.round(c.f[2])).append(",").append(Math.round(c.f[3]));
-                if (c.op == OP_SAVE_LAYER_ALPHA) sample.append(" a=").append(c.i[0]).append(" f=").append(Math.round(c.f[0])).append(",").append(Math.round(c.f[1])).append(",").append(Math.round(c.f[2])).append(",").append(Math.round(c.f[3]));
-                sample.append(" col=").append(Integer.toHexString(c.color)).append("] ");
-            }
-        }
-        return "n=" + commands.size() + " hist=" + hist + " sample=" + sample;
-    }
-
     private State acquireState() {
         if (!statePool.isEmpty()) {
             State value = statePool.remove(statePool.size() - 1);
@@ -274,28 +252,49 @@ public final class SceneDrawCommandDrawable extends Drawable {
         stack.clear();
         for (Command command : commands) {
             switch (command.op) {
-                case OP_SAVE:
-                case OP_SAVE_LAYER_ALPHA: {
+                case OP_SAVE: {
+                    canvas.save();
                     State saved = acquireState();
                     saved.copyFrom(state);
                     stack.add(saved);
-                    if (command.op == OP_SAVE_LAYER_ALPHA) {
-                        state.layerAlpha = Math.max(0, Math.min(255, command.i[0]));
+                    break;
+                }
+                case OP_SAVE_LAYER_ALPHA: {
+                    // AOSP saveLayer 语义：命令流中的后续内容绘制到独立离屏层，
+                    // restore 时再按层 alpha 合成回下层。必须在宿主 Canvas 真正
+                    // 开层，否则层内 CLEAR/DST_OUT 等会被直接作用到根画布，
+                    // 把底层内容擦成透明（窗口背景呈黑色）。
+                    RectF bounds = new RectF(command.f[0], command.f[1],
+                            command.f[2], command.f[3]);
+                    state.matrix.mapRect(bounds);
+                    if (bounds.isEmpty()) {
+                        bounds.set(layerBounds);
                     }
+                    int layerAlpha = Math.max(0, Math.min(255, command.i[0]));
+                    canvas.saveLayerAlpha(bounds, layerAlpha);
+                    State saved = acquireState();
+                    saved.copyFrom(state);
+                    saved.layerAlpha = layerAlpha;
+                    stack.add(saved);
                     break;
                 }
                 case OP_RESTORE:
                     if (!stack.isEmpty()) {
+                        canvas.restore();
                         releaseState(state);
                         state = stack.remove(stack.size() - 1);
                     }
                     break;
-                case OP_RESTORE_TO_COUNT:
-                    while (stack.size() > Math.max(0, command.i[0])) {
+                case OP_RESTORE_TO_COUNT: {
+                    // AOSP save count 从 1 开始；本地状态栈深度 d 对应 save count d+1。
+                    final int targetDepth = Math.max(0, command.i[0] - 1);
+                    while (stack.size() > targetDepth) {
+                        canvas.restore();
                         releaseState(state);
                         state = stack.remove(stack.size() - 1);
                     }
                     break;
+                }
                 case OP_TRANSLATE:
                     state.matrix.preTranslate(command.f[0], command.f[1]);
                     break;
@@ -605,11 +604,7 @@ public final class SceneDrawCommandDrawable extends Drawable {
     }
 
     private void begin(Canvas canvas, State state) {
-        if (state.layerAlpha < 255) {
-            canvas.saveLayerAlpha(layerBounds, state.layerAlpha);
-        } else {
-            canvas.save();
-        }
+        canvas.save();
         if (state.clip != null) canvas.clipRect(state.clip);
         canvas.concat(state.matrix);
         if (state.clipPath != null) canvas.clipPath(state.clipPath);

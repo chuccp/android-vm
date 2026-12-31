@@ -6,7 +6,7 @@ package android.content;
  * 的 Java 版本，双实现零容忍——本文件仅让 lib 源码可编译）。
  *
  * <p>文件落点 = &lt;guestDataRoot&gt;/shared_prefs/&lt;name&gt;.xml（AOSP 路径同源），
- * 内容为 SharedPreferencesImpl 的 ASCII 线格式（base64 键值）。
+ * 内容为 AOSP 标准 SharedPreferences XML（兼容读取旧版紧凑线格式）。
  */
 public final class VmPrefsStore {
     private VmPrefsStore() {

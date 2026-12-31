@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -73,26 +74,26 @@ class DrawCommandRecorder final : public DrawSink {
     stream_.clear();
     DrawCommand command;
     command.op = DrawOp::kFrameBegin;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnSave() override {
     DrawCommand command;
     command.op = DrawOp::kSave;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnRestore() override {
     DrawCommand command;
     command.op = DrawOp::kRestore;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnRestoreToCount(int32_t count) override {
     DrawCommand command;
     command.op = DrawOp::kRestoreToCount;
     command.i[0] = count;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnTranslate(float dx, float dy) override {
@@ -100,7 +101,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.op = DrawOp::kTranslate;
     command.f[0] = dx;
     command.f[1] = dy;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnConcatMatrix(const float matrix[6]) override {
@@ -109,7 +110,7 @@ class DrawCommandRecorder final : public DrawSink {
     for (int i = 0; i < 4; ++i) command.f[i] = matrix[i];
     command.i[0] = static_cast<int32_t>(matrix[4] * 4096.0f);
     command.i[1] = static_cast<int32_t>(matrix[5] * 4096.0f);
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnSetMatrix(const float matrix[6]) override {
@@ -118,7 +119,7 @@ class DrawCommandRecorder final : public DrawSink {
     for (int i = 0; i < 4; ++i) command.f[i] = matrix[i];
     command.i[0] = static_cast<int32_t>(matrix[4] * 4096.0f);
     command.i[1] = static_cast<int32_t>(matrix[5] * 4096.0f);
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnClipRect(float left, float top, float right, float bottom) override {
@@ -128,7 +129,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[1] = top;
     command.f[2] = right;
     command.f[3] = bottom;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnClipPath(const float* commands, int32_t count,
@@ -140,7 +141,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.bits.resize(static_cast<size_t>(count));
     std::memcpy(command.bits.data(), commands,
                 sizeof(float) * static_cast<size_t>(count));
-    stream_.push_back(std::move(command));
+    AppendStream(std::move(command));
   }
 
   void OnSaveLayerAlpha(float left, float top, float right, float bottom,
@@ -152,7 +153,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[2] = right;
     command.f[3] = bottom;
     command.i[0] = alpha;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnDrawRenderNode(void* node) override {
@@ -160,7 +161,7 @@ class DrawCommandRecorder final : public DrawSink {
     DrawCommand command;
     command.op = DrawOp::kDrawRenderNode;
     command.render_node = node;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnFillRect(float left, float top, float right, float bottom,
@@ -172,7 +173,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.f[2] = right;
     command.f[3] = bottom;
     command.color = argb;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnFillRectGradient(float left, float top, float right, float bottom,
@@ -218,7 +219,7 @@ class DrawCommandRecorder final : public DrawSink {
           positions == nullptr ? 0u
                                : fbits(positions[i]);
     }
-    stream_.push_back(std::move(command));
+    AppendStream(std::move(command));
   }
 
   void OnDrawText(const uint16_t* chars, int32_t length, int32_t x, int32_t y,
@@ -241,7 +242,7 @@ class DrawCommandRecorder final : public DrawSink {
       command.text.assign(reinterpret_cast<const char16_t*>(chars),
                           static_cast<size_t>(length));
     }
-    stream_.push_back(std::move(command));
+    AppendStream(std::move(command));
   }
 
   void OnDrawBitmap(int32_t source_width, int32_t source_height,
@@ -298,7 +299,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[7] = flags;
     command.color = color_filter;
     command.image_bits = pixels;
-    stream_.push_back(std::move(command));
+    AppendStream(std::move(command));
   }
 
   void OnDrawLine(float x0, float y0, float x1, float y1, float stroke,
@@ -312,7 +313,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[0] = static_cast<int32_t>(stroke * 4096.0f);
     command.color = argb;
     command.i[1] = cap;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnDrawCircle(float cx, float cy, float radius, bool fill, float stroke,
@@ -326,7 +327,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[1] = static_cast<int32_t>(stroke * 4096.0f);
     command.i[2] = style;
     command.color = argb;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnDrawRoundRect(float left, float top, float right, float bottom,
@@ -344,7 +345,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[3] = static_cast<int32_t>(stroke * 4096.0f);
     command.i[4] = style;
     command.color = argb;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
   void OnDrawPath(const float* commands, int32_t count, int32_t fill_type,
@@ -375,7 +376,7 @@ class DrawCommandRecorder final : public DrawSink {
     command.bits.resize(static_cast<size_t>(count));
     std::memcpy(command.bits.data(), commands,
                 sizeof(float) * static_cast<size_t>(count));
-    stream_.push_back(std::move(command));
+    AppendStream(std::move(command));
   }
 
   void OnDrawPathShader(
@@ -416,7 +417,7 @@ class DrawCommandRecorder final : public DrawSink {
       command.bits[static_cast<size_t>(count) + static_cast<size_t>(i)] = bits;
     }
     command.image_bits = bitmap;
-    stream_.push_back(std::move(command));
+    AppendStream(std::move(command));
   }
 
   void OnDrawArc(float left, float top, float right, float bottom,
@@ -441,13 +442,27 @@ class DrawCommandRecorder final : public DrawSink {
     command.i[5] = style;
     command.i[6] = cap;
     command.color = argb;
-    stream_.push_back(command);
+    AppendStream(command);
   }
 
-  const std::vector<DrawCommand>& stream() const { return stream_; }
-  void Clear() { stream_.clear(); }
+  // 同一个渲染节点/画布可能被不同线程并发绘制（例如离屏位图文字
+  // 光栅化线程与 UI 线程），命令表必须串行写入，否则 vector 扩容时
+  // 会并发释放同一块旧缓冲并破坏宿主分配器元数据。
+  std::vector<DrawCommand> stream() const {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    return stream_;
+  }
+  void Clear() {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    stream_.clear();
+  }
 
  private:
+  void AppendStream(DrawCommand command) {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    stream_.push_back(std::move(command));
+  }
+  mutable std::mutex stream_mutex_;
   std::vector<DrawCommand> stream_;
 };
 

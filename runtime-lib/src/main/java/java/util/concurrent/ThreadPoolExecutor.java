@@ -101,6 +101,10 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                 || n.indexOf("imagepipeline") >= 0 || n.indexOf("g0.e") >= 0;
     }
 
+    private static boolean isCloudDbg(Runnable command) {
+        return false;
+    }
+
     @Override
     public void execute(Runnable command) {
         if (command == null) {
@@ -130,16 +134,31 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
         }
         // JDK 语义：以下慢操作（线程创建/start、队列 offer）都在执行器锁外执行，
         // 避免 UI 线程提交任务时与 worker 的 activeCount 锁竞争或等待线程启动。
+        boolean jobDbg;
+        try {
+            jobDbg = workQueue instanceof PriorityBlockingQueue
+                    && String.valueOf(((PriorityBlockingQueue)workQueue).comparator()).indexOf("JobThreadPool") >= 0;
+        } catch (Throwable ignored) { jobDbg = false; }
+        if (jobDbg) android.util.Log.i("NestVmTpeD", "execute#" + System.identityHashCode(this) + " " + command + " wc=" + wc + " core=" + core + " thread=" + Thread.currentThread().getName());
         if (wc < core) {
             if (addWorker(command, true)) {
+                if (jobDbg) android.util.Log.i("NestVmTpeD", "addWorker-ok#" + System.identityHashCode(this) + " " + command);
                 return;
             }
+            if (jobDbg) android.util.Log.i("NestVmTpeD", "addWorker-fail#" + System.identityHashCode(this) + " " + command);
         }
         boolean offered = false;
         if (!isShutdown()) {
             offered = workQueue.offer(command);
         }
         if (offered) {
+            boolean jobDbgOffer = false;
+            if (workQueue instanceof PriorityBlockingQueue) {
+                try {
+                    jobDbgOffer = String.valueOf(((PriorityBlockingQueue)workQueue).comparator()).indexOf("JobThreadPool") >= 0;
+                } catch (Throwable ignored) {}
+            }
+            if (jobDbgOffer) android.util.Log.i("NestVmTpeD", "offer#" + System.identityHashCode(this) + " " + command + " q=" + workQueue.size() + " wc=" + wc + " core=" + core);
             boolean needWorker = false;
             synchronized (this) {
                 if (shutdown) {
@@ -546,6 +565,9 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                     synchronized (ThreadPoolExecutor.this) {
                         activeCount++;
                     }
+                    boolean cloudDbg = isCloudDbg(task);
+                    boolean jobThread = Thread.currentThread().getName().startsWith("JobThP");
+                    if (jobThread) android.util.Log.i("NestVmTpeD", "start " + task + " wc=" + workerCount + " thread=" + Thread.currentThread().getName());
                     Throwable failure = null;
                     boolean dbgTask = isDbgTask(task);
                     try {
@@ -553,6 +575,7 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                         task.run();
                     } catch (Throwable thrown) {
                         failure = thrown;
+                        if (jobThread) android.util.Log.i("NestVmTpeD", "throw " + thrown + " task=" + task + " thread=" + Thread.currentThread().getName());
                         if (dbgTask) {
                             android.util.Log.e("NestVmTpe", "fail " + task.getClass().getName(), thrown);
                         } else {
@@ -562,6 +585,7 @@ public class ThreadPoolExecutor extends AbstractExecutorService {
                     if (dbgTask) {
                         android.util.Log.i("NestVmTpe", "done " + task.getClass().getName());
                     }
+                    if (jobThread) android.util.Log.i("NestVmTpeD", "done " + task + " fail=" + failure + " thread=" + Thread.currentThread().getName());
                     synchronized (ThreadPoolExecutor.this) {
                         activeCount--;
                         completedTasks++;

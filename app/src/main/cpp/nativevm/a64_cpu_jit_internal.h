@@ -104,6 +104,8 @@ extern std::atomic<uint64_t> g_publish_dups;
 extern std::atomic<uint64_t> g_epoch_full;
 extern std::atomic<uint64_t> g_epoch_range;
 constexpr uint32_t kChainCacheBits = 12;
+constexpr uint32_t kChainCacheSetBits = 11;
+constexpr uint32_t kChainCacheWays = 2;
 size_t ChainCacheIndex(uint64_t key);
 bool NoteJitPc(uint64_t pc);
 bool NoteJitPcGlobal(uint64_t pc);
@@ -230,6 +232,8 @@ constexpr int kThreadDiagChainSeqOffset =
     static_cast<int>(offsetof(A64ThreadContext, diag_chain_seq));
 constexpr int kThreadDirectBloomOffset =
     static_cast<int>(offsetof(A64ThreadContext, direct_entry_bloom));
+constexpr int kThreadInlineChainHitsOffset =
+    static_cast<int>(offsetof(A64ThreadContext, inline_chain_hits));
 
 constexpr uint32_t EncodeStpX(int rt, int rt2, int rn, int32_t offset) {
   return 0xA9000000u | ((static_cast<uint32_t>(offset / 8) & 0x7Fu) << 15) |

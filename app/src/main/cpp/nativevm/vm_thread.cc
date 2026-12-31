@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <pthread.h>
@@ -526,20 +527,214 @@ void GuestThreadManager::DumpRunningThreadsPcDiag() {
   }
 }
 
+void GuestThreadManager::DumpAllThreadsForDiag() {
+#if defined(__ANDROID__)
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shutting_down_) return;
+  const std::function<std::string(uint64_t)> &describer = module_describer_;
+  auto describe = [&describer](uint64_t address) -> std::string {
+    return describer ? describer(address) : std::string();
+  };
+  for (const auto &entry : threads_) {
+    GuestThread *thread = entry.second.get();
+    // Java 挂接线程（SetCurrentThread）永不置 started_，但它们的 context_ 与
+    // A64Cpu 共用同一份，pc/lr/sp 真实有效；必须一并打印，否则持有 guest 锁的
+    // Java 线程在等待图里查不到任何 guest 现场。
+    if (thread == nullptr || thread->completed_) continue;
+    const A64ThreadContext &context = thread->context();
+    const GuestThreadState state = thread->state();
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmGDump",
+        "tid=%u host=%d state=%d name=%s pc=0x%llx(%s) lr=0x%llx(%s) sp=0x%llx "
+        "x0=0x%llx x1=0x%llx x2=0x%llx x29=0x%llx",
+        thread->tid(), thread->host_tid(), static_cast<int>(state),
+        thread->name().c_str(), static_cast<unsigned long long>(context.pc),
+        describe(context.pc).c_str(),
+        static_cast<unsigned long long>(context.x[30]),
+        describe(context.x[30]).c_str(),
+        static_cast<unsigned long long>(context.sp),
+        static_cast<unsigned long long>(context.x[0]),
+        static_cast<unsigned long long>(context.x[1]),
+        static_cast<unsigned long long>(context.x[2]),
+        static_cast<unsigned long long>(context.x[29]));
+    // 线程在 futex/cond/mutex 上阻塞时 GuestThreadState 不会更新成 kBlocked，
+    // 因此无论状态都打印 fp 链回溯（限 12 帧），用于定位真正卡在哪个原语上。
+    uint64_t fp = context.x[29];
+    for (int depth = 0; depth < 12 && fp != 0; ++depth) {
+      uint64_t next = 0, ret = 0;
+      if (!address_space_.ReadU64(fp, &next)) break;
+      if (!address_space_.ReadU64(fp + 8, &ret)) break;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGDump",
+                          "  tid=%u #%d fp=0x%llx ret=0x%llx(%s)",
+                          thread->tid(), depth,
+                          static_cast<unsigned long long>(fp),
+                          static_cast<unsigned long long>(ret),
+                          describe(ret).c_str());
+      if (next <= fp) break;
+      fp = next;
+    }
+  }
+#endif
+}
+
+namespace {
+int64_t SteadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
+GuestBlockRecordScope::GuestBlockRecordScope(GuestThreadManager *manager,
+                                             uint32_t tid,
+                                             const char *kind,
+                                             uint64_t address, uint64_t aux)
+    : manager(manager), tid(tid) {
+  if (manager != nullptr) manager->SetBlockRecord(tid, kind, address, aux);
+}
+
+GuestBlockRecordScope::~GuestBlockRecordScope() {
+  if (manager != nullptr) manager->ClearBlockRecord(tid);
+}
+
+bool GuestThreadManager::WaitGraphDiagEnabled() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {};
+    return __system_property_get("debug.nestvm.waitgraph", value) > 0 &&
+           value[0] == '1';
+  }();
+  return enabled;
+#else
+  return false;
+#endif
+}
+
+void GuestThreadManager::SetBlockRecord(uint32_t tid, const char *kind,
+                                        uint64_t address, uint64_t aux) {
+  if (!WaitGraphDiagEnabled()) return;
+  std::lock_guard<std::mutex> lock(block_diag_mutex_);
+  BlockRecord &rec = block_records_[tid];
+  rec.kind = kind;
+  rec.address = address;
+  rec.aux = aux;
+  rec.since_ms = SteadyNowMs();
+  rec.host = static_cast<int>(::gettid());
+}
+
+void GuestThreadManager::ClearBlockRecord(uint32_t tid) {
+  if (!WaitGraphDiagEnabled()) return;
+  std::lock_guard<std::mutex> lock(block_diag_mutex_);
+  block_records_.erase(tid);
+}
+
+void GuestThreadManager::DumpWaitGraphForDiag() {
+#if defined(__ANDROID__)
+  if (!WaitGraphDiagEnabled()) return;
+  std::map<uint32_t, BlockRecord> blocks;
+  {
+    std::lock_guard<std::mutex> lock(block_diag_mutex_);
+    blocks = block_records_;
+  }
+  struct OwnedMutex {
+    uint32_t owner = 0;
+    int owner_host = -1;
+    unsigned depth = 0;
+    int type = 0;
+  };
+  std::map<uint64_t, OwnedMutex> owned;
+  {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    for (const auto &entry : mutexes_) {
+      const GuestMutexState &state = *entry.second;
+      if (state.owner_tid == 0 && state.depth == 0) continue;
+      owned[entry.first] = {state.owner_tid, state.owner_host, state.depth,
+                            state.type};
+    }
+  }
+  // 线程表用 shared_ptr 快照，释放 mutex_ 之后再读字段，避免与销毁竞争。
+  std::map<uint32_t, std::shared_ptr<GuestThread>> threads;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shutting_down_) return;
+    threads = threads_;
+  }
+  const int64_t now = SteadyNowMs();
+  auto describe_thread = [&threads](uint32_t tid) -> std::string {
+    auto found = threads.find(tid);
+    if (found == threads.end() || found->second == nullptr) return "gone";
+    GuestThread *t = found->second.get();
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "name=%s state=%d java=%d",
+                  t->name().c_str(), static_cast<int>(t->state()),
+                  t->java_thread_peer() != 0 ? 1 : 0);
+    return buf;
+  };
+  int printed = 0;
+  for (const auto &entry : owned) {
+    if (printed++ >= 128) break;
+    const OwnedMutex &m = entry.second;
+    auto block = blocks.find(m.owner);
+    const bool blocked = block != blocks.end() && block->second.kind != nullptr;
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmWait",
+        "mutex addr=0x%llx owner=%u owner_host=%d depth=%u type=%d owner[%s] "
+        "owner_block=%s owner_block_addr=0x%llx owner_block_ms=%lld",
+        static_cast<unsigned long long>(entry.first), m.owner, m.owner_host,
+        m.depth, m.type,
+        describe_thread(m.owner).c_str(), blocked ? block->second.kind : "none",
+        blocked ? static_cast<unsigned long long>(block->second.address) : 0ULL,
+        blocked ? static_cast<long long>(now - block->second.since_ms) : 0LL);
+  }
+  for (const auto &entry : blocks) {
+    const BlockRecord &rec = entry.second;
+    if (rec.kind == nullptr) continue;
+    uint32_t holder = 0;
+    int holder_host = -1;
+    if (std::strcmp(rec.kind, "mutex") == 0) {
+      auto found = owned.find(rec.address);
+      if (found != owned.end()) {
+        holder = found->second.owner;
+        holder_host = found->second.owner_host;
+      }
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO, "NestVmWait",
+        "blocked tid=%u host=%d [%s] kind=%s addr=0x%llx aux=0x%llx "
+        "waited_ms=%lld holder=%u holder_host=%d",
+        entry.first, rec.host, describe_thread(entry.first).c_str(), rec.kind,
+        static_cast<unsigned long long>(rec.address),
+        static_cast<unsigned long long>(rec.aux),
+        static_cast<long long>(now - rec.since_ms), holder, holder_host);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmWait",
+                      "summary owned_mutexes=%zu blocked_threads=%zu",
+                      owned.size(), blocks.size());
+#endif
+}
+
 void GuestThreadManager::StartThreadPcDiagIfRequested() {
 #if defined(__ANDROID__)
   static std::atomic<bool> started{false};
   char value[PROP_VALUE_MAX] = {};
-  if (__system_property_get("debug.nestvm.threadpc", value) <= 0 ||
-      value[0] != '1') {
-    return;
-  }
+  const bool want_pc =
+      __system_property_get("debug.nestvm.threadpc", value) > 0 &&
+      value[0] == '1';
+  const bool want_all =
+      __system_property_get("debug.nestvm.gdump", value) > 0 && value[0] == '1';
+  const bool want_graph =
+      __system_property_get("debug.nestvm.waitgraph", value) > 0 &&
+      value[0] == '1';
+  if (!want_pc && !want_all && !want_graph) return;
   bool expected = false;
   if (!started.compare_exchange_strong(expected, true)) return;
-  std::thread([this] {
+  const int period = want_all ? 10 : (want_graph ? 5 : 2);
+  std::thread([this, want_pc, want_all, want_graph, period] {
     for (;;) {
-      std::this_thread::sleep_for(std::chrono::seconds(2));
-      DumpRunningThreadsPcDiag();
+      std::this_thread::sleep_for(std::chrono::seconds(period));
+      if (want_pc) DumpRunningThreadsPcDiag();
+      if (want_all) DumpAllThreadsForDiag();
+      if (want_graph) DumpWaitGraphForDiag();
     }
   }).detach();
 #endif

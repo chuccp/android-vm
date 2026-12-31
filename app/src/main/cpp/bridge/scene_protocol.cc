@@ -1178,6 +1178,21 @@ bool LayerEqual(const render::SceneLayer& a, const render::SceneLayer& b) {
          a.flags == b.flags;
 }
 
+// 逐节点计时（debug.nestvm.scene_profile=1，进程内只读一次）：默认关，关闭时
+// 热路径完全不取 steady_clock::now()、不累加、不打聚合日志。
+bool SceneBuildTimingEnabled() {
+  static const bool enabled = []() {
+#if defined(__ANDROID__)
+    char value[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.nestvm.scene_profile", value) > 0) {
+      return value[0] == '1' || value[0] == 'y' || value[0] == 'Y';
+    }
+#endif
+    return false;
+  }();
+  return enabled;
+}
+
 }  // namespace
 
 render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
@@ -1205,7 +1220,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   using render::SceneResource;
   using render::SceneResourceKind;
 
-  const auto build_t0 = std::chrono::steady_clock::now();
+  const bool scene_timing = SceneBuildTimingEnabled();
+  const auto build_t0 = scene_timing ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
   SceneFrame frame;
   frame.process_id = snapshot.process_id();
   frame.snapshot_id = snapshot.snapshot_id();
@@ -1215,14 +1232,17 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   frame.viewport_height = std::max(0, viewport_height);
 
   const size_t snapshot_node_count = snapshot.nodes().size();
-  std::unordered_map<uint32_t, uint32_t> id_to_index;
+  // 每帧临时容器线程局部复用：clear()/assign() 保留容量，避免逐帧重新分配。
+  thread_local std::unordered_map<uint32_t, uint32_t> id_to_index;
+  id_to_index.clear();
   id_to_index.reserve(snapshot_node_count * 2 + 8);
   id_to_index.max_load_factor(0.7f);
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     id_to_index.emplace(snapshot.nodes()[i].handle.object_id,
                         static_cast<uint32_t>(i));
   }
-  std::vector<int32_t> child_counts(snapshot_node_count, 0);
+  thread_local std::vector<int32_t> child_counts;
+  child_counts.assign(snapshot_node_count, 0);
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     const ViewNode& node = snapshot.nodes()[i];
     if (node.parent_id == kNoObject) continue;
@@ -1236,7 +1256,8 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   if (previous != nullptr) {
     frame.resources.reserve(previous->resources.size() + 16);
   }
-  std::unordered_map<uint32_t, uint32_t> layer_by_root;
+  thread_local std::unordered_map<uint32_t, uint32_t> layer_by_root;
+  layer_by_root.clear();
   layer_by_root.reserve(8);
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     const ViewNode& node = snapshot.nodes()[i];
@@ -1289,7 +1310,8 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     frame.layers.push_back(layer);
   }
 
-  std::vector<uint32_t> layer_id_by_index(snapshot_node_count, 0);
+  thread_local std::vector<uint32_t> layer_id_by_index;
+  layer_id_by_index.assign(snapshot_node_count, 0);
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     const ViewNode& node = snapshot.nodes()[i];
     auto root_layer = layer_by_root.find(node.handle.object_id);
@@ -1307,17 +1329,22 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
 
   SceneResourceAllocator allocator;
   allocator.Init(&frame, previous);
-  const long long build_pre_us =
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - build_t0)
-          .count();
+  long long build_pre_us = 0;
+  if (scene_timing) {
+    build_pre_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - build_t0)
+                       .count();
+  }
   long long build_base_us = 0, build_helpers_us = 0, build_res_us = 0;
   long long build_draw_us = 0, build_bg_us = 0, build_img_us = 0;
-  std::vector<uint32_t> frame_index_by_snapshot_index(snapshot_node_count, UINT32_MAX);
+  thread_local std::vector<uint32_t> frame_index_by_snapshot_index;
+  frame_index_by_snapshot_index.assign(snapshot_node_count, UINT32_MAX);
+  thread_local std::unordered_map<uint32_t, uint32_t> draw_token_to_rid;
   for (size_t node_index = 0; node_index < snapshot_node_count; ++node_index) {
     const ViewNode& view = snapshot.nodes()[node_index];
     if (frame.nodes.size() >= kSceneMaxNodes) break;
-    const auto node_t0 = std::chrono::steady_clock::now();
+    const auto node_t0 = scene_timing ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
     SceneNode node;
     node.process_id = frame.process_id;
     node.object_id = view.handle.object_id;
@@ -1469,10 +1496,13 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     const PropValue* encoded = FindProp(view, kPropImageBytes);
     const PropValue* surface_pixels = FindProp(view, kPropSurfacePixels);
     const PropValue* draw = FindProp(view, kPropCustomDraw);
-    const auto node_t1 = std::chrono::steady_clock::now();
-    build_base_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                         node_t1 - node_t0)
-                         .count();
+    const auto node_t1 = scene_timing ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (scene_timing) {
+      build_base_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                           node_t1 - node_t0)
+                           .count();
+    }
     const bool editable = IsEditableView(view);
     const bool plugin = IsPluginView(view);
     const bool surface = IsSurfaceView(view);
@@ -1626,11 +1656,14 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
             SceneAccessibilityCollectionFlags::kSceneCollectionHierarchical;
       }
     }
-    const auto node_t2 = std::chrono::steady_clock::now();
-    build_helpers_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                            node_t2 - node_t1)
-                            .count();
-    std::unordered_map<uint32_t, uint32_t> draw_token_to_rid;
+    const auto node_t2 = scene_timing ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (scene_timing) {
+      build_helpers_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                              node_t2 - node_t1)
+                              .count();
+    }
+    draw_token_to_rid.clear();
     if (draw != nullptr && draw->bytes != nullptr && !draw->bytes->empty()) {
       auto tmpl = DrawStreamTemplateFor(draw->bytes);
       auto compact = ResolveDrawStreamTemplate(
@@ -1657,10 +1690,13 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
                                rid);
       }
     }
-    const auto node_t3 = std::chrono::steady_clock::now();
-    build_draw_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                         node_t3 - node_t2)
-                         .count();
+    const auto node_t3 = scene_timing ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (scene_timing) {
+      build_draw_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                           node_t3 - node_t2)
+                           .count();
+    }
     const PropValue* background = FindProp(view, kPropBackgroundDrawable);
     if (background != nullptr && background->bytes != nullptr &&
         !background->bytes->empty()) {
@@ -1709,10 +1745,13 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       resource.bytes = spans->bytes;
       node.text_span_resource_id = allocator.Allocate(std::move(resource));
     }
-    const auto node_t4 = std::chrono::steady_clock::now();
-    build_bg_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                       node_t4 - node_t3)
-                       .count();
+    const auto node_t4 = scene_timing ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (scene_timing) {
+      build_bg_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                         node_t4 - node_t3)
+                         .count();
+    }
     const PropValue* image_bytes =
         image != nullptr && image->bytes != nullptr && !image->bytes->empty() ? image
         : encoded != nullptr && encoded->bytes != nullptr && !encoded->bytes->empty() ? encoded
@@ -1750,24 +1789,29 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.render_path = SceneRenderPath::kCanvas;
       node.kind = SceneNodeKind::kImage;
     }
-    const auto node_t5 = std::chrono::steady_clock::now();
-    build_img_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                        node_t5 - node_t4)
-                        .count();
-    build_res_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - node_t2)
-                        .count();
+    const auto node_t5 = scene_timing ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
+    if (scene_timing) {
+      build_img_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                          node_t5 - node_t4)
+                          .count();
+      build_res_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - node_t2)
+                          .count();
+    }
     frame_index_by_snapshot_index[node_index] = static_cast<uint32_t>(frame.nodes.size());
     frame.nodes.push_back(std::move(node));
   }
-  std::vector<uint32_t> frame_node_snapshot_index;
+  thread_local std::vector<uint32_t> frame_node_snapshot_index;
+  frame_node_snapshot_index.clear();
   frame_node_snapshot_index.reserve(frame.nodes.size());
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     if (frame_index_by_snapshot_index[i] != UINT32_MAX) {
       frame_node_snapshot_index.push_back(static_cast<uint32_t>(i));
     }
   }
-  std::vector<uint32_t> parent_snapshot_index(snapshot_node_count, UINT32_MAX);
+  thread_local std::vector<uint32_t> parent_snapshot_index;
+  parent_snapshot_index.assign(snapshot_node_count, UINT32_MAX);
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     const ViewNode& view = snapshot.nodes()[i];
     if (view.parent_id == kNoObject) continue;
@@ -1796,8 +1840,8 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     node.accessibility_collection_column_span = 1;
   }
 
-  std::vector<std::pair<int32_t, int32_t>> child_extent(snapshot_node_count,
-                                                        {0, 0});
+  thread_local std::vector<std::pair<int32_t, int32_t>> child_extent;
+  child_extent.assign(snapshot_node_count, {0, 0});
   for (size_t i = 0; i < snapshot_node_count; ++i) {
     if (parent_snapshot_index[i] == UINT32_MAX) continue;
     const ViewNode& view = snapshot.nodes()[i];
@@ -1934,10 +1978,13 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
   for (SceneNode& node : frame.nodes) {
     node.content_kind = ContentKindFor(node.kind);
   }
-  const long long build_total_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                       std::chrono::steady_clock::now() - build_t0)
-                                       .count();
-  if (build_total_us >= 8000) {
+  long long build_total_us = 0;
+  if (scene_timing) {
+    build_total_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - build_t0)
+                         .count();
+  }
+  if (scene_timing && build_total_us >= 8000) {
     __android_log_print(
         ANDROID_LOG_INFO, "NestVmBuild",
         "total=%lld pre=%lld base=%lld helpers=%lld res=%lld(draw=%lld bg=%lld img=%lld) rest=%lld nodes=%zu res_count=%zu",
@@ -2576,6 +2623,10 @@ size_t TrimSceneResourceHandlesInternal(uint32_t idle_ticks_to_drop) {
     // 锁顺序同 SubmitSceneFrame：scene -> handle。
     std::lock_guard<std::mutex> scene_lock(g_scene_cache_mu);
     g_prev_scene_model.reset();
+    // 会话收尾（无条件回收）时当前模型也必须一起释放：模型持有资源
+    // shared_ptr，只清句柄表的话大块整屏像素仍被模型钉住，会话重开后
+    // Native Heap 逐轮阶梯上涨。
+    if (idle_ticks_to_drop == 0) g_last_scene_model.reset();
     std::lock_guard<std::mutex> lock(g_res_handle_mu);
     if (g_res_handle_payloads.empty()) {
       g_res_handle_idle_ticks.store(0, std::memory_order_relaxed);
@@ -2583,16 +2634,26 @@ size_t TrimSceneResourceHandlesInternal(uint32_t idle_ticks_to_drop) {
     }
     const size_t before = g_res_handle_bytes;
     const size_t before_entries = g_res_handle_payloads.size();
-    PruneSceneResourceHandlesToModelsLocked(g_last_scene_model.get(), nullptr);
-    // order 里移除已被 prune 的 id，避免 deque 永远增长。
-    if (g_res_handle_order.size() > g_res_handle_payloads.size() * 2 + 64) {
-      std::deque<uint64_t> kept;
-      for (uint64_t id : g_res_handle_order) {
-        if (g_res_handle_payloads.find(id) != g_res_handle_payloads.end()) {
-          kept.push_back(id);
+    if (idle_ticks_to_drop == 0) {
+      // 收尾不留 3s 保留窗口：此时 guest 已停、宿主场景已清，迟到回取会走
+      // miss 回调重新请求全量帧，不会悬空。
+      g_res_handle_payloads.clear();
+      g_res_handle_ids.clear();
+      g_res_handle_order.clear();
+      g_res_handle_last_use.clear();
+      g_res_handle_bytes = 0;
+    } else {
+      PruneSceneResourceHandlesToModelsLocked(g_last_scene_model.get(), nullptr);
+      // order 里移除已被 prune 的 id，避免 deque 永远增长。
+      if (g_res_handle_order.size() > g_res_handle_payloads.size() * 2 + 64) {
+        std::deque<uint64_t> kept;
+        for (uint64_t id : g_res_handle_order) {
+          if (g_res_handle_payloads.find(id) != g_res_handle_payloads.end()) {
+            kept.push_back(id);
+          }
         }
+        g_res_handle_order.swap(kept);
       }
-      g_res_handle_order.swap(kept);
     }
     released = before - g_res_handle_bytes;
     entries = before_entries - g_res_handle_payloads.size();
@@ -3103,12 +3164,15 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
   patch.viewport_width = next.viewport_width;
   patch.viewport_height = next.viewport_height;
 
-  std::unordered_map<uint32_t, const render::SceneNode*> previous;
+  // 每帧临时表线程局部复用，避免六张哈希表逐帧重建分配。
+  thread_local std::unordered_map<uint32_t, const render::SceneNode*> previous;
+  previous.clear();
   previous.reserve(base.nodes.size());
   for (const render::SceneNode& node : base.nodes) {
     previous[node.object_id] = &node;
   }
-  std::unordered_map<uint32_t, const render::SceneNode*> current;
+  thread_local std::unordered_map<uint32_t, const render::SceneNode*> current;
+  current.clear();
   current.reserve(next.nodes.size());
   for (const render::SceneNode& node : next.nodes) {
     current[node.object_id] = &node;
@@ -3179,11 +3243,13 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
 
   bool full_damage = patch.nodes.size() > 256 ||
                      patch.removed_object_ids.size() > 128;
-  std::unordered_map<uint32_t, const render::SceneResource*> old_resources;
+  thread_local std::unordered_map<uint32_t, const render::SceneResource*> old_resources;
+  old_resources.clear();
   for (const render::SceneResource& resource : base.resources) {
     old_resources[resource.resource_id] = &resource;
   }
-  std::unordered_map<uint32_t, const render::SceneResource*> next_resources;
+  thread_local std::unordered_map<uint32_t, const render::SceneResource*> next_resources;
+  next_resources.clear();
   for (const render::SceneResource& resource : next.resources) {
     next_resources[resource.resource_id] = &resource;
     auto old = old_resources.find(resource.resource_id);
@@ -3198,11 +3264,13 @@ render::ScenePatch BuildScenePatch(const render::SceneFrame& base,
       full_damage = true;
     }
   }
-  std::unordered_map<uint32_t, const render::SceneLayer*> old_layers;
+  thread_local std::unordered_map<uint32_t, const render::SceneLayer*> old_layers;
+  old_layers.clear();
   for (const render::SceneLayer& layer : base.layers) {
     old_layers[layer.layer_id] = &layer;
   }
-  std::unordered_map<uint32_t, const render::SceneLayer*> new_layers;
+  thread_local std::unordered_map<uint32_t, const render::SceneLayer*> new_layers;
+  new_layers.clear();
   for (const render::SceneLayer& layer : next.layers) {
     new_layers[layer.layer_id] = &layer;
     auto old = old_layers.find(layer.layer_id);

@@ -26,6 +26,9 @@ Value ViewPostOnAnimation(VMState &state, VObject *self, const Value *args,
   return ViewPost(state, self, args, n, ok);
 }
 
+Value LogGetStackTraceString(VMState &state, VObject *self, const Value *args,
+                             size_t n, bool *ok);
+
 namespace {
 Value LogPrint(VMState &state, VObject *self, const Value *args, size_t n,
                bool *ok, char level) {
@@ -99,6 +102,37 @@ Value LogPrintln(VMState &s, VObject *o, const Value *a, size_t n, bool *ok) {
 #endif
   (void)s;
   *ok = true;
+  Value r{};
+  r.i = 0;
+  return r;
+}
+
+// AOSP Log.formatThrowable / getStackTraceString 语义一致：返回异常栈文本。
+Value LogIsLoggable(VMState &state, VObject *self, const Value *args,
+                    size_t n, bool *ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  r.i = 1;
+  return r;
+}
+
+Value LogWThrowable(VMState &state, VObject *self, const Value *args,
+                    size_t n, bool *ok) {
+  Value msg = LogGetStackTraceString(state, self, n >= 2 ? args + 1 : args,
+                                     n >= 2 ? 1 : 0, ok);
+  if (!*ok) return Value{};
+  char level = 'W';
+  std::string tag = n >= 1 ? Mutf8Arg(args[0]) : "";
+  std::string text = Mutf8Arg(msg);
+  std::fprintf(stderr, "%c/%s: %s\n", level, tag.c_str(), text.c_str());
+  std::fflush(stderr);
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_WARN, tag.c_str(), "%s", text.c_str());
+#endif
   Value r{};
   r.i = 0;
   return r;

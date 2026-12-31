@@ -11,6 +11,7 @@
 #include "framework/render.h"
 
 #include <chrono>
+#include <cstdint>
 #include "runtime_lib/diag_log.h"
 #include "framework/view_root_runtime.h"
 
@@ -1024,7 +1025,7 @@ Value ViewBeginViewDraw(VMState& state, VObject* self, const Value* args, size_t
   if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
   if (!GuestViewOwnsCanvasDraw(self)) return Value{};
   Canvas* cx = UnwrapCanvas(state, args[0].ref);
-  if (cx == nullptr) return Value{};
+  if (cx == nullptr || cx->has_external_pixels()) return Value{};
   // The Java draw path calls this for every view, including framework views
   // and groups; only app-owned onDraw implementations are captured.
   ViewDrawCapture* frame = new ViewDrawCapture(state, self, cx);
@@ -1063,7 +1064,7 @@ Value ViewBeginViewOverlayDraw(VMState& state, VObject* self, const Value* args,
   if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
   if (!GuestViewOwnsCanvasDispatchDraw(self)) return Value{};
   Canvas* cx = UnwrapCanvas(state, args[0].ref);
-  if (cx == nullptr) return Value{};
+  if (cx == nullptr || cx->has_external_pixels()) return Value{};
   ViewOverlayDrawCapture* frame = new ViewOverlayDrawCapture(state, self, cx);
   frame->canvas->SetDrawSink(&frame->tee);
   ViewDrawTls().overlay_captures.push_back(frame);
@@ -1100,7 +1101,7 @@ Value ViewBeginViewForegroundDraw(VMState& state, VObject* self,
   if (self == nullptr || n < 1 || args[0].ref == nullptr) return Value{};
   if (!GuestViewHasForegroundDrawable(self)) return Value{};
   Canvas* cx = UnwrapCanvas(state, args[0].ref);
-  if (cx == nullptr) return Value{};
+  if (cx == nullptr || cx->has_external_pixels()) return Value{};
   ViewForegroundDrawCapture* frame =
       new ViewForegroundDrawCapture(state, self, cx);
   frame->canvas->SetDrawSink(&frame->tee);
@@ -2753,7 +2754,6 @@ Value CanvasCtor(VMState& state, VObject* self, const Value* args, size_t n, boo
 }
 
 Value CanvasCtorBitmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   *ok = true;
   Canvas* cx = new Canvas();
   if (n >= 1 && args[0].ref != nullptr) {
@@ -2777,6 +2777,16 @@ Value CanvasCtorBitmap(VMState& state, VObject* self, const Value* args, size_t 
   VField* f = FindInstanceField(self->klass, "mNativePtr");
   if (f != nullptr) SetLField(self, f->offset, reinterpret_cast<int64_t>(cx));
   return Value{};
+}
+
+Value CanvasIsBitmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  Value result{};
+  result.i = (cx != nullptr && cx->has_external_pixels()) ? 1 : 0;
+  return result;
 }
 
 Value CanvasSetBitmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -3807,6 +3817,36 @@ Value CanvasDrawLines(VMState& state, VObject* self, const Value* args, size_t n
   return Value{};
 }
 
+// 带 xfermode（如 CLEAR/DST_OUT）的几何图形：直接记入矢量路径命令流，
+// 由宿主 Skia 在真实图层内做 PorterDuff 合成；不能先光栅化到透明小位图，
+// 否则依赖目标像素的模式会在空位图上变成透明并被跳过。
+bool TryRecordDirectBlendPath(Canvas* cx,
+                              const std::vector<float>& commands,
+                              int32_t fill_type, VObject* paint,
+                              const nestvm::runtime::SkiaShaderSpec& shader) {
+  if (cx == nullptr || commands.empty() || cx->draw_sink() == nullptr ||
+      cx->has_external_pixels()) {
+    return false;
+  }
+  // 纯色几何（可带 xfermode / BlurMaskFilter）直接进矢量路径命令流：
+  // 带 CLEAR/DST_OUT 等 PorterDuff 模式的形状若先光栅化到独立透明小位图，
+  // 合成模式在空位图上会得到全透明结果（例如引导页的镂空高亮遮罩）。
+  // 遮罩模糊半径/模糊样式与 blend mode 一并交给宿主 Skia 在真实图层中绘制。
+  if (shader.type != nestvm::runtime::SkiaShaderSpec::Type::kNone ||
+      shader.filter_mode >= 0) {
+    return false;
+  }
+  const int32_t style = PaintStyleOrdinal(paint);
+  const float stroke = std::max(0.0f, PaintStrokeWidth(paint));
+  cx->DrawPathCommands(commands.data(), static_cast<int32_t>(commands.size()),
+                       fill_type, style, stroke, PaintColor(paint),
+                       PaintStrokeCapOrdinal(paint),
+                       PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint),
+                       shader.mask_blur_radius, shader.mask_blur_style,
+                       shader.blend_mode);
+  return true;
+}
+
 // 录制面（draw sink 在场、非 Canvas(Bitmap) 外置像素面）上的渐变矩形：
 // AOSP Paint(shader + xfermode) 语义直接进 draw 命令流，由宿主 Skia 用
 // Shader/PorterDuffXfermode 复现；无法表达的组合返回 false 走原光栅路径。
@@ -3859,6 +3899,11 @@ Value CanvasDrawRectF4(VMState& state, VObject* self, const Value* args, size_t 
   nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) || cx->has_external_pixels() ||
       PaintStyleOrdinal(paint) != 0 || PaintStrokeWidth(paint) > 0.0f) {
+    if (TryRecordDirectBlendPath(
+            cx, RectPathCommands(args[0].f, args[1].f, args[2].f, args[3].f),
+            0, paint, shader)) {
+      return Value{};
+    }
     if (TryRecordGradientRect(cx, args[0].f, args[1].f, args[2].f, args[3].f,
                               paint, shader)) {
       return Value{};
@@ -3890,7 +3935,10 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
                             PaintStrokeWidth(paint) > 0.0f;
   if (RectReadI(reinterpret_cast<VObject*>(args[0].ref), ir)) {
     if (complexPaint) {
-      if (!TryRecordGradientRect(cx, ir[0], ir[1], ir[2], ir[3], paint,
+      if (!TryRecordDirectBlendPath(
+              cx, RectPathCommands(ir[0], ir[1], ir[2], ir[3]), 0, paint,
+              shader) &&
+          !TryRecordGradientRect(cx, ir[0], ir[1], ir[2], ir[3], paint,
                                  shader)) {
         RasterizePathCommands(cx, RectPathCommands(ir[0], ir[1], ir[2], ir[3]),
                               0, paint, shader);
@@ -3900,7 +3948,10 @@ Value CanvasDrawRectObj(VMState& state, VObject* self, const Value* args, size_t
     }
   } else if (RectReadF(reinterpret_cast<VObject*>(args[0].ref), fr)) {
     if (complexPaint) {
-      if (!TryRecordGradientRect(cx, fr[0], fr[1], fr[2], fr[3], paint,
+      if (!TryRecordDirectBlendPath(
+              cx, RectPathCommands(fr[0], fr[1], fr[2], fr[3]), 0, paint,
+              shader) &&
+          !TryRecordGradientRect(cx, fr[0], fr[1], fr[2], fr[3], paint,
                                  shader)) {
         RasterizePathCommands(cx, RectPathCommands(fr[0], fr[1], fr[2], fr[3]),
                               0, paint, shader);
@@ -3923,9 +3974,13 @@ Value CanvasDrawCircle(VMState& state, VObject* self, const Value* args, size_t 
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
-    RasterizePathCommands(
-        cx, CirclePathCommands(args[0].f, args[1].f, args[2].f), 0, paint,
-        shader);
+    if (!TryRecordDirectBlendPath(
+            cx, CirclePathCommands(args[0].f, args[1].f, args[2].f), 0, paint,
+            shader)) {
+      RasterizePathCommands(
+          cx, CirclePathCommands(args[0].f, args[1].f, args[2].f), 0, paint,
+          shader);
+    }
     return Value{};
   }
   int style = PaintStyleOrdinal(paint);
@@ -3955,10 +4010,15 @@ Value CanvasDrawArcObj(VMState& state, VObject* self, const Value* args, size_t 
   nestvm::runtime::SkiaShaderSpec shader;
   const bool has_shader = ReadPaintShader(paint, &shader);
   if (has_shader || cx->has_external_pixels()) {
-    RasterizePathCommands(
-        cx, ArcPathCommands(rect[0], rect[1], rect[2], rect[3], start_angle,
-                            sweep_angle, use_center),
-        0, paint, shader);
+    if (!TryRecordDirectBlendPath(
+            cx, ArcPathCommands(rect[0], rect[1], rect[2], rect[3],
+                                start_angle, sweep_angle, use_center),
+            0, paint, shader)) {
+      RasterizePathCommands(
+          cx, ArcPathCommands(rect[0], rect[1], rect[2], rect[3], start_angle,
+                              sweep_angle, use_center),
+          0, paint, shader);
+    }
     return Value{};
   }
   int style = PaintStyleOrdinal(paint);
@@ -3986,10 +4046,15 @@ Value CanvasDrawArc8(VMState& state, VObject* self, const Value* args, size_t n,
   nestvm::runtime::SkiaShaderSpec shader;
   const bool has_shader = ReadPaintShader(paint, &shader);
   if (has_shader || cx->has_external_pixels()) {
-    RasterizePathCommands(
-        cx, ArcPathCommands(args[0].f, args[1].f, args[2].f, args[3].f,
-                            start_angle, sweep_angle, use_center),
-        0, paint, shader);
+    if (!TryRecordDirectBlendPath(
+            cx, ArcPathCommands(args[0].f, args[1].f, args[2].f, args[3].f,
+                                start_angle, sweep_angle, use_center),
+            0, paint, shader)) {
+      RasterizePathCommands(
+          cx, ArcPathCommands(args[0].f, args[1].f, args[2].f, args[3].f,
+                              start_angle, sweep_angle, use_center),
+          0, paint, shader);
+    }
     return Value{};
   }
   int style = PaintStyleOrdinal(paint);
@@ -4009,19 +4074,22 @@ Value CanvasDrawRoundRect6(VMState& state, VObject* self, const Value* args, siz
     return Value{};
   }
   if (cx->draw_sink() != nullptr) { g_cd_rr++; g_cd_total++; }
-  if (n < 6) return Value{};
-  VObject* paint = reinterpret_cast<VObject*>(args[5].ref);
+  if (n < 7) return Value{};
+  const float rx = args[4].f;
+  const float ry = args[5].f;
+  VObject* paint = reinterpret_cast<VObject*>(args[6].ref);
   nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
-    RasterizePathCommands(
-        cx, RoundedRectPathCommands(args[0].f, args[1].f, args[2].f,
-                                    args[3].f, args[4].f, args[4].f),
-        0, paint, shader);
+    const std::vector<float> commands = RoundedRectPathCommands(
+        args[0].f, args[1].f, args[2].f, args[3].f, rx, ry);
+    if (!TryRecordDirectBlendPath(cx, commands, 0, paint, shader)) {
+      RasterizePathCommands(cx, commands, 0, paint, shader);
+    }
     return Value{};
   }
   int style = PaintStyleOrdinal(paint);
-  cx->DrawRoundRectF(args[0].f, args[1].f, args[2].f, args[3].f, args[4].f,
-                     args[4].f, style != 1, PaintStrokeWidth(paint), PaintColor(paint),
+  cx->DrawRoundRectF(args[0].f, args[1].f, args[2].f, args[3].f, rx, ry,
+                     style != 1, PaintStrokeWidth(paint), PaintColor(paint),
                      style);
   return Value{};
 }
@@ -4040,10 +4108,11 @@ Value CanvasDrawRoundRectObj(VMState& state, VObject* self, const Value* args, s
   VObject* paint = reinterpret_cast<VObject*>(args[3].ref);
   nestvm::runtime::SkiaShaderSpec shader;
   if (ReadPaintShader(paint, &shader) || cx->has_external_pixels()) {
-    RasterizePathCommands(
-        cx, RoundedRectPathCommands(rect[0], rect[1], rect[2], rect[3],
-                                    args[1].f, args[2].f),
-        0, paint, shader);
+    const std::vector<float> commands = RoundedRectPathCommands(
+        rect[0], rect[1], rect[2], rect[3], args[1].f, args[2].f);
+    if (!TryRecordDirectBlendPath(cx, commands, 0, paint, shader)) {
+      RasterizePathCommands(cx, commands, 0, paint, shader);
+    }
     return Value{};
   }
   int style = PaintStyleOrdinal(paint);
@@ -4639,6 +4708,7 @@ void BindCanvasClass(VClass* k) {
   AddIntrinsic(k, "getClipBounds", {"Landroid/graphics/Rect;"}, "Z", kAccPublic,
                CanvasGetClipBounds);
   AddIntrinsic(k, "setBitmap", {"Landroid/graphics/Bitmap;"}, "V", kAccPublic, CanvasSetBitmap);
+  AddIntrinsic(k, "nativeIsBitmap", {}, "Z", kAccPublic, CanvasIsBitmap);
   AddIntrinsic(k, "drawRenderNode", {"Landroid/graphics/RenderNode;"}, "V", kAccPublic,
                CanvasDrawRenderNode);
 }
@@ -5150,6 +5220,75 @@ struct GuestForegroundCaptureSite {
   int32_t origin_y = 0;
 };
 
+// 绘制采集 visited 集合：开放寻址 + 世代戳，Reset O(1)、线程局部复用，
+// 替代每帧红黑树插入，保持「同一视图只遍历一次」的语义。
+class DrawVisitedSet {
+ public:
+  void Reset() {
+    ++generation_;
+    if (generation_ == 0) {
+      for (uint32_t& stamp : stamps_) stamp = 0;
+      generation_ = 1;
+    }
+    size_ = 0;
+  }
+  bool Insert(VObject* key) {
+    if (keys_.empty()) {
+      Rehash(512);
+    } else if ((size_ + 1) * 10 >= keys_.size() * 7) {
+      Rehash(keys_.size() * 2);
+    }
+    const size_t mask = keys_.size() - 1;
+    size_t slot = SlotFor(key, mask);
+    while (stamps_[slot] == generation_) {
+      if (keys_[slot] == key) return false;
+      slot = (slot + 1) & mask;
+    }
+    stamps_[slot] = generation_;
+    keys_[slot] = key;
+    ++size_;
+    return true;
+  }
+  bool Contains(VObject* key) const {
+    if (keys_.empty()) return false;
+    const size_t mask = keys_.size() - 1;
+    size_t slot = SlotFor(key, mask);
+    while (stamps_[slot] == generation_) {
+      if (keys_[slot] == key) return true;
+      slot = (slot + 1) & mask;
+    }
+    return false;
+  }
+
+ private:
+  static size_t SlotFor(VObject* key, size_t mask) {
+    uintptr_t h = reinterpret_cast<uintptr_t>(key) >> 4;
+    h *= 0x9e3779b97f4a7c15ull;
+    h ^= h >> 29;
+    return static_cast<size_t>(h) & mask;
+  }
+  void Rehash(size_t capacity) {
+    std::vector<VObject*> keys(capacity, nullptr);
+    std::vector<uint32_t> stamps(capacity, 0);
+    const size_t mask = capacity - 1;
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      if (stamps_[i] != generation_) continue;
+      VObject* key = keys_[i];
+      size_t slot = SlotFor(key, mask);
+      while (stamps[slot] == 1) slot = (slot + 1) & mask;
+      stamps[slot] = 1;
+      keys[slot] = key;
+    }
+    keys_ = std::move(keys);
+    stamps_ = std::move(stamps);
+    generation_ = 1;
+  }
+  std::vector<VObject*> keys_;
+  std::vector<uint32_t> stamps_;
+  uint32_t generation_ = 0;
+  size_t size_ = 0;
+};
+
 // AOSP 显示列表（RenderNode / RecordingCanvas）语义的通用绘制路径：
 // 每个 View 的 onDraw / dispatchDraw 只在自身 invalidate、布局变化或新进入
 // 可视树时重新录制；未失效的子树复用上一次录制的命令流（view_draws /
@@ -5157,13 +5296,13 @@ struct GuestForegroundCaptureSite {
 // 坐标系与 ViewGroup.drawChild 一致：child 原点 = 父原点 - 父滚动 + child.mLeft/mTop。
 void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
                            std::vector<GuestDrawCaptureSite>* sites,
-                           std::set<VObject*>* visible_views,
+                           DrawVisitedSet* visible_views,
                            std::vector<GuestForegroundCaptureSite>* foreground_sites) {
   if (view == nullptr || view->klass == nullptr) return;
   if (ViewI(view, "mVisibility") != 0) return;  // INVISIBLE / GONE 不绘制
   // 防御 mChildren 异常环（历史脏状态/复用池残留）：已访问视图不再递归，
   // 否则每帧 CollectGuestDrawSites 会无限递归烧满 CPU。
-  if (!visible_views->insert(view).second) return;
+  if (!visible_views->Insert(view)) return;
   if (GuestViewOwnsCanvasDraw(view) || GuestViewOwnsCanvasDispatchDraw(view)) {
     sites->push_back(GuestDrawCaptureSite{view, ox, oy});
   }
@@ -5191,7 +5330,8 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
                         Canvas* canvas, bool force_all) {
   std::vector<GuestDrawCaptureSite> sites;
   std::vector<GuestForegroundCaptureSite> foreground_sites;
-  std::set<VObject*> visible_views;
+  thread_local DrawVisitedSet visible_views;
+  visible_views.Reset();
   for (VObject* root : roots) {
     if (root != nullptr) {
       CollectGuestDrawSites(root, 0, 0, &sites, &visible_views,
@@ -5200,17 +5340,17 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
   }
   // 已不在可视树上的视图：丢弃陈旧录制（detach 的 View 不再持有显示列表）。
   for (auto it = state.guest.render.view_draws.begin(); it != state.guest.render.view_draws.end();) {
-    if (visible_views.count(it->first) == 0) it = state.guest.render.view_draws.erase(it);
+    if (!visible_views.Contains(it->first)) it = state.guest.render.view_draws.erase(it);
     else ++it;
   }
   for (auto it = state.guest.render.view_overlay_draws.begin();
        it != state.guest.render.view_overlay_draws.end();) {
-    if (visible_views.count(it->first) == 0) it = state.guest.render.view_overlay_draws.erase(it);
+    if (!visible_views.Contains(it->first)) it = state.guest.render.view_overlay_draws.erase(it);
     else ++it;
   }
   for (auto it = state.guest.render.view_foreground_draws.begin();
        it != state.guest.render.view_foreground_draws.end();) {
-    if (visible_views.count(it->first) == 0) {
+    if (!visible_views.Contains(it->first)) {
       it = state.guest.render.view_foreground_draws.erase(it);
     } else {
       ++it;
@@ -5224,7 +5364,7 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
     std::lock_guard<std::mutex> lock(state.guest.render.draw_capture_mu);
     for (auto it = state.guest.render.draw_capture_dirty.begin();
          it != state.guest.render.draw_capture_dirty.end();) {
-      if (visible_views.count(*it) == 0) it = state.guest.render.draw_capture_dirty.erase(it);
+      if (!visible_views.Contains(*it)) it = state.guest.render.draw_capture_dirty.erase(it);
       else ++it;
     }
     for (size_t i = 0; i < sites.size(); i++) {

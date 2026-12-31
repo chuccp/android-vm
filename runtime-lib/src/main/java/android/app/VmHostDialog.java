@@ -30,5 +30,6 @@ public final class VmHostDialog {
      * 按新尺寸/gravity 重新 measure/layout。按 Window 实例定位已登记窗口，
      * 窗口未登记（show 之前）时忽略。
      */
-    public static native void updateWindow(Object window, int width, int height, int gravity);
+    public static native void updateWindow(Object window, int width, int height, int gravity,
+                                           float dim);
 }

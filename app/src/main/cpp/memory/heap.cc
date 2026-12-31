@@ -918,7 +918,11 @@ void Heap::ClearMarkBitsLocked() {
   for (size_t i = 0; i < region_count_; ++i) {
     Region& r = regions_[i];
     if (r.mark_bits == nullptr) continue;
-    const size_t slots = (r.size / kAlign + 63) / 64;
+    // 标记位只会落在已用槽位（starts 位仅由分配在 [base, base+used) 内置位，
+    // 且 used 单调不减），按 used 而非 r.size 全容量清位，省掉大 region 尾部空白。
+    const size_t used_slots = r.used.load(std::memory_order_relaxed) / kAlign;
+    const size_t slots = (used_slots + 63) / 64;
+    if (slots == 0) continue;
     std::memset(r.mark_bits, 0, slots * sizeof(uint64_t));
   }
 }

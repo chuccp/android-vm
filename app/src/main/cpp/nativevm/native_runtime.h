@@ -151,6 +151,9 @@ public:
   // 返回 guest_target 对应的 host 侧 guest-call stub（不存在则创建）；用于
   // 运行时把指向 JIT-only/加固模块的函数指针改写成可安全调用的入口。
   uint64_t EnsureDirectGuestCallStub(uint64_t guest_target);
+  // 把进入直执行前改写过的 guest-call stub 还原成原始 guest 目标地址；
+  // 不是 stub 时返回 0。用于 pthread_create 等把函数指针当数据传递的接口。
+  uint64_t ResolveDirectGuestCallStub(uint64_t stub_address);
   void NoteNonDirectGuestModule(uint64_t module_base);
   bool IsNonDirectGuestCodePointer(uint64_t value) const;
   uint64_t RewriteDirectGuestCodePointer(uint64_t value);
@@ -327,6 +330,7 @@ private:
   std::deque<std::vector<uint64_t>> direct_guest_tables_;
   std::unordered_map<uint64_t, void *> direct_external_stubs_;
   std::unordered_map<uint64_t, uint64_t> direct_guest_call_stubs_;
+  std::unordered_map<uint64_t, uint64_t> direct_guest_stub_targets_;
   struct NonDirectCodeRange {
     uint64_t begin = 0;
     uint64_t end = 0;
@@ -357,6 +361,9 @@ private:
     // 热内存函数快速分派标记（SetExternalName 时算好）：绕开外部调用
     // 上下文构造与几十个字符串比较。0 表示走常规分派。
     uint8_t fast_op = 0;
+    // 通用高频运行时符号的直通处理器编号：在外部调用入口第一跳就执行，
+    // 绕过追踪、上下文构造和逐符号字符串比较；与具体 guest 程序无关。
+    uint8_t fast_dispatch = 0;
     bool stack_chk = false;
   };
   std::unordered_map<uint64_t, ExternalNameEntry> external_names_;

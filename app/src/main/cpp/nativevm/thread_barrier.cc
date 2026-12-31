@@ -145,6 +145,8 @@ int GuestThreadManager::FutexWait(
     uint32_t bitset) {
   if (address == 0 || thread == nullptr || bitset == 0)
     return EINVAL;
+  GuestBlockRecordScope block_record(this, thread->tid(), "futex", address,
+                                     expected);
   return futex_table_.Wait(address, thread, deadline, timed, bitset, [&] {
     uint32_t current = 0;
     if (!address_space_.ReadU32(address, &current))

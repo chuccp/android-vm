@@ -26,7 +26,6 @@ public class Window {
     private int mLayoutWidth = ViewGroup.LayoutParams.WRAP_CONTENT;
     private int mLayoutHeight = ViewGroup.LayoutParams.WRAP_CONTENT;
     private int mLayoutGravity = -1;
-    private float mDimAmount = 0.6f;
     private Drawable mBackgroundDrawable;
     // 框架 ActionBar（Activity.getActionBar 请求时创建；对齐 PhoneWindow.installDecor）。
     private android.app.ActionBar mActionBar;
@@ -354,12 +353,14 @@ public class Window {
         return mAttributes != null ? mAttributes.gravity : mLayoutGravity;
     }
 
+    /** AOSP：dim 浓度归 LayoutParams 所有，get/set 都读写同一个字段。 */
     public float getDimAmount() {
-        return mDimAmount;
+        return getAttributes().dimAmount;
     }
 
     public void setDimAmount(float amount) {
-        this.mDimAmount = amount;
+        getAttributes().dimAmount = amount;
+        dispatchWindowAttributesChanged();
     }
 
     public void setDecorFitsSystemWindows(boolean decorFitsSystemWindows) {
@@ -505,7 +506,7 @@ public class Window {
         // WindowManager.updateViewLayout；这里通知 VM 窗口登记按新 LayoutParams 重排。
         VmHostWindowInsets.windowFlags(getAttributes().flags);
         android.app.VmHostDialog.updateWindow(this, getLayoutWidthForVm(),
-                getLayoutHeightForVm(), getLayoutGravityForVm());
+                getLayoutHeightForVm(), getLayoutGravityForVm(), getDimAmount());
         if (mCallback != null) mCallback.onWindowAttributesChanged(getAttributes());
     }
 

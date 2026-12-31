@@ -2431,8 +2431,9 @@ int main() {
                 "compare-and-swap fixture written");
   A64CallResult cas = cpu.Call(base, {atomic_data});
   memory.ReadU32(atomic_data, &atomic_value);
-  pass &= Check(cas.ok && cas.value == 9 && cpu.context().x[2] == 7 &&
-                    atomic_value == 9,
+  // CAS <Xs>, <Xt>, [Xn]：旧值写回期望寄存器 Xs，新值寄存器 Xt 保持不变。
+  pass &= Check(cas.ok && cas.value == 9 && cpu.context().x[1] == 7 &&
+                    cpu.context().x[2] == 9 && atomic_value == 9,
                 "CAS exchanges memory and returns the previous value");
 
   memory.WriteU8(atomic_data, 7);
@@ -2448,15 +2449,16 @@ int main() {
   A64CallResult casb = cpu.Call(base, {atomic_data});
   uint8_t casb_value = 0;
   memory.ReadU8(atomic_data, &casb_value);
-  if (!casb.ok || casb.value != 9 || cpu.context().x[2] != 7 ||
-      casb_value != 9) {
+  if (!casb.ok || casb.value != 9 || cpu.context().x[1] != 7 ||
+      cpu.context().x[2] != 9 || casb_value != 9) {
     std::cerr << "casb: ok=" << casb.ok << " value=" << casb.value
-              << " old=0x" << std::hex << cpu.context().x[2]
+              << " old=0x" << std::hex << cpu.context().x[1]
+              << " new=0x" << cpu.context().x[2]
               << " memory=0x" << static_cast<unsigned>(casb_value)
               << std::dec << " error=" << casb.error << "\n";
   }
-  pass &= Check(casb.ok && casb.value == 9 && cpu.context().x[2] == 7 &&
-                    casb_value == 9,
+  pass &= Check(casb.ok && casb.value == 9 && cpu.context().x[1] == 7 &&
+                    cpu.context().x[2] == 9 && casb_value == 9,
                 "CASB exchanges a byte and returns the previous value");
 
   memory.WriteU16(atomic_data, 7);
@@ -2472,8 +2474,8 @@ int main() {
   A64CallResult cash = cpu.Call(base, {atomic_data});
   uint16_t cash_value = 0;
   memory.ReadU16(atomic_data, &cash_value);
-  pass &= Check(cash.ok && cash.value == 9 && cpu.context().x[2] == 7 &&
-                    cash_value == 9,
+  pass &= Check(cash.ok && cash.value == 9 && cpu.context().x[1] == 7 &&
+                    cpu.context().x[2] == 9 && cash_value == 9,
                 "CASH exchanges a halfword and returns the previous value");
 
   memory.WriteU32(atomic_data, 7);
@@ -2488,8 +2490,8 @@ int main() {
                 "acquire-release CAS fixture written");
   A64CallResult casal = cpu.Call(base, {atomic_data});
   memory.ReadU32(atomic_data, &atomic_value);
-  pass &= Check(casal.ok && casal.value == 9 && cpu.context().x[2] == 7 &&
-                    atomic_value == 9,
+  pass &= Check(casal.ok && casal.value == 9 && cpu.context().x[1] == 7 &&
+                    cpu.context().x[2] == 9 && atomic_value == 9,
                 "CASAL preserves acquire/release CAS semantics");
 
   const uintptr_t cas_pair_data = base + 0xC80;

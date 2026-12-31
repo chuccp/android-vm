@@ -195,6 +195,9 @@ struct DexFile::Impl {
   // mmap 读 descriptor（类解析非逐指令热路径），排序/去重同。
   mutable std::once_flag descriptor_index_once;
   mutable std::vector<uint32_t> descriptor_index;
+  // 与 descriptor_index 一一对应的 descriptor 键（视图指向 dex mmap 或只增
+  // 不重分配的字符串 arena，DexFile 生命周期内稳定）：二分直接比键，免重解码。
+  mutable std::vector<std::string_view> descriptor_keys;
 
   // code_off -> CodeItem（懒解析）。原先 unordered_map<uint32_t, CodeItem>
   // 每个节点 ~64B（知乎 16.5 万条 ≈ 11.4MB）；改为紧凑值数组（32B/项）+
@@ -870,21 +873,24 @@ int DexFile::FindClassDefIndexByDescriptor(std::string_view descriptor) const {
       index[out++] = index[i];
     }
     index.resize(out);
+    // 去重后按同一顺序固化 descriptor 键，后续二分无需再走 GetClassDef/
+    // GetTypeDescriptor 解码；GetStringCached 的视图在 DexFile 生命周期内稳定。
+    auto& keys = impl->descriptor_keys;
+    keys.resize(out);
+    for (size_t i = 0; i < out; ++i) keys[i] = descriptor_of(index[i]);
   });
   const auto& vec = impl->descriptor_index;
-  auto descriptor_of = [this](uint32_t class_def_idx) {
-    return GetTypeDescriptor(GetClassDef(class_def_idx).class_idx);
-  };
-  size_t lo = 0, hi = vec.size();
+  const auto& keys = impl->descriptor_keys;
+  size_t lo = 0, hi = keys.size();
   while (lo < hi) {
     const size_t mid = lo + (hi - lo) / 2;
-    if (descriptor_of(vec[mid]) < descriptor) {
+    if (keys[mid] < descriptor) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
-  if (lo == vec.size() || descriptor_of(vec[lo]) != descriptor) {
+  if (lo == keys.size() || keys[lo] != descriptor) {
     return -1;
   }
   return static_cast<int>(vec[lo]);

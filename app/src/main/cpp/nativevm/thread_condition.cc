@@ -149,6 +149,8 @@ int GuestThreadManager::CondWait(uint64_t cond, uint64_t mutex_address,
     CondErr("thread_null", cond, mutex_address, 0, 0, 0);
     return EINVAL;
   }
+  GuestBlockRecordScope block_record(this, thread->tid(), "cond", cond,
+                                     mutex_address);
   std::shared_ptr<GuestCondState> condition;
   std::shared_ptr<GuestMutexState> mutex;
   {
@@ -199,6 +201,8 @@ int GuestThreadManager::CondTimedWait(
     std::chrono::system_clock::time_point deadline) {
   if (thread == nullptr)
     return EINVAL;
+  GuestBlockRecordScope block_record(this, thread->tid(), "cond", cond,
+                                     mutex_address);
   std::shared_ptr<GuestCondState> condition;
   std::shared_ptr<GuestMutexState> mutex;
   {

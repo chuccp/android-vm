@@ -884,10 +884,27 @@ std::string ThreadPeerName(VMState& state, VObject* peer) {
 }
 
 
+void ThreadStartupTrace(const char* stage, VmThreadContext* ctx) {
+#if defined(__ANDROID__)
+  char enabled[PROP_VALUE_MAX] = {0};
+  if (__system_property_get("debug.nestvm.threadtrace", enabled) <= 0 || enabled[0] != '1') {
+    return;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "NestVmThreadTrace",
+                      "stage=%s tid=%lld host_tid=%d ctx=%p",
+                      stage, ctx != nullptr ? static_cast<long long>(ctx->tid) : -1LL,
+                      (int)::gettid(), ctx);
+#else
+  (void)stage; (void)ctx;
+#endif
+}
+
 void EnterThreadEnv(VmThreadContext* ctx) {
   if (ctx == nullptr) return;
+  ThreadStartupTrace("enter_env_begin", ctx);
   ctx->session_generation = CurrentGuestSessionGeneration();
   ctx->exec_ctx = AcquireExecutionContext(ctx);
+  ThreadStartupTrace("enter_env_after_exec_ctx", ctx);
   ctx->exec_ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_relaxed);
   ctx->exec_ctx->state = ctx->state;
   ctx->exec_ctx->is_main_guest_context = ctx->is_main;
@@ -901,16 +918,20 @@ void EnterThreadEnv(VmThreadContext* ctx) {
   if (hooks != nullptr && hooks->enter != nullptr) {
     // 递归进入 guest 线程（嵌套 RunGuestMain）不重复建立。
     if (ctx->native_token == nullptr) {
+      ThreadStartupTrace("enter_env_before_peer_name", ctx);
       std::string name = ctx->state != nullptr ? ThreadPeerName(*ctx->state, ctx->thread)
                                                : std::string("Thread");
       ctx->java_name = name;
+      ThreadStartupTrace("enter_env_before_hook_enter", ctx);
       ctx->native_token = hooks->enter(
           static_cast<uint32_t>(ctx->tid),
           reinterpret_cast<uint64_t>(ctx->thread), name.c_str(), ctx->is_main,
           ctx->state, &ok);
       (void)ok;
+      ThreadStartupTrace("enter_env_after_hook_enter", ctx);
     }
   }
+  ThreadStartupTrace("enter_env_done", ctx);
 }
 
 void LeaveThreadEnv(VmThreadContext* ctx) {
@@ -1021,6 +1042,7 @@ void* JavaThreadEntry(void* raw) {
   PrepareCrashSignalDelivery();
   ThreadStartPayload* p = static_cast<ThreadStartPayload*>(raw);
   VmThreadContext* ctx = p->ctx;
+  ThreadStartupTrace("java_entry_prepare_done", ctx);
   ctx->host_tid.store(static_cast<int>(::gettid()), std::memory_order_release);
   const int java_priority = ctx->java_priority.load(std::memory_order_acquire);
   if (java_priority > 0) {
@@ -1031,7 +1053,9 @@ void* JavaThreadEntry(void* raw) {
   ctx->start_cancel_epoch =
       NestVmNativeCancelEpoch != nullptr ? NestVmNativeCancelEpoch() : 0;
   nestvm::session::NoteGuestThreadStarted(&state);
+  ThreadStartupTrace("java_entry_before_enter_env", ctx);
   EnterThreadEnv(ctx);
+  ThreadStartupTrace("java_entry_after_enter_env", ctx);
 #if defined(__ANDROID__)
   if (!ctx->java_name.empty()) {
     const std::string short_name = ShortHostThreadName(ctx->java_name);
@@ -1044,12 +1068,15 @@ void* JavaThreadEntry(void* raw) {
   probe.name = "run";
   probe.param_types = {};
   probe.return_type = "V";
+  ThreadStartupTrace("java_entry_before_find_run", ctx);
   VMethod* run_m =
       ctx->thread->klass != nullptr ? ctx->thread->klass->FindInterfaceImpl(&probe) : nullptr;
+  ThreadStartupTrace("java_entry_after_find_run", ctx);
   Value selfv{};
   selfv.ref = reinterpret_cast<ObjHeader*>(ctx->thread);
   Value rv{};
   bool ok = run_m != nullptr && InvokeMethod(state, run_m, &selfv, 1, &rv);
+  ThreadStartupTrace(ok ? "java_entry_after_run_ok" : "java_entry_after_run_fail", ctx);
   if (!ok && state.HasPendingException()) {
     ObjHeader* ex = state.pending_exception;
     state.ClearException();
@@ -2699,14 +2726,24 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   {
     std::unique_lock<std::mutex> lock(g_thread_mu);
     me->wait_state.store(millis == 0 ? 2 : 3, std::memory_order_release);
-    WaitCtxLocked(lock, me, deadline, &PredNotifiedOrInterrupted, me);
+    int res = WaitCtxLocked(lock, me, deadline, &PredNotifiedOrInterrupted, me);
     me->wait_state.store(0, std::memory_order_release);
     auto it = g_monitors.find(self);
     if (it != g_monitors.end()) {
       it->second.wait_waiters.remove(me);
     }
+    if (res == -1) {
+      // 会话收卷：wait 已释放 monitor，不再重入；直接以 ThreadDeath 终止当前线程。
+      lock.unlock();
+      if (!state.HasPendingException()) {
+        state.ThrowNew("Ljava/lang/ThreadDeath;", "guest execution cancelled");
+      }
+      *ok = false;
+      return Value{};
+    }
   }
-  // 重入拿回 monitor（不可中断）
+  // 重入拿回 monitor：正常语义不可被 interrupt 打断，但会话收卷时必须能退出，
+  // 否则 owner 线程被取消后在临界区内卡死，所有 wait 线程会永久滞留（清理不干净）。
   {
     std::unique_lock<std::mutex> lock(g_thread_mu);
     MonitorRec& rec = GetMonitorLocked(self);
@@ -2725,8 +2762,7 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
         return pair->first->owner == pair->second;
       };
       std::pair<MonitorRec*, VmThreadContext*> pa{&rec, me};
-      // Java 语义：wait 返回前的 monitor 重入不可中断，也不能被 VM 收卷取消跳过；
-      // 否则调用方随后执行 monitor-exit 会抛 IllegalMonitorStateException。
+      bool cancelled = false;
       while (rec.owner != me) {
         if (rec.owner == nullptr && rec.count == 0) {
           rec.entry_waiters.remove(me);
@@ -2734,7 +2770,32 @@ Value ObjWait(VMState& state, VObject* self, const Value* args, size_t n, bool* 
           rec.count = 1;
           break;
         }
-        WaitCtxLocked(lock, me, -1, reacquire_pred, &pa, /*allow_cancel=*/false);
+        if (GuestCancelledFor(&state)) {
+          cancelled = true;
+          break;
+        }
+        int w = WaitCtxLocked(lock, me, -1, reacquire_pred, &pa, /*allow_cancel=*/true);
+        if (w == -1) {
+          cancelled = true;
+          break;
+        }
+      }
+      if (cancelled) {
+        if (rec.owner == me) {
+          rec.owner = nullptr;
+          rec.count = 0;
+          VmThreadContext* granted = GrantEntryWaiterLocked(rec);
+          if (granted != nullptr) granted->cv.notify_all();
+        } else {
+          rec.entry_waiters.remove(me);
+        }
+        me->wait_state.store(0, std::memory_order_release);
+        lock.unlock();
+        if (!state.HasPendingException()) {
+          state.ThrowNew("Ljava/lang/ThreadDeath;", "guest execution cancelled");
+        }
+        *ok = false;
+        return Value{};
       }
       me->wait_state.store(0, std::memory_order_release);
       if (rec.owner == me) rec.count = saved;
@@ -2875,6 +2936,11 @@ void DumpJavaStackForDiag(const char* tag) {
 
 void DumpAllGuestThreadStacksForDiag(const char* tag) {
 #if defined(__ANDROID__)
+  char filter_buf[PROP_VALUE_MAX] = {0};
+  int filter_host_tid = 0;
+  if (__system_property_get("debug.nestvm.dumptid", filter_buf) > 0) {
+    filter_host_tid = atoi(filter_buf);
+  }
   std::vector<VmThreadContext*> snapshot;
   {
     std::lock_guard<std::mutex> lock(g_thread_mu);
@@ -2882,6 +2948,7 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
   }
   for (VmThreadContext* c : snapshot) {
     if (c == nullptr || c->exec_ctx == nullptr) continue;
+    if (filter_host_tid > 0 && c->host_tid.load() != filter_host_tid) continue;
     const int wait = c->wait_state.load(std::memory_order_relaxed);
     const int depth = c->exec_ctx->interpreter_depth.load(std::memory_order_relaxed);
     __android_log_print(ANDROID_LOG_INFO, "NestVmStack",
@@ -2909,7 +2976,7 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
       }
     }
     // 阻塞/等待线程的栈帧不会再变更，可直接读取 frame_stack。
-    if (wait == 0) continue;
+    if (wait == 0 && sample_depth > 0) continue;
     const std::vector<Frame*>& frames = c->exec_ctx->frame_stack;
     int idx = 0;
     for (auto it = frames.rbegin(); it != frames.rend() && idx < 16; ++it) {
@@ -2920,6 +2987,63 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
                           m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
                           m->name.c_str());
     }
+  }
+  if (filter_host_tid > 0) return;
+  // monitor 表快照：定位「谁持有、谁在等」，用于诊断 guest 侧整体死锁。
+  // 只打印指针与线程号，不解引用 rec.klass（Message.obtain 快路径把 VClass* 当
+  // ObjHeader* 用，rec.klass 可能是 VClass 内存的原始读数，解引用会崩）。
+  {
+    std::lock_guard<std::mutex> lock(g_thread_mu);
+    // 先打印有等待者的监视器（真正的争用点），再打印其余被持有的监视器。
+    // 早先的单一 48 条上限会把争用最严重的表项截掉（busy=49 时恰好丢 1 条）。
+    int busy_total = 0;
+    int contended = 0;
+    int printed = 0;
+    int skipped = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (const auto& kv : g_monitors) {
+        const MonitorRec& rec = kv.second;
+        const bool has_waiters = !rec.entry_waiters.empty() || !rec.wait_waiters.empty();
+        const bool busy = rec.owner != nullptr || rec.count != 0 || has_waiters;
+        if (!busy) continue;
+        if ((pass == 0) != has_waiters) continue;
+        ++busy_total;
+        if (has_waiters) ++contended;
+        if (printed >= 512) {
+          ++skipped;
+          continue;
+        }
+        ++printed;
+        std::string entry;
+        if (rec.entry_waiters.q != nullptr) {
+          for (VmThreadContext* w : *rec.entry_waiters.q) {
+            if (w == nullptr) continue;
+            entry += " " + std::to_string(static_cast<long long>(w->tid));
+          }
+        }
+        std::string objw;
+        if (rec.wait_waiters.q != nullptr) {
+          for (VmThreadContext* w : *rec.wait_waiters.q) {
+            if (w == nullptr) continue;
+            objw += " " + std::to_string(static_cast<long long>(w->tid));
+          }
+        }
+        __android_log_print(ANDROID_LOG_INFO, "NestVmStack",
+                            "%s monitor obj=%p klass=%p session=%p owner=%lld owner_host=%d "
+                            "owner_done=%d owner_wait=%d count=%u entry=[%s] wait=[%s]",
+                            tag, reinterpret_cast<void*>(kv.first),
+                            reinterpret_cast<void*>(rec.klass),
+                            reinterpret_cast<void*>(rec.session),
+                            rec.owner != nullptr ? static_cast<long long>(rec.owner->tid) : -1LL,
+                            rec.owner != nullptr ? rec.owner->host_tid.load() : 0,
+                            rec.owner != nullptr && rec.owner->completed.load() ? 1 : 0,
+                            rec.owner != nullptr ? rec.owner->wait_state.load() : -1,
+                            rec.count, entry.c_str(), objw.c_str());
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmStack",
+                        "%s monitors busy=%d contended=%d skipped=%d total=%zu", tag, busy_total,
+                        contended, skipped, g_monitors.size());
   }
 #else
   (void)tag;
@@ -3010,11 +3134,18 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
       lock.lock();
       continue;
     }
+    if (GuestCancelledFor(&state)) {
+      lock.unlock();
+      if (!state.HasPendingException()) {
+        state.ThrowNew("Ljava/lang/ThreadDeath;", "guest execution cancelled");
+      }
+      return;
+    }
     rec.entry_waiters.push_back(me);
     TrackMonitorKeyLocked(me, obj);
     me->wait_state.store(1, std::memory_order_release);
-    // Java 语义：monitor-enter 不可被 interrupt/取消跳过；必须拿到锁才返回，
-    // 与字节码里配对的 monitor-exit 保持平衡。取消由解释器回边检查处理。
+    // monitor-enter 等待本身不能被 interrupt 打断；但会话收卷时必须能脱离等待，
+    // 否则互相等待的线程会形成永不退出的死锁，旧会话线程/内存无法回收。
     while (rec.owner != me) {
       if (rec.owner == nullptr && rec.count == 0) {
         rec.entry_waiters.remove(me);
@@ -3022,12 +3153,37 @@ void MonitorEnterImpl(VMState& state, ObjHeader* obj) {
         rec.count = 1;
         break;
       }
+      if (GuestCancelledFor(&state)) {
+        rec.entry_waiters.remove(me);
+        me->wait_state.store(0, std::memory_order_release);
+        lock.unlock();
+        if (!state.HasPendingException()) {
+          state.ThrowNew("Ljava/lang/ThreadDeath;", "guest execution cancelled");
+        }
+        return;
+      }
       auto pred = [](void* raw) -> bool {
         auto* pair = static_cast<std::pair<MonitorRec*, VmThreadContext*>*>(raw);
         return pair->first->owner == pair->second;
       };
       std::pair<MonitorRec*, VmThreadContext*> pa{&rec, me};
-      WaitCtxLocked(lock, me, -1, pred, &pa, /*allow_cancel=*/false);
+      int w = WaitCtxLocked(lock, me, -1, pred, &pa, /*allow_cancel=*/true);
+      if (w == -1) {
+        if (rec.owner == me) {
+          rec.owner = nullptr;
+          rec.count = 0;
+          VmThreadContext* granted = GrantEntryWaiterLocked(rec);
+          if (granted != nullptr) granted->cv.notify_all();
+        } else {
+          rec.entry_waiters.remove(me);
+        }
+        me->wait_state.store(0, std::memory_order_release);
+        lock.unlock();
+        if (!state.HasPendingException()) {
+          state.ThrowNew("Ljava/lang/ThreadDeath;", "guest execution cancelled");
+        }
+        return;
+      }
     }
     me->wait_state.store(0, std::memory_order_release);
     return;
@@ -3042,6 +3198,10 @@ bool MonitorExitImpl(VMState& state, ObjHeader* obj) {
     std::lock_guard<std::mutex> lock(g_thread_mu);
     MonitorRec& rec = GetMonitorLocked(obj);
     if (rec.owner != me || rec.count == 0) {
+      // 收卷时线程在 ThreadDeath 展开路径上执行 finally 的 monitorexit：
+      // 对应 monitor-enter 可能因取消未成功或已由线程收尾释放，放过这次释放，
+      // 避免异常处理器里再抛 IllegalMonitorStateException 掩盖 ThreadDeath。
+      if (me != nullptr && GuestCancelledFor(&state)) return true;
       not_owner = true;
     } else {
       rec.count -= 1;
@@ -3688,6 +3848,7 @@ Value VmMonitorEnter(VMState& state, VObject* self, const Value* args, size_t n,
     return Value{};
   }
   MonitorEnterImpl(state, reinterpret_cast<ObjHeader*>(object));
+  if (state.HasPendingException()) *ok = false;
   return Value{};
 }
 
@@ -3769,7 +3930,7 @@ void MaybeStartAllThreadDumpDiag() {
   std::call_once(once, [] {
     std::thread([] {
       for (;;) {
-        std::this_thread::sleep_for(std::chrono::seconds(3));
+        std::this_thread::sleep_for(std::chrono::seconds(1));
         DumpAllGuestThreadStacksForDiag("dumpall");
       }
     }).detach();

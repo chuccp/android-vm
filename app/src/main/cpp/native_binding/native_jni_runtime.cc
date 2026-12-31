@@ -1,3 +1,4 @@
+#include "diagnostics/device_exam/device_exam_api.h"
 #include "native_binding/native_jni_runtime.h"
 
 #include <sys/mman.h>
@@ -801,9 +802,26 @@ bool GuestNativeJniRuntime::DispatchJni(uint64_t token, nativevm::A64Cpu& cpu,
           host_env, reinterpret_cast<jclass>(cpu.ReadX(1)), tn_msg.c_str())));
       return true;
     }
-    case offsetof(JNINativeInterface, ExceptionCheck):
-      cpu.SetReturnValue(Env()->functions->ExceptionCheck(host_env));
+    case offsetof(JNINativeInterface, ExceptionCheck): {
+      const jboolean has = Env()->functions->ExceptionCheck(host_env);
+      if (has) {
+        static std::atomic<int> exc_logs{0};
+        if (exc_logs.fetch_add(1) < 120) {
+          const char* cls = "?";
+          if (Env()->vmstate && Env()->vmstate->pending_exception &&
+              Env()->vmstate->pending_exception->klass) {
+            cls = Env()->vmstate->pending_exception->klass->descriptor.c_str();
+          }
+          const std::string desc = Env()->vmstate && Env()->vmstate->pending_exception
+              ? nestvm::diagnostics::DescribeGuestException(Env()->vmstate->pending_exception.get())
+              : std::string();
+          __android_log_print(ANDROID_LOG_INFO, "NestVmJniExc",
+                              "tid=%d exc=%s msg=%.220s", (int)::gettid(), cls, desc.c_str());
+        }
+      }
+      cpu.SetReturnValue(has);
       return true;
+    }
     case offsetof(JNINativeInterface, ExceptionOccurred):
       cpu.SetReturnValue(reinterpret_cast<uint64_t>(
           Env()->functions->ExceptionOccurred(host_env)));

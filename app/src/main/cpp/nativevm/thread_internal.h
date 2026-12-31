@@ -34,6 +34,8 @@ struct GuestMutexState {
   std::atomic<bool> inconsistent{false};
   std::atomic<bool> not_recoverable{false};
   uint32_t owner_tid = 0;
+  // 诊断：取锁时的宿主 tid（Java 挂接线程的 host_tid_ 恒为 -1）。
+  int owner_host = -1;
   unsigned depth = 0;
   DiagEvent diag[32];
   unsigned diag_next = 0;
@@ -67,6 +69,19 @@ struct GuestBarrierState {
 struct GuestOnceState {
   std::mutex gate;
   bool done = false;
+};
+
+class GuestThreadManager;
+// 诊断：进入阻塞原语时登记「本线程在等什么」，离开时清除。
+// 仅 debug.nestvm.waitgraph=1 时生效；关闭时只多一次静态布尔读，不改语义。
+struct GuestBlockRecordScope {
+  GuestBlockRecordScope(GuestThreadManager* manager, uint32_t tid,
+                        const char* kind, uint64_t address, uint64_t aux);
+  ~GuestBlockRecordScope();
+  GuestBlockRecordScope(const GuestBlockRecordScope&) = delete;
+  GuestBlockRecordScope& operator=(const GuestBlockRecordScope&) = delete;
+  GuestThreadManager* manager;
+  uint32_t tid;
 };
 
 } // namespace nestvm::nativevm

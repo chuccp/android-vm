@@ -620,6 +620,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
         // 元数据，还会把热块挤出去重编译。计数在决定编译时清零，块被淘汰后必须
         // 重新积累热度，进一步抑制淘汰/重编译抖动。
         // 解释器在 JIT 可编译的指令上报过 kIll：本次强制编译，不再受热度门槛约束。
+        const bool chain_hot = (chain_exit_hot_pc_ == guest_pc);
+        if (chain_hot) chain_exit_hot_pc_ = 0;
         const bool force_jit = force_jit_armed_ && force_jit_pc_ == guest_pc;
   #if defined(__ANDROID__)
         static const bool hot_compile_off = [] {
@@ -635,7 +637,8 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
           force_jit_armed_ = false;
           compile_mandatory_ = true;
         }
-        uint32_t hotness_threshold = force_jit ? 0 : A64JitHotnessThreshold();
+        uint32_t hotness_threshold =
+            (force_jit || chain_hot) ? 0 : A64JitHotnessThreshold();
         if (!force_jit && hotness_threshold != 0 &&
             address_space_.IsRuntimeGeneratedExecutable(guest_pc)) {
           // 运行时生成/解密出的可执行页通常是线性一次性执行的代码（例如
@@ -760,8 +763,7 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
     size_t total_ops = 0;
     constexpr size_t kMaxChainedBlocks = 128;
     auto maybe_promote_chain = [this](NativeBlock* candidate) {
-      if (chain_cache_ == nullptr || JitChainDisabled() ||
-          candidate->meta.guest_x18_host_reg >= 0) {
+      if (chain_cache_ == nullptr || JitChainDisabled()) {
         return;
       }
       const uint64_t key = candidate->meta.chain_key;
@@ -815,7 +817,64 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
       if (__builtin_expect((++chain_touch_tick_ & 0x3fffffu) == 0, 0)) {
         TouchChainResidentSharedBlocks();
       }
+      const uint64_t diag_chain_before = context_.diag_chain_seq;
       make_entry(current_block)(&context_, chain_cache_);
+      static std::atomic<uint64_t> g_chain_sessions{0};
+      static std::atomic<uint64_t> g_chain_exits{0};
+      static std::atomic<uint64_t> g_miss_slot_yes{0};
+      static std::atomic<uint64_t> g_miss_slot_no{0};
+      {
+        const uint64_t d = context_.diag_chain_seq - diag_chain_before;
+        const uint64_t s = g_chain_sessions.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_chain_exits.fetch_add(d, std::memory_order_relaxed);
+        if (chain_cache_ != nullptr && context_.pc != kReturnSentinel) {
+          const uint64_t npc = context_.pc;
+          const size_t cset = ChainCacheIndex(npc) & ~size_t{1};
+          const ChainCacheEntry* hit_slot = nullptr;
+          for (size_t way = 0; way < kChainCacheWays; ++way) {
+            const ChainCacheEntry& slot = chain_cache_[cset + way];
+            if (slot.key == npc && slot.meta != nullptr) {
+              hit_slot = &slot;
+              break;
+            }
+          }
+          if (hit_slot != nullptr) {
+            g_miss_slot_yes.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            g_miss_slot_no.fetch_add(1, std::memory_order_relaxed);
+            if ((s % 65536u) == 1u && (s & 0x3FFFFu) != 0) {
+              const ChainCacheEntry& slot = chain_cache_[cset];
+              const NativeBlockCacheEntry& nc =
+                  native_block_cache_[NativeBlockCacheSlot(npc)];
+              __android_log_print(ANDROID_LOG_INFO, "NestVmChainMiss",
+                                  "pc=%llx idx=%zu key=%llx meta=%p nc_pc=%llx nc_block=%p chained=%zu",
+                                  (unsigned long long)npc, cset,
+                                  (unsigned long long)slot.key,
+                                  static_cast<const void*>(slot.meta),
+                                  (unsigned long long)nc.pc,
+                                  static_cast<const void*>(nc.block), chained);
+            }
+          }
+        }
+        if ((s & 0x3FFFFu) == 0) {
+          size_t nz = 0;
+          if (chain_cache_ != nullptr) {
+            for (size_t ci = 0; ci < kChainCacheSize; ++ci) {
+              if (chain_cache_[ci].meta != nullptr) ++nz;
+            }
+          }
+          const uint64_t exits = g_chain_exits.load(std::memory_order_relaxed);
+          __android_log_print(
+              ANDROID_LOG_INFO, "NestVmChainStat",
+              "sessions=%llu exits=%llu ctx_seq=%llu hits=%llu avg=%.2f slots=%zu yes=%llu no=%llu",
+              (unsigned long long)s, (unsigned long long)exits,
+              (unsigned long long)context_.diag_chain_seq,
+              (unsigned long long)context_.inline_chain_hits,
+              static_cast<double>(exits) / static_cast<double>(s), nz,
+              (unsigned long long)g_miss_slot_yes.load(std::memory_order_relaxed),
+              (unsigned long long)g_miss_slot_no.load(std::memory_order_relaxed));
+        }
+      }
       total_ops += current_block->native_instruction_count;
       ++pending_jit_execs_;
       pending_jit_insns_ += current_block->native_instruction_count;
@@ -844,6 +903,10 @@ A64Cpu::BlockRunResult A64Cpu::TryExecuteNativeBlock(size_t* executed,
           next_slot.pc != next_pc || next_slot.block == nullptr ||
           next_slot.lease == nullptr ||
           !IsNativeBlockCodeValid(next_slot.block)) {
+        // 链式出口目标未在本线程块缓存中：它已经处在连续 JIT 执行路径上，
+        // 记下一次性提示让紧接着的分派绕过热度门槛直接编译，避免重新落回
+        // 解码块解释器等待上万次执行。
+        if (next_pc != kReturnSentinel) chain_exit_hot_pc_ = next_pc;
         break;
       }
       NativeBlock* next_block = next_slot.block;

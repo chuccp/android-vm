@@ -23,18 +23,26 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include <android/log.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
 
 #include "core/class_linker.h"
+#include "core/execution_context.h"
 #include "core/interpreter.h"
+#include "core/thread_runtime.h"
 #include "core/vm_types.h"
 #include "dex/opcodes.h"
 
@@ -100,12 +108,16 @@ bool JitVerboseProperty() {
 }
 
 // ---- 热点表 ----
+// 2 路组相联（8192 组 × 2 路，总槽数不变）：两个热方法哈希到同组时可以
+// 共存，不会像直接映射那样互相清零导致永远达不到阈值。
 constexpr size_t kHeatSlots = 16384;
+constexpr size_t kHeatWays = 2;
+constexpr size_t kHeatSets = kHeatSlots / kHeatWays;
 struct HeatSlot {
   std::atomic<uintptr_t> method{0};
   std::atomic<uint32_t> count{0};
 };
-[[maybe_unused]] HeatSlot g_heat[kHeatSlots];
+[[maybe_unused]] HeatSlot g_heat[kHeatSets][kHeatWays];
 
 // 诊断：编译期按 opcode 屏蔽（debug.nestvm.javajitnoops=54,fa,...），
 // 仅用于二分语义回归，默认空=全部允许。解析为 256 位位图，单次编译复用。
@@ -152,17 +164,296 @@ std::atomic<uint32_t> g_compile_failed{0};
 std::atomic<uint64_t> g_jit_runs{0};
 std::atomic<uint64_t> g_jit_returns{0};
 std::atomic<uint32_t> g_bailouts[256];
+// 按方法统计 bailout：直接映射原子表，热路径不加锁；碰撞只会推迟惩罚。
+constexpr size_t kBailoutSlots = 4096;
+constexpr uint32_t kBailoutDisableThreshold = 256;
+struct BailoutSlot {
+  std::atomic<uintptr_t> method{0};
+  std::atomic<uint32_t> count{0};
+};
+[[maybe_unused]] BailoutSlot g_method_bailouts[kBailoutSlots];
+std::atomic<uint32_t> g_bailout_disabled{0};
 std::atomic<uint64_t> g_code_bytes_mapped{0};
 [[maybe_unused]] constexpr uint64_t kMaxCodeBytesMapped = 4ull * 1024 * 1024;
 std::atomic<bool> g_exec_mem_failed{false};
 
+// ---- 可回收代码缓存 ----
+// 每个已编译方法一块独立 mmap。预算吃紧时把冷方法的入口清空（后续调用回落
+// 解释器），再由后台回收线程在维护型 STW 下确认没有线程停在 JIT 机器码里，
+// 然后 munmap 把内存还给系统。被淘汰的方法不写 g_rejected，热度回升后可重编。
+constexpr uint32_t kJitTickShift = 6;  // 每 64 次 JIT 运行推进一个 tick
+constexpr uint32_t kDefaultColdTicks = 1024;         // 连续这么多 tick 未被采样到才算冷
+constexpr uint32_t kDefaultMinResidencyTicks = 256;  // 编译后至少驻留这么多 tick
+constexpr uint64_t kReclaimHeadroomBytes = 256 * 1024;
+constexpr uint64_t kRetiredReclaimThresholdBytes = 512 * 1024;
+constexpr int kReclaimStwTimeoutMs = 20;
+constexpr int kReclaimAttempts = 8;
+constexpr int kReclaimRetryMs = 20;
+
+std::atomic<uint64_t> g_code_budget{kMaxCodeBytesMapped};
+std::atomic<uint32_t> g_cold_ticks{kDefaultColdTicks};
+std::atomic<uint32_t> g_min_residency_ticks{kDefaultMinResidencyTicks};
+std::atomic<uint32_t> g_compile_deferred{0};
+// 没有 ExecutionContext 的宿主单流线程（JavaJitRun 的 context == nullptr）无法
+// 逐帧保护：只要有这类线程停在 JIT 帧里，回收回调整轮跳过（保守）。
+std::atomic<uint32_t> g_untracked_jit_frames{0};
+
+struct CodeRecord {
+  VMethod* method = nullptr;
+  void* mem = nullptr;
+  uint32_t map_size = 0;
+  uint32_t compile_tick = 0;
+  uint32_t last_used_tick = 0;
+  bool retired = false;
+  // 复制产生的共享块：多个 VMethod 指向同一段代码，munmap 会让另一方悬空，
+  // 所以共享块永不 munmap、永不淘汰（记录里的方法指针只做键，不再解引用）。
+  bool shared = false;
+};
+
+// 记录表与回收线程用堆分配且永不析构：回收线程是 detach 的常驻线程，
+// 进程退出/静态析构期不能再碰已销毁的锁与条件变量。
+struct CodeCacheState {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<CodeRecord> records;
+  std::unordered_map<const VMethod*, size_t> index;
+  uint64_t retired_bytes = 0;
+  bool reclaim_requested = false;
+  bool worker_started = false;
+  std::atomic<uint32_t> evicted{0};
+  std::atomic<uint64_t> reclaimed_bytes{0};
+  std::atomic<uint32_t> reclaim_rounds{0};
+  std::atomic<uint32_t> reclaim_skips{0};
+  std::atomic<uint32_t> protected_blocks{0};
+};
+
+CodeCacheState& CodeCache() {
+  static CodeCacheState* state = new CodeCacheState();
+  return *state;
+}
+
+uint32_t CurrentJitTick() {
+  return static_cast<uint32_t>(g_jit_runs.load(std::memory_order_relaxed) >>
+                               kJitTickShift);
+}
+
+// 淘汰后把该方法的热计数清零：入口已空，重新数到阈值才能再次编译。
+void ResetHeatSlot(const VMethod* method) {
+  const uintptr_t key = reinterpret_cast<uintptr_t>(method);
+  const size_t set = ((key >> 4) * 2654435761u) % kHeatSets;
+  for (size_t w = 0; w < kHeatWays; ++w) {
+    if (g_heat[set][w].method.load(std::memory_order_relaxed) == key) {
+      g_heat[set][w].count.store(0, std::memory_order_relaxed);
+    }
+  }
+}
+
+void NoteMethodUsed(const VMethod* method) {
+  if (method == nullptr) return;
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  auto it = s.index.find(method);
+  if (it == s.index.end()) return;
+  s.records[it->second].last_used_tick = CurrentJitTick();
+}
+
+void RegisterCodeRecord(VMethod* method, void* mem, uint32_t map_size) {
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  auto it = s.index.find(method);
+  if (it != s.index.end() && !s.records[it->second].retired) {
+    // 防御：旧块仍登记为有效（编译前提是入口为空，正常不会发生），退役旧块
+    // 交给回收线程，避免记账泄漏。
+    CodeRecord& old = s.records[it->second];
+    old.retired = true;
+    s.retired_bytes += old.map_size;
+  }
+  const uint32_t tick = CurrentJitTick();
+  CodeRecord r;
+  r.method = method;
+  r.mem = mem;
+  r.map_size = map_size;
+  r.compile_tick = tick;
+  r.last_used_tick = tick;
+  s.index[method] = s.records.size();
+  s.records.push_back(r);
+}
+
+void ReclaimWorker();
+
+void RequestReclaimLocked(CodeCacheState& s) {
+  s.reclaim_requested = true;
+  if (!s.worker_started) {
+    s.worker_started = true;
+    // 维护型 STW 只允许宿主侧线程调用：这里起一条常驻回收线程。
+    std::thread(ReclaimWorker).detach();
+  }
+  s.cv.notify_all();
+}
+
+// bailout 停用后把该方法的代码块标记退役（入口已清空），交给回收线程 munmap。
+void RetireMethodCode(const VMethod* method) {
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  auto it = s.index.find(method);
+  if (it == s.index.end()) return;
+  CodeRecord& r = s.records[it->second];
+  if (r.retired) return;
+  r.retired = true;
+  s.retired_bytes += r.map_size;
+  if (s.retired_bytes >= kRetiredReclaimThresholdBytes) RequestReclaimLocked(s);
+}
+
+// 预算吃紧时调用（调用方持有 g_compile_mutex）：按最久未用淘汰冷方法，只清
+// 入口不动内存；真正 munmap 由回收线程在 STW 下做。返回本次退役的块数。
+uint32_t RetireColdCode(uint64_t need_bytes) {
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  const uint32_t tick = CurrentJitTick();
+  const uint32_t cold_ticks = g_cold_ticks.load(std::memory_order_relaxed);
+  const uint32_t residency = g_min_residency_ticks.load(std::memory_order_relaxed);
+  std::vector<size_t> victims;
+  for (size_t i = 0; i < s.records.size(); ++i) {
+    const CodeRecord& r = s.records[i];
+    if (r.retired) continue;
+    // 共享块（复制产生的多 owner）不淘汰：清了入口也腾不出内存（永不 munmap）。
+    if (r.shared) continue;
+    if (tick - r.last_used_tick < cold_ticks) continue;
+    if (tick - r.compile_tick < residency) continue;
+    victims.push_back(i);
+  }
+  uint32_t retired = 0;
+  if (!victims.empty()) {
+    std::sort(victims.begin(), victims.end(), [&s](size_t a, size_t b) {
+      return s.records[a].last_used_tick < s.records[b].last_used_tick;
+    });
+    uint64_t pending = s.retired_bytes;
+    for (size_t i : victims) {
+      if (pending >= need_bytes + kReclaimHeadroomBytes) break;
+      CodeRecord& r = s.records[i];
+      r.retired = true;
+      r.method->SetJitEntry(nullptr);
+      ResetHeatSlot(r.method);
+      pending += r.map_size;
+      s.retired_bytes += r.map_size;
+      s.evicted.fetch_add(1, std::memory_order_relaxed);
+      ++retired;
+    }
+  }
+  if (retired != 0 || s.retired_bytes >= kRetiredReclaimThresholdBytes) {
+    RequestReclaimLocked(s);
+  }
+  return retired;
+}
+
+// 在途 JIT 帧所属方法（STW 下读帧栈无竞争）。
+struct InFlightMethods {
+  std::vector<const VMethod*> methods;
+};
+
+void CollectInFlightMethods(ExecutionContext* ctx, void* arg) {
+  auto* out = static_cast<InFlightMethods*>(arg);
+  if (ctx == nullptr) return;
+  for (const Frame* f : ctx->frame_stack) {
+    if (f != nullptr && f->in_jit && f->method != nullptr) {
+      out->methods.push_back(f->method);
+    }
+  }
+}
+
+// 维护型 STW 回调：此刻全部 guest 线程都停在安全点，帧栈与 in_jit 读起来没有
+// 竞争。只保护在途方法对应的代码块——有线程正跑在某个已退役方法的机器码里时，
+// 那一块留到它退出 JIT 帧后的下一轮再 munmap；其余退役块照常释放，不再整轮跳过。
+void ReclaimAtSafepoint(void*) {
+  InFlightMethods inflight;
+  ForEachExecutionContext(&CollectInFlightMethods, &inflight);
+  CodeCacheState& s = CodeCache();
+  if (g_untracked_jit_frames.load(std::memory_order_acquire) != 0) {
+    // 宿主单流线程（无 ExecutionContext）无法逐帧保护：整轮跳过，绝不带病回收。
+    s.reclaim_skips.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(s.mu);
+  size_t keep = 0;
+  uint64_t freed = 0;
+  uint64_t retired_left = 0;
+  uint32_t protected_now = 0;
+  bool had_retired = false;
+  for (size_t i = 0; i < s.records.size(); ++i) {
+    const CodeRecord r = s.records[i];
+    if (!r.retired) {
+      s.records[keep++] = r;
+      continue;
+    }
+    had_retired = true;
+    if (r.shared) continue;  // 共享块：丢弃记录但不 munmap（另一 owner 仍在用）
+    if (std::find(inflight.methods.begin(), inflight.methods.end(), r.method) !=
+        inflight.methods.end()) {
+      // 在途方法：保留退役状态，等它退出 JIT 帧后的下一轮再 munmap。
+      s.records[keep++] = r;
+      retired_left += r.map_size;
+      ++protected_now;
+      continue;
+    }
+    ::munmap(r.mem, r.map_size);
+    g_code_bytes_mapped.fetch_sub(r.map_size, std::memory_order_relaxed);
+    freed += r.map_size;
+  }
+  s.records.resize(keep);
+  s.index.clear();
+  for (size_t i = 0; i < s.records.size(); ++i) {
+    s.index[s.records[i].method] = i;
+  }
+  s.retired_bytes = retired_left;
+  if (freed != 0) {
+    s.reclaimed_bytes.fetch_add(freed, std::memory_order_relaxed);
+    s.reclaim_rounds.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (protected_now != 0) {
+    s.protected_blocks.fetch_add(protected_now, std::memory_order_relaxed);
+  }
+  if (had_retired && freed == 0) {
+    s.reclaim_skips.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void ReclaimWorker() {
+  CodeCacheState& s = CodeCache();
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(s.mu);
+      s.cv.wait(lock, [&s] { return s.reclaim_requested; });
+      s.reclaim_requested = false;
+    }
+    for (int attempt = 0; attempt < kReclaimAttempts; ++attempt) {
+      bool has_retired = false;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        has_retired = s.retired_bytes != 0;
+      }
+      if (!has_retired) break;
+      // 抢不到 GC 串行锁 / 有线程未到安全点 / 仍有线程停在 JIT 帧内：都留待
+      // 下一轮，绝不带病回收。
+      RunWithMaintenanceStw(kReclaimStwTimeoutMs, &ReclaimAtSafepoint, nullptr);
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        has_retired = s.retired_bytes != 0;
+      }
+      if (!has_retired) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(kReclaimRetryMs));
+    }
+  }
+}
+
 #if defined(__aarch64__)
 // 可执行内存分配：Android/Linux 先 RWX，失败再 memfd/RW->RX；macOS 使用
 // MAP_JIT + pthread_jit_write_protect_np（Apple Silicon W^X 要求）。
-void* AllocateExecutable(size_t size, std::vector<uint32_t>* code) {
+void* AllocateExecutable(size_t size, std::vector<uint32_t>* code,
+                         size_t* map_size_out = nullptr) {
   const size_t bytes = code->size() * sizeof(uint32_t);
   if (bytes == 0) return nullptr;
   size_t map_size = (bytes + 4095u) & ~size_t{4095u};
+  if (map_size_out != nullptr) *map_size_out = map_size;
   void* mem = nullptr;
 #if defined(__APPLE__)
   mem = mmap(nullptr, map_size, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -680,19 +971,148 @@ uint32_t JavaJitThreshold() {
   return g_threshold.load(std::memory_order_relaxed);
 }
 
+void JavaJitSetCodeBudget(uint64_t bytes) {
+  g_code_budget.store(bytes == 0 ? 1 : bytes, std::memory_order_relaxed);
+}
+uint64_t JavaJitCodeBudget() {
+  return g_code_budget.load(std::memory_order_relaxed);
+}
+void JavaJitSetCodeCachePolicy(uint32_t cold_ticks, uint32_t min_residency_ticks) {
+  g_cold_ticks.store(cold_ticks, std::memory_order_relaxed);
+  g_min_residency_ticks.store(min_residency_ticks, std::memory_order_relaxed);
+}
+uint32_t JavaJitRequestCodeReclaim(uint64_t need_bytes) {
+  // 与编译路径共用 g_compile_mutex：避免与同一方法的编译/安装交错。
+  std::lock_guard<std::mutex> lock(g_compile_mutex);
+  const uint32_t retired = RetireColdCode(need_bytes);
+  // 即使本轮没淘汰出新的冷代码也要唤醒回收线程：可能有此前退役（例如方法析构
+  // 钩子标记的）代码块在等 STW 下 munmap。
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> clock(s.mu);
+  if (s.retired_bytes != 0) RequestReclaimLocked(s);
+  return retired;
+}
+void JavaJitGetCodeCacheStats(JavaJitCodeCacheStats* out) {
+  if (out == nullptr) return;
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  uint32_t live = 0;
+  uint32_t retired = 0;
+  for (const CodeRecord& r : s.records) {
+    if (r.retired) {
+      ++retired;
+    } else {
+      ++live;
+    }
+  }
+  out->budget_bytes = g_code_budget.load(std::memory_order_relaxed);
+  out->mapped_bytes = g_code_bytes_mapped.load(std::memory_order_relaxed);
+  out->live_blocks = live;
+  out->retired_blocks = retired;
+  out->evicted = s.evicted.load(std::memory_order_relaxed);
+  out->deferred = g_compile_deferred.load(std::memory_order_relaxed);
+  out->reclaimed_bytes = s.reclaimed_bytes.load(std::memory_order_relaxed);
+  out->reclaim_rounds = s.reclaim_rounds.load(std::memory_order_relaxed);
+  out->reclaim_skips = s.reclaim_skips.load(std::memory_order_relaxed);
+  out->protected_blocks = s.protected_blocks.load(std::memory_order_relaxed);
+}
+
+// ---- VMethod 生命周期钩子（core/object_model.cc 调用）----
+// 只拿代码缓存自己的叶子锁 s.mu，不碰 g_compile_mutex：钩子会在类链接/析构
+// 上下文里被调用，绝不能与编译路径互锁；也绝不解引用正在搬移/析构的方法。
+
+// 移动构造/赋值：native_data（连同 jit_entry）搬到 to，记录改键。
+void JavaJitMoveCodeRecord(const VMethod* from, const VMethod* to) {
+  if (from == nullptr || to == nullptr || from == to) return;
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  auto it = s.index.find(from);
+  if (it == s.index.end()) return;
+  const size_t idx = it->second;
+  s.index.erase(it);
+  auto dup = s.index.find(to);
+  if (dup != s.index.end()) {
+    // 防御：目标已有记录（正常路径由 ForgetMethod 先清掉），退役它避免记账泄漏。
+    CodeRecord& old = s.records[dup->second];
+    if (!old.retired) {
+      old.retired = true;
+      s.retired_bytes += old.map_size;
+    }
+    s.index.erase(dup);
+  }
+  s.records[idx].method = const_cast<VMethod*>(to);
+  s.index[to] = idx;
+}
+
+// 复制构造/赋值：to 拿到同一段代码的入口副本。共享块永不 munmap、永不淘汰，
+// 所以给 to 登记一条 shared 记录，并把 from 的记录也标成 shared。
+void JavaJitCopyCodeRecord(const VMethod* from, const VMethod* to, void* entry) {
+  if (from == nullptr || to == nullptr || from == to || entry == nullptr) return;
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  uint32_t map_size = 0;
+  auto it = s.index.find(from);
+  if (it != s.index.end()) {
+    CodeRecord& src = s.records[it->second];
+    src.shared = true;
+    map_size = src.map_size;
+  }
+  auto dup = s.index.find(to);
+  if (dup != s.index.end()) {
+    s.records[dup->second].shared = true;
+    return;
+  }
+  CodeRecord r;
+  r.method = const_cast<VMethod*>(to);
+  r.mem = entry;
+  r.map_size = map_size;
+  r.compile_tick = CurrentJitTick();
+  r.last_used_tick = r.compile_tick;
+  r.shared = true;
+  s.index[to] = s.records.size();
+  s.records.push_back(r);
+}
+
+// 析构：记录退役（只当键用，不解引用——对象正在析构，native_data 即将删除）。
+// 不在这里唤醒回收线程：析构可能发生在会话收尾，起线程/STW 不安全；下一次
+// 预算吃紧或显式请求时再统一回收。
+void JavaJitForgetMethod(const VMethod* method) {
+  if (method == nullptr) return;
+  CodeCacheState& s = CodeCache();
+  std::lock_guard<std::mutex> lock(s.mu);
+  auto it = s.index.find(method);
+  if (it == s.index.end()) return;
+  CodeRecord& r = s.records[it->second];
+  s.index.erase(it);
+  if (r.retired) return;
+  r.retired = true;
+  if (!r.shared) s.retired_bytes += r.map_size;
+}
+
 void JavaJitNoteBailout(uint32_t opcode) {
   if (opcode < 256) g_bailouts[opcode].fetch_add(1, std::memory_order_relaxed);
 }
 
 void JavaJitDumpStats() {
   JIT_LOG(INFO, "stats compiled=%u failed=%u runs=%llu returns=%llu codeKB=%llu "
-               "exec_mem_failed=%d",
+               "exec_mem_failed=%d bailout_disabled=%u",
           g_compiled.load(std::memory_order_relaxed),
           g_compile_failed.load(std::memory_order_relaxed),
           static_cast<unsigned long long>(g_jit_runs.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_jit_returns.load(std::memory_order_relaxed)),
           static_cast<unsigned long long>(g_code_bytes_mapped.load(std::memory_order_relaxed) >> 10),
-          g_exec_mem_failed.load(std::memory_order_relaxed) ? 1 : 0);
+          g_exec_mem_failed.load(std::memory_order_relaxed) ? 1 : 0,
+          g_bailout_disabled.load(std::memory_order_relaxed));
+  JavaJitCodeCacheStats ccs{};
+  JavaJitGetCodeCacheStats(&ccs);
+  JIT_LOG(INFO,
+          "code cache budgetKB=%llu mappedKB=%llu live=%u retired=%u evicted=%u "
+          "deferred=%u reclaimedKB=%llu rounds=%u skips=%u protected=%u",
+          static_cast<unsigned long long>(ccs.budget_bytes >> 10),
+          static_cast<unsigned long long>(ccs.mapped_bytes >> 10),
+          ccs.live_blocks, ccs.retired_blocks, ccs.evicted, ccs.deferred,
+          static_cast<unsigned long long>(ccs.reclaimed_bytes >> 10),
+          ccs.reclaim_rounds, ccs.reclaim_skips, ccs.protected_blocks);
   std::string top;
   for (int i = 0; i < 256; ++i) {
     const uint32_t n = g_bailouts[i].load(std::memory_order_relaxed);
@@ -2021,41 +2441,51 @@ bool JavaJitCompiler::Compile(std::vector<uint32_t>* out_code) {
 
 bool JavaJitCompiler::Finalize(std::vector<uint32_t>* out_code) { return true; }
 
+enum class CompileResult { kInstalled, kFailed, kDeferredBudget };
+
 // 编译并安装。调用方持有 g_compile_mutex。
-bool CompileMethodLocked(VMState& state, VMethod* method) {
-  if (method == nullptr || method->JitEntry() != nullptr) return true;
-  if (method->DexFile() == nullptr || method->Code() == nullptr) return false;
+CompileResult CompileMethodLocked(VMState& state, VMethod* method) {
+  if (method == nullptr || method->JitEntry() != nullptr) {
+    return CompileResult::kInstalled;
+  }
+  if (method->DexFile() == nullptr || method->Code() == nullptr) {
+    return CompileResult::kFailed;
+  }
   JavaJitCompiler compiler(state, method);
   std::vector<uint32_t> code;
   if (!compiler.Compile(&code)) {
     g_rejected.insert(method);
     g_compile_failed.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    return CompileResult::kFailed;
   }
   const uint64_t mapped = g_code_bytes_mapped.load(std::memory_order_relaxed);
   const uint64_t need = ((code.size() * 4ull + 4095ull) & ~size_t{4095ull});
-  if (mapped + need > kMaxCodeBytesMapped) {
-    g_rejected.insert(method);
-    g_compile_failed.fetch_add(1, std::memory_order_relaxed);
-    return false;
+  if (mapped + need > g_code_budget.load(std::memory_order_relaxed)) {
+    // 预算不足：先淘汰冷代码（清入口 + 唤醒回收线程在 STW 下 munmap），本轮
+    // 推迟编译；不写 g_rejected，热度回升后可重新编译。
+    RetireColdCode(need);
+    g_compile_deferred.fetch_add(1, std::memory_order_relaxed);
+    return CompileResult::kDeferredBudget;
   }
-  void* mem = AllocateExecutable(code.size() * sizeof(uint32_t), &code);
+  size_t map_size = 0;
+  void* mem = AllocateExecutable(code.size() * sizeof(uint32_t), &code, &map_size);
   if (mem == nullptr) {
     if (!g_exec_mem_failed.exchange(true)) {
       JIT_LOG(WARN, "executable mmap failed; Java JIT disabled for session");
     }
     g_rejected.insert(method);
     g_compile_failed.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    return CompileResult::kFailed;
   }
   method->SetJitEntry(mem);
+  RegisterCodeRecord(method, mem, static_cast<uint32_t>(map_size));
   const uint32_t n = g_compiled.fetch_add(1, std::memory_order_relaxed);
   if (n < 24 || JitVerboseProperty()) {
     JIT_LOG(INFO, "compiled %s.%s regs=%u bytes=%zu",
             method->declaring != nullptr ? method->declaring->descriptor.c_str() : "?",
             method->name.c_str(), method->Code()->registers_size, code.size() * 4);
   }
-  return true;
+  return CompileResult::kInstalled;
 }
 
 }  // namespace
@@ -2068,46 +2498,102 @@ void JavaJitOnInvoke(VMState& state, VMethod* method) {
     return;
   }
   const uint32_t threshold = g_threshold.load(std::memory_order_relaxed);
-  const size_t idx =
-      ((reinterpret_cast<uintptr_t>(method) >> 4) * 2654435761u) % kHeatSlots;
-  HeatSlot& slot = g_heat[idx];
+  const size_t set =
+      ((reinterpret_cast<uintptr_t>(method) >> 4) * 2654435761u) % kHeatSets;
+  HeatSlot* slots = g_heat[set];
   const uintptr_t key = reinterpret_cast<uintptr_t>(method);
-  uintptr_t cur = slot.method.load(std::memory_order_relaxed);
-  if (cur != key) {
-    // 直接替换旧条目：此前按 old_count < threshold/2 才替换，一旦旧方法不再
-    // 被调用其 count 永远不会下降，槽位会被永久占死，导致碰撞方法永不编译。
-    slot.method.store(key, std::memory_order_relaxed);
-    slot.count.store(1, std::memory_order_relaxed);
+  HeatSlot* slot = nullptr;
+  for (size_t w = 0; w < kHeatWays; ++w) {
+    if (slots[w].method.load(std::memory_order_relaxed) == key) {
+      slot = &slots[w];
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    // 未命中：淘汰计数较小的一路（相等时淘汰另一路，即 way 1），替换旧条目
+    // 而非按阈值封锁，冷方法不会永久占死槽位。
+    const uint32_t c0 = slots[0].count.load(std::memory_order_relaxed);
+    const uint32_t c1 = slots[1].count.load(std::memory_order_relaxed);
+    HeatSlot& victim = (c0 < c1) ? slots[0] : slots[1];
+    victim.method.store(key, std::memory_order_relaxed);
+    victim.count.store(1, std::memory_order_relaxed);
     return;
   }
-  const uint32_t c = slot.count.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint32_t c = slot->count.fetch_add(1, std::memory_order_relaxed) + 1;
   if (c != threshold) return;
-  slot.count.store(0, std::memory_order_relaxed);
+  slot->count.store(0, std::memory_order_relaxed);
   if (g_exec_mem_failed.load(std::memory_order_relaxed)) return;
   std::lock_guard<std::mutex> lock(g_compile_mutex);
   if (method->JitEntry() != nullptr) return;
   if (g_rejected.find(method) != g_rejected.end()) {
     // 让后续调用在无锁快路径上直接越过阈值判断，避免每次都撞到编译锁。
-    slot.count.store(threshold, std::memory_order_relaxed);
+    slot->count.store(threshold, std::memory_order_relaxed);
     return;
   }
-  if (!CompileMethodLocked(state, method)) {
-    slot.count.store(threshold, std::memory_order_relaxed);
+  const CompileResult result = CompileMethodLocked(state, method);
+  if (result == CompileResult::kFailed) {
+    slot->count.store(threshold, std::memory_order_relaxed);
+  } else if (result == CompileResult::kDeferredBudget) {
+    // 预算不足已请求回收：清零让下一个阈值周期重试（回收腾出空间后即可编译）。
+    slot->count.store(0, std::memory_order_relaxed);
   }
 }
+
+namespace {
+// 按方法累计 bailout；达到阈值后停用该方法的 JIT 入口，避免每次调用都先跑
+// JIT 前缀再整帧落回解释器。不释放已生成代码：可能有在途调用仍持有入口指针，
+// 且清空 JitEntry 已足够让后续调用直接走解释器。
+void MaybeDisableMethodAfterBailout(VMethod* method) {
+  if (method == nullptr) return;
+  const uintptr_t key = reinterpret_cast<uintptr_t>(method);
+  const size_t idx = ((key >> 4) * 2654435761u) % kBailoutSlots;
+  BailoutSlot& slot = g_method_bailouts[idx];
+  if (slot.method.load(std::memory_order_relaxed) != key) {
+    slot.method.store(key, std::memory_order_relaxed);
+    slot.count.store(1, std::memory_order_relaxed);
+    return;
+  }
+  const uint32_t n = slot.count.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n != kBailoutDisableThreshold) return;
+  std::lock_guard<std::mutex> lock(g_compile_mutex);
+  // 加入拒绝集合避免再次编译；与编译路径共用 g_compile_mutex 保证一致。
+  if (g_rejected.insert(method).second) {
+    method->SetJitEntry(nullptr);
+    RetireMethodCode(method);
+    g_bailout_disabled.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+}  // namespace
 
 JitRunResult JavaJitRun(VMState& state, ExecutionContext* context, Frame& frame,
                         void* entry) {
   using JitFn = int (*)(VMState*, ExecutionContext*, Frame*, uint64_t*);
   JitFn fn = reinterpret_cast<JitFn>(entry);
-  g_jit_runs.fetch_add(1, std::memory_order_relaxed);
+  const uint32_t runs = g_jit_runs.fetch_add(1, std::memory_order_relaxed) + 1;
+  // 进入 JIT 帧：置帧标志，回收屏障在 STW 下据此只保护本方法对应的代码块。
+  frame.in_jit = true;
+  // 无 ExecutionContext 的宿主单流线程无法逐帧保护：额外计数，回收整轮跳过。
+  const bool untracked = (context == nullptr);
+  if (untracked) g_untracked_jit_frames.fetch_add(1, std::memory_order_acq_rel);
+  // 入口可能在被读取后被回收流程清空（甚至已 munmap）：复核一次，入口变了
+  // 就从方法首条指令落回解释器，绝不执行可能已释放的代码。
+  if (frame.method == nullptr || frame.method->JitEntry() != entry) {
+    frame.in_jit = false;
+    if (untracked) g_untracked_jit_frames.fetch_sub(1, std::memory_order_acq_rel);
+    frame.dex_pc = 0;
+    return JitRunResult::kBailToInterpreter;
+  }
+  if ((runs & ((1u << kJitTickShift) - 1u)) == 0) NoteMethodUsed(frame.method);
   const int status = fn(&state, context, &frame,
                         reinterpret_cast<uint64_t*>(frame.regs.data()));
+  frame.in_jit = false;
+  if (untracked) g_untracked_jit_frames.fetch_sub(1, std::memory_order_acq_rel);
   if (status == 0) {
     g_jit_returns.fetch_add(1, std::memory_order_relaxed);
     return JitRunResult::kReturned;
   }
   if (status == 2) return JitRunResult::kAborted;
+  MaybeDisableMethodAfterBailout(frame.method);
   return JitRunResult::kBailToInterpreter;
 }
 

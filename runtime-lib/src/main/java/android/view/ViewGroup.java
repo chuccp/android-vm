@@ -200,6 +200,15 @@ public abstract class ViewGroup extends View implements ViewParent {
      */
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
         if (child == null || child.mVisibility != VISIBLE) return false;
+        if (canvas != null && !canvas.isHardwareAccelerated()) {
+            // 软件画布（Canvas(Bitmap) 等）没有宿主显示列表合成，按 AOSP
+            // View.draw(Canvas, ViewGroup, long) 语义递归绘制子树到画布像素面。
+            int saveCount = canvas.save();
+            canvas.translate(child.mLeft - mScrollX, child.mTop - mScrollY);
+            child.draw(canvas);
+            canvas.restoreToCount(saveCount);
+            return true;
+        }
         // AOSP View.draw(Canvas, ViewGroup, long) → updateDisplayListIfDirty()：
         // 子 View 只有在自身显示列表失效（invalidated / 首次进入可视树）时才会
         // 重新录制显示列表；显示列表仍然有效时只把已有的 RenderNode 合成进

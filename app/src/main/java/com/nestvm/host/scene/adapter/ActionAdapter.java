@@ -55,7 +55,6 @@ public final class ActionAdapter implements HostWidgetAdapter {
                 binding.adapterState = state;
             }
             if (!key.equals(state.imageKey)) {
-                Bitmap oldBitmap = state.bitmap;
                 Bitmap bitmap = NodeImageSupport.load(environment,
                         button.getContext(), node);
                 button.setImageBitmap(bitmap);
@@ -65,10 +64,6 @@ public final class ActionAdapter implements HostWidgetAdapter {
                     node.adapterError = "image decode failed";
                 }
                 state.imageKey = key;
-                if (oldBitmap != null && oldBitmap != bitmap
-                        && !oldBitmap.isRecycled()) {
-                    oldBitmap.recycle();
-                }
             }
         }
         HostViewSupport.applyBackground(binding.view, node, environment);
@@ -92,9 +87,7 @@ public final class ActionAdapter implements HostWidgetAdapter {
         }
         if (binding.adapterState instanceof State) {
             State state = (State) binding.adapterState;
-            if (state.bitmap != null && !state.bitmap.isRecycled()) {
-                state.bitmap.recycle();
-            }
+            // Bitmap 由 SceneAdapterEnvironment 共享缓存持有，会话收尾统一回收。
             state.bitmap = null;
         }
         binding.adapterState = null;
@@ -102,8 +95,7 @@ public final class ActionAdapter implements HostWidgetAdapter {
 
     private String imageKey(SceneNode node) {
         if (node.guestImageResource != 0) {
-            return "guest:" + node.processId + ":" + node.windowId + ":"
-                    + node.guestImageResource + ":" + node.generation;
+            return "guest:" + node.guestImageResource;
         }
         if (node.imageResourceId != 0) {
             com.nestvm.host.scene.model.SceneResource resource =
@@ -112,9 +104,7 @@ public final class ActionAdapter implements HostWidgetAdapter {
             long hash = resource.contentHash != 0
                     ? resource.contentHash
                     : resource.bytesHash();
-            return "resource:" + node.processId + ":" + node.windowId + ":"
-                    + resource.processId + ":" + node.imageResourceId + ":"
-                    + resource.generation + ":" + hash;
+            return "resource:" + hash;
         }
         return "none:" + node.processId + ":" + node.windowId + ":"
                 + node.generation;

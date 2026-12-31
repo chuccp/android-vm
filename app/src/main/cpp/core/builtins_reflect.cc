@@ -3922,21 +3922,31 @@ Value ClsGetCtorCore(VMState &state, VObject *self, const Value *args, size_t n,
                                   : "Ljava/lang/Object;");
     }
   }
-  for (auto &m : k->direct_methods) {
-    if (m.name != "<init>" || m.param_types != want)
-      continue;
-    if (public_only && (m.access_flags & 0x1) == 0)
-      continue;
-    Value r{};
-    r.ref = MakeMethodMirror(state, &m);
-    if (r.ref == nullptr) {
-      ThrowOOM(state, "getConstructor mirror");
-      *ok = false;
-      return Value{};
+  auto match_ctor = [&](std::vector<VMethod> &methods, bool *matched) -> Value {
+    for (auto &m : methods) {
+      if (m.name != "<init>" || m.param_types != want)
+        continue;
+      if (public_only && (m.access_flags & 0x1) == 0)
+        continue;
+      Value r{};
+      r.ref = MakeMethodMirror(state, &m);
+      if (r.ref == nullptr) {
+        ThrowOOM(state, "getConstructor mirror");
+        *ok = false;
+        return Value{};
+      }
+      *matched = true;
+      *ok = true;
+      return r;
     }
-    *ok = true;
-    return r;
-  }
+    Value none{};
+    return none;
+  };
+  bool matched = false;
+  Value r = match_ctor(k->direct_methods, &matched);
+  if (matched) return r;
+  r = match_ctor(k->virtual_methods, &matched);
+  if (matched) return r;
   state.ThrowNew("Ljava/lang/NoSuchMethodException;", ClassName(k) + ".<init>");
   *ok = false;
   return Value{};

@@ -5,6 +5,7 @@
 #include "core/builtins.h"
 #include "apk_resources/session.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -214,6 +215,25 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
         name == "locationEnabled" ? "location.enabled" : "location.has", &raw);
     Value value{};
     value.i = (!raw.empty() && raw[0] != '0') ? 1 : 0;
+#if defined(__ANDROID__)
+    // 临时诊断：确认 guest 侧定位查询真的到达宿主快照（限流 40 条）。
+    if (name == "locationHasFix") {
+      static std::atomic<int> loc_diag_budget{40};
+      if (loc_diag_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        std::string en, has, lat, lon, acc, tm;
+        nestvm::hostbridge::GetHostValue("location.enabled", &en);
+        nestvm::hostbridge::GetHostValue("location.has", &has);
+        nestvm::hostbridge::GetHostValue("location.latitude", &lat);
+        nestvm::hostbridge::GetHostValue("location.longitude", &lon);
+        nestvm::hostbridge::GetHostValue("location.accuracy", &acc);
+        nestvm::hostbridge::GetHostValue("location.time", &tm);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmLoc",
+                            "has=%s enabled=%s lat=%s lon=%s acc=%s time=%s",
+                            has.c_str(), en.c_str(), lat.c_str(), lon.c_str(),
+                            acc.c_str(), tm.c_str());
+      }
+    }
+#endif
     return value;
   }
   if (name == "locationProvider") {

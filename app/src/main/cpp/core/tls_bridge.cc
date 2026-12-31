@@ -6,6 +6,7 @@
 //   - 宿主探针：服务线程直接使用 TlsTakeRequest/TlsDeliverReply（OpenSSL 在
 //     探针 TU 内，core 不引入 TLS 库依赖）。
 #include "core/tls_bridge.h"
+#include "core/native_tls.h"
 #include "runtime_lib/diag_log.h"
 
 #include "core/boot_network.h"
@@ -17,8 +18,10 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -101,16 +104,28 @@ struct GuestTlsBlockScope {
 
 constexpr int kReplyPollSliceMs = 10;  // 协作等待切片（丢 wake 时兜底延迟）
 
+constexpr int64_t kNativeHandleBase = 1LL << 40;
+constexpr int kNativeMaxWorkers = 64;
+
 struct TlsState {
   std::mutex mu;
   std::condition_variable req_cv;
   std::condition_variable reply_cv;
-  std::deque<TlsRequest> requests;
+  std::condition_variable native_req_cv;
+  std::deque<TlsRequest> requests;          // 宿主 TLS 桥请求队列
+  std::deque<TlsRequest> native_requests;   // 进程内原生 TLS 队列
   std::map<int64_t, TlsReply> replies;
+  std::unordered_map<int64_t, std::shared_ptr<NativeTlsConn>> native_conns;
   int64_t next_id = 0;
+  int64_t next_native_handle = 0;
+  int native_workers = 0;
+  int native_idle = 0;
   bool bridge_available = false;
   bool shutdown = false;
 };
+
+std::mutex g_native_anchor_mu;
+bool g_native_anchors_loaded = false;
 
 TlsState& State() {
   static TlsState state;
@@ -123,7 +138,18 @@ long long NowMs() {
       .count();
 }
 
+bool NativeTlsBackendEnabled();
+int64_t NativeTlsEnqueue(TlsRequest req);
+
 int64_t Enqueue(TlsRequest req) {
+  bool use_native = false;
+  if (req.kind == kTlsOpOpen) {
+    use_native = NativeTlsBackendEnabled();
+  } else if (req.kind == kTlsOpWrite || req.kind == kTlsOpRead ||
+             req.kind == kTlsOpClose) {
+    use_native = req.handle >= kNativeHandleBase;
+  }
+  if (use_native) return NativeTlsEnqueue(std::move(req));
   TlsState& s = State();
   std::lock_guard<std::mutex> lock(s.mu);
   int64_t id = ++s.next_id;
@@ -357,6 +383,210 @@ void TlsDeliverReply(int64_t id, int32_t status, int64_t handle, const std::stri
   s.reply_cv.notify_all();
 }
 
+namespace {
+
+bool NativeTlsBackendEnabled() {
+  static const bool enabled = [] {
+#if defined(__ANDROID__)
+    char v[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.nestvm.nativetls", v) > 0 &&
+        v[0] == '0') {
+      TLS_LOG("native TLS disabled by property");
+      return false;
+    }
+#endif
+    std::string err;
+    if (!NativeTlsTryInit(&err)) {
+      TLS_LOG("native TLS unavailable, fallback host bridge: %s", err.c_str());
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool FetchHostTrustAnchorsBlocking(std::string* out) {
+  TlsState& s = State();
+  if (!TlsBridgeAvailable()) return false;
+  int64_t id = 0;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    id = ++s.next_id;
+    TlsRequest req;
+    req.kind = kTlsOpTrustAnchors;
+    req.id = id;
+    s.requests.push_back(std::move(req));
+    s.req_cv.notify_all();
+  }
+  const long long deadline = NowMs() + 30000;
+  std::unique_lock<std::mutex> lock(s.mu);
+  for (;;) {
+    auto it = s.replies.find(id);
+    if (it != s.replies.end()) {
+      const int32_t status = it->second.status;
+      if (out != nullptr) *out = std::move(it->second.data);
+      s.replies.erase(it);
+      return status == kTlsOk;
+    }
+    long long remain = deadline - NowMs();
+    if (remain <= 0) {
+      s.replies.erase(id);
+      return false;
+    }
+    s.reply_cv.wait_for(lock, std::chrono::milliseconds(std::min<long long>(remain, 100)));
+  }
+}
+
+void NativeTlsProcess(TlsRequest req) {
+  TlsState& s = State();
+  switch (req.kind) {
+    case kTlsOpOpen: {
+      {
+        std::lock_guard<std::mutex> anchor_lock(g_native_anchor_mu);
+        if (!g_native_anchors_loaded) {
+          std::string anchors;
+          if (!FetchHostTrustAnchorsBlocking(&anchors)) {
+            TlsDeliverReply(req.id, kTlsIoError, 0,
+                            "failed to fetch host trust anchors");
+            return;
+          }
+          std::string anchor_error;
+          if (!NativeTlsSetTrustAnchors(anchors, &anchor_error)) {
+            TlsDeliverReply(req.id, kTlsSslError, 0, anchor_error);
+            return;
+          }
+          g_native_anchors_loaded = true;
+        }
+      }
+      std::string metadata;
+      int32_t status = kTlsIoError;
+      std::string error;
+      std::shared_ptr<NativeTlsConn> conn = NativeTlsOpen(
+          req.host, req.port, req.timeout_ms, req.data, req.raw_fd,
+          &metadata, &status, &error);
+      if (!conn) {
+        TlsDeliverReply(req.id, status, 0, error);
+        return;
+      }
+      int64_t handle = 0;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        handle = kNativeHandleBase + (++s.next_native_handle);
+        s.native_conns[handle] = conn;
+      }
+      TlsDeliverReply(req.id, kTlsOk, handle, metadata);
+      return;
+    }
+    case kTlsOpWrite: {
+      std::shared_ptr<NativeTlsConn> conn;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.native_conns.find(req.handle);
+        if (it != s.native_conns.end()) conn = it->second;
+      }
+      if (!conn) {
+        TlsDeliverReply(req.id, kTlsClosed, 0, "TLS handle is closed");
+        return;
+      }
+      std::string error;
+      int32_t status = NativeTlsWrite(conn.get(), req.data.data(), req.data.size(),
+                                      120000, &error);
+      TlsDeliverReply(req.id, status, 0, status == kTlsOk ? std::string() : error);
+      return;
+    }
+    case kTlsOpRead: {
+      std::shared_ptr<NativeTlsConn> conn;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.native_conns.find(req.handle);
+        if (it != s.native_conns.end()) conn = it->second;
+      }
+      if (!conn) {
+        TlsDeliverReply(req.id, kTlsClosed, 0, "TLS handle is closed");
+        return;
+      }
+      size_t want = req.max_bytes > 0 ? static_cast<size_t>(req.max_bytes) : 8192;
+      if (want > 64 * 1024) want = 64 * 1024;
+      std::string buffer(want, '\0');
+      size_t got = 0;
+      std::string error;
+      int32_t status = NativeTlsRead(conn.get(), buffer.data(), buffer.size(),
+                                     req.timeout_ms, &got, &error);
+      if (status == kTlsOk) {
+        buffer.resize(got);
+        TlsDeliverReply(req.id, kTlsOk, 0, buffer);
+      } else if (status == kTlsEof) {
+        TlsDeliverReply(req.id, kTlsEof, 0, std::string());
+      } else {
+        TlsDeliverReply(req.id, status, 0, error);
+      }
+      return;
+    }
+    case kTlsOpClose: {
+      std::shared_ptr<NativeTlsConn> conn;
+      {
+        std::lock_guard<std::mutex> lock(s.mu);
+        auto it = s.native_conns.find(req.handle);
+        if (it != s.native_conns.end()) {
+          conn = it->second;
+          s.native_conns.erase(it);
+        }
+      }
+      if (conn) NativeTlsShutdown(conn.get());
+      TlsDeliverReply(req.id, kTlsOk, req.handle, std::string());
+      return;
+    }
+    default:
+      TlsDeliverReply(req.id, kTlsIoError, 0, "unknown native TLS op");
+      return;
+  }
+}
+
+void NativeTlsWorkerLoop() {
+  TlsState& s = State();
+  for (;;) {
+    TlsRequest req;
+    {
+      std::unique_lock<std::mutex> lock(s.mu);
+      ++s.native_idle;
+      s.native_req_cv.wait(lock, [&s] {
+        return s.shutdown || !s.native_requests.empty();
+      });
+      --s.native_idle;
+      if (s.native_requests.empty()) {
+        --s.native_workers;
+        return;
+      }
+      req = std::move(s.native_requests.front());
+      s.native_requests.pop_front();
+    }
+    NativeTlsProcess(std::move(req));
+  }
+}
+
+int64_t NativeTlsEnqueue(TlsRequest req) {
+  TlsState& s = State();
+  bool spawn = false;
+  int64_t id = 0;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    id = ++s.next_id;
+    req.id = id;
+    s.native_requests.push_back(std::move(req));
+    if (s.native_idle == 0 && s.native_workers < kNativeMaxWorkers) {
+      ++s.native_workers;
+      spawn = true;
+    }
+    s.native_req_cv.notify_one();
+  }
+  if (spawn) {
+    std::thread(NativeTlsWorkerLoop).detach();
+  }
+  return id;
+}
+
+}  // namespace
+
 std::string TlsEncodeRequest(const TlsRequest& req) {
   auto put_u32 = [](std::string* out, uint32_t v) {
     out->push_back(static_cast<char>(v & 0xFF));
@@ -386,16 +616,30 @@ std::string TlsEncodeRequest(const TlsRequest& req) {
 
 void TlsResetWaiters() {
   TlsState& s = State();
-  std::lock_guard<std::mutex> lock(s.mu);
-  s.replies.clear();
-  s.requests.clear();
+  std::vector<std::shared_ptr<NativeTlsConn>> conns;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.replies.clear();
+    s.requests.clear();
+    s.native_requests.clear();
+    for (auto& kv : s.native_conns) conns.push_back(kv.second);
+    s.native_conns.clear();
+  }
+  for (auto& conn : conns) NativeTlsShutdown(conn.get());
 }
 
 void TlsShutdown() {
   TlsState& s = State();
-  std::lock_guard<std::mutex> lock(s.mu);
-  s.shutdown = true;
-  s.req_cv.notify_all();
+  std::vector<std::shared_ptr<NativeTlsConn>> conns;
+  {
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.shutdown = true;
+    s.req_cv.notify_all();
+    s.native_req_cv.notify_all();
+    for (auto& kv : s.native_conns) conns.push_back(kv.second);
+    s.native_conns.clear();
+  }
+  for (auto& conn : conns) NativeTlsShutdown(conn.get());
 }
 
 void TlsResume() {

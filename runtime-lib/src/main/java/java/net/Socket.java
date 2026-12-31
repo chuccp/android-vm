@@ -2,6 +2,7 @@ package java.net;
 
 import sun.security.util.SecurityConstants;
 
+import java.io.FileDescriptor;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.IOException;
@@ -332,6 +333,17 @@ class Socket implements java.io.Closeable {
             in = InetAddress.anyLocalAddress();
         }
         return in;
+    }
+
+    /** AOSP/Android 兼容：返回底层 socket 的文件描述符。 */
+    public FileDescriptor getFileDescriptor$() {
+        try {
+            if (impl instanceof AbstractPlainSocketImpl) {
+                return ((AbstractPlainSocketImpl) impl).acquireFD();
+            }
+        } catch (Throwable ignored) {
+        }
+        return new FileDescriptor();
     }
 
     public int getPort() {

@@ -9,11 +9,9 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * SharedPreferences 内存实现（§31.7 B 档：lib 路径；AOSP
- * android.app.SharedPreferencesImpl 同名隐藏类的 VM 语义收敛面）。
- *
- * <p>形态：per-name 静态单例（{@link #getInstance}）+ 内存 HashMap 键值对；
- * xml 落盘后置（VM 侧内存 Map 形态无落盘面，apply/commit 均内存生效）。
+ * SharedPreferences 实现：per-name 静态单例（{@link #getInstance}）+ 内存
+ * HashMap 缓存，持久化采用 AOSP 标准 shared_prefs XML 文件格式（兼容读取旧版
+ * 紧凑线格式并在下一次写入时迁移）。
  * 语义要点（AOSP 公开面）：putString(key, null) 等价 remove；clear 先清库、
  * 后序 modified 生效（同键后写覆盖）；类型不符按泛型擦除运行时语义抛
  * ClassCastException；getStringSet/getStringSet 均取/存快照副本。
@@ -43,6 +41,10 @@ public final class SharedPreferencesImpl implements SharedPreferences {
             new ArrayList<>();
     private static boolean sWriterStarted = false;
 
+    private static void dbg(String s) {
+        try { android.util.Log.i("NestVmPrefsDbg", s); } catch (Throwable ignored) {}
+    }
+
     private final String mName;
     private final HashMap<String, Object> mMap = new HashMap<>();
     /** 内存版本号；每次提交修改递增，用于跳过被更新版本覆盖的旧落盘。 */
@@ -55,10 +57,11 @@ public final class SharedPreferencesImpl implements SharedPreferences {
 
     private SharedPreferencesImpl(String name) {
         mName = name;
+        try { android.util.Log.i("NestVmPrefs", "open " + name); } catch (Throwable ignored) {}
         load();
     }
 
-    /** 从 <guestDataRoot>/shared_prefs/<name>.xml 装载（v2 紧凑线格式；容错）。 */
+    /** 从 <guestDataRoot>/shared_prefs/<name>.xml 装载：标准 XML 优先，兼容旧线格式。 */
     private void load() {
         String raw;
         try {
@@ -67,6 +70,171 @@ public final class SharedPreferencesImpl implements SharedPreferences {
             return;
         }
         if (raw == null || raw.isEmpty()) return;
+        if (raw.indexOf("<map") >= 0 || raw.indexOf("<?xml") >= 0) {
+            loadXml(raw);
+        } else {
+            loadLegacy(raw);
+        }
+    }
+
+    private static String xmlDecode(String s) {
+        int amp = s.indexOf('&');
+        if (amp < 0) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            char c = s.charAt(i++);
+            if (c != '&') {
+                sb.append(c);
+                continue;
+            }
+            int semi = s.indexOf(';', i);
+            if (semi < 0 || semi - i > 12) {
+                sb.append('&');
+                continue;
+            }
+            String ent = s.substring(i, semi);
+            i = semi + 1;
+            if ("amp".equals(ent)) sb.append('&');
+            else if ("lt".equals(ent)) sb.append('<');
+            else if ("gt".equals(ent)) sb.append('>');
+            else if ("quot".equals(ent)) sb.append('"');
+            else if ("apos".equals(ent)) sb.append('\'');
+            else if (ent.startsWith("#")) {
+                try {
+                    int cp = (ent.length() > 1 && (ent.charAt(1) == 'x' || ent.charAt(1) == 'X'))
+                            ? Integer.parseInt(ent.substring(2), 16)
+                            : Integer.parseInt(ent.substring(1), 10);
+                    sb.appendCodePoint(cp);
+                } catch (Throwable t) {
+                    sb.append('&').append(ent).append(';');
+                }
+            } else {
+                sb.append('&').append(ent).append(';');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String xmlAttr(String tag, String attr) {
+        int n = tag.length();
+        int from = 0;
+        while (from < n) {
+            int at = tag.indexOf(attr, from);
+            if (at < 0) return null;
+            from = at + attr.length();
+            boolean leftOk = at == 0 || Character.isWhitespace(tag.charAt(at - 1));
+            boolean rightOk = from < n && (Character.isWhitespace(tag.charAt(from)) || tag.charAt(from) == '=');
+            if (!leftOk || !rightOk) continue;
+            int i = from;
+            while (i < n && Character.isWhitespace(tag.charAt(i))) i++;
+            if (i >= n || tag.charAt(i) != '=') continue;
+            i++;
+            while (i < n && Character.isWhitespace(tag.charAt(i))) i++;
+            if (i >= n) return null;
+            char q = tag.charAt(i++);
+            if (q != '"' && q != '\'') continue;
+            int end = tag.indexOf(q, i);
+            if (end < 0) return null;
+            return xmlDecode(tag.substring(i, end));
+        }
+        return null;
+    }
+
+    private static String xmlTagName(String tag) {
+        int i = 0;
+        int n = tag.length();
+        while (i < n && Character.isWhitespace(tag.charAt(i))) i++;
+        int start = i;
+        while (i < n && !Character.isWhitespace(tag.charAt(i)) && tag.charAt(i) != '/') i++;
+        return tag.substring(start, i);
+    }
+
+    private void putXmlTyped(String type, String key, String text) {
+        try {
+            if ("string".equals(type)) mMap.put(key, xmlDecode(text));
+            else if ("int".equals(type)) mMap.put(key, Integer.valueOf(text.trim()));
+            else if ("long".equals(type)) mMap.put(key, Long.valueOf(text.trim()));
+            else if ("float".equals(type)) mMap.put(key, Float.valueOf(text.trim()));
+            else if ("boolean".equals(type)) mMap.put(key, Boolean.valueOf(text.trim()));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 解析标准 Android SharedPreferences XML（<map><string name="...">...</string>...）。 */
+    private void loadXml(String xml) {
+        int pos = 0;
+        int len = xml.length();
+        synchronized (this) {
+            while (pos < len) {
+                int lt = xml.indexOf('<', pos);
+                if (lt < 0) break;
+                int gt = xml.indexOf('>', lt + 1);
+                if (gt < 0) break;
+                String tag = xml.substring(lt + 1, gt).trim();
+                pos = gt + 1;
+                if (tag.isEmpty() || tag.charAt(0) == '?' || tag.charAt(0) == '!'
+                        || tag.charAt(0) == '/') {
+                    continue;
+                }
+                boolean selfClosing = tag.charAt(tag.length() - 1) == '/';
+                if (selfClosing) {
+                    tag = tag.substring(0, tag.length() - 1).trim();
+                }
+                String name = xmlTagName(tag);
+                if ("map".equals(name)) continue;
+                String key = xmlAttr(tag, "name");
+                if (key == null) continue;
+                if ("null".equals(name)) continue;
+                if ("set".equals(name)) {
+                    if (selfClosing) {
+                        mMap.put(key, new HashSet<String>());
+                        continue;
+                    }
+                    int close = xml.indexOf("</set>", pos);
+                    if (close < 0) break;
+                    String inner = xml.substring(pos, close);
+                    pos = close + 6;
+                    Set<String> set = new HashSet<String>();
+                    int p = 0;
+                    while (true) {
+                        int a = inner.indexOf("<string", p);
+                        if (a < 0) break;
+                        int b = inner.indexOf('>', a);
+                        if (b < 0) break;
+                        int e = inner.indexOf("</string>", b);
+                        if (e < 0) break;
+                        set.add(xmlDecode(inner.substring(b + 1, e)));
+                        p = e + 9;
+                    }
+                    mMap.put(key, set);
+                    continue;
+                }
+                if (!"string".equals(name) && !"int".equals(name) && !"long".equals(name)
+                        && !"float".equals(name) && !"boolean".equals(name)) {
+                    continue;
+                }
+                String valueAttr = xmlAttr(tag, "value");
+                if (valueAttr != null) {
+                    putXmlTyped(name, key, valueAttr);
+                    continue;
+                }
+                if (selfClosing) {
+                    if ("string".equals(name)) mMap.put(key, "");
+                    continue;
+                }
+                int close = xml.indexOf("</" + name + ">", pos);
+                if (close < 0) break;
+                String text = xml.substring(pos, close);
+                pos = close + name.length() + 3;
+                putXmlTyped(name, key, text);
+            }
+        }
+    }
+
+    /** 兼容旧版紧凑线格式（v2/v1）。 */
+    private void loadLegacy(String raw) {
         final boolean v2 = raw.startsWith("v2\n");
         final int len = raw.length();
         synchronized (this) {
@@ -220,37 +388,78 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         }
     }
 
-    /** 序列化为 v2 紧凑线格式；仅转义分隔符/反斜杠，普通字符原样写入。 */
+    private static void appendXmlEscaped(StringBuilder sb, String s, boolean attr) {
+        if (s == null) return;
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '&': sb.append("&amp;"); break;
+                case '<': sb.append("&lt;"); break;
+                case '>': sb.append("&gt;"); break;
+                case '\r': sb.append("&#13;"); break;
+                case '"': if (attr) sb.append("&quot;"); else sb.append('"'); break;
+                case '\'': if (attr) sb.append("&apos;"); else sb.append('\''); break;
+                default:
+                    if (c < 0x20 && c != '\n' && c != '\t') {
+                        sb.append("&#").append((int) c).append(';');
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+    }
+
+    /** 序列化为 AOSP 标准 SharedPreferences XML。 */
     private static String serialize(HashMap<String, Object> snapshot) {
         StringBuilder sb = new StringBuilder(1024);
-        sb.append("v2\n");
+        sb.append("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n");
+        sb.append("<map>\n");
         for (Map.Entry<String, Object> e : snapshot.entrySet()) {
-            String key = encodeV2(e.getKey());
+            String key = e.getKey();
             Object v = e.getValue();
+            if (key == null || v == null) continue;
+            sb.append("    ");
             if (v instanceof String) {
-                sb.append("s\t").append(key).append('\t').append(encodeV2((String) v));
+                sb.append("<string name=\"");
+                appendXmlEscaped(sb, key, true);
+                sb.append("\">");
+                appendXmlEscaped(sb, (String) v, false);
+                sb.append("</string>\n");
             } else if (v instanceof Integer) {
-                sb.append("i\t").append(key).append('\t').append(v);
+                sb.append("<int name=\"");
+                appendXmlEscaped(sb, key, true);
+                sb.append("\" value=\"").append(v).append("\" />\n");
             } else if (v instanceof Long) {
-                sb.append("l\t").append(key).append('\t').append(v);
+                sb.append("<long name=\"");
+                appendXmlEscaped(sb, key, true);
+                sb.append("\" value=\"").append(v).append("\" />\n");
             } else if (v instanceof Float) {
-                sb.append("f\t").append(key).append('\t').append(v);
+                sb.append("<float name=\"");
+                appendXmlEscaped(sb, key, true);
+                sb.append("\" value=\"").append(v).append("\" />\n");
             } else if (v instanceof Boolean) {
-                sb.append("b\t").append(key).append('\t')
-                        .append(((Boolean) v).booleanValue() ? '1' : '0');
+                sb.append("<boolean name=\"");
+                appendXmlEscaped(sb, key, true);
+                sb.append("\" value=\"").append(((Boolean) v).booleanValue() ? "true" : "false")
+                        .append("\" />\n");
             } else if (v instanceof Set) {
-                sb.append("S\t").append(key).append('\t');
-                boolean first = true;
+                sb.append("<set name=\"");
+                appendXmlEscaped(sb, key, true);
+                sb.append("\">\n");
                 for (Object item : (Set<?>) v) {
-                    if (!first) sb.append(',');
-                    first = false;
-                    sb.append(encodeV2(String.valueOf(item)));
+                    sb.append("        <string>");
+                    appendXmlEscaped(sb, String.valueOf(item), false);
+                    sb.append("</string>\n");
                 }
+                sb.append("    </set>\n");
             } else {
+                sb.setLength(sb.length() - 4);
                 continue;
             }
-            sb.append('\n');
         }
+        sb.append("</map>\n");
         return sb.toString();
     }
 
@@ -283,7 +492,11 @@ public final class SharedPreferencesImpl implements SharedPreferences {
     public String getString(String key, String defValue) {
         synchronized (this) {
             Object v = mMap.get(key);
-            return (v == null) ? defValue : (String) v;
+            String r = (v == null) ? defValue : (String) v;
+            if ("toolbox".equals(mName) || (key != null && key.indexOf("local_tool") >= 0)) {
+                dbg("get " + mName + "." + key + " len=" + (r == null ? -1 : r.length()));
+            }
+            return r;
         }
     }
 
@@ -407,6 +620,12 @@ public final class SharedPreferencesImpl implements SharedPreferences {
             // Editor 非线程安全（AOSP 语义）：单次 edit() 生命周期内只在调用线程使用。
             // 不再维护 mOrder + ArrayList.contains：大批量 put 时那是 O(n^2)。
             mModified.put(key, value);  // null = remove（AOSP 语义）
+            if ("toolbox".equals(mName) || (key != null && key.indexOf("local_tool") >= 0)
+                    || (key != null && key.indexOf("recommend") >= 0)
+                    || (value != null && value.toString().indexOf("recommendTools") >= 0)) {
+                dbg("put " + mName + "." + key + " len="
+                        + (value == null ? -1 : value.toString().length()));
+            }
             return this;
         }
 
@@ -494,6 +713,7 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         @Override
         public boolean commit() {
             ArrayList<String> changed = commitToMemory();
+            if ("toolbox".equals(mName)) dbg("commit toolbox changed=" + changed.size());
             if (!changed.isEmpty()) {
                 writeSnapshot();
                 notifyListeners(changed);
@@ -505,6 +725,7 @@ public final class SharedPreferencesImpl implements SharedPreferences {
         public void apply() {
             if (!mClear && mModified.isEmpty()) return;
             ArrayList<String> changed = commitToMemory();
+            if ("toolbox".equals(mName)) dbg("apply toolbox changed=" + changed.size());
             if (!changed.isEmpty()) {
                 requestPersist();
                 notifyListeners(changed);

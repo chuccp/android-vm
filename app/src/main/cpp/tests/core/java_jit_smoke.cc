@@ -10,11 +10,13 @@
 //   - const-string helper（hello）
 //   - 未覆盖 opcode bailout 回解释器（hybrid）
 //   - JIT 内抛异常后被解释器 catch（safeLen）
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/builtins.h"
@@ -1525,6 +1527,119 @@ int main() {
     }
     CHECK(all_ok, "aget-wide/cmp-long dest-index overlap");
     CHECK(wc && wc->JitEntry() != nullptr, "wideCmp JIT compiled");
+  }
+
+  // ---- 21. 可回收代码缓存：淘汰冷代码 + 维护型 STW 下 munmap，语义不变 ----
+  {
+    nestvm::runtime::JavaJitCodeCacheStats before{};
+    nestvm::runtime::JavaJitGetCodeCacheStats(&before);
+    CHECK(before.live_blocks > 0 && before.mapped_bytes > 0,
+          "code cache has live blocks before reclaim");
+    // 调小回收阈值：此刻所有已编译方法都算「冷」，便于确定性触发淘汰。
+    nestvm::runtime::JavaJitSetCodeCachePolicy(0, 0);
+    const uint32_t retired =
+        nestvm::runtime::JavaJitRequestCodeReclaim(1u << 20);
+    CHECK(retired > 0, "cold code retired on reclaim request");
+    // 被淘汰的方法回落解释器（或重新编译），结果必须不变。
+    VMethod* arith = FindMethod(t, "arith", 2);
+    bool ok_after = arith != nullptr;
+    for (int i = 0; i < 8 && ok_after; ++i) {
+      Value args[2] = {};
+      args[0].i = 10;
+      args[1].i = 3;
+      Value result{};
+      ok_after = InvokeMethod(state, arith, args, 2, &result) &&
+                 !state.HasPendingException() && result.i == -56;
+      if (state.HasPendingException()) state.ClearException();
+    }
+    CHECK(ok_after, "arith still correct after code eviction");
+    // 回收线程异步在维护型 STW 下 munmap：轮询等待，上限约 3s。
+    nestvm::runtime::JavaJitCodeCacheStats after{};
+    for (int i = 0; i < 300; ++i) {
+      nestvm::runtime::JavaJitGetCodeCacheStats(&after);
+      if (after.reclaimed_bytes > 0 && after.retired_blocks == 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::printf("  code cache before: live=%u mappedKB=%llu | after: live=%u "
+                "retired=%u evicted=%u reclaimedKB=%llu rounds=%u skips=%u\n",
+                before.live_blocks,
+                static_cast<unsigned long long>(before.mapped_bytes >> 10),
+                after.live_blocks, after.retired_blocks, after.evicted,
+                static_cast<unsigned long long>(after.reclaimed_bytes >> 10),
+                after.reclaim_rounds, after.reclaim_skips);
+    CHECK(after.evicted >= retired, "evicted counter tracks retired blocks");
+    CHECK(after.reclaimed_bytes > 0, "retired code unmapped at safepoint");
+    CHECK(after.mapped_bytes < before.mapped_bytes, "mapped bytes dropped");
+    nestvm::runtime::JavaJitSetCodeCachePolicy(1024, 256);
+  }
+
+  // ---- 22. VMethod 生命周期钩子：析构退役 + 复制共享块永不 munmap ----
+  {
+    VMethod* a = FindMethod(t, "arith", 2);
+    VMethod* b = FindMethod(t, "hello", 0);
+    VMethod* c = FindMethod(t, "sumLoop", 1);
+    bool ok = a != nullptr && b != nullptr && c != nullptr;
+    // 上一段把缓存整体淘汰过：先重新编译出三块代码。
+    for (int i = 0; i < 8 && ok; ++i) {
+      Value a_args[2] = {};
+      a_args[0].i = 10;
+      a_args[1].i = 3;
+      Value c_args[1] = {};
+      c_args[0].i = 10;
+      Value ra{}, rb{}, rc{};
+      ok = InvokeMethod(state, a, a_args, 2, &ra) &&
+           !state.HasPendingException() && ra.i == -56;
+      ok = ok && InvokeMethod(state, b, nullptr, 0, &rb) &&
+           !state.HasPendingException();
+      ok = ok && InvokeMethod(state, c, c_args, 1, &rc) &&
+           !state.HasPendingException() && rc.i == 135;
+      if (state.HasPendingException()) state.ClearException();
+    }
+    CHECK(ok, "three methods recompiled for lifecycle hooks");
+    CHECK(a && a->JitEntry() != nullptr && b && b->JitEntry() != nullptr &&
+              c && c->JitEntry() != nullptr,
+          "arith/hello/sumLoop have code blocks");
+
+    nestvm::runtime::JavaJitCodeCacheStats s0{};
+    nestvm::runtime::JavaJitGetCodeCacheStats(&s0);
+
+    // (1) 析构钩子：记录退役（只把方法指针当键用，不解引用方法）。
+    nestvm::runtime::JavaJitForgetMethod(c);
+    nestvm::runtime::JavaJitCodeCacheStats s1{};
+    nestvm::runtime::JavaJitGetCodeCacheStats(&s1);
+    CHECK(s1.retired_blocks >= 1, "forgotten method record retired");
+
+    // (2) 复制共享：a 的代码块多一个 owner（b），两块都不再可淘汰、永不 munmap。
+    nestvm::runtime::JavaJitCopyCodeRecord(a, b, a->JitEntry());
+    nestvm::runtime::JavaJitSetCodeCachePolicy(0, 0);
+    const uint32_t retired =
+        nestvm::runtime::JavaJitRequestCodeReclaim(1u << 20);
+    CHECK(a->JitEntry() != nullptr && b->JitEntry() != nullptr,
+          "shared blocks keep their entries (never evicted)");
+    // 请求已唤醒回收线程：c 的退役块应在维护型 STW 下 munmap。
+    nestvm::runtime::JavaJitCodeCacheStats s2{};
+    for (int i = 0; i < 300; ++i) {
+      nestvm::runtime::JavaJitGetCodeCacheStats(&s2);
+      if (s2.reclaimed_bytes > s0.reclaimed_bytes && s2.retired_blocks == 0) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::printf("  lifecycle hooks: retired=%u live=%u mappedKB=%llu "
+                "reclaimedKB=%llu rounds=%u skips=%u protected=%u\n",
+                retired, s2.live_blocks,
+                static_cast<unsigned long long>(s2.mapped_bytes >> 10),
+                static_cast<unsigned long long>(s2.reclaimed_bytes >> 10),
+                s2.reclaim_rounds, s2.reclaim_skips, s2.protected_blocks);
+    CHECK(s2.reclaimed_bytes > s0.reclaimed_bytes,
+          "forgotten method block unmapped at safepoint");
+
+    // (3) 共享块两个 owner 都析构：记录丢弃但绝不 munmap（否则另一方悬空）。
+    const uint64_t mapped_before = s2.mapped_bytes;
+    nestvm::runtime::JavaJitForgetMethod(b);
+    nestvm::runtime::JavaJitForgetMethod(a);
+    nestvm::runtime::JavaJitCodeCacheStats s3{};
+    nestvm::runtime::JavaJitGetCodeCacheStats(&s3);
+    CHECK(s3.mapped_bytes == mapped_before, "shared block never unmapped");
+    nestvm::runtime::JavaJitSetCodeCachePolicy(1024, 256);
   }
 
   nestvm::runtime::JavaJitDumpStats();

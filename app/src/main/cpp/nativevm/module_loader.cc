@@ -62,6 +62,12 @@ extern "C" uint64_t NestVmRewriteDirectGuestCodePointer(uint64_t value) {
   if (owner == nullptr) return value;
   return owner->RewriteDirectGuestCodePointer(value);
 }
+extern "C" uint64_t NestVmResolveDirectGuestCallStub(uint64_t stub) {
+  if (stub < 0x10000) return 0;
+  NativeRuntime* owner = g_direct_stub_owner.load(std::memory_order_acquire);
+  if (owner == nullptr) return 0;
+  return owner->ResolveDirectGuestCallStub(stub);
+}
 
 extern uint64_t g_debug_nojit_begin;
 extern uint64_t g_debug_watch_lo;
@@ -444,8 +450,14 @@ uint64_t NativeRuntime::ResolveDlopen(uint64_t path_address, int flags) {
     return 1;
   }
 #if defined(__ANDROID__)
-  NESTVM_VERBOSE_LOGI("NestVmDlopen", "dlopen path=%s flags=0x%x",
-                      path.c_str(), flags);
+  {
+    char mtrace[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.nestvm.mtrace", mtrace) > 0 && mtrace[0] == '1') {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDlopenDiag",
+                          "tid=%d dlopen path=%s flags=0x%x", (int)::gettid(),
+                          path.c_str(), flags);
+    }
+  }
 #endif
   auto existing_handle = dl_handles_.find(path);
   if (existing_handle != dl_handles_.end()) {
@@ -587,6 +599,16 @@ uint64_t NativeRuntime::ResolveDlsym(uint64_t handle, uint64_t name_address) {
   std::string name(length, '\0');
   if (length != 0)
     address_space_.Read(name_address, name.data(), length);
+#if defined(__ANDROID__)
+  {
+    char mtrace[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.nestvm.mtrace", mtrace) > 0 && mtrace[0] == '1') {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmDlopenDiag",
+                          "tid=%d dlsym handle=%llu name=%s", (int)::gettid(),
+                          (unsigned long long)handle, name.c_str());
+    }
+  }
+#endif
   if (handle != 0 && handle != 1) {
     if (dl_platform_handles_.find(handle) != dl_platform_handles_.end()) {
       uint64_t external = 0;
@@ -1753,13 +1775,17 @@ bool NativeRuntime::EnableDirectGuestAddress(uint64_t address,
         *error = "nativevm: direct guest address not in loaded module";
       return false;
     }
-    if (!address_space_.IsExecutable(address)) {
+    // 未直执行的 JIT-only 模块在 guest 语义上是 R+X，但宿主页可能仍是
+    // rw- 的 visible-only 映射；必须按宿主是否真正可执行来判断并快照。
+    if (!address_space_.IsHostExecutableRange(
+            page_begin, static_cast<size_t>(page_end - page_begin))) {
       if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
                                        error)) {
         return false;
       }
     }
-    if (!address_space_.IsExecutable(address)) {
+    if (!address_space_.IsHostExecutableRange(
+            page_begin, static_cast<size_t>(page_end - page_begin))) {
       if (error != nullptr)
         *error = "nativevm: address not executable after page enable";
       return false;
@@ -1837,11 +1863,20 @@ bool NativeRuntime::EnableDirectGuestPage(uint64_t address, std::string* error) 
       *error = "nativevm: direct guest page not in loaded module";
     return false;
   }
-  if (!address_space_.IsExecutable(page_begin)) {
+  // 热点页提升同样必须确认宿主页已经是可执行快照，而不是只检查 guest
+  // 语义上的 R+X；否则直执行会在宿主 rw- 页上取指触发 SEGV_ACCERR。
+  if (!address_space_.IsHostExecutableRange(
+          page_begin, static_cast<size_t>(page_end - page_begin))) {
     if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
                                      error)) {
       return false;
     }
+  }
+  if (!address_space_.IsHostExecutableRange(
+          page_begin, static_cast<size_t>(page_end - page_begin))) {
+    if (error != nullptr)
+      *error = "nativevm: direct page not host-executable after snapshot";
+    return false;
   }
   __android_log_print(
       ANDROID_LOG_INFO, "NestVmDirect",
@@ -2312,8 +2347,15 @@ uint64_t NativeRuntime::EnsureDirectGuestCallStub(uint64_t guest_target) {
   }
   const uint64_t stub_address = reinterpret_cast<uint64_t>(page);
   direct_guest_call_stubs_.emplace(guest_target, stub_address);
+  direct_guest_stub_targets_.emplace(stub_address, guest_target);
   return stub_address;
 #endif
+}
+
+uint64_t NativeRuntime::ResolveDirectGuestCallStub(uint64_t stub_address) {
+  std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
+  auto found = direct_guest_stub_targets_.find(stub_address);
+  return found == direct_guest_stub_targets_.end() ? 0 : found->second;
 }
 
 bool NativeRuntime::EnableDirectGuestCallImport(uint64_t plt_address,
