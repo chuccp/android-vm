@@ -561,6 +561,9 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   }
   const ssize_t result =
       ::read(host_fd, reinterpret_cast<void *>(address), count);
+  if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    NotifyFdWouldBlock(fd, kGuestEpollIn);
+  }
   if (DbLogMatch(read_path)) DbLog("read", read_path, (long long)count, (long long)fd, result < 0 ? -errno : result);
 #if defined(__ANDROID__)
   if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
@@ -674,11 +677,15 @@ std::shared_ptr<EventState> event;
     }
   }
 #endif
-  if (!regular && !WaitHostFdReady(host_fd, POLLOUT, threads_)) {
+  if (!regular && (flags & kLinuxONonblock) == 0 &&
+      !WaitHostFdReady(host_fd, POLLOUT, threads_)) {
     return GuestSyscallResult::Error(SyscallCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result =
       ::write(host_fd, reinterpret_cast<const void *>(address), count);
+  if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    NotifyFdWouldBlock(fd, kGuestEpollOut);
+  }
   if (DbLogMatch(wr_path)) DbLog("write", wr_path, (long long)count, (long long)fd, result < 0 ? -errno : result);
 #if defined(__ANDROID__)
   if (nestvm::runtime::VerboseDiagnosticsEnabled()) {

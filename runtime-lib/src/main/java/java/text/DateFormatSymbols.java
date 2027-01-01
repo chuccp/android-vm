@@ -107,14 +107,7 @@ public class DateFormatSymbols implements Serializable, Cloneable {
     }
 
     private static DateFormatSymbols getProviderInstance(Locale locale) {
-        LocaleProviderAdapter adapter = LocaleProviderAdapter.getAdapter(DateFormatSymbolsProvider.class, locale);
-        DateFormatSymbolsProvider provider = adapter.getDateFormatSymbolsProvider();
-        DateFormatSymbols dfsyms = provider.getInstance(locale);
-        if (dfsyms == null) {
-            provider = LocaleProviderAdapter.forJRE().getDateFormatSymbolsProvider();
-            dfsyms = provider.getInstance(locale);
-        }
-        return dfsyms;
+        return new DateFormatSymbols(locale);
     }
 
     public String[] getEras() {
@@ -260,58 +253,31 @@ public class DateFormatSymbols implements Serializable, Cloneable {
     transient volatile int cachedHashCode;
 
     private void initializeData(Locale locale) {
-        SoftReference<DateFormatSymbols> ref = cachedInstances.get(locale);
-        DateFormatSymbols dfs;
-        if (ref == null || (dfs = ref.get()) == null) {
-            if (ref != null) {
-
-                cachedInstances.remove(locale, ref);
-            }
-            dfs = new DateFormatSymbols(false);
-
-            Locale override = CalendarDataUtility.findRegionOverride(locale);
-
-            LocaleProviderAdapter adapter
-                = LocaleProviderAdapter.getAdapter(DateFormatSymbolsProvider.class, override);
-
-            if (!(adapter instanceof ResourceBundleBasedAdapter)) {
-                adapter = LocaleProviderAdapter.getResourceBundleBased();
-            }
-            ResourceBundle resource
-                = ((ResourceBundleBasedAdapter)adapter).getLocaleData().getDateFormatData(override);
-
-            dfs.locale = locale;
-
-            if (resource.containsKey("Eras")) {
-                dfs.eras = resource.getStringArray("Eras");
-            } else if (resource.containsKey("long.Eras")) {
-                dfs.eras = resource.getStringArray("long.Eras");
-            } else if (resource.containsKey("short.Eras")) {
-                dfs.eras = resource.getStringArray("short.Eras");
-            }
-            dfs.months = resource.getStringArray("MonthNames");
-            dfs.shortMonths = resource.getStringArray("MonthAbbreviations");
-            dfs.ampms = resource.getStringArray("AmPmMarkers");
-            dfs.localPatternChars = resource.getString("DateTimePatternChars");
-
-            dfs.weekdays = toOneBasedArray(resource.getStringArray("DayNames"));
-            dfs.shortWeekdays = toOneBasedArray(resource.getStringArray("DayAbbreviations"));
-
-            ref = new SoftReference<>(dfs);
-            SoftReference<DateFormatSymbols> x = cachedInstances.putIfAbsent(locale, ref);
-            if (x != null) {
-                DateFormatSymbols y = x.get();
-                if (y == null) {
-
-                    cachedInstances.replace(locale, x, ref);
-                } else {
-                    ref = x;
-                    dfs = y;
-                }
-            }
-        }
-
-        copyMembers(dfs, this);
+        Locale l = locale == null ? Locale.getDefault() : locale;
+        boolean zh = "zh".equals(l.getLanguage());
+        this.locale = l;
+        this.eras = zh ? new String[] { "公元前", "公元" }
+                       : new String[] { "BC", "AD" };
+        this.months = zh
+                ? new String[] { "一月", "二月", "三月", "四月", "五月", "六月",
+                                 "七月", "八月", "九月", "十月", "十一月", "十二月" }
+                : new String[] { "January", "February", "March", "April", "May", "June",
+                                 "July", "August", "September", "October", "November", "December" };
+        this.shortMonths = zh
+                ? new String[] { "1月", "2月", "3月", "4月", "5月", "6月",
+                                 "7月", "8月", "9月", "10月", "11月", "12月" }
+                : new String[] { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        this.ampms = zh ? new String[] { "上午", "下午" }
+                        : new String[] { "AM", "PM" };
+        this.weekdays = zh
+                ? new String[] { "", "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六" }
+                : new String[] { "", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+        this.shortWeekdays = zh
+                ? new String[] { "", "周日", "周一", "周二", "周三", "周四", "周五", "周六" }
+                : new String[] { "", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        this.localPatternChars = "GyMdkHmsSEDFwWahKzZYuXL";
+        this.cachedHashCode = 0;
     }
 
     private static String[] toOneBasedArray(String[] src) {

@@ -125,6 +125,7 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   visitor("modff");
   visitor("frexp");
   visitor("frexpf");
+  visitor("frexpl");
   visitor("ilogbf");
   visitor("fma");
   visitor("fmaf");

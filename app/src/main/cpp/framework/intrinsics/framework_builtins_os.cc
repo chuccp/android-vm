@@ -682,6 +682,24 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(os_cls, "getppid", {}, "I", stat, OsGetPpid);
     AddIntrinsicMethod(os_cls, "lseek",
                        {"Ljava/io/FileDescriptor;", "J", "I"}, "J", stat, OsLseek);
+    AddIntrinsicMethod(os_cls, "posix_fallocate",
+                       {"Ljava/io/FileDescriptor;", "J", "J"}, "V", stat,
+                       OsPosixFallocate);
+    AddIntrinsicMethod(os_cls, "mmap",
+                       {"J", "J", "I", "I", "Ljava/io/FileDescriptor;", "J"}, "J",
+                       stat, OsMmap);
+    AddIntrinsicMethod(os_cls, "munmap", {"J", "J"}, "V", stat, OsMunmap);
+    AddIntrinsicMethod(os_cls, "mprotect", {"J", "J", "I"}, "V", stat, OsMprotect);
+    AddIntrinsicMethod(os_cls, "msync", {"J", "J", "I"}, "V", stat, OsMsync);
+    AddIntrinsicMethod(os_cls, "madvise", {"J", "J", "I"}, "V", stat, OsMadvise);
+    AddIntrinsicMethod(os_cls, "mlock", {"J", "J"}, "V", stat, OsMlock);
+    AddIntrinsicMethod(os_cls, "munlock", {"J", "J"}, "V", stat, OsMunlock);
+    AddIntrinsicMethod(os_cls, "ftruncate", {"Ljava/io/FileDescriptor;", "J"}, "V",
+                       stat, OsFtruncate);
+    AddIntrinsicMethod(os_cls, "fsync", {"Ljava/io/FileDescriptor;"}, "V", stat,
+                       OsFsync);
+    AddIntrinsicMethod(os_cls, "fdatasync", {"Ljava/io/FileDescriptor;"}, "V", stat,
+                       OsFdatasync);
     AddIntrinsicMethod(os_cls, "socket", {"I", "I", "I"},
                        "Ljava/io/FileDescriptor;", stat, OsSocket);
     AddIntrinsicMethod(os_cls, "connect",

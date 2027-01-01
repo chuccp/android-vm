@@ -51,6 +51,17 @@ Value OsMyUid(VMState& state, VObject* self, const Value* args, size_t n, bool* 
 Value OsMyGid(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsReadlink(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsLseek(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsPosixFallocate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMunmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMprotect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMsync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMadvise(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMlock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsMunlock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsFtruncate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsFsync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value OsFdatasync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsSocket(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsConnect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value OsClose(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

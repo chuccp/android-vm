@@ -432,21 +432,23 @@ public class SimpleDateFormat extends DateFormat {
             }
             index = end;
         }
-        if (cursor != length) {
-            // 容忍尾部空白（Java SimpleDateFormat 常见宽松行为）。
-            while (cursor < length && isSpace(source.charAt(cursor))) cursor++;
-            if (cursor != length) throw new ParseException("Unparseable date", cursor);
-        }
+        // SimpleDateFormat.parse(String) 仅要求前缀匹配，允许尾部有多余字符。
         if (twelveHour) {
             hour %= 12;
             if (afternoon) hour += 12;
         }
-        if (month < 1 || month > 12 || day < 1 ||
-                day > lengthOfMonth(year, month) ||
-                hour > 23 || minute > 59 || second > 60) {
-            throw new ParseException("Unparseable date", 0);
+        if (!lenient) {
+            if (month < 1 || month > 12 || day < 1 ||
+                    day > lengthOfMonth(year, month) ||
+                    hour > 23 || minute > 59 || second > 59) {
+                throw new ParseException("Unparseable date", 0);
+            }
         }
-        long epochDay = toEpochDay(year, month, day);
+        long totalMonths = (long) year * 12L + (month - 1);
+        long normalizedYear = floorDiv(totalMonths, 12L);
+        int normalizedMonth = (int) floorMod(totalMonths, 12L) + 1;
+        long epochDay = toEpochDay((int) normalizedYear, normalizedMonth, 1)
+                + (day - 1);
         long localMillis = epochDay * 86_400_000L +
             hour * 3_600_000L + minute * 60_000L +
             second * 1000L + millisecond;

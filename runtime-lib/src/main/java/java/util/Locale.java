@@ -135,6 +135,10 @@ public final class Locale implements java.io.Serializable {
         return ISO_COUNTRIES.clone();
     }
 
+    public static Locale[] getAvailableLocales() {
+        return new Locale[] { getDefault(), US, CHINA, ROOT };
+    }
+
     public static Locale getDefault() {
         if (defaultOverridden) return defaultLocale;
         Locale host = hostLocale();

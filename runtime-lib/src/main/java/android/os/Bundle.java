@@ -539,14 +539,23 @@ public class Bundle implements Cloneable, Parcelable {
         return (o == null) ? null : (SizeF) o;
     }
 
-    // ---- binder 面：本 VM 无 binder 通道，显式缺口（不静默丢弃）----
+    // ---- binder 面：按 AOSP Bundle 的进程内键值语义保存/读取 IBinder ----
 
     public void putBinder(String key, IBinder value) {
-        throw new UnsupportedOperationException("Bundle binder seam deferred: no binder channel");
+        mMap.put(key, value);
     }
 
     public IBinder getBinder(String key) {
-        throw new UnsupportedOperationException("Bundle binder seam deferred: no binder channel");
+        Object o = mMap.get(key);
+        if (o == null) return null;
+        if (o instanceof IBinder) return (IBinder) o;
+        typeWarning(key, o, "IBinder", null);
+        return null;
+    }
+
+    private static void typeWarning(String key, Object value, String className,
+                                    ClassCastException castException) {
+        // 与 AOSP Bundle.typeWarning 一致：类型不符返回 null；不抛异常。
     }
 
     /** 本 VM 的 Bundle 不承载 fd，恒为 false。 */

@@ -19,6 +19,56 @@ public final class Choreographer {
         void doFrame(long frameTimeNanos);
     }
 
+    /** AOSP API 33+：逐帧 VSYNC 回调。 */
+    public interface VsyncCallback {
+        void onVsync(FrameData frameData);
+    }
+
+    /** AOSP API 33+：单帧 VSYNC 时间线。 */
+    public static final class FrameTimeline {
+        private final long mVsyncId;
+        private final long mExpectedPresentationTimeNanos;
+        private final long mDeadlineNanos;
+
+        FrameTimeline(long vsyncId, long expectedPresentationTimeNanos,
+                      long deadlineNanos) {
+            mVsyncId = vsyncId;
+            mExpectedPresentationTimeNanos = expectedPresentationTimeNanos;
+            mDeadlineNanos = deadlineNanos;
+        }
+
+        public long getVsyncId() {
+            return mVsyncId;
+        }
+
+        public long getExpectedPresentationTimeNanos() {
+            return mExpectedPresentationTimeNanos;
+        }
+
+        public long getDeadlineNanos() {
+            return mDeadlineNanos;
+        }
+    }
+
+    /** AOSP API 33+：VSYNC 帧信息。 */
+    public static final class FrameData {
+        private final long mFrameTimeNanos;
+        private final FrameTimeline[] mFrameTimelines;
+
+        FrameData(long frameTimeNanos, FrameTimeline[] frameTimelines) {
+            mFrameTimeNanos = frameTimeNanos;
+            mFrameTimelines = frameTimelines;
+        }
+
+        public long getFrameTimeNanos() {
+            return mFrameTimeNanos;
+        }
+
+        public FrameTimeline[] getFrameTimelines() {
+            return mFrameTimelines;
+        }
+    }
+
     private static final long DEFAULT_FRAME_DELAY_MS = 16L;
     private static final Object sLock = new Object();
     private static Choreographer sMainInstance;
@@ -62,6 +112,8 @@ public final class Choreographer {
     private final Looper mLooper;
     private final Handler mHandler;
     private final ArrayList<CallbackRecord> mCallbacks = new ArrayList<>();
+    private final ArrayList<VsyncCallback> mVsyncCallbacks = new ArrayList<>();
+    private long mVsyncId;
     private final Runnable mHandlerFrame = new Runnable() {
         @Override
         public void run() {
@@ -114,7 +166,8 @@ public final class Choreographer {
             if (choreographer == null) return false;
             boolean hasCallbacks;
             synchronized (choreographer.mCallbacks) {
-                hasCallbacks = !choreographer.mCallbacks.isEmpty();
+                hasCallbacks = !choreographer.mCallbacks.isEmpty()
+                        || !choreographer.mVsyncCallbacks.isEmpty();
             }
             if (sLastMainDispatchNanos != 0L &&
                     frameTimeNanos - sLastMainDispatchNanos < 15_000_000L) {
@@ -131,6 +184,7 @@ public final class Choreographer {
     private boolean hasPendingSoon() {
         long horizon = System.nanoTime() + 16_000_000L;
         synchronized (mCallbacks) {
+            if (!mVsyncCallbacks.isEmpty()) return true;
             for (int i = 0; i < mCallbacks.size(); i++) {
                 if (mCallbacks.get(i).dueNanos <= horizon) return true;
             }
@@ -181,6 +235,26 @@ public final class Choreographer {
                     mCallbacks.remove(i);
                 }
             }
+        }
+    }
+
+    /** AOSP API 33+：注册逐帧 VSYNC 回调（持续回调直至 removeVsyncCallback）。 */
+    public void postVsyncCallback(VsyncCallback callback) {
+        if (callback == null) {
+            throw new IllegalArgumentException("callback must not be null");
+        }
+        synchronized (mCallbacks) {
+            if (!mVsyncCallbacks.contains(callback)) {
+                mVsyncCallbacks.add(callback);
+            }
+            scheduleHandlerFrameLocked();
+        }
+    }
+
+    public void removeVsyncCallback(VsyncCallback callback) {
+        if (callback == null) return;
+        synchronized (mCallbacks) {
+            mVsyncCallbacks.remove(callback);
         }
     }
 
@@ -258,12 +332,36 @@ public final class Choreographer {
                 }
             }
         }
+        ArrayList<VsyncCallback> vsyncCallbacks = null;
+        synchronized (mCallbacks) {
+            if (!mVsyncCallbacks.isEmpty()) {
+                vsyncCallbacks = new ArrayList<>(mVsyncCallbacks);
+            }
+        }
+        if (vsyncCallbacks != null) {
+            long vsyncId = ++mVsyncId;
+            long expected = frameTimeNanos + 16_666_667L;
+            FrameTimeline[] timelines = new FrameTimeline[] {
+                new FrameTimeline(vsyncId, expected, expected + 16_666_667L),
+                new FrameTimeline(vsyncId, expected + 16_666_667L,
+                        expected + 33_333_334L)
+            };
+            FrameData data = new FrameData(frameTimeNanos, timelines);
+            for (int i = 0; i < vsyncCallbacks.size(); i++) {
+                try {
+                    vsyncCallbacks.get(i).onVsync(data);
+                } catch (Throwable t) {
+                    Log.e("NestChoreo", "vsync callback threw: "
+                            + vsyncCallbacks.get(i).getClass().getName() + " : " + t, t);
+                }
+            }
+        }
         synchronized (mCallbacks) {
             // 只有即将到期（当前帧/下一帧）的回调才表示需要连续 VSYNC；
             // 仅剩远期 delayed 回调时不应把帧循环钉在 60fps。
             long horizon = System.nanoTime() + 16_000_000L;
-            boolean pendingSoon = false;
-            for (int i = 0; i < mCallbacks.size(); i++) {
+            boolean pendingSoon = !mVsyncCallbacks.isEmpty();
+            for (int i = 0; i < mCallbacks.size() && !pendingSoon; i++) {
                 if (mCallbacks.get(i).dueNanos <= horizon) {
                     pendingSoon = true;
                     break;
@@ -275,12 +373,17 @@ public final class Choreographer {
     }
 
     private void scheduleHandlerFrameLocked() {
-        if (mHandlerScheduled || mCallbacks.isEmpty()) return;
+        if (mHandlerScheduled) return;
+        if (mCallbacks.isEmpty() && mVsyncCallbacks.isEmpty()) return;
         long now = System.nanoTime();
         long delayMillis;
         if (mLooper == Looper.getMainLooper()) {
             // 主线程的即时回调由 VM session frame loop 驱动；只有远期
             // delayed 回调需要通过主 Handler 在到期时唤醒 Looper。
+            if (!mVsyncCallbacks.isEmpty()) {
+                VmLooper.wake();
+                return;
+            }
             long earliest = Long.MAX_VALUE;
             for (int i = 0; i < mCallbacks.size(); i++) {
                 long due = mCallbacks.get(i).dueNanos;

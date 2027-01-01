@@ -12,7 +12,7 @@ public final class CameraManager {
     }
 
     public java.lang.String[] getCameraIdList() {
-        return null;
+        return new java.lang.String[0];
     }
 
     public java.util.Set getConcurrentCameraIds() {

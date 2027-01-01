@@ -56,4 +56,28 @@ public final class Sensor {
     public float getResolution() {
         return resolution;
     }
+
+    public float getPower() {
+        return power;
+    }
+
+    public int getMinDelay() {
+        return minDelay;
+    }
+
+    public int getMaxDelay() {
+        return maxDelay;
+    }
+
+    public int getReportingMode() {
+        return reportingMode;
+    }
+
+    public boolean isWakeUpSensor() {
+        return isWakeUpSensor;
+    }
+
+    public String getStringType() {
+        return stringType;
+    }
 }

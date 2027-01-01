@@ -1598,6 +1598,7 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
         }
       } else if (f.elem == "application") {
         manifest_.application_class = AttrStr(f, "name");
+        manifest_.application_app_component_factory = AttrStr(f, "appComponentFactory");
         manifest_.application_meta_data = std::move(f.metas);
         manifest_.debuggable = AttrBool(f, "debuggable", false);
         manifest_.large_heap = AttrBool(f, "largeHeap", false);
@@ -2204,6 +2205,23 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
 // 资产缝：assets/<name> 条目读取（AssetManager.open 语义源；APK zip 内
 // stored/deflate 均走 ReadZipResources）。Tabbar_Feed.json 等主 Tab 配置、
 // appconfig、证书等资产都经此路径；查无 = false（非致命，调用方转 IOException）。
+bool ReadApkEntryFile(const std::string& apk_path, const std::string& entry_name,
+                      std::vector<uint8_t>* bytes, std::string* error) {
+  if (bytes == nullptr) return false;
+  bytes->clear();
+  if (apk_path.empty() || entry_name.empty()) return false;
+  std::vector<ResourceHit> hits;
+  std::string err;
+  if (!ReadZipResources(apk_path, entry_name, &hits, &err) || hits.empty()) {
+    if (error != nullptr) {
+      *error = err.empty() ? ("apk entry not found: " + entry_name) : err;
+    }
+    return false;
+  }
+  *bytes = std::move(hits[0].bytes);
+  return true;
+}
+
 bool ReadAssetFile(const std::string& apk_path, const std::string& name,
                    std::vector<uint8_t>* bytes, std::string* error) {
   if (bytes == nullptr) return false;

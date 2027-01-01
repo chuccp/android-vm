@@ -331,11 +331,19 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     // 继承 Context 的 mPackageName@0 / mApplicationContext@8，自有资源字段必须
     // 从 16 起排，不能与 mPackageName 重叠（否则 getPackageName 返回 Resources）。
     VClass* vm_config_ctx =
-        MakeClass(linker, &all, "Landroid/content/VmConfigurationContext;", ctx, 24, pub);
+        MakeClass(linker, &all, "Landroid/content/VmConfigurationContext;", ctx, 48, pub);
     if (vm_config_ctx != nullptr) {
       AddInstanceField(vm_config_ctx, "mResources", "Landroid/content/res/Resources;", 16);
+      // AOSP createConfigurationContext 返回 ContextImpl：保留
+      // ContextImpl.mPackageInfo(LoadedApk)/mLoadedApk/mOuterContext 语义，
+      // 供反射读取 ClassLoader 等框架字段（与普通 ContextImpl 一致）。
+      AddInstanceField(vm_config_ctx, "mPackageInfo", "Landroid/app/LoadedApk;", 24);
+      AddInstanceField(vm_config_ctx, "mLoadedApk", "Landroid/app/LoadedApk;", 32);
+      AddInstanceField(vm_config_ctx, "mOuterContext", "Landroid/content/Context;", 40);
       AddIntrinsicMethod(vm_config_ctx, "getResources", {},
                          "Landroid/content/res/Resources;", pub, VmConfigCtxGetResources);
+      AddIntrinsicMethod(vm_config_ctx, "getClassLoader", {},
+                         "Ljava/lang/ClassLoader;", pub, CtxGetClassLoaderIntrinsic);
     }
     // android.content.VmPrefsStore：lib SharedPreferencesImpl 落盘钩子
     VClass* vm_prefs =
@@ -483,6 +491,25 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        kAccProtected, CWAttachBaseContext);
     // AOSP ContextWrapper 将包路径查询委派给 mBase；此处统一投影当前 app
     // 的 guest APK 路径，避免落回 api_stubs 的 ReturnNull 桩。
+    AddIntrinsicMethod(ctx_wrapper, "getPackageName", {}, "Ljava/lang/String;", pub,
+                       CtxGetPackageName);
+    AddIntrinsicMethod(ctx_wrapper, "getApplicationContext", {}, "Landroid/content/Context;",
+                       pub, CtxGetApplicationContext);
+    AddIntrinsicMethod(ctx_wrapper, "getBaseContext", {}, "Landroid/content/Context;", pub,
+                       CtxGetBaseContext);
+    AddIntrinsicMethod(ctx_wrapper, "getResources", {}, "Landroid/content/res/Resources;", pub,
+                       CtxGetResources);
+    AddIntrinsicMethod(ctx_wrapper, "getTheme", {}, "Landroid/content/res/Resources$Theme;",
+                       pub, CtxGetTheme);
+    AddIntrinsicMethod(ctx_wrapper, "getSystemService", {"Ljava/lang/String;"},
+                       "Ljava/lang/Object;", pub, CtxGetSystemService);
+    AddIntrinsicMethod(ctx_wrapper, "getSystemService", {"Ljava/lang/Class;"},
+                       "Ljava/lang/Object;", pub, CtxGetSystemServiceClass);
+    AddIntrinsicMethod(ctx_wrapper, "checkSelfPermission", {"Ljava/lang/String;"}, "I", pub,
+                       CtxCheckSelfPermission);
+    AddIntrinsicMethod(ctx_wrapper, "enforceCallingOrSelfPermission",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"}, "V", pub,
+                       CtxEnforceCallingOrSelfPermission);
     AddIntrinsicMethod(ctx_wrapper, "getPackageCodePath", {}, "Ljava/lang/String;", pub,
                        CtxGetPackageCodePath);
     AddIntrinsicMethod(ctx_wrapper, "getPackageResourcePath", {}, "Ljava/lang/String;", pub,
@@ -500,6 +527,63 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(ctx_wrapper, "startActivities",
                        {"[Landroid/content/Intent;", "Landroid/os/Bundle;"}, "V", pub,
                        CtxStartActivities);
+    // AOSP ContextWrapper 的存储/包信息 API 与 Context 同语义（单应用上下文
+    // 面；Application / ContextThemeWrapper 等 wrapper 调用必须落到真实目录，
+    // 不能落回 api_stubs 的 ReturnNull 桩）。
+    AddIntrinsicMethod(ctx_wrapper, "getDataDir", {}, "Ljava/io/File;", pub, CtxGetDataDir);
+    AddIntrinsicMethod(ctx_wrapper, "getFilesDir", {}, "Ljava/io/File;", pub, CtxGetFilesDir);
+    AddIntrinsicMethod(ctx_wrapper, "getCacheDir", {}, "Ljava/io/File;", pub, CtxGetCacheDir);
+    AddIntrinsicMethod(ctx_wrapper, "getCodeCacheDir", {}, "Ljava/io/File;", pub,
+                       CtxGetCodeCacheDir);
+    AddIntrinsicMethod(ctx_wrapper, "getNoBackupFilesDir", {}, "Ljava/io/File;", pub,
+                       CtxGetNoBackupFilesDir);
+    AddIntrinsicMethod(ctx_wrapper, "getFileStreamPath", {"Ljava/lang/String;"},
+                       "Ljava/io/File;", pub, CtxGetFileStreamPath);
+    AddIntrinsicMethod(ctx_wrapper, "getDir", {"Ljava/lang/String;", "I"}, "Ljava/io/File;",
+                       pub, CtxGetDir);
+    AddIntrinsicMethod(ctx_wrapper, "getDatabasePath", {"Ljava/lang/String;"},
+                       "Ljava/io/File;", pub, CtxGetDatabasePath);
+    AddIntrinsicMethod(ctx_wrapper, "getExternalFilesDir", {"Ljava/lang/String;"},
+                       "Ljava/io/File;", pub, CtxGetExternalFilesDir);
+    AddIntrinsicMethod(ctx_wrapper, "getExternalFilesDirs", {"Ljava/lang/String;"},
+                       "[Ljava/io/File;", pub, CtxGetExternalFilesDirs);
+    AddIntrinsicMethod(ctx_wrapper, "getExternalCacheDir", {}, "Ljava/io/File;", pub,
+                       CtxGetExternalCacheDir);
+    AddIntrinsicMethod(ctx_wrapper, "getExternalCacheDirs", {}, "[Ljava/io/File;", pub,
+                       CtxGetExternalCacheDirs);
+    AddIntrinsicMethod(ctx_wrapper, "getExternalMediaDirs", {}, "[Ljava/io/File;", pub,
+                       CtxGetExternalMediaDirs);
+    AddIntrinsicMethod(ctx_wrapper, "getObbDir", {}, "Ljava/io/File;", pub, CtxGetCacheDir);
+    AddIntrinsicMethod(ctx_wrapper, "getObbDirs", {}, "[Ljava/io/File;", pub, CtxGetCacheDir);
+    AddIntrinsicMethod(ctx_wrapper, "openFileOutput", {"Ljava/lang/String;", "I"},
+                       "Ljava/io/FileOutputStream;", pub, CtxOpenFileOutput);
+    AddIntrinsicMethod(ctx_wrapper, "openFileInput", {"Ljava/lang/String;"},
+                       "Ljava/io/FileInputStream;", pub, CtxOpenFileInput);
+    AddIntrinsicMethod(ctx_wrapper, "deleteDatabase", {"Ljava/lang/String;"}, "Z", pub,
+                       CtxDeleteDatabase);
+    AddIntrinsicMethod(ctx_wrapper, "databaseList", {}, "[Ljava/lang/String;", pub,
+                       CtxGetDatabaseNames);
+    AddIntrinsicMethod(ctx_wrapper, "getSharedPreferencesPath", {"Ljava/lang/String;"},
+                       "Ljava/io/File;", pub, CtxGetSharedPreferencesPath);
+    AddIntrinsicMethod(ctx_wrapper, "getSharedPrefsFile", {"Ljava/lang/String;"},
+                       "Ljava/io/File;", pub, CtxGetSharedPreferencesPath);
+    AddIntrinsicMethod(ctx_wrapper, "getSharedPreferences",
+                       {"Ljava/lang/String;", "I"}, "Landroid/content/SharedPreferences;", pub,
+                       CtxGetSharedPreferences);
+    AddIntrinsicMethod(ctx_wrapper, "getApplicationInfo", {},
+                       "Landroid/content/pm/ApplicationInfo;", pub, CtxGetApplicationInfo);
+    AddIntrinsicMethod(ctx_wrapper, "getContentResolver", {},
+                       "Landroid/content/ContentResolver;", pub, CtxGetContentResolver);
+    AddIntrinsicMethod(ctx_wrapper, "getMainLooper", {}, "Landroid/os/Looper;", pub,
+                       CtxGetMainLooper);
+    AddIntrinsicMethod(ctx_wrapper, "getClassLoader", {}, "Ljava/lang/ClassLoader;", pub,
+                       CtxGetClassLoaderIntrinsic);
+    AddIntrinsicMethod(ctx_wrapper, "getPackageManager", {},
+                       "Landroid/content/pm/PackageManager;", pub, CtxGetPackageManager);
+    AddIntrinsicMethod(ctx_wrapper, "checkCallingOrSelfPermission", {"Ljava/lang/String;"}, "I",
+                       pub, CtxCheckCallingOrSelfPermission);
+    AddIntrinsicMethod(ctx_wrapper, "checkPermission",
+                       {"Ljava/lang/String;", "I", "I"}, "I", pub, CtxCheckPermission);
   }
 
   VClass* ctx_theme = nullptr;

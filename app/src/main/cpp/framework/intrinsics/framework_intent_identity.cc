@@ -852,9 +852,25 @@ Value AppGetProcessName(VMState& state, VObject* self, const Value* args, size_t
     if (app_f != nullptr) app = static_cast<VObject*>(GetRefField(thread, app_f->offset));
   }
   if (app != nullptr) {
-    return CtxGetPackageName(state, app, nullptr, 0, ok);
+    bool pkg_ok = true;
+    Value pkg = CtxGetPackageName(state, app, nullptr, 0, &pkg_ok);
+    if (pkg.ref != nullptr &&
+        !static_cast<VString*>(pkg.ref)->ToModifiedUtf8().empty()) {
+      return pkg;
+    }
   }
-  return r;  // Application 未就位：null（Java 语义无异常）
+  // AOSP API 28+ Application.getProcessName() 不依赖 Application 实例就位：
+  // 主进程进程名即应用包名（Zygote/AMS 启动时已确定），attachBaseContext
+  // 阶段早期调用也必须返回 guest 包名，否则调用方会误判为非主进程。
+  std::string pkg = ContextPackageName();
+  if (pkg.empty()) pkg = state.guest.services.current_process_name;
+  if (pkg.empty()) return r;
+  std::u16string uic;
+  for (char c : pkg) uic.push_back(static_cast<char16_t>(c));
+  VObject* text = reinterpret_cast<VObject*>(state.linker->AllocString(uic));
+  if (text != nullptr && state.heap != nullptr) state.heap->Pin(text);
+  r.ref = reinterpret_cast<ObjHeader*>(text);
+  return r;
 }
 Value ATCurrentApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;

@@ -99,6 +99,30 @@ VClass* FindClassOwnDex(VMState& state, VObject* self, const std::string& desc) 
 
 // java/lang/ClassLoader.<init>(ClassLoader)：建 LoaderState 并绑定 self
 }  // namespace
+
+// 稳定的 BootClassLoader 单例对象。绑定到启动 LoaderState：其 loadClass /
+// findClass 只解析启动类路径，不参与应用 ClassLoader 双亲链。GC 需要固定根。
+VObject* EnsureBootClassLoader(VMState& state) {
+  if (state.linker == nullptr) return nullptr;
+  classpath::LoaderRegistry& reg = state.linker->loaders();
+  classpath::LoaderState* boot_state = reg.boot();
+  if (boot_state == nullptr) return nullptr;
+  if (boot_state->loader_object != nullptr && boot_state->loader_object->klass != nullptr &&
+      boot_state->loader_object->klass->descriptor == "Ljava/lang/BootClassLoader;") {
+    return boot_state->loader_object;
+  }
+  VClass* boot_cls = state.linker->FindClass("Ljava/lang/BootClassLoader;");
+  if (boot_cls == nullptr) {
+    state.ClearException();
+    return nullptr;
+  }
+  VObject* boot = state.linker->AllocObject(boot_cls);
+  if (boot == nullptr) return nullptr;
+  reg.BindObject(boot, boot_state);
+  if (state.heap != nullptr) state.heap->Pin(boot);
+  return boot;
+}
+
 Value CLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   classpath::LoaderState* parent = nullptr;
@@ -150,10 +174,26 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
     *ok = false;
     return Value{};
   }
-  // 1. 双亲委派：parent.loadClass 虚拟调用（ART Java 模板）；boot 无对象走原生链
-  if (parent->loader_object != nullptr && parent->loader_object != self) {
+  // 1. 双亲委派：父加载器先查。boot 父链直接走启动类路径（等价 AOSP
+  // BootClassLoader 只查启动类路径，且避免 Class.forName(null) 回落歧义）；
+  // 非 boot 父链经父状态的定义加载器虚拟调用 loadClass（default_app 的
+  // loader_object 可能已被替换为应用自定义 ClassLoader，不能拿它当父对象）。
+  VObject* parent_obj = parent != nullptr ? parent->DefiningLoader() : nullptr;
+  if (parent == reg.boot() || parent_obj == nullptr || parent_obj == self ||
+      (parent_obj->klass != nullptr &&
+       parent_obj->klass->descriptor == "Ljava/lang/BootClassLoader;")) {
+    if (VClass* k = state.linker->FindBootClass(&state, desc)) {
+      Value r{};
+      r.ref = k;
+      return r;
+    }
+    if (state.HasPendingException()) {
+      *ok = false;
+      return Value{};
+    }
+  } else {
     std::u16string udot = DecodeModifiedUtf8(name);
-    VClass* k = CallJavaLoadClass(state, parent->loader_object, udot);
+    VClass* k = CallJavaLoadClass(state, parent_obj, udot);
     if (state.HasPendingException()) {
       // 仅吞 ClassNotFoundException（模板语义）；其余异常传递
       ObjHeader* ex = state.pending_exception;
@@ -169,14 +209,6 @@ static Value CLLoadClassDelegation(VMState& state, VObject* self, const Value* a
       r.ref = k;
       return r;
     }
-  } else if (VClass* k = state.linker->FindBootClass(&state, desc)) {
-    // boot 父加载器：ClassTable(内置类) + boot dex + 借用类（与 ART BootClassLoader 对齐）
-    Value r{};
-    r.ref = k;
-    return r;
-  } else if (state.HasPendingException()) {
-    *ok = false;
-    return Value{};
   }
 #if defined(__ANDROID__)
   if (desc == "Landroid/os/Process;" || desc == "Landroid/internal/os/BinderInternal;") {
@@ -220,6 +252,23 @@ Value CLLoadClassWithResolve(VMState& state, VObject* self, const Value* args, s
 // 走 Java 虚调用（ModuleAutoInitClassLoader 等动态 ClassLoader 依赖此钩子），
 // 否则走内置双亲委派模板的快速路径。
 Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  // BootClassLoader.loadClass 语义仅启动类路径（findClass -> Class.forName(null)），
+  // 直接走启动类表/启动 dex，避免进入 guest 字节码后又回到应用加载器链。
+  if (self != nullptr && self->klass != nullptr &&
+      self->klass->descriptor == "Ljava/lang/BootClassLoader;") {
+    std::string name = n >= 1 ? Mutf8Arg(args[0]) : "";
+    std::string desc = classpath::DotToDescriptor(name);
+    if (VClass* k = state.linker->FindBootClass(&state, desc)) {
+      Value r{};
+      r.ref = k;
+      return r;
+    }
+    if (!state.HasPendingException()) {
+      state.ThrowNew("Ljava/lang/ClassNotFoundException;", name);
+    }
+    *ok = false;
+    return Value{};
+  }
   if (self != nullptr && self->klass != nullptr) {
     VMethod probe;
     probe.name = "loadClass";
@@ -292,40 +341,236 @@ Value BdlInitCore(VMState& state, VObject* self, const Value* args, size_t n, bo
 // optDir 在前（DexClassLoader 4 参）/ libPath 在前（BaseDexClassLoader 4 参）不同序：
 // 统一按 BdlInitCore 的 (dexPath, -, libPath, parent) 槽位映射
 }  // namespace
+namespace {
+// java.io.File.path 字段读取（File 的路径保存于 private String path）。
+std::string ReadGuestFilePath(ObjHeader* file_obj) {
+  if (file_obj == nullptr || file_obj->klass == nullptr) return "";
+  VObject* obj = reinterpret_cast<VObject*>(file_obj);
+  VField* f = FindInstanceField(obj->klass, "path");
+  if (f == nullptr) return "";
+  ObjHeader* p = GetRefField(obj, f->offset);
+  if (p == nullptr || p->klass == nullptr ||
+      p->klass->descriptor != "Ljava/lang/String;") {
+    return "";
+  }
+  return reinterpret_cast<VString*>(p)->ToModifiedUtf8();
+}
+
+// nativeLibraryPathElements 元素 → 目录字符串。兼容：
+// - DexPathList$Element{File path}（VM 生成的热修复可移动元素）
+// - AOSP NativeLibraryElement{File path}
+// - File / String 元素
+std::string NativeLibElementDir(ObjHeader* elem) {
+  if (elem == nullptr || elem->klass == nullptr) return "";
+  if (elem->klass->descriptor == "Ljava/lang/String;") {
+    return reinterpret_cast<VString*>(elem)->ToModifiedUtf8();
+  }
+  if (elem->klass->descriptor == "Ljava/io/File;") {
+    return ReadGuestFilePath(elem);
+  }
+  VObject* obj = reinterpret_cast<VObject*>(elem);
+  VField* pf = FindInstanceField(obj->klass, "path");
+  if (pf != nullptr) {
+    ObjHeader* pv = GetRefField(obj, pf->offset);
+    if (pv != nullptr && pv->klass != nullptr) {
+      if (pv->klass->descriptor == "Ljava/io/File;") return ReadGuestFilePath(pv);
+      if (pv->klass->descriptor == "Ljava/lang/String;") {
+        return reinterpret_cast<VString*>(pv)->ToModifiedUtf8();
+      }
+    }
+  }
+  return "";
+}
+
+// List<File>（ArrayList 等）→ 目录列表；直接读 ArrayList.elementData/size，
+// 避免在此路径上发起 guest 虚调用（可能处于 ClassLoader 初始化/加载路径）。
+void AppendNativeDirList(VObject* list, std::vector<std::string>* out) {
+  if (list == nullptr || list->klass == nullptr || out == nullptr) return;
+  VField* edf = FindInstanceField(list->klass, "elementData");
+  VField* szf = FindInstanceField(list->klass, "size");
+  if (edf == nullptr || szf == nullptr) return;
+  ObjHeader* data = GetRefField(list, edf->offset);
+  if (data == nullptr || data->klass == nullptr) return;
+  VArray* arr = reinterpret_cast<VArray*>(data);
+  int32_t size = GetIField(list, szf->offset);
+  if (size < 0) size = 0;
+  if (size > arr->length) size = arr->length;
+  for (int32_t i = 0; i < size; ++i) {
+    ObjHeader* item = reinterpret_cast<ObjHeader*>(arr->load_raw(i));
+    if (item == nullptr || item->klass == nullptr) continue;
+    std::string dir;
+    if (item->klass->descriptor == "Ljava/io/File;") {
+      dir = ReadGuestFilePath(item);
+    } else if (item->klass->descriptor == "Ljava/lang/String;") {
+      dir = reinterpret_cast<VString*>(item)->ToModifiedUtf8();
+    }
+    if (!dir.empty()) out->push_back(dir);
+  }
+}
+
+// 按 AOSP DexPathList 字段顺序收集原生库搜索目录：
+// API 26+ findLibrary 先查 nativeLibraryPathElements；旧形态/注入方写
+// nativeLibraryDirectories 时再查该 List<File>。
+std::vector<std::string> CollectNativeLibraryDirs(VMState& state, VObject* class_loader) {
+  std::vector<std::string> dirs;
+  if (class_loader == nullptr || class_loader->klass == nullptr ||
+      state.linker == nullptr) {
+    return dirs;
+  }
+  VField* plf = FindInstanceField(class_loader->klass, "pathList");
+  if (plf == nullptr) return dirs;
+  ObjHeader* pl_ref = GetRefField(class_loader, plf->offset);
+  if (pl_ref == nullptr || pl_ref->klass == nullptr) return dirs;
+  VObject* pl = reinterpret_cast<VObject*>(pl_ref);
+  std::set<std::string> seen;
+  auto add_dir = [&](const std::string& d) {
+    if (d.empty()) return;
+    std::string norm = d;
+    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    if (seen.insert(norm).second) dirs.push_back(norm);
+  };
+  if (VField* ef = FindInstanceField(pl->klass, "nativeLibraryPathElements")) {
+    ObjHeader* arr_ref = GetRefField(pl, ef->offset);
+    if (arr_ref != nullptr && arr_ref->klass != nullptr) {
+      VArray* arr = reinterpret_cast<VArray*>(arr_ref);
+      for (int32_t i = 0; i < arr->length; ++i) {
+        ObjHeader* item = reinterpret_cast<ObjHeader*>(arr->load_raw(i));
+        add_dir(NativeLibElementDir(item));
+      }
+    }
+  }
+  if (VField* df = FindInstanceField(pl->klass, "nativeLibraryDirectories")) {
+    ObjHeader* list_ref = GetRefField(pl, df->offset);
+    if (list_ref != nullptr && list_ref->klass != nullptr) {
+      std::vector<std::string> list_dirs;
+      AppendNativeDirList(reinterpret_cast<VObject*>(list_ref), &list_dirs);
+      for (const std::string& d : list_dirs) add_dir(d);
+    }
+  }
+  return dirs;
+}
+
+std::string ProbeNativeLibraryDir(const std::string& dir, const std::string& libname) {
+  if (dir.empty() || libname.empty()) return "";
+  std::string host_dir = nestvm::runtime::VmPathToHost(dir);
+  if (host_dir.empty() || host_dir.rfind("/.nestvm-denied-host-path", 0) == 0) return "";
+  const std::string candidate = host_dir + "/" + libname;
+  if (::access(candidate.c_str(), R_OK) != 0) return "";
+  return nestvm::runtime::HostPathToGuest(candidate);
+}
+}  // namespace
+
+void SetDexPathListNativeLibraryPaths(VMState& state, VObject* path_list,
+                                      const std::string& lib_path) {
+  if (path_list == nullptr || path_list->klass == nullptr || state.linker == nullptr) return;
+  ClassLinker* linker = state.linker;
+  std::vector<std::string> dirs;
+  {
+    size_t start = 0;
+    while (start <= lib_path.size()) {
+      size_t colon = lib_path.find(':', start);
+      if (colon == std::string::npos) colon = lib_path.size();
+      std::string d = lib_path.substr(start, colon - start);
+      if (!d.empty()) dirs.push_back(d);
+      if (colon == lib_path.size()) break;
+      start = colon + 1;
+    }
+  }
+  VClass* file_cls = linker->FindClass("Ljava/io/File;");
+  VClass* elem_cls = linker->FindClass("Ldalvik/system/DexPathList$Element;");
+  VClass* obj_cls = linker->FindClass("Ljava/lang/Object;");
+  if (file_cls == nullptr || elem_cls == nullptr || obj_cls == nullptr) return;
+  VClass* obj_arr_cls = linker->FindArrayClass(obj_cls);
+  if (obj_arr_cls == nullptr) return;
+
+  // nativeLibraryDirectories: ArrayList<File>
+  VObject* dir_list = nullptr;
+  {
+    bool ok = true;
+    dir_list = NewLibObject(state, "Ljava/util/ArrayList;", {}, nullptr, 0, &ok);
+  }
+  // nativeLibraryPathElements: Object[]，每个元素形如 DexPathList$Element(File path)
+  VArray* elem_arr = linker->AllocArray(obj_arr_cls, static_cast<int32_t>(dirs.size()));
+  VField* path_f = FindInstanceField(elem_cls, "path");
+  VField* zip_f = FindInstanceField(elem_cls, "zip");
+  VField* dex_f = FindInstanceField(elem_cls, "dexFile");
+  VField* prim_f = FindInstanceField(elem_cls, "isPrimitive");
+  for (size_t i = 0; i < dirs.size(); ++i) {
+    VObject* dir_file = nullptr;
+    {
+      std::u16string u(dirs[i].begin(), dirs[i].end());
+      VString* ds = linker->AllocString(u);
+      if (ds != nullptr) {
+        Value arg{};
+        arg.ref = ds;
+        bool file_ok = true;
+        dir_file = NewLibObject(state, "Ljava/io/File;", {"Ljava/lang/String;"}, &arg, 1,
+                                &file_ok);
+      }
+    }
+    if (dir_list != nullptr && dir_file != nullptr) {
+      Value add_arg{};
+      add_arg.ref = dir_file;
+      Value add_ret{};
+      InvokeVirtualByName(state, dir_list, "add", {"Ljava/lang/Object;"}, "Z", &add_arg, 1,
+                          &add_ret);
+    }
+    if (elem_arr != nullptr && dir_file != nullptr) {
+      VObject* elem = linker->AllocObject(elem_cls);
+      if (elem != nullptr) {
+        if (path_f != nullptr) SetRefField(elem, path_f->offset, reinterpret_cast<ObjHeader*>(dir_file));
+        if (zip_f != nullptr) SetRefField(elem, zip_f->offset, nullptr);
+        if (dex_f != nullptr) SetRefField(elem, dex_f->offset, nullptr);
+        if (prim_f != nullptr) SetIField(elem, prim_f->offset, 0);
+        SetArrRef(elem_arr, static_cast<int32_t>(i), reinterpret_cast<ObjHeader*>(elem));
+      }
+    }
+  }
+  if (VField* df = FindInstanceField(path_list->klass, "nativeLibraryDirectories")) {
+    SetRefField(path_list, df->offset, reinterpret_cast<ObjHeader*>(dir_list));
+  }
+  if (VField* ef = FindInstanceField(path_list->klass, "nativeLibraryPathElements")) {
+    SetRefField(path_list, ef->offset, reinterpret_cast<ObjHeader*>(elem_arr));
+  }
+  if (state.heap != nullptr) {
+    if (dir_list != nullptr) state.heap->Pin(dir_list);
+    if (elem_arr != nullptr) state.heap->Pin(elem_arr);
+  }
+}
+
 // BaseDexClassLoader.findLibrary(String)：按 AOSP DexPathList.findLibrary 语义，
-// 在 loader 的 nativeLibraryDirectories（native_library_path，':' 分隔）中查
-// <libname>.so；命中返回 guest 可见绝对路径，未命中返回 null（由上层继续沿
-// parent ClassLoader 查找）。
+// 以当前 DexPathList 字段（nativeLibraryPathElements / nativeLibraryDirectories）
+// 为准解析 <libname>.so；反射注入的搜索目录即时生效。未命中返回 null。
+std::string FindNativeLibraryViaClassLoader(VMState& state, VObject* class_loader,
+                                            const std::string& libname) {
+  if (libname.empty() || class_loader == nullptr || state.linker == nullptr) return "";
+  for (const std::string& dir : CollectNativeLibraryDirs(state, class_loader)) {
+    std::string found = ProbeNativeLibraryDir(dir, libname);
+    if (!found.empty()) return found;
+  }
+  // 兼容构造期缓存的 LoaderState 搜索路径（覆盖尚未同步字段的旧加载器）。
+  classpath::LoaderState* st = state.linker->loaders().Lookup(class_loader);
+  if (st != nullptr && !st->native_library_path.empty()) {
+    const std::string& lib_path = st->native_library_path;
+    size_t start = 0;
+    while (start <= lib_path.size()) {
+      size_t colon = lib_path.find(':', start);
+      if (colon == std::string::npos) colon = lib_path.size();
+      std::string found = ProbeNativeLibraryDir(lib_path.substr(start, colon - start), libname);
+      if (!found.empty()) return found;
+      if (colon == lib_path.size()) break;
+      start = colon + 1;
+    }
+  }
+  // 设备安装布局：Context nativeLibraryDir 也属于可查目录（AOSP 安装时加入
+  // DexPathList；此处做等价兜底）。
+  return ProbeNativeLibraryDir(nestvm::runtime::GetContextNativeLibDir(), libname);
+}
+
 Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   *ok = true;
   std::string libname = (n >= 1 && !IsNullArg(args[0])) ? Mutf8Arg(args[0]) : "";
-  if (libname.empty() || self == nullptr || state.linker == nullptr) return Value{};
-  classpath::LoaderState* st = state.linker->loaders().Lookup(self);
-  if (st == nullptr) return Value{};
-  auto probe_dir = [&](const std::string& dir) -> std::string {
-    if (dir.empty()) return "";
-    std::string host_dir = nestvm::runtime::VmPathToHost(dir);
-    if (host_dir.empty() || host_dir.rfind("/.nestvm-denied-host-path", 0) == 0) return "";
-    const std::string candidate = host_dir + "/" + libname + ".so";
-    if (::access(candidate.c_str(), R_OK) != 0) return "";
-    return nestvm::runtime::HostPathToGuest(candidate);
-  };
-  std::string found;
-  const std::string& lib_path = st->native_library_path;
-  size_t start = 0;
-  while (start <= lib_path.size()) {
-    size_t colon = lib_path.find(':', start);
-    if (colon == std::string::npos) colon = lib_path.size();
-    found = probe_dir(lib_path.substr(start, colon - start));
-    if (!found.empty()) break;
-    if (colon == lib_path.size()) break;
-    start = colon + 1;
-  }
-  if (found.empty()) {
-    // 设备安装布局：Context 的 nativeLibraryDir 也属于该类加载器可查目录
-    // （AOSP Runtime 安装时会把它加入 DexPathList；此处做等价兜底）。
-    found = probe_dir(nestvm::runtime::GetContextNativeLibDir());
-  }
+  std::string found = FindNativeLibraryViaClassLoader(state, self, libname);
   if (found.empty()) return Value{};
   const std::u16string found_u16(found.begin(), found.end());
   VString* s = state.linker->AllocString(found_u16);
@@ -434,19 +679,8 @@ void PopulateDexPathList(VMState& state, VObject* loader, classpath::LoaderState
   if (VField* de = FindInstanceField(pl_cls, "dexElements")) {
     SetRefField(pl, de->offset, reinterpret_cast<ObjHeader*>(arr));
   }
-  if (VField* nlpe = FindInstanceField(pl_cls, "nativeLibraryPathElements")) {
-    VClass* obj_cls = linker->FindClass("Ljava/lang/Object;");
-    if (obj_cls != nullptr) {
-      VClass* obj_arr_cls = linker->FindArrayClass(obj_cls);
-      if (obj_arr_cls != nullptr) {
-        VArray* empty = linker->AllocArray(obj_arr_cls, 0);
-        if (empty != nullptr) {
-          SetRefField(pl, nlpe->offset, reinterpret_cast<ObjHeader*>(empty));
-        }
-      }
-    }
-  }
   SetRefField(loader, pl_field->offset, reinterpret_cast<ObjHeader*>(pl));
+  SetDexPathListNativeLibraryPaths(state, pl, st->native_library_path);
   __android_log_print(ANDROID_LOG_INFO, "NestVmSyncDpl", "populate loader=%p cls=%s dexs=%zu", (void*)loader,
                       loader->klass ? loader->klass->descriptor.c_str() : "?", n);
 }
@@ -864,17 +1098,15 @@ Value CLGetParent(VMState& state, VObject* self, const Value* args, size_t n, bo
       self != nullptr ? state.linker->loaders().Lookup(self) : nullptr;
   classpath::LoaderState* p = st != nullptr ? st->parent : nullptr;
   if (p != nullptr && p->loader_object == nullptr && state.linker != nullptr) {
-    VClass* boot_cls = state.linker->FindClass("Ljava/lang/BootClassLoader;");
-    if (boot_cls != nullptr) {
-      VObject* boot = state.linker->AllocObject(boot_cls);
-      if (boot != nullptr) {
-        state.linker->loaders().BindObject(boot, p);
-        if (state.heap != nullptr) state.heap->Pin(boot);
-      }
-    }
+    (void)EnsureBootClassLoader(state);
   }
+  // 父对象取父状态的“定义加载器”而不是可被 ContextImpl 替换的 loader_object：
+  // 应用自定义 ClassLoader（AppComponentFactory.instantiateClassLoader 返回）
+  // 的父是基础 PathClassLoader；default_app.loader_object 被同步成自定义加载器
+  // 时若直接返回它会造成 getParent() 自指，ServiceLoader 等按父链遍历会死循环。
+  VObject* parent_obj = p != nullptr ? p->DefiningLoader() : nullptr;
   Value r{};
-  r.ref = p != nullptr ? p->loader_object : nullptr;
+  r.ref = parent_obj;
   *ok = true;
   return r;
 }
@@ -888,7 +1120,9 @@ Value CLGetSystemClassLoader(VMState& state, VObject* self, const Value* args, s
   (void)n;
   classpath::LoaderState* st = state.linker->loaders().default_app();
   Value r{};
-  r.ref = st != nullptr ? st->loader_object : nullptr;
+  // 系统 ClassLoader 是应用基础 PathClassLoader（定义 dex 的加载器），不是
+  // 应用通过 AppComponentFactory 安装的自定义子加载器。
+  r.ref = st != nullptr ? st->DefiningLoader() : nullptr;
   *ok = true;
   return r;
 }
@@ -1305,6 +1539,30 @@ Value SLParseConfig(VMState& state, VObject* self, const Value* args, size_t n, 
 #else
   (void)spec;
 #endif
+  if (!have && spec.rfind("jar:file:", 0) != 0) {
+    // 非 session zip 方案（如应用自定义 URLStreamHandler 注册的 apk: 资源 URL）：
+    // 遵循 AOSP/JDK 语义，通过 URL 自带 handler 的 openStream() 读取配置内容。
+    VObject* url = static_cast<VObject*>(args[0].ref);
+    Value stream{};
+    if (!InvokeVirtualNamed(state, url, "openStream", {}, "Ljava/io/InputStream;", nullptr, 0,
+                            &stream)) {
+      *ok = false;
+      return Value{};
+    }
+    if (stream.ref != nullptr) {
+      Value data{};
+      if (!InvokeVirtualNamed(state, static_cast<VObject*>(stream.ref), "readAllBytes", {}, "[B",
+                              nullptr, 0, &data)) {
+        *ok = false;
+        return Value{};
+      }
+      if (data.ref != nullptr) {
+        auto* arr = reinterpret_cast<VArray*>(data.ref);
+        if (arr->length > 0) bytes.assign(arr->data(), arr->data() + arr->length);
+        have = true;
+      }
+    }
+  }
   if (!have) {
     // JDK fail() 形态：Error accessing configuration file
     state.ThrowNew("Ljava/util/ServiceConfigurationError;",

@@ -134,6 +134,23 @@ public class AudioManager {
         mScoRequested = on;
     }
 
+    /** AOSP API 17+：读取音频系统属性（未知属性返回 null）。 */
+    public String getProperty(String key) {
+        if (key == null) return null;
+        String value = snapshotString("audio.prop." + key);
+        if (value != null) return value;
+        switch (key) {
+            case "audio.max_music_volume":
+            case "audio.max_ring_volume":
+            case "audio.max_alarm_volume":
+                return String.valueOf(getStreamMaxVolume(STREAM_MUSIC));
+            case "audio.safemedia.force":
+                return "false";
+            default:
+                return null;
+        }
+    }
+
     public boolean isStreamMute(int streamType) {
         Boolean b = mMuteStates.get(streamType);
         return b != null && b;

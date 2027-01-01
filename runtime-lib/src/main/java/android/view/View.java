@@ -477,7 +477,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public Object getTag(int key) {
-        return mKeyedTags == null ? null : mKeyedTags.get(key);
+        Object r = mKeyedTags == null ? null : mKeyedTags.get(key);
+        return r;
     }
 
     public void setTag(int key, Object tag) {
@@ -2428,7 +2429,21 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public <T extends View> T findViewWithTag(Object tag) {
-        return this == null || mTag != tag ? null : (T) this;
+        if (tag == null) return null;
+        if (mTag == tag || (mTag != null && mTag.equals(tag))) {
+            return (T) this;
+        }
+        if (this instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) this;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child != null) {
+                    T found = child.findViewWithTag(tag);
+                    if (found != null) return found;
+                }
+            }
+        }
+        return null;
     }
 
     public void setContentDescription(CharSequence description) {

@@ -90,7 +90,8 @@ public final class SceneDrawableDecoder {
                 direct = null;
             }
             if (direct != null) {
-                BitmapDrawable drawable = new BitmapDrawable(direct);
+                BitmapDrawable drawable = new BitmapDrawable(
+                        android.content.res.Resources.getSystem(), direct);
                 drawable.setGravity(android.view.Gravity.FILL);
                 drawable.setFilterBitmap(true);
                 return drawable;
@@ -128,6 +129,17 @@ public final class SceneDrawableDecoder {
             if (strokeWidth > 0) drawable.setStroke(strokeWidth, strokeColor);
             return drawable;
         }
+        if (kind == 7) {
+            if (in.remaining() < 4) return null;
+            int gravity = in.getInt();
+            Drawable inner = decode(in);
+            if (inner instanceof BitmapDrawable) {
+                BitmapDrawable bitmapDrawable = (BitmapDrawable) inner;
+                bitmapDrawable.setGravity(gravity);
+                bitmapDrawable.setFilterBitmap(true);
+            }
+            return inner;
+        }
         if (kind == 5) {
             if (in.remaining() < 8) return null;
             int width = in.getInt();
@@ -143,7 +155,8 @@ public final class SceneDrawableDecoder {
             Bitmap bitmap = Bitmap.createBitmap(width, height,
                     Bitmap.Config.ARGB_8888);
             bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
-            BitmapDrawable drawable = new BitmapDrawable(bitmap);
+            BitmapDrawable drawable = new BitmapDrawable(
+                    android.content.res.Resources.getSystem(), bitmap);
             drawable.setGravity(android.view.Gravity.FILL);
             drawable.setFilterBitmap(true);
             return drawable;

@@ -146,6 +146,9 @@ public final class VmContext {
      */
     public static native String getSystemProperty(String key, String def);
 
+    /** 宿主当前系统时区在指定时刻的 UTC 偏移（毫秒），用于对齐设备本地时间语义。 */
+    public static native int timeZoneOffset(long millis);
+
     /** 宿主音频/蓝牙等快照字段（HostServiceSnapshot 投影，键名如 audio.* / bluetooth.*）；缺省 null。 */
     public static native String hostSnapshotString(String key);
     /** 宿主快照整数字段；缺省返回 fallback。 */

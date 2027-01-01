@@ -57,6 +57,7 @@ struct GuestServiceBinding {
 struct DeferredServiceOp {
   bool bind = false;
   std::string descriptor;
+  std::string process_name;
   VObject* context = nullptr;
   VObject* intent = nullptr;
   VObject* connection = nullptr;
@@ -66,6 +67,7 @@ struct DeferredServiceOp {
 
 struct GuestServiceRecord {
   VObject* instance = nullptr;
+  std::string process_name;
   int32_t next_start_id = 1;
   int32_t last_start_id = 0;
   int32_t start_count = 0;

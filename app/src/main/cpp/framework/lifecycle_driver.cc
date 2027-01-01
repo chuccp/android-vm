@@ -154,6 +154,8 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
   cfg.application_class =
       ExpandName(manifest.package_name, manifest.application_class);
   if (cfg.application_class.empty()) cfg.application_class = "android.app.Application";
+  cfg.app_component_factory =
+      ExpandName(manifest.package_name, manifest.application_app_component_factory);
   for (const auto& p : manifest.providers) {
     ProviderSpec spec;
     spec.class_name = ExpandName(manifest.package_name, p.name);
@@ -376,6 +378,107 @@ bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) 
   return true;
 }
 
+bool LifecycleDriver::InstantiateAppComponentFactory(VObject* app_info) {
+  std::string factory_name = app_component_factory_name_;
+  if (factory_name.empty()) factory_name = "android.app.AppComponentFactory";
+  VObject* factory = nullptr;
+  if (!Instantiate(factory_name, &factory)) {
+    // AOSP LoadedApk.createAppFactory：自定义工厂实例化失败回落 DEFAULT，
+    // 不阻断进程启动。
+    state_.ClearException();
+    if (factory_name == "android.app.AppComponentFactory") return false;
+    factory_name = "android.app.AppComponentFactory";
+    if (!Instantiate(factory_name, &factory)) {
+      state_.ClearException();
+      return false;
+    }
+  }
+  app_component_factory_ = factory;
+  if (base_context_ != nullptr) {
+    if (VField* pkg_f = FindInstanceField(base_context_->klass, "mPackageInfo")) {
+      ObjHeader* pref = GetRefField(base_context_, pkg_f->offset);
+      if (pref != nullptr && pref->klass != nullptr) {
+        VObject* lapk = reinterpret_cast<VObject*>(pref);
+        if (VField* f = FindInstanceField(lapk->klass, "mAppComponentFactory")) {
+          SetRefField(lapk, f->offset, reinterpret_cast<ObjHeader*>(factory));
+        }
+      }
+    }
+  }
+  // AOSP LoadedApk.createClassLoaderLocked：
+  //   mClassLoader = mAppComponentFactory.instantiateClassLoader(mDefaultClassLoader, appInfo)
+  // 应用自定义 ClassLoader（动态模块/插件框架）在 Application/Provider 之前生效。
+  Value args[2] = {};
+  args[0].ref = reinterpret_cast<ObjHeader*>(app_loader_);
+  args[1].ref = reinterpret_cast<ObjHeader*>(app_info);
+  Value installed{};
+  if (CallVirtualOn(factory, "instantiateClassLoader",
+                    {"Ljava/lang/ClassLoader;", "Landroid/content/pm/ApplicationInfo;"},
+                    "Ljava/lang/ClassLoader;", args, 2, &installed)) {
+    if (installed.ref != nullptr && installed.ref != reinterpret_cast<ObjHeader*>(app_loader_)) {
+      if (classpath::LoaderRegistry& reg = state_.linker->loaders();
+          reg.Lookup(reinterpret_cast<VObject*>(installed.ref)) != nullptr) {
+        if (base_context_ != nullptr) {
+          if (VField* pkg_f = FindInstanceField(base_context_->klass, "mPackageInfo")) {
+            if (ObjHeader* pref = GetRefField(base_context_, pkg_f->offset);
+                pref != nullptr && pref->klass != nullptr) {
+              VObject* lapk = reinterpret_cast<VObject*>(pref);
+              if (VField* f = FindInstanceField(lapk->klass, "mClassLoader")) {
+                SetRefField(lapk, f->offset, installed.ref);
+              }
+            }
+          }
+        }
+        app_loader_ = reinterpret_cast<VObject*>(installed.ref);
+        if (classpath::LoaderState* def = state_.linker->loaders().default_app()) {
+          def->loader_object = app_loader_;
+        }
+      }
+    }
+  } else {
+    state_.ClearException();
+  }
+  return true;
+}
+
+bool LifecycleDriver::InstantiateComponent(const char* kind,
+                                           const std::string& class_name,
+                                           VObject** out) {
+  if (app_component_factory_ == nullptr) return Instantiate(class_name, out);
+  Value cl_arg{};
+  cl_arg.ref = reinterpret_cast<ObjHeader*>(app_loader_);
+  Value name_arg{};
+  name_arg.ref = reinterpret_cast<ObjHeader*>(AllocUtf8String(state_, class_name));
+  if (name_arg.ref == nullptr) return Fail("class name alloc failed");
+  std::string method = "instantiateProvider";
+  std::vector<std::string> params = {"Ljava/lang/ClassLoader;", "Ljava/lang/String;"};
+  const char* ret = "Landroid/content/ContentProvider;";
+  if (std::string(kind) == "application") {
+    method = "instantiateApplication";
+    ret = "Landroid/app/Application;";
+  } else if (std::string(kind) == "activity") {
+    method = "instantiateActivity";
+    params.push_back("Landroid/content/Intent;");
+    ret = "Landroid/app/Activity;";
+  }
+  Value args[3] = {};
+  args[0] = cl_arg;
+  args[1] = name_arg;
+  if (method == "instantiateActivity") {
+    args[2].ref = nullptr;
+  }
+  Value result{};
+  if (!CallVirtualOn(app_component_factory_, method.c_str(), params, ret, args, args[2].ref == nullptr && method == "instantiateActivity" ? 3 : 2, &result)) {
+    // 兜底：工厂方法缺失/默认桩返回 null 时退回 VM 直实例化（AOSP 默认
+    // 工厂与直实例化等价；自定义工厂覆写时以上方返回值为准）。
+    state_.ClearException();
+    return Instantiate(class_name, out);
+  }
+  if (result.ref == nullptr) return Instantiate(class_name, out);
+  *out = reinterpret_cast<VObject*>(result.ref);
+  return true;
+}
+
 // 同步 android.app.ActivityManager.getRunningTasks 的顶层任务投影：
 // AOSP 中 getRunningTasks 返回调用方自己的任务并带真实 topActivity/baseActivity
 // 组件（ActivityTaskManagerService 维护 top-resumed）。VM 没有系统服务进程，
@@ -490,7 +593,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
   mark("old.pause");
 
   VObject* next_activity = nullptr;
-  if (!Instantiate(class_name, &next_activity)) return false;
+  if (!InstantiateComponent("activity", class_name, &next_activity)) return false;
   nestvm::runtime::SetForegroundActivity(next_activity, auto_launched);
   SyncTopActivityForActivityManager(state_, base_context_, next_activity);
   mark("instantiate");
@@ -642,6 +745,7 @@ void InstallResourceSeam() {
       &apk::ListAssetDir,
       &apk::OpenAssetFd,
       &apk::OpenResourceFd,
+      &apk::ReadApkEntryFile,
   });
 }
 
@@ -708,6 +812,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   phases_.clear();
   error_.clear();
   ok_ = true;
+  app_component_factory_name_ = config.app_component_factory;
   launch_modes_ = config.activity_launch_modes;
   nestvm::runtime::ClearPendingActivityLaunch();  // 起点清（跨轮残留）
   nestvm::runtime::GuestSafepointPoll();  // 主线程 active 期间的 GC 安全点
@@ -964,9 +1069,21 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     return false;
   }
 
+  // ---- S4.5：AppComponentFactory（AOSP LoadedApk.createClassLoader）----
+  if (!phase("appComponentFactory", [&](std::string* reason) {
+        VObject* app_info = nestvm::runtime::GetContextApplicationInfo();
+        if (!InstantiateAppComponentFactory(app_info)) {
+          state_.ClearException();
+          reason->clear();
+        }
+        return true;
+      })) {
+    return false;
+  }
+
   // ---- S5：Application ----
   if (!phase("application.create", [&](std::string* reason) {
-        if (!Instantiate(config.application_class, &application_)) {
+        if (!InstantiateComponent("application", config.application_class, &application_)) {
           *reason = error_;
           return false;
         }
@@ -1072,7 +1189,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     const std::string tag = "provider[" + std::to_string(i) + "]";
     VObject* pobj = nullptr;
     if (!phase(tag + ".create", [&](std::string* reason) {
-          if (!Instantiate(providers[i].class_name, &pobj)) {
+          if (!InstantiateComponent("provider", providers[i].class_name, &pobj)) {
             *reason = error_;
             return false;
           }

@@ -1216,6 +1216,14 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
   }
 
   VMethod* target = resolved;
+#if defined(__ANDROID__)
+  if (resolved != nullptr && resolved->declaring != nullptr &&
+      resolved->declaring->descriptor ==
+          "Lcom/bilibili/lib/tribe/core/internal/loader/DefaultClassLoaderService;") {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmLoaderDbg", "call %s",
+                        resolved->name.c_str());
+  }
+#endif
   switch (kind) {
     case InvokeKind::kStatic:
     case InvokeKind::kDirect:
@@ -2665,6 +2673,14 @@ bool InvokeMethodWithContext(VMState& state, ExecutionContext* context,
     char v[PROP_VALUE_MAX] = {0};
     return __system_property_get("debug.nestvm.rpctrace", v) > 0 && v[0] == '1';
   }();
+  static const bool dumpall = [] {
+    char v[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.dumpall", v) > 0 && v[0] == '1';
+  }();
+  if (__builtin_expect(dumpall, 0)) {
+    void MaybePeriodicAllThreadDumpDiag();
+    MaybePeriodicAllThreadDumpDiag();
+  }
   static const bool mtrace = [] {
     char v[PROP_VALUE_MAX] = {0};
     return __system_property_get("debug.nestvm.mtrace", v) > 0 && v[0] == '1';
@@ -3418,6 +3434,15 @@ bool ExecuteInvokeOpcode(VMState& state, ExecutionContext* context, Frame& frame
 inline __attribute__((noinline)) VField* ResolveFieldSlow(VMState& state,
                                                           const VMethod* method,
                                                           uint32_t idx) {
+  if (method == nullptr || method->DexFile() == nullptr) {
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmFieldDbg",
+                        "dex-null method=%s decl=%s decl_ptr=%p dex=%p defidx=%d",
+                        method ? method->name.c_str() : "(null)",
+                        method && method->declaring ? method->declaring->descriptor.c_str() : "(null)",
+                        method && method->declaring ? (void*)method->declaring : nullptr,
+                        method && method->declaring ? (void*)method->declaring->dex_file : nullptr,
+                        method && method->declaring ? method->declaring->class_def_idx : -1);
+  }
   VField* f = (state.linker != nullptr && method != nullptr && method->DexFile() != nullptr)
                   ? state.linker->ResolveField(method->DexFile(), idx)
                   : nullptr;

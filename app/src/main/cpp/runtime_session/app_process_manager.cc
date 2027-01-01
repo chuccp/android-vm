@@ -113,12 +113,27 @@ std::shared_ptr<AppProcess> AppProcessManager::Active() const {
 
 bool AppProcessManager::SetActive(int32_t id) {
   void* state = nullptr;
+  std::shared_ptr<AppProcess> previous;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto found = processes_.find(id);
     if (found == processes_.end()) return false;
+    if (active_id_ != 0 && active_id_ != id) {
+      auto prev_it = processes_.find(active_id_);
+      if (prev_it != processes_.end()) previous = prev_it->second;
+    }
     active_id_ = id;
     state = found->second->vm_state;
+  }
+  // AOSP 语义：starting window 只属于正在冷启动的 Activity；切换到新前台
+  // 进程后，旧进程的预览窗已消费完，不能留给下一次启动复用。
+  if (previous != nullptr) {
+    std::lock_guard<std::mutex> lock(previous->starting_window_mu);
+    previous->starting_window_valid = false;
+    previous->starting_window_bitmap.clear();
+    previous->starting_window_icon_bitmap.clear();
+    previous->starting_window_icon_background.clear();
+    previous->starting_window_icon_foreground.clear();
   }
   nestvm::runtime::scope::SetActiveVMState(static_cast<nestvm::runtime::VMState*>(state));
   nestvm::runtime::SetForegroundGuestState(

@@ -250,6 +250,8 @@ public:
                                uint64_t length) const;
   GuestSyscallResult ValidateFd(uint64_t guest_fd) const;
   GuestSyscallResult DuplicateHostFd(uint64_t guest_fd) const;
+  int HostFd(uint64_t guest_fd) const;
+  uint64_t GuestFdForHostFd(int host_fd) const;
   GuestSyscallResult Sendfile(uint64_t out_fd, uint64_t in_fd,
                               uint64_t offset_address, uint64_t count);
   GuestSyscallResult CopyFileRange(uint64_t in_fd, uint64_t in_offset_address,
@@ -331,6 +333,9 @@ private:
   GuestSyscallResult EpollCreate(int flags);
   GuestSyscallResult EpollCtl(uint64_t epoll_fd, int operation,
                               uint64_t target_fd, uint64_t event);
+  // 非阻塞 fd 读到/写到 EAGAIN 时调用：清除该 fd 在 ET epoll 中的“已上报”
+  // 边沿标记，下一次可读/可写才会再次上报（否则后续数据到达会被误吞）。
+  void NotifyFdWouldBlock(uint64_t guest_fd, uint32_t clear_events);
   GuestSyscallResult EpollWait(uint64_t epoll_fd, uint64_t events,
                                int max_events, int timeout);
   GuestSyscallResult EpollPwait2(uint64_t epoll_fd, uint64_t events,
@@ -390,7 +395,6 @@ private:
   bool TimerReadable(const std::shared_ptr<TimerState> &timer,
                      std::chrono::steady_clock::time_point now);
 
-  int HostFd(uint64_t guest_fd) const;
   uint64_t AddGuestFd(int host_fd, bool owned,
                       std::string guest_path = {}, int flags = 0);
   uint32_t GuestUid() const;
@@ -464,7 +468,7 @@ private:
   struct EpollInterest {
     uint32_t events = 0;
     uint64_t data = 0;
-    bool edge_ready = false;
+    uint32_t edge_reported = 0;
   };
 
   GuestAddressSpace &address_space_;

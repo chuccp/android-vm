@@ -76,7 +76,7 @@ Value CtxCreateConfigurationContext(VMState& state, VObject* self, const Value* 
   }
   VObject* obj = state.linker->AllocObject(cls);
   if (obj == nullptr) return r;
-  std::memset(obj->field_data(), 0, 24);
+  std::memset(obj->field_data(), 0, 48);
   {
     // 继承 Context 字段：mPackageName@0 / mApplicationContext@8 从源 Context
     // 沿 mBase 链解析后写入，保证新 Context 的包名/应用上下文语义完整。
@@ -103,6 +103,42 @@ Value CtxCreateConfigurationContext(VMState& state, VObject* self, const Value* 
     if (app_ctx.ref != nullptr) {
       std::memcpy(obj->field_data() + 8, &app_ctx.ref, sizeof(app_ctx.ref));
     }
+    // 沿 mBase 链解析源 Context 的 mPackageInfo / mLoadedApk / mOuterContext，
+    // 复制引用到配置上下文（AOSP 各 ContextImpl 共享同一 LoadedApk）。
+    ObjHeader* pkg_info = nullptr;
+    ObjHeader* loaded_apk = nullptr;
+    ObjHeader* outer_ctx = nullptr;
+    VObject* cur = self;
+    int guard = 0;
+    while (cur != nullptr && cur->klass != nullptr && guard++ < 32) {
+      if (pkg_info == nullptr) {
+        if (VField* f = FindInstanceField(cur->klass, "mPackageInfo")) {
+          pkg_info = GetRefField(cur, f->offset);
+        }
+      }
+      if (loaded_apk == nullptr) {
+        if (VField* f = FindInstanceField(cur->klass, "mLoadedApk")) {
+          loaded_apk = GetRefField(cur, f->offset);
+        }
+      }
+      if (outer_ctx == nullptr) {
+        if (VField* f = FindInstanceField(cur->klass, "mOuterContext")) {
+          outer_ctx = GetRefField(cur, f->offset);
+        }
+      }
+      if (outer_ctx == nullptr && pkg_info == nullptr && loaded_apk == nullptr) {
+        // continue walking
+      }
+      VField* bf = FindInstanceField(cur->klass, "mBase");
+      cur = bf != nullptr ? reinterpret_cast<VObject*>(GetRefField(cur, bf->offset)) : nullptr;
+    }
+    if (pkg_info != nullptr) std::memcpy(obj->field_data() + 24, &pkg_info, sizeof(pkg_info));
+    if (loaded_apk != nullptr) {
+      std::memcpy(obj->field_data() + 32, &loaded_apk, sizeof(loaded_apk));
+    } else if (pkg_info != nullptr) {
+      std::memcpy(obj->field_data() + 32, &pkg_info, sizeof(pkg_info));
+    }
+    if (outer_ctx != nullptr) std::memcpy(obj->field_data() + 40, &outer_ctx, sizeof(outer_ctx));
   }
   VObject* res = nullptr;
   VObject* ctx_res = nullptr;
@@ -451,6 +487,7 @@ struct ServiceComponent {
   VObject* name = nullptr;
   std::string class_name;
   std::string descriptor;
+  std::string process_name;
 };
 
 bool ResolveServiceComponent(VMState& state, VObject* intent, ServiceComponent* component) {
@@ -522,6 +559,68 @@ bool ResolveServiceComponent(VMState& state, VObject* intent, ServiceComponent* 
   return true;
 }
 
+// AOSP ActivityManagerService.getServiceInfo 的进程归属语义：经 PackageManager
+// 取 ServiceInfo.processName；空 = 应用主进程，':' 相对进程补包名前缀，普通名原样。
+std::string QueryServiceProcessName(VMState& state, VObject* context,
+                                    VObject* component_name) {
+  if (context == nullptr || component_name == nullptr) return {};
+  bool pm_ok = true;
+  Value pm = CtxGetPackageManager(state, context, nullptr, 0, &pm_ok);
+  if (!pm_ok || pm.ref == nullptr) {
+    if (state.HasPendingException()) state.ClearException();
+    return {};
+  }
+  Value args[2];
+  args[0].ref = reinterpret_cast<ObjHeader*>(component_name);
+  args[1].i = 0;
+  Value info{};
+  if (!CallVirtual(state, static_cast<VObject*>(pm.ref), "getServiceInfo",
+                   {"Landroid/content/ComponentName;", "I"},
+                   "Landroid/content/pm/ServiceInfo;", args, 2, &info) ||
+      info.ref == nullptr) {
+    if (state.HasPendingException()) state.ClearException();
+    return {};
+  }
+  auto read_str = [&](const char* field_name) -> std::string {
+    VObject* obj = reinterpret_cast<VObject*>(info.ref);
+    VField* f = FindInstanceField(obj->klass, field_name);
+    if (f == nullptr) return {};
+    ObjHeader* ref = GetRefField(obj, f->offset);
+    return ref != nullptr ? static_cast<VString*>(ref)->ToModifiedUtf8() : std::string();
+  };
+  std::string pkg = read_str("packageName");
+  std::string proc = read_str("processName");
+  if (proc.empty()) proc = pkg;
+  if (!proc.empty() && proc.front() == ':' && !pkg.empty()) proc = pkg + proc;
+  return proc;
+}
+
+// Service 进程作用域：AOSP 中 service 运行在其 manifest android:process
+// 声明的进程里；单进程 VM 通过 process_name/override 在生命周期派发期间
+// 投影该进程名（AOSP currentProcessName 同口径）。
+class ServiceProcessScope {
+ public:
+  ServiceProcessScope(VMState& s, const std::string& process_name)
+      : state(s), active(!process_name.empty()) {
+    if (!active) return;
+    saved_name = state.guest.services.current_process_name;
+    saved_override = GetContextProcessNameOverride();
+    state.guest.services.current_process_name = process_name;
+    SetContextProcessNameOverride(process_name);
+  }
+  ~ServiceProcessScope() {
+    if (!active) return;
+    state.guest.services.current_process_name = saved_name;
+    SetContextProcessNameOverride(saved_override);
+  }
+
+ private:
+  VMState& state;
+  bool active = false;
+  std::string saved_name;
+  std::string saved_override;
+};
+
 bool ResolveServiceClass(VMState& state, const std::string& descriptor, VClass** out) {
   VClass* klass = state.linker->FindClass(descriptor);
   if (klass == nullptr) return false;
@@ -546,10 +645,8 @@ bool InvokeServiceLifecycle(VMState& state, runtime::GuestServiceRecord& record,
                             const char* name, std::vector<std::string> params, const char* ret,
                             const Value* args, size_t arg_count, Value* result) {
   record.dispatch_depth = true;
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "lifecycle enter %s", name);
   bool invoked = CallVirtual(state, record.instance, name, std::move(params), ret, args,
                              arg_count, result);
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "lifecycle exit %s invoked=%d pending=%d", name, invoked ? 1 : 0, state.HasPendingException() ? 1 : 0);
   record.dispatch_depth = false;
   return invoked;
 }
@@ -570,13 +667,12 @@ bool EnsureServiceInstance(VMState& state, VObject* context, VClass* klass,
   Value constructor_args[1];
   constructor_args[0].ref = service;
   Value ignored{};
-  if (!InvokeMethod(state, constructor, constructor_args, 1, &ignored)) { __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "ctor FAILED"); return false; }
+  if (!InvokeMethod(state, constructor, constructor_args, 1, &ignored)) return false;
   AttachServiceContext(service, klass, context);
   record.instance = service;
   Value lifecycle_result{};
   bool oc = InvokeServiceLifecycle(state, record, "onCreate", {}, "V", nullptr, 0,
                                 &lifecycle_result);
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "onCreate result=%d", oc ? 1 : 0);
   return oc;
 }
 
@@ -620,8 +716,11 @@ void DestroyServiceIfIdle(VMState& state, const std::string& descriptor) {
     return;
   }
   record.dispatch_depth = true;
-  Value ignored{};
-  CallVirtual(state, record.instance, "onDestroy", {}, "V", nullptr, 0, &ignored);
+  {
+    ServiceProcessScope process_scope(state, record.process_name);
+    Value ignored{};
+    CallVirtual(state, record.instance, "onDestroy", {}, "V", nullptr, 0, &ignored);
+  }
   record.dispatch_depth = false;
   DropServiceRecord(state, descriptor);
 }
@@ -654,11 +753,12 @@ bool EnqueueDeferredServiceOp(VMState& state, runtime::DeferredServiceOp op) {
 }
 
 void DispatchStartServiceOp(VMState& state, const runtime::DeferredServiceOp& op) {
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchStart %s", op.descriptor.c_str());
   auto it = state.guest.services.service_records.find(op.descriptor);
-  if (it == state.guest.services.service_records.end()) { __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchStart no record"); return; }
+  if (it == state.guest.services.service_records.end()) return;
   runtime::GuestServiceRecord& record = it->second;
-  if (!record.started) { __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchStart not started"); return; }
+  if (!record.started) return;
+  if (!op.process_name.empty()) record.process_name = op.process_name;
+  ServiceProcessScope process_scope(state, record.process_name);
   VClass* klass = nullptr;
   if (!ResolveServiceClass(state, op.descriptor, &klass)) {
     record.started = false;
@@ -687,10 +787,11 @@ void DispatchStartServiceOp(VMState& state, const runtime::DeferredServiceOp& op
 }
 
 void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op) {
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "dispatchBind %s", op.descriptor.c_str());
   auto it = state.guest.services.service_records.find(op.descriptor);
   if (it == state.guest.services.service_records.end()) return;
   runtime::GuestServiceRecord& record = it->second;
+  if (!op.process_name.empty()) record.process_name = op.process_name;
+  ServiceProcessScope process_scope(state, record.process_name);
   VObject* connection = op.connection;
   if (connection == nullptr) return;
   for (const runtime::GuestServiceBinding& binding : record.bindings) {
@@ -723,7 +824,6 @@ void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op)
     DestroyServiceIfIdle(state, op.descriptor);
     return;
   }
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "onBind binder=%p pending=%d", binder_value.ref, state.HasPendingException() ? 1 : 0);
   record.bindings.push_back({connection, static_cast<VObject*>(binder_value.ref), op.intent});
   record.last_bind_intent = op.intent;
   record.last_binder = static_cast<VObject*>(binder_value.ref);
@@ -734,7 +834,6 @@ void DispatchBindServiceOp(VMState& state, const runtime::DeferredServiceOp& op)
   bool connected = CallVirtual(state, connection, "onServiceConnected",
                    {"Landroid/content/ComponentName;", "Landroid/os/IBinder;"}, "V",
                    connected_args, 2, &connected_result);
-  __android_log_print(ANDROID_LOG_ERROR, "NestVmSvc", "onServiceConnected ok=%d pending=%d", connected ? 1 : 0, state.HasPendingException() ? 1 : 0);
   if (!connected) {
     record.bindings.pop_back();
     DestroyServiceIfIdle(state, op.descriptor);
@@ -751,13 +850,16 @@ Value StartLocalService(VMState& state, VObject* self, const Value* args, bool* 
   if (!ResolveServiceComponent(state, static_cast<VObject*>(args[0].ref), &component)) {
     return result;
   }
+  component.process_name = QueryServiceProcessName(state, self, component.name);
   runtime::GuestServiceRecord& record =
       state.guest.services.service_records[component.descriptor];
+  if (!component.process_name.empty()) record.process_name = component.process_name;
   record.started = true;
   record.start_count++;
   runtime::DeferredServiceOp op;
   op.bind = false;
   op.descriptor = component.descriptor;
+  op.process_name = component.process_name;
   op.context = self;
   op.intent = component.intent;
   op.component_name = component.name;
@@ -933,6 +1035,7 @@ Value CtxBindService(VMState& state, VObject* self, const Value* args, size_t n,
   if (!ResolveServiceComponent(state, static_cast<VObject*>(args[0].ref), &component)) {
     return result;
   }
+  component.process_name = QueryServiceProcessName(state, self, component.name);
   VObject* connection = static_cast<VObject*>(args[1].ref);
   runtime::GuestServiceRecord& record =
       state.guest.services.service_records[component.descriptor];
@@ -952,6 +1055,7 @@ Value CtxBindService(VMState& state, VObject* self, const Value* args, size_t n,
   runtime::DeferredServiceOp op;
   op.bind = true;
   op.descriptor = component.descriptor;
+  op.process_name = component.process_name;
   op.context = self;
   op.intent = component.intent;
   op.connection = connection;

@@ -251,6 +251,12 @@ public class Resources {
         return new Resources();
     }
 
+    public void addLoaders(android.content.res.loader.ResourcesLoader... loaders) {
+    }
+
+    public void removeLoaders(android.content.res.loader.ResourcesLoader... loaders) {
+    }
+
     public static class Theme {
         public TypedArray obtainStyledAttributes(int[] attrs) {
             return new TypedArray(null, new int[0], new int[0], 0);

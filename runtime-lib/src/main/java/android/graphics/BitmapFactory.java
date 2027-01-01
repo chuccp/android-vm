@@ -63,17 +63,25 @@ public class BitmapFactory {
             opts.outWidth = outInfo[0];
             opts.outHeight = outInfo[1];
             opts.outMimeType = mimeOf(data, offset, length);
-            if (pixels != 0) opts.outConfig = Bitmap.Config.ARGB_8888;
+            if (outInfo[0] > 0 && outInfo[1] > 0) opts.outConfig = Bitmap.Config.ARGB_8888;
         }
         if (justBounds || pixels == 0 || outInfo[0] <= 0 || outInfo[1] <= 0) {
             if (pixels != 0) Bitmap.nativeFreeRaw(pixels);
             return null;
         }
-        if (opts != null && opts.inBitmap != null) {
+        final int srcDensity = opts != null ? opts.inDensity : 0;
+        final int tgtDensity = opts != null ? opts.inTargetDensity : 0;
+        final boolean scaleDensity = opts != null && opts.inScaled
+                && srcDensity != 0 && tgtDensity != 0 && srcDensity != tgtDensity;
+        int nw = outInfo[0];
+        int nh = outInfo[1];
+        if (scaleDensity) {
+            nw = densityScale(nw, srcDensity, tgtDensity);
+            nh = densityScale(nh, srcDensity, tgtDensity);
+        }
+        if (opts != null && opts.inBitmap != null && nw == outInfo[0] && nh == outInfo[1]) {
             Bitmap reuse = opts.inBitmap;
             if (!reuse.mRecycled) {
-                int nw = outInfo[0];
-                int nh = outInfo[1];
                 reuse.nativeAdoptOrCopy(pixels, nw * nh);
                 reuse.mWidth = nw;
                 reuse.mHeight = nh;
@@ -81,6 +89,8 @@ public class BitmapFactory {
                 reuse.mHasAlpha = (reuse.mConfig != Bitmap.Config.RGB_565);
                 reuse.mImmutable = false;
                 reuse.mGeneration++;
+                if (tgtDensity != 0) reuse.setDensity(tgtDensity);
+                else if (srcDensity != 0) reuse.setDensity(srcDensity);
                 return reuse;
             }
         }
@@ -88,6 +98,19 @@ public class BitmapFactory {
                 Bitmap.Config.ARGB_8888, pixels);
         bitmap.mHasAlpha = true;
         bitmap.mGeneration++;
+        if (scaleDensity && (nw != outInfo[0] || nh != outInfo[1])) {
+            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, nw, nh, true);
+            scaled.mHasAlpha = bitmap.mHasAlpha;
+            scaled.mGeneration++;
+            bitmap.recycle();
+            bitmap = scaled;
+        }
+        if (tgtDensity != 0) bitmap.setDensity(tgtDensity);
+        else if (srcDensity != 0) bitmap.setDensity(srcDensity);
+        if (opts != null && !justBounds) {
+            opts.outWidth = bitmap.mWidth;
+            opts.outHeight = bitmap.mHeight;
+        }
         return bitmap;
     }
 
@@ -138,7 +161,9 @@ public class BitmapFactory {
         FileInputStream in = null;
         try {
             in = new FileInputStream(pathName);
-            return decodeStream(in, null, opts);
+            byte[] data = readAll(in);
+            Bitmap bm = decodeByteArray(data, 0, data.length, opts);
+            return bm;
         } catch (IOException e) {
             return null;
         } finally {
@@ -175,6 +200,13 @@ public class BitmapFactory {
             if (n > 0) out.write(buf, 0, n);
         }
         return out.toByteArray();
+    }
+
+    private static int densityScale(int size, int srcDensity, int tgtDensity) {
+        if (size == 0) return 0;
+        long scaled = ((long) size * tgtDensity + (srcDensity >> 1)) / srcDensity;
+        int result = (int) scaled;
+        return result != 0 ? result : 1;
     }
 
     private static String mimeOf(byte[] data, int off, int len) {

@@ -13,7 +13,8 @@ public class SurfaceTexture {
         void onFrameAvailable(SurfaceTexture surfaceTexture);
     }
 
-    private final int texName;
+    private int texName;
+    private boolean attached = true;
     private int bufferWidth;
     private int bufferHeight;
     private long timestamp;
@@ -47,6 +48,29 @@ public class SurfaceTexture {
 
     public OnFrameAvailableListener getOnFrameAvailableListener() {
         return listener;
+    }
+
+    /** AOSP API 11+：从当前 GL 上下文解绑纹理（本 VM 无真实 GL 上下文，仅更新状态）。 */
+    public void detachFromGLContext() {
+        attached = false;
+    }
+
+    /** AOSP API 11+：把纹理重新绑定到当前 GL 上下文。 */
+    public void attachToGLContext(int texName) {
+        this.texName = texName;
+        attached = true;
+    }
+
+    /** AOSP API 11+：取 4x4 列主序纹理变换矩阵；无 GPU 采样时为单位矩阵。 */
+    public void getTransformMatrix(float[] mtx) {
+        if (mtx == null || mtx.length < 16) {
+            throw new IllegalArgumentException("mtx must be a float[16]");
+        }
+        for (int i = 0; i < 16; i++) mtx[i] = 0.0f;
+        mtx[0] = 1.0f;
+        mtx[5] = 1.0f;
+        mtx[10] = 1.0f;
+        mtx[15] = 1.0f;
     }
 
     /** AOSP 同形：把最新一帧绑定为当前纹理内容（本 VM 无 GPU 纹理，状态面同步即可）。 */

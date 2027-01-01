@@ -174,6 +174,7 @@ struct ManifestInfo {
   int32_t version_code = 0;   // android:versionCode（PackageInfo.versionCode 源）
   std::string version_name;   // android:versionName（PackageInfo.versionName 源）
   std::string application_class;  // android:name，无则空
+  std::string application_app_component_factory;  // android:appComponentFactory
   int32_t min_sdk = 0;
   int32_t target_sdk = 0;
   // <uses-permission> / <uses-permission-sdk-23> 声明序；PackageInfo 与
@@ -290,6 +291,11 @@ bool ParseResourceXml(const std::vector<uint8_t>& axml, std::vector<XmlResEvent>
 // FileProvider: Resources.getXml(meta-data 资源 id) -> res/xml/*.xml AXML。
 // 返回 false = 查无/IO 失败（error 诊断）；entry_path 为 APK 内路径（诊断面）。
 bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string* entry_path,
+                      std::vector<uint8_t>* bytes, std::string* error);
+
+// APK 内任意 zip entry（如 res/layout/*.xml）-> 原始字节。
+// AssetManager.openXmlResourceParser 语义源；返回 false = 查无/IO 失败。
+bool ReadApkEntryFile(const std::string& apk_path, const std::string& entry_name,
                       std::vector<uint8_t>* bytes, std::string* error);
 
 // assets/<name> -> 原始字节（AssetManager.open 语义源；stored/deflate 同

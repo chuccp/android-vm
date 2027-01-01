@@ -19,6 +19,7 @@ public final class Bitmap {
         ARGB_4444,
         ARGB_8888,
         RGBA_F16,
+        RGBA_1010102,
         HARDWARE
     }
 
@@ -37,9 +38,17 @@ public final class Bitmap {
     boolean mRecycled;
     boolean mImmutable;
     boolean mHasAlpha = true;
-    int mDensity = 160;
+    int mDensity = defaultDensity();
     byte[] mEncodedBytes;
     ColorSpace sColorSpace;
+
+    // AOSP Bitmap 实例默认密度取设备显示密度（DisplayMetrics.DENSITY_DEVICE_STABLE），
+    // 而非固定的 160；否则 BitmapDrawable 按 targetDensity/density 把解码位图放大
+    // 设备密度倍，Shader 局部矩阵与绘制区域尺寸不一致。
+    private static int defaultDensity() {
+        int dpi = android.content.VmContext.densityDpi();
+        return dpi > 0 ? dpi : android.util.DisplayMetrics.DENSITY_DEVICE_STABLE;
+    }
 
     Bitmap(int width, int height, Config config) {
         this.mWidth = Math.max(0, width);

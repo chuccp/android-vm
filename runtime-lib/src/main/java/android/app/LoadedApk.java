@@ -15,6 +15,7 @@ public class LoadedApk {
     // 在 ContextImpl.mPackageInfo 上替换 mApplication 来切换真实 Application）
     public Application mApplication;
     public android.content.pm.ApplicationInfo mApplicationInfo;
+    public AppComponentFactory mAppComponentFactory;
     public String mPackageName;
 
     public LoadedApk() {

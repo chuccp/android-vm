@@ -1231,6 +1231,28 @@ bool NativeManager::LoadGuestNativeLibrary(
         }
         return true;
       }
+      {
+        const size_t slash = library_path.find_last_of('/');
+        const std::string soname = slash == std::string::npos
+                                       ? library_path
+                                       : library_path.substr(slash + 1);
+        if (SharedLibrary* existing =
+                FindLoadedGuestBySonameLocked(soname, class_loader)) {
+#if defined(__ANDROID__)
+          NESTVM_VERBOSE_LOGI("NestVmLoadPath",
+                              "reuse-soname soname=%s existing=%s requested=%s",
+                              soname.c_str(), existing->path.c_str(),
+                              library_path.c_str());
+#endif
+          if (!existing->on_load_ok) {
+            *error_msg = existing->on_load_error.empty()
+                             ? "nativevm: JNI_OnLoad failed for " + existing->path
+                             : existing->on_load_error;
+            return false;
+          }
+          return true;
+        }
+      }
       LibraryLoadState state;
       state.owner = std::this_thread::get_id();
       library_loads_[library_path] = std::move(state);
@@ -1385,6 +1407,28 @@ bool NativeManager::LoadGuestNativeLibrary(
     }
     if (IsPlatformLibraryName(dependency)) {
       continue;
+    }
+    {
+      // Android linker：DT_NEEDED 先按已加载 SONAME 命中复用同命名空间库。
+      bool soname_ok = true;
+      bool soname_reused = false;
+      {
+        std::lock_guard<std::mutex> lock(library_mutex_);
+        if (SharedLibrary* existing =
+                FindLoadedGuestBySonameLocked(dependency, class_loader)) {
+          if (existing->on_load_ok) {
+            soname_reused = true;
+          } else {
+            soname_ok = false;
+            *error_msg = "nativevm: failed DT_NEEDED " + dependency + ": " +
+                         (existing->on_load_error.empty()
+                              ? "JNI_OnLoad failed for " + existing->path
+                              : existing->on_load_error);
+          }
+        }
+      }
+      if (!soname_ok) return finish(false);
+      if (soname_reused) continue;
     }
     std::string candidate;
     std::string resolution_error;
@@ -2263,6 +2307,20 @@ bool NativeManager::InvokeGuestNative(
 // SharedLibrary / host compatibility backend / UnloadNativeLibrary
 //（java_vm_ext.cc:952-1170；docs 16.2/16.8）
 // =====================================================================
+
+SharedLibrary* NativeManager::FindLoadedGuestBySonameLocked(
+    const std::string& soname, runtime::VObject* class_loader) {
+  if (soname.empty()) return nullptr;
+  for (const auto& lib : libraries_) {
+    if (lib == nullptr || !lib->guest_native) continue;
+    if (lib->class_loader != class_loader) continue;
+    const size_t slash = lib->path.find_last_of('/');
+    const std::string base =
+        slash == std::string::npos ? lib->path : lib->path.substr(slash + 1);
+    if (base == soname) return lib.get();
+  }
+  return nullptr;
+}
 
 SharedLibrary* NativeManager::FindLocked(const std::string& path) {
   for (auto& lib : libraries_) {

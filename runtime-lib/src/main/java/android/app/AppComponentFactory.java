@@ -1,37 +1,48 @@
 package android.app;
 
+import android.content.BroadcastReceiver;
+import android.content.ContentProvider;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+
 /**
- * Guest 侧 android.app.AppComponentFactory（AOSP 公开面补齐）。
+ * Guest 侧 android.app.AppComponentFactory（AOSP 公开语义）。
  *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
+ * <p>默认实现即 AOSP 行为：ClassLoader 原样返回，组件经
+ * {@code cl.loadClass(className).newInstance()} 实例化。
  */
 public class AppComponentFactory {
+    public static final AppComponentFactory DEFAULT = new AppComponentFactory();
 
     public AppComponentFactory() {
     }
 
-    public java.lang.ClassLoader instantiateClassLoader(java.lang.ClassLoader a0, android.content.pm.ApplicationInfo a1) {
-        return null;
+    public ClassLoader instantiateClassLoader(ClassLoader cl, ApplicationInfo aInfo) {
+        return cl;
     }
 
-    public android.app.Application instantiateApplication(java.lang.ClassLoader a0, java.lang.String a1) {
-        return null;
+    public Application instantiateApplication(ClassLoader cl, String className)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        return (Application) cl.loadClass(className).newInstance();
     }
 
-    public android.app.Activity instantiateActivity(java.lang.ClassLoader a0, java.lang.String a1, android.content.Intent a2) {
-        return null;
+    public Activity instantiateActivity(ClassLoader cl, String className, Intent intent)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        return (Activity) cl.loadClass(className).newInstance();
     }
 
-    public android.content.BroadcastReceiver instantiateReceiver(java.lang.ClassLoader a0, java.lang.String a1, android.content.Intent a2) {
-        return null;
+    public BroadcastReceiver instantiateReceiver(ClassLoader cl, String className, Intent intent)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        return (BroadcastReceiver) cl.loadClass(className).newInstance();
     }
 
-    public android.app.Service instantiateService(java.lang.ClassLoader a0, java.lang.String a1, android.content.Intent a2) {
-        return null;
+    public Service instantiateService(ClassLoader cl, String className, Intent intent)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        return (Service) cl.loadClass(className).newInstance();
     }
 
-    public android.content.ContentProvider instantiateProvider(java.lang.ClassLoader a0, java.lang.String a1) {
-        return null;
+    public ContentProvider instantiateProvider(ClassLoader cl, String className)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        return (ContentProvider) cl.loadClass(className).newInstance();
     }
 }

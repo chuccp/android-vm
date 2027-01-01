@@ -5,6 +5,17 @@
 namespace nestvm::runtime {
 
 Value BDCLFindLibrary(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// 将 ClassLoader 的 nativeLibraryDirectories / nativeLibraryPathElements 同步为
+// AOSP DexPathList 形态（供反射注入原生库搜索目录，如热修复）。lib_path 为
+// ':' 分隔的目录列表。
+void SetDexPathListNativeLibraryPaths(VMState& state, VObject* path_list,
+                                      const std::string& lib_path);
+// 按 AOSP BaseDexClassLoader.findLibrary 语义，从 ClassLoader 当前
+// DexPathList 字段（nativeLibraryPathElements 优先，其次
+// nativeLibraryDirectories）解析 libname（含 .so），返回 guest 可见绝对路径；
+// 未命中返回空串。
+std::string FindNativeLibraryViaClassLoader(VMState& state, VObject* class_loader,
+                                            const std::string& libname);
 Value BDCLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLFindClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLGetParent(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -19,6 +30,9 @@ Value CLGetSystemResources(VMState& state, VObject* self, const Value* args, siz
 Value CLGetSystemResourceAsStream(VMState& state, VObject* self, const Value* args, size_t n,
                                   bool* ok);
 Value CLInit(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+// 稳定的 BootClassLoader 单例对象：BootClassLoader 只查启动类路径（含内建与
+// boot dex / overlay），对应 AOSP BootClassLoader.getInstance 的身份语义。
+VObject* EnsureBootClassLoader(VMState& state);
 Value CLLoadClass(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CLLoadClassWithResolve(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok);

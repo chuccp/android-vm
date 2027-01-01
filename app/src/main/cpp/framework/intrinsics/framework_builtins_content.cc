@@ -510,6 +510,10 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        {"Ljava/lang/String;", "Ljava/lang/String;"}, "[Ljava/lang/String;", stat,
                        VmAssetsListInApk);
     AddIntrinsicMethod(vm_assets, "openFd", {"Ljava/lang/String;"}, "[J", stat, VmAssetsOpenFd);
+    AddIntrinsicMethod(vm_assets, "openXmlResourceParser",
+                       {"Ljava/lang/String;", "Ljava/lang/String;"},
+                       "Landroid/content/res/XmlResourceParser;", stat,
+                       VmAssetsOpenXmlResourceParser);
   }
 
   // java.security.VmDigest：lib sun.security.provider 摘要 SPI 的原生桥

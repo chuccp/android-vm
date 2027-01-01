@@ -6,6 +6,16 @@ public final class MessageQueue {
         boolean queueIdle();
     }
 
+    /** AOSP MessageQueue.OnFileDescriptorEventListener：监听 fd 就绪事件。 */
+    public interface OnFileDescriptorEventListener {
+        int EVENT_INPUT = 1;
+        int EVENT_OUTPUT = 2;
+        int EVENT_ERROR = 4;
+        int onFileDescriptorEvents(java.io.FileDescriptor fd, int events);
+    }
+
+    private java.util.ArrayList<OnFileDescriptorEventListener> mFdListeners;
+
     private Message mMessages;
     private int mNextBarrierToken;
     private boolean mQuitting;
@@ -347,5 +357,31 @@ public final class MessageQueue {
             }
         }
         mIdleHandlers = next;
+    }
+
+    public void addOnFileDescriptorEventListener(java.io.FileDescriptor fd, int events,
+            OnFileDescriptorEventListener listener) {
+        if (listener == null) {
+            return;
+        }
+        if (mFdListeners == null) {
+            mFdListeners = new java.util.ArrayList<>();
+        }
+        if (!mFdListeners.contains(listener)) {
+            mFdListeners.add(listener);
+        }
+    }
+
+    public void removeOnFileDescriptorEventListener(OnFileDescriptorEventListener listener) {
+        if (mFdListeners != null && listener != null) {
+            mFdListeners.remove(listener);
+        }
+    }
+
+    public void removeOnFileDescriptorEventListener(java.io.FileDescriptor fd) {
+        // 兼容旧签名：移除所有监听者。
+        if (mFdListeners != null) {
+            mFdListeners.clear();
+        }
     }
 }

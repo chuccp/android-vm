@@ -28,6 +28,7 @@ public class ZipFile implements Closeable {
     private final File file;
     private final String name;
     private final boolean deleteOnClose;
+    private final Charset charset;
     private Record[] records = new Record[16];
     private final Map<String, Record> recordIndex = new HashMap<>();
     private int recordCount;
@@ -35,20 +36,29 @@ public class ZipFile implements Closeable {
     private boolean closed;
 
     public ZipFile(String name) throws IOException {
-        this(new File(name), OPEN_READ);
+        this(new File(name), OPEN_READ, Charset.forName("UTF-8"));
     }
 
     public ZipFile(String name, Charset charset) throws IOException {
-        this(new File(name), OPEN_READ);
-        if (charset == null) throw new NullPointerException("charset");
+        this(new File(name), OPEN_READ, charset);
     }
 
     public ZipFile(File file) throws IOException {
-        this(file, OPEN_READ);
+        this(file, OPEN_READ, Charset.forName("UTF-8"));
     }
 
     public ZipFile(File file, int mode) throws IOException {
+        this(file, mode, Charset.forName("UTF-8"));
+    }
+
+    public ZipFile(File file, Charset charset) throws IOException {
+        this(file, OPEN_READ, charset);
+    }
+
+    public ZipFile(File file, int mode, Charset charset)
+            throws IOException {
         if (file == null) throw new NullPointerException("file");
+        if (charset == null) throw new NullPointerException("charset");
         if ((mode & OPEN_READ) == 0 ||
                 (mode & ~(OPEN_READ | OPEN_DELETE)) != 0) {
             throw new IllegalArgumentException("invalid mode");
@@ -56,18 +66,8 @@ public class ZipFile implements Closeable {
         this.file = file;
         this.name = file.getPath();
         this.deleteOnClose = (mode & OPEN_DELETE) != 0;
+        this.charset = charset;
         readCentralDirectory();
-    }
-
-    public ZipFile(File file, Charset charset) throws IOException {
-        this(file, OPEN_READ);
-        if (charset == null) throw new NullPointerException("charset");
-    }
-
-    public ZipFile(File file, int mode, Charset charset)
-            throws IOException {
-        this(file, mode);
-        if (charset == null) throw new NullPointerException("charset");
     }
 
     private void readCentralDirectory() throws IOException {
@@ -130,7 +130,7 @@ public class ZipFile implements Closeable {
                 }
                 cursor += extraLength + entryCommentLength;
 
-                ZipEntry entry = new ZipEntry(new String(nameBytes));
+                ZipEntry entry = new ZipEntry(new String(nameBytes, charset));
                 entry.method = readShort(directory, fixed + 10);
                 entry.flag = readShort(directory, fixed + 8);
                 entry.crc = readUnsignedInt(directory, fixed + 16);
@@ -158,7 +158,7 @@ public class ZipFile implements Closeable {
     }
 
     public String getComment() {
-        return comment == null ? null : new String(comment);
+        return comment == null ? null : new String(comment, charset);
     }
 
     public int size() {

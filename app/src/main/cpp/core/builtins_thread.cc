@@ -2941,12 +2941,10 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
   if (__system_property_get("debug.nestvm.dumptid", filter_buf) > 0) {
     filter_host_tid = atoi(filter_buf);
   }
-  std::vector<VmThreadContext*> snapshot;
+  // 持有线程表锁遍历，避免快照中的裸指针在线程退出后悬空。
   {
-    std::lock_guard<std::mutex> lock(g_thread_mu);
-    snapshot = g_all_ctxs;
-  }
-  for (VmThreadContext* c : snapshot) {
+  std::lock_guard<std::mutex> stack_lock(g_thread_mu);
+  for (VmThreadContext* c : g_all_ctxs) {
     if (c == nullptr || c->exec_ctx == nullptr) continue;
     if (filter_host_tid > 0 && c->host_tid.load() != filter_host_tid) continue;
     const int wait = c->wait_state.load(std::memory_order_relaxed);
@@ -2987,6 +2985,7 @@ void DumpAllGuestThreadStacksForDiag(const char* tag) {
                           m->declaring != nullptr ? m->declaring->descriptor.c_str() : "?",
                           m->name.c_str());
     }
+  }
   }
   if (filter_host_tid > 0) return;
   // monitor 表快照：定位「谁持有、谁在等」，用于诊断 guest 侧整体死锁。
@@ -3922,6 +3921,27 @@ extern "C" void NestVmGuestThreadCarrierExit() {
 
 namespace nestvm::runtime {
 // 临时诊断：debug.nestvm.dumpall=1 时每 3s 打印一次全部 guest 线程栈。
+// 临时诊断：由解释器热路径按需触发全量 guest 线程栈转储，
+// 避免依赖注册阶段的初始化时序。
+void MaybePeriodicAllThreadDumpDiag() {
+#if defined(__ANDROID__)
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {0};
+    return __system_property_get("debug.nestvm.dumpall", value) > 0 &&
+           value[0] == '1';
+  }();
+  if (!enabled) return;
+  static std::mutex diag_mu;
+  std::unique_lock<std::mutex> lock(diag_mu, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(3);
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(1)) return;
+  last = now;
+  DumpAllGuestThreadStacksForDiag("dumpall");
+#endif
+}
+
 void MaybeStartAllThreadDumpDiag() {
 #if defined(__ANDROID__)
   char value[PROP_VALUE_MAX] = {0};

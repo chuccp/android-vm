@@ -43,7 +43,7 @@ using namespace object_access;
 // 返回型拆箱（handler 返回 null 拆箱 = NPE）；handler 抛出按原异常穿出
 // （UndeclaredThrowableException 包装后置）。非移动 GC 下裸指针安全。
 namespace {
-constexpr size_t kProxyDispatchSlots = 96;
+constexpr size_t kProxyDispatchSlots = 512;
 
 } // namespace
 struct ProxyDispatchTarget {
@@ -108,6 +108,27 @@ Value ProxyDispatchImpl(size_t slot, VMState &state, VObject *self,
   }
   // Method 镜像（接口方法声明；Object 方法同口径）
   VObject *mirror = MakeMethodMirror(state, target);
+  // mirror/argv 是尚未进入 guest 帧的 C++ 局部引用，后续分配可能触发 GC，
+  // 必须显式钉住，否则会被回收复用为其他类型对象。
+  if (state.heap != nullptr && mirror != nullptr) state.heap->Pin(mirror);
+  if (state.heap != nullptr && handler != nullptr) state.heap->Pin(handler);
+  struct ProxyPinGuard {
+    nestvm::mem::Heap *heap = nullptr;
+    std::vector<void *> pinned;
+    ~ProxyPinGuard() {
+      if (heap == nullptr) return;
+      for (void *p : pinned) heap->Unpin(p);
+    }
+    void Add(void *p) {
+      if (heap != nullptr && p != nullptr) {
+        heap->Pin(p);
+        pinned.push_back(p);
+      }
+    }
+  } pin_guard;
+  pin_guard.heap = state.heap;
+  if (mirror != nullptr) pin_guard.pinned.push_back(mirror);
+  if (handler != nullptr) pin_guard.pinned.push_back(handler);
   // 参数装箱 -> Object[]
   VClass *obj_cls = state.linker->FindClass("Ljava/lang/Object;");
   VClass *oarr_cls =
@@ -116,6 +137,7 @@ Value ProxyDispatchImpl(size_t slot, VMState &state, VObject *self,
       oarr_cls != nullptr
           ? state.linker->AllocArray(oarr_cls, static_cast<int32_t>(n))
           : nullptr;
+  if (argv != nullptr) pin_guard.Add(argv);
   if (mirror == nullptr || argv == nullptr) {
     ThrowOOM(state, "proxy dispatch");
     *ok = false;

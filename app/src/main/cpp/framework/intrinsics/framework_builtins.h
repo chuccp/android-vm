@@ -228,6 +228,9 @@ struct ResourceSeam {
   //（Resources.openRawResourceFd 语义源）。
   bool (*open_resource_fd)(const std::string& apk_path, uint32_t res_id, int* fd,
                            long long* start_offset, long long* length, std::string* error);
+  // APK 内任意 zip entry 读取缝（AssetManager.openXmlResourceParser 语义源）。
+  bool (*read_apk_entry_file)(const std::string& apk_path, const std::string& entry_name,
+                              std::vector<uint8_t>* bytes, std::string* error);
 };
 void SetResourceSeam(const ResourceSeam& seam);
 // 当前资源缝（LayoutInflater 面 @color/@dimen/@string 解析取用；可能为空表）。

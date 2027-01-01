@@ -40,6 +40,7 @@
 #include "memory/heap.h"
 
 #if defined(__ANDROID__)
+#include <android/imagedecoder.h>
 #include <android/log.h>
 #include <sys/system_properties.h>
 #endif
@@ -916,6 +917,11 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
   const bool standard_bitmap_drawable =
       desc == "Landroid/graphics/drawable/BitmapDrawable;" ||
       desc == "Landroid/graphics/drawable/NinePatchDrawable;";
+  int32_t drawable_gravity = 0x77;  // Gravity.FILL
+  if (standard_bitmap_drawable) {
+    drawable_gravity = ViewI(d, "mGravity");
+    if (drawable_gravity == 0) drawable_gravity = 0x77;
+  }
   if (!standard_bitmap_drawable && width > 0 && height > 0) {
     // 自定义 Drawable：若实现了自己的 draw() 语义（阴影/遮罩/着色等），
     // 走 guest 真实绘制结果；避免把内部遮罩 Bitmap 原样当成最终背景。
@@ -930,8 +936,18 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
   // 位图背景：标准 BitmapDrawable / NinePatchDrawable 以及兜底自定义
   // Drawable 包装器，统一下发真实像素（kind=5），宿主按 bounds 拉伸绘制。
   if (ObjHeader* bitmap_ref = FindDirectBitmapInDrawable(drawable)) {
-    auto pixels = EncodeBitmapDrawableSpec(bitmap_ref, width, height);
+    // 非 FILL gravity 的 BitmapDrawable 保留 intrinsic 尺寸（不下采样），
+    // 并在 kind=5 前包一层 [kind=7][gravity]，宿主用真实 BitmapDrawable
+    // 按 AOSP Gravity.apply 对齐；FILL 仍走零开销的 kind=5 快路径。
+    const bool keep_intrinsic = standard_bitmap_drawable && drawable_gravity != 0x77;
+    auto pixels = EncodeBitmapDrawableSpec(bitmap_ref,
+                                           keep_intrinsic ? 0 : width,
+                                           keep_intrinsic ? 0 : height);
     if (pixels != nullptr && !pixels->empty()) {
+      if (keep_intrinsic) {
+        PutU8(out, 7);
+        PutI32(out, drawable_gravity);
+      }
       auto emitted = SpecForEmission(pixels);
       out->insert(out->end(), emitted->begin(), emitted->end());
       return;
@@ -961,6 +977,10 @@ std::shared_ptr<const std::vector<uint8_t>> TryEncodeDrawableSpecFast(
   const bool standard_bitmap_drawable =
       desc == "Landroid/graphics/drawable/BitmapDrawable;" ||
       desc == "Landroid/graphics/drawable/NinePatchDrawable;";
+  if (standard_bitmap_drawable) {
+    const int32_t gravity = ViewI(reinterpret_cast<VObject*>(drawable), "mGravity");
+    if (gravity != 0 && gravity != 0x77) return nullptr;
+  }
   if (!standard_bitmap_drawable && width > 0 && height > 0) {
     // 自定义 Drawable：优先 guest 真实光栅；光栅不可用时回落原路径
     // （原路径会再试 FindDirectBitmapInDrawable 兜底）。
@@ -1505,9 +1525,83 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
   const int32_t width = ViewI(bitmap, "mWidth");
   const int32_t height = ViewI(bitmap, "mHeight");
   const void* pixel_buffer = nestvm::runtime::bitmap_pixels::Data(bitmap);
-  const int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
-  if (width <= 0 || height <= 0 || pixel_buffer == nullptr ||
-      static_cast<int64_t>(width) * height > 16777216 ||
+  int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
+  if (width <= 0 || height <= 0 ||
+      static_cast<int64_t>(width) * height > 16777216) {
+    return nullptr;
+  }
+  // AOSP BitmapDrawable 可能持有只带编码字节的资源位图（BitmapFactory 懒惰
+  // 像素语义）：绘制/快照时按需解码成 ARGB_8888。只对此类位图启用，普通已
+  // 解码位图仍走零拷贝堆外像素缓冲。
+  std::vector<uint8_t> decoded_argb;
+  bool lazy_decoded = false;
+  if (pixel_buffer == nullptr ||
+      pixel_capacity < static_cast<int64_t>(width) * height) {
+#if defined(__ANDROID__)
+    VArray* encoded = reinterpret_cast<VArray*>(ViewRef(bitmap, "mEncodedBytes"));
+    if (encoded != nullptr && encoded->length > 0 &&
+        encoded->length <= (8 << 20)) {
+      std::vector<uint8_t> bytes(static_cast<size_t>(encoded->length));
+      const int32_t n = encoded->length;
+      if (encoded->elem_size_bytes() == 1) {
+        std::memcpy(bytes.data(), encoded->data(), static_cast<size_t>(n));
+      } else {
+        for (int32_t i = 0; i < n; i++) bytes[i] = ArrayU8(encoded, i);
+      }
+      AImageDecoder* decoder = nullptr;
+      if (AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) == 0 &&
+          decoder != nullptr) {
+        const AImageDecoderHeaderInfo* info = AImageDecoder_getHeaderInfo(decoder);
+        const int32_t dw = info != nullptr ? AImageDecoderHeaderInfo_getWidth(info) : 0;
+        const int32_t dh = info != nullptr ? AImageDecoderHeaderInfo_getHeight(info) : 0;
+        if (dw == width && dh == height &&
+            AImageDecoder_setUnpremultipliedRequired(decoder, true) == 0 &&
+            AImageDecoder_setAndroidBitmapFormat(
+                decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) == 0) {
+          const size_t stride = AImageDecoder_getMinimumStride(decoder);
+          const size_t pixels = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+          if (stride == static_cast<size_t>(dw) * 4) {
+            decoded_argb.resize(pixels * 4);
+            if (AImageDecoder_decodeImage(decoder, decoded_argb.data(), stride,
+                                          decoded_argb.size()) == 0) {
+              uint8_t* raw = decoded_argb.data();
+              for (size_t i = 0; i < pixels; ++i) {
+                const uint8_t r = raw[i * 4];
+                raw[i * 4] = raw[i * 4 + 2];
+                raw[i * 4 + 2] = r;
+              }
+              pixel_buffer = decoded_argb.data();
+              pixel_capacity = static_cast<int64_t>(pixels);
+              lazy_decoded = true;
+            }
+          } else if (stride >= static_cast<size_t>(dw) * 4) {
+            std::vector<uint8_t> tmp(stride * static_cast<size_t>(dh));
+            if (AImageDecoder_decodeImage(decoder, tmp.data(), stride, tmp.size()) == 0) {
+              decoded_argb.resize(pixels * 4);
+              uint32_t* dst32 = reinterpret_cast<uint32_t*>(decoded_argb.data());
+              for (int32_t y = 0; y < dh; ++y) {
+                const uint8_t* row = tmp.data() + static_cast<size_t>(y) * stride;
+                for (int32_t x = 0; x < dw; ++x) {
+                  const uint8_t* p = row + static_cast<size_t>(x) * 4;
+                  dst32[static_cast<size_t>(y) * dw + x] =
+                      (static_cast<uint32_t>(p[3]) << 24) |
+                      (static_cast<uint32_t>(p[0]) << 16) |
+                      (static_cast<uint32_t>(p[1]) << 8) |
+                      static_cast<uint32_t>(p[2]);
+                }
+              }
+              pixel_buffer = decoded_argb.data();
+              pixel_capacity = static_cast<int64_t>(pixels);
+              lazy_decoded = true;
+            }
+          }
+        }
+        AImageDecoder_delete(decoder);
+      }
+    }
+#endif
+  }
+  if (pixel_buffer == nullptr ||
       pixel_capacity < static_cast<int64_t>(width) * height) {
     return nullptr;
   }
@@ -1527,7 +1621,10 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeBitmapDrawableSpec(
   const bool downscale = out_w != width || out_h != height;
   const int32_t generation = ViewI(bitmap, "mGeneration");
   const bool volatile_bitmap = IsGuestBitmapVolatile(bitmap);
-  const SnapshotBitmapKey key{bitmap_ref, pixel_buffer, width, height,
+  // 懒惰解码的像素是本次调用的临时缓冲，缓存键不能依赖其地址；改用位图身份。
+  const void* cache_pixel_key =
+      lazy_decoded ? reinterpret_cast<const void*>(bitmap_ref) : pixel_buffer;
+  const SnapshotBitmapKey key{bitmap_ref, cache_pixel_key, width, height,
                               generation, out_w, out_h};
   if (!volatile_bitmap) {
     std::lock_guard<std::mutex> lock(g_snapshot_spec_mu);
@@ -1641,9 +1738,83 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeImagePixelsForBounds(
   const int32_t width = ViewI(bitmap, "mWidth");
   const int32_t height = ViewI(bitmap, "mHeight");
   const void* pixel_buffer = nestvm::runtime::bitmap_pixels::Data(bitmap);
-  const int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
-  if (width <= 0 || height <= 0 || pixel_buffer == nullptr ||
-      static_cast<int64_t>(width) * height > 16777216 ||
+  int64_t pixel_capacity = nestvm::runtime::bitmap_pixels::Capacity(bitmap);
+  if (width <= 0 || height <= 0 ||
+      static_cast<int64_t>(width) * height > 16777216) {
+    return nullptr;
+  }
+  // AOSP BitmapDrawable 可能持有只带编码字节的资源位图（BitmapFactory 懒惰
+  // 像素语义）：绘制/快照时按需解码成 ARGB_8888。只对此类位图启用，普通已
+  // 解码位图仍走零拷贝堆外像素缓冲。
+  std::vector<uint8_t> decoded_argb;
+  bool lazy_decoded = false;
+  if (pixel_buffer == nullptr ||
+      pixel_capacity < static_cast<int64_t>(width) * height) {
+#if defined(__ANDROID__)
+    VArray* encoded = reinterpret_cast<VArray*>(ViewRef(bitmap, "mEncodedBytes"));
+    if (encoded != nullptr && encoded->length > 0 &&
+        encoded->length <= (8 << 20)) {
+      std::vector<uint8_t> bytes(static_cast<size_t>(encoded->length));
+      const int32_t n = encoded->length;
+      if (encoded->elem_size_bytes() == 1) {
+        std::memcpy(bytes.data(), encoded->data(), static_cast<size_t>(n));
+      } else {
+        for (int32_t i = 0; i < n; i++) bytes[i] = ArrayU8(encoded, i);
+      }
+      AImageDecoder* decoder = nullptr;
+      if (AImageDecoder_createFromBuffer(bytes.data(), bytes.size(), &decoder) == 0 &&
+          decoder != nullptr) {
+        const AImageDecoderHeaderInfo* info = AImageDecoder_getHeaderInfo(decoder);
+        const int32_t dw = info != nullptr ? AImageDecoderHeaderInfo_getWidth(info) : 0;
+        const int32_t dh = info != nullptr ? AImageDecoderHeaderInfo_getHeight(info) : 0;
+        if (dw == width && dh == height &&
+            AImageDecoder_setUnpremultipliedRequired(decoder, true) == 0 &&
+            AImageDecoder_setAndroidBitmapFormat(
+                decoder, ANDROID_BITMAP_FORMAT_RGBA_8888) == 0) {
+          const size_t stride = AImageDecoder_getMinimumStride(decoder);
+          const size_t pixels = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+          if (stride == static_cast<size_t>(dw) * 4) {
+            decoded_argb.resize(pixels * 4);
+            if (AImageDecoder_decodeImage(decoder, decoded_argb.data(), stride,
+                                          decoded_argb.size()) == 0) {
+              uint8_t* raw = decoded_argb.data();
+              for (size_t i = 0; i < pixels; ++i) {
+                const uint8_t r = raw[i * 4];
+                raw[i * 4] = raw[i * 4 + 2];
+                raw[i * 4 + 2] = r;
+              }
+              pixel_buffer = decoded_argb.data();
+              pixel_capacity = static_cast<int64_t>(pixels);
+              lazy_decoded = true;
+            }
+          } else if (stride >= static_cast<size_t>(dw) * 4) {
+            std::vector<uint8_t> tmp(stride * static_cast<size_t>(dh));
+            if (AImageDecoder_decodeImage(decoder, tmp.data(), stride, tmp.size()) == 0) {
+              decoded_argb.resize(pixels * 4);
+              uint32_t* dst32 = reinterpret_cast<uint32_t*>(decoded_argb.data());
+              for (int32_t y = 0; y < dh; ++y) {
+                const uint8_t* row = tmp.data() + static_cast<size_t>(y) * stride;
+                for (int32_t x = 0; x < dw; ++x) {
+                  const uint8_t* p = row + static_cast<size_t>(x) * 4;
+                  dst32[static_cast<size_t>(y) * dw + x] =
+                      (static_cast<uint32_t>(p[3]) << 24) |
+                      (static_cast<uint32_t>(p[0]) << 16) |
+                      (static_cast<uint32_t>(p[1]) << 8) |
+                      static_cast<uint32_t>(p[2]);
+                }
+              }
+              pixel_buffer = decoded_argb.data();
+              pixel_capacity = static_cast<int64_t>(pixels);
+              lazy_decoded = true;
+            }
+          }
+        }
+        AImageDecoder_delete(decoder);
+      }
+    }
+#endif
+  }
+  if (pixel_buffer == nullptr ||
       pixel_capacity < static_cast<int64_t>(width) * height) {
     return nullptr;
   }
@@ -1664,7 +1835,10 @@ std::shared_ptr<const std::vector<uint8_t>> EncodeImagePixelsForBounds(
   if (out_h > height) out_h = height;
   const int32_t generation = ViewI(bitmap, "mGeneration");
   const bool volatile_bitmap = IsGuestBitmapVolatile(bitmap);
-  const SnapshotBitmapKey key{bitmap_ref, pixel_buffer, width, height,
+  // 懒惰解码的像素是本次调用的临时缓冲，缓存键不能依赖其地址；改用位图身份。
+  const void* cache_pixel_key =
+      lazy_decoded ? reinterpret_cast<const void*>(bitmap_ref) : pixel_buffer;
+  const SnapshotBitmapKey key{bitmap_ref, cache_pixel_key, width, height,
                               generation, out_w, out_h};
   static std::mutex image_pixels_cache_mu;
   static std::unordered_map<SnapshotBitmapKey,

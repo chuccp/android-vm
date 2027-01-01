@@ -4,6 +4,9 @@ import android.os.IBinder;
 
 /** Android WindowManager surface backed by the VM single-window bridge. */
 public interface WindowManager extends ViewManager {
+    default boolean hasWindowExtensionsEnabled() {
+        return false;
+    }
     Display getDefaultDisplay();
 
     void removeViewImmediate(View view);

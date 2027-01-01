@@ -29,6 +29,7 @@ public class ApplicationInfo implements Parcelable {
     public String backupAgentName;
     public String manageSpaceActivityName;
     public String className;
+    public String appComponentFactory;
     public String[] splitSourceDirs;
     public String[] splitPublicSourceDirs;
 

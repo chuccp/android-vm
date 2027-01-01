@@ -30,7 +30,7 @@ public class KeyCharacterMap implements android.os.Parcelable {
     }
 
     public static android.view.KeyCharacterMap load(int a0) {
-        return null;
+        return new android.view.KeyCharacterMap();
     }
 
     public int get(int a0, int a1) {

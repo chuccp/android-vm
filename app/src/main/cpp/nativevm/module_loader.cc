@@ -1035,6 +1035,45 @@ NativeLoadResult NativeRuntime::Load(const std::vector<uint8_t> &elf,
     }
     external_symbols_["__stack_chk_guard"] = guard_address;
   }
+  if (external_symbols_.find("__fe_dfl_env") == external_symbols_.end()) {
+    const uint64_t fenv_address = AllocateGuest(16, 8, &error);
+    if (fenv_address == 0) {
+      result.error = "nativevm: cannot allocate __fe_dfl_env: " + error;
+      return result;
+    }
+    uint8_t zero[16] = {0};
+    if (!address_space_.Write(fenv_address, zero, sizeof(zero))) {
+      ReleaseGuestAllocation(fenv_address);
+      result.error = "nativevm: cannot initialize __fe_dfl_env";
+      return result;
+    }
+    external_symbols_["__fe_dfl_env"] = fenv_address;
+  }
+  // libc 进程名全局符号：bionic 中 __progname / __progname_full 是
+  // char* 数据符号，原生库会直接按指针读取进程名。
+  for (const char *prog_sym : {"__progname", "__progname_full"}) {
+    if (external_symbols_.find(prog_sym) != external_symbols_.end()) continue;
+    const uint64_t name_address = AllocateGuest(16, 8, &error);
+    uint64_t ptr_address = 0;
+    if (name_address == 0) {
+      result.error = std::string("nativevm: cannot allocate ") + prog_sym + ": " + error;
+      return result;
+    }
+    if (!address_space_.Write(name_address, "app", 4)) {
+      ReleaseGuestAllocation(name_address);
+      result.error = std::string("nativevm: cannot initialize ") + prog_sym;
+      return result;
+    }
+    ptr_address = AllocateGuest(8, 8, &error);
+    if (ptr_address == 0 || !address_space_.WriteU64(ptr_address, name_address)) {
+      if (ptr_address != 0) ReleaseGuestAllocation(ptr_address);
+      ReleaseGuestAllocation(name_address);
+      result.error = std::string("nativevm: cannot allocate ") + prog_sym;
+      return result;
+    }
+    // 数据符号要求重定位引用指向 char* 变量本身；变量内容为字符串首地址。
+    external_symbols_[prog_sym] = ptr_address;
+  }
   std::vector<const ElfImage *> local_modules;
   CollectLocalDependencyModules(elf, &local_modules);
   ElfImage::ExternalSymbolResolver resolver =

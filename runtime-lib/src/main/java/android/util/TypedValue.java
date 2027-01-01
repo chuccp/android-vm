@@ -14,6 +14,10 @@ public class TypedValue {
     public static final int TYPE_INT_DEC = 0x10;
     public static final int TYPE_INT_HEX = 0x11;
     public static final int TYPE_INT_BOOLEAN = 0x12;
+    public static final int TYPE_INT_COLOR_ARGB8 = 0x1c;
+    public static final int TYPE_INT_COLOR_RGB8 = 0x1d;
+    public static final int TYPE_INT_COLOR_ARGB4 = 0x1e;
+    public static final int TYPE_INT_COLOR_RGB4 = 0x1f;
 
     public static final int COMPLEX_UNIT_SHIFT = 0;
     public static final int COMPLEX_UNIT_MASK = 0xf;
@@ -39,6 +43,7 @@ public class TypedValue {
     public int data;
     public int assetCookie;
     public int resourceId;
+    public int changingConfigurations;
     public int density;
 
     public TypedValue() {

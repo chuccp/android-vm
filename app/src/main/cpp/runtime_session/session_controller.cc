@@ -558,8 +558,21 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
         set_str("dataDir", "/data/user/0/" + cfg.package_name);
         set_str("primaryCpuAbi", "arm64-v8a");
         set_str("nativeLibraryRootDir", "/data/user/0/" + cfg.package_name + "/lib");
+        set_str("nativeLibraryDir", "/data/user/0/" + cfg.package_name + "/lib");
         const nestvm::apk::ManifestInfo& mi = sessions.back()->manifest();
-        if (!mi.application_class.empty()) set_str("className", mi.application_class);
+        auto expand_component_name = [&](const std::string& name) {
+          if (name.empty()) return name;
+          if (name[0] == '.') return cfg.package_name + name;
+          if (name.find('.') != std::string::npos) return name;
+          return cfg.package_name + "." + name;
+        };
+        if (!mi.application_class.empty()) {
+          set_str("className", expand_component_name(mi.application_class));
+        }
+        if (!mi.application_app_component_factory.empty()) {
+          set_str("appComponentFactory",
+                  expand_component_name(mi.application_app_component_factory));
+        }
         auto set_int = [&](const char* name, int32_t value) {
           nestvm::runtime::VField* field =
               nestvm::runtime::object_access::FindInstanceField(ai_cls, name);

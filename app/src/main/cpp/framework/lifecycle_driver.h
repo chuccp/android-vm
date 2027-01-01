@@ -27,6 +27,7 @@ struct ProviderSpec {
 struct LifecycleConfig {
   std::string package_name;
   std::string application_class;  // 空 = android.app.Application（AOSP 默认）
+  std::string app_component_factory;  // 空 = android.app.AppComponentFactory
   std::vector<ProviderSpec> providers;
   std::string activity_class;  // 空 = 跳过 Activity 阶段
   // manifest android:launchMode（已展开的全限定类名 -> 0..3；AOSP 语义）
@@ -144,6 +145,9 @@ class LifecycleDriver {
                      const nestvm::runtime::Value* args, size_t n,
                      nestvm::runtime::Value* out);
   bool Instantiate(const std::string& class_name, nestvm::runtime::VObject** out);
+  bool InstantiateAppComponentFactory(nestvm::runtime::VObject* app_info);
+  bool InstantiateComponent(const char* kind, const std::string& class_name,
+                            nestvm::runtime::VObject** out);
   bool LaunchActivity(const std::string& class_name, nestvm::runtime::ObjHeader* intent,
                       nestvm::runtime::VObject** out, bool auto_launched = false,
                       int request_code = -1);
@@ -154,6 +158,8 @@ class LifecycleDriver {
 
   nestvm::runtime::VMState& state_;
   nestvm::runtime::VObject* app_loader_ = nullptr;
+  nestvm::runtime::VObject* app_component_factory_ = nullptr;
+  std::string app_component_factory_name_;
   PhaseObserver observer_;
   FirstFramePresenter first_frame_presenter_;
   std::function<void(const std::string&)> diagnostic_sink_;

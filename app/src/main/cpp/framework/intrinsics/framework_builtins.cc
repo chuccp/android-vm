@@ -16,6 +16,7 @@
 // framework_builtins_intrinsics.cc；共享声明见 framework_builtins_shared.h。
 
 #include "framework/intrinsics/framework_builtins_shared.h"
+#include "core/builtins_api/classloader.h"
 
 namespace nestvm::runtime {
 using namespace object_access;
@@ -1093,6 +1094,9 @@ void InitializeGuestAppClassLoader(VMState& state, VObject* loader,
       std::memcpy(dpl->field_data() + f.offset, &ref, sizeof(ref));
     }
   }
+  // DexPathList 的 nativeLibraryDirectories / nativeLibraryPathElements 按
+  // AOSP API 26+ 形态同步（反射注入原生库搜索目录后 System.loadLibrary 可见）。
+  SetDexPathListNativeLibraryPaths(state, dpl, native_lib_dir);
   // BaseDexClassLoader.pathList @8 (inherits ClassLoader.parent @0).
   VClass* k = loader->klass;
   for (VClass* c = k; c != nullptr; c = c->super_class) {

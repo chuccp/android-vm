@@ -22,7 +22,10 @@ public class BitmapDrawable extends Drawable {
     private final Paint mPaint = new Paint();
     private Shader.TileMode mTileModeX;
     private Shader.TileMode mTileModeY;
-    private int mTargetDensity = 160;
+    private int mTargetDensity = android.content.VmContext.densityDpi() > 0
+            ? android.content.VmContext.densityDpi()
+            : DisplayMetrics.DENSITY_DEVICE_STABLE;
+    private int mGravity = android.view.Gravity.FILL;
 
     public BitmapDrawable() {
     }
@@ -66,6 +69,28 @@ public class BitmapDrawable extends Drawable {
         setTargetDensity(density);
     }
 
+    public void setGravity(int gravity) {
+        if (mGravity != gravity) {
+            mGravity = gravity;
+            invalidateSelf();
+        }
+    }
+
+    public int getGravity() {
+        return mGravity;
+    }
+
+    @Override
+    public void setFilterBitmap(boolean filter) {
+        mPaint.setFilterBitmap(filter);
+        invalidateSelf();
+    }
+
+    @Override
+    public boolean isFilterBitmap() {
+        return mPaint.isFilterBitmap();
+    }
+
     public void setTileModeX(Shader.TileMode mode) {
         mTileModeX = mode;
     }
@@ -74,14 +99,25 @@ public class BitmapDrawable extends Drawable {
         mTileModeY = mode;
     }
 
+    private final Rect mDstRect = new Rect();
+
     @Override
     public void draw(Canvas canvas) {
         if (canvas == null || mBitmap == null) return;
         Rect bounds = getBounds();
         if (bounds.isEmpty()) return;
-        // AOSP BitmapDrawable 默认按 bounds 缩放位图（tileMode 关闭时），
-        // 不能按 intrinsic 尺寸画在 bounds 左上角。
-        canvas.drawBitmap(mBitmap, null, bounds, mPaint);
+        // AOSP BitmapDrawable：按 gravity 在 bounds 内定位 intrinsic 尺寸后的位图；
+        // 默认 Gravity.FILL 铺满 bounds，CENTER/BOTTOM 等按 Gravity.apply 对齐。
+        if (mGravity == android.view.Gravity.FILL) {
+            canvas.drawBitmap(mBitmap, null, bounds, mPaint);
+            return;
+        }
+        int iw = getIntrinsicWidth();
+        int ih = getIntrinsicHeight();
+        if (iw <= 0 || ih <= 0) return;
+        android.view.Gravity.apply(mGravity, iw, ih, bounds, mDstRect);
+        if (mDstRect.isEmpty()) return;
+        canvas.drawBitmap(mBitmap, null, mDstRect, mPaint);
     }
 
     @Override

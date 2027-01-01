@@ -33,6 +33,15 @@ Value CtxGetPackageName(VMState& state, VObject* self, const Value* args, size_t
     VField* base_f = FindInstanceField(c->klass, "mBase");
     c = base_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(c, base_f->offset)) : nullptr;
   }
+  std::string fallback = ContextPackageName();
+  if (fallback.empty()) fallback = state.guest.services.current_process_name;
+  if (!fallback.empty()) {
+    std::u16string u;
+    u.reserve(fallback.size());
+    for (char ch : fallback) u.push_back(static_cast<char16_t>(static_cast<unsigned char>(ch)));
+    r.ref = state.linker->AllocString(u);
+    return r;
+  }
   r.ref = state.linker->AllocString(u"");
   return r;
 }

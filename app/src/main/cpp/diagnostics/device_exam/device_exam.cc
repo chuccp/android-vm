@@ -3334,22 +3334,29 @@ void Complete(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker* lin
         "method SigningInfo.{hasMultipleSigners,getApkContentsSigners,"
         "getSigningCertificateHistory}");
   }
-  VClass* install_source = make("Landroid/content/pm/InstallSourceInfo;", object, 0);
-  if (install_source != nullptr) {
-    AddIntrinsic(install_source, "getInitiatingPackageName", {},
-                 "Ljava/lang/String;", kPublic,
-                 [](VMState& state, VObject*, const Value*, size_t, bool* ok) {
-                   *ok = true;
-                   Value r{};
-                   r.ref = reinterpret_cast<ObjHeader*>(
-                       AllocStr(state.linker, "com.android.shell"));
-                   return r;
-                 });
-    AddIntrinsic(install_source, "getOriginatingPackageName", {},
-                 "Ljava/lang/String;", kPublic, I_ReturnNullRef);
-    AddIntrinsic(install_source, "getUpdateOwnerPackageName", {},
-                 "Ljava/lang/String;", kPublic, I_ReturnNullRef);
-    added->push_back("class InstallSourceInfo (initiating=com.android.shell)");
+  // runtime-lib 已提供 android.content.pm.InstallSourceInfo dex 类时直接复用，
+  // 不能再 make 内建副本覆盖（副本无 dex_file/字段偏移，Java 方法 iget 会失败）。
+  VClass* install_source = linker->FindClass("Landroid/content/pm/InstallSourceInfo;");
+  if (install_source == nullptr || install_source->dex_file == nullptr) {
+    if (install_source == nullptr) {
+      install_source = make("Landroid/content/pm/InstallSourceInfo;", object, 0);
+    }
+    if (install_source != nullptr) {
+      AddIntrinsic(install_source, "getInitiatingPackageName", {},
+                   "Ljava/lang/String;", kPublic,
+                   [](VMState& state, VObject*, const Value*, size_t, bool* ok) {
+                     *ok = true;
+                     Value r{};
+                     r.ref = reinterpret_cast<ObjHeader*>(
+                         AllocStr(state.linker, "com.android.shell"));
+                     return r;
+                   });
+      AddIntrinsic(install_source, "getOriginatingPackageName", {},
+                   "Ljava/lang/String;", kPublic, I_ReturnNullRef);
+      AddIntrinsic(install_source, "getUpdateOwnerPackageName", {},
+                   "Ljava/lang/String;", kPublic, I_ReturnNullRef);
+      added->push_back("class InstallSourceInfo (initiating=com.android.shell)");
+    }
   }
   // android.content.pm.PackageManager（framework 内建已有类面：resolveContentProvider/
   // getResourcesForApplication；此处补身份查询面 getPackageInfo/getApplicationInfo。
@@ -5659,6 +5666,20 @@ std::string ResolveSoPath(ExamDeviceContext* ctx, const std::string& name, LibLo
     }
   }
   const std::string base = BaseName(name);
+  // Android Runtime.loadLibrary0 语义：先经调用方 ClassLoader.findLibrary 解析
+  // （BaseDexClassLoader/DexPathList 的 nativeLibraryPathElements /
+  // nativeLibraryDirectories，反射注入的搜索目录排在最前），命中即按该路径加载。
+  if (ctx->state != nullptr && ctx->app_loader != nullptr) {
+    const std::string guest_resolved =
+        nestvm::runtime::FindNativeLibraryViaClassLoader(*ctx->state, ctx->app_loader, base);
+    if (!guest_resolved.empty()) {
+      const std::string host_resolved = nestvm::runtime::VmPathToHost(guest_resolved);
+      if (!host_resolved.empty() && FileExists(host_resolved)) {
+        rec->extract = "resolved via ClassLoader nativeLibraryPaths: " + guest_resolved;
+        return host_resolved;
+      }
+    }
+  }
   std::string path = ctx->native_lib_dir + "/" + base;
   const ApkSoEntry* e = ctx->so_index.Find(base);
   if (e == nullptr) {

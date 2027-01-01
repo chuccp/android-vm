@@ -11,6 +11,7 @@ public class PackageInfo implements Parcelable {
     public Signature[] signatures;
     public SigningInfo signingInfo;
     public String[] requestedPermissions;
+    public String[] splitNames;
     public long firstInstallTime;
     public long lastUpdateTime;
     public android.content.pm.ActivityInfo[] activities;

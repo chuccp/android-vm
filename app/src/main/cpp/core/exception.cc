@@ -306,8 +306,9 @@ void VMState::Throw(ObjHeader* exception) {
 
 void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
 #if defined(__ANDROID__)
-  if (nestvm::runtime::VerboseDiagnosticsEnabled() &&
-      descriptor.find("NoSuchMethodError") != std::string_view::npos) {
+  if ((nestvm::runtime::VerboseDiagnosticsEnabled() &&
+       descriptor.find("NoSuchMethodError") != std::string_view::npos) ||
+      descriptor.find("NoSuchFieldError") != std::string_view::npos) {
     void* pc = __builtin_return_address(0);
     Dl_info info{};
     size_t off = 0;
@@ -315,8 +316,9 @@ void VMState::ThrowNew(std::string_view descriptor, std::string_view msg) {
       off = static_cast<size_t>(reinterpret_cast<char*>(pc) -
                                 reinterpret_cast<char*>(info.dli_fbase));
     }
-    __android_log_print(ANDROID_LOG_INFO, "NestVmThrowCaller",
-                        "nosuch pc=%p off=0x%zx msg=%.*s", pc, off,
+    __android_log_print(ANDROID_LOG_ERROR, "NestVmThrowCaller",
+                        "nosuch desc=%.*s pc=%p off=0x%zx msg=%.*s",
+                        static_cast<int>(descriptor.size()), descriptor.data(), pc, off,
                         static_cast<int>(msg.size()), msg.data());
   }
 #endif

@@ -28,6 +28,11 @@ public class SystemProperties {
         sValues.put("ro.product.device", Build.DEVICE);
         sValues.put("ro.product.name", Build.PRODUCT);
         sValues.put("ro.hardware", Build.HARDWARE);
+        try {
+            String tz = android.content.VmContext.getSystemProperty("persist.sys.timezone", "");
+            if (tz != null && !tz.isEmpty()) sValues.put("persist.sys.timezone", tz);
+        } catch (Throwable ignored) {
+        }
         if (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) {
             sValues.put("ro.product.cpu.abi", Build.SUPPORTED_ABIS[0]);
             StringBuilder abiList = new StringBuilder();

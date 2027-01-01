@@ -1,18 +1,57 @@
 package java.util;
 
 public class TimeZone {
-    private static TimeZone defaultZone = new TimeZone("GMT");
+    private static volatile TimeZone defaultZone;
+    private static volatile String systemZoneId;
 
     private String id;
     private int rawOffset;
+    private boolean systemZone;
 
     public TimeZone(String id) {
         this.id = canonicalId(id);
         this.rawOffset = rawOffsetFor(this.id);
     }
 
+    private static String resolveSystemZoneId() {
+        String cached = systemZoneId;
+        if (cached != null) return cached;
+        String value = "";
+        try {
+            value = android.content.VmContext.getSystemProperty(
+                    "persist.sys.timezone", "");
+        } catch (Throwable ignored) {
+        }
+        if (value == null || value.isEmpty()) value = "GMT";
+        cached = canonicalId(value);
+        systemZoneId = cached;
+        return cached;
+    }
+
+    private static TimeZone createSystemDefault() {
+        String id = resolveSystemZoneId();
+        TimeZone zone = new TimeZone(id);
+        zone.systemZone = true;
+        try {
+            zone.rawOffset = android.content.VmContext.timeZoneOffset(
+                    System.currentTimeMillis());
+        } catch (Throwable ignored) {
+        }
+        return zone;
+    }
+
     public static TimeZone getDefault() {
-        return defaultZone;
+        TimeZone zone = defaultZone;
+        if (zone == null) {
+            synchronized (TimeZone.class) {
+                zone = defaultZone;
+                if (zone == null) {
+                    zone = createSystemDefault();
+                    defaultZone = zone;
+                }
+            }
+        }
+        return zone;
     }
 
     public static void setDefault(TimeZone zone) {
@@ -45,6 +84,12 @@ public class TimeZone {
     }
 
     public int getOffset(long date) {
+        if (systemZone) {
+            try {
+                return android.content.VmContext.timeZoneOffset(date);
+            } catch (Throwable ignored) {
+            }
+        }
         return rawOffset;
     }
 
@@ -60,10 +105,20 @@ public class TimeZone {
         return id;
     }
 
+    public static String[] getAvailableIDs() {
+        return new String[] { "GMT", "UTC", "Asia/Shanghai", "Asia/Tokyo",
+                              "America/New_York", "Europe/London" };
+    }
+
+    public final String getDisplayName(int style, Locale locale) {
+        return id;
+    }
+
     @Override
     public Object clone() {
         TimeZone copy = new TimeZone(id);
         copy.rawOffset = rawOffset;
+        copy.systemZone = systemZone;
         return copy;
     }
 
@@ -74,6 +129,14 @@ public class TimeZone {
     }
 
     private static int rawOffsetFor(String id) {
+        if (id != null && (id.startsWith("GMT+") || id.startsWith("UTC+"))) {
+            int mins = parseGmtOffsetMinutes(id.substring(4));
+            if (mins != Integer.MIN_VALUE) return mins * 60 * 1000;
+        }
+        if (id != null && (id.startsWith("GMT-") || id.startsWith("UTC-"))) {
+            int mins = parseGmtOffsetMinutes(id.substring(4));
+            if (mins != Integer.MIN_VALUE) return -mins * 60 * 1000;
+        }
         if ("Asia/Shanghai".equals(id) ||
                 "Asia/Chongqing".equals(id) ||
                 "Asia/Harbin".equals(id)) {
@@ -90,6 +153,21 @@ public class TimeZone {
             return -8 * 60 * 60 * 1000;
         }
         return 0;
+    }
+
+    private static int parseGmtOffsetMinutes(String spec) {
+        if (spec == null || spec.isEmpty()) return Integer.MIN_VALUE;
+        try {
+            int colon = spec.indexOf(':');
+            if (colon >= 0) {
+                int hours = Integer.parseInt(spec.substring(0, colon));
+                int minutes = Integer.parseInt(spec.substring(colon + 1));
+                return hours * 60 + minutes;
+            }
+            return Integer.parseInt(spec) * 60;
+        } catch (NumberFormatException ignored) {
+            return Integer.MIN_VALUE;
+        }
     }
 
     // ---- overlay：ctor/SHORT/LONG/NO_TIMEZONE/getOffsets/toZoneId API 补全 ----

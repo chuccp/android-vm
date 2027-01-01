@@ -111,6 +111,7 @@ Value CtxGetExternalFilesDir(VMState& state, VObject* self, const Value* args, s
 Value CtxGetExternalFilesDirs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetExternalMediaDirs(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetFilesDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CtxGetFileStreamPath(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxOpenFileOutput(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxOpenFileInput(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetColor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

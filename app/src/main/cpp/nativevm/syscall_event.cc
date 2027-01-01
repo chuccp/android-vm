@@ -3,7 +3,17 @@
 #include "nativevm/syscall_internal.h"
 
 #include <poll.h>
+#include <sys/timerfd.h>
 #include <android/log.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#include <atomic>
+static bool NestEpollTraceEnabled() {
+  char value[8] = {0};
+  return __system_property_get("debug.nestvm.epolltrace", value) > 0 &&
+         value[0] == '1';
+}
+#endif
 
 namespace nestvm::nativevm {
 using namespace syscall_internal;
@@ -420,6 +430,19 @@ GuestSyscallResult GuestSyscallDispatcher::EpollCtl(uint64_t epoll_fd,
   if (epoll == files_.end() || !epoll->second.epoll) {
     return GuestSyscallResult::Error(EINVAL);
   }
+#if defined(__ANDROID__)
+  if (NestEpollTraceEnabled()) {
+    static std::atomic<uint64_t> ctl_logs{0};
+    if (ctl_logs.fetch_add(1) < 4000) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmEpoll",
+                          "ctl ep=%llu fd=%llu op=%d ev=0x%x data=0x%llx",
+                          static_cast<unsigned long long>(epoll_fd),
+                          static_cast<unsigned long long>(target_fd), operation,
+                          guest_event.events,
+                          static_cast<unsigned long long>(guest_event.data));
+    }
+  }
+#endif
   auto target = files_.find(target_fd);
   if (target == files_.end()) {
     return GuestSyscallResult::Error(EBADF);
@@ -451,6 +474,17 @@ GuestSyscallResult GuestSyscallDispatcher::EpollCtl(uint64_t epoll_fd,
     return GuestSyscallResult::Ok();
   }
   return GuestSyscallResult::Error(EINVAL);
+}
+
+void GuestSyscallDispatcher::NotifyFdWouldBlock(uint64_t guest_fd,
+                                               uint32_t clear_events) {
+  std::lock_guard<std::mutex> lock(fd_mutex_);
+  for (auto& set : epoll_sets_) {
+    auto interest = set.second.find(guest_fd);
+    if (interest != set.second.end()) {
+      interest->second.edge_reported &= ~clear_events;
+    }
+  }
 }
 
 GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
@@ -583,16 +617,18 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
     }
     constexpr uint32_t kGuestEpollEdgeTriggered = 0x80000000u;
     if ((candidates[index].events & kGuestEpollEdgeTriggered) != 0) {
-      bool previous = false;
+      uint32_t fresh = 0;
       {
         std::lock_guard<std::mutex> lock(fd_mutex_);
         auto &interests = epoll_sets_[epoll_fd];
         auto interest = interests.find(candidates[index].target_fd);
         if (interest == interests.end()) continue;
-        previous = interest->second.edge_ready;
-        interest->second.edge_ready = result_events != 0;
+        const uint32_t previous = interest->second.edge_reported;
+        fresh = result_events & ~previous;
+        interest->second.edge_reported = result_events;
       }
-      if (result_events != 0 && previous) continue;
+      if (fresh == 0) continue;
+      result_events = fresh;
     }
     if (result_events == 0) continue;
     GuestEpollEvent output{
@@ -602,6 +638,18 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
         events + static_cast<uint64_t>(written) * sizeof(GuestEpollEvent),
         &output, sizeof(output));
     ++written;
+#if defined(__ANDROID__)
+    if (NestEpollTraceEnabled()) {
+      static std::atomic<uint64_t> wait_logs{0};
+      if (wait_logs.fetch_add(1) < 6000) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmEpoll",
+                            "wait ep=%llu fd=%llu ev=0x%x",
+                            static_cast<unsigned long long>(epoll_fd),
+                            static_cast<unsigned long long>(candidates[index].target_fd),
+                            result_events);
+      }
+    }
+#endif
   }
   return GuestSyscallResult::Ok(static_cast<uint64_t>(written));
 }
@@ -703,13 +751,17 @@ GuestSyscallResult GuestSyscallDispatcher::TimerFdCreate(int clock_id,
       (flags & ~(kLinuxONonblock | kLinuxOCloexec)) != 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
-  auto timer = std::make_shared<TimerState>();
-  timer->clock_id = clock_id;
+  int host_flags = 0;
+  if ((flags & kLinuxONonblock) != 0) host_flags |= O_NONBLOCK;
+  if ((flags & kLinuxOCloexec) != 0) host_flags |= O_CLOEXEC;
+  const int host_fd = ::timerfd_create(clock_id, host_flags);
+  if (host_fd < 0) return GuestSyscallResult::Error(errno);
   std::lock_guard<std::mutex> lock(fd_mutex_);
   uint64_t guest_fd = 0;
   while (files_.find(guest_fd) != files_.end()) ++guest_fd;
   FdEntry entry;
-  entry.timer = std::move(timer);
+  entry.host_fd = host_fd;
+  entry.owned = true;
   entry.guest_path = "anon_inode:[timerfd]";
   entry.flags = flags;
   entry.close_on_exec = (flags & kLinuxOCloexec) != 0;
@@ -722,93 +774,31 @@ GuestSyscallResult GuestSyscallDispatcher::TimerFdSetTime(
   if ((flags & ~3) != 0 || new_value == 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
-  uint64_t interval_seconds = 0;
-  uint64_t interval_nanoseconds = 0;
-  uint64_t value_seconds = 0;
-  uint64_t value_nanoseconds = 0;
-  if (!address_space_.ReadU64(new_value, &interval_seconds) ||
-      !address_space_.ReadU64(new_value + 8, &interval_nanoseconds) ||
-      !address_space_.ReadU64(new_value + 16, &value_seconds) ||
-      !address_space_.ReadU64(new_value + 24, &value_nanoseconds) ||
-      interval_nanoseconds >= 1000000000 ||
-      value_nanoseconds >= 1000000000) {
-    return GuestSyscallResult::Error(EINVAL);
-  }
-  std::shared_ptr<TimerState> timer;
+  int host_fd = -1;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(timer_fd);
-    if (found == files_.end() || found->second.timer == nullptr) {
+    if (found == files_.end() || found->second.host_fd < 0) {
       return GuestSyscallResult::Error(EINVAL);
     }
-    timer = found->second.timer;
+    host_fd = found->second.host_fd;
   }
-  const auto now = std::chrono::steady_clock::now();
+  if (!address_space_.IsReadable(new_value, 32)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  if (old_value != 0 && !address_space_.IsWritable(old_value, 32)) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  itimerspec new_ts{};
+  itimerspec old_ts{};
+  if (!address_space_.Read(new_value, &new_ts, sizeof(new_ts))) {
+    return GuestSyscallResult::Error(EFAULT);
+  }
+  const int rc = ::timerfd_settime(host_fd, flags, &new_ts,
+                                   old_value != 0 ? &old_ts : nullptr);
+  if (rc != 0) return GuestSyscallResult::Error(errno);
   if (old_value != 0) {
-    uint64_t remaining_seconds = 0;
-    uint64_t remaining_nanoseconds = 0;
-    {
-      std::lock_guard<std::mutex> lock(timer->mutex);
-      RefreshTimer(*timer, now);
-      if (timer->armed && timer->next > now) {
-        const auto remaining = timer->next - now;
-        remaining_seconds =
-            std::chrono::duration_cast<std::chrono::seconds>(remaining).count();
-        remaining_nanoseconds =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                remaining - std::chrono::seconds(remaining_seconds))
-                .count();
-      }
-      const auto interval = timer->interval;
-      address_space_.WriteU64(old_value,
-                              std::chrono::duration_cast<std::chrono::seconds>(
-                                  interval)
-                                  .count());
-      address_space_.WriteU64(
-          old_value + 8,
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              interval - std::chrono::duration_cast<std::chrono::seconds>(
-                             interval))
-              .count());
-      address_space_.WriteU64(old_value + 16, remaining_seconds);
-      address_space_.WriteU64(old_value + 24, remaining_nanoseconds);
-    }
-  }
-  const auto relative =
-      std::chrono::seconds(value_seconds) +
-      std::chrono::nanoseconds(value_nanoseconds);
-  const auto interval =
-      std::chrono::seconds(interval_seconds) +
-      std::chrono::nanoseconds(interval_nanoseconds);
-  bool absolute = (flags & 1) != 0;
-  std::chrono::steady_clock::time_point next = now + relative;
-  if (absolute) {
-    if (timer->clock_id == 0) {
-      const auto real_now = std::chrono::system_clock::now();
-      const auto target = std::chrono::system_clock::time_point(
-          std::chrono::duration_cast<std::chrono::system_clock::duration>(
-              relative));
-      next = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                      target - real_now);
-    } else {
-      timespec monotonic{};
-      if (::clock_gettime(CLOCK_MONOTONIC, &monotonic) != 0) {
-        return GuestSyscallResult::Error(errno);
-      }
-      const auto current =
-          std::chrono::seconds(monotonic.tv_sec) +
-          std::chrono::nanoseconds(monotonic.tv_nsec);
-      next = now + (relative - current);
-    }
-  }
-  {
-    std::lock_guard<std::mutex> lock(timer->mutex);
-    timer->expirations = 0;
-    timer->armed = value_seconds != 0 || value_nanoseconds != 0;
-    timer->next = next;
-    timer->interval = interval;
-    timer->interval_timer = interval.count() > 0;
-    timer->changed.notify_all();
+    address_space_.Write(old_value, &old_ts, sizeof(old_ts));
   }
   return GuestSyscallResult::Ok();
 }
@@ -818,39 +808,20 @@ GuestSyscallResult GuestSyscallDispatcher::TimerFdGetTime(uint64_t timer_fd,
   if (output == 0 || !address_space_.IsWritable(output, 32)) {
     return GuestSyscallResult::Error(EFAULT);
   }
-  std::shared_ptr<TimerState> timer;
+  int host_fd = -1;
   {
     std::lock_guard<std::mutex> lock(fd_mutex_);
     auto found = files_.find(timer_fd);
-    if (found == files_.end() || found->second.timer == nullptr) {
+    if (found == files_.end() || found->second.host_fd < 0) {
       return GuestSyscallResult::Error(EINVAL);
     }
-    timer = found->second.timer;
+    host_fd = found->second.host_fd;
   }
-  const auto now = std::chrono::steady_clock::now();
-  std::lock_guard<std::mutex> lock(timer->mutex);
-  RefreshTimer(*timer, now);
-  const auto remaining =
-      timer->armed && timer->next > now
-          ? timer->next - now
-          : std::chrono::steady_clock::duration::zero();
-  const uint64_t remaining_seconds =
-      std::chrono::duration_cast<std::chrono::seconds>(remaining).count();
-  const uint64_t remaining_nanoseconds =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          remaining - std::chrono::seconds(remaining_seconds))
-          .count();
-  address_space_.WriteU64(
-      output,
-      std::chrono::duration_cast<std::chrono::seconds>(timer->interval).count());
-  address_space_.WriteU64(
-      output + 8,
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          timer->interval -
-          std::chrono::duration_cast<std::chrono::seconds>(timer->interval))
-          .count());
-  address_space_.WriteU64(output + 16, remaining_seconds);
-  address_space_.WriteU64(output + 24, remaining_nanoseconds);
+  itimerspec ts{};
+  if (::timerfd_gettime(host_fd, &ts) != 0) {
+    return GuestSyscallResult::Error(errno);
+  }
+  address_space_.Write(output, &ts, sizeof(ts));
   return GuestSyscallResult::Ok();
 }
 

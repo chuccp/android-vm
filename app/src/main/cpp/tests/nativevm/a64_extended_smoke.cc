@@ -1790,7 +1790,7 @@ bool TestStructuredMemory(A64Cpu& cpu, GuestAddressSpace& memory,
   // 回归：CAS 必须把内存旧值写回「期望寄存器 Xs」，而不是新值寄存器 Xt。旧实现
   // 写错寄存器后，调用方拿 Xs 判断 CAS 成败就永远成立——无锁队列的失败 CAS 被
   // 当成成功，同一个元素会被两个消费者同时取走并二次析构（实测高德地图引擎因此
-  // 在 libamapr.so 踩到虚表 deleting-dtor 槽位的 llvm.trap）。
+  // 在厂商 native 库踩到虚表 deleting-dtor 槽位的 llvm.trap）。
   memory.WriteU32(acquire_data, 7);
   A64CallResult casal_hit = Run(cpu, memory, base,
                                 {

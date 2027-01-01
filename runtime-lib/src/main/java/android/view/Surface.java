@@ -109,6 +109,11 @@ public class Surface {
         if (mSurfaceTexture != null) mSurfaceTexture.postBitmap(pendingBitmap);
     }
 
+    /** AOSP Parcelable：Surface 的 contents 描述恒为 0。 */
+    public int describeContents() {
+        return 0;
+    }
+
     @Override
     public String toString() {
         return "Surface(valid=" + valid + ", " + width + "x" + height + ")";

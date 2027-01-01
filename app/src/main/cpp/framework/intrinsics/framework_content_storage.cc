@@ -408,7 +408,13 @@ Value CRInsert(VMState& state, VObject* self, const Value* args, size_t n, bool*
   *ok = true;
   Value r{};
   VObject* provider = ResolveForUri(state, args, n, ok);
-  if (!*ok || provider == nullptr) return r;
+  if (provider == nullptr) {
+    // AOSP ContentResolver.insert：无 provider 时返回 null（不抛异常）。
+    if (state.HasPendingException()) state.ClearException();
+    *ok = true;
+    return r;
+  }
+  if (!*ok) return r;
   Value call[2] = {};
   if (n >= 1) call[0] = args[0];
   if (n >= 2) call[1] = args[1];
@@ -429,8 +435,15 @@ Value CRUpdate(VMState& state, VObject* self, const Value* args, size_t n, bool*
   (void)self;
   *ok = true;
   Value r{};
+  r.i = 0;
   VObject* provider = ResolveForUri(state, args, n, ok);
-  if (!*ok || provider == nullptr) return r;
+  if (provider == nullptr) {
+    // AOSP ContentResolver.update：无 provider 时返回 0。
+    if (state.HasPendingException()) state.ClearException();
+    *ok = true;
+    return r;
+  }
+  if (!*ok) return r;
   Value call[4] = {};
   if (n >= 1) call[0] = args[0];
   if (n >= 2) call[1] = args[1];
@@ -476,8 +489,15 @@ Value CRDelete(VMState& state, VObject* self, const Value* args, size_t n, bool*
   (void)self;
   *ok = true;
   Value r{};
+  r.i = 0;
   VObject* provider = ResolveForUri(state, args, n, ok);
-  if (!*ok || provider == nullptr) return r;
+  if (provider == nullptr) {
+    // AOSP ContentResolver.delete：无 provider 时返回 0。
+    if (state.HasPendingException()) state.ClearException();
+    *ok = true;
+    return r;
+  }
+  if (!*ok) return r;
   Value call[3] = {};
   if (n >= 1) call[0] = args[0];
   if (n >= 2) call[1] = args[1];
@@ -502,7 +522,13 @@ Value CRGetType(VMState& state, VObject* self, const Value* args, size_t n, bool
   *ok = true;
   Value r{};
   VObject* provider = ResolveForUri(state, args, n, ok);
-  if (!*ok || provider == nullptr) return r;
+  if (provider == nullptr) {
+    // AOSP ContentResolver.getType：无 provider 时返回 null。
+    if (state.HasPendingException()) state.ClearException();
+    *ok = true;
+    return r;
+  }
+  if (!*ok) return r;
   if (!CallVirtual(state, provider, "getType", {"Landroid/net/Uri;"}, "Ljava/lang/String;", args, 1,
                    &r)) {
     *ok = false;
@@ -599,7 +625,14 @@ Value CRCallUri(VMState& state, VObject* self, const Value* args, size_t n, bool
   *ok = true;
   Value r{};
   VObject* provider = ResolveForUri(state, args, n, ok);
-  if (!*ok || provider == nullptr) return r;
+  if (provider == nullptr) {
+    // AOSP ContentResolver.call(Uri,...)：无 provider 时记录警告并返回 null，
+    // 不向调用方抛 IllegalArgumentException（厂商桌面角标等探测会走此路）。
+    if (state.HasPendingException()) state.ClearException();
+    *ok = true;
+    return r;
+  }
+  if (!*ok) return r;
   ProviderProcessScope process_scope(state, AuthorityFromUri(state, args, n));
   Value call[3] = {};
   if (n >= 2) call[0] = args[1];
@@ -625,7 +658,13 @@ Value CRCallAuth(VMState& state, VObject* self, const Value* args, size_t n, boo
   }
   std::string auth = Mutf8Arg(args[0]);
   VObject* provider = ResolveProviderInstance(state, auth, auth, ok);
-  if (!*ok || provider == nullptr) return r;
+  if (provider == nullptr) {
+    // AOSP ContentResolver.call(String authority,...)：无 provider 返回 null。
+    if (state.HasPendingException()) state.ClearException();
+    *ok = true;
+    return r;
+  }
+  if (!*ok) return r;
   ProviderProcessScope process_scope(state, auth);
   Value call[3] = {};
   if (n >= 2) call[0] = args[1];
@@ -1181,7 +1220,7 @@ std::string CtxGetPackageNameString(VObject* self) {
     VField* base_f = FindInstanceField(c->klass, "mBase");
     c = base_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(c, base_f->offset)) : nullptr;
   }
-  return "";
+  return ContextPackageName();
 }
 
 // pkg = mBase 链包名（虚拟身份）；AOSP buildExternalStorageAppDirs 路径形
@@ -1298,6 +1337,29 @@ Value CtxGetDataDir(VMState& state, VObject* self, const Value* args, size_t n, 
 Value CtxGetFilesDir(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self; (void)args; (void)n;
   return CtxDirFace(state, "files", true, ok);
+}
+
+// Context.getFileStreamPath(name)：AOSP ContextImpl 语义，返回 <filesDir>/<name>
+// 的 File（files 目录取用即建）；拒绝空名以及以 '/' 开头的绝对路径。
+Value CtxGetFileStreamPath(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)self;
+  *ok = true;
+  std::string name = n >= 1 ? Mutf8Arg(args[0]) : std::string();
+  if (name.empty() || name[0] == '/') {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "invalid file name");
+    *ok = false;
+    return Value{};
+  }
+  const std::string dir = "/data/user/0/" + ContextPackageName() + "/files";
+  if (!EnsureDirPath(VmPathToHost(dir))) {
+    state.ThrowNew("Ljava/lang/IllegalStateException;", "cannot create dir " + dir);
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  r.ref = CtxMakeFile(state, dir + "/" + name, ok);
+  return r;
 }
 
 // Context.openFileOutput(name, mode)：<filesDir>/<name> FileOutputStream

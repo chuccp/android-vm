@@ -41,6 +41,7 @@ constexpr int ANDROID_LOG_FATAL = 7;
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/mman.h>
 #include <sys/utsname.h>
 
 #include <atomic>
@@ -2557,6 +2558,241 @@ Value OsLseek(VMState& state, VObject* self, const Value* args, size_t n, bool* 
   }
   r.l = static_cast<int64_t>(result);
   return r;
+}
+
+Value OsPosixFallocate(VMState& state, VObject* self, const Value* args,
+                       size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 3 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;",
+                   "Os.posix_fallocate: null FileDescriptor");
+    *ok = false;
+    return Value{};
+  }
+  const int fd = FDHostFd(static_cast<VObject*>(args[0].ref));
+  if (fd < 0) {
+    OsThrowErrno(state, "posix_fallocate", EBADF);
+    *ok = false;
+    return Value{};
+  }
+  const off_t offset = static_cast<off_t>(args[1].l);
+  const off_t length = static_cast<off_t>(args[2].l);
+  if (offset < 0 || length <= 0) {
+    OsThrowErrno(state, "posix_fallocate", EINVAL);
+    *ok = false;
+    return Value{};
+  }
+#if defined(__ANDROID__) || defined(__linux__)
+  int rc = ::posix_fallocate(fd, offset, length);
+  if (rc == -1) rc = errno;
+#else
+  int rc = 0;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    rc = errno;
+  } else if (offset + length > static_cast<off_t>(st.st_size)) {
+    if (::ftruncate(fd, offset + length) != 0) rc = errno;
+  }
+#endif
+  if (rc != 0) {
+    OsThrowErrno(state, "posix_fallocate", rc);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsMmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 6) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.mmap: missing arguments");
+    *ok = false;
+    return r;
+  }
+  const uintptr_t address = static_cast<uintptr_t>(args[0].l);
+  const size_t byte_count = static_cast<size_t>(args[1].l);
+  const int prot = args[2].i;
+  const int flags = args[3].i;
+  int hostfd = -1;
+  if (args[4].ref != nullptr) {
+    hostfd = FDHostFd(static_cast<VObject*>(args[4].ref));
+    if (hostfd < 0) {
+      OsThrowErrno(state, "mmap", EBADF);
+      *ok = false;
+      return r;
+    }
+  }
+  const off_t offset = static_cast<off_t>(args[5].l);
+  void* mapped = ::mmap(reinterpret_cast<void*>(address), byte_count, prot, flags,
+                        hostfd, offset);
+  if (mapped == MAP_FAILED) {
+    OsThrowErrno(state, "mmap", errno);
+    *ok = false;
+    return r;
+  }
+  r.l = static_cast<int64_t>(reinterpret_cast<intptr_t>(mapped));
+  return r;
+}
+
+Value OsMunmap(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.munmap: missing arguments");
+    *ok = false;
+    return Value{};
+  }
+  if (::munmap(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
+               static_cast<size_t>(args[1].l)) != 0) {
+    OsThrowErrno(state, "munmap", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsMprotect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.mprotect: missing arguments");
+    *ok = false;
+    return Value{};
+  }
+  if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
+                 static_cast<size_t>(args[1].l), args[2].i) != 0) {
+    OsThrowErrno(state, "mprotect", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsMsync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.msync: missing arguments");
+    *ok = false;
+    return Value{};
+  }
+  if (::msync(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
+              static_cast<size_t>(args[1].l), args[2].i) != 0) {
+    OsThrowErrno(state, "msync", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsMadvise(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.madvise: missing arguments");
+    *ok = false;
+    return Value{};
+  }
+  if (::madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
+                static_cast<size_t>(args[1].l), args[2].i) != 0) {
+    OsThrowErrno(state, "madvise", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsMlock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.mlock: missing arguments");
+    *ok = false;
+    return Value{};
+  }
+  if (::mlock(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
+              static_cast<size_t>(args[1].l)) != 0) {
+    OsThrowErrno(state, "mlock", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsMunlock(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "Os.munlock: missing arguments");
+    *ok = false;
+    return Value{};
+  }
+  if (::munlock(reinterpret_cast<void*>(static_cast<uintptr_t>(args[0].l)),
+                static_cast<size_t>(args[1].l)) != 0) {
+    OsThrowErrno(state, "munlock", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsFtruncate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 2 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.ftruncate: null FileDescriptor");
+    *ok = false;
+    return Value{};
+  }
+  const int fd = FDHostFd(static_cast<VObject*>(args[0].ref));
+  if (fd < 0) {
+    OsThrowErrno(state, "ftruncate", EBADF);
+    *ok = false;
+    return Value{};
+  }
+  if (::ftruncate(fd, static_cast<off_t>(args[1].l)) != 0) {
+    OsThrowErrno(state, "ftruncate", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsFsync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.fsync: null FileDescriptor");
+    *ok = false;
+    return Value{};
+  }
+  const int fd = FDHostFd(static_cast<VObject*>(args[0].ref));
+  if (fd < 0) {
+    OsThrowErrno(state, "fsync", EBADF);
+    *ok = false;
+    return Value{};
+  }
+  if (::fsync(fd) != 0) {
+    OsThrowErrno(state, "fsync", errno);
+    *ok = false;
+  }
+  return Value{};
+}
+
+Value OsFdatasync(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Os.fdatasync: null FileDescriptor");
+    *ok = false;
+    return Value{};
+  }
+  const int fd = FDHostFd(static_cast<VObject*>(args[0].ref));
+  if (fd < 0) {
+    OsThrowErrno(state, "fdatasync", EBADF);
+    *ok = false;
+    return Value{};
+  }
+  if (::fdatasync(fd) != 0) {
+    OsThrowErrno(state, "fdatasync", errno);
+    *ok = false;
+  }
+  return Value{};
 }
 
 Value OsGetxattr(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {

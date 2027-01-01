@@ -45,6 +45,12 @@ public class TelephonyManager {
     public static final int DATA_SUSPENDED = 3;
     public static final int DATA_DISCONNECTING = 4;
 
+    public static final int DATA_ACTIVITY_NONE = 0;
+    public static final int DATA_ACTIVITY_IN = 1;
+    public static final int DATA_ACTIVITY_OUT = 2;
+    public static final int DATA_ACTIVITY_INOUT = 3;
+    public static final int DATA_ACTIVITY_DORMANT = 4;
+
     public static final int CALL_STATE_IDLE = 0;
     public static final int CALL_STATE_RINGING = 1;
     public static final int CALL_STATE_OFFHOOK = 2;
@@ -183,6 +189,7 @@ public class TelephonyManager {
 
     public int getDataNetworkType() { return getNetworkType(); }
     public int getDataState() { return hostInt("dataState", DATA_DISCONNECTED); }
+    public int getDataActivity() { return hostInt("dataActivity", DATA_ACTIVITY_NONE); }
     public int getCallState() { return CALL_STATE_IDLE; }
     public boolean isDataEnabled() { return hostInt("dataEnabled", 0) != 0; }
     public boolean isDataEnabled(int subscriptionId) { return isDataEnabled(); }

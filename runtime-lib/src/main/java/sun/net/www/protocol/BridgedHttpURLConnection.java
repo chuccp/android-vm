@@ -305,8 +305,8 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             // 自定义 SSLSocketFactory（如 anet 的 TlsSniSocketFactory）只是包装
             // SNI/握手；连接建立后仍是标准 SSLSocket，可按同一主机+工厂类别复用。
             factoryPoolable = true;
-            // HTTPDNS/IP 直连 URL + 显式 Host 头：TLS SNI/证书校验必须使用 Host 的
-            // 主机名而不是 IP 字面量，否则网关后端按 SNI 路由/校验失败（render api 500）。
+            // IP 直连 URL 携带显式 Host 头时，TLS SNI 与证书校验应使用 Host
+            // 中的主机名而不是 IP 字面量，这与标准 HTTP 虚拟主机语义一致。
             String explicitHost = firstHeaderValue("host");
             if (explicitHost != null && isIpLiteral(host)) {
                 String h = explicitHost.trim();
@@ -327,9 +327,8 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
             virtualHost = host == null ? "" : host.toLowerCase(Locale.ROOT);
         }
         String tlsKey = https ? (tlsHost == null ? "" : tlsHost.toLowerCase(Locale.ROOT)) : "";
-        // HTTPDNS 时 URL 可能是 IP + 显式 Host: render.amap.com；与直连
-        // https://render.amap.com 的 SNI/虚拟主机相同，必须落进同一池键，
-        // 否则两类请求交替时仍会每个请求新建 TLS 连接。
+        // IP 直连伴随显式 Host 时，按 SNI 主机名与目标主机名构造池键，
+        // 使相同虚拟主机的请求可复用同一连接，与标准 HTTP 连接池语义一致。
         String key = (https ? "https" : "http") + "|" + (https ? tlsKey : host) + "|"
                 + virtualHost + "|" + port + "|"
                 + (https && factory != null ? factory.getClass().getName() : "");
@@ -761,11 +760,14 @@ public class BridgedHttpURLConnection extends HttpsURLConnection {
         } catch (Exception ignored) {
         }
         bodyStream = createBodyStream();
-        // AOSP/OkHttp 透明 gzip 语义：Content-Encoding: gzip 时在 getInputStream
-        // 之前解压，并移除 Content-Encoding/Content-Length（OkHttp BridgeInterceptor
-        // 同款），避免调用方读到压缩头后再次包裹 GZIPInputStream。
+        // AOSP/OkHttp 透明 gzip 语义：仅当请求未显式设置 Accept-Encoding、由底层代加的
+        // gzip 才透明解压并剥离 Content-Encoding/Content-Length。调用方自己声明
+        // Accept-Encoding: gzip 时保留压缩体与响应头，由调用方自行解压
+        // （与 OkHttp BridgeInterceptor 一致，避免调用方按头再次解压已解压数据）。
+        String requestAcceptEncoding = firstHeaderValue("accept-encoding");
         String ceHeader = header("Content-Encoding");
-        if (ceHeader != null && ceHeader.toLowerCase(Locale.ROOT).contains("gzip")) {
+        if (requestAcceptEncoding == null
+                && ceHeader != null && ceHeader.toLowerCase(Locale.ROOT).contains("gzip")) {
             try {
                 java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(bodyStream);
                 java.io.ByteArrayOutputStream plain = new java.io.ByteArrayOutputStream(16 * 1024);

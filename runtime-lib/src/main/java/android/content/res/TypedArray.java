@@ -80,11 +80,36 @@ public class TypedArray {
     }
 
     public int getResourceId(int index, int defValue) {
-        return getInt(index, defValue);
+        if (index < 0 || index >= this.mLength || this.mData == null) return defValue;
+        int base = index * 6;
+        if (base + 1 >= this.mData.length) return defValue;
+        int type = this.mData[base];
+        int data = this.mData[base + 1];
+        if (type == TypedValue.TYPE_REFERENCE) return data;
+        return defValue;
     }
 
     public int getColor(int index, int defValue) {
-        return getInt(index, defValue);
+        if (index < 0 || index >= this.mLength || this.mData == null) return defValue;
+        int base = index * 6;
+        if (base + 1 >= this.mData.length) return defValue;
+        int type = this.mData[base];
+        int data = this.mData[base + 1];
+        if (type == TypedValue.TYPE_INT_COLOR_ARGB8
+                || type == TypedValue.TYPE_INT_COLOR_RGB8
+                || type == TypedValue.TYPE_INT_COLOR_ARGB4
+                || type == TypedValue.TYPE_INT_COLOR_RGB4) {
+            return data;
+        }
+        if (type == TypedValue.TYPE_REFERENCE && this.mResources != null) {
+            try {
+                return this.mResources.getColor(data);
+            } catch (RuntimeException e) {
+                return defValue;
+            }
+        }
+        if (type == TypedValue.TYPE_NULL) return defValue;
+        return data;
     }
 
     public ColorStateList getColorStateList(int index) {
@@ -139,27 +164,31 @@ public class TypedArray {
     }
 
     public int getType(int index) {
-        Object v = getValueOrNull(index);
-        if (v == null) return TypedValue.TYPE_NULL;
-        if (v instanceof Integer) return TypedValue.TYPE_INT_DEC;
-        if (v instanceof Float) return TypedValue.TYPE_FLOAT;
-        if (v instanceof String) return TypedValue.TYPE_STRING;
-        return TypedValue.TYPE_NULL;
+        if (index < 0 || index >= this.mLength || this.mData == null) return TypedValue.TYPE_NULL;
+        int base = index * 6;
+        if (base + 1 >= this.mData.length) return TypedValue.TYPE_NULL;
+        return this.mData[base];
     }
 
     public boolean getValue(int index, TypedValue outValue) {
-        Object v = getValueOrNull(index);
-        if (v == null) return false;
+        if (index < 0 || index >= this.mLength || this.mData == null) return false;
+        int base = index * 6;
+        if (base + 1 >= this.mData.length) return false;
+        int type = this.mData[base];
+        int data = this.mData[base + 1];
+        if (type == TypedValue.TYPE_NULL) return false;
         if (outValue != null) {
-            if (v instanceof Integer) {
-                outValue.type = TypedValue.TYPE_INT_DEC;
-                outValue.data = (Integer) v;
-            } else if (v instanceof Float) {
-                outValue.type = TypedValue.TYPE_FLOAT;
-                outValue.data = Float.floatToRawIntBits((Float) v);
-            } else if (v instanceof String) {
-                outValue.type = TypedValue.TYPE_STRING;
-                outValue.string = (String) v;
+            outValue.type = type;
+            if (type == TypedValue.TYPE_STRING) {
+                outValue.string = (this.mStrings != null && data >= 0
+                        && data < this.mStrings.length) ? this.mStrings[data] : null;
+                outValue.data = 0;
+            } else {
+                outValue.string = null;
+                outValue.data = data;
+            }
+            if (type == TypedValue.TYPE_REFERENCE) {
+                outValue.resourceId = data;
             }
         }
         return true;

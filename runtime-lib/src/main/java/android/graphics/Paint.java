@@ -170,6 +170,43 @@ public class Paint {
         return this.mColor;
     }
 
+    /**
+     * AOSP API 29+：以 ColorLong（低 6 位色彩空间 id + 10 位 ARGB 分量）设置颜色。
+     * Compose 等框架用它传宽色域颜色；sRGB 路径与本机 ARGB 状态面互相转换。
+     */
+    public void setColor(long color) {
+        // 宽色域转换路径会把 ARGB int 符号扩展成 long；其余按 ColorLong 解码。
+        if ((color >> 32) == 0xFFFFFFFFL) {
+            setColor((int) color);
+            return;
+        }
+        int a = (int) ((color >> 6) & 0x3FFL);
+        int r = (int) ((color >> 16) & 0x3FFL);
+        int g = (int) ((color >> 26) & 0x3FFL);
+        int b = (int) ((color >> 36) & 0x3FFL);
+        setColor(((scale10To8(a) << 24) | (scale10To8(r) << 16)
+                | (scale10To8(g) << 8) | scale10To8(b)));
+    }
+
+    public long getColorLong() {
+        int a = (mColor >>> 24) & 0xFF;
+        int r = (mColor >> 16) & 0xFF;
+        int g = (mColor >> 8) & 0xFF;
+        int b = mColor & 0xFF;
+        return ((long) scale8To10(a) << 6)
+                | ((long) scale8To10(r) << 16)
+                | ((long) scale8To10(g) << 26)
+                | ((long) scale8To10(b) << 36);
+    }
+
+    private static int scale10To8(int v) {
+        return (v * 255 + 511) / 1023;
+    }
+
+    private static int scale8To10(int v) {
+        return (v * 1023 + 127) / 255;
+    }
+
     public void setARGB(int a, int r, int g, int b) {
         setColor((a << 24) | (r << 16) | (g << 8) | b);
     }

@@ -272,7 +272,7 @@ GuestSyscallDispatcher::SendTo(uint64_t guest_fd, uint64_t buffer,
     struct stat st{};
     if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
       static std::atomic<uint64_t> io_logs{0};
-      if (io_logs.fetch_add(1) < 600) {
+      if (length != 1 && io_logs.fetch_add(1) < 3000) {
         const unsigned char* p = reinterpret_cast<const unsigned char*>(
             receive ? reinterpret_cast<const void*>(buffer)
                     : reinterpret_cast<const void*>(buffer));
@@ -290,8 +290,15 @@ GuestSyscallDispatcher::SendTo(uint64_t guest_fd, uint64_t buffer,
     }
   }
 #endif
-  return result < 0 ? GuestSyscallResult::Error(errno)
-                    : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+  if (result < 0) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
+      NotifyFdWouldBlock(guest_fd,
+                         receive ? kGuestEpollIn : kGuestEpollOut);
+    }
+    return GuestSyscallResult::Error(error);
+  }
+  return GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
 
 GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
@@ -371,6 +378,17 @@ GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
       offset += GuestControlAlign(header.length);
     }
   }
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+    static std::atomic<uint64_t> smsg_logs{0};
+    if (smsg_logs.fetch_add(1) < 1000) {
+      size_t total = 0;
+      for (const auto& v : vectors) total += v.iov_len;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                          "sendmsg gfd=%llu hfd=%d iovs=%zu bytes=%zu flags=0x%x",
+                          static_cast<unsigned long long>(guest_fd), host_fd,
+                          vectors.size(), total, flags);
+    }
+  }
   msghdr host{};
   host.msg_name = guest.name == 0 ? nullptr
                                   : reinterpret_cast<void *>(guest.name);
@@ -387,8 +405,14 @@ GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
     return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result = ::sendmsg(host_fd, &host, flags);
-  return result < 0 ? GuestSyscallResult::Error(errno)
-                    : GuestSyscallResult::Ok(static_cast<uint64_t>(result));
+  if (result < 0) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
+      NotifyFdWouldBlock(guest_fd, kGuestEpollOut);
+    }
+    return GuestSyscallResult::Error(error);
+  }
+  return GuestSyscallResult::Ok(static_cast<uint64_t>(result));
 }
 
 GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
@@ -396,6 +420,14 @@ GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
                                                    int flags) {
   const int host_fd = HostFd(guest_fd);
   if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
+  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+    static std::atomic<uint64_t> rmsg_logs{0};
+    if (rmsg_logs.fetch_add(1) < 1000) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                          "recvmsg gfd=%llu hfd=%d flags=0x%x",
+                          static_cast<unsigned long long>(guest_fd), host_fd, flags);
+    }
+  }
   GuestMsgHdr guest{};
   if (!address_space_.Read(message, &guest, sizeof(guest)) ||
       guest.iov_length > 1024 || guest.control_length > 65536 ||
@@ -436,7 +468,13 @@ GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
     return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result = ::recvmsg(host_fd, &host, flags);
-  if (result < 0) return GuestSyscallResult::Error(errno);
+  if (result < 0) {
+    const int error = errno;
+    if (error == EAGAIN || error == EWOULDBLOCK) {
+      NotifyFdWouldBlock(guest_fd, kGuestEpollIn);
+    }
+    return GuestSyscallResult::Error(error);
+  }
 
   std::vector<uint32_t> passed_fds;
   std::vector<int> host_received_fds;

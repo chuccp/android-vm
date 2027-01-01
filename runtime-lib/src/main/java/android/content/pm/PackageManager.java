@@ -109,6 +109,19 @@ public class PackageManager {
         return getApplicationInfo(packageName, 0);
     }
 
+    public String getInstallerPackageName(String packageName) {
+        return null;
+    }
+
+    public InstallSourceInfo getInstallSourceInfo(String packageName)
+            throws NameNotFoundException {
+        if (!isInstalledPackage(packageName)) {
+            throw new NameNotFoundException(packageName);
+        }
+        return new InstallSourceInfo(null, null, null, null,
+                InstallSourceInfo.PACKAGE_SOURCE_OTHER);
+    }
+
     /**
      * AOSP PackageManager.getText(packageName, resid, appInfo)：资源面尚未在 VM 接线，
      * 查无即 null（不伪造文案）。

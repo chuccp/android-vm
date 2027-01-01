@@ -2366,6 +2366,34 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
                            int32_t fill_type, VObject* paint,
                            const nestvm::runtime::SkiaShaderSpec& shader) {
   if (canvas == nullptr || commands.empty()) return false;
+  // Canvas(Bitmap) 光栅化没有 Skia 的 CTM 栈：先把路径点按当前 canvas 矩阵
+  // 变换到设备空间，再把同一 CTM 合成进 shader 局部矩阵（AOSP 语义：
+  // shader 坐标同样受 canvas 变换影响）。否则 scale/translate 后画圆角图会
+  // 出现位图只覆盖左上角、其余按 CLAMP 拉伸的花屏。
+  float ctm[6];
+  canvas->GetMatrix6(ctm);
+  const bool identity_ctm =
+      ctm[0] == 1.0f && ctm[1] == 0.0f && ctm[2] == 0.0f &&
+      ctm[3] == 1.0f && ctm[4] == 0.0f && ctm[5] == 0.0f;
+  std::vector<float> device_commands;
+  const std::vector<float>* raster_commands = &commands;
+  if (!identity_ctm) {
+    device_commands = commands;
+    size_t c = 0;
+    while (c < device_commands.size()) {
+      int32_t verb = static_cast<int32_t>(device_commands[c++]);
+      int32_t points = verb == 0 || verb == 1 ? 1 : verb == 2 ? 2 : verb == 3 ? 3 : 0;
+      if (c + static_cast<size_t>(points) * 2 > device_commands.size()) break;
+      for (int32_t i = 0; i < points; ++i) {
+        const float x = device_commands[c];
+        const float y = device_commands[c + 1];
+        device_commands[c] = ctm[0] * x + ctm[2] * y + ctm[4];
+        device_commands[c + 1] = ctm[1] * x + ctm[3] * y + ctm[5];
+        c += 2;
+      }
+    }
+    raster_commands = &device_commands;
+  }
   float min_x = std::numeric_limits<float>::max();
   float min_y = std::numeric_limits<float>::max();
   float max_x = std::numeric_limits<float>::lowest();
@@ -2377,13 +2405,13 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
     max_x = std::max(max_x, x);
     max_y = std::max(max_y, y);
   };
-  while (cursor < commands.size()) {
-    int32_t verb = static_cast<int32_t>(commands[cursor++]);
+  while (cursor < raster_commands->size()) {
+    int32_t verb = static_cast<int32_t>((*raster_commands)[cursor++]);
     int32_t points = verb == 0 || verb == 1 ? 1 : verb == 2 ? 2 : verb == 3 ? 3 : 0;
-    if (cursor + static_cast<size_t>(points) * 2 > commands.size()) break;
+    if (cursor + static_cast<size_t>(points) * 2 > raster_commands->size()) break;
     for (int32_t i = 0; i < points; ++i) {
-      const float x = commands[cursor++];
-      const float y = commands[cursor++];
+      const float x = (*raster_commands)[cursor++];
+      const float y = (*raster_commands)[cursor++];
       include(x, y);
     }
   }
@@ -2403,6 +2431,17 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
     return false;
   }
   nestvm::runtime::SkiaShaderSpec host_shader = shader;
+  if (!identity_ctm && host_shader.type == nestvm::runtime::SkiaShaderSpec::Type::kBitmap) {
+    const float* bm = shader.bitmap_matrix;
+    float out[6];
+    out[0] = ctm[0] * bm[0] + ctm[2] * bm[1];
+    out[1] = ctm[1] * bm[0] + ctm[3] * bm[1];
+    out[2] = ctm[0] * bm[2] + ctm[2] * bm[3];
+    out[3] = ctm[1] * bm[2] + ctm[3] * bm[3];
+    out[4] = ctm[0] * bm[4] + ctm[2] * bm[5] + ctm[4];
+    out[5] = ctm[1] * bm[4] + ctm[3] * bm[5] + ctm[5];
+    std::memcpy(host_shader.bitmap_matrix, out, sizeof(out));
+  }
   int32_t blend_mode = -1;
   if (canvas->has_external_pixels()) {
     blend_mode = shader.blend_mode;
@@ -2410,7 +2449,7 @@ bool RasterizePathCommands(Canvas* canvas, const std::vector<float>& commands,
   }
   std::vector<int32_t> pixels;
   const bool skia_ok = nestvm::runtime::RequestSkiaPathRaster(
-      commands, fill_type, left, top, width, height, PaintColor(paint),
+      *raster_commands, fill_type, left, top, width, height, PaintColor(paint),
       stroke, style, PaintStrokeCapOrdinal(paint),
       PaintStrokeJoinOrdinal(paint), PaintAntiAlias(paint), &pixels,
       &host_shader);

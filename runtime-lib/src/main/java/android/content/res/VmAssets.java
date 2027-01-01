@@ -14,4 +14,7 @@ public final class VmAssets {
 
     /** assets/<name> 的 APK fd + 数据区间：{fd, startOffset, length}；查无/压缩返回 null。 */
     public static native long[] openFd(String fileName);
+
+    /** APK 内资源 XML（res/...）解析为 XmlResourceParser；查无/解析失败返回 null。 */
+    public static native XmlResourceParser openXmlResourceParser(String apkPath, String fileName);
 }

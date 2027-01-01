@@ -838,14 +838,11 @@ VClass* ClassLinker::FindClassViaJavaLoadClass(VMState* state, VObject* loader,
     last_error_ = "loadClass: broken loader returned null for " + dot;
     return nullptr;
   }
-  if (got->descriptor != desc) {
-    st->ThrowNew("Ljava/lang/NoClassDefFoundError;",
-                 "loadClass returned " + got->descriptor + " instead of " + desc);
-    last_error_ = "loadClass: descriptor mismatch for " + dot;
-    return nullptr;
-  }
-  // race-safe 插入：输掉竞争复用胜者。
-  {
+  // AOSP ClassLoader.loadClass 契约只要求返回 Class 对象，不要求其名字与
+  // 请求名一致：自定义 ClassLoader 可以返回替代类（组件工厂/热修复/桩实现）。
+  // 此时不要把它登记到被请求描述符的全局类表，避免污染真实定义。
+  if (got->descriptor == desc) {
+    // race-safe 插入：输掉竞争复用胜者。
     runtime_lib::VmSharedMutexUniqueLock lock(class_mu_);
     auto it = class_table_.find(desc);
     if (it != class_table_.end()) return it->second;
@@ -1269,14 +1266,40 @@ VMethod* ClassLinker::ResolveMethod(dex::DexFile* dex, uint32_t method_idx, VMSt
       };
       for (auto& m : klass->direct_methods) append_sig(m, 'D');
       for (auto& m : klass->virtual_methods) append_sig(m, 'V');
+      std::string want_sig = target.name + "(";
+      for (size_t i = 0; i < target.param_types.size(); ++i) {
+        if (i) want_sig += ",";
+        want_sig += target.param_types[i];
+      }
+      want_sig += ")" + target.return_type;
+      std::string same_name;
+      for (auto& m : klass->direct_methods) {
+        if (m.name == target.name) {
+          same_name += "D" + m.name + "(";
+          for (size_t i = 0; i < m.param_types.size(); ++i) {
+            if (i) same_name += ",";
+            same_name += m.param_types[i];
+          }
+          same_name += ")" + m.return_type + ";";
+        }
+      }
+      for (auto& m : klass->virtual_methods) {
+        if (m.name == target.name) {
+          same_name += "V" + m.name + "(";
+          for (size_t i = 0; i < m.param_types.size(); ++i) {
+            if (i) same_name += ",";
+            same_name += m.param_types[i];
+          }
+          same_name += ")" + m.return_type + ";";
+        }
+      }
       __android_log_print(ANDROID_LOG_INFO, "NestVmMethodMiss",
-                          "klass=%s status=%d direct=%zu virtual=%zu dex=%p idx=%u loader=%p want=%s(%zu)ret=%s methods=%s",
+                          "klass=%s status=%d direct=%zu virtual=%zu dex=%p idx=%u loader=%p want=%s same_name=[%s]",
                           klass->descriptor.c_str(), (int)klass->status,
                           klass->direct_methods.size(), klass->virtual_methods.size(),
                           (void*)klass->dex_file, klass->class_def_idx,
-                          (void*)klass->class_loader, target.name.c_str(),
-                          target.param_types.size(), target.return_type.c_str(),
-                          names.c_str());
+                          (void*)klass->class_loader, want_sig.c_str(),
+                          same_name.c_str());
     }
 #endif
   }
@@ -1531,6 +1554,21 @@ bool ClassLinker::InitializeClassImpl(VClass* klass, VMState* state, void* me) {
                          (unsigned long long)(clinit_ns / 1000000));
     }
     if (!clinit_ok) {
+#if defined(__ANDROID__)
+      ObjHeader* pending = state->pending_exception;
+      const char* pending_desc =
+          (pending != nullptr && pending->klass != nullptr)
+              ? pending->klass->descriptor.c_str()
+              : "(none)";
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmClinitFail",
+                          "klass=%s ex=%s cancelled=%d",
+                          klass->descriptor.c_str(), pending_desc,
+                          GuestExecutionCancelled() ? 1 : 0);
+      for (const std::string& frame : state->last_throw_backtrace) {
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmClinitFail", "  at %s",
+                            frame.c_str());
+      }
+#endif
       // <clinit> 异常：包装留给调用方（docs 03 章 12），这里记录 erroneous 语义
       FinishClinit(klass, ClassStatus::kResolved);
       return false;

@@ -33,6 +33,7 @@
 #include <pwd.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <android/choreographer.h>
 #include <EGL/egl.h>
 #include <dlfcn.h>
 #include "core/object_access.h"
@@ -230,6 +231,7 @@ struct HostMediaApi {
   void (*format_setFloat)(void *, const char *, float) = nullptr;
   void (*format_setBuffer)(void *, const char *, const void *, size_t) = nullptr;
   void *(*codec_createDecoderByType)(const char *) = nullptr;
+  void *(*codec_createEncoderByType)(const char *) = nullptr;
   int (*codec_configure)(void *, void *, void *, void *, uint32_t) = nullptr;
   int (*codec_start)(void *) = nullptr;
   int (*codec_stop)(void *) = nullptr;
@@ -273,6 +275,8 @@ HostMediaApi &HostMedia() {
     NESTVM_LOAD_MEDIA(format_setBuffer, "AMediaFormat_setBuffer");
     NESTVM_LOAD_MEDIA(codec_createDecoderByType,
                      "AMediaCodec_createDecoderByType");
+    NESTVM_LOAD_MEDIA(codec_createEncoderByType,
+                     "AMediaCodec_createEncoderByType");
     NESTVM_LOAD_MEDIA(codec_configure, "AMediaCodec_configure");
     NESTVM_LOAD_MEDIA(codec_start, "AMediaCodec_start");
     NESTVM_LOAD_MEDIA(codec_stop, "AMediaCodec_stop");
@@ -444,10 +448,14 @@ void *ResolveHostGraphicsSymbol(const std::string &name) {
       ::dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
   static void *const egl =
       ::dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+  static void *const nativewindow =
+      ::dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
   void *fn = ::dlsym(RTLD_DEFAULT, name.c_str());
   if (fn == nullptr && gles3 != nullptr) fn = ::dlsym(gles3, name.c_str());
   if (fn == nullptr && gles2 != nullptr) fn = ::dlsym(gles2, name.c_str());
   if (fn == nullptr && egl != nullptr) fn = ::dlsym(egl, name.c_str());
+  if (fn == nullptr && nativewindow != nullptr)
+    fn = ::dlsym(nativewindow, name.c_str());
   if (fn == nullptr) {
     fn = reinterpret_cast<void *>(
         reinterpret_cast<uintptr_t>(::eglGetProcAddress(name.c_str())));
@@ -578,6 +586,37 @@ bool HostGraphicsSymbolAvailable(const std::string &name) {
   (void)name;
   return false;
 #endif
+}
+
+struct GuestALooperReg {
+  ALooper *looper;
+  int guest_fd;
+  int host_fd;
+  ALooper_callbackFunc guest_cb;
+  void *guest_data;
+};
+
+std::mutex g_guest_alooper_mutex;
+std::map<std::pair<uintptr_t, int>, GuestALooperReg *> g_guest_alooper_regs;
+
+int GuestALooperTrampoline(int host_fd, int events, void *data) {
+  GuestALooperReg *reg = static_cast<GuestALooperReg *>(data);
+  if (reg == nullptr) return 0;
+  int result = 0;
+  if (reg->guest_cb != nullptr) {
+    result = reg->guest_cb(reg->guest_fd, events, reg->guest_data);
+  }
+  if (result == 0) {
+    std::lock_guard<std::mutex> lock(g_guest_alooper_mutex);
+    auto key = std::make_pair(reinterpret_cast<uintptr_t>(reg->looper),
+                              reg->guest_fd);
+    auto it = g_guest_alooper_regs.find(key);
+    if (it != g_guest_alooper_regs.end() && it->second == reg) {
+      g_guest_alooper_regs.erase(it);
+    }
+    delete reg;
+  }
+  return result;
 }
 
 bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
@@ -1105,17 +1144,22 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       }
       return finish(set_result(0));
     }
-    if (name == "AMediaCodec_createDecoderByType") {
+    if (name == "AMediaCodec_createDecoderByType" ||
+        name == "AMediaCodec_createEncoderByType") {
       const std::string mime = read_string(cpu.ReadX(0));
       uint64_t result = 0;
-      if (api.codec_createDecoderByType != nullptr) {
-        void *codec = api.codec_createDecoderByType(mime.c_str());
-        if (codec != nullptr) {
-          result = NextMediaHandle()++;
-          GuestMediaCodecEntry entry;
-          entry.host = codec;
-          GuestMediaCodecs()[result] = std::move(entry);
-        }
+      void *codec = nullptr;
+      if (name == "AMediaCodec_createEncoderByType") {
+        if (api.codec_createEncoderByType != nullptr)
+          codec = api.codec_createEncoderByType(mime.c_str());
+      } else if (api.codec_createDecoderByType != nullptr) {
+        codec = api.codec_createDecoderByType(mime.c_str());
+      }
+      if (codec != nullptr) {
+        result = NextMediaHandle()++;
+        GuestMediaCodecEntry entry;
+        entry.host = codec;
+        GuestMediaCodecs()[result] = std::move(entry);
       }
       return finish(set_result(result));
     }
@@ -5304,6 +5348,10 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
       out_events = 0;
       out_data = nullptr;
       result = 1;  // ALOOPER_POLL_WAKE
+    } else if (out_fd >= 0) {
+      // 宿主 ALooper 返回的是宿主 fd，投影回 guest fd 号。
+      const uint64_t guest_fd = syscalls_->GuestFdForHostFd(out_fd);
+      if (guest_fd != UINT64_MAX) out_fd = static_cast<int>(guest_fd);
     }
     if (out_fd_addr != 0 && address_space_.IsWritable(out_fd_addr, 4))
       address_space_.WriteU32(out_fd_addr, static_cast<uint32_t>(out_fd));
@@ -5317,6 +5365,32 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(set_result(reinterpret_cast<uint64_t>(
         ALooper_prepare(static_cast<int>(cpu.ReadX(0))))));
   }
+  if (name == "AChoreographer_postFrameCallback") {
+    return finish(set_result(0));
+  }
+  if (name == "AChoreographer_getInstance") {
+    return finish(set_result(reinterpret_cast<uint64_t>(::AChoreographer_getInstance())));
+  }
+  if (name == "ALooper_wake") {
+    ::ALooper_wake(reinterpret_cast<ALooper*>(cpu.ReadX(0)));
+    return finish(set_result(0));
+  }
+  if (name == "ALooper_forThread") {
+    return finish(set_result(reinterpret_cast<uint64_t>(::ALooper_forThread())));
+  }
+  if (name == "fesetenv" || name == "fegetenv" ||
+      name == "feclearexcept" || name == "feraiseexcept" ||
+      name == "fetestexcept") {
+    return finish(set_result(0));
+  }
+  if (name == "_Exit") {
+    // guest 进程级 _Exit：AOSP 语义为终止调用进程且不返回。单进程 VM 中不能
+    // 直接终止宿主，记录后返回 0 让调用方继续走错误收尾路径。
+    __android_log_print(ANDROID_LOG_INFO, "NestVmNative",
+                        "_Exit(%llu) ignored in guest runtime",
+                        (unsigned long long)cpu.ReadX(0));
+    return finish(set_result(0));
+  }
   if (name == "ALooper_acquire") {
     ALooper_acquire(reinterpret_cast<ALooper *>(cpu.ReadX(0)));
     return finish(set_result(0));
@@ -5326,17 +5400,54 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(set_result(0));
   }
   if (name == "ALooper_addFd") {
-    return finish(set_result(static_cast<uint64_t>(ALooper_addFd(
-        reinterpret_cast<ALooper *>(cpu.ReadX(0)),
-        static_cast<int>(cpu.ReadX(1)), static_cast<int>(cpu.ReadX(2)),
-        static_cast<int>(cpu.ReadX(3)),
-        reinterpret_cast<ALooper_callbackFunc>(cpu.ReadX(4)),
-        reinterpret_cast<void *>(cpu.ReadX(5))))));
+    ALooper *looper = reinterpret_cast<ALooper *>(cpu.ReadX(0));
+    const int guest_fd = static_cast<int>(cpu.ReadX(1));
+    const int ident = static_cast<int>(cpu.ReadX(2));
+    const int events = static_cast<int>(cpu.ReadX(3));
+    ALooper_callbackFunc guest_cb =
+        reinterpret_cast<ALooper_callbackFunc>(cpu.ReadX(4));
+    void *guest_data = reinterpret_cast<void *>(cpu.ReadX(5));
+    const int host_fd = guest_fd >= 0 ? syscalls_->HostFd(guest_fd) : -1;
+    if (guest_fd >= 0 && host_fd < 0) {
+      errno = EBADF;
+      return finish(set_result(static_cast<uint64_t>(-1)));
+    }
+    GuestALooperReg *reg = new GuestALooperReg{
+        looper, guest_fd, host_fd, guest_cb, guest_data};
+    const int rc = ::ALooper_addFd(
+        looper, host_fd, ident, events,
+        guest_cb != nullptr ? GuestALooperTrampoline : nullptr, reg);
+    if (rc < 0) {
+      delete reg;
+    } else {
+      std::lock_guard<std::mutex> lock(g_guest_alooper_mutex);
+      auto key = std::make_pair(reinterpret_cast<uintptr_t>(looper), guest_fd);
+      auto old = g_guest_alooper_regs.find(key);
+      if (old != g_guest_alooper_regs.end()) {
+        delete old->second;
+        old->second = reg;
+      } else {
+        g_guest_alooper_regs.emplace(key, reg);
+      }
+    }
+    return finish(set_result(static_cast<uint64_t>(rc)));
   }
   if (name == "ALooper_removeFd") {
+    ALooper *looper = reinterpret_cast<ALooper *>(cpu.ReadX(0));
+    const int guest_fd = static_cast<int>(cpu.ReadX(1));
+    int host_fd = guest_fd >= 0 ? syscalls_->HostFd(guest_fd) : -1;
+    {
+      std::lock_guard<std::mutex> lock(g_guest_alooper_mutex);
+      auto key = std::make_pair(reinterpret_cast<uintptr_t>(looper), guest_fd);
+      auto it = g_guest_alooper_regs.find(key);
+      if (it != g_guest_alooper_regs.end()) {
+        host_fd = it->second->host_fd;
+        delete it->second;
+        g_guest_alooper_regs.erase(it);
+      }
+    }
     return finish(set_result(static_cast<uint64_t>(
-        ALooper_removeFd(reinterpret_cast<ALooper *>(cpu.ReadX(0)),
-                         static_cast<int>(cpu.ReadX(1))))));
+        host_fd >= 0 ? ALooper_removeFd(looper, host_fd) : -1)));
   }
   if (name == "android_fdsan_exchange_owner_tag") {
     // 不要转发到宿主 libc：guest 的 fd 编号与宿主 fd 表并不隔离，

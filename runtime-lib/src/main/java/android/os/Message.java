@@ -9,6 +9,7 @@ public final class Message {
     public int arg1;
     public int arg2;
     public Object obj;
+    public Messenger replyTo;
 
     Handler target;
     Runnable callback;
@@ -46,6 +47,7 @@ public final class Message {
         message.arg1 = source.arg1;
         message.arg2 = source.arg2;
         message.obj = source.obj;
+        message.replyTo = source.replyTo;
         message.target = source.target;
         message.callback = source.callback;
         message.flags = source.flags & ~(FLAG_IN_USE | FLAG_REMOVED);
@@ -103,6 +105,7 @@ public final class Message {
         arg1 = 0;
         arg2 = 0;
         obj = null;
+        replyTo = null;
         target = null;
         callback = null;
         when = 0;
@@ -124,6 +127,7 @@ public final class Message {
         arg1 = source.arg1;
         arg2 = source.arg2;
         obj = source.obj;
+        replyTo = source.replyTo;
         flags = source.flags & ~(FLAG_IN_USE | FLAG_REMOVED);
         data = source.data == null ? null : new Bundle(source.data);
     }

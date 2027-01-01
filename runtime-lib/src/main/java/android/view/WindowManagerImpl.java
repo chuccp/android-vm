@@ -2,6 +2,10 @@ package android.view;
 
 /** Minimal WindowManager implementation (VM single-window bridge surface). */
 public class WindowManagerImpl implements WindowManager {
+    @Override
+    public boolean hasWindowExtensionsEnabled() {
+        return false;
+    }
     public WindowManagerImpl() {
     }
 

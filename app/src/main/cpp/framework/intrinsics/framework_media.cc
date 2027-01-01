@@ -314,6 +314,21 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
     VObject* kg = NewLibObject(state, "Landroid/app/KeyguardManager;", {}, nullptr, 0, &kg_ok);
     if (kg == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(kg);
+  } else if (name == "camera") {
+    // AOSP Context.CAMERA_SERVICE = "camera"：lib CameraManager（无摄像头设备）。
+    bool cm_ok = true;
+    VObject* cm = NewLibObject(state, "Landroid/hardware/camera2/CameraManager;", {},
+                               nullptr, 0, &cm_ok);
+    if (cm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(cm);
+  } else if (name == "batterymanager") {
+    // AOSP Context.BATTERY_SERVICE = "batterymanager"：lib BatteryManager（电量
+    // 属性由框架默认值投影；缺此返回 null → 性能采样调用 getIntProperty NPE）。
+    bool bm_ok = true;
+    VObject* bm = NewLibObject(state, "Landroid/os/BatteryManager;", {}, nullptr, 0,
+                               &bm_ok);
+    if (bm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(bm);
   }
   return r;
 }
@@ -447,6 +462,18 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     VObject* kg = NewLibObject(state, "Landroid/app/KeyguardManager;", {}, nullptr, 0, &kg_ok);
     if (kg == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(kg);
+  } else if (klass->descriptor == "Landroid/hardware/camera2/CameraManager;") {
+    bool cm_ok = true;
+    VObject* cm = NewLibObject(state, "Landroid/hardware/camera2/CameraManager;", {},
+                               nullptr, 0, &cm_ok);
+    if (cm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(cm);
+  } else if (klass->descriptor == "Landroid/os/BatteryManager;") {
+    bool bm_ok = true;
+    VObject* bm = NewLibObject(state, "Landroid/os/BatteryManager;", {}, nullptr, 0,
+                               &bm_ok);
+    if (bm == nullptr) state.ClearException();
+    r.ref = reinterpret_cast<ObjHeader*>(bm);
   }
   return r;
 }

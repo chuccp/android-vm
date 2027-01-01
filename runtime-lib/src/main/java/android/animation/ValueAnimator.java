@@ -19,6 +19,8 @@ public class ValueAnimator extends Animator {
     // AOSP ValueAnimator：全局动画开关（areAnimatorsEnabled API 26 公开；
     // setAreAnimatorsEnabled 为 @hide，框架/应用经兼容包装调用）
     private static volatile boolean sAnimatorsEnabled = true;
+    // AOSP 隐藏字段：部分兼容库会反射它设置全局动画时长倍率（0 表示立即完成）。
+    private static volatile float sDurationScale = 1.0f;
 
     public static boolean areAnimatorsEnabled() {
         return sAnimatorsEnabled;
@@ -398,7 +400,18 @@ public class ValueAnimator extends Animator {
             return;
         }
 
-        long elapsed = (long) ((now - mStartTime) * mTimeScale);
+        final float durationScale = sDurationScale;
+        if (durationScale <= 0.0f) {
+            applyFraction(1.0f, true);
+            mRunning = false;
+            mStarted = false;
+            if (mChoreographer != null) {
+                mChoreographer.removeFrameCallback(mFrameCallback);
+            }
+            notifyEnd();
+            return;
+        }
+        long elapsed = (long) ((now - mStartTime) * mTimeScale / durationScale);
         long boundedDuration = Math.max(1L, mDuration);
         int cycle = (int) (elapsed / boundedDuration);
         long cycleElapsed = elapsed % boundedDuration;

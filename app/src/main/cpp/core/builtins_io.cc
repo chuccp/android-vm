@@ -3,6 +3,7 @@
 
 #include "core/builtins.h"
 #include "core/boot_network.h"
+#include "runtime_lib/diag_log.h"
 
 #include <algorithm>
 #include <array>
@@ -950,8 +951,7 @@ Value FileResolvePath(VMState& state, VObject* self, const Value* args, size_t n
     out += segs[i];
   }
   if (out.empty()) out = absolute ? "/" : ".";
-  VString* s = state.linker->AllocString(
-      std::u16string(out.begin(), out.end()));
+  VString* s = state.linker->AllocString(DecodeModifiedUtf8(out));
   Value r{};
   r.ref = s;
   return r;
@@ -1058,7 +1058,14 @@ Value FileNativeLastModified(VMState& state, VObject* self, const Value* args, s
   struct stat st;
   Value r{};
   if (n >= 1 && args[0].ref != nullptr && ::stat(FileArg(args[0]).c_str(), &st) == 0) {
-    r.l = static_cast<int64_t>(st.st_mtime) * 1000;
+    // Android 语义：File.lastModified() 返回毫秒时间戳，并保留亚秒精度。
+#if defined(__APPLE__)
+    r.l = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000 +
+          static_cast<int64_t>(st.st_mtimespec.tv_nsec / 1000000);
+#else
+    r.l = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000 +
+          static_cast<int64_t>(st.st_mtim.tv_nsec / 1000000);
+#endif
   }
   return r;
 }
@@ -1212,7 +1219,7 @@ Value FileNativeList(VMState& state, VObject* self, const Value* args, size_t n,
   }
   for (size_t i = 0; i < names.size(); i++) {
     VString* s = state.linker->AllocString(
-        std::u16string(names[i].begin(), names[i].end()));
+        DecodeModifiedUtf8(names[i]));
     ArrSetRef(arr, static_cast<int32_t>(i), s);
   }
   r.ref = arr;
@@ -1443,6 +1450,20 @@ Value NetSocketConnect(VMState& state, VObject* self, const Value* args, size_t 
   }
   int timeout = args[2].i;
   int err = 0;
+  char net_ip[INET6_ADDRSTRLEN] = {0};
+  int net_port = 0;
+  if (ss.ss_family == AF_INET) {
+    const sockaddr_in* s4 = reinterpret_cast<const sockaddr_in*>(&ss);
+    ::inet_ntop(AF_INET, &s4->sin_addr, net_ip, sizeof(net_ip));
+    net_port = ntohs(s4->sin_port);
+  } else if (ss.ss_family == AF_INET6) {
+    const sockaddr_in6* s6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    ::inet_ntop(AF_INET6, &s6->sin6_addr, net_ip, sizeof(net_ip));
+    net_port = ntohs(s6->sin6_port);
+  }
+  const long long net_begin_ms = MonotonicNowMs();
+  NESTVM_VERBOSE_LOGI("NestVmNet", "connect begin %s:%d timeout=%d fd=%d", net_ip, net_port,
+                      timeout, fd);
   {
     // 非阻塞 connect + 协程化就绪等待（timeout>0 期限；0 = 无限）
     int flags = ::fcntl(fd, F_GETFL, 0);
@@ -1456,6 +1477,8 @@ Value NetSocketConnect(VMState& state, VObject* self, const Value* args, size_t 
       int pr = CooperativePoll(fd, POLLOUT, deadline);
       if (pr == 0) {
         ::fcntl(fd, F_SETFL, flags);
+        NESTVM_VERBOSE_LOGI("NestVmNet", "connect timeout %s:%d after=%lldms", net_ip, net_port,
+                            MonotonicNowMs() - net_begin_ms);
         state.ThrowNew("Ljava/net/SocketTimeoutException;", "connect timed out");
         *ok = false;
         return Value{};
@@ -1475,10 +1498,14 @@ Value NetSocketConnect(VMState& state, VObject* self, const Value* args, size_t 
     ::fcntl(fd, F_SETFL, flags);
   }
   if (err != 0) {
+    NESTVM_VERBOSE_LOGI("NestVmNet", "connect error %s:%d errno=%d after=%lldms", net_ip, net_port,
+                        err, MonotonicNowMs() - net_begin_ms);
     ThrowConnectErrno(state, err);
     *ok = false;
     return Value{};
   }
+  NESTVM_VERBOSE_LOGI("NestVmNet", "connect OK %s:%d after=%lldms", net_ip, net_port,
+                      MonotonicNowMs() - net_begin_ms);
   sockaddr_storage local{};
   socklen_t llen = sizeof(local);
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) == 0) {

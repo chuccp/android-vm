@@ -209,7 +209,12 @@ NativeRuntime::NativeRuntime()
       "__stack_chk_fail",
       "__libc_current_sigrtmax",
       "__libc_current_sigrtmin",
-           "fopen",
+           "fesetenv",
+      "fegetenv",
+      "feclearexcept",
+      "feraiseexcept",
+      "fetestexcept",
+      "fopen",
       "funopen",
       "fgets",
       "feof",
@@ -374,6 +379,10 @@ NativeRuntime::NativeRuntime()
       "__ctype_get_mb_cur_max",
       "ALooper_acquire",
       "ALooper_addFd",
+      "ALooper_forThread",
+      "ALooper_wake",
+      "AChoreographer_getInstance",
+      "AChoreographer_postFrameCallback",
       "ALooper_prepare",
       "ALooper_release",
       "ALooper_removeFd",
@@ -616,6 +625,7 @@ NativeRuntime::NativeRuntime()
     ++token;
   });
   const char *compatibility_symbols[] = {
+      "_Exit",
       "ASharedMemory_create",
       "ASharedMemory_getSize",
       "ASharedMemory_setProt",
@@ -866,6 +876,7 @@ NativeRuntime::NativeRuntime()
       "statfs",
       "statvfs",
       "strerror_r",
+      "__gnu_strerror_r",
       "strftime_l",
       "strtod",
       "strtof",
@@ -994,13 +1005,16 @@ NativeRuntime::NativeRuntime()
       "AAsset_getLength64",
       "AAsset_seek",
       "AAsset_read",
+      "ANativeWindow_acquire",
       "ANativeWindow_fromSurface",
       "ANativeWindow_getFormat",
+      "ANativeWindow_getUsage",
       "ANativeWindow_getHeight",
       "ANativeWindow_getWidth",
       "ANativeWindow_lock",
       "ANativeWindow_release",
       "ANativeWindow_setBuffersGeometry",
+      "ANativeWindow_setUsage",
       "ANativeWindow_unlockAndPost",
       "eglBindAPI",
       "eglChooseConfig",
@@ -1163,6 +1177,7 @@ NativeRuntime::NativeRuntime()
       "AMediaFormat_setFloat",
       "AMediaFormat_setBuffer",
       "AMediaCodec_createDecoderByType",
+      "AMediaCodec_createEncoderByType",
       "AMediaCodec_configure",
       "AMediaCodec_start",
       "AMediaCodec_stop",
@@ -2148,6 +2163,53 @@ bool NativeRuntime::HandleExternal(uint64_t token, A64Cpu &cpu,
     const float fraction = std::frexpf(cpu.ReadFloat(0), &exponent);
     address_space_.WriteU32(out, static_cast<uint32_t>(exponent));
     cpu.SetFloatReturn(fraction);
+    return true;
+  }
+  if (route == 0 && name == "frexpl") {
+    // long double（AArch64 bionic 为 IEEE binary128，经 q0 传入/返回）：
+    // 按 binary128 位域拆分，输出 [0.5,1) 小数部分与指数到 int *exp（x0）。
+    const uint64_t out = cpu.ReadX(0);
+    if (out == 0 || !address_space_.IsWritable(out, 4)) {
+      if (error != nullptr) *error = "nativevm: frexpl output fault";
+      return false;
+    }
+    uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, cpu.context().vector[0], sizeof(lo));
+    std::memcpy(&hi, cpu.context().vector[0] + 8, sizeof(hi));
+    const uint64_t sign = hi & 0x8000000000000000ULL;
+    const uint32_t biased = static_cast<uint32_t>((hi >> 48) & 0x7FFF);
+    const uint64_t mant_hi = hi & 0x0000FFFFFFFFFFFFULL;
+    int exponent = 0;
+    if (biased == 0x7FFF) {
+      // Inf/NaN：原样返回，exp=0
+    } else if (biased == 0 && mant_hi == 0 && lo == 0) {
+      // 零：原样返回，exp=0
+    } else if (biased == 0) {
+      // 次正规数：规格化到 fraction ∈ [0.5,1)
+      unsigned __int128 mant =
+          (static_cast<unsigned __int128>(mant_hi) << 64) | lo;
+      const uint64_t upper = static_cast<uint64_t>(mant >> 64);
+      const uint64_t lower = static_cast<uint64_t>(mant);
+      int hb = -1;
+      if (upper != 0) {
+        hb = 64 + (63 - __builtin_clzll(upper));
+      } else if (lower != 0) {
+        hb = 63 - __builtin_clzll(lower);
+      }
+      mant <<= static_cast<unsigned>(111 - hb);
+      const uint64_t norm_hi = static_cast<uint64_t>(mant >> 64) &
+                               0x0000FFFFFFFFFFFFULL;
+      lo = static_cast<uint64_t>(mant);
+      hi = sign | (0x3FFEULL << 48) | norm_hi;
+      exponent = hb - 16382 - 111;
+    } else {
+      // 正规数：指数改为无偏 -1（fraction ∈ [0.5,1)）
+      exponent = static_cast<int>(biased) - 16382;
+      hi = sign | (0x3FFEULL << 48) | mant_hi;
+    }
+    std::memcpy(cpu.context().vector[0], &lo, sizeof(lo));
+    std::memcpy(cpu.context().vector[0] + 8, &hi, sizeof(hi));
+    address_space_.WriteU32(out, static_cast<uint32_t>(exponent));
     return true;
   }
   if (route == kRouteMath) {

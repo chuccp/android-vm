@@ -48,6 +48,10 @@ public final class AssetManager {
         return addAssetPath(path);
     }
 
+    public int addAssetPathAsSharedLibrary(String path) {
+        return addAssetPath(path);
+    }
+
     public String[] list(String path) throws IOException {
         java.util.ArrayList<String> names = new java.util.ArrayList<>();
         collectAssetNames(VmAssets.list(path), names);
@@ -122,6 +126,32 @@ public final class AssetManager {
             fnf.initCause(e);
             throw fnf;
         }
+    }
+
+    public XmlResourceParser openXmlResourceParser(String fileName) throws IOException {
+        return openXmlResourceParser(0, fileName);
+    }
+
+    public XmlResourceParser openXmlResourceParser(int assetCookie, String fileName)
+            throws IOException {
+        if (fileName == null) {
+            throw new IOException("openXmlResourceParser: null fileName");
+        }
+        String apk = null;
+        if (assetCookie >= 1 && assetCookie <= mAssetPaths.size()) {
+            apk = mAssetPaths.get(assetCookie - 1);
+        }
+        XmlResourceParser parser = VmAssets.openXmlResourceParser(apk, fileName);
+        if (parser == null) {
+            for (int i = 0; i < mAssetPaths.size(); i++) {
+                parser = VmAssets.openXmlResourceParser(mAssetPaths.get(i), fileName);
+                if (parser != null) break;
+            }
+        }
+        if (parser == null) {
+            throw new IOException("openXmlResourceParser: resource XML not found: " + fileName);
+        }
+        return parser;
     }
 
     public void close() {

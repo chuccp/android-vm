@@ -594,7 +594,7 @@ Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t
       return r;
     }
   }
-  state.ThrowNew("Ljava/lang/content/pm/PackageManager$NameNotFoundException;",
+  state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
                  pkg + "/" + cls);
   *ok = false;
   return r;
@@ -667,7 +667,7 @@ Value PMGetApplicationInfo(VMState& state, VObject* self, const Value* args, siz
   }
   const std::string package_name = Mutf8Arg(args[0]);
   if (!PMPackageInstalled(package_name)) {
-    state.ThrowNew("Ljava/lang/content/pm/PackageManager$NameNotFoundException;",
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
                    package_name);
     *ok = false;
     return r;
@@ -694,7 +694,7 @@ Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t 
   }
   const std::string package_name = Mutf8Arg(args[0]);
   if (!PMPackageInstalled(package_name)) {
-    state.ThrowNew("Ljava/lang/content/pm/PackageManager$NameNotFoundException;",
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
                    package_name);
     *ok = false;
     return r;
@@ -2936,6 +2936,50 @@ Value VmAssetsOpenFd(VMState& state, VObject* self, const Value* args, size_t n,
   return r;
 }
 
+// android.content.res.VmAssets.openXmlResourceParser(String apkPath, String entry)：
+// AssetManager.openXmlResourceParser 语义源。按 APK 内 zip entry（res/...）
+// 读取二进制 XML，解析为事件流并装配 XmlBlock$Parser；查无/解析失败返回 null。
+Value VmAssetsOpenXmlResourceParser(VMState& state, VObject* self, const Value* args, size_t n,
+                                    bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 2 || args[1].ref == nullptr) return r;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->read_apk_entry_file == nullptr ||
+      seam->parse_xml_events == nullptr) {
+    return r;
+  }
+  std::string entry = Mutf8Arg(args[1]);
+  if (entry.empty()) return r;
+  std::string apk;
+  if (args[0].ref != nullptr) apk = Mutf8Arg(args[0]);
+  if (apk.empty()) apk = ResApkPath(CtxResourcesSnapshot());
+  if (apk.empty()) apk = GetContextApkPath();
+  if (apk.empty()) return r;
+  std::string host_apk = apk;
+  FILE* probe = std::fopen(host_apk.c_str(), "rb");
+  if (probe != nullptr) {
+    std::fclose(probe);
+  } else {
+    std::string mapped = VmPathToHost(apk);
+    if (!mapped.empty()) host_apk = mapped;
+  }
+  std::vector<uint8_t> bytes;
+  std::string err;
+  bool found = seam->read_apk_entry_file(host_apk, entry, &bytes, &err);
+  if (!found && entry.rfind("res/", 0) != 0) {
+    found = seam->read_apk_entry_file(host_apk, "res/" + entry, &bytes, &err);
+  }
+  if (!found) return r;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return r;
+  VObject* parser = MakeXmlParserObject(state, events);
+  if (parser == nullptr) return r;
+  r.ref = parser;
+  return r;
+}
+
 // android.content.res.VmResources.openRawFd(Resources, int)：resId 对应 APK zip
 // entry 的 fd 与数据区间 [start, start+length)（Resources.openRawResourceFd 语义源；
 // 返回 null 表示查无 / 非 stored entry，Java 侧转 NotFoundException）。
@@ -3434,6 +3478,20 @@ uint32_t ResolveGuestDrawableResource(VObject* drawable) {
           !IsDrawableGraphNodeClass(cand->klass)) {
         continue;
       }
+      // AOSP 语义：资源 id 属于 Drawable 自身；代码里 new LayerDrawable/组合容器
+      // 的 resId 为 0，不能从子树 drawable（已登记 resId）反推为容器整份资源，
+      // 否则宿主会用子资源（如底部图标）覆盖整份容器规格。只沿 ConstantState/
+      // 状态类下钻，不把嵌套子 Drawable 当作容器的资源身份。
+      if (cand != root) {
+        bool is_drawable_instance = false;
+        for (VClass* p = cand->klass; p != nullptr; p = p->super_class) {
+          if (p->descriptor == "Landroid/graphics/drawable/Drawable;") {
+            is_drawable_instance = true;
+            break;
+          }
+        }
+        if (is_drawable_instance) continue;
+      }
       if (GraphWalkVisited(cand, generation)) continue;
       queue[write++] = cand;
       if (write > 512) return 0;
@@ -3507,6 +3565,20 @@ VObject* FindGuestBitmapDrawableInGraph(VObject* root) {
       if (cand == nullptr || cand->klass == nullptr ||
           !IsDrawableGraphNodeClass(cand->klass)) {
         continue;
+      }
+      // AOSP 语义：资源 id 属于 Drawable 自身；代码里 new LayerDrawable/组合容器
+      // 的 resId 为 0，不能从子树 drawable（已登记 resId）反推为容器整份资源，
+      // 否则宿主会用子资源（如底部图标）覆盖整份容器规格。只沿 ConstantState/
+      // 状态类下钻，不把嵌套子 Drawable 当作容器的资源身份。
+      if (cand != root) {
+        bool is_drawable_instance = false;
+        for (VClass* p = cand->klass; p != nullptr; p = p->super_class) {
+          if (p->descriptor == "Landroid/graphics/drawable/Drawable;") {
+            is_drawable_instance = true;
+            break;
+          }
+        }
+        if (is_drawable_instance) continue;
       }
       queue[write++] = cand;
       if (write > 512) break;
@@ -3590,6 +3662,20 @@ VObject* FindGuestBitmapInGraph(VObject* root) {
       if (cand == nullptr || cand->klass == nullptr ||
           !IsDrawableGraphNodeClass(cand->klass)) {
         continue;
+      }
+      // AOSP 语义：资源 id 属于 Drawable 自身；代码里 new LayerDrawable/组合容器
+      // 的 resId 为 0，不能从子树 drawable（已登记 resId）反推为容器整份资源，
+      // 否则宿主会用子资源（如底部图标）覆盖整份容器规格。只沿 ConstantState/
+      // 状态类下钻，不把嵌套子 Drawable 当作容器的资源身份。
+      if (cand != root) {
+        bool is_drawable_instance = false;
+        for (VClass* p = cand->klass; p != nullptr; p = p->super_class) {
+          if (p->descriptor == "Landroid/graphics/drawable/Drawable;") {
+            is_drawable_instance = true;
+            break;
+          }
+        }
+        if (is_drawable_instance) continue;
       }
       queue[write++] = cand;
       if (write > 512) break;
@@ -4832,6 +4918,11 @@ Value ResGetResourcesSelf(VMState& state, VObject* self, const Value* args, size
 namespace {
 bool ResolveColorRes(const std::string& apk_path, uint32_t res_id, int32_t* out,
                      std::string* err) {
+  // 未解析/缺省值（0）：按透明色处理，避免主题属性缺失时 crash UI 线程。
+  if (res_id == 0) {
+    if (out != nullptr) *out = 0;
+    return true;
+  }
   const ResourceSeam* seam = GetResourceSeam();
   if (seam == nullptr || seam->lookup_value == nullptr) return false;
   uint8_t t = 0;

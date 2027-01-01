@@ -20,6 +20,15 @@ int GuestSyscallDispatcher::HostFd(uint64_t guest_fd) const {
   return found == files_.end() ? -1 : found->second.host_fd;
 }
 
+uint64_t GuestSyscallDispatcher::GuestFdForHostFd(int host_fd) const {
+  if (host_fd < 0) return UINT64_MAX;
+  std::lock_guard<std::mutex> lock(fd_mutex_);
+  for (const auto &entry : files_) {
+    if (entry.second.host_fd == host_fd) return entry.first;
+  }
+  return UINT64_MAX;
+}
+
 uint64_t GuestSyscallDispatcher::AddGuestFd(int host_fd, bool owned,
                                             std::string guest_path,
                                             int flags) {

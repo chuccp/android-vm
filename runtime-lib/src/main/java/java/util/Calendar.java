@@ -38,6 +38,12 @@ public class Calendar {
         return new GregorianCalendar();
     }
 
+    public static Calendar getInstance(TimeZone zone, Locale locale) {
+        Calendar calendar = new GregorianCalendar();
+        if (zone != null) calendar.setTimeZone(zone);
+        return calendar;
+    }
+
     public int get(int field) {
         int[] values = fields();
         switch (field) {
@@ -45,15 +51,22 @@ public class Calendar {
             case YEAR: return values[0];
             case MONTH: return values[1] - 1;
             case WEEK_OF_YEAR:
-            case WEEK_OF_MONTH: return 0;
+                return (dayOfYear(values[0], values[1], values[2]) + 6 -
+                        dayOfWeek()) / 7;
+            case WEEK_OF_MONTH:
+                return (values[2] + 6 - dayOfWeek()) / 7;
             case DATE: return values[2];
             case DAY_OF_YEAR: return dayOfYear(values[0], values[1], values[2]);
             case DAY_OF_WEEK: return dayOfWeek();
+            case DAY_OF_WEEK_IN_MONTH: return (values[2] - 1) / 7 + 1;
+            case AM_PM: return values[3] >= 12 ? PM : AM;
             case HOUR: return values[3] % 12;
             case HOUR_OF_DAY: return values[3];
             case MINUTE: return values[4];
             case SECOND: return values[5];
             case MILLISECOND: return values[6];
+            case ZONE_OFFSET: return timeZone.getRawOffset();
+            case DST_OFFSET: return timeZone.getOffset(millis) - timeZone.getRawOffset();
             default: throw new IllegalArgumentException("Unknown field: " + field);
         }
     }
@@ -64,8 +77,14 @@ public class Calendar {
             case YEAR: values[0] = value; break;
             case MONTH: values[1] = value + 1; break;
             case DATE: values[2] = value; break;
-            case HOUR: values[3] = value % 12; break;
+            case HOUR: values[3] = values[3] >= 12 ? value % 12 + 12 : value % 12; break;
             case HOUR_OF_DAY: values[3] = value; break;
+            case AM_PM:
+                values[3] = values[3] % 12 + (value == PM ? 12 : 0);
+                break;
+            case ZONE_OFFSET:
+            case DST_OFFSET:
+                return;
             case MINUTE: values[4] = value; break;
             case SECOND: values[5] = value; break;
             case MILLISECOND: values[6] = value; break;

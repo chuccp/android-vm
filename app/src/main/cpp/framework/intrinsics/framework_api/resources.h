@@ -41,6 +41,8 @@ Value VmAssetsOpenInApk(VMState& state, VObject* self, const Value* args, size_t
 Value VmAssetsList(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmAssetsListInApk(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmAssetsOpenFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmAssetsOpenXmlResourceParser(VMState& state, VObject* self, const Value* args, size_t n,
+                                    bool* ok);
 Value VmResOpenRawFd(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ResGetString(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

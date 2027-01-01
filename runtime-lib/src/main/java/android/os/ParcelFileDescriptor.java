@@ -70,6 +70,15 @@ public class ParcelFileDescriptor implements java.io.Closeable {
         return new ParcelFileDescriptor(wrapped);
     }
 
+    /** AOSP API 12+：接管调用方已打开的 fd（不再 dup，close 时关闭该 fd）。 */
+    public static ParcelFileDescriptor adoptFd(int fd) {
+        FileDescriptor wrapped = nativeWrapFd(fd);
+        if (wrapped == null) {
+            throw new IllegalArgumentException("Invalid fd: " + fd);
+        }
+        return new ParcelFileDescriptor(wrapped);
+    }
+
     public ParcelFileDescriptor dup() throws IOException {
         return dup(mFd);
     }
@@ -100,6 +109,14 @@ public class ParcelFileDescriptor implements java.io.Closeable {
 
     public FileDescriptor getFileDescriptor() {
         return mFd;
+    }
+
+    /** AOSP API 12+：解除对 fd 的所有权并返回原始 fd；之后 close() 不再关闭它。 */
+    public int detachFd() {
+        if (mClosed) return -1;
+        int fd = nativeGetFd(mFd);
+        mClosed = true;
+        return fd;
     }
 
     public long getStatSize() {

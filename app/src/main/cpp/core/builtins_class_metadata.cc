@@ -1,6 +1,7 @@
 #include "core/builtins.h"
 #include <android/log.h>
 #include "core/builtins_api/builtins.h"
+#include "core/builtins_api/classloader.h"
 #include "core/builtins_api/common.h"
 #include "core/builtins_api/exceptions.h"
 #include "core/builtins_api/reflect.h"
@@ -641,7 +642,8 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
   if (n > 1) {
     initialize = args[1].i != 0;
   }
-  if (n > 2) {
+  const bool explicit_loader = n > 2;
+  if (explicit_loader) {
     // Class.forName(name, initialize, loader)：显式 loader（可为 null = bootstrap）。
     loader = static_cast<VObject *>(args[2].ref);
   } else {
@@ -654,7 +656,11 @@ Value ClsForName(VMState &state, VObject *self, const Value *args, size_t n,
       loader = state.linker->loaders().default_app()->loader_object;
     }
   }
-  VClass *k = state.linker->FindClass(&state, loader, desc);
+  // 显式 null loader === bootstrap：只查启动类路径（AOSP BootClassLoader 语义，
+  // 不能回落 default_app，否则 BootClassLoader.findClass 会把应用类拉回应用链）。
+  VClass *k = (explicit_loader && loader == nullptr)
+                  ? state.linker->FindBootClass(&state, desc)
+                  : state.linker->FindClass(&state, loader, desc);
   if (k == nullptr) {
     if (!state.HasPendingException()) {
       // 诊断面：查无类名/链上错误随消息带出（被包装异常时可见根因）
@@ -688,14 +694,11 @@ Value ClsGetClassLoader(VMState &state, VObject *self, const Value *args,
     *ok = true;
     return r;
   }
-  // Classes loaded by the VM boot loader have no explicit ClassLoader object
-  // in the registry. Android still exposes a non-null BootClassLoader, so
-  // allocate a stable plain ClassLoader stand-in for boot-loaded classes.
+  // 启动类路径加载的类：返回稳定的 BootClassLoader 单例（不是每次新建普通
+  // ClassLoader 占位对象），其 loadClass 只解析启动类路径。
   if (state.linker != nullptr) {
-    VClass *boot_cls = state.linker->FindClass("Ljava/lang/ClassLoader;");
-    if (boot_cls != nullptr) {
-      VObject *boot = state.linker->AllocObject(boot_cls);
-      if (boot != nullptr) r.ref = reinterpret_cast<ObjHeader *>(boot);
+    if (VObject *boot = EnsureBootClassLoader(state)) {
+      r.ref = reinterpret_cast<ObjHeader *>(boot);
     }
   }
   *ok = true;

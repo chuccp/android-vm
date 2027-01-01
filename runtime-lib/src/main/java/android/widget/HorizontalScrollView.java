@@ -14,6 +14,8 @@ import android.view.View;
 public class HorizontalScrollView extends FrameLayout {
 
     private LegacyDragScroller mDrag;
+    private boolean mFillViewport;
+    private boolean mSmoothScrollingEnabled = true;
 
     public HorizontalScrollView(Context context) {
         super(context);
@@ -29,6 +31,29 @@ public class HorizontalScrollView extends FrameLayout {
 
     public HorizontalScrollView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+    }
+
+    public void setFillViewport(boolean fillViewport) {
+        if (mFillViewport != fillViewport) {
+            mFillViewport = fillViewport;
+            requestLayout();
+        }
+    }
+
+    public boolean isFillViewport() {
+        return mFillViewport;
+    }
+
+    public void setSmoothScrollingEnabled(boolean smoothScrollingEnabled) {
+        mSmoothScrollingEnabled = smoothScrollingEnabled;
+    }
+
+    public boolean isSmoothScrollingEnabled() {
+        return mSmoothScrollingEnabled;
+    }
+
+    public boolean isFillViewportEnabled() {
+        return mFillViewport;
     }
 
     private LegacyDragScroller drag() {

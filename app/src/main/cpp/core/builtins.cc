@@ -2048,6 +2048,73 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(imcl, "<init>", {"[[B", "Ljava/lang/ClassLoader;"}, "V", ctor, IMCLInit);
     }
 
+    // dalvik/system/ZipPathValidator：AOSP Android 14+ zip 路径校验回调面。
+    // libcore ZipFile/StrictJarFile 以 isClear/getInstance 快路径判断是否启用；
+    // 框架或应用可经 setCallback 安装回调（静态槽位纳入 GC 根扫描）。
+    {
+      VClass* callback = MakeClass(linker, &all, "Ldalvik/system/ZipPathValidator$Callback;",
+                                   object, 0, kAccPublic | 0x200 | 0x400);
+      if (callback != nullptr) {
+        AddIntrinsicMethod(callback, "onZipEntryAccess", {"Ljava/lang/String;"}, "V",
+                           kAccPublic, [](VMState&, VObject*, const Value*, size_t, bool* ok) {
+                             *ok = true;
+                             return Value{};
+                           });
+      }
+      VClass* zpv = MakeClass(linker, &all, "Ldalvik/system/ZipPathValidator;", object, 0,
+                              kAccPublic | kAccFinal);
+      if (zpv != nullptr) {
+        VField f;
+        f.declaring = zpv;
+        f.name = "sCallback";
+        f.type_descriptor = "Ldalvik/system/ZipPathValidator$Callback;";
+        f.access_flags = kAccPublic | kAccStatic;
+        f.offset = 0;
+        f.is_static = true;
+        zpv->static_fields.push_back(std::move(f));
+        zpv->static_storage.assign(1, ZeroValue());
+        AddIntrinsicMethod(zpv, "setCallback",
+                           {"Ldalvik/system/ZipPathValidator$Callback;"}, "V", kAccPublic | kAccStatic,
+                           [](VMState& st, VObject*, const Value* args, size_t n, bool* ok) {
+                             VClass* k = st.linker->FindClass("Ldalvik/system/ZipPathValidator;");
+                             if (k != nullptr && !k->static_storage.empty()) {
+                               k->static_storage[0].ref = n >= 1 ? args[0].ref : nullptr;
+                             }
+                             *ok = true;
+                             return Value{};
+                           });
+        AddIntrinsicMethod(zpv, "clearCallback", {}, "V", kAccPublic | kAccStatic,
+                           [](VMState& st, VObject*, const Value*, size_t, bool* ok) {
+                             VClass* k = st.linker->FindClass("Ldalvik/system/ZipPathValidator;");
+                             if (k != nullptr && !k->static_storage.empty()) {
+                               k->static_storage[0].ref = nullptr;
+                             }
+                             *ok = true;
+                             return Value{};
+                           });
+        AddIntrinsicMethod(zpv, "getInstance", {},
+                           "Ldalvik/system/ZipPathValidator$Callback;", kAccPublic | kAccStatic,
+                           [](VMState& st, VObject*, const Value*, size_t, bool* ok) {
+                             Value r{};
+                             VClass* k = st.linker->FindClass("Ldalvik/system/ZipPathValidator;");
+                             if (k != nullptr && !k->static_storage.empty()) {
+                               r.ref = k->static_storage[0].ref;
+                             }
+                             *ok = true;
+                             return r;
+                           });
+        AddIntrinsicMethod(zpv, "isClear", {}, "Z", kAccPublic | kAccStatic,
+                           [](VMState& st, VObject*, const Value*, size_t, bool* ok) {
+                             Value r{};
+                             VClass* k = st.linker->FindClass("Ldalvik/system/ZipPathValidator;");
+                             r.i = (k == nullptr || k->static_storage.empty() ||
+                                    k->static_storage[0].ref == nullptr) ? 1 : 0;
+                             *ok = true;
+                             return r;
+                           });
+      }
+    }
+
     // dalvik/system/DexFile：cookie 语义（openDexFileNative/defineClassNative/
     // loadClass/getClassNameList/closeDexFile + openDexFile/loadDex 便捷入口）
     VClass* dex_file = MakeClass(linker, &all, "Ldalvik/system/DexFile;", object, 24, kAccPublic);

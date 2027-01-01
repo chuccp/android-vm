@@ -1015,7 +1015,18 @@ void NativeSuspendAppProcess(JNIEnv*, jclass, jint id) {
                       process != nullptr ? 1 : 0,
                       process != nullptr && process->vm_state != nullptr ? 1 : 0,
                       (int)::gettid());
-  if (process == nullptr || process->vm_state == nullptr) return;
+  if (process == nullptr) return;
+  {
+    // 后台化的进程不再处于冷启动阶段，启动预览窗失效，避免下次启动
+    // 其它应用时错误复用上一个应用的启动画面。
+    std::lock_guard<std::mutex> lock(process->starting_window_mu);
+    process->starting_window_valid = false;
+    process->starting_window_bitmap.clear();
+    process->starting_window_icon_bitmap.clear();
+    process->starting_window_icon_background.clear();
+    process->starting_window_icon_foreground.clear();
+  }
+  if (process->vm_state == nullptr) return;
   auto* state = static_cast<nestvm::runtime::VMState*>(process->vm_state);
   nestvm::runtime::GuestSessionSuspend(state);
   if (state != nullptr && state->native_address_space != nullptr) {

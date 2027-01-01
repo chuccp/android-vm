@@ -43,12 +43,31 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
     }
 
     @Override
+    public void execute(Runnable command) {
+        schedule(command, 0L, TimeUnit.NANOSECONDS);
+    }
+
+    protected <V> RunnableScheduledFuture<V> decorateTask(
+            Runnable runnable,
+            RunnableScheduledFuture<V> task) {
+        return task;
+    }
+
+    protected <V> RunnableScheduledFuture<V> decorateTask(
+            Callable<V> callable,
+            RunnableScheduledFuture<V> task) {
+        return task;
+    }
+
+    @Override
     public ScheduledFuture<?> schedule(
             Runnable command,
             long delay,
             TimeUnit unit) {
-        ScheduledTask task = new ScheduledTask(command, null, delay, unit, 0L);
-        enqueue(task);
+        ScheduledTask<Void> inner = new ScheduledTask<Void>(command, null, delay, unit, 0L);
+        RunnableScheduledFuture<Void> task = decorateTask(command, inner);
+        inner.outerTask = task;
+        enqueue(inner, task);
         return task;
     }
 
@@ -57,8 +76,10 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
             Callable<V> callable,
             long delay,
             TimeUnit unit) {
-        ScheduledTask<V> task = new ScheduledTask<V>(callable, delay, unit);
-        enqueue(task);
+        ScheduledTask<V> inner = new ScheduledTask<V>(callable, delay, unit);
+        RunnableScheduledFuture<V> task = decorateTask(callable, inner);
+        inner.outerTask = task;
+        enqueue(inner, task);
         return task;
     }
 
@@ -71,14 +92,16 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
         if (period <= 0) {
             throw new IllegalArgumentException("period must be positive");
         }
-        ScheduledTask task = new ScheduledTask(
+        ScheduledTask<Void> inner = new ScheduledTask<Void>(
                 command,
                 null,
                 initialDelay,
                 unit,
                 period,
                 true);
-        enqueue(task);
+        RunnableScheduledFuture<Void> task = decorateTask(command, inner);
+        inner.outerTask = task;
+        enqueue(inner, task);
         return task;
     }
 
@@ -91,14 +114,16 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
         if (delay <= 0) {
             throw new IllegalArgumentException("delay must be positive");
         }
-        ScheduledTask task = new ScheduledTask(
+        ScheduledTask<Void> inner = new ScheduledTask<Void>(
                 command,
                 null,
                 initialDelay,
                 unit,
                 delay,
                 false);
-        enqueue(task);
+        RunnableScheduledFuture<Void> task = decorateTask(command, inner);
+        inner.outerTask = task;
+        enqueue(inner, task);
         return task;
     }
 
@@ -119,13 +144,17 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
             schedulerThread.interrupt();
         }
         ArrayList<Runnable> cancelled = new ArrayList<Runnable>();
-        for (ScheduleNode node = firstSchedule; node != null; node = node.next) {
-            if (!node.task.isCancelled()) {
-                node.task.cancel(false);
+        ScheduleNode node = firstSchedule;
+        firstSchedule = null;
+        while (node != null) {
+            ScheduleNode next = node.next;
+            node.next = null;
+            if (!node.inner.isCancelled()) {
+                node.inner.cancel(false);
                 cancelled.add(node.task);
             }
+            node = next;
         }
-        firstSchedule = null;
         List<Runnable> drained = super.shutdownNow();
         drained.addAll(cancelled);
         notifyAll();
@@ -160,11 +189,13 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
         return continuePeriodicAfterShutdown;
     }
 
-    private synchronized void enqueue(ScheduledTask<?> task) {
+    private synchronized void enqueue(
+            ScheduledTask<?> inner,
+            RunnableScheduledFuture<?> outer) {
         if (isSchedulerShutdown()) {
             throw new RejectedExecutionException("executor is shut down");
         }
-        ScheduleNode node = new ScheduleNode(task);
+        ScheduleNode node = new ScheduleNode(outer, inner, inner.dueNanos);
         if (firstSchedule == null
                 || node.dueNanos < firstSchedule.dueNanos) {
             node.next = firstSchedule;
@@ -178,7 +209,7 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
             node.next = current.next;
             current.next = node;
         }
-        task.node = node;
+        inner.node = node;
         ensureScheduler();
         notifyAll();
     }
@@ -213,6 +244,7 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
     private void runScheduler() {
         while (true) {
             ScheduledTask<?> due = null;
+            RunnableScheduledFuture<?> outerTask = null;
             synchronized (this) {
                 while (!schedulerShutdown && firstSchedule == null) {
                     try {
@@ -242,43 +274,42 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
                 ScheduleNode node = firstSchedule;
                 firstSchedule = node.next;
                 node.next = null;
-                node.task.node = null;
-                due = node.task;
+                node.inner.node = null;
+                due = node.inner;
+                outerTask = node.task;
             }
             if (due != null
                     && !due.isCancelled()
                     && !schedulerShutdown) {
-                // JDK ScheduledThreadPoolExecutor 默认 corePoolSize=1 时所有到期任务
-                // 都在同一个 worker 线程顺序执行。此前把 due 再投给 super.execute，
-                // 会为每个调度器多创建一个 TPE worker 线程（RxJava 的每个
-                // NewThreadWorker 对应一个调度器 → 线程数直接翻倍并增加唤醒竞争）。
-                if (getCorePoolSize() <= 1) {
-                    due.run();
-                } else {
-                    super.execute(due);
-                }
+                // JDK/AOSP ScheduledThreadPoolExecutor 语义：到期任务进入线程池
+                // worker 执行，worker 的 beforeExecute/afterExecute 收到的必须是
+                // decorateTask 返回的外层任务（子类按该类型挂钩统计/命名）。
+                super.execute(outerTask);
             }
         }
     }
 
     private static final class ScheduleNode {
-        final ScheduledTask<?> task;
+        final RunnableScheduledFuture<?> task;
+        final ScheduledTask<?> inner;
         final long dueNanos;
         ScheduleNode next;
 
-        ScheduleNode(ScheduledTask<?> task) {
+        ScheduleNode(RunnableScheduledFuture<?> task, ScheduledTask<?> inner, long dueNanos) {
             this.task = task;
-            this.dueNanos = task.dueNanos;
+            this.inner = inner;
+            this.dueNanos = dueNanos;
         }
     }
 
     private final class ScheduledTask<T> extends FutureTask<T>
-            implements ScheduledFuture<T> {
+            implements RunnableScheduledFuture<T> {
         private long dueNanos;
         private final long periodNanos;
         private final boolean fixedRate;
         private final boolean periodic;
         private ScheduleNode node;
+        RunnableScheduledFuture<?> outerTask;
 
         ScheduledTask(
                 Runnable command,
@@ -336,8 +367,14 @@ public class ScheduledThreadPoolExecutor extends ThreadPoolExecutor
                 dueNanos = fixedRate
                         ? dueNanos + periodNanos
                         : System.nanoTime() + periodNanos;
-                enqueue(this);
+                RunnableScheduledFuture<?> outer = outerTask != null ? outerTask : this;
+                enqueue(this, outer);
             }
+        }
+
+        @Override
+        public boolean isPeriodic() {
+            return periodic;
         }
 
         @Override

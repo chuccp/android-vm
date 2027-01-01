@@ -503,6 +503,13 @@ Value WifiCreateLock(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   return r;
 }
 
+Value WifiCreateMulticastLock(VMState& state, VObject*, const Value*, size_t, bool* ok) {
+  *ok = true;
+  Value r{};
+  r.ref = Alloc(state, "Landroid/net/wifi/WifiManager$MulticastLock;");
+  return r;
+}
+
 Value WifiGetConnectionInfo(VMState& state, VObject*, const Value*, size_t, bool* ok) {
   *ok = true;
   Value r{};
@@ -728,6 +735,9 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
                        "Landroid/net/wifi/WifiManager$WifiLock;", kPub, WifiCreateLock);
     AddIntrinsicMethod(wifi, "createWifiLock", {"Ljava/lang/String;"},
                        "Landroid/net/wifi/WifiManager$WifiLock;", kPub, WifiCreateLock);
+    AddIntrinsicMethod(wifi, "createMulticastLock", {"Ljava/lang/String;"},
+                       "Landroid/net/wifi/WifiManager$MulticastLock;", kPub,
+                       WifiCreateMulticastLock);
   }
   VClass* wifi_lock = MakeClass(linker, all, "Landroid/net/wifi/WifiManager$WifiLock;",
                                 object, 8, kPub);
@@ -741,6 +751,19 @@ void RegisterNetworkBuiltins(ClassLinker* linker, std::vector<VClass*>* all) {
     AddIntrinsicMethod(wifi_lock, "isHeld", {}, "Z", kPub, NetZeroInt);
     AddIntrinsicMethod(wifi_lock, "setWorkSource", {"Landroid/os/WorkSource;"}, "V", kPub,
                        NetNoOp);
+  }
+  VClass* multicast_lock =
+      MakeClass(linker, all, "Landroid/net/wifi/WifiManager$MulticastLock;", object, 8, kPub);
+  if (multicast_lock != nullptr) {
+    AddIntrinsicMethod(multicast_lock, "<init>",
+                       {"Landroid/net/wifi/WifiManager;", "Ljava/lang/String;"}, "V",
+                       kPub | kCtor, NetNoOp);
+    AddIntrinsicMethod(multicast_lock, "<init>", {}, "V", kPub | kCtor, NetNoOp);
+    AddIntrinsicMethod(multicast_lock, "acquire", {}, "V", kPub, NetNoOp);
+    AddIntrinsicMethod(multicast_lock, "release", {}, "V", kPub, NetNoOp);
+    AddIntrinsicMethod(multicast_lock, "setReferenceCounted", {"Z"}, "V", kPub, NetNoOp);
+    AddIntrinsicMethod(multicast_lock, "isHeld", {}, "Z", kPub, NetZeroInt);
+    AddIntrinsicMethod(multicast_lock, "toString", {}, "Ljava/lang/String;", kPub, NetNoOp);
   }
 }
 

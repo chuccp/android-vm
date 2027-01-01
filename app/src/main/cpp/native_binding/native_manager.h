@@ -145,6 +145,11 @@ class NativeManager {
 
  private:
   SharedLibrary* FindLocked(const std::string& path);
+  // 同一 ClassLoader/命名空间内按 SONAME（文件名）复用已加载的 guest 库，
+  // 对齐 Android linker：DT_NEEDED 命中已加载 SONAME 时不再从搜索路径重复
+  // 加载另一份副本（例如通过 ClassLoader 原生搜索目录注入的替换版本）。
+  SharedLibrary* FindLoadedGuestBySonameLocked(const std::string& soname,
+                                                runtime::VObject* class_loader);
   struct LibraryLoadState {
     std::thread::id owner;
     bool done = false;

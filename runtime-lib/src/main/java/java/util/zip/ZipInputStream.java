@@ -10,6 +10,9 @@ public class ZipInputStream extends InflaterInputStream {
     private byte[] currentData = new byte[0];
     private int position;
     private boolean closed;
+    private byte[] pushback;
+    private int pushbackPos;
+    private int pushbackLength;
 
     public ZipInputStream(InputStream input) {
         super(input, new Inflater(true));
@@ -18,7 +21,7 @@ public class ZipInputStream extends InflaterInputStream {
 
     public ZipEntry getNextEntry() throws IOException {
         closeEntry();
-        int first = source.read();
+        int first = readSourceByte();
         if (first < 0) return null;
         int signature =
                 first |
@@ -44,7 +47,7 @@ public class ZipInputStream extends InflaterInputStream {
         int extraLength = readShort();
         byte[] nameBytes = readBytes(nameLength);
         readBytes(extraLength);
-        String name = new String(nameBytes);
+        String name = ZipCoder.toStringUTF8(nameBytes, nameLength);
 
         byte[] data;
         if (method == ZipEntry.STORED) {
@@ -77,6 +80,7 @@ public class ZipInputStream extends InflaterInputStream {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         byte[] outputBuffer = new byte[512];
         byte[] inputBuffer = new byte[512];
+        int lastCount = 0;
         try {
             if (compressedSize >= 0) {
                 if (compressedSize > Integer.MAX_VALUE) {
@@ -88,13 +92,13 @@ public class ZipInputStream extends InflaterInputStream {
             } else {
                 while (!inflater.finished()) {
                     if (inflater.needsInput()) {
-                        int count = source.read(
+                        lastCount = readSource(
                                 inputBuffer, 0, inputBuffer.length);
-                        if (count < 0) {
+                        if (lastCount < 0) {
                             throw new EOFException(
                                     "truncated compressed entry");
                         }
-                        inflater.setInput(inputBuffer, 0, count);
+                        inflater.setInput(inputBuffer, 0, lastCount);
                     }
                     int count = inflater.inflate(outputBuffer);
                     if (count > 0) {
@@ -102,6 +106,14 @@ public class ZipInputStream extends InflaterInputStream {
                     } else if (inflater.needsDictionary()) {
                         throw new ZipException("preset dictionary required");
                     }
+                }
+                // The inflater may stop before the end of the last chunk
+                // (for example right before the data descriptor / next local
+                // header). Return those unconsumed bytes to the stream so the
+                // following header parse sees them.
+                int remaining = inflater.getRemaining();
+                if (remaining > 0 && lastCount > remaining) {
+                    pushback(inputBuffer, lastCount - remaining, remaining);
                 }
             }
         } catch (DataFormatException error) {
@@ -140,6 +152,9 @@ public class ZipInputStream extends InflaterInputStream {
                 readBytes(12);
                 return;
             }
+            pushback(rest, 0, 3);
+            readBytes(8);
+            return;
         }
         readBytes(11);
     }
@@ -183,8 +198,66 @@ public class ZipInputStream extends InflaterInputStream {
         closed = true;
     }
 
+    private void pushback(byte[] bytes, int offset, int length) {
+        if (length <= 0) return;
+        if (pushback == null || pushback.length < pushbackLength + length) {
+            byte[] grown = new byte[Math.max(64, pushbackLength + length)];
+            if (pushbackLength > pushbackPos) {
+                System.arraycopy(pushback, pushbackPos, grown, 0,
+                        pushbackLength - pushbackPos);
+                pushbackLength -= pushbackPos;
+                pushbackPos = 0;
+            } else {
+                pushbackLength = 0;
+                pushbackPos = 0;
+            }
+            pushback = grown;
+        } else if (pushbackPos > 0 && pushbackLength > pushbackPos) {
+            System.arraycopy(pushback, pushbackPos, pushback, 0,
+                    pushbackLength - pushbackPos);
+            pushbackLength -= pushbackPos;
+            pushbackPos = 0;
+        }
+        if (pushbackLength + length > pushback.length) {
+            byte[] grown = new byte[pushbackLength + length];
+            System.arraycopy(pushback, 0, grown, 0, pushbackLength);
+            pushback = grown;
+        }
+        System.arraycopy(bytes, offset, pushback, pushbackLength, length);
+        pushbackLength += length;
+    }
+
+    private int readSourceByte() throws IOException {
+        if (pushbackPos < pushbackLength) {
+            return pushback[pushbackPos++] & 0xff;
+        }
+        pushbackPos = 0;
+        pushbackLength = 0;
+        return source.read();
+    }
+
+    private int readSource(byte[] bytes, int offset, int length)
+            throws IOException {
+        if (length == 0) return 0;
+        int total = 0;
+        if (pushbackPos < pushbackLength) {
+            int count = Math.min(length, pushbackLength - pushbackPos);
+            System.arraycopy(pushback, pushbackPos, bytes, offset, count);
+            pushbackPos += count;
+            total += count;
+            if (pushbackPos >= pushbackLength) {
+                pushbackPos = 0;
+                pushbackLength = 0;
+            }
+            if (total == length) return total;
+        }
+        int count = source.read(bytes, offset + total, length - total);
+        if (count < 0) return total > 0 ? total : -1;
+        return total + count;
+    }
+
     private int readRequired() throws IOException {
-        int value = source.read();
+        int value = readSourceByte();
         if (value < 0) throw new EOFException("truncated ZIP entry");
         return value;
     }
@@ -202,7 +275,7 @@ public class ZipInputStream extends InflaterInputStream {
         byte[] result = new byte[length];
         int offset = 0;
         while (offset < length) {
-            int count = source.read(result, offset, length - offset);
+            int count = readSource(result, offset, length - offset);
             if (count < 0) throw new EOFException("truncated ZIP entry");
             offset += count;
         }

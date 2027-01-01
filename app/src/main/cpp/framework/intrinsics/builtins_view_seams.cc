@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -165,6 +166,20 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     };
     nestvm::apk::SetPreferredResLocale(read_arg(0), read_arg(1), read_arg(2));
     return Value{};
+  }
+  if (name == "timeZoneOffset") {
+    int64_t millis = (n >= 1) ? args[0].l : 0;
+    time_t secs = static_cast<time_t>(millis / 1000);
+    struct tm tmv {};
+    int32_t offset_ms = 0;
+    if (localtime_r(&secs, &tmv) != nullptr) {
+#if defined(__ANDROID__) || defined(__linux__) || defined(__APPLE__)
+      offset_ms = static_cast<int32_t>(tmv.tm_gmtoff * 1000);
+#endif
+    }
+    Value value{};
+    value.i = offset_ms;
+    return value;
   }
   if (name == "getSystemProperty") {
     auto read_arg = [&](size_t i) -> std::string {
