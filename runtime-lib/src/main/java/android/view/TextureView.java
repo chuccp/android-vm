@@ -78,12 +78,12 @@ public class TextureView extends View {
     public void setSurfaceTexture(SurfaceTexture surfaceTexture) {
         this.mSurfaceTexture = surfaceTexture;
         if (surfaceTexture != null) {
-            this.mSurface = new Surface(surfaceTexture);
             this.surfaceWidth = getWidth();
             this.surfaceHeight = getHeight();
             if (surfaceWidth > 0 && surfaceHeight > 0) {
                 surfaceTexture.setDefaultBufferSize(surfaceWidth, surfaceHeight);
             }
+            this.mSurface = new Surface(surfaceTexture);
         } else {
             this.mSurface = null;
         }
@@ -163,6 +163,7 @@ public class TextureView extends View {
         ensureSurface();
         if (mSurfaceTexture != null && w > 0 && h > 0) {
             mSurfaceTexture.setDefaultBufferSize(w, h);
+            if (mSurface != null) mSurface.setDefaultBufferSize(w, h);
             if (available && listener != null) {
                 listener.onSurfaceTextureSizeChanged(mSurfaceTexture, w, h);
             }

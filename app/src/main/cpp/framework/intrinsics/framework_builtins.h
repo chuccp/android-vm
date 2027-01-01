@@ -231,6 +231,9 @@ struct ResourceSeam {
   // APK 内任意 zip entry 读取缝（AssetManager.openXmlResourceParser 语义源）。
   bool (*read_apk_entry_file)(const std::string& apk_path, const std::string& entry_name,
                               std::vector<uint8_t>* bytes, std::string* error);
+  // resId 命中 config 的 density（Bitmap 源密度 AOSP 语义源）。
+  bool (*lookup_resource_density)(const std::string& apk_path, uint32_t res_id,
+                                  int32_t* out_density, std::string* error);
 };
 void SetResourceSeam(const ResourceSeam& seam);
 // 当前资源缝（LayoutInflater 面 @color/@dimen/@string 解析取用；可能为空表）。

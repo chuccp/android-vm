@@ -786,6 +786,17 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
     UnblockCrashSignalsForCarrier();
     NestVmEnsureThreadSignalStack();
 #if defined(__ANDROID__)
+    {
+      char thread_log[8] = {0};
+      __system_property_get("debug.nestvm.threadlog", thread_log);
+      if (thread_log[0] == '1') {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmThreadStart",
+                            "tid=%u host_tid=%d pc=0x%llx name=%s",
+                            thread->tid(), static_cast<int>(::gettid()),
+                            static_cast<unsigned long long>(pc),
+                            thread->name().c_str());
+      }
+    }
     NESTVM_VERBOSE_LOGI("NestVmSem",
                         "guest-thread start tid=%u host_tid=%d pc=0x%llx",
                         thread->tid(), static_cast<int>(::gettid()),
@@ -793,6 +804,18 @@ bool GuestThreadManager::Start(GuestThread *thread, uint64_t pc,
 #endif
     GuestThreadResult result = Run(thread, pc, arguments);
 #if defined(__ANDROID__)
+    {
+      char thread_log[8] = {0};
+      __system_property_get("debug.nestvm.threadlog", thread_log);
+      if (thread_log[0] == '1' || !result.ok) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmThreadExit",
+                            "tid=%u host_tid=%d ok=%d term=%d err=%s",
+                            thread->tid(), static_cast<int>(::gettid()),
+                            result.ok ? 1 : 0,
+                            static_cast<int>(result.termination),
+                            result.error.c_str());
+      }
+    }
     NESTVM_VERBOSE_LOGI(
         "NestVmSem",
         "guest-thread exit tid=%u host_tid=%d ok=%d term=%d steps=%llu err=%s ext=%s",

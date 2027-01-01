@@ -94,121 +94,71 @@ public class StrictMode {
         }
     }
 
-    public final class VmPolicy {
+    /** AOSP 同形：VmPolicy 是静态嵌套类，默认策略为 LAX。 */
+    public static final class VmPolicy {
+        public static final VmPolicy LAX = new VmPolicy();
 
-        public static final android.os.StrictMode.VmPolicy LAX = null;
-
-        public VmPolicy() {
+        private VmPolicy() {
         }
 
-        public java.lang.String toString() {
-            return null;
+        @Override
+        public String toString() {
+            return "VmPolicy(LAX)";
         }
 
-        public final class Builder {
-
+        public static final class Builder {
+            private VmPolicy policy = LAX;
 
             public Builder() {
             }
 
-            public Builder(android.os.StrictMode.VmPolicy a0) {
+            public Builder(VmPolicy policy) {
+                this.policy = policy == null ? LAX : policy;
             }
 
-            public android.os.StrictMode.VmPolicy.Builder setClassInstanceLimit(java.lang.Class a0, int a1) {
-                return null;
+            public Builder setClassInstanceLimit(Class<?> klass, int instanceLimit) {
+                return this;
             }
 
-            public android.os.StrictMode.VmPolicy.Builder detectActivityLeaks() {
-                return null;
+            public Builder detectActivityLeaks() { return this; }
+            public Builder detectNonSdkApiUsage() { return this; }
+            public Builder permitNonSdkApiUsage() { return this; }
+            public Builder detectAll() { return this; }
+            public Builder detectLeakedSqlLiteObjects() { return this; }
+            public Builder detectLeakedClosableObjects() { return this; }
+            public Builder detectLeakedRegistrationObjects() { return this; }
+            public Builder detectFileUriExposure() { return this; }
+            public Builder detectCleartextNetwork() { return this; }
+            public Builder detectContentUriWithoutPermission() { return this; }
+            public Builder detectUntaggedSockets() { return this; }
+            public Builder detectImplicitDirectBoot() { return this; }
+            public Builder detectCredentialProtectedWhileLocked() { return this; }
+            public Builder detectIncorrectContextUse() { return this; }
+            public Builder detectUnsafeIntentLaunch() { return this; }
+            public Builder permitUnsafeIntentLaunch() { return this; }
+            public Builder penaltyDeath() { return this; }
+            public Builder penaltyDeathOnCleartextNetwork() { return this; }
+            public Builder penaltyDeathOnFileUriExposure() { return this; }
+            public Builder penaltyLog() { return this; }
+            public Builder penaltyDropBox() { return this; }
+            public Builder penaltyListener(java.util.concurrent.Executor executor,
+                                           OnVmViolationListener listener) {
+                return this;
             }
 
-            public android.os.StrictMode.VmPolicy.Builder detectNonSdkApiUsage() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder permitNonSdkApiUsage() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectAll() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectLeakedSqlLiteObjects() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectLeakedClosableObjects() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectLeakedRegistrationObjects() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectFileUriExposure() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectCleartextNetwork() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectContentUriWithoutPermission() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectUntaggedSockets() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectImplicitDirectBoot() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectCredentialProtectedWhileLocked() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectIncorrectContextUse() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder detectUnsafeIntentLaunch() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder permitUnsafeIntentLaunch() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder penaltyDeath() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder penaltyDeathOnCleartextNetwork() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder penaltyDeathOnFileUriExposure() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder penaltyLog() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder penaltyDropBox() {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy.Builder penaltyListener(java.util.concurrent.Executor a0, android.os.StrictMode.OnVmViolationListener a1) {
-                return null;
-            }
-
-            public android.os.StrictMode.VmPolicy build() {
-                return null;
+            public VmPolicy build() {
+                return policy;
             }
         }
+    }
+
+    private static VmPolicy sVmPolicy = VmPolicy.LAX;
+
+    public static VmPolicy getVmPolicy() {
+        return sVmPolicy;
+    }
+
+    public static void setVmPolicy(VmPolicy policy) {
+        sVmPolicy = policy == null ? VmPolicy.LAX : policy;
     }
 }

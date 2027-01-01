@@ -313,6 +313,12 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddInstanceField(egl_surface, kEglNativeField, "J", 0);
     AddInstanceField(egl_context, kEglNativeField, "J", 0);
     AddInstanceField(egl_config, kEglNativeField, "J", 0);
+    for (VClass *egl_cls : {egl_display, egl_surface, egl_context, egl_config}) {
+      AddIntrinsicMethod(egl_cls, "getNativeHandle", {}, "I", stat,
+                         EglHandleGetNativeHandle);
+      AddIntrinsicMethod(egl_cls, "toString", {}, "Ljava/lang/String;", pub,
+                         EglHandleToString);
+    }
     const struct {
       const char* name;
       int32_t value;
@@ -431,8 +437,30 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(egl14, "eglSwapBuffers",
                        {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLSurface;"},
                        "Z", stat, EglSwapBuffers);
+    AddIntrinsicMethod(egl14, "eglQueryString",
+                       {"Landroid/opengl/EGLDisplay;", "I"}, "Ljava/lang/String;",
+                       stat, EglQueryString);
+    AddIntrinsicMethod(egl14, "eglGetConfigAttrib",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLConfig;",
+                        "I", "[I", "I"}, "Z", stat, EglGetConfigAttrib);
+    AddIntrinsicMethod(egl14, "eglGetConfigs",
+                       {"Landroid/opengl/EGLDisplay;",
+                        "[Landroid/opengl/EGLConfig;", "I", "I", "[I", "I"},
+                       "Z", stat, EglGetConfigs);
+    AddIntrinsicMethod(egl14, "eglQuerySurface",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLSurface;",
+                        "I", "[I", "I"}, "Z", stat, EglQuerySurface);
+    AddIntrinsicMethod(egl14, "eglGetCurrentContext", {},
+                       "Landroid/opengl/EGLContext;", stat, EglGetCurrentContext);
+    AddIntrinsicMethod(egl14, "eglGetCurrentDisplay", {},
+                       "Landroid/opengl/EGLDisplay;", stat, EglGetCurrentDisplay);
+    AddIntrinsicMethod(egl14, "eglGetCurrentSurface", {"I"},
+                       "Landroid/opengl/EGLSurface;", stat, EglGetCurrentSurface);
   }
   VClass* gles20 = MakeClass(linker, &all, "Landroid/opengl/GLES20;", object, 0, pub);
+  VClass* gles30 = gles20 != nullptr
+                       ? MakeClass(linker, &all, "Landroid/opengl/GLES30;", gles20, 0, pub)
+                       : nullptr;
   if (gles20 != nullptr) {
     const struct {
       const char* name;
@@ -501,6 +529,20 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(gles20, "glGetString", {"I"}, "Ljava/lang/String;", stat,
                        GlesGetString);
     AddIntrinsicMethod(gles20, "glGetError", {}, "I", stat, GlesGetError);
+    AddIntrinsicMethod(gles20, "glFinish", {}, "V", stat, GlesFinish);
+    AddIntrinsicMethod(gles20, "glFlush", {}, "V", stat, GlesFlush);
+    AddIntrinsicMethod(gles20, "glUniform1fv", {"I", "[F", "I"}, "V", stat, GlesUniform1fv);
+    AddIntrinsicMethod(gles20, "glUniform2fv", {"I", "[F", "I"}, "V", stat, GlesUniform2fv);
+    AddIntrinsicMethod(gles20, "glUniform3fv", {"I", "[F", "I"}, "V", stat, GlesUniform3fv);
+    AddIntrinsicMethod(gles20, "glGenerateMipmap", {"I"}, "V", stat, GlesGenerateMipmap);
+    AddIntrinsicMethod(gles20, "glBindRenderbuffer", {"I", "I"}, "V", stat, GlesBindRenderbuffer);
+    AddIntrinsicMethod(gles20, "glRenderbufferStorage", {"I", "I", "I", "I"}, "V", stat, GlesRenderbufferStorage);
+    AddIntrinsicMethod(gles20, "glGenRenderbuffers", {"I", "[I", "I"}, "V", stat, GlesGenRenderbuffers);
+    AddIntrinsicMethod(gles20, "glDeleteRenderbuffers", {"I", "[I", "I"}, "V", stat, GlesDeleteRenderbuffers);
+    AddIntrinsicMethod(gles20, "glFramebufferRenderbuffer", {"I", "I", "I", "I"}, "V", stat, GlesFramebufferRenderbuffer);
+    AddIntrinsicMethod(gles20, "glDrawElements", {"I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat, GlesDrawElements);
+    AddIntrinsicMethod(gles20, "glBufferSubData", {"I", "J", "J", "Ljava/nio/Buffer;"}, "V", stat, GlesBufferSubData);
+    AddIntrinsicMethod(gles20, "glValidateProgram", {"I"}, "V", stat, GlesValidateProgram);
     AddIntrinsicMethod(gles20, "glClearColor", {"F", "F", "F", "F"}, "V", stat,
                        GlesClearColor);
     AddIntrinsicMethod(gles20, "glClear", {"I"}, "V", stat, GlesClear);
@@ -541,6 +583,10 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        "V", stat, GlesTexSubImage2D);
     AddIntrinsicMethod(gles20, "glGetIntegerv", {"I", "[I", "I"}, "V", stat,
                        GlesGetIntegerv);
+    AddIntrinsicMethod(gles20, "glGetFloatv", {"I", "[F", "I"}, "V", stat,
+                       GlesGetFloatv);
+    AddIntrinsicMethod(gles20, "glGetBooleanv", {"I", "[Z", "I"}, "V", stat,
+                       GlesGetBooleanv);
     AddIntrinsicMethod(gles20, "glBindFramebuffer", {"I", "I"}, "V", stat,
                        GlesBindFramebuffer);
     AddIntrinsicMethod(gles20, "glFramebufferTexture2D", {"I", "I", "I", "I", "I"},
@@ -553,8 +599,101 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                        GlesDeleteShader);
     AddIntrinsicMethod(gles20, "glDeleteProgram", {"I"}, "V", stat,
                        GlesDeleteProgram);
+    AddIntrinsicMethod(gles20, "glGetAttribLocation", {"I", "Ljava/lang/String;"}, "I",
+                       stat, GlesGetAttribLocation);
+    AddIntrinsicMethod(gles20, "glGetUniformLocation", {"I", "Ljava/lang/String;"}, "I",
+                       stat, GlesGetUniformLocation);
+    AddIntrinsicMethod(gles20, "glUniform1i", {"I", "I"}, "V", stat, GlesUniform1i);
+    AddIntrinsicMethod(gles20, "glUniform1f", {"I", "F"}, "V", stat, GlesUniform1f);
+    AddIntrinsicMethod(gles20, "glUniform2f", {"I", "F", "F"}, "V", stat, GlesUniform2f);
+    AddIntrinsicMethod(gles20, "glUniform3f", {"I", "F", "F", "F"}, "V", stat, GlesUniform3f);
+    AddIntrinsicMethod(gles20, "glUniform4f", {"I", "F", "F", "F", "F"}, "V", stat, GlesUniform4f);
+    AddIntrinsicMethod(gles20, "glUniform4fv", {"I", "[F", "I"}, "V", stat, GlesUniform4fv);
+    AddIntrinsicMethod(gles20, "glUniformMatrix4fv", {"I", "I", "Z", "[F", "I"}, "V",
+                       stat, GlesUniformMatrix4fv);
+    AddIntrinsicMethod(gles20, "glUniformMatrix3fv", {"I", "I", "Z", "[F", "I"}, "V",
+                       stat, GlesUniformMatrix3fv);
+    AddIntrinsicMethod(gles20, "glEnable", {"I"}, "V", stat, GlesEnable);
+    AddIntrinsicMethod(gles20, "glDisable", {"I"}, "V", stat, GlesDisable);
+    AddIntrinsicMethod(gles20, "glBlendFunc", {"I", "I"}, "V", stat, GlesBlendFunc);
+    AddIntrinsicMethod(gles20, "glPixelStorei", {"I", "I"}, "V", stat, GlesPixelStorei);
+    AddIntrinsicMethod(gles20, "glVertexAttribPointer",
+                       {"I", "I", "I", "Z", "I", "Ljava/nio/Buffer;"}, "V", stat,
+                       GlesVertexAttribPointer);
+    AddIntrinsicMethod(gles20, "glEnableVertexAttribArray", {"I"}, "V", stat,
+                       GlesEnableVertexAttribArray);
+    AddIntrinsicMethod(gles20, "glDisableVertexAttribArray", {"I"}, "V", stat,
+                       GlesDisableVertexAttribArray);
+    AddIntrinsicMethod(gles20, "glGenBuffers", {"I", "[I", "I"}, "V", stat, GlesGenBuffers);
+    AddIntrinsicMethod(gles20, "glDeleteBuffers", {"I", "[I", "I"}, "V", stat,
+                       GlesDeleteBuffers);
+    AddIntrinsicMethod(gles20, "glBindBuffer", {"I", "I"}, "V", stat, GlesBindBuffer);
+    AddIntrinsicMethod(gles20, "glBufferData",
+                       {"I", "J", "Ljava/nio/Buffer;", "I"}, "V", stat, GlesBufferData);
+    AddIntrinsicMethod(gles20, "glDrawArrays", {"I", "I", "I"}, "V", stat, GlesDrawArrays);
+    AddIntrinsicMethod(gles20, "glGenFramebuffers", {"I", "[I", "I"}, "V", stat,
+                       GlesGenFramebuffers);
+    AddIntrinsicMethod(gles20, "glDeleteFramebuffers", {"I", "[I", "I"}, "V", stat,
+                       GlesDeleteFramebuffers);
+    AddIntrinsicMethod(gles20, "glCheckFramebufferStatus", {"I"}, "I", stat,
+                       GlesCheckFramebufferStatus);
   }
   // android.system.StructStat / Os / ErrnoException（真实 syscall 投影面）。
+  if (gles30 != nullptr) {
+    const struct {
+      const char* name;
+      int32_t value;
+    } gl30_constants[] = {
+        {"GL_READ_BUFFER", 0x0C02},
+        {"GL_PIXEL_PACK_BUFFER", 0x88EB},
+        {"GL_PIXEL_UNPACK_BUFFER", 0x88EC},
+        {"GL_PIXEL_PACK_BUFFER_BINDING", 0x88ED},
+        {"GL_PIXEL_UNPACK_BUFFER_BINDING", 0x88EF},
+        {"GL_MAP_READ_BIT", 1},
+        {"GL_MAP_WRITE_BIT", 2},
+        {"GL_MAP_INVALIDATE_RANGE_BIT", 4},
+        {"GL_MAP_INVALIDATE_BUFFER_BIT", 8},
+        {"GL_MAP_FLUSH_EXPLICIT_BIT", 16},
+        {"GL_MAP_UNSYNCHRONIZED_BIT", 32},
+        {"GL_SYNC_GPU_COMMANDS_COMPLETE", 0x9117},
+        {"GL_SYNC_FLUSH_COMMANDS_BIT", 1},
+        {"GL_ALREADY_SIGNALED", 0x911A},
+        {"GL_TIMEOUT_EXPIRED", 0x911B},
+        {"GL_CONDITION_SATISFIED", 0x911C},
+        {"GL_WAIT_FAILED", 0x911D},
+        {"GL_RGBA8", 0x8058},
+        {"GL_RGB8", 0x8051},
+        {"GL_MAJOR_VERSION", 0x821B},
+        {"GL_MINOR_VERSION", 0x821C},
+        {"GL_NUM_EXTENSIONS", 0x821D},
+        {"GL_TEXTURE_2D_MULTISAMPLE", 0x9100},
+        {"GL_MAX_SAMPLES", 0x8D57},
+        {"GL_SAMPLES", 0x80A9},
+        {"GL_FRAMEBUFFER_SRGB", 0x8DB9},
+    };
+    for (const auto& item : gl30_constants) {
+      AddStaticField(gles30, item.name, "I");
+      gles30->static_storage.back().i = item.value;
+    }
+    AddIntrinsicMethod(gles30, "glReadBuffer", {"I"}, "V", stat, GlesReadBuffer);
+    AddIntrinsicMethod(gles30, "glFenceSync", {"I", "I"}, "J", stat, GlesFenceSync);
+    AddIntrinsicMethod(gles30, "glWaitSync", {"J", "I", "J"}, "V", stat, GlesWaitSync);
+    AddIntrinsicMethod(gles30, "glDeleteSync", {"J"}, "V", stat, GlesDeleteSync);
+    AddIntrinsicMethod(gles30, "glGenBuffers", {"I", "[I", "I"}, "V", stat, GlesGenBuffers);
+    AddIntrinsicMethod(gles30, "glDeleteBuffers", {"I", "[I", "I"}, "V", stat,
+                       GlesDeleteBuffers);
+    AddIntrinsicMethod(gles30, "glBindBuffer", {"I", "I"}, "V", stat, GlesBindBuffer);
+    AddIntrinsicMethod(gles30, "glBufferData",
+                       {"I", "I", "Ljava/nio/Buffer;", "I"}, "V", stat,
+                       GlesBufferDataInt);
+    AddIntrinsicMethod(gles30, "glReadPixels", {"I", "I", "I", "I", "I", "I", "I"},
+                       "V", stat, GlesReadPixelsOffset);
+    AddIntrinsicMethod(gles30, "glMapBufferRange", {"I", "I", "I", "I"},
+                       "Ljava/nio/Buffer;", stat, GlesMapBufferRange);
+    AddIntrinsicMethod(gles30, "glUnmapBuffer", {"I"}, "Z", stat, GlesUnmapBuffer);
+    AddIntrinsicMethod(gles30, "glGetString", {"I"}, "Ljava/lang/String;", stat,
+                       GlesGetString);
+  }
   VClass* struct_stat =
       MakeClass(linker, &all, "Landroid/system/StructStat;", object, 112,
                 pub | kAccFinal);

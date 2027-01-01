@@ -52,12 +52,15 @@ public final class Executors {
 
     public static ExecutorService newCachedThreadPool(
             ThreadFactory threadFactory) {
+        // AOSP/JDK：cached pool 必须使用 SynchronousQueue，空闲 60s 的线程可复用，
+        // 无空闲线程时为每个任务新建 worker；使用无界队列会把并发压缩成单 worker，
+        // 任一阻塞任务都会让后续所有后台任务排在其后（队头阻塞）。
         return new ThreadPoolExecutor(
                 0,
                 Integer.MAX_VALUE,
                 60L,
                 TimeUnit.SECONDS,
-                new LinkedBlockingQueue<Runnable>(),
+                new SynchronousQueue<Runnable>(),
                 requiredFactory(threadFactory));
     }
 

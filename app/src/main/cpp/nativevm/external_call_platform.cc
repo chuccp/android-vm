@@ -37,6 +37,8 @@
 #include <EGL/egl.h>
 #include <dlfcn.h>
 #include "core/object_access.h"
+#include "core/bitmap_pixels.h"
+#include "core/surface_texture_bridge.h"
 #include "core/runtime_state.h"
 #include "core/scope_state.h"
 #include "framework/input/ui_bridge_input.h"
@@ -376,6 +378,150 @@ nestvm::runtime::VObject *GuestFieldObject(
       nestvm::runtime::object_access::GetRefField(object, field->offset));
 }
 
+// 合成窗口状态：guest 自行创建的 Surface/SurfaceTexture 没有宿主 SurfaceHostView
+// 注册的真实 ANativeWindow 时，提供一个由 EGL pbuffer 承载的窗口句柄，避免
+// 原生渲染端因 ANativeWindow_fromSurface 返回空而进入不可恢复的错误路径。
+struct GuestSyntheticWindow {
+  uint32_t stable_id = 0;
+  int width = 1;
+  int height = 1;
+  int format = 1;
+  int buffer_width = 0;
+  int buffer_height = 0;
+  int refs = 1;
+  uint64_t bits = 0;
+  size_t bits_size = 0;
+  int pbuffer_width = 0;
+  int pbuffer_height = 0;
+  nestvm::runtime::VObject* guest_surface = nullptr;
+  nestvm::runtime::VObject* guest_texture = nullptr;
+};
+
+std::mutex &SyntheticWindowMutex() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<uint32_t, std::unique_ptr<GuestSyntheticWindow>> &
+SyntheticWindowsById() {
+  static std::unordered_map<uint32_t, std::unique_ptr<GuestSyntheticWindow>> map;
+  return map;
+}
+std::unordered_map<const void *, GuestSyntheticWindow *> &
+SyntheticWindowsByToken() {
+  static std::unordered_map<const void *, GuestSyntheticWindow *> map;
+  return map;
+}
+
+std::unordered_map<const void *, GuestSyntheticWindow *> &
+SyntheticWindowsByEglSurface() {
+  static std::unordered_map<const void *, GuestSyntheticWindow *> map;
+  return map;
+}
+
+void BindSyntheticEglSurface(const void *egl_surface, GuestSyntheticWindow *window) {
+  if (egl_surface == nullptr || window == nullptr) return;
+  std::lock_guard<std::mutex> lock(SyntheticWindowMutex());
+  SyntheticWindowsByEglSurface()[egl_surface] = window;
+}
+
+GuestSyntheticWindow *FindSyntheticEglSurface(const void *egl_surface) {
+  if (egl_surface == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lock(SyntheticWindowMutex());
+  auto found = SyntheticWindowsByEglSurface().find(egl_surface);
+  return found == SyntheticWindowsByEglSurface().end() ? nullptr : found->second;
+}
+
+void UnbindSyntheticEglSurface(const void *egl_surface) {
+  if (egl_surface == nullptr) return;
+  std::lock_guard<std::mutex> lock(SyntheticWindowMutex());
+  SyntheticWindowsByEglSurface().erase(egl_surface);
+}
+
+bool IsSyntheticNativeWindow(const void *window) {
+  if (window == nullptr) return false;
+  std::lock_guard<std::mutex> lock(SyntheticWindowMutex());
+  return SyntheticWindowsByToken().find(window) !=
+         SyntheticWindowsByToken().end();
+}
+
+GuestSyntheticWindow *FindSyntheticWindow(const void *window) {
+  std::lock_guard<std::mutex> lock(SyntheticWindowMutex());
+  auto found = SyntheticWindowsByToken().find(window);
+  return found == SyntheticWindowsByToken().end() ? nullptr : found->second;
+}
+
+int GuestViewIntField(nestvm::runtime::VObject *object, const char *name,
+                      int fallback) {
+  if (object == nullptr || object->klass == nullptr) return fallback;
+  nestvm::runtime::VField *field =
+      nestvm::runtime::object_access::FindInstanceField(object->klass, name);
+  if (field == nullptr) return fallback;
+  return nestvm::runtime::object_access::GetIField(object, field->offset);
+}
+
+void ReadGuestSurfaceSize(nestvm::runtime::VObject *surface,
+                          nestvm::runtime::VObject *texture, int *width,
+                          int *height) {
+  int w = 1;
+  int h = 1;
+  if (surface != nullptr && surface->klass != nullptr &&
+      surface->klass->descriptor == "Landroid/view/Surface;") {
+    nestvm::runtime::VObject *bitmap =
+        GuestFieldObject(surface, "mBitmap");
+    if (bitmap != nullptr) {
+      int bw = GuestViewIntField(bitmap, "mWidth", 0);
+      int bh = GuestViewIntField(bitmap, "mHeight", 0);
+      if (bw > 0) w = bw;
+      if (bh > 0) h = bh;
+    }
+  }
+  if (texture != nullptr) {
+    int tw = GuestViewIntField(texture, "bufferWidth", 0);
+    int th = GuestViewIntField(texture, "bufferHeight", 0);
+    if (tw > 0 && (w <= 1 || tw != 1)) w = tw;
+    if (th > 0 && (h <= 1 || th != 1)) h = th;
+  }
+  *width = w > 0 ? w : 1;
+  *height = h > 0 ? h : 1;
+}
+
+ANativeWindow *ResolveSyntheticWindowFromGuestSurface(
+    nestvm::runtime::VMState *state, nestvm::runtime::VObject *object,
+    const std::string &desc) {
+  if (state == nullptr || object == nullptr) return nullptr;
+  const uint32_t id = StableGuestObjectId(state, object);
+  nestvm::runtime::VObject *texture = nullptr;
+  if (desc == "Landroid/view/Surface;") {
+    texture = GuestFieldObject(object, "mSurfaceTexture");
+  } else if (desc == "Landroid/graphics/SurfaceTexture;") {
+    texture = object;
+  }
+  int width = 1;
+  int height = 1;
+  ReadGuestSurfaceSize(desc == "Landroid/view/Surface;" ? object : nullptr,
+                       texture, &width, &height);
+  std::lock_guard<std::mutex> lock(SyntheticWindowMutex());
+  auto &slot = SyntheticWindowsById()[id];
+  if (!slot) {
+    slot = std::make_unique<GuestSyntheticWindow>();
+    slot->stable_id = id;
+    slot->width = width;
+    slot->height = height;
+    slot->refs = 0;
+    SyntheticWindowsByToken()[slot.get()] = slot.get();
+  } else {
+    if (width > 1 || slot->width <= 1) slot->width = width;
+    if (height > 1 || slot->height <= 1) slot->height = height;
+  }
+  if (texture != nullptr) slot->guest_texture = texture;
+  if (desc == "Landroid/view/Surface;" && object != nullptr) {
+    slot->guest_surface = object;
+  }
+  GuestSyntheticWindow *window = slot.get();
+  ++window->refs;
+  return reinterpret_cast<ANativeWindow *>(window);
+}
+
 // ANativeWindow_fromSurface 桥接：guest Surface/SurfaceTexture 稳定 id 对齐
 // 宿主 SurfaceHostView 注册的真实 ANativeWindow；成功后标记 external active，
 // 让快照把宿主 TextureView 的内容 alpha 从 0 切到 1。
@@ -399,6 +545,9 @@ ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
     window = static_cast<ANativeWindow *>(
         nestvm::bridge::FindExternalNativeWindow(surface_id));
     texture = GuestFieldObject(object, "mSurfaceTexture");
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                        "fromSurface obj=%p id=%u tex=%p win=%p",
+                        (void*)object, surface_id, (void*)texture, window);
     if (window == nullptr && texture != nullptr) {
       const uint32_t texture_id = StableGuestObjectId(state, texture);
       window = static_cast<ANativeWindow *>(
@@ -407,6 +556,8 @@ ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
         window = static_cast<ANativeWindow *>(
             nestvm::bridge::WaitExternalNativeWindow(texture_id, 350));
       }
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                          "fromSurface texture id=%u win=%p", texture_id, window);
     }
     if (window == nullptr) {
       window = static_cast<ANativeWindow *>(
@@ -422,9 +573,26 @@ ANativeWindow *ResolveHostWindowFromGuestSurface(jobject surface_ref) {
     }
   }
   if (window == nullptr) {
-    NESTVM_DEBUG_LOGI("NestVmGfxWin",
-        "resolve fail desc=%s env=%p state=%p surface_ref=%p", desc.c_str(),
-        (void*)env, (void*)state, (void*)surface_ref);
+    if (desc == "Landroid/view/Surface;" ||
+        desc == "Landroid/graphics/SurfaceTexture;") {
+      uint32_t dbg_obj_id = StableGuestObjectId(state, object);
+      uint32_t dbg_tex_id = texture != nullptr ? StableGuestObjectId(state, texture) : 0;
+      window = ResolveSyntheticWindowFromGuestSurface(state, object, desc);
+      if (window != nullptr) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                            "resolve synthetic desc=%s obj=%u tex=%u window=%p",
+                            desc.c_str(), dbg_obj_id, dbg_tex_id, (void*)window);
+        state->guest.render.egl_external_surface_objects.insert(object);
+        if (texture != nullptr) {
+          state->guest.render.egl_external_surface_objects.insert(texture);
+        }
+        return window;
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                        "resolve fail desc=%s env=%p state=%p surface_ref=%p",
+                        desc.c_str(), (void*)env, (void*)state,
+                        (void*)surface_ref);
     return nullptr;
   }
   NESTVM_DEBUG_LOGI("NestVmGfxWin",
@@ -604,7 +772,21 @@ int GuestALooperTrampoline(int host_fd, int events, void *data) {
   if (reg == nullptr) return 0;
   int result = 0;
   if (reg->guest_cb != nullptr) {
-    result = reg->guest_cb(reg->guest_fd, events, reg->guest_data);
+    // 宿主 ALooper 回调可能从直执行兼容桥（此时宿主 TPIDR_EL0/栈生效）内
+    // 同步触发，不能把 guest 函数地址当作宿主 C 函数直接调用。通过当前
+    // guest 线程的嵌套调用入口切换 guest 寄存器/栈/TLS 后执行回调，返回时
+    // 恢复调用方状态。
+    GuestThread *thread = CurrentGuestThread();
+    if (thread != nullptr) {
+      A64CallResult call = thread->cpu().CallNested(
+          reinterpret_cast<uint64_t>(reg->guest_cb),
+          {static_cast<uint64_t>(static_cast<uint32_t>(reg->guest_fd)),
+           static_cast<uint64_t>(static_cast<uint32_t>(events)),
+           reinterpret_cast<uint64_t>(reg->guest_data)});
+      if (call.ok && call.termination == A64CallTermination::kReturned) {
+        result = static_cast<int>(call.value);
+      }
+    }
   }
   if (result == 0) {
     std::lock_guard<std::mutex> lock(g_guest_alooper_mutex);
@@ -1590,11 +1772,145 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
           "fromSurface env=%p surface=%p -> %p", (void*)HostJniEnv(),
           (void*)surface, (void*)window);
       if (window == nullptr) return finish(set_result(0));
+      if (IsSyntheticNativeWindow(window)) {
+        return finish(set_result(reinterpret_cast<uint64_t>(window)));
+      }
       ANativeWindow_acquire(window);
       return finish(set_result(reinterpret_cast<uint64_t>(window)));
     }
     const std::string &symbol = name;
     auto is = [&](const char *candidate) { return symbol == candidate; };
+    if (name.rfind("ANativeWindow_", 0) == 0) {
+      void *raw_window = reinterpret_cast<void *>(
+          static_cast<uintptr_t>(cpu.ReadX(0)));
+      GuestSyntheticWindow *synth = FindSyntheticWindow(raw_window);
+      if (synth != nullptr) {
+        if (name == "ANativeWindow_acquire") {
+          return finish(set_result(0));
+        }
+        if (name == "ANativeWindow_release") {
+          return finish(set_result(0));
+        }
+        if (name == "ANativeWindow_getWidth") {
+          return finish(set_result(static_cast<uint64_t>(synth->width)));
+        }
+        if (name == "ANativeWindow_getHeight") {
+          return finish(set_result(static_cast<uint64_t>(synth->height)));
+        }
+        if (name == "ANativeWindow_getFormat") {
+          return finish(set_result(static_cast<uint64_t>(synth->format)));
+        }
+        if (name == "ANativeWindow_setBuffersGeometry") {
+          const int32_t w = static_cast<int32_t>(cpu.ReadX(1));
+          const int32_t h = static_cast<int32_t>(cpu.ReadX(2));
+          const int32_t fmt = static_cast<int32_t>(cpu.ReadX(3));
+          // Buffer geometry only affects the swap-chain buffers; the window
+          // dimensions reported by ANativeWindow_getWidth/getHeight stay the
+          // Surface's dimensions, matching Android's native window contract.
+          if (w > 0) synth->buffer_width = w;
+          if (h > 0) synth->buffer_height = h;
+          if (fmt > 0) synth->format = fmt;
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                              "setBuffersGeometry win=%p buffers=%dx%d fmt=%d window=%dx%d",
+                              raw_window,
+                              synth->buffer_width > 0 ? synth->buffer_width : synth->width,
+                              synth->buffer_height > 0 ? synth->buffer_height : synth->height,
+                              synth->format, synth->width, synth->height);
+          return finish(set_result(0));
+        }
+        if (name == "ANativeWindow_lock") {
+          const uint64_t out_buffer = cpu.ReadX(1);
+          const int32_t w = (synth->buffer_width > 0 ? synth->buffer_width
+                                                     : synth->width) > 0
+                                ? (synth->buffer_width > 0 ? synth->buffer_width : synth->width)
+                                : 1;
+          const int32_t h = (synth->buffer_height > 0 ? synth->buffer_height
+                                                      : synth->height) > 0
+                                ? (synth->buffer_height > 0 ? synth->buffer_height : synth->height)
+                                : 1;
+          const size_t bytes = static_cast<size_t>(w) * h * 4;
+          if (synth->bits == 0 || synth->bits_size < bytes) {
+            std::string alloc_error;
+            const uint64_t bits = owner.AllocateGuest(bytes, 64, &alloc_error);
+            if (bits == 0) return finish(set_result(-1));
+            synth->bits = bits;
+            synth->bits_size = bytes;
+          }
+          if (out_buffer != 0) {
+            address_space_.WriteU32(out_buffer + 0, static_cast<uint32_t>(w));
+            address_space_.WriteU32(out_buffer + 4, static_cast<uint32_t>(h));
+            address_space_.WriteU32(out_buffer + 8, static_cast<uint32_t>(w));
+            address_space_.WriteU32(out_buffer + 12, static_cast<uint32_t>(synth->format));
+            address_space_.WriteU64(out_buffer + 16, synth->bits);
+          }
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                              "lock win=%p %dx%d bits=0x%llx out=0x%llx",
+                              raw_window, w, h,
+                              (unsigned long long)synth->bits,
+                              (unsigned long long)out_buffer);
+          return finish(set_result(0));
+        }
+        if (name == "ANativeWindow_unlockAndPost") {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                              "unlockAndPost win=%p", raw_window);
+          return finish(set_result(0));
+        }
+        return finish(set_result(0));
+      }
+    }
+    if (name == "eglDestroySurface") {
+      UnbindSyntheticEglSurface(reinterpret_cast<void *>(
+          static_cast<uintptr_t>(cpu.ReadX(1))));
+    }
+    if (name == "eglPresentationTimeANDROID") {
+      // Synthetic pbuffer surfaces used under the host EGL loader do not
+      // expose the vendor presentation-time hook; treat it as unsupported.
+      return finish(set_result(0));
+    }
+    if (name == "eglCreateWindowSurface") {
+      void *raw_window = reinterpret_cast<void *>(
+          static_cast<uintptr_t>(cpu.ReadX(2)));
+      GuestSyntheticWindow *synth = FindSyntheticWindow(raw_window);
+      if (synth != nullptr) {
+        int width = synth->width > 0 ? synth->width : 1;
+        int height = synth->height > 0 ? synth->height : 1;
+        const uint64_t attrs_address = cpu.ReadX(3);
+        if (attrs_address != 0) {
+          for (int i = 0; i < 64; ++i) {
+            uint32_t key = 0;
+            if (!address_space_.ReadU32(attrs_address + i * 4, &key)) break;
+            if (key == 0x3038u) break;
+            uint32_t value = 0;
+            if (!address_space_.ReadU32(attrs_address + (i + 1) * 4, &value)) break;
+            if (key == 0x3057u) width = static_cast<int>(value);
+            if (key == 0x3056u) height = static_cast<int>(value);
+            ++i;
+          }
+        }
+        EGLint pbuffer_attrs[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
+        using CreatePbufferFn = EGLSurface (*)(EGLDisplay, EGLConfig,
+                                               const EGLint *);
+        auto create_pbuffer = reinterpret_cast<CreatePbufferFn>(
+            ResolveHostGraphicsSymbol("eglCreatePbufferSurface"));
+        EGLSurface surface = create_pbuffer == nullptr
+                                 ? EGL_NO_SURFACE
+                                 : create_pbuffer(
+                                       reinterpret_cast<EGLDisplay>(
+                                           static_cast<uintptr_t>(cpu.ReadX(0))),
+                                       reinterpret_cast<EGLConfig>(
+                                           static_cast<uintptr_t>(cpu.ReadX(1))),
+                                       pbuffer_attrs);
+        if (surface != nullptr) {
+          synth->pbuffer_width = width;
+          synth->pbuffer_height = height;
+          BindSyntheticEglSurface(surface, synth);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "NestVmGfxWin",
+                            "eglCreateWindowSurface synthetic win=%p %dx%d -> %p",
+                            raw_window, width, height, (void*)surface);
+        return finish(set_result(reinterpret_cast<uint64_t>(surface)));
+      }
+    }
     if (is("glBindBuffer")) {
       const uint32_t target = static_cast<uint32_t>(cpu.ReadX(0));
       const uint32_t buffer = static_cast<uint32_t>(cpu.ReadX(1));
@@ -2044,6 +2360,93 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         __android_log_print(ANDROID_LOG_INFO, "NestVmGfxMiss", "%s", name.c_str());
       }
       return finish(set_result(0));
+    }
+    if (name == "eglSwapBuffers") {
+      EGLDisplay display = reinterpret_cast<EGLDisplay>(
+          static_cast<uintptr_t>(cpu.ReadX(0)));
+      EGLSurface surface = reinterpret_cast<EGLSurface>(
+          static_cast<uintptr_t>(cpu.ReadX(1)));
+      using SwapBuffersFn = unsigned int (*)(EGLDisplay, EGLSurface);
+      GuestSyntheticWindow *synth = FindSyntheticEglSurface(surface);
+      if (synth != nullptr && synth->guest_texture != nullptr) {
+        const int pw = synth->pbuffer_width > 0 ? synth->pbuffer_width
+                                                : std::max(1, synth->width);
+        const int ph = synth->pbuffer_height > 0 ? synth->pbuffer_height
+                                                 : std::max(1, synth->height);
+        const size_t src_bytes = static_cast<size_t>(pw) * ph * 4;
+        if (src_bytes > 0 && src_bytes <= (64u << 20)) {
+          static thread_local std::vector<uint8_t> rgba;
+          rgba.resize(src_bytes);
+          using ReadPixelsFn = void (*)(int, int, int, int, unsigned, unsigned,
+                                        void *);
+          auto read_pixels = reinterpret_cast<ReadPixelsFn>(
+              ResolveHostGraphicsSymbol("glReadPixels"));
+          if (read_pixels != nullptr) {
+            read_pixels(0, 0, pw, ph, 0x1908u, 0x1401u, rgba.data());
+            {
+              static std::atomic<int> dbg_n{0};
+              const int seq = dbg_n.fetch_add(1);
+              if (seq < 12) {
+                const uint8_t *c0 = rgba.data() + (static_cast<size_t>(ph) / 2 * pw + pw / 2) * 4;
+                const uint8_t *c1 = rgba.data() + (static_cast<size_t>(ph) / 4 * pw + 30) * 4;
+                const uint8_t *c2 = rgba.data() + (static_cast<size_t>(ph) * 3 / 4 * pw + pw / 3) * 4;
+                __android_log_print(ANDROID_LOG_INFO, "NestVmFrameDbg",
+                                    "seq=%d pw=%d ph=%d mid=%u,%u,%u,%u q1=%u,%u,%u,%u q3=%u,%u,%u,%u",
+                                    seq, pw, ph, c0[0], c0[1], c0[2], c0[3],
+                                    c1[0], c1[1], c1[2], c1[3], c2[0], c2[1], c2[2], c2[3]);
+              }
+              if (seq == 2) {
+                FILE *f = std::fopen("/data/data/com.bench.vmhost/files/vframe.rgba", "wb");
+                if (f != nullptr) {
+                  std::fwrite(rgba.data(), 1, src_bytes, f);
+                  std::fclose(f);
+                  __android_log_print(ANDROID_LOG_INFO, "NestVmFrameDbg",
+                                      "dumped %dx%d bytes=%zu", pw, ph, src_bytes);
+                } else {
+                  __android_log_print(ANDROID_LOG_INFO, "NestVmFrameDbg", "dump open failed");
+                }
+              }
+            }
+            nestvm::runtime::VObject *texture = synth->guest_texture;
+            nestvm::runtime::VObject *bitmap =
+                GuestFieldObject(texture, "bitmap");
+            if (bitmap != nullptr) {
+              const int bw = nestvm::runtime::bitmap_pixels::Width(bitmap);
+              const int bh = nestvm::runtime::bitmap_pixels::Height(bitmap);
+              const int bcap =
+                  nestvm::runtime::bitmap_pixels::Capacity(bitmap);
+              int32_t *pixels = static_cast<int32_t *>(
+                  nestvm::runtime::bitmap_pixels::Data(bitmap));
+              if (bw > 0 && bh > 0 && pixels != nullptr &&
+                  bcap >= bw * bh) {
+                for (int y = 0; y < bh; ++y) {
+                  const int sy = ph - 1 - (y * ph) / bh;
+                  const uint8_t *src_row =
+                      rgba.data() + static_cast<size_t>(sy) * pw * 4;
+                  int32_t *dst_row =
+                      pixels + static_cast<size_t>(y) * bw;
+                  for (int x = 0; x < bw; ++x) {
+                    const int sx = (x * pw) / bw;
+                    const uint8_t *p = src_row + static_cast<size_t>(sx) * 4;
+                    dst_row[x] = (static_cast<int32_t>(p[3]) << 24) |
+                                 (static_cast<int32_t>(p[0]) << 16) |
+                                 (static_cast<int32_t>(p[1]) << 8) |
+                                 static_cast<int32_t>(p[2]);
+                  }
+                }
+                const int tex_name = GuestViewIntField(texture, "texName", 0);
+                if (tex_name > 0) {
+                  nestvm::runtime::MarkSurfaceTextureFrameDirty(tex_name);
+                }
+                nestvm::runtime::MarkSurfaceTextureFramePending(texture);
+              }
+            }
+          }
+        }
+      }
+      const unsigned int swapped = reinterpret_cast<SwapBuffersFn>(host_fn)(
+          display, surface);
+      return finish(set_result(swapped));
     }
     if (is("glDrawArrays") && name == "glDrawArrays") {
       static int glv_dbg = 0;
@@ -2595,9 +2998,27 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
         }
       }
     }
+    const bool trace_egl = name.rfind("egl", 0) == 0 &&
+        (name == "eglGetDisplay" || name == "eglInitialize" ||
+         name == "eglChooseConfig" || name == "eglCreateContext" ||
+         name == "eglCreateWindowSurface" || name == "eglCreatePbufferSurface" ||
+         name == "eglMakeCurrent" || name == "eglGetCurrentDisplay" ||
+         name == "eglGetCurrentSurface" || name == "eglPresentationTimeANDROID");
+    static std::atomic<int> egl_trace_n{0};
+    if (trace_egl && egl_trace_n.fetch_add(1) < 120) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxCall",
+                          "%s a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx",
+                          name.c_str(), (unsigned long long)args[0],
+                          (unsigned long long)args[1], (unsigned long long)args[2],
+                          (unsigned long long)args[3]);
+    }
     const uint64_t result = skip_host_call ? 0 : reinterpret_cast<GenericGraphicsFn>(host_fn)(
         args[0], args[1], args[2], args[3], args[4], args[5], args[6],
         args[7], args[8], args[9]);
+    if (trace_egl && egl_trace_n.load() <= 120) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmGfxCall", "%s -> 0x%llx",
+                          name.c_str(), (unsigned long long)result);
+    }
     {
       char dbg_prop[8] = {0};
       if (__system_property_get("debug.nestvm.gfxdbg", dbg_prop) > 0 &&
@@ -5330,18 +5751,32 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     // <=50ms 分片轮询，片间检查本 guest 线程取消标志；取消时返回
     // ALOOPER_POLL_WAKE 让控制流回到 A64 执行循环完成线程退栈。
     const bool cancellable = current_thread != nullptr;
-    const int slice_ms = cancellable ? 50 : timeout_ms;
     int result = 0;
     bool canceled = false;
-    for (;;) {
-      const int wait_ms = (slice_ms < 0 || slice_ms > 50) ? 50 : slice_ms;
-      result = ::ALooper_pollOnce(wait_ms, &out_fd, &out_events, &out_data);
-      if (cancellable && current_thread->should_cancel_at_point()) {
-        canceled = true;
-        break;
+    if (timeout_ms == 0) {
+      result = ::ALooper_pollOnce(0, &out_fd, &out_events, &out_data);
+    } else {
+      const auto start = std::chrono::steady_clock::now();
+      for (;;) {
+        int wait_ms = 50;
+        if (timeout_ms > 0) {
+          const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count();
+          const long long remaining = timeout_ms - elapsed_ms;
+          if (remaining <= 0) {
+            result = -3;  // ALOOPER_POLL_TIMEOUT
+            break;
+          }
+          wait_ms = static_cast<int>(std::min<long long>(50, remaining));
+        }
+        result = ::ALooper_pollOnce(wait_ms, &out_fd, &out_events, &out_data);
+        if (cancellable && current_thread->should_cancel_at_point()) {
+          canceled = true;
+          break;
+        }
+        if (result != -3 /* ALOOPER_POLL_TIMEOUT */) break;
       }
-      if (result != -3 /* ALOOPER_POLL_TIMEOUT */) break;
-      if (slice_ms >= 0 && slice_ms <= 50) break;
     }
     if (canceled) {
       out_fd = -1;

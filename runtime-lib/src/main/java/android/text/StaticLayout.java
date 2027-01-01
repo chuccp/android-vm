@@ -156,6 +156,10 @@ public class StaticLayout extends Layout {
             return this;
         }
 
+        public Builder setUseBoundsForWidth(boolean useBoundsForWidth) {
+            return this;
+        }
+
         public Builder setFlags(int flags, int mask) {
             return this;
         }

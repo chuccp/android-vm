@@ -212,16 +212,29 @@ static bool HasViewCallback(VObject *view, const char *name,
 }
 
 static bool DispatchViewAttachedInner(VMState &state, VObject *view,
-                                      bool attached, int parent_visibility);
+                                      bool attached, int parent_visibility,
+                                      int depth = 0);
 
 // AOSP View.dispatchAttachedToWindow/onWindowVisibilityChanged/onVisibilityChanged
 // 近似面：父先子后，递归整树；缺省实现（内建 View NoOp）失败不中断。
 bool DispatchViewAttached(VMState &state, VObject *view, bool attached) {
-  return DispatchViewAttachedInner(state, view, attached, 0);
+#if defined(__ANDROID__)
+  if (view != nullptr && view->klass != nullptr) {
+    VField *ch = FindInstanceField(view->klass, "mChildren");
+    VArray *arr = ch != nullptr
+                      ? reinterpret_cast<VArray *>(GetRefField(view, ch->offset))
+                      : nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "NestVmViewAttach",
+                        "root attach=%d view=%p class=%s children=%d", attached ? 1 : 0,
+                        static_cast<void *>(view), view->klass->descriptor.c_str(),
+                        arr != nullptr ? arr->length : -1);
+  }
+#endif
+  return DispatchViewAttachedInner(state, view, attached, 0, 0);
 }
 
 static bool DispatchViewAttachedInner(VMState &state, VObject *view,
-                                      bool attached, int parent_visibility) {
+                                      bool attached, int parent_visibility, int depth) {
   if (view == nullptr)
     return true;
   // Keep the Java-side View.mAttachedToWindow flag in sync with the native
@@ -231,6 +244,23 @@ static bool DispatchViewAttachedInner(VMState &state, VObject *view,
   if (attached_field != nullptr && attached) {
     SetIField(view, attached_field->offset, 1);
   }
+#if defined(__ANDROID__)
+  if (attached && view->klass != nullptr &&
+      (depth <= 4 ||
+       view->klass->descriptor.find("Compose") != std::string::npos ||
+       view->klass->descriptor.find("ContentFrameLayout") != std::string::npos)) {
+    VField *dbf = FindInstanceField(view->klass, "mChildren");
+    VArray *dba = dbf != nullptr
+                      ? reinterpret_cast<VArray *>(GetRefField(view, dbf->offset))
+                      : nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "NestVmViewAttach",
+                        "d=%d attach=%d view=%p class=%s field=%s kids=%d", depth,
+                        attached ? 1 : 0, static_cast<void *>(view),
+                        view->klass->descriptor.c_str(),
+                        attached_field != nullptr ? "yes" : "no",
+                        dba != nullptr ? dba->length : -1);
+  }
+#endif
   Value out{};
   if (!CallVirtual(state, view,
                    attached ? "onAttachedToWindow" : "onDetachedFromWindow", {},
@@ -289,7 +319,7 @@ static bool DispatchViewAttachedInner(VMState &state, VObject *view,
     if (ref == nullptr)
       continue;
     DispatchViewAttachedInner(state, reinterpret_cast<VObject *>(ref), attached,
-                              combined_visibility);
+                              combined_visibility, depth + 1);
   }
   return true;
 }

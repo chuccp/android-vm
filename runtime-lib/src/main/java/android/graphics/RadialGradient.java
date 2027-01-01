@@ -29,6 +29,23 @@ public class RadialGradient extends Shader {
     }
 
     public RadialGradient(float centerX, float centerY, float radius,
+                          long[] colorStops, float[] stops, TileMode tile) {
+        this(centerX, centerY, radius, toIntColors(colorStops), stops, tile);
+    }
+
+    public RadialGradient(float centerX, float centerY, float radius,
+                          long color0, long color1, TileMode tile) {
+        this(centerX, centerY, radius, new int[] {(int) color0, (int) color1}, null, tile);
+    }
+
+    private static int[] toIntColors(long[] colorStops) {
+        if (colorStops == null) return null;
+        int[] out = new int[colorStops.length];
+        for (int i = 0; i < colorStops.length; i++) out[i] = (int) colorStops[i];
+        return out;
+    }
+
+    public RadialGradient(float centerX, float centerY, float radius,
                           int color0, int color1, TileMode tile) {
         this(centerX, centerY, radius, new int[] {color0, color1}, null, tile);
     }

@@ -35,7 +35,123 @@ Value EglGetError(VMState &state, VObject *self, const Value *args,
                   size_t count, bool *ok);
 Value EglSwapBuffers(VMState &state, VObject *self, const Value *args,
                      size_t count, bool *ok);
+Value EglQueryString(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value EglGetConfigAttrib(VMState &state, VObject *self, const Value *args,
+                         size_t count, bool *ok);
+Value EglGetConfigs(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value EglQuerySurface(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
+Value EglHandleGetNativeHandle(VMState &state, VObject *self, const Value *args,
+                               size_t count, bool *ok);
+Value EglHandleToString(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value EglGetCurrentContext(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value EglGetCurrentDisplay(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value EglGetCurrentSurface(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesGetFloatv(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesGetBooleanv(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
+Value GlesGetAttribLocation(VMState &state, VObject *self, const Value *args,
+                            size_t count, bool *ok);
+Value GlesGetUniformLocation(VMState &state, VObject *self, const Value *args,
+                             size_t count, bool *ok);
+Value GlesUniform1i(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesUniform1f(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesUniform2f(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesUniform3f(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesUniform4f(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesUniform4fv(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesUniformMatrix4fv(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesUniformMatrix3fv(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesEnable(VMState &state, VObject *self, const Value *args,
+                 size_t count, bool *ok);
+Value GlesDisable(VMState &state, VObject *self, const Value *args,
+                  size_t count, bool *ok);
+Value GlesBlendFunc(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesPixelStorei(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
+Value GlesVertexAttribPointer(VMState &state, VObject *self, const Value *args,
+                              size_t count, bool *ok);
+Value GlesEnableVertexAttribArray(VMState &state, VObject *self,
+                                  const Value *args, size_t count, bool *ok);
+Value GlesDisableVertexAttribArray(VMState &state, VObject *self,
+                                   const Value *args, size_t count, bool *ok);
+Value GlesGenBuffers(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesDeleteBuffers(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value GlesBindBuffer(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesBufferData(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesDrawArrays(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesGenFramebuffers(VMState &state, VObject *self, const Value *args,
+                          size_t count, bool *ok);
+Value GlesDeleteFramebuffers(VMState &state, VObject *self, const Value *args,
+                             size_t count, bool *ok);
+Value GlesCheckFramebufferStatus(VMState &state, VObject *self,
+                                 const Value *args, size_t count, bool *ok);
+Value GlesReadBuffer(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesFinish(VMState &state, VObject *self, const Value *args,
+                 size_t count, bool *ok);
+Value GlesFenceSync(VMState &state, VObject *self, const Value *args,
+                    size_t count, bool *ok);
+Value GlesWaitSync(VMState &state, VObject *self, const Value *args,
+                   size_t count, bool *ok);
+Value GlesDeleteSync(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesBufferDataInt(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value GlesReadPixelsOffset(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesMapBufferRange(VMState &state, VObject *self, const Value *args,
+                         size_t count, bool *ok);
+Value GlesUnmapBuffer(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
 
+Value GlesFlush(VMState &state, VObject *self, const Value *args,
+                size_t count, bool *ok);
+Value GlesUniform1fv(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesUniform2fv(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesUniform3fv(VMState &state, VObject *self, const Value *args,
+                     size_t count, bool *ok);
+Value GlesGenerateMipmap(VMState &state, VObject *self, const Value *args,
+                         size_t count, bool *ok);
+Value GlesBindRenderbuffer(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesRenderbufferStorage(VMState &state, VObject *self, const Value *args,
+                              size_t count, bool *ok);
+Value GlesGenRenderbuffers(VMState &state, VObject *self, const Value *args,
+                           size_t count, bool *ok);
+Value GlesDeleteRenderbuffers(VMState &state, VObject *self, const Value *args,
+                              size_t count, bool *ok);
+Value GlesFramebufferRenderbuffer(VMState &state, VObject *self,
+                                  const Value *args, size_t count, bool *ok);
+Value GlesDrawElements(VMState &state, VObject *self, const Value *args,
+                       size_t count, bool *ok);
+Value GlesBufferSubData(VMState &state, VObject *self, const Value *args,
+                        size_t count, bool *ok);
+Value GlesValidateProgram(VMState &state, VObject *self, const Value *args,
+                          size_t count, bool *ok);
 Value GlesClearColor(VMState &state, VObject *self, const Value *args,
                      size_t count, bool *ok);
 Value GlesClear(VMState &state, VObject *self, const Value *args, size_t count,

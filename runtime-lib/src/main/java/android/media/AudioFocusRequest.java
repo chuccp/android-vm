@@ -1,73 +1,100 @@
 package android.media;
 
-/**
- * Guest 侧 android.media.AudioFocusRequest（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
+/** Guest-side android.media.AudioFocusRequest with AOSP-compatible builder semantics. */
 public final class AudioFocusRequest {
 
-    public AudioFocusRequest() {
+    private final int mFocusGain;
+    private final AudioAttributes mAttributes;
+    private final boolean mPauseWhenDucked;
+    private final boolean mAcceptsDelayedFocusGain;
+    private final AudioManager.OnAudioFocusChangeListener mListener;
+    private final android.os.Handler mHandler;
+
+    AudioFocusRequest(Builder b) {
+        mFocusGain = b.mFocusGain;
+        mAttributes = b.mAttributes;
+        mPauseWhenDucked = b.mPauseWhenDucked;
+        mAcceptsDelayedFocusGain = b.mAcceptsDelayedFocusGain;
+        mListener = b.mListener;
+        mHandler = b.mHandler;
     }
 
-    public android.media.AudioAttributes getAudioAttributes() {
-        return null;
+    public AudioAttributes getAudioAttributes() {
+        return mAttributes;
     }
 
     public int getFocusGain() {
-        return 0;
+        return mFocusGain;
     }
 
     public boolean willPauseWhenDucked() {
-        return false;
+        return mPauseWhenDucked;
     }
 
     public boolean acceptsDelayedFocusGain() {
-        return false;
+        return mAcceptsDelayedFocusGain;
     }
 
-    public final class Builder {
+    public static final class Builder {
+        private int mFocusGain;
+        private AudioAttributes mAttributes;
+        private boolean mPauseWhenDucked = false;
+        private boolean mAcceptsDelayedFocusGain = false;
+        private AudioManager.OnAudioFocusChangeListener mListener;
+        private android.os.Handler mHandler;
 
-        public Builder() {
+        public Builder(int focusGain) {
+            mFocusGain = focusGain;
         }
 
-        public Builder(int a0) {
+        public Builder(AudioFocusRequest request) {
+            mFocusGain = request.mFocusGain;
+            mAttributes = request.mAttributes;
+            mPauseWhenDucked = request.mPauseWhenDucked;
+            mAcceptsDelayedFocusGain = request.mAcceptsDelayedFocusGain;
+            mListener = request.mListener;
+            mHandler = request.mHandler;
         }
 
-        public Builder(android.media.AudioFocusRequest a0) {
+        public Builder setFocusGain(int focusGain) {
+            mFocusGain = focusGain;
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setFocusGain(int a0) {
-            return null;
+        public Builder setOnAudioFocusChangeListener(AudioManager.OnAudioFocusChangeListener listener) {
+            mListener = listener;
+            mHandler = null;
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setOnAudioFocusChangeListener(android.media.AudioManager.OnAudioFocusChangeListener a0) {
-            return null;
+        public Builder setOnAudioFocusChangeListener(AudioManager.OnAudioFocusChangeListener listener,
+                android.os.Handler handler) {
+            mListener = listener;
+            mHandler = handler;
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setOnAudioFocusChangeListener(android.media.AudioManager.OnAudioFocusChangeListener a0, android.os.Handler a1) {
-            return null;
+        public Builder setAudioAttributes(AudioAttributes attributes) {
+            mAttributes = attributes;
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setAudioAttributes(android.media.AudioAttributes a0) {
-            return null;
+        public Builder setWillPauseWhenDucked(boolean pauseOnDuck) {
+            mPauseWhenDucked = pauseOnDuck;
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setWillPauseWhenDucked(boolean a0) {
-            return null;
+        public Builder setAcceptsDelayedFocusGain(boolean acceptsDelayedFocusGain) {
+            mAcceptsDelayedFocusGain = acceptsDelayedFocusGain;
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setAcceptsDelayedFocusGain(boolean a0) {
-            return null;
+        public Builder setForceDucking(boolean forceDucking) {
+            return this;
         }
 
-        public android.media.AudioFocusRequest.Builder setForceDucking(boolean a0) {
-            return null;
-        }
-
-        public android.media.AudioFocusRequest build() {
-            return null;
+        public AudioFocusRequest build() {
+            return new AudioFocusRequest(this);
         }
     }
 }

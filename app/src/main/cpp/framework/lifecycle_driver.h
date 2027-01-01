@@ -32,6 +32,10 @@ struct LifecycleConfig {
   std::string activity_class;  // 空 = 跳过 Activity 阶段
   // manifest android:launchMode（已展开的全限定类名 -> 0..3；AOSP 语义）
   std::unordered_map<std::string, int> activity_launch_modes;
+  // manifest 主题（AOSP ActivityInfo.theme / ApplicationInfo.theme）：
+  // 按 Activity 类名解析失败时回落到应用主题。
+  std::unordered_map<std::string, int32_t> activity_themes;
+  int32_t application_theme = 0;
   // 桌面快捷方式冷启动覆盖：非空时替换默认 MAIN/LAUNCHER Intent。
   std::string launch_action;
   std::string launch_data;
@@ -178,6 +182,9 @@ class LifecycleDriver {
   // finish 栈顶时出栈并 restart/start/resume 前一个。
   std::vector<nestvm::runtime::VObject*> activity_stack_;
   std::unordered_map<std::string, int> launch_modes_;
+  std::unordered_map<std::string, int32_t> activity_themes_;
+  int32_t application_theme_ = 0;
+  void ApplyActivityTheme(nestvm::runtime::VObject* activity, const std::string& class_name);
   // 延迟收尾表（Pin 保持存活）：stopped=false 表示 onStop 尚未派发；
   // destroy=true 表示该 Activity 是启动新页面时被 finish 掉的旧页面，还欠
   // onStop/onDestroy。由 RunDeferredActivityRetire 在首帧入队后统一结算。

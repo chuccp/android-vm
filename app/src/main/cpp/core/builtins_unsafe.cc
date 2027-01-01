@@ -2452,6 +2452,12 @@ Value UpdaterIntAdjust(VMState& state, VObject* self, const Value* args, size_t 
   void* slot = UpdaterSlot(obj, rec);
   int32_t old = UpdaterLoadInt(slot);
   UpdaterStoreInt(slot, old + delta);
+#if defined(__ANDROID__)
+  if (delta == -1) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmSemDbg", "intAdjust -1 old=%d new=%d", old,
+                        old + delta);
+  }
+#endif
   Value r{};
   r.i = return_new ? old + delta : old;
   *ok = true;

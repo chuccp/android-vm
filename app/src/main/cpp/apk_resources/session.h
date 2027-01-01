@@ -362,6 +362,11 @@ bool LookupResourceIntArray(const std::string& apk_path, uint32_t res_id,
 bool LookupResourceValue(const std::string& apk_path, uint32_t res_id, uint8_t* out_type,
                          uint32_t* out_data, std::string* out_string, std::string* error);
 
+// resId 命中资源表配置的 density（dpi；0=默认密度，0xFFFD=NODPI，0xFFFE=ANYDPI）。
+// Bitmap/BitmapDrawable 源密度语义源；资源表查询，不依赖被混淆的 zip 路径名。
+bool LookupResourceDensity(const std::string& apk_path, uint32_t res_id,
+                           int32_t* out_density, std::string* error);
+
 // resId -> (package, type, entry) 名（Resources.getResourceName/EntryName/
 // TypeName 语义源；type_names/key_names 为 arsc 原值——混淆包如实返回）。
 bool LookupResourceName(const std::string& apk_path, uint32_t res_id, std::string* package,

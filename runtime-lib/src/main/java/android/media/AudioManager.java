@@ -330,6 +330,14 @@ public class AudioManager {
         return AUDIOFOCUS_REQUEST_GRANTED;
     }
 
+    public int requestAudioFocus(AudioFocusRequest request) {
+        return AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
+    public int abandonAudioFocusRequest(AudioFocusRequest request) {
+        return AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
     public int abandonAudioFocus(OnAudioFocusChangeListener listener) {
         return AUDIOFOCUS_REQUEST_GRANTED;
     }

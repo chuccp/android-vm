@@ -46,6 +46,15 @@ public class SurfaceView extends android.view.View {
         super(a0, a1, a2, a3);
     }
 
+    public void setZOrderOnTop(boolean onTop) {
+    }
+
+    public void setZOrderMediaOverlay(boolean isMediaOverlay) {
+    }
+
+    public void setSecure(boolean isSecure) {
+    }
+
     public android.view.SurfaceHolder getHolder() {
         return mHolder;
     }

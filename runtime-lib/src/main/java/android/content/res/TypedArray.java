@@ -1,6 +1,7 @@
 package android.content.res;
 
 import android.graphics.drawable.Drawable;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 
 /**
@@ -84,8 +85,13 @@ public class TypedArray {
         int base = index * 6;
         if (base + 1 >= this.mData.length) return defValue;
         int type = this.mData[base];
-        int data = this.mData[base + 1];
-        if (type == TypedValue.TYPE_REFERENCE) return data;
+        if (type == TypedValue.TYPE_NULL) return defValue;
+        // AOSP：STYLE_RESOURCE_ID 槽保存属性值引用的资源 id；已被解析成终值
+        // （如 @color/xxx -> ARGB）时也要能取回引用 id，供主题替换/再解析使用。
+        if (base + 3 < this.mData.length && this.mData[base + 3] != 0) {
+            return this.mData[base + 3];
+        }
+        if (type == TypedValue.TYPE_REFERENCE) return this.mData[base + 1];
         return defValue;
     }
 
@@ -116,47 +122,99 @@ public class TypedArray {
         return ColorStateList.valueOf(getColor(index, 0));
     }
 
-    public float getFloat(int index, float defValue) {
-        Object v = getValueOrNull(index);
-        if (v instanceof Float) return (Float) v;
-        if (v instanceof Integer) return (Integer) v;
-        return defValue;
-    }
-
     public boolean getBoolean(int index, boolean defValue) {
         return getInt(index, defValue ? 1 : 0) != 0;
     }
 
     public int getInt(int index, int defValue) {
-        Object v = getValueOrNull(index);
-        if (v instanceof Integer) return (Integer) v;
-        if (v instanceof Float) return (int) (float) (Float) v;
-        return defValue;
+        if (!hasValue(index)) return defValue;
+        int type = getType(index);
+        int data = rawData(index);
+        switch (type) {
+            case TypedValue.TYPE_INT_DEC:
+            case TypedValue.TYPE_INT_HEX:
+            case TypedValue.TYPE_INT_BOOLEAN:
+                return data;
+            case TypedValue.TYPE_INT_COLOR_ARGB8:
+            case TypedValue.TYPE_INT_COLOR_RGB8:
+            case TypedValue.TYPE_INT_COLOR_ARGB4:
+            case TypedValue.TYPE_INT_COLOR_RGB4:
+                return data;
+            default:
+                return defValue;
+        }
     }
 
     public int getInteger(int index, int defValue) {
         return getInt(index, defValue);
     }
 
+    public float getFloat(int index, float defValue) {
+        if (!hasValue(index)) return defValue;
+        int type = getType(index);
+        int data = rawData(index);
+        switch (type) {
+            case TypedValue.TYPE_FLOAT:
+                return Float.intBitsToFloat(data);
+            case TypedValue.TYPE_DIMENSION:
+                // AOSP getFloat：维度返回其“基础单位值”（如 16dp -> 16.0），
+                // 像素换算由 getDimension/getDimensionPixelSize 负责。
+                return TypedValue.complexToFloat(data);
+            case TypedValue.TYPE_INT_DEC:
+            case TypedValue.TYPE_INT_HEX:
+            case TypedValue.TYPE_INT_BOOLEAN:
+                return (float) data;
+            default:
+                return defValue;
+        }
+    }
+
     public float getDimension(int index, float defValue) {
-        return getFloat(index, defValue);
+        if (!hasValue(index) || getType(index) != TypedValue.TYPE_DIMENSION) return defValue;
+        return TypedValue.complexToDimension(rawData(index), displayMetrics());
     }
 
     public int getDimensionPixelOffset(int index, int defValue) {
-        return getInt(index, defValue);
+        if (!hasValue(index) || getType(index) != TypedValue.TYPE_DIMENSION) return defValue;
+        return (int) TypedValue.complexToDimension(rawData(index), displayMetrics());
     }
 
     public int getDimensionPixelSize(int index, int defValue) {
-        if (!hasValue(index)) return defValue;
-        return getInt(index, defValue);
+        if (!hasValue(index) || getType(index) != TypedValue.TYPE_DIMENSION) return defValue;
+        return TypedValue.complexToDimensionPixelSize(rawData(index), displayMetrics());
+    }
+
+    private int rawData(int index) {
+        if (index < 0 || index >= this.mLength || this.mData == null) return 0;
+        int base = index * 6;
+        return base + 1 < this.mData.length ? this.mData[base + 1] : 0;
+    }
+
+    private DisplayMetrics displayMetrics() {
+        if (this.mResources != null) return this.mResources.getDisplayMetrics();
+        DisplayMetrics dm = new DisplayMetrics();
+        dm.density = android.content.VmContext.density();
+        dm.scaledDensity = android.content.VmContext.scaledDensity();
+        dm.densityDpi = android.content.VmContext.densityDpi();
+        dm.xdpi = android.content.VmContext.xdpi();
+        dm.ydpi = android.content.VmContext.ydpi();
+        return dm;
     }
 
     public int getLayoutDimension(int index, int defValue) {
-        return getDimensionPixelSize(index, defValue);
+        if (!hasValue(index)) return defValue;
+        int type = getType(index);
+        if (type >= TypedValue.TYPE_INT_DEC && type <= TypedValue.TYPE_INT_BOOLEAN) {
+            return rawData(index);
+        }
+        if (type == TypedValue.TYPE_DIMENSION) {
+            return TypedValue.complexToDimensionPixelSize(rawData(index), displayMetrics());
+        }
+        return defValue;
     }
 
     public int getLayoutDimension(int index, String name) {
-        return getDimensionPixelSize(index, -1);
+        return getLayoutDimension(index, -1);
     }
 
     public float getFraction(int index, int base, int pbase, float defValue) {

@@ -9,15 +9,19 @@ public final class FloatBuffer extends Buffer implements Comparable<FloatBuffer>
 
     FloatBuffer(ByteBuffer source) {
         super(-1, 0, source.remaining() / 4, source.remaining() / 4);
+        this.order = source.order();
         this.src = source.duplicate();
         this.base = source.position();
-        this.src.order(ByteOrder.BIG_ENDIAN);
+        this.address = this.src.address == 0 ? 0 : this.src.address + this.base;
+        this.src.order(this.order);
     }
 
     private FloatBuffer(ByteBuffer src, int base, int cap) {
         super(-1, 0, cap, cap);
         this.src = src;
         this.base = base;
+        this.order = src.order();
+        this.address = src.address == 0 ? 0 : src.address + base;
     }
 
     public final ByteOrder order() {

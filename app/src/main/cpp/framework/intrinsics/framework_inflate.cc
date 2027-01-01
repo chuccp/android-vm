@@ -1136,7 +1136,8 @@ VObject* BuildVmAttributeSet(InflateContext& ctx,
       // 否则 ConstraintLayout 约束目标会被解析丢成 0。
       if (ResolveAttrValue(ctx, a, &v) &&
           (v.type == kValueDimension || v.type == kValueFraction ||
-           v.type == kValueString || v.type == kValueFloat)) {
+           v.type == kValueString || v.type == kValueFloat ||
+           (v.type >= 0x1c && v.type <= 0x1f))) {
         resolved = true;
       }
     } else {
@@ -1166,9 +1167,11 @@ VObject* BuildVmAttributeSet(InflateContext& ctx,
       out_type = 0x04;
       out_data = bits;
     } else if (t == kValueDimension) {
-      float px = DimensionToPx(d);
-      out_type = 0x10;
-      out_data = static_cast<int32_t>(std::lround(px));
+      // AOSP：dimension 以 TYPE_DIMENSION + complex 数据传给 guest，由
+      // TypedArray.getDimension/getDimensionPixelSize 按 DisplayMetrics 换算；
+      // 提前压成 px 整数会让 getDimension* 的类型判定失败并回落默认值（边距等丢失）。
+      out_type = 0x05;
+      out_data = static_cast<int32_t>(d);
     } else if (t == 0x1c || t == 0x1d || t == 0x1e || t == 0x1f) {
       out_type = t;
       out_data = static_cast<int32_t>(d);

@@ -160,6 +160,8 @@ add_library(nestvm_runtime STATIC
   core/builtins_inflater.cc
   core/builtins_bitmapfactory.cc
   core/builtins_bitmap.cc
+  core/builtins_surface_texture.cc
+  core/surface_texture_bridge.cc
   core/bitmap_pixels.cc
   core/builtins_network_interface.cc
   core/builtins_nio_channels.cc
@@ -356,6 +358,7 @@ target_link_libraries(nestvm
     android
     EGL
     GLESv2
+    GLESv3
     jnigraphics
     log
     m
@@ -401,6 +404,7 @@ if(NESTVM_BUILD_DEVICE_TESTS)
       z
       EGL
       GLESv2
+      GLESv3
       android
       log
       m

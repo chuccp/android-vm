@@ -1200,6 +1200,9 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
           }
           data->store_raw(i * 6, static_cast<uint32_t>(t));
           data->store_raw(i * 6 + 1, static_cast<uint32_t>(d));
+          if (t == 0x01 || t == 0x07) {
+            data->store_raw(i * 6 + 3, static_cast<uint32_t>(d));
+          }
           break;
         }
       }
@@ -1285,7 +1288,9 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
                            ? attr_datas->load_raw(found)
                            : 0;
           int32_t out_data = 0;
+          int32_t value_rsrc = 0;
           if (t == 0x01 || t == 0x07) {
+            value_rsrc = static_cast<int32_t>(d);
             // 资源引用（如 android:title="@string/xxx"）：AOSP 在 TypedArray 里
             // 保留 rsrc，同时 getText/getString 需解析到目标字符串。
             // 注意 AOSP 语义：@id/xxx 这类无值条目（Res_value TYPE_NULL）在
@@ -1321,9 +1326,9 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
                 vm_attr_strings.push_back(rs);
                 out_data = static_cast<int32_t>(vm_attr_strings.size() - 1);
               } else if (t == 0x05) {
-                int32_t mantissa = static_cast<int32_t>(d & 0xffffff00u) >> 8;
-                out_data = mantissa;
-                t = 0x10;
+                // 保留 TYPE_DIMENSION + complex 数据，由 TypedArray
+                // getDimension/getDimensionPixelSize 按 DisplayMetrics 换算。
+                out_data = static_cast<int32_t>(d);
               } else {
                 out_data = static_cast<int32_t>(d);
               }
@@ -1333,15 +1338,14 @@ Value CtxObtainStyledAttributes(VMState& state, VObject* self, const Value* args
             vm_attr_strings.push_back(sv);
             t = 0x03;
             out_data = static_cast<int32_t>(vm_attr_strings.size() - 1);
-          } else if (t == 0x05) {  // dimension complex -> 整数值
-            int32_t mantissa = static_cast<int32_t>(d & 0xffffff00u) >> 8;
-            out_data = mantissa;
-            t = 0x10;
+          } else if (t == 0x05) {  // dimension complex：原样保留，getter 按密度换算
+            out_data = static_cast<int32_t>(d);
           } else {
             out_data = static_cast<int32_t>(d);
           }
           data->store_raw(i * 6, static_cast<uint32_t>(t));
           data->store_raw(i * 6 + 1, static_cast<uint32_t>(out_data));
+          data->store_raw(i * 6 + 3, static_cast<uint32_t>(value_rsrc));
         }
       }
     }
@@ -1596,6 +1600,9 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
     }
     resolved++;
     set_i(rsrcs, i, rsrc != 0 ? static_cast<int32_t>(rsrc) : attr_id);
+    // AOSP TypedArray 每项第 4 槽（STYLE_RESOURCE_ID）保存该属性值引用的资源 id；
+    // getResourceId 必须读它（值已被解析成终值时不能靠 type==REFERENCE 判断）。
+    set_i(data, i * 6 + 3, static_cast<int32_t>(rsrc));
     if (type == 0x03) {  // TYPE_STRING：data = mStrings 下标
       strings.push_back(str);
       set_i(data, i * 6, static_cast<int32_t>(type));
@@ -2092,12 +2099,23 @@ Value CtxGetTheme(VMState& state, VObject* self, const Value* args, size_t n, bo
 Value ActSetTheme(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)state;
   *ok = true;
-  if (n >= 1) {
-    // 简化：单主题面（per-activity 后置）
+  if (n < 1) return Value{};
+  // AOSP Activity.setTheme(int)：只更新当前 Activity 的 mThemeResId 并丢弃
+  // 已缓存的 mTheme，下一次 getTheme() 按新主题重建；不得污染全局应用主题。
+  bool applied = false;
+  if (self != nullptr && self->klass != nullptr) {
+    if (VField* tf = FindInstanceField(self->klass, "mThemeResId")) {
+      SetIField(self, tf->offset, static_cast<int32_t>(args[0].i));
+      applied = true;
+    }
+    if (VField* mf = FindInstanceField(self->klass, "mTheme")) {
+      SetRefField(self, mf->offset, nullptr);
+    }
+  }
+  if (!applied) {
     std::lock_guard<std::mutex> lock(g_ctx_state_mutex);
     g_app_theme_res_id = args[0].i;
   }
-  (void)self;
   return Value{};
 }
 
@@ -3183,7 +3201,15 @@ Value ResGetValue(VMState& state, VObject* self, const Value* args, size_t n, bo
   if (VField* f = FindInstanceField(tv->klass, "data")) {
     SetIField(tv, f->offset, static_cast<int32_t>(data));
   }
+  // AOSP：Resources.getValue 填充 resourceId（真实资源 id），供需要按 id 做主题替换
+  // 的调用方（例如颜色/ColorStateList 解析）回查；此前缺失导致解析成占位色。
+  if (VField* f = FindInstanceField(tv->klass, "resourceId")) {
+    SetIField(tv, f->offset, static_cast<int32_t>(args[0].i));
+  }
   if (type == 0x03) {
+    if (VField* f = FindInstanceField(tv->klass, "assetCookie")) {
+      SetIField(tv, f->offset, 1);
+    }
     if (VField* f = FindInstanceField(tv->klass, "string")) {
       SetRefField(tv, f->offset,
                   reinterpret_cast<ObjHeader*>(state.linker->AllocString(
@@ -4414,25 +4440,37 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
     // 密度桶（如 drawable-xxhdpi-v4 → 480dpi），BitmapDrawable 再按目标
     // 显示密度缩放 intrinsic 尺寸（wrap_content ImageView 不可直接用原始 px）。
     int32_t src_density = 160;
-    auto has = [&entry](const char* tag) {
-      return entry.find(tag) != std::string::npos;
-    };
-    if (has("-nodpi")) {
-      src_density = 0;
-    } else if (has("-anydpi")) {
-      src_density = 0xFFFF;
-    } else if (has("-xxxhdpi")) {
-      src_density = 640;
-    } else if (has("-xxhdpi")) {
-      src_density = 480;
-    } else if (has("-xhdpi")) {
-      src_density = 320;
-    } else if (has("-hdpi")) {
-      src_density = 240;
-    } else if (has("-ldpi")) {
-      src_density = 120;
-    } else if (has("-mdpi")) {
-      src_density = 160;
+    int32_t res_density = 0;
+    bool have_res_density = seam->lookup_resource_density != nullptr &&
+                            seam->lookup_resource_density(apk, res_id, &res_density, nullptr);
+    if (have_res_density) {
+      if (res_density == 0xFFFD || res_density == 0xFFFE) {
+        src_density = 0;  // NODPI/ANYDPI：不做密度缩放
+      } else if (res_density > 0) {
+        src_density = res_density;
+      }
+    } else {
+      // 资源表查询不可用时才退回路径后缀（混淆包路径通常无密度限定符）。
+      auto has = [&entry](const char* tag) {
+        return entry.find(tag) != std::string::npos;
+      };
+      if (has("-nodpi")) {
+        src_density = 0;
+      } else if (has("-anydpi")) {
+        src_density = 0;
+      } else if (has("-xxxhdpi")) {
+        src_density = 640;
+      } else if (has("-xxhdpi")) {
+        src_density = 480;
+      } else if (has("-xhdpi")) {
+        src_density = 320;
+      } else if (has("-hdpi")) {
+        src_density = 240;
+      } else if (has("-ldpi")) {
+        src_density = 120;
+      } else if (has("-mdpi")) {
+        src_density = 160;
+      }
     }
     if (VField* f = FindInstanceField(bmp_cls, "mDensity")) {
       SetIField(bmp, f->offset, src_density);

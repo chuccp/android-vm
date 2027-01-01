@@ -216,6 +216,8 @@ public class Typeface {
         private int mWeight = FontStyle.FONT_WEIGHT_NORMAL;
         private boolean mItalic;
         private String mPath;
+        private AssetManager mAssetManager;
+        private String mAssetPath;
 
         public Builder(File file) {
             this.mPath = file != null ? file.getAbsolutePath() : null;
@@ -226,6 +228,11 @@ public class Typeface {
 
         public Builder(String path) {
             this.mPath = path;
+        }
+
+        public Builder(AssetManager assetManager, String path) {
+            this.mAssetManager = assetManager;
+            this.mAssetPath = path;
         }
 
         public Builder setWeight(int weight) {
@@ -242,12 +249,42 @@ public class Typeface {
             return this;
         }
 
+        public Builder setFontVariationSettings(
+                android.graphics.fonts.FontVariationAxis[] axes) {
+            return this;
+        }
+
+        public Builder setTtcIndex(int ttcIndex) {
+            return this;
+        }
+
+        public Builder setFallback(Typeface fallback) {
+            return this;
+        }
+
         public Typeface build() {
             int style = (this.mWeight >= FontStyle.FONT_WEIGHT_BOLD ? BOLD : 0)
                     | (this.mItalic ? ITALIC : 0);
-            if (this.mPath != null && VmHostFonts.available()) {
-                long h = VmHostFonts.createFromFile(this.mPath, style);
-                if (h != 0) return new Typeface(style, h, this.mPath);
+            String path = this.mPath;
+            if (path == null && this.mAssetPath != null && !this.mAssetPath.isEmpty()) {
+                String materialized = VmHostFonts.materializeAssetFont(this.mAssetPath);
+                if (materialized != null && !materialized.isEmpty()) {
+                    path = materialized;
+                }
+            }
+            if (path != null && VmHostFonts.available()) {
+                long h = VmHostFonts.createFromFile(path, style);
+                if (h != 0) return new Typeface(style, h, path);
+            }
+            if (this.mAssetPath != null && this.mAssetManager != null) {
+                Typeface fromAsset = createFromAsset(this.mAssetManager, this.mAssetPath);
+                if (fromAsset != null) {
+                    if (style != 0 && fromAsset.mNativeHandle != 0) {
+                        long h = VmHostFonts.restyle(fromAsset.mNativeHandle, style);
+                        if (h != 0) return new Typeface(style, h, fromAsset.mFontFile);
+                    }
+                    return fromAsset;
+                }
             }
             return create((String) null, style);
         }

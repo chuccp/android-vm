@@ -78,6 +78,13 @@ public class Handler {
     }
 
     public final boolean post(Runnable callback) {
+        if (callback != null) {
+            String cn = callback.getClass().getName();
+            if (cn.startsWith("kotlinx.coroutines") || cn.startsWith("No1.") ||
+                    cn.startsWith("androidx.lifecycle")) {
+                android.util.Log.i("NestVmPostDbg", "post cb=" + cn);
+            }
+        }
         return enqueueMessage(Message.obtain(this, callback), SystemClock.uptimeMillis(), false);
     }
 
@@ -92,8 +99,13 @@ public class Handler {
     }
 
     public final boolean postDelayed(Runnable callback, long delayMillis) {
-        return enqueueMessage(Message.obtain(this, callback),
-                SystemClock.uptimeMillis() + delayMillis, false);
+        Message m = Message.obtain(this, callback);
+        if (delayMillis >= 1000L && delayMillis <= 3000L) {
+            m.arg2 = -7777;
+            android.util.Log.i("NestVmDelayDbg", "postDelayed delay=" + delayMillis +
+                    " cb=" + (callback == null ? "null" : callback.getClass().getName()));
+        }
+        return enqueueMessage(m, SystemClock.uptimeMillis() + delayMillis, false);
     }
 
     public final boolean postDelayed(Runnable callback, Object token, long delayMillis) {
@@ -148,6 +160,10 @@ public class Handler {
     }
 
     public void dispatchMessage(Message message) {
+        if (message.arg2 == -7777) {
+            android.util.Log.i("NestVmDelayDbg", "dispatch delayed cb=" +
+                    (message.callback == null ? "null" : message.callback.getClass().getName()));
+        }
         if (message.callback != null) {
             message.callback.run();
             return;

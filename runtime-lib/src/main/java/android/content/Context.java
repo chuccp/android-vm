@@ -1055,6 +1055,10 @@ public abstract class Context {
                         stringCount++;
                     } else {
                         data[base + 1] = value;
+                        if (type == android.util.TypedValue.TYPE_REFERENCE
+                                || type == 0x07) {
+                            data[base + 3] = value;
+                        }
                     }
                     break;
                 }

@@ -157,7 +157,7 @@ bool ParseDisabledOpcodeMask(uint64_t mask[4]) {
 }
 
 // 编译/统计状态
-std::mutex g_compile_mutex;
+std::timed_mutex g_compile_mutex;
 std::unordered_set<const VMethod*> g_rejected;
 std::atomic<uint32_t> g_compiled{0};
 std::atomic<uint32_t> g_compile_failed{0};
@@ -983,7 +983,7 @@ void JavaJitSetCodeCachePolicy(uint32_t cold_ticks, uint32_t min_residency_ticks
 }
 uint32_t JavaJitRequestCodeReclaim(uint64_t need_bytes) {
   // 与编译路径共用 g_compile_mutex：避免与同一方法的编译/安装交错。
-  std::lock_guard<std::mutex> lock(g_compile_mutex);
+  std::lock_guard<std::timed_mutex> lock(g_compile_mutex);
   const uint32_t retired = RetireColdCode(need_bytes);
   // 即使本轮没淘汰出新的冷代码也要唤醒回收线程：可能有此前退役（例如方法析构
   // 钩子标记的）代码块在等 STW 下 munmap。
@@ -2523,7 +2523,10 @@ void JavaJitOnInvoke(VMState& state, VMethod* method) {
   if (c != threshold) return;
   slot->count.store(0, std::memory_order_relaxed);
   if (g_exec_mem_failed.load(std::memory_order_relaxed)) return;
-  std::lock_guard<std::mutex> lock(g_compile_mutex);
+  // 编译锁不可阻塞：另一线程正在编译（或编译锁意外遗留）时本轮直接按
+  // 解释执行返回，后续调用到达阈值再尝试编译，绝不让调用线程卡死。
+  std::unique_lock<std::timed_mutex> lock(g_compile_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return;
   if (method->JitEntry() != nullptr) return;
   if (g_rejected.find(method) != g_rejected.end()) {
     // 让后续调用在无锁快路径上直接越过阈值判断，避免每次都撞到编译锁。
@@ -2554,8 +2557,11 @@ void MaybeDisableMethodAfterBailout(VMethod* method) {
     return;
   }
   const uint32_t n = slot.count.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n != kBailoutDisableThreshold) return;
-  std::lock_guard<std::mutex> lock(g_compile_mutex);
+  if (n < kBailoutDisableThreshold) return;
+  // 不阻塞等编译锁：锁被占用时下次 bailout 再试，避免调用线程卡死。
+  std::unique_lock<std::timed_mutex> lock(g_compile_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  if (g_rejected.find(method) != g_rejected.end()) return;
   // 加入拒绝集合避免再次编译；与编译路径共用 g_compile_mutex 保证一致。
   if (g_rejected.insert(method).second) {
     method->SetJitEntry(nullptr);

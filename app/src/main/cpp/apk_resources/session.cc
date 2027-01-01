@@ -2202,6 +2202,46 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
   return true;
 }
 
+bool LookupResourceDensity(const std::string& apk_path, uint32_t res_id,
+                           int32_t* out_density, std::string* error) {
+  if (out_density == nullptr) return false;
+  *out_density = 0;
+  const std::string& res_apk = ResourceApkPathFor(apk_path, res_id);
+  const ResTableData* table = GetResTable(res_apk, error);
+  if (table == nullptr) return false;
+  uint32_t pkg_id = res_id >> 24;
+  uint32_t type_id = (res_id >> 16) & 0xFF;
+  uint32_t entry_idx = res_id & 0xFFFF;
+  const ResPkg* pkg = FindPkg(*table, pkg_id, "");
+  if (pkg == nullptr) {
+    if (error != nullptr) *error = "resId: package not found";
+    return false;
+  }
+  const ResTypeChunk* hit_chunk = nullptr;
+  int hit_score = 1 << 30;
+  for (const auto& chunk : pkg->chunks) {
+    if (chunk.type_id != type_id || entry_idx >= chunk.entries.size()) continue;
+    const ResSimpleEntry& e = chunk.entries[entry_idx];
+    if (!e.defined) continue;
+    int score = ResChunkScore(chunk);
+    if (score < hit_score) {
+      hit_score = score;
+      hit_chunk = &chunk;
+    }
+  }
+  if (hit_chunk == nullptr) {
+    if (error != nullptr) *error = "resId: no config entry";
+    return false;
+  }
+  int32_t density = 0;
+  if (hit_chunk->config.size() > 15) {
+    density = static_cast<int32_t>(hit_chunk->config[14] |
+                                   (hit_chunk->config[15] << 8));
+  }
+  *out_density = density;
+  return true;
+}
+
 // 资产缝：assets/<name> 条目读取（AssetManager.open 语义源；APK zip 内
 // stored/deflate 均走 ReadZipResources）。Tabbar_Feed.json 等主 Tab 配置、
 // appconfig、证书等资产都经此路径；查无 = false（非致命，调用方转 IOException）。

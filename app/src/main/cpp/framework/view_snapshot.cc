@@ -3050,7 +3050,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         const ViewNode& n = snap.nodes[i];
         int32_t l=0,t=0,r=0,b=0, vis=-1, bg=0, bgr=0, tc=0, bgdMode=0;
         float a=1.0f, dim=-1.0f;
-        std::string txt, desc;
+        std::string txt, desc, hint;
         bool hasBgDrawable=false;
         int clip=1;
         for (const Prop& pr : n.props) {
@@ -3061,6 +3061,7 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           else if (pr.key == kPropBackgroundResource) bgr = pr.value.i;
           else if (pr.key == kPropTextColor) tc = pr.value.i;
           else if (pr.key == kPropText) txt = pr.value.s;
+          else if (pr.key == kPropHint) hint = pr.value.s;
           else if (pr.key == kPropContentDescription) desc = pr.value.s;
           else if (pr.key == kPropWindowDim) dim = pr.value.f;
           else if (pr.key == kPropBackgroundDrawable) hasBgDrawable = true;
@@ -3070,10 +3071,10 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         std::string clean;
         for (char ch : txt) clean += (ch == '\n' ? ' ' : ch);
         __android_log_print(ANDROID_LOG_INFO, "NestVmVT",
-            "#%zu p=%u %s [%d,%d,%d,%d] vis=%d a=%.2f clip=%d bg=%08x bgr=%08x bgd=%d tc=%08x t=%s%s%s dim=%.2f",
+            "#%zu p=%u %s [%d,%d,%d,%d] vis=%d a=%.2f clip=%d bg=%08x bgr=%08x bgd=%d tc=%08x t=%s h=%s%s%s dim=%.2f",
             i, n.parent_id, n.class_name.c_str(),
             l,t,r,b, vis, a, clip, (unsigned)bg, (unsigned)bgr, (int)hasBgDrawable, (unsigned)tc,
-            clean.c_str(), desc.empty() ? "" : " cd=", desc.empty() ? "" : desc.substr(0,24).c_str(), dim);
+            clean.c_str(), hint.substr(0, 40).c_str(), desc.empty() ? "" : " cd=", desc.empty() ? "" : desc.substr(0,24).c_str(), dim);
       }
     }
   }

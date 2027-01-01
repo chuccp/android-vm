@@ -42,6 +42,7 @@ using nestvm::runtime::VString;
 using nestvm::runtime::object_access::FindInstanceField;
 using nestvm::runtime::object_access::GetRefField;
 using nestvm::runtime::object_access::SetRefField;
+using nestvm::runtime::object_access::SetIField;
 
 struct LifecycleDispatchScope {
   LifecycleDispatchScope() { nestvm::runtime::PushLifecycleDispatch(); }
@@ -164,12 +165,17 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
     cfg.providers.push_back(std::move(spec));
   }
   cfg.activity_class = ExpandName(manifest.package_name, manifest.launcher_activity);
+  cfg.application_theme = manifest.application_theme;
   for (const auto& a : manifest.activities) {
     const std::string full = ExpandName(manifest.package_name, a.name);
     if (!full.empty() && a.launch_mode != 0) cfg.activity_launch_modes[full] = a.launch_mode;
     if (!a.target_name.empty() && a.launch_mode != 0) {
       cfg.activity_launch_modes[ExpandName(manifest.package_name, a.target_name)] =
           a.launch_mode;
+    }
+    if (!full.empty() && a.theme != 0) cfg.activity_themes[full] = a.theme;
+    if (!a.target_name.empty() && a.theme != 0) {
+      cfg.activity_themes[ExpandName(manifest.package_name, a.target_name)] = a.theme;
     }
   }
   // install Providers by descending initOrder（docs 19.2）
@@ -523,6 +529,20 @@ static void SyncTopActivityForActivityManager(VMState& state, VObject* base_cont
   }
 }
 
+void LifecycleDriver::ApplyActivityTheme(VObject* activity, const std::string& class_name) {
+  if (activity == nullptr || activity->klass == nullptr) return;
+  int32_t theme = 0;
+  auto it = activity_themes_.find(class_name);
+  if (it != activity_themes_.end()) theme = it->second;
+  if (theme == 0) theme = application_theme_;
+  if (VField* tf = FindInstanceField(activity->klass, "mThemeResId")) {
+    SetIField(activity, tf->offset, theme);
+  }
+  if (VField* mf = FindInstanceField(activity->klass, "mTheme")) {
+    SetRefField(activity, mf->offset, nullptr);
+  }
+}
+
 bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* intent,
                                      VObject** out, bool auto_launched, int request_code) {
   LifecycleDispatchScope lifecycle_scope;
@@ -594,6 +614,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
 
   VObject* next_activity = nullptr;
   if (!InstantiateComponent("activity", class_name, &next_activity)) return false;
+  ApplyActivityTheme(next_activity, class_name);
   nestvm::runtime::SetForegroundActivity(next_activity, auto_launched);
   SyncTopActivityForActivityManager(state_, base_context_, next_activity);
   mark("instantiate");
@@ -746,6 +767,7 @@ void InstallResourceSeam() {
       &apk::OpenAssetFd,
       &apk::OpenResourceFd,
       &apk::ReadApkEntryFile,
+      &apk::LookupResourceDensity,
   });
 }
 
@@ -814,6 +836,9 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   ok_ = true;
   app_component_factory_name_ = config.app_component_factory;
   launch_modes_ = config.activity_launch_modes;
+  activity_themes_ = config.activity_themes;
+  application_theme_ = config.application_theme;
+  nestvm::runtime::SetAppThemeResId(application_theme_);
   nestvm::runtime::ClearPendingActivityLaunch();  // 起点清（跨轮残留）
   nestvm::runtime::GuestSafepointPoll();  // 主线程 active 期间的 GC 安全点
 
@@ -1273,6 +1298,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
             *reason = error_;
             return false;
           }
+          ApplyActivityTheme(activity_, config.activity_class);
           nestvm::runtime::SetForegroundActivity(activity_, false);
           SyncTopActivityForActivityManager(state_, base_context_, activity_);
           return true;

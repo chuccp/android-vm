@@ -31,6 +31,23 @@ public class LinearGradient extends Shader {
     }
 
     public LinearGradient(float x0, float y0, float x1, float y1,
+                          long[] colorStops, float[] positions, TileMode tile) {
+        this(x0, y0, x1, y1, toIntColors(colorStops), positions, tile);
+    }
+
+    public LinearGradient(float x0, float y0, float x1, float y1,
+                          long color0, long color1, TileMode tile) {
+        this(x0, y0, x1, y1, new int[] {(int) color0, (int) color1}, null, tile);
+    }
+
+    private static int[] toIntColors(long[] colorStops) {
+        if (colorStops == null) return null;
+        int[] out = new int[colorStops.length];
+        for (int i = 0; i < colorStops.length; i++) out[i] = (int) colorStops[i];
+        return out;
+    }
+
+    public LinearGradient(float x0, float y0, float x1, float y1,
                           int color0, int color1, TileMode tile) {
         this(x0, y0, x1, y1, new int[] {color0, color1}, null, tile);
     }

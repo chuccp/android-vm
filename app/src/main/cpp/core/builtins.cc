@@ -73,6 +73,7 @@
 #include "core/builtins_api/runtime_primitives.h"
 #include "core/builtins_api/io.h"
 #include "core/builtins_api/bitmapfactory.h"
+#include "core/builtins_api/surface_texture.h"
 #include "core/builtins_api/exceptions.h"
 #include "core/builtins_api/ref.h"
 #include "core/builtins_api/tls_bridge.h"
@@ -674,6 +675,12 @@ void BindWellKnownNatives(VClass* klass) {
        FileNativeList},
       {"Landroid/graphics/BitmapFactory;", "nativeDecodePixels",
        {"[B", "I", "I", "I", "Z", "[I"}, "J", BitmapFactoryDecodePixels},
+      {"Landroid/graphics/SurfaceTexture;", "nativeRegisterTexture", {}, "V",
+       SurfaceTextureNativeRegisterTexture},
+      {"Landroid/graphics/SurfaceTexture;", "nativeUpdateTexImage", {}, "V",
+       SurfaceTextureNativeUpdateTexImage},
+      {"Landroid/graphics/SurfaceTexture;", "nativeConsumeFramePending", {}, "Z",
+       SurfaceTextureNativeConsumeFramePending},
       {"Landroid/graphics/Bitmap;", "nativeAllocPixels", {"I"}, "V",
        BitmapNativeAllocPixels},
       {"Landroid/graphics/Bitmap;", "nativeAdopt", {"J", "I"}, "V", BitmapNativeAdopt},

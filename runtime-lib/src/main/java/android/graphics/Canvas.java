@@ -97,7 +97,23 @@ public class Canvas {
 
     public native boolean clipRect(Rect rect, Region.Op op);
 
+    public boolean clipRect(float left, float top, float right, float bottom, Region.Op op) {
+        return clipRect(left, top, right, bottom);
+    }
+
+    public boolean clipRect(int left, int top, int right, int bottom, Region.Op op) {
+        return clipRect(left, top, right, bottom);
+    }
+
+    public boolean clipRect(RectF rect, Region.Op op) {
+        return clipRect(rect);
+    }
+
     public native boolean clipPath(Path path);
+
+    public boolean clipPath(Path path, Region.Op op) {
+        return clipPath(path);
+    }
 
     public native void drawText(String text, float x, float y, Paint paint);
 
@@ -154,6 +170,23 @@ public class Canvas {
     public void drawPoints(float[] pts, Paint paint) {
         if (pts == null) return;
         drawPoints(pts, 0, pts.length / 2, paint);
+    }
+
+    /** AOSP Canvas.drawOval：等价于圆角半径为半宽/半高的圆角矩形绘制。 */
+    public void drawOval(RectF oval, Paint paint) {
+        if (oval == null) throw new NullPointerException("oval == null");
+        float rx = (oval.right - oval.left) * 0.5f;
+        float ry = (oval.bottom - oval.top) * 0.5f;
+        drawRoundRect(oval, rx, ry, paint);
+    }
+
+    public void drawOval(Rect rect, Paint paint) {
+        if (rect == null) throw new NullPointerException("rect == null");
+        drawOval(new RectF(rect), paint);
+    }
+
+    public void drawOval(float left, float top, float right, float bottom, Paint paint) {
+        drawOval(new RectF(left, top, right, bottom), paint);
     }
 
     public native void drawRoundRect(float left, float top, float right, float bottom,

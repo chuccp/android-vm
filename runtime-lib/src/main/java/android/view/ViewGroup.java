@@ -579,6 +579,25 @@ public abstract class ViewGroup extends View implements ViewParent {
         if (child != null) removeView(child);
     }
 
+    /** AOSP ViewGroup.removeAllViewsInLayout：清空布局子视图，不触发 requestLayout。 */
+    public void removeAllViewsInLayout() {
+        final int count = childCountInternal();
+        for (int i = 0; i < count; i++) {
+            View child = mChildren[i];
+            if (child == null) continue;
+            if (child.isAttachedToWindow()) {
+                child.dispatchDetachedFromWindow();
+            }
+            child.mParent = null;
+            onViewRemoved(child);
+            if (mOnHierarchyChangeListener != null) {
+                mOnHierarchyChangeListener.onChildViewRemoved(this, child);
+            }
+        }
+        mChildren = new View[0];
+        mChildrenCount = 0;
+    }
+
     public void removeAllViews() {
         final int count = childCountInternal();
         for (int i = 0; i < count; i++) {

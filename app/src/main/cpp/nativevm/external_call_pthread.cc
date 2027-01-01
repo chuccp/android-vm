@@ -23,6 +23,8 @@ void SemTrace(const char* op, uint64_t address, uint64_t a, uint64_t b) {
 
 namespace nestvm::nativevm {
 
+std::string NativeExternalTraceDump();
+
 bool NativeRuntime::ExternalCallContext::DispatchPthread(bool *handled) {
   *handled = false;
   auto finish = [&](bool value) {
@@ -418,6 +420,63 @@ bool NativeRuntime::ExternalCallContext::DispatchPthread(bool *handled) {
         cpu.ReadX(0), static_cast<int>(cpu.ReadX(1))))));
   }
   if (name == "pthread_cond_wait") {
+#if defined(__ANDROID__)
+    if (current_thread != nullptr && current_thread->is_main()) {
+      static std::atomic<int> cond_main_dbg{0};
+      if (cond_main_dbg.fetch_add(1, std::memory_order_relaxed) < 5) {
+        const A64ThreadContext &ctx = current_thread->context();
+        char frames[512];
+        frames[0] = 0;
+        size_t frames_len = 0;
+        uint64_t fp = ctx.direct_call_sp;
+        for (int fi = 0; fi < 8 && fp != 0 && frames_len + 32 < sizeof(frames); ++fi) {
+          uint64_t next_fp = 0;
+          uint64_t ret = 0;
+          if (!address_space_.ReadU64(fp, &next_fp) ||
+              !address_space_.ReadU64(fp + 8, &ret)) {
+            break;
+          }
+          ret &= 0x0000ffffffffffffULL;
+          next_fp &= 0x0000ffffffffffffULL;
+          const uint64_t module_base = owner.FindModuleBaseAt(ret);
+          const uint64_t offset = module_base != 0 ? ret - module_base : ret;
+          const int wrote = std::snprintf(
+              frames + frames_len, sizeof(frames) - frames_len, "%s%llx",
+              fi == 0 ? "" : ",", static_cast<unsigned long long>(offset));
+          if (wrote <= 0) break;
+          frames_len += static_cast<size_t>(wrote);
+          if (next_fp == 0 || next_fp <= fp || next_fp - fp > 0x100000) break;
+          fp = next_fp;
+        }
+        char slots[512];
+        slots[0] = 0;
+        size_t slots_len = 0;
+        for (int si = 0; si < 24 && slots_len + 24 < sizeof(slots); ++si) {
+          uint64_t value = 0;
+          if (!address_space_.ReadU64(ctx.direct_call_sp + si * 8, &value)) break;
+          const uint64_t masked = value & 0x0000ffffffffffffULL;
+          const uint64_t base = owner.FindModuleBaseAt(masked);
+          if (base == 0) continue;
+          const int wrote = std::snprintf(
+              slots + slots_len, sizeof(slots) - slots_len, "%s%d:%llx",
+              slots_len == 0 ? "" : ",", si,
+              static_cast<unsigned long long>(masked - base));
+          if (wrote <= 0) break;
+          slots_len += static_cast<size_t>(wrote);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "NestVmCondMain",
+                            "tid=%u cond=0x%llx mutex=0x%llx lr=0x%llx sp=0x%llx x30=0x%llx pc=0x%llx frames=[%s] slots=[%s]",
+                            current_thread->tid(),
+                            (unsigned long long)cpu.ReadX(0),
+                            (unsigned long long)cpu.ReadX(1),
+                            (unsigned long long)ctx.direct_call_lr,
+                            (unsigned long long)ctx.direct_call_sp,
+                            (unsigned long long)cpu.ReadX(30),
+                            (unsigned long long)ctx.pc,
+                            frames, slots);
+      }
+    }
+#endif
     return finish(set_cancelable_result(
         threads_->CondWait(cpu.ReadX(0), cpu.ReadX(1), current_thread)));
   }

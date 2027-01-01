@@ -1216,14 +1216,6 @@ bool DoCall(VMState& state, ExecutionContext* context, Frame& frame,
   }
 
   VMethod* target = resolved;
-#if defined(__ANDROID__)
-  if (resolved != nullptr && resolved->declaring != nullptr &&
-      resolved->declaring->descriptor ==
-          "Lcom/bilibili/lib/tribe/core/internal/loader/DefaultClassLoaderService;") {
-    __android_log_print(ANDROID_LOG_INFO, "NestVmLoaderDbg", "call %s",
-                        resolved->name.c_str());
-  }
-#endif
   switch (kind) {
     case InvokeKind::kStatic:
     case InvokeKind::kDirect:

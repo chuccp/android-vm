@@ -5,6 +5,7 @@
 #include <chrono>
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 extern "C" void NestVmGuestNativeBlockBegin();
@@ -404,6 +405,18 @@ if (name == "read" || name == "__read_chk" || name == "write" ||
                           words.c_str());
     }
 #endif
+    {
+      char pthread_log[8] = {0};
+      __system_property_get("debug.nestvm.pthreadlog", pthread_log);
+      if (pthread_log[0] == '1') {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmPthreadCreate",
+                            "tid=%u routine=0x%llx arg=0x%llx module=%s",
+                            thread->tid(),
+                            static_cast<unsigned long long>(start_routine),
+                            static_cast<unsigned long long>(start_arg),
+                            owner.FindModulePathAt(start_routine).c_str());
+      }
+    }
     if (attributes.detach_state != 0 &&
         threads_->Detach(thread->tid(), &create_error) != 0) {
       return finish(set_result(static_cast<uint64_t>(EAGAIN)));

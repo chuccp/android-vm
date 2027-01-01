@@ -636,7 +636,7 @@ std::vector<std::string> BuildAlpnList(const std::string& csv) {
     while (lead < p.size() && (p[lead] == ' ' || p[lead] == '\t')) ++lead;
     if (lead > 0) p.erase(0, lead);
     if (!p.empty()) had_any = true;
-    if (p.empty() || p == "h2" || p == "h2c") continue;
+    if (p.empty()) continue;
     if (p.size() > 255) continue;
     if (std::find(filtered.begin(), filtered.end(), p) == filtered.end()) {
       filtered.push_back(p);

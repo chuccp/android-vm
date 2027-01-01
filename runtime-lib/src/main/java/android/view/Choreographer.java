@@ -160,6 +160,7 @@ public final class Choreographer {
      * after this frame.
      */
     public static boolean dispatchMainFrame(long frameTimeNanos) {
+        android.graphics.SurfaceTexture.dispatchPendingFrameAvailable();
         Choreographer choreographer;
         synchronized (sLock) {
             choreographer = sMainInstance;

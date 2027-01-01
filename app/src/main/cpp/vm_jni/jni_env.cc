@@ -2878,15 +2878,18 @@ bool DirectBufferFields(JNIEnvExt* env, jobject buffer, uint64_t* address,
   }
   ObjHeader* obj = DecodeObj(env, buffer);
   if (obj == nullptr || obj->klass == nullptr) return false;
-  VClass* direct = env->vmstate->linker->FindClass(
-      "Ljava/nio/DirectByteBuffer;");
-  if (direct == nullptr || !direct->IsAssignableFrom(obj->klass)) return false;
+  VClass* buffer_class = env->vmstate->linker->FindClass("Ljava/nio/Buffer;");
+  if (buffer_class == nullptr || !buffer_class->IsAssignableFrom(obj->klass))
+    return false;
   VField* address_field = FindField(obj->klass, "address", "J", false);
   VField* capacity_field = FindField(obj->klass, "capacity", "I", false);
   if (address_field == nullptr || capacity_field == nullptr) return false;
   const uint8_t* data = static_cast<VObject*>(obj)->field_data();
+  uint64_t effective_address =
+      static_cast<uint64_t>(LoadSlot(data + address_field->offset));
+  if (effective_address == 0) return false;
   if (address != nullptr) {
-    *address = LoadSlot(data + address_field->offset);
+    *address = effective_address;
   }
   if (capacity != nullptr) {
     *capacity = static_cast<int32_t>(

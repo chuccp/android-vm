@@ -223,7 +223,12 @@ public class Dialog implements DialogInterface, Window.Callback {
         }
         onStart();
         // 保留既有约定：确实没有内容树就不登记空窗（避免凭空多出一层遮罩）。
-        final View content = mWindow.getContentViewForVm();
+        if (mWindow.peekDecorView() == null) return;
+        // AOSP Dialog.show 把 Window 的 decor 整棵树挂到窗口：decor 包含
+        // android.R.id.content 容器与内容树，attach/Handler/Lifecycle 沿整树
+        // 生效（只 attach 内容子视图会让提前通过 getDecorView 物化的 decor
+        // 处于未附着状态，Compose WindowRecomposer 取 Handler 时为 null）。
+        final View content = mWindow.getDecorView();
         if (content == null) return;
         VmHostDialog.show(this, content, mWindow.getLayoutWidthForVm(),
                 mWindow.getLayoutHeightForVm(), mWindow.getLayoutGravityForVm(),

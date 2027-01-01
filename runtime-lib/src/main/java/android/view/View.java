@@ -1021,8 +1021,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
         onVisibilityChanged(this, visibility);
         // AOSP setFlags：可见性变化需向下派发 aggregated visibility，
-        // ImageView 据此把内容 Drawable（Fresco RootDrawable）setVisible，
-        // DraweeHolder 才会挂载 controller 并真正发起图片请求。
+        // ImageView 据此把内容 Drawable setVisible，异步图片组件才会挂载
+        // 回调并真正发起图片请求。
         boolean shown = true;
         View cur = this;
         int depth = 0;
@@ -2240,18 +2240,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
     public boolean hasTransientState() { return mHasTransientState; }
     public boolean isLaidOut() { return mLaidOut; }
-    protected void onAttachedToWindow() {
-        String n = getClass().getName();
-        if (n.indexOf("Drawee") >= 0 || n.indexOf("MatrixSingleImage") >= 0) {
-            android.util.Log.i("NestVmView", "baseAttach " + n);
-        }
-    }
-    protected void onDetachedFromWindow() {
-        String n = getClass().getName();
-        if (n.indexOf("Drawee") >= 0 || n.indexOf("MatrixSingleImage") >= 0) {
-            android.util.Log.i("NestVmView", "baseDetach " + n);
-        }
-    }
+    protected void onAttachedToWindow() { }
+    protected void onDetachedFromWindow() { }
     protected void onSizeChanged(int w, int h, int oldw, int oldh) { }
     public void onVisibilityAggregated(boolean isVisible) { }
     protected void onFinishInflate() { }
@@ -2306,12 +2296,26 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     // 主线程 Looper 上）。Compose WindowRecomposer 等依赖它在 attach 后非空。
     private android.os.Handler mAttachHandler;
 
+    private static int sAttachDiagCount;
+
     public android.os.Handler getHandler() {
-        if (!mAttachedToWindow) return null;
+        if (!mAttachedToWindow) {
+            if (sAttachDiagCount++ < 20) {
+                android.util.Log.i("NestVmViewAttach",
+                        "getHandler null: " + getClass().getName() + " mAttached=false");
+            }
+            return null;
+        }
         android.os.Handler h = mAttachHandler;
         if (h == null) {
             android.os.Looper main = android.os.Looper.getMainLooper();
-            if (main == null) return null;
+            if (main == null) {
+                if (sAttachDiagCount++ < 20) {
+                    android.util.Log.i("NestVmViewAttach",
+                            "getHandler null: " + getClass().getName() + " mainLooper=null");
+                }
+                return null;
+            }
             h = new android.os.Handler(main);
             mAttachHandler = h;
         }
@@ -3076,9 +3080,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void invalidateDrawable(Drawable who) {
         // AOSP: any drawable bound to a View (background/foreground/ImageView
         // content) requests a redraw through its callback. ImageView installs
-        // itself as the callback for its content drawable (Fresco DraweeView
-        // updates the hierarchy asynchronously after the first layout), so
-        // ignoring non-background drawables leaves loaded images undrawn.
+        // itself as the callback for its content drawable (asynchronous image
+        // components update the hierarchy after the first layout), so ignoring
+        // non-background drawables leaves loaded images undrawn.
         // Ignore invalidations emitted from inside a draw pass: an animated
         // drawable invalidating itself on every frame would otherwise force an
         // endless traversal loop and starve the guest main thread. The host

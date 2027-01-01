@@ -445,7 +445,7 @@ public class TextView extends View {
             try {
                 String value = context.getResources().getString(resId);
                 if (value != null) resolved = value;
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException e) {
                 // 资源缺失/越界时保持空串，不影响布局。
             }
         }
@@ -816,9 +816,10 @@ public class TextView extends View {
             if (res == null) res = android.content.res.Resources.getSystem();
             if (res != null) {
                 try {
-                    setHint(res.getText(resid));
+                    CharSequence hint = res.getText(resid);
+                    setHint(hint);
                     return;
-                } catch (RuntimeException ignored) {
+                } catch (RuntimeException e) {
                 }
             }
             mHint = "";

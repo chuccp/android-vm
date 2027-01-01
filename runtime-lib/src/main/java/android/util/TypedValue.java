@@ -99,8 +99,14 @@ public class TypedValue {
             1.0f / (1 << 23) * MANTISSA_MULT
     };
 
-    public static String complexToDimensionPixelSize(int complex, DisplayMetrics metrics) {
-        return Float.toString(complexToDimension(complex, metrics));
+    /** AOSP 同形：complex 尺寸 -> 非零取整像素（正数至少 1px，负数至少 -1px）。 */
+    public static int complexToDimensionPixelSize(int complex, DisplayMetrics metrics) {
+        final float value = complexToDimension(complex, metrics);
+        final int res = (int) (value + (value >= 0 ? 0.5f : -0.5f));
+        if (res != 0) return res;
+        if (value == 0) return 0;
+        if (value > 0) return 1;
+        return -1;
     }
 
     public static float complexToDimension(int complex, DisplayMetrics metrics) {

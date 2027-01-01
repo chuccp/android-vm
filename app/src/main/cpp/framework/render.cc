@@ -16,6 +16,7 @@
 #include "framework/view_root_runtime.h"
 
 #include <algorithm>
+#include <functional>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -3314,6 +3315,17 @@ Value CanvasDrawRenderNode(VMState& state, VObject* self, const Value* args, siz
   if (n < 1 || args[0].ref == nullptr) return Value{};
   VObject* node = reinterpret_cast<VObject*>(args[0].ref);
   GuestRenderNode* rn = UnwrapRenderNode(node);
+  {
+    static std::atomic<int> dbg{0};
+    if (dbg.fetch_add(1) < 12) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                          "drawRN rn=%p dl=%d l=%d t=%d r=%d b=%d cmds=%zu",
+                          static_cast<void*>(rn), rn && rn->has_display_list ? 1 : 0,
+                          rn ? rn->left : 0, rn ? rn->top : 0,
+                          rn ? rn->right : 0, rn ? rn->bottom : 0,
+                          rn ? rn->recorder.stream().size() : 0);
+    }
+  }
   if (rn == nullptr || !rn->has_display_list) return Value{};
   nestvm::render::DrawSink* sink = cx->draw_sink();
   if (sink == nullptr) return Value{};
@@ -5377,6 +5389,142 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
                             &foreground_sites);
     }
   }
+  {
+    static uintptr_t last_ah = 0;
+    static int last_cnt = -1, last_isz = -1, last_cur = -1, last_kids = -1, last_sx = -999999;
+    std::function<void(VObject*, int)> scan_vp = [&](VObject* v, int d) {
+      if (!v || !v->klass || d > 18) return;
+      if (v->klass->descriptor.find("UnitedViewPager") != std::string::npos) {
+        VField* af = FindInstanceField(v->klass, "mAdapter");
+        ObjHeader* ah = af ? GetRefField(v, af->offset) : nullptr;
+        int cnt = -1;
+        if (ah) {
+          VObject* av = reinterpret_cast<VObject*>(ah);
+          VField* bf = FindInstanceField(av->klass, "b");
+          ObjHeader* bh = bf ? GetRefField(av, bf->offset) : nullptr;
+          if (bh) {
+            VField* sf = FindInstanceField(reinterpret_cast<VObject*>(bh)->klass, "size");
+            if (sf) cnt = static_cast<int>(GetIField(reinterpret_cast<VObject*>(bh), sf->offset));
+          }
+        }
+        VField* itf = FindInstanceField(v->klass, "mItems");
+        ObjHeader* ih = itf ? GetRefField(v, itf->offset) : nullptr;
+        int isz = -1;
+        if (ih) {
+          VField* sf = FindInstanceField(reinterpret_cast<VObject*>(ih)->klass, "size");
+          if (sf) isz = static_cast<int>(GetIField(reinterpret_cast<VObject*>(ih), sf->offset));
+        }
+        int cur = ViewI(v, "mCurItem");
+        int kids = ViewI(v, "mChildrenCount");
+        int sx = ViewI(v, "mScrollX");
+        if ((uintptr_t)ah != last_ah || cnt != last_cnt || isz != last_isz ||
+            cur != last_cur || kids != last_kids || sx != last_sx) {
+          last_ah = (uintptr_t)ah; last_cnt = cnt; last_isz = isz; last_cur = cur;
+          last_kids = kids; last_sx = sx;
+          __android_log_print(ANDROID_LOG_INFO, "NestVmVpDbg",
+              "VP adapter=%p pages=%d items=%d cur=%d kids=%d scrollX=%d w=%d",
+              (void*)ah, cnt, isz, cur, kids, sx,
+              ViewI(v, "mRight") - ViewI(v, "mLeft"));
+        }
+      }
+      VField* cf = FindInstanceField(v->klass, "mChildren");
+      if (!cf) return;
+      VArray* ch = reinterpret_cast<VArray*>(GetRefField(v, cf->offset));
+      if (!ch) return;
+      for (int32_t i = 0; i < ch->length && i < 64; i++) {
+        ObjHeader* ref = nullptr;
+        std::memcpy(&ref, ch->data() + static_cast<size_t>(i) * 8, sizeof(ref));
+        if (ref) scan_vp(reinterpret_cast<VObject*>(ref), d + 1);
+      }
+    };
+    for (VObject* root : roots) if (root) scan_vp(root, 0);
+  }
+  {
+    static std::atomic<int> tdbg{0};
+    bool interesting = false;
+    for (const auto& st : sites) {
+      if (st.view && st.view->klass &&
+          st.view->klass->descriptor.find("TheseusAncestorLayout") != std::string::npos) interesting = true;
+    }
+    if (interesting && tdbg.fetch_add(1) < 4) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg", "sites=%zu:", sites.size());
+      for (const auto& st : sites) {
+        __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+            "  site %s l=%d t=%d r=%d b=%d orig=%d,%d scroll=%d,%d vis=%d",
+            st.view->klass ? st.view->klass->descriptor.c_str() : "?",
+            ViewI(st.view, "mLeft"), ViewI(st.view, "mTop"),
+            ViewI(st.view, "mRight"), ViewI(st.view, "mBottom"),
+            st.origin_x, st.origin_y,
+            ViewI(st.view, "mScrollX"), ViewI(st.view, "mScrollY"),
+            ViewI(st.view, "mVisibility"));
+        if (st.view->klass && st.view->klass->descriptor.find("UnitedViewPager") != std::string::npos) {
+          int cur = ViewI(st.view, "mCurItem");
+          int first = ViewI(st.view, "mFirstLayout");
+          int max = ViewI(st.view, "mOffscreenPageLimit");
+          VField* af = FindInstanceField(st.view->klass, "mAdapter");
+          ObjHeader* ah = af ? GetRefField(st.view, af->offset) : nullptr;
+          VField* itf = FindInstanceField(st.view->klass, "mItems");
+          ObjHeader* ih = itf ? GetRefField(st.view, itf->offset) : nullptr;
+          const char* acls = ah ? reinterpret_cast<VObject*>(ah)->klass->descriptor.c_str() : "null";
+          int isz = -1;
+          if (ih) {
+            VField* sf = FindInstanceField(reinterpret_cast<VObject*>(ih)->klass, "size");
+            if (sf) isz = static_cast<int>(GetIField(reinterpret_cast<VObject*>(ih), sf->offset));
+            __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                "  VP adapter=%s itemsCls=%s itemsSize=%d cur=%d first=%d max=%d",
+                acls, reinterpret_cast<VObject*>(ih)->klass->descriptor.c_str(), isz, cur, first, max);
+          } else {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                "  VP adapter=%s items=null cur=%d first=%d max=%d", acls, cur, first, max);
+          }
+        }
+      }
+      std::function<void(VObject*, int)> dump_tree = [&](VObject* v, int d) {
+        if (!v || !v->klass || d > 14) return;
+        if (d <= 10) {
+          __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+              "  tree d=%d %s l=%d t=%d r=%d b=%d vis=%d kids=%d",
+              d, v->klass->descriptor.c_str(),
+              ViewI(v, "mLeft"), ViewI(v, "mTop"),
+              ViewI(v, "mRight"), ViewI(v, "mBottom"),
+              ViewI(v, "mVisibility"), ViewI(v, "mChildrenCount"));
+        }
+        if (v->klass->descriptor.find("UnitedViewPager") != std::string::npos) {
+          int cur = ViewI(v, "mCurItem");
+          int first = ViewI(v, "mFirstLayout");
+          int max = ViewI(v, "mOffscreenPageLimit");
+          VField* af = FindInstanceField(v->klass, "mAdapter");
+          ObjHeader* ah = af ? GetRefField(v, af->offset) : nullptr;
+          VField* itf = FindInstanceField(v->klass, "mItems");
+          ObjHeader* ih = itf ? GetRefField(v, itf->offset) : nullptr;
+          const char* acls = ah ? reinterpret_cast<VObject*>(ah)->klass->descriptor.c_str() : "null";
+          int isz = -1;
+          if (ih) {
+            VField* sf = FindInstanceField(reinterpret_cast<VObject*>(ih)->klass, "size");
+            if (sf) isz = static_cast<int>(GetIField(reinterpret_cast<VObject*>(ih), sf->offset));
+            __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                "  VP adapter=%s itemsCls=%s itemsSize=%d cur=%d first=%d max=%d",
+                acls, reinterpret_cast<VObject*>(ih)->klass->descriptor.c_str(), isz, cur, first, max);
+          } else {
+            __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                "  VP adapter=%s items=null cur=%d first=%d max=%d", acls, cur, first, max);
+          }
+        }
+        VField* cf = FindInstanceField(v->klass, "mChildren");
+        if (!cf) return;
+        VArray* ch = reinterpret_cast<VArray*>(GetRefField(v, cf->offset));
+        if (!ch) return;
+        for (int32_t i = 0; i < ch->length && i < 24; i++) {
+          ObjHeader* ref = nullptr;
+          std::memcpy(&ref, ch->data() + static_cast<size_t>(i) * 8, sizeof(ref));
+          if (ref) dump_tree(reinterpret_cast<VObject*>(ref), d + 1);
+        }
+      };
+      for (VObject* root : roots) {
+        if (root) dump_tree(root, 0);
+      }
+    }
+  }
   // 已不在可视树上的视图：丢弃陈旧录制（detach 的 View 不再持有显示列表）。
   for (auto it = state.guest.render.view_draws.begin(); it != state.guest.render.view_draws.end();) {
     if (!visible_views.Contains(it->first)) it = state.guest.render.view_draws.erase(it);
@@ -5435,6 +5583,63 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
     darg.ref = cx;
     const bool ok = CallVirtual(state, site.view, "draw", {"Landroid/graphics/Canvas;"}, "V",
                                 &darg, 1, nullptr);
+    if (site.view->klass != nullptr &&
+        site.view->klass->descriptor.find("Compose") != std::string::npos) {
+      static std::atomic<int> dbg{0};
+      if (dbg.fetch_add(1) < 12) {
+        auto itd = state.guest.render.view_draws.find(site.view);
+        auto ito = state.guest.render.view_overlay_draws.find(site.view);
+        __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                            "rec %s ok=%d l=%d t=%d r=%d b=%d vis=%d draw=%zu overlay=%zu",
+                            site.view->klass->descriptor.c_str(), ok ? 1 : 0,
+                            ViewI(site.view, "mLeft"), ViewI(site.view, "mTop"),
+                            ViewI(site.view, "mRight"), ViewI(site.view, "mBottom"),
+                            ViewI(site.view, "mVisibility"),
+                            itd != state.guest.render.view_draws.end() ? itd->second.size() : 0,
+                            ito != state.guest.render.view_overlay_draws.end() ? ito->second.size() : 0);
+        if (ito != state.guest.render.view_overlay_draws.end()) {
+          int counts[24] = {};
+          int clips = 0, fills = 0, texts = 0, layers = 0, rns = 0;
+          float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+          for (const auto& cmd : ito->second) {
+            int op = static_cast<int>(cmd.op);
+            if (op >= 0 && op < 24) counts[op]++;
+            if (cmd.op == nestvm::render::DrawOp::kClipRect && clips++ < 6) {
+              __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                                  "  clip %.0f,%.0f-%.0f,%.0f",
+                                  cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3]);
+            }
+            if (cmd.op == nestvm::render::DrawOp::kFillRect) {
+              fills++;
+              minx = std::min(minx, std::min(cmd.f[0], cmd.f[2]));
+              miny = std::min(miny, std::min(cmd.f[1], cmd.f[3]));
+              maxx = std::max(maxx, std::max(cmd.f[0], cmd.f[2]));
+              maxy = std::max(maxy, std::max(cmd.f[1], cmd.f[3]));
+              if (fills <= 8) {
+                __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                                    "  fill %.0f,%.0f-%.0f,%.0f color=%08x",
+                                    cmd.f[0], cmd.f[1], cmd.f[2], cmd.f[3], cmd.color);
+              }
+            }
+            if (cmd.op == nestvm::render::DrawOp::kDrawText) {
+              texts++;
+              if (texts <= 3) {
+                __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                                    "  text n=%zu x=%.0f y=%.0f color=%08x",
+                                    cmd.text.size(), cmd.f[0], cmd.f[1], cmd.color);
+              }
+            }
+            if (cmd.op == nestvm::render::DrawOp::kSaveLayerAlpha) layers++;
+            if (cmd.op == nestvm::render::DrawOp::kDrawRenderNode) rns++;
+          }
+          __android_log_print(ANDROID_LOG_INFO, "NestVmComposeDbg",
+                              "  sum fills=%d texts=%d layers=%d rns=%d minmax=%.0f,%.0f-%.0f,%.0f ops(save=%d restore=%d trans=%d clip=%d grad=%d path=%d bmp=%d)",
+                              fills, texts, layers, rns, minx, miny, maxx, maxy,
+                              counts[1], counts[2], counts[4], counts[7], counts[17],
+                              counts[21], counts[10]);
+        }
+      }
+    }
     canvas->RestoreToCount(save);
     const long long site_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - site_t0)
@@ -5688,7 +5893,13 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
         windows.SetFocus(content, true);
       }
       windows.SetVisibility(content, true);
-      nestvm::runtime::DispatchViewAttached(state, content, true);
+      // AOSP ViewRootImpl 进行 measure/layout 的对象是窗口根 DecorView；
+      // 内容视图只是 Decor 子树。attach 必须从 traversal root 开始，
+      // 否则 Decor 与 android.R.id.content 容器保持未附着，子树中
+      // getHandler()/getWindowToken()/WindowRecomposer 会拿到 null。
+      VObject* attach_root = ResolveTraversalRoot(content);
+      nestvm::runtime::DispatchViewAttached(state, attach_root != nullptr ? attach_root : content,
+                                           true);
     }
     return true;
   });

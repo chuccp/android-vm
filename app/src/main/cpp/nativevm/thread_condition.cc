@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <unistd.h>
 #include <atomic>
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -25,6 +26,7 @@ struct GuestBlockSafeScope {
 namespace nestvm::nativevm {
 namespace {
 std::atomic<int> g_cond_dbg{0};
+std::atomic<uint64_t> g_main_wait_cond{0};
 void CondDbg(const char* op, uint64_t cond, uint64_t mutex, uint64_t gen) {
 #if defined(__ANDROID__)
   if (::nestvm::runtime::VerboseDiagnosticsEnabled() &&
@@ -176,6 +178,13 @@ int GuestThreadManager::CondWait(uint64_t cond, uint64_t mutex_address,
   const uint64_t generation =
       condition->generation.load(std::memory_order_acquire);
   CondDbg("wait_enter", cond, mutex_address, generation);
+  if (thread->is_main()) {
+    g_main_wait_cond.store(cond, std::memory_order_release);
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCondMainEvt",
+                        "wait_enter cond=0x%llx mutex=0x%llx gen=%llu",
+                        (unsigned long long)cond, (unsigned long long)mutex_address,
+                        (unsigned long long)generation);
+  }
   mutex->owner_tid = 0;
   mutex->depth = 0;
   condition->native.wait(lock, [&] {
@@ -185,6 +194,13 @@ int GuestThreadManager::CondWait(uint64_t cond, uint64_t mutex_address,
   });
   CondDbg("wait_done", cond, mutex_address,
           condition->generation.load(std::memory_order_acquire));
+  if (thread->is_main()) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCondMainEvt",
+                        "wait_done cond=0x%llx gen=%llu",
+                        (unsigned long long)cond,
+                        (unsigned long long)condition->generation.load(
+                            std::memory_order_acquire));
+  }
   if (thread->should_cancel_at_point()) {
     CondErr("cancel", cond, mutex_address, thread->tid(), mutex->owner_tid, mutex->depth);
     lock.unlock();
@@ -256,6 +272,15 @@ int GuestThreadManager::CondSignal(uint64_t address) {
   }
   state->generation.fetch_add(1, std::memory_order_acq_rel);
   CondDbg("signal", address, 0, state->generation.load(std::memory_order_acquire));
+#if defined(__ANDROID__)
+  if (address == g_main_wait_cond.load(std::memory_order_acquire)) {
+    __android_log_print(ANDROID_LOG_INFO, "NestVmCondMainEvt",
+                        "signal_main cond=0x%llx host_tid=%d gen=%llu",
+                        (unsigned long long)address, (int)::gettid(),
+                        (unsigned long long)state->generation.load(
+                            std::memory_order_acquire));
+  }
+#endif
   state->native.notify_one();
   return 0;
 }

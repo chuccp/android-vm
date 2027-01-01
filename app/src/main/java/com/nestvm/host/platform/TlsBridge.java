@@ -684,11 +684,8 @@ public final class TlsBridge {
             String[] requestedAlpn = parseAlpnProtocols(alpnProtocols);
             java.util.ArrayList<String> alpnList = new java.util.ArrayList<>();
             for (String p : requestedAlpn) {
-                if ("h2".equals(p) || "h2c".equals(p)) continue;
+                if (p == null || p.isEmpty()) continue;
                 alpnList.add(p);
-            }
-            if (!alpnList.isEmpty() && alpnList.size() != requestedAlpn.length) {
-                Log.i(TAG, "alpn downgrade h2 -> " + alpnList + " for " + host);
             }
             if (requestedAlpn.length > 0 && alpnList.isEmpty()) {
                 alpnList.add("http/1.1");

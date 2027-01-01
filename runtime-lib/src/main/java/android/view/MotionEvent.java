@@ -24,6 +24,11 @@ public final class MotionEvent extends InputEvent {
     public static final int ACTION_POINTER_INDEX_MASK = 0xff00;
     public static final int ACTION_POINTER_INDEX_SHIFT = 8;
 
+    public static final int CLASSIFICATION_NONE = 0;
+    public static final int CLASSIFICATION_AMBIGUOUS_GESTURE = 1;
+    public static final int CLASSIFICATION_DEEP_PRESS = 2;
+    public static final int CLASSIFICATION_TWO_FINGER_TAP = 3;
+
     public static final int AXIS_X = 0;
     public static final int AXIS_Y = 1;
     public static final int AXIS_PRESSURE = 2;
@@ -83,6 +88,7 @@ public final class MotionEvent extends InputEvent {
     private int mEdgeFlags;
     private int mSource = 0x1002;  // InputDevice.SOURCE_TOUCHSCREEN
     private int mFlags;
+    private int mClassification = CLASSIFICATION_NONE;
     private boolean mRecycled;
 
     public MotionEvent(long downTime, long eventTime, int action, int pointerCount,
@@ -459,6 +465,14 @@ public final class MotionEvent extends InputEvent {
 
     public final int getFlags() {
         return this.mFlags;
+    }
+
+    public final int getClassification() {
+        return this.mClassification;
+    }
+
+    public final void setClassification(int classification) {
+        this.mClassification = classification;
     }
 
     public final long getDownTime() {

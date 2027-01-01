@@ -3,16 +3,10 @@
 #include "nativevm/syscall_internal.h"
 
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <android/log.h>
 #if defined(__ANDROID__)
-#include <sys/system_properties.h>
-#include <atomic>
-static bool NestEpollTraceEnabled() {
-  char value[8] = {0};
-  return __system_property_get("debug.nestvm.epolltrace", value) > 0 &&
-         value[0] == '1';
-}
 #endif
 
 namespace nestvm::nativevm {
@@ -430,19 +424,6 @@ GuestSyscallResult GuestSyscallDispatcher::EpollCtl(uint64_t epoll_fd,
   if (epoll == files_.end() || !epoll->second.epoll) {
     return GuestSyscallResult::Error(EINVAL);
   }
-#if defined(__ANDROID__)
-  if (NestEpollTraceEnabled()) {
-    static std::atomic<uint64_t> ctl_logs{0};
-    if (ctl_logs.fetch_add(1) < 4000) {
-      __android_log_print(ANDROID_LOG_INFO, "NestVmEpoll",
-                          "ctl ep=%llu fd=%llu op=%d ev=0x%x data=0x%llx",
-                          static_cast<unsigned long long>(epoll_fd),
-                          static_cast<unsigned long long>(target_fd), operation,
-                          guest_event.events,
-                          static_cast<unsigned long long>(guest_event.data));
-    }
-  }
-#endif
   auto target = files_.find(target_fd);
   if (target == files_.end()) {
     return GuestSyscallResult::Error(EBADF);
@@ -638,18 +619,6 @@ GuestSyscallResult GuestSyscallDispatcher::EpollWait(uint64_t epoll_fd,
         events + static_cast<uint64_t>(written) * sizeof(GuestEpollEvent),
         &output, sizeof(output));
     ++written;
-#if defined(__ANDROID__)
-    if (NestEpollTraceEnabled()) {
-      static std::atomic<uint64_t> wait_logs{0};
-      if (wait_logs.fetch_add(1) < 6000) {
-        __android_log_print(ANDROID_LOG_INFO, "NestVmEpoll",
-                            "wait ep=%llu fd=%llu ev=0x%x",
-                            static_cast<unsigned long long>(epoll_fd),
-                            static_cast<unsigned long long>(candidates[index].target_fd),
-                            result_events);
-      }
-    }
-#endif
   }
   return GuestSyscallResult::Ok(static_cast<uint64_t>(written));
 }
@@ -681,22 +650,19 @@ GuestSyscallResult GuestSyscallDispatcher::EpollPwait2(
 
 GuestSyscallResult GuestSyscallDispatcher::EventFd(uint64_t initial_value,
                                                    int flags) {
-  if (initial_value > 0xfffffffffffffffeull ||
+  if (initial_value > 0xffffffffull ||
       (flags & ~(kLinuxONonblock | kLinuxOCloexec | 1)) != 0) {
     return GuestSyscallResult::Error(EINVAL);
   }
-  auto state = std::make_shared<EventState>();
-  state->counter = initial_value;
-  state->semaphore = (flags & 1) != 0;
-  std::lock_guard<std::mutex> lock(fd_mutex_);
-  uint64_t guest_fd = 0;
-  while (files_.find(guest_fd) != files_.end()) ++guest_fd;
-  FdEntry entry;
-  entry.event = std::move(state);
-  entry.guest_path = "anon_inode:[eventfd]";
-  entry.flags = flags;
-  entry.close_on_exec = (flags & kLinuxOCloexec) != 0;
-  files_[guest_fd] = std::move(entry);
+  int host_flags = 0;
+  if ((flags & kLinuxONonblock) != 0) host_flags |= EFD_NONBLOCK;
+  if ((flags & kLinuxOCloexec) != 0) host_flags |= EFD_CLOEXEC;
+  if ((flags & 1) != 0) host_flags |= EFD_SEMAPHORE;
+  const int host_fd = ::eventfd(static_cast<unsigned int>(initial_value),
+                                host_flags);
+  if (host_fd < 0) return GuestSyscallResult::Error(errno);
+  const uint64_t guest_fd =
+      AddGuestFd(host_fd, true, "anon_inode:[eventfd]", flags);
   return GuestSyscallResult::Ok(guest_fd);
 }
 
