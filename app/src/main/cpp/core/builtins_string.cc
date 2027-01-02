@@ -104,6 +104,31 @@ bool TakeCharArray(VMState& state, const Value& v, std::u16string* out, bool* ok
   }
   return true;
 }
+// 只复制 [off, off+len) 区间，避免对大型 char[] 做整段拷贝后再截断（O(len) 而非 O(array.length)）。
+bool TakeCharArrayRange(VMState& state, const Value& v, int32_t off, int32_t len,
+                        const char* len_name, std::u16string* out, bool* ok) {
+  if (v.ref == nullptr) {
+    ThrowNullPointerException(state, "null char[]");
+    *ok = false;
+    return false;
+  }
+  VArray* arr = static_cast<VArray*>(v.ref);
+  const int32_t total = arr->length;
+  if (off < 0 || len < 0 || off > total || len > total - off) {
+    state.ThrowNew("Ljava/lang/StringIndexOutOfBoundsException;",
+                   "offset=" + std::to_string(off) + "," + len_name + "=" + std::to_string(len) +
+                       ",length=" + std::to_string(total));
+    *ok = false;
+    return false;
+  }
+  out->clear();
+  out->reserve(static_cast<size_t>(len));
+  for (int32_t i = 0; i < len; i++) {
+    out->push_back(static_cast<char16_t>(arr->load_raw(off + i) & 0xffffu));
+  }
+  return true;
+}
+
 
 // Object.toString() 虚拟调用（valueOf(Object)/StringBuilder.append(Object) 面）
 }  // namespace
@@ -613,6 +638,140 @@ Value StrFormat(VMState& state, VObject* self, const Value* args, size_t n, bool
 Value StrFormatLocale(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   return StrFormatImpl(state, args, n, true, ok);
+}
+
+namespace {
+// String.join 的 CharSequence 文本化：String 走零拷贝，其它 CharSequence
+// 走虚拟 toString()（AOSP StringJoiner.add 的 String.valueOf 口径）。
+bool AppendCharSequence(VMState& state, ObjHeader* cs, std::u16string* out) {
+  if (cs == nullptr) {
+    out->append(u"null");
+    return true;
+  }
+  if (state.linker != nullptr && cs->klass == state.linker->StringClass()) {
+    VString* s = static_cast<VString*>(cs);
+    out->append(s->chars(), s->chars() + s->length);
+    return true;
+  }
+  std::u16string tmp;
+  if (!ObjectToString(state, cs, &tmp)) return false;
+  out->append(tmp);
+  return true;
+}
+
+bool JoinDelimiter(VMState& state, const Value* args, size_t n, std::u16string* delim) {
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "delimiter");
+    return false;
+  }
+  return AppendCharSequence(state, args[0].ref, delim);
+}
+}  // namespace
+
+// String.join(CharSequence, CharSequence...)
+Value StrJoinArray(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  std::u16string delim;
+  if (!JoinDelimiter(state, args, n, &delim)) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 2 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "elements");
+    *ok = false;
+    return Value{};
+  }
+  VArray* arr = static_cast<VArray*>(args[1].ref);
+  std::u16string out;
+  for (int32_t i = 0; i < arr->length; ++i) {
+    if (i > 0) out.append(delim);
+    ObjHeader* elem = reinterpret_cast<ObjHeader*>(arr->load_raw(i));
+    if (!AppendCharSequence(state, elem, &out)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  return MakeStr(state, out, ok);
+}
+
+// String.join(CharSequence, Iterable<? extends CharSequence>)
+Value StrJoinIterable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  std::u16string delim;
+  if (!JoinDelimiter(state, args, n, &delim)) {
+    *ok = false;
+    return Value{};
+  }
+  if (n < 2 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "elements");
+    *ok = false;
+    return Value{};
+  }
+  VObject* iterable = reinterpret_cast<VObject*>(args[1].ref);
+  if (iterable->klass == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "iterable class");
+    *ok = false;
+    return Value{};
+  }
+  VMethod iter_probe;
+  iter_probe.name = "iterator";
+  iter_probe.return_type = "Ljava/util/Iterator;";
+  VMethod* iter_m = iterable->klass->FindInterfaceImpl(&iter_probe);
+  if (iter_m == nullptr) {
+    state.ThrowNew("Ljava/lang/UnsupportedOperationException;", "join: iterator missing");
+    *ok = false;
+    return Value{};
+  }
+  Value iter_args[1] = {};
+  iter_args[0].ref = reinterpret_cast<ObjHeader*>(iterable);
+  Value iter_r{};
+  if (!InvokeMethod(state, iter_m, iter_args, 1, &iter_r)) {
+    *ok = false;
+    return Value{};
+  }
+  ObjHeader* it = iter_r.ref;
+  if (it == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "iterator");
+    *ok = false;
+    return Value{};
+  }
+  VMethod has_probe;
+  has_probe.name = "hasNext";
+  has_probe.return_type = "Z";
+  VMethod next_probe;
+  next_probe.name = "next";
+  next_probe.return_type = "Ljava/lang/Object;";
+  VMethod* has_m = it->klass != nullptr ? it->klass->FindInterfaceImpl(&has_probe) : nullptr;
+  VMethod* next_m = it->klass != nullptr ? it->klass->FindInterfaceImpl(&next_probe) : nullptr;
+  if (has_m == nullptr || next_m == nullptr) {
+    state.ThrowNew("Ljava/lang/InternalError;", "join: iterator methods missing");
+    *ok = false;
+    return Value{};
+  }
+  std::u16string out;
+  bool first = true;
+  for (;;) {
+    Value cargs[1] = {};
+    cargs[0].ref = it;
+    Value has{};
+    if (!InvokeMethod(state, has_m, cargs, 1, &has)) {
+      *ok = false;
+      return Value{};
+    }
+    if (has.i == 0) break;
+    Value next{};
+    if (!InvokeMethod(state, next_m, cargs, 1, &next)) {
+      *ok = false;
+      return Value{};
+    }
+    if (!first) out.append(delim);
+    first = false;
+    if (!AppendCharSequence(state, next.ref, &out)) {
+      *ok = false;
+      return Value{};
+    }
+  }
+  return MakeStr(state, out, ok);
 }
 
 Value StrCompareToIgnoreCase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -1282,18 +1441,12 @@ Value StrValueOfChars(VMState& state, VObject* self, const Value* args, size_t n
 Value StrValueOfCharsRange(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   std::u16string chars;
-  if (!TakeCharArray(state, n >= 1 ? args[0] : Value{}, &chars, ok)) return Value{};
   int32_t off = n >= 2 ? args[1].i : 0;
   int32_t cnt = n >= 3 ? args[2].i : 0;
-  if (off < 0 || cnt < 0 || off > static_cast<int32_t>(chars.size()) ||
-      cnt > static_cast<int32_t>(chars.size()) - off) {
-    state.ThrowNew("Ljava/lang/StringIndexOutOfBoundsException;",
-                   "offset=" + std::to_string(off) + ",count=" + std::to_string(cnt) +
-                       ",length=" + std::to_string(chars.size()));
-    *ok = false;
+  if (!TakeCharArrayRange(state, n >= 1 ? args[0] : Value{}, off, cnt, "count", &chars, ok)) {
     return Value{};
   }
-  return MakeStr(state, chars.substr(static_cast<size_t>(off), static_cast<size_t>(cnt)), ok);
+  return MakeStr(state, chars, ok);
 }
 
 Value StrValueOfObject(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
@@ -1523,21 +1676,12 @@ Value SBAppendCharsArg(VMState& state, VObject* self, const Value* args, size_t 
 
 Value SBAppendCharsRange(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   std::u16string chars;
-  if (!TakeCharArray(state, n >= 1 ? args[0] : Value{}, &chars, ok)) return Value{};
   int32_t off = n >= 2 ? args[1].i : 0;
   int32_t len = n >= 3 ? args[2].i : 0;
-  if (off < 0 || len < 0 || off > static_cast<int32_t>(chars.size()) ||
-      len > static_cast<int32_t>(chars.size()) - off) {
-    state.ThrowNew("Ljava/lang/StringIndexOutOfBoundsException;",
-                   "offset=" + std::to_string(off) + ",len=" + std::to_string(len) +
-                       ",length=" + std::to_string(chars.size()));
-    *ok = false;
+  if (!TakeCharArrayRange(state, n >= 1 ? args[0] : Value{}, off, len, "len", &chars, ok)) {
     return Value{};
   }
-  if (!SBAppendChars(state, self, chars.substr(static_cast<size_t>(off), static_cast<size_t>(len)),
-                     ok)) {
-    return Value{};
-  }
+  if (!SBAppendChars(state, self, chars, ok)) return Value{};
   Value r{};
   r.ref = self;
   return r;
@@ -1942,19 +2086,14 @@ Value SBInsertCharsRange(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return Value{};
   }
-  std::u16string src;
-  if (!TakeCharArray(state, n >= 2 ? args[1] : Value{}, &src, ok)) return Value{};
   int32_t off = n >= 3 ? args[2].i : 0;
   int32_t len = n >= 4 ? args[3].i : 0;
-  if (off < 0 || len < 0 || off > static_cast<int32_t>(src.size()) ||
-      len > static_cast<int32_t>(src.size()) - off) {
-    state.ThrowNew("Ljava/lang/StringIndexOutOfBoundsException;",
-                   "offset=" + std::to_string(off) + ",len=" + std::to_string(len));
-    *ok = false;
+  std::u16string src;
+  if (!TakeCharArrayRange(state, n >= 2 ? args[1] : Value{}, off, len, "len", &src, ok)) {
     return Value{};
   }
   std::u16string chars = SBChars(self);
-  chars.insert(static_cast<size_t>(index), src, static_cast<size_t>(off), static_cast<size_t>(len));
+  chars.insert(static_cast<size_t>(index), src);
   SBSetChars(self, chars, ok, state);
   Value r{};
   r.ref = self;

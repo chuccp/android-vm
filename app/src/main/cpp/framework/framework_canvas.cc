@@ -208,7 +208,7 @@ void Canvas::DrawTextStyled(const uint16_t *chars, int32_t len, int32_t x,
     return;
   if (sink_ != nullptr && !record_suppress_) {
     sink_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
-                            letter_spacing);
+                            letter_spacing, font_handle, scale_x);
   }
   if (ext_pixels_ == nullptr || ext_w_ <= 0 || ext_h_ <= 0)
     return;
@@ -433,6 +433,71 @@ bool Canvas::ClipRectF(float l, float t, float r, float b) {
   clip_r_ = std::min(clip_r_, x1);
   clip_b_ = std::min(clip_b_, y1);
   return clip_r_ > clip_l_ && clip_b_ > clip_t_;
+}
+
+bool Canvas::ClipRectOp(float l, float t, float r, float b, int32_t op) {
+  // Region.Op 0=DIFFERENCE, 1=INTERSECT, 2=REPLACE, ...
+  if (op == 0) {  // DIFFERENCE
+    if (clip_r_ <= clip_l_ || clip_b_ <= clip_t_) return false;
+    float x0f, y0f, x1f, y1f;
+    MapPoint(l, t, &x0f, &y0f);
+    MapPoint(r, b, &x1f, &y1f);
+    const float dx0 = std::min(x0f, x1f);
+    const float dx1 = std::max(x0f, x1f);
+    const float dy0 = std::min(y0f, y1f);
+    const float dy1 = std::max(y0f, y1f);
+    if (dx1 <= dx0 || dy1 <= dy0) return true;  // 空差集 = 不改裁剪
+    if (dx1 <= clip_l_ || dx0 >= clip_r_ || dy1 <= clip_t_ || dy0 >= clip_b_) {
+      return true;  // 与当前裁剪无交叠
+    }
+    if (dx0 <= clip_l_ && dx1 >= clip_r_ && dy0 <= clip_t_ && dy1 >= clip_b_) {
+      // 整个裁剪区被扣除：裁剪变空。
+      if (sink_ != nullptr && !record_suppress_) sink_->OnClipRect(0, 0, 0, 0);
+      clip_r_ = clip_l_;
+      clip_b_ = clip_t_;
+      return false;
+    }
+    const float a = m_[0], bm = m_[1], c = m_[2], d = m_[3], e = m_[4], f = m_[5];
+    const float det = a * d - bm * c;
+    if (std::fabs(det) < 1e-6f) return ClipRectF(l, t, r, b);
+    auto to_local = [&](float x, float y, float* lx, float* ly) {
+      const float px = x - e;
+      const float py = y - f;
+      *lx = (d * px - c * py) / det;
+      *ly = (-bm * px + a * py) / det;
+    };
+    std::vector<float> cmds;
+    cmds.reserve(22);
+    auto add_rect = [&](float lx0, float ly0, float lx1, float ly1) {
+      float p[8];
+      to_local(lx0, ly0, &p[0], &p[1]);
+      to_local(lx1, ly0, &p[2], &p[3]);
+      to_local(lx1, ly1, &p[4], &p[5]);
+      to_local(lx0, ly1, &p[6], &p[7]);
+      cmds.push_back(0.0f);  // MOVE
+      cmds.push_back(p[0]); cmds.push_back(p[1]);
+      cmds.push_back(1.0f);  // LINE
+      cmds.push_back(p[2]); cmds.push_back(p[3]);
+      cmds.push_back(1.0f);
+      cmds.push_back(p[4]); cmds.push_back(p[5]);
+      cmds.push_back(1.0f);
+      cmds.push_back(p[6]); cmds.push_back(p[7]);
+      cmds.push_back(4.0f);  // CLOSE
+    };
+    add_rect(static_cast<float>(clip_l_), static_cast<float>(clip_t_),
+             static_cast<float>(clip_r_), static_cast<float>(clip_b_));
+    add_rect(dx0, dy0, dx1, dy1);
+    if (sink_ != nullptr && !record_suppress_) {
+      sink_->OnClipPath(cmds.data(), static_cast<int32_t>(cmds.size()), 1);
+    }
+    if (ext_pixels_ != nullptr) ClipPathMask(cmds, 1);
+    return true;
+  }
+  if (op == 1 || op == 2) {  // INTERSECT / REPLACE（REPLACE 以交集近似）
+    return ClipRectF(l, t, r, b);
+  }
+  // 其余布尔运算暂无矩形以外的区域状态，按交集处理。
+  return ClipRectF(l, t, r, b);
 }
 
 void Canvas::DrawLineF(float x0, float y0, float x1, float y1, float stroke_w,

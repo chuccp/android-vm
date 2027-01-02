@@ -18,6 +18,9 @@ Value WindowPeekDecorView(VMState& state, VObject* self, const Value* args, size
 // FragmentManager 等直接挂到窗口 android.R.id.content 容器时，以该容器作为
 // 桥接出画的内容根（并缓存回 mContentView）。
 VObject* ResolveActivityContentView(VMState& state, VObject* activity);
+// allow_empty=true 时：Activity 未调用 setContentView 且窗口内容容器为空，也返回
+// 该容器作为可渲染内容根（空窗口仍有 Decor/ActionBar 与窗口背景）。
+VObject* ResolveActivityWindowContent(VMState& state, VObject* activity, bool allow_empty);
 // 资源布局膨胀面（framework/intrinsics/framework_inflate.cc）：setContentView(int)/
 // findViewById(int)/addContentView(View, LayoutParams)。
 Value ActSetContentViewInt(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -29,6 +32,12 @@ bool ResolveGuestDimensionResource(
     VMState& state, VObject* context, int32_t resource_id, float* out);
 bool ResolveGuestThemeColorAttribute(
     VMState& state, VObject* context, uint32_t attr_id, int32_t* out);
+bool ResolveGuestThemeStyleBoolAttribute(
+    VMState& state, VObject* context, uint32_t def_style_attr,
+    uint32_t text_appearance_attr, uint32_t bool_attr, bool* out);
+bool ResolveGuestThemeStyleColorAttribute(
+    VMState& state, VObject* context, uint32_t def_style_attr,
+    uint32_t text_appearance_attr, uint32_t color_attr, int32_t* out);
 // Window.setContentView(int)（Dialog/无 owner 窗口）：返回 inflate 出的内容根。
 VObject* InflateWindowContentView(VMState& state, VObject* window, uint32_t res_id, bool* ok);
 // addContentView 覆盖层登记（首帧管线 traversal 后按窗口原点重排）
@@ -197,6 +206,8 @@ Value MediaCodecRelease(VMState& state, VObject* self, const Value* args, size_t
                         bool* ok);
 Value MediaCodecDequeueInputBuffer(VMState& state, VObject* self, const Value* args,
                                    size_t n, bool* ok);
+Value MediaCodecGetInputBuffers(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok);
 Value MediaCodecGetInputBuffer(VMState& state, VObject* self, const Value* args,
                                size_t n, bool* ok);
 Value MediaCodecQueueInputBuffer(VMState& state, VObject* self, const Value* args,

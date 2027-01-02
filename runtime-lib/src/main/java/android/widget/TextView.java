@@ -121,6 +121,26 @@ public class TextView extends View {
                     android.util.TypedValue.COMPLEX_UNIT_SP, 14f, metrics);
         }
         mTextPaint.setTextSize(mTextSize);
+        // AOSP TextView 默认样式是 Widget.TextView：textAppearance 取主题
+        // textAppearanceSmall，其 textColor 再取 ?attr/textColorTertiary。
+        // 直接查询 textColorPrimary 会让普通标签比直装更黑（Material/DeviceDefault
+        // 的 Small 文本外观实际是次要/三级色）。
+        if (context != null && mTextColor == 0xFF717272) {
+            try {
+                int themeColor = android.content.VmContext.themeStyleColorAttribute(
+                        context, android.R.attr.textViewStyle,
+                        android.R.attr.textAppearance, android.R.attr.textColor, 0);
+                if (themeColor == 0) {
+                    themeColor = android.content.VmContext.themeColorAttribute(
+                            context, 0x01010036);
+                }
+                if (themeColor != 0) {
+                    mTextColor = themeColor;
+                    mTextPaint.setColor(themeColor);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /**
@@ -651,6 +671,13 @@ public class TextView extends View {
         invalidate();
     }
 
+    /** AOSP TextView.getBaseline：单行/首行文本基线（相对视图顶边）。 */
+    @Override
+    public int getBaseline() {
+        final Paint.FontMetricsInt fmi = getPaint().getFontMetricsInt();
+        return getPaddingTop() - fmi.ascent;
+    }
+
     /** AOSP TextView.getLineCount：返回 Layout 折行后的行数。 */
     public int getLineCount() {
         return mLineCount;
@@ -895,6 +922,21 @@ public class TextView extends View {
 
     public float getLineSpacingMultiplier() {
         return mSpacingMult;
+    }
+
+    /** AOSP API 28：fallback 字体行距开关。 */
+    private boolean mFallbackLineSpacing = true;
+
+    public void setFallbackLineSpacing(boolean enabled) {
+        if (mFallbackLineSpacing != enabled) {
+            mFallbackLineSpacing = enabled;
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    public boolean isFallbackLineSpacing() {
+        return mFallbackLineSpacing;
     }
 
     /**

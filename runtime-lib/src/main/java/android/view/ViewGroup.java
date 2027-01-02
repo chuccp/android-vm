@@ -101,6 +101,20 @@ public abstract class ViewGroup extends View implements ViewParent {
         return mChildren == null ? 0 : mChildren.length;
     }
 
+    @Override
+    public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
+        WindowInsets result = super.dispatchApplyWindowInsets(insets);
+        if (result == null || result.isConsumed()) return result;
+        int count = getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = getChildAt(i);
+            if (child == null || child.getVisibility() == GONE) continue;
+            result = child.dispatchApplyWindowInsets(result);
+            if (result == null || result.isConsumed()) break;
+        }
+        return result;
+    }
+
     public int getChildCount() {
         return childCountInternal();
     }
@@ -186,6 +200,16 @@ public abstract class ViewGroup extends View implements ViewParent {
     @Override
     protected void dispatchDraw(Canvas canvas) {
         final int count = childCountInternal();
+        if (mChildrenDrawingOrderEnabled && count > 1) {
+            for (int i = 0; i < count; i++) {
+                final int index = getChildDrawingOrder(count, i);
+                if (index < 0 || index >= count) continue;
+                final View child = mChildren[index];
+                if (child == null) continue;
+                drawChild(canvas, child, getDrawingTime());
+            }
+            return;
+        }
         for (int i = 0; i < count; i++) {
             final View child = mChildren[i];
             if (child == null) continue;
@@ -249,6 +273,15 @@ public abstract class ViewGroup extends View implements ViewParent {
     // 该覆写，否则会把自己的内部容器当成 TabItem 拒绝。
     private void addViewInternal(View child, int index, LayoutParams params) {
         if (child == null) return;
+        {
+            String selfCn = getClass().getName();
+            if (selfCn.contains("RecyclerView") || selfCn.contains("ViewPager2")) {
+                android.util.Log.i("NestVmRV", "add self=" + selfCn + "@"
+                        + System.identityHashCode(this) + " child="
+                        + child.getClass().getName() + " idx=" + index
+                        + " cur=" + (mChildren == null ? 0 : mChildren.length));
+            }
+        }
         if (child == this) {
             
             return;
@@ -386,10 +419,14 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     /** AOSP ViewGroup.removeViewInLayout：ViewStub 原位替换时使用。 */
     public void removeViewInLayout(View view) {
-        removeView(view);
+        removeViewInternal(view, false);
     }
 
     public void removeView(View child) {
+        removeViewInternal(child, true);
+    }
+
+    private void removeViewInternal(View child, boolean requestLayoutAfter) {
         int index = indexOfChild(child);
         if (index < 0) return;
         final int count = childCountInternal();
@@ -406,8 +443,10 @@ public abstract class ViewGroup extends View implements ViewParent {
         if (mOnHierarchyChangeListener != null) {
             mOnHierarchyChangeListener.onChildViewRemoved(this, child);
         }
-        requestLayout();
-        invalidate();
+        if (requestLayoutAfter) {
+            requestLayout();
+            invalidate();
+        }
     }
 
     // ---- AOSP 子项测量面：androidx 控件（DrawerLayout/RecyclerView 等）全部依赖 ----
@@ -654,6 +693,52 @@ public abstract class ViewGroup extends View implements ViewParent {
 
     @Override
     public void clearChildFocus(View child) {
+    }
+
+    /** AOSP ViewGroup.onRequestFocusInDescendants：按方向遍历子项，交给首个可聚焦子树。 */
+    protected boolean onRequestFocusInDescendants(int direction,
+                                                  android.graphics.Rect previouslyFocusedRect) {
+        final int count = getChildCount();
+        int index;
+        int increment;
+        int end;
+        if ((direction & FOCUS_FORWARD) != 0) {
+            index = 0;
+            increment = 1;
+            end = count;
+        } else {
+            index = count - 1;
+            increment = -1;
+            end = -1;
+        }
+        for (; index != end; index += increment) {
+            View child = getChildAt(index);
+            if (child != null && child.getVisibility() == VISIBLE
+                    && child.requestFocus(direction, previouslyFocusedRect)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean requestFocus(int direction, android.graphics.Rect previouslyFocusedRect) {
+        if (getDescendantFocusability() != FOCUS_BLOCK_DESCENDANTS && !isFocused()) {
+            if (onRequestFocusInDescendants(direction, previouslyFocusedRect)) return true;
+            ArrayList<View> focusables = new ArrayList<>();
+            addFocusables(focusables, direction, FOCUSABLES_ALL);
+            for (int i = 0; i < focusables.size(); i++) {
+                View candidate = focusables.get(i);
+                if (candidate == this || !candidate.isShown()
+                        || !candidate.isEnabled() || !candidate.isFocusable()) {
+                    continue;
+                }
+                if (candidate.requestFocus(direction, previouslyFocusedRect)) {
+                    return true;
+                }
+            }
+        }
+        return super.requestFocus(direction, previouslyFocusedRect);
     }
 
     @Override
@@ -1565,6 +1650,31 @@ public abstract class ViewGroup extends View implements ViewParent {
             topMargin = top;
             rightMargin = right;
             bottomMargin = bottom;
+        }
+
+        public void setMarginLeft(int left) { leftMargin = left; }
+        public void setMarginRight(int right) { rightMargin = right; }
+        public void setMarginTop(int top) { topMargin = top; }
+        public void setMarginBottom(int bottom) { bottomMargin = bottom; }
+        public int getMarginLeft() { return leftMargin; }
+        public int getMarginRight() { return rightMargin; }
+        public int getMarginTop() { return topMargin; }
+        public int getMarginBottom() { return bottomMargin; }
+
+        public void setMarginStart(int start) {
+            if (mLayoutDirection == 1) rightMargin = start; else leftMargin = start;
+        }
+
+        public void setMarginEnd(int end) {
+            if (mLayoutDirection == 1) leftMargin = end; else rightMargin = end;
+        }
+
+        public int getMarginStart() {
+            return mLayoutDirection == 1 ? rightMargin : leftMargin;
+        }
+
+        public int getMarginEnd() {
+            return mLayoutDirection == 1 ? leftMargin : rightMargin;
         }
 
         @Override

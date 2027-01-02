@@ -149,6 +149,8 @@ public final class SceneSemantics {
     public static final int PROPERTY_KEY_FOREGROUND_DRAW = 12;
     /** kResourceRef — View.mForeground Drawable 规格资源 id。 */
     public static final int PROPERTY_KEY_FOREGROUND_SPEC = 13;
+    /** kU32 — 平台控件构造器补建的默认背景标记（宿主保留平台默认外观）。 */
+    public static final int PROPERTY_KEY_PLATFORM_BACKGROUND = 14;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

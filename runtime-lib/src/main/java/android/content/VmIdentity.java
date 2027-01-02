@@ -10,4 +10,8 @@ public final class VmIdentity {
     }
 
     public static native String packageName();
+
+    /** 按当前 manifest 投影指定组件的 ActivityInfo；查无时由 native 侧抛 NameNotFoundException。 */
+    public static native android.content.pm.ActivityInfo getActivityInfo(
+            android.content.ComponentName component, int flags);
 }

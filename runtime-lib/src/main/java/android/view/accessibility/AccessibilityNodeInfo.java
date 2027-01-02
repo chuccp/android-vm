@@ -91,17 +91,17 @@ public class AccessibilityNodeInfo implements Parcelable {
         public static final AccessibilityAction ACTION_SET_TEXT =
                 new AccessibilityAction(0x00200000, null);
         public static final AccessibilityAction ACTION_SHOW_ON_SCREEN =
-                new AccessibilityAction(0x01020006, null);
+                new AccessibilityAction(0x01020036, null);
         public static final AccessibilityAction ACTION_SCROLL_TO_POSITION =
-                new AccessibilityAction(0x01020007, null);
+                new AccessibilityAction(0x01020037, null);
         public static final AccessibilityAction ACTION_SCROLL_UP =
-                new AccessibilityAction(0x01020008, null);
+                new AccessibilityAction(0x01020038, null);
         public static final AccessibilityAction ACTION_SCROLL_LEFT =
-                new AccessibilityAction(0x01020009, null);
+                new AccessibilityAction(0x01020039, null);
         public static final AccessibilityAction ACTION_SCROLL_DOWN =
-                new AccessibilityAction(0x0102000a, null);
+                new AccessibilityAction(0x0102003a, null);
         public static final AccessibilityAction ACTION_SCROLL_RIGHT =
-                new AccessibilityAction(0x0102000b, null);
+                new AccessibilityAction(0x0102003b, null);
         public static final AccessibilityAction ACTION_CONTEXT_CLICK =
                 new AccessibilityAction(0x0102003c, null);
         public static final AccessibilityAction ACTION_SET_PROGRESS =
@@ -112,32 +112,28 @@ public class AccessibilityNodeInfo implements Parcelable {
                 new AccessibilityAction(0x01020044, null);
         public static final AccessibilityAction ACTION_HIDE_TOOLTIP =
                 new AccessibilityAction(0x01020045, null);
-        public static final AccessibilityAction ACTION_PRESS_AND_HOLD =
-                new AccessibilityAction(0x01020046, null);
-        public static final AccessibilityAction ACTION_IME_ENTER =
-                new AccessibilityAction(0x01020047, null);
         public static final AccessibilityAction ACTION_PAGE_UP =
-                new AccessibilityAction(0x01020048, null);
+                new AccessibilityAction(0x01020046, null);
         public static final AccessibilityAction ACTION_PAGE_DOWN =
-                new AccessibilityAction(0x01020049, null);
+                new AccessibilityAction(0x01020047, null);
         public static final AccessibilityAction ACTION_PAGE_LEFT =
-                new AccessibilityAction(0x0102004a, null);
+                new AccessibilityAction(0x01020048, null);
         public static final AccessibilityAction ACTION_PAGE_RIGHT =
-                new AccessibilityAction(0x0102004b, null);
+                new AccessibilityAction(0x01020049, null);
+        public static final AccessibilityAction ACTION_PRESS_AND_HOLD =
+                new AccessibilityAction(0x0102004a, null);
+        public static final AccessibilityAction ACTION_IME_ENTER =
+                new AccessibilityAction(0x01020054, null);
         public static final AccessibilityAction ACTION_DRAG_START =
                 new AccessibilityAction(0x01020055, null);
-        public static final AccessibilityAction ACTION_DRAG_ENTER =
-                new AccessibilityAction(0x01020056, null);
-        public static final AccessibilityAction ACTION_DRAG_EXIT =
-                new AccessibilityAction(0x01020057, null);
-        public static final AccessibilityAction ACTION_DRAG_END =
-                new AccessibilityAction(0x01020058, null);
-        public static final AccessibilityAction ACTION_DRAG_CANCEL =
-                new AccessibilityAction(0x01020059, null);
-        public static final AccessibilityAction ACTION_SHOW_TEXT_SUGGESTIONS =
-                new AccessibilityAction(0x0102005a, null);
         public static final AccessibilityAction ACTION_DRAG_DROP =
-                new AccessibilityAction(0x0102005b, null);
+                new AccessibilityAction(0x01020056, null);
+        public static final AccessibilityAction ACTION_DRAG_CANCEL =
+                new AccessibilityAction(0x01020057, null);
+        public static final AccessibilityAction ACTION_SHOW_TEXT_SUGGESTIONS =
+                new AccessibilityAction(0x01020058, null);
+        public static final AccessibilityAction ACTION_SCROLL_IN_DIRECTION =
+                new AccessibilityAction(0x0102005e, null);
 
         public AccessibilityAction(int id, CharSequence label) {
             this.mId = id;

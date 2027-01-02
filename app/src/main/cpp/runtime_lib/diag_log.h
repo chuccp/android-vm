@@ -18,6 +18,17 @@ inline bool VerboseDiagnosticsEnabled() {
   return enabled;
 }
 
+inline bool NetIoDiagnosticsEnabled() {
+  static const bool enabled = [] {
+    char value[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.nestvm.netio", value) > 0) {
+      return value[0] == '1' || value[0] == 'y' || value[0] == 'Y';
+    }
+    return false;
+  }();
+  return enabled;
+}
+
 inline bool PerfDiagnosticsEnabled() {
   static const bool enabled = [] {
     char value[PROP_VALUE_MAX] = {0};

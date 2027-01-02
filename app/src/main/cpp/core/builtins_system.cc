@@ -935,8 +935,18 @@ Value EnumClone(VMState& state, VObject* self, const Value* args, size_t n, bool
 Value EnumValueOf(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   (void)self;
   // static <T extends Enum> T valueOf(Class<T>, String)：按枚举常量名匹配
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "enumClass == null");
+    *ok = false;
+    return Value{};
+  }
+  if (n < 2 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "Name is null");
+    *ok = false;
+    return Value{};
+  }
   VClass* k = reinterpret_cast<VClass*>(args[0].ref);
-  std::string name = (n > 1 && args[1].ref != nullptr) ? Mutf8Arg(args[1]) : "";
+  std::string name = Mutf8Arg(args[1]);
   if (k != nullptr) {
     // JVM 语义：Enum.valueOf 会初始化枚举类（枚举常量在 <clinit> 中写入
     // static_storage）；未初始化时直接扫描会误报 No enum constant。

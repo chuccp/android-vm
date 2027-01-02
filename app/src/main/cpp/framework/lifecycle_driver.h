@@ -30,6 +30,7 @@ struct LifecycleConfig {
   std::string app_component_factory;  // 空 = android.app.AppComponentFactory
   std::vector<ProviderSpec> providers;
   std::string activity_class;  // 空 = 跳过 Activity 阶段
+  std::string launcher_category = "android.intent.category.LAUNCHER";
   // manifest android:launchMode（已展开的全限定类名 -> 0..3；AOSP 语义）
   std::unordered_map<std::string, int> activity_launch_modes;
   // manifest 主题（AOSP ActivityInfo.theme / ApplicationInfo.theme）：
@@ -148,6 +149,11 @@ class LifecycleDriver {
                      std::vector<std::string> params, const char* ret,
                      const nestvm::runtime::Value* args, size_t n,
                      nestvm::runtime::Value* out);
+  // AOSP ActivityThread.getInstrumentation()：Instrumentation 可被应用侧
+  // 替换（hook/delegate），每次生命周期调用都读 ActivityThread.mInstrumentation。
+  nestvm::runtime::VObject* CurrentInstrumentation();
+  bool CallInstrumentation(const char* name, std::vector<std::string> params,
+                           const nestvm::runtime::Value* args, size_t n);
   bool Instantiate(const std::string& class_name, nestvm::runtime::VObject** out);
   bool InstantiateAppComponentFactory(nestvm::runtime::VObject* app_info);
   bool InstantiateComponent(const char* kind, const std::string& class_name,

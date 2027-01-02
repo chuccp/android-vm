@@ -39,6 +39,7 @@
 #include "core/bitmap_pixels.h"
 #include "framework/intrinsics/framework_api/misc.h"
 #include "framework/intrinsics/framework_builtins.h"
+#include "framework/intrinsics/framework_api/view.h"
 #include "framework/intrinsics/framework_dialog.h"
 #include "hostbridge/display_metrics.h"
 #include "core/execution_context.h"
@@ -466,11 +467,16 @@ Value ViewIsFocused(VMState& state, VObject* self, const Value* args, size_t n, 
 }
 
 Value ViewRequestFocus(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)args;
-  (void)n;
   *ok = true;
+  int direction = 130;
+  ObjHeader* previously_focused_rect = nullptr;
+  if (n >= 1) direction = args[0].i;
+  if (n >= 2) previously_focused_rect = args[1].ref;
   Value r{};
-  r.i = nestvm::runtime::RequestViewFocus(state, self) ? 1 : 0;
+  r.i = nestvm::runtime::RequestViewFocus(state, self, direction,
+                                          previously_focused_rect)
+            ? 1
+            : 0;
   return r;
 }
 
@@ -634,14 +640,15 @@ class ViewDrawTeeSink final : public nestvm::render::DrawSink {
   }
   void OnDrawTextStyled(const uint16_t* chars, int32_t len, int32_t x,
                         int32_t y, float text_size, uint32_t argb,
-                        int32_t align, float letter_spacing) override {
+                        int32_t align, float letter_spacing,
+                        int64_t font_handle, float scale_x) override {
     if (outer_ != nullptr) {
       outer_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
-                               letter_spacing);
+                               letter_spacing, font_handle, scale_x);
     }
     if (local_ != nullptr && !muted_) {
       local_->OnDrawTextStyled(chars, len, x, y, text_size, argb, align,
-                               letter_spacing);
+                               letter_spacing, font_handle, scale_x);
     }
   }
   void OnDrawBitmap(int32_t sw, int32_t sh, int32_t sl, int32_t st, int32_t sr, int32_t sb,
@@ -796,11 +803,13 @@ bool GuestViewOwnsCanvasDispatchDrawUncached(VObject* view) {
 }
 
 bool GuestViewOwnsCanvasDrawUncached(VObject* view);
+bool GuestViewOwnsCanvasDrawOverride(VObject* view);
 
 // 类级缓存：视图是否拥有 app 自绘（onDraw / dispatchDraw 覆写）。类元数据
 // 不可变，按 VClass* 缓存位掩码，避免每帧对整棵树反复扫描方法表。
 constexpr uint8_t kOwnsCanvasDraw = 1;
 constexpr uint8_t kOwnsCanvasDispatchDraw = 2;
+constexpr uint8_t kOwnsCanvasDrawOverride = 4;
 
 uint8_t GuestViewDrawOwnership(VObject* view) {
   if (view == nullptr || view->klass == nullptr) return 0;
@@ -810,12 +819,41 @@ uint8_t GuestViewDrawOwnership(VObject* view) {
   uint8_t flags = 0;
   if (GuestViewOwnsCanvasDrawUncached(view)) flags |= kOwnsCanvasDraw;
   if (GuestViewOwnsCanvasDispatchDrawUncached(view)) flags |= kOwnsCanvasDispatchDraw;
+  if (GuestViewOwnsCanvasDrawOverride(view)) flags |= kOwnsCanvasDrawOverride;
   cache.emplace(view->klass, flags);
   return flags;
 }
 
+// 应用/库自定义 View 覆写 draw(Canvas)（例如在 super.draw 之后绘制额外的
+// foreground/dim 层）：AOSP 中 draw 是虚方法，覆写体同样属于显示列表内容。
+bool GuestViewOwnsCanvasDrawOverride(VObject* view) {
+  if (view == nullptr || view->klass == nullptr) return false;
+  const std::vector<std::string> params = {"Landroid/graphics/Canvas;"};
+  for (VClass* k = view->klass; k != nullptr; k = k->super_class) {
+    const std::string& desc = k->descriptor;
+    if (desc == "Landroid/view/ViewGroup;" || desc == "Landroid/view/View;") {
+      return false;
+    }
+    for (const VMethod& method : k->virtual_methods) {
+      if (method.name == "draw" && method.param_types == params) {
+        return !PlatformClassHostMaterialized(desc);
+      }
+    }
+    for (const VMethod& method : k->direct_methods) {
+      if (!method.IsStatic() && method.name == "draw" && method.param_types == params) {
+        return !PlatformClassHostMaterialized(desc);
+      }
+    }
+  }
+  return false;
+}
+
 bool GuestViewOwnsCanvasDraw(VObject* view) {
   return (GuestViewDrawOwnership(view) & kOwnsCanvasDraw) != 0;
+}
+
+bool GuestViewOwnsCanvasDrawOverrideCached(VObject* view) {
+  return (GuestViewDrawOwnership(view) & kOwnsCanvasDrawOverride) != 0;
 }
 
 bool GuestViewOwnsCanvasDispatchDraw(VObject* view) {
@@ -1286,6 +1324,8 @@ Value VGMeasureChildWithMargins(VMState& state, VObject* self, const Value* args
   cargs[1].i = hspec;
   if (!CallVirtual(state, child, "measure", {"I", "I"}, "V", cargs, 2, nullptr)) {
     *ok = false;
+  }
+  if (lp.ml != 0 || lp.mr != 0) {
   }
   return Value{};
 }
@@ -3040,9 +3080,14 @@ void ReplayRenderNodeCommands(const std::vector<nestvm::render::DrawCommand>& st
         const uint16_t* chars =
             cmd.text.empty() ? nullptr
                              : reinterpret_cast<const uint16_t*>(cmd.text.data());
+        const int64_t font_handle =
+            static_cast<int64_t>(static_cast<uint32_t>(cmd.i[4])) |
+            (static_cast<int64_t>(static_cast<uint32_t>(cmd.i[5])) << 32);
+        const float scale_x = cmd.f[1] > 0.0f ? cmd.f[1] : 1.0f;
         sink->OnDrawTextStyled(chars, static_cast<int32_t>(cmd.text.size()),
                                cmd.i[0], cmd.i[1], cmd.f[0], cmd.color, cmd.i[2],
-                               static_cast<float>(cmd.i[3]) / 4096.0f);
+                               static_cast<float>(cmd.i[3]) / 4096.0f,
+                               font_handle, scale_x);
         break;
       }
       case DrawOp::kDrawBitmap: {
@@ -3620,6 +3665,20 @@ Value CanvasClipRectObj(VMState& state, VObject* self, const Value* args, size_t
 
 Value CanvasClipRectOp(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
   return CanvasClipRectObj(state, self, args, n, ok);
+}
+
+Value CanvasClipRectOpF(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  *ok = true;
+  Canvas* cx = UnwrapCanvas(state, self);
+  if (cx == nullptr) {
+    *ok = false;
+    return Value{};
+  }
+  Value r{};
+  if (n >= 5) {
+    r.i = cx->ClipRectOp(args[0].f, args[1].f, args[2].f, args[3].f, args[4].i) ? 1 : 0;
+  }
+  return r;
 }
 
 bool ReadPathCommands(VMState& state, VObject* path,
@@ -4688,8 +4747,8 @@ void BindCanvasClass(VClass* k) {
   AddIntrinsic(k, "clipRect", {"I", "I", "I", "I"}, "Z", kAccPublic, CanvasClipRectI4);
   AddIntrinsic(k, "clipRect", {"Landroid/graphics/Rect;"}, "Z", kAccPublic, CanvasClipRectObj);
   AddIntrinsic(k, "clipRect", {"Landroid/graphics/RectF;"}, "Z", kAccPublic, CanvasClipRectObj);
-  AddIntrinsic(k, "clipRect", {"Landroid/graphics/Rect;", "Landroid/graphics/Region$Op;"}, "Z",
-               kAccPublic, CanvasClipRectOp);
+  AddIntrinsic(k, "nativeClipRectOp", {"F", "F", "F", "F", "I"}, "Z", kAccPublic,
+               CanvasClipRectOpF);
   AddIntrinsic(k, "clipPath", {"Landroid/graphics/Path;"}, "Z", kAccPublic, CanvasClipPath);
   AddIntrinsic(k, "drawText",
                {"Ljava/lang/String;", "F", "F", "Landroid/graphics/Paint;"}, "V", kAccPublic,
@@ -4880,6 +4939,12 @@ void RegisterRenderPipeline(ClassLinker* linker) {
                      SetViewBackgroundResource(state, self, args[0].i);
                    }
                  }
+                 return Value{};
+               });
+  AddIntrinsic(view, "nativeSetBackgroundTint", {"I"}, "V", kAccPrivate,
+               [](VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+                 *ok = true;
+                 if (n >= 1) SetViewBackgroundTint(state, self, args[0].i);
                  return Value{};
                });
   AddIntrinsic(view, "beginViewDraw", {"Landroid/graphics/Canvas;"}, "Z", kAccPrivate,
@@ -5354,7 +5419,8 @@ void CollectGuestDrawSites(VObject* view, int32_t ox, int32_t oy,
   // 防御 mChildren 异常环（历史脏状态/复用池残留）：已访问视图不再递归，
   // 否则每帧 CollectGuestDrawSites 会无限递归烧满 CPU。
   if (!visible_views->Insert(view)) return;
-  if (GuestViewOwnsCanvasDraw(view) || GuestViewOwnsCanvasDispatchDraw(view)) {
+  if (GuestViewOwnsCanvasDraw(view) || GuestViewOwnsCanvasDispatchDraw(view) ||
+      GuestViewOwnsCanvasDrawOverrideCached(view)) {
     sites->push_back(GuestDrawCaptureSite{view, ox, oy});
   }
   if (foreground_sites != nullptr && GuestViewHasForegroundDrawable(view)) {
@@ -5581,8 +5647,28 @@ bool SelectiveGuestDraw(VMState& state, const std::vector<VObject*>& roots,
     }
     Value darg{};
     darg.ref = cx;
+    const bool owns_override = GuestViewOwnsCanvasDrawOverrideCached(site.view);
+    ViewDrawCapture* override_frame = nullptr;
+    if (owns_override) {
+      override_frame = new ViewDrawCapture(state, site.view, canvas);
+      canvas->SetDrawSink(&override_frame->tee);
+    }
     const bool ok = CallVirtual(state, site.view, "draw", {"Landroid/graphics/Canvas;"}, "V",
                                 &darg, 1, nullptr);
+    if (override_frame != nullptr) {
+      canvas->SetDrawSink(override_frame->previous);
+      if (ok) {
+        // 自定义 View 覆写 draw(Canvas) 通常在 super.draw 之后绘制叠层
+        // （例如前景/选中遮罩），其绘制顺序晚于子 View，应作为 overlay 流。
+        if (!GuestViewOwnsCanvasDraw(site.view) && !GuestViewOwnsCanvasDispatchDraw(site.view)) {
+        state.guest.render.view_overlay_draws[site.view] = override_frame->recorder.stream();
+          state.guest.render.view_draws.erase(site.view);
+        } else {
+          state.guest.render.view_draws[site.view] = override_frame->recorder.stream();
+        }
+      }
+      delete override_frame;
+    }
     if (site.view->klass != nullptr &&
         site.view->klass->descriptor.find("Compose") != std::string::npos) {
       static std::atomic<int> dbg{0};
@@ -5857,26 +5943,43 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
     nestvm::runtime::SetGuestViewAttached(state, true);
     if (content != nullptr) {
       // AOSP DecorView 背景：主题 android:windowBackground 铺在内容树之后。
-      // 若根容器自身未显式设置背景，则按 AOSP 口径把主题 drawable/颜色投影到
-      // 窗口根节点，宿主用 guest APK 真实资源表装载（保留 layer-list 的 density/
-      // gravity/bottom inset 语义），避免空 content 页面只剩纯白。
-      if (activity != nullptr &&
+      // 内容根节点可能自带透明/自定义背景（如 onDraw/自定义 Drawable），
+      // 主题背景仍应位于其下方；宿主快照把 mBackgroundColor 作为 drawable
+      // 下层填充，因此即使根节点有 Drawable 也要补上窗口主题底色。
+      ObjHeader* content_bg_drawable = nullptr;
+      if (VField* bg_field = FindInstanceField(content->klass, "mBackground")) {
+        content_bg_drawable = GetRefField(content, bg_field->offset);
+      }
+      VObject* window_decor =
+          nestvm::runtime::ActivityWindowDecorForContentView(state, content);
+      ObjHeader* decor_bg =
+          nestvm::runtime::ActivityWindowBackgroundForContent(state, content);
+      if (decor_bg == nullptr &&
           GetViewBackgroundResource(state, content) == 0 &&
-          GetViewBackgroundDrawable(state, content) == nullptr &&
           ViewI(content, "mBackgroundColor") == 0) {
+        // AOSP Window 背景属于 decor；宿主开始渲染内容根后，若 decor 还没有
+        // 背景则把主题 windowBackground 安装到 decor，由快照层镜像到内容根。
+        VObject* bg_target = window_decor != nullptr ? window_decor : content;
         const std::string apk_path = nestvm::runtime::GetContextApkPath();
         int32_t theme = nestvm::runtime::ContextOwnThemeResId(activity);
         if (theme == 0) theme = nestvm::runtime::GetAppThemeResId();
         uint32_t bg_color = 0;
         int32_t bg_res = 0;
-        if (!apk_path.empty() &&
-            nestvm::runtime::ResolveWindowBackgroundTheme(apk_path, theme, &bg_color, &bg_res)) {
-          if (bg_res != 0) {
-            SetViewBackgroundResource(state, content, bg_res);
-          } else if (bg_color != 0) {
-            if (VField* bg_field = FindInstanceField(content->klass, "mBackgroundColor")) {
-              SetIField(content, bg_field->offset, static_cast<int32_t>(bg_color));
-            }
+        bool resolved = !apk_path.empty()
+            && nestvm::runtime::ResolveWindowBackgroundTheme(apk_path, theme, &bg_color, &bg_res);
+        if (!resolved && content_bg_drawable == nullptr) {
+          // 无显式主题/主题继承平台默认时，按平台默认浅色窗口背景兜底。
+          bg_color = 0xFFF1F0F7u;
+          bg_res = 0;
+        }
+        if (bg_res != 0) {
+          // 根节点已有自定义 Drawable 时不能覆盖它（资源背景/drawable 只有一个槽）。
+          if (bg_target != content || content_bg_drawable == nullptr) {
+            SetViewBackgroundResource(state, bg_target, bg_res);
+          }
+        } else if (bg_color != 0) {
+          if (VField* bg_field = FindInstanceField(bg_target->klass, "mBackgroundColor")) {
+            SetIField(bg_target, bg_field->offset, static_cast<int32_t>(bg_color));
           }
         }
       }
@@ -5898,8 +6001,18 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       // 否则 Decor 与 android.R.id.content 容器保持未附着，子树中
       // getHandler()/getWindowToken()/WindowRecomposer 会拿到 null。
       VObject* attach_root = ResolveTraversalRoot(content);
-      nestvm::runtime::DispatchViewAttached(state, attach_root != nullptr ? attach_root : content,
-                                           true);
+      VObject* dispatch_root = attach_root != nullptr ? attach_root : content;
+      nestvm::runtime::DispatchViewAttached(state, dispatch_root, true);
+      nestvm::runtime::DispatchViewWindowInsets(state, dispatch_root);
+    }
+    // AOSP Activity.onAttachedToWindow：窗口与内容视图树 attach 后回调，
+    // 应用常在此 post 首帧后的首帧布局结果/启动初始化逻辑。
+    if (activity != nullptr) {
+      Value attached_out{};
+      if (!CallVirtual(state, activity, "onAttachedToWindow", {}, "V", nullptr, 0,
+                       &attached_out)) {
+        state.ClearException();
+      }
     }
     return true;
   });
@@ -5947,6 +6060,26 @@ bool RunFirstFramePipeline(VMState& state, VObject* activity,
       if (nestvm::runtime::TakeGuestLayoutRequest(state)) {
         if (!PerformTraversals(state, content, width, height)) {
           state.ClearException();
+        }
+      }
+      // AOSP ViewRootImpl.performTraversals：首帧布局结束后，若窗口根仍无焦点，
+      // 向根请求默认焦点（View.FOCUS_DOWN），由 ViewGroup 焦点遍历选中首个
+      // 可聚焦后代。应用在 onStart 等布局前请求的焦点此时才有子项可聚焦。
+      VObject* focus_root = ResolveTraversalRoot(content);
+      if (focus_root != nullptr) {
+        Value focused{};
+        bool has_focus = CallVirtual(state, focus_root, "findFocus", {},
+                                     "Landroid/view/View;", nullptr, 0, &focused);
+        if (!has_focus) {
+          state.ClearException();
+        } else if (focused.ref == nullptr) {
+          Value focus_args[1] = {};
+          focus_args[0].i = 130;  // View.FOCUS_DOWN
+          Value focus_result{};
+          if (!CallVirtual(state, focus_root, "requestFocus", {"I"}, "Z",
+                           focus_args, 1, &focus_result)) {
+            state.ClearException();
+          }
         }
       }
     }

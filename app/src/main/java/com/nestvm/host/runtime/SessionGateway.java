@@ -55,5 +55,7 @@ public interface SessionGateway {
 
     void mcpLaunchApk(String filename);
 
+    void mcpLaunchApkActivity(String filename, String activityClass);
+
     void mcpStopSession();
 }

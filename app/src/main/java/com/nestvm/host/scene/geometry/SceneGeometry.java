@@ -300,6 +300,61 @@ public final class SceneGeometry {
         return ancestorClip(node, out) ? out : null;
     }
 
+
+    /**
+     * 将节点的本地矩形 [0,0,w,h] 变换到根屏幕坐标（含自身与祖先 scale/rotation）。
+     * 裁剪矩形必须与绘制使用同一套变换链，否则被缩放的祖先会返回
+     * 未变换的访客坐标，导致 Canvas 裁剪错位。
+     */
+    public void transformedBounds(SceneNode node, int w, int h, int[] out) {
+        float sx = scaleX(node);
+        float sy = scaleY(node);
+        float rot = rotationDegrees(node);
+        boolean own = rot != 0f || sx != 1f || sy != 1f;
+        float cos = own && rot != 0f ? (float) Math.cos(Math.toRadians(rot)) : 1f;
+        float sin = own && rot != 0f ? (float) Math.sin(Math.toRadians(rot)) : 0f;
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
+        float ox = originX(node);
+        float oy = originY(node);
+        float[] at = new float[6];
+        boolean hasAt = ancestorTransform(node, at);
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = 0; i < 4; ++i) {
+            float x = (i == 0 || i == 2) ? 0f : w;
+            float y = (i < 2) ? 0f : h;
+            if (own) {
+                float dx = (x - cx) * sx;
+                float dy = (y - cy) * sy;
+                if (rot != 0f) {
+                    float rx = dx * cos - dy * sin;
+                    float ry = dx * sin + dy * cos;
+                    dx = rx;
+                    dy = ry;
+                }
+                x = dx + cx;
+                y = dy + cy;
+            }
+            x += ox;
+            y += oy;
+            if (hasAt) {
+                float tx = at[0] * x + at[1] * y + at[2];
+                float ty = at[3] * x + at[4] * y + at[5];
+                x = tx;
+                y = ty;
+            }
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+        }
+        out[0] = (int) Math.floor(minX);
+        out[1] = (int) Math.floor(minY);
+        out[2] = (int) Math.ceil(maxX);
+        out[3] = (int) Math.ceil(maxY);
+    }
+
     /** 写入 out，返回是否存在祖先裁剪（热路径零分配）。 */
     public boolean ancestorClip(SceneNode node, Rect out) {
         if (node == null || node.parentId == -1) return false;
@@ -319,12 +374,12 @@ public final class SceneGeometry {
                     int w = current.bounds[2] - current.bounds[0];
                     int h = current.bounds[3] - current.bounds[1];
                     if (w > 0 && h > 0) {
-                        float ox = originX(current);
-                        float oy = originY(current);
-                        int cl = (int) ox;
-                        int ct = (int) oy;
-                        int cr = cl + w;
-                        int cb = ct + h;
+                        int[] tb = new int[4];
+                        transformedBounds(current, w, h, tb);
+                        int cl = tb[0];
+                        int ct = tb[1];
+                        int cr = tb[2];
+                        int cb = tb[3];
                         if (state == 1) {
                             l = cl; t = ct; r = cr; b = cb;
                             state = 2;
@@ -376,12 +431,12 @@ public final class SceneGeometry {
                     int w = current.bounds[2] - current.bounds[0];
                     int h = current.bounds[3] - current.bounds[1];
                     if (w > 0 && h > 0) {
-                        float ox = originX(current);
-                        float oy = originY(current);
-                        int cl = (int) ox;
-                        int ct = (int) oy;
-                        int cr = cl + w;
-                        int cb = ct + h;
+                        int[] tb = new int[4];
+                        transformedBounds(current, w, h, tb);
+                        int cl = tb[0];
+                        int ct = tb[1];
+                        int cr = tb[2];
+                        int cb = tb[3];
                         if (state == 1) {
                             l = cl; t = ct; r = cr; b = cb;
                             state = 2;

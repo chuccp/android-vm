@@ -8,7 +8,18 @@ package android.content;
  */
 public class ClipData implements android.os.Parcelable {
 
-    public static final android.os.Parcelable.Creator CREATOR = null;
+    public static final android.os.Parcelable.Creator CREATOR =
+            new android.os.Parcelable.Creator<ClipData>() {
+                @Override
+                public ClipData createFromParcel(android.os.Parcel in) {
+                    return new ClipData();
+                }
+
+                @Override
+                public ClipData[] newArray(int size) {
+                    return new ClipData[size];
+                }
+            };
 
     public ClipData() {
     }

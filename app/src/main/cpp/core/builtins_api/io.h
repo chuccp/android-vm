@@ -191,4 +191,25 @@ Value ChannelWakeupSignal(VMState& state, VObject* self, const Value* args, size
 Value ChannelSelect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 bool UnboxValue(VMState& state, ObjHeader* obj, char type, Value* out);
 
+
+Value VmLocalSocketCreate(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketBind(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketListen(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketAccept(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketConnect(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketRead(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketWrite(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketReadWithFds(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketWriteWithFds(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketAvailable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketClose(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketShutdown(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketSetBufferSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketGetBufferSize(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketPeerCredentials(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketSocketName(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketWrapFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmLocalSocketFdFromFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+void CloseLocalSocketFdsForState(VMState* state);
+
 }  // namespace nestvm::runtime

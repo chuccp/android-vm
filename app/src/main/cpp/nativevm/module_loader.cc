@@ -854,7 +854,133 @@ int64_t NativeRuntime::ResolveDlIterate(uint64_t callback, uint64_t data,
       return static_cast<int64_t>(called.value);
     }
   }
-  return static_cast<int64_t>(modules_.size());
+  // AOSP 的 dl_iterate_phdr 枚举进程内全部已加载 ELF（可执行文件、平台库、
+  // 普通共享库）。VM 的平台库（libc/libdl/libm 等）由宿主桥接提供，并在
+  // guest 地址空间登记了同路径的只读 ELF 投影；它们同样必须出现在迭代结果
+  // 中，否则依赖 dl_iterate_phdr 定位 libc 等平台库的 ELF 解析/内联 hook
+  // 库会在初始化阶段拿不到平台库句柄。
+  size_t platform_count = 0;
+  for (const auto &entry : platform_library_bases_) {
+    const std::string &platform_path = entry.first;
+    const uint64_t mapped_base = entry.second;
+    if (mapped_base == 0) continue;
+    if (dl_phdr_infos_.find(mapped_base) == dl_phdr_infos_.end()) {
+      const int fd = ::open(platform_path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0) continue;
+      struct Elf64Ehdr {
+        unsigned char ident[16];
+        uint16_t type;
+        uint16_t machine;
+        uint32_t version;
+        uint64_t entry;
+        uint64_t phoff;
+        uint64_t shoff;
+        uint32_t flags;
+        uint16_t ehsize;
+        uint16_t phentsize;
+        uint16_t phnum;
+        uint16_t shentsize;
+        uint16_t shnum;
+        uint16_t shstrndx;
+      };
+      struct Elf64Phdr {
+        uint32_t type;
+        uint32_t flags;
+        uint64_t offset;
+        uint64_t vaddr;
+        uint64_t paddr;
+        uint64_t filesz;
+        uint64_t memsz;
+        uint64_t align;
+      };
+      Elf64Ehdr header {};
+      const bool header_ok =
+          ::pread(fd, &header, sizeof(header), 0) ==
+              static_cast<ssize_t>(sizeof(header)) &&
+          std::memcmp(header.ident, "\x7f" "ELF", 4) == 0 &&
+          header.ident[4] == 2 && header.ident[5] == 1 &&
+          header.machine == 183 && header.phentsize == sizeof(Elf64Phdr) &&
+          header.phnum > 0 && header.phnum <= 64;
+      std::vector<Elf64Phdr> raw_phdrs;
+      if (header_ok) {
+        raw_phdrs.resize(header.phnum);
+        const size_t bytes =
+            static_cast<size_t>(header.phnum) * sizeof(Elf64Phdr);
+        if (::pread(fd, raw_phdrs.data(), bytes,
+                    static_cast<off_t>(header.phoff)) !=
+            static_cast<ssize_t>(bytes)) {
+          raw_phdrs.clear();
+        }
+      }
+      ::close(fd);
+      if (raw_phdrs.empty()) continue;
+      uint64_t min_vaddr = UINT64_MAX;
+      const uint64_t page_size =
+          static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+      for (const Elf64Phdr &ph : raw_phdrs) {
+        if (ph.type == 1 /* PT_LOAD */) {
+          const uint64_t aligned = ph.vaddr & ~(page_size - 1);
+          if (aligned < min_vaddr) min_vaddr = aligned;
+        }
+      }
+      if (min_vaddr == UINT64_MAX || mapped_base < min_vaddr) continue;
+      const uint64_t load_bias = mapped_base - min_vaddr;
+      const uint64_t phdr_size =
+          raw_phdrs.size() * sizeof(GuestProgramHeader);
+      uint64_t info_address = AllocateGuest(64 + phdr_size, 8, error);
+      if (info_address == 0) return -1;
+      const uint64_t phdr_address = info_address + 64;
+      bool wrote = true;
+      for (size_t index = 0; index < raw_phdrs.size() && wrote; ++index) {
+        const Elf64Phdr &ph = raw_phdrs[index];
+        const uint64_t target = phdr_address + index * sizeof(GuestProgramHeader);
+        wrote = address_space_.WriteU32(target, ph.type) &&
+                address_space_.WriteU32(target + 4, ph.flags) &&
+                address_space_.WriteU64(target + 8, ph.offset) &&
+                address_space_.WriteU64(target + 16, ph.vaddr) &&
+                address_space_.WriteU64(target + 24, ph.paddr) &&
+                address_space_.WriteU64(target + 32, ph.filesz) &&
+                address_space_.WriteU64(target + 40, ph.memsz) &&
+                address_space_.WriteU64(target + 48, ph.align);
+      }
+      uint64_t path = path_strings_[mapped_base];
+      if (wrote && path == 0) {
+        path = AllocateGuestString(platform_path, error);
+        if (path == 0) return -1;
+        path_strings_[mapped_base] = path;
+      }
+      if (wrote) {
+        wrote = address_space_.WriteU64(info_address, load_bias) &&
+                address_space_.WriteU64(info_address + 8, path) &&
+                address_space_.WriteU64(info_address + 16, phdr_address) &&
+                address_space_.WriteU16(
+                    info_address + 24,
+                    static_cast<uint16_t>(raw_phdrs.size())) &&
+                address_space_.WriteU64(info_address + 32, modules_.size()) &&
+                address_space_.WriteU64(info_address + 40, 0) &&
+                address_space_.WriteU64(info_address + 48, 0) &&
+                address_space_.WriteU64(info_address + 56, 0);
+      }
+      if (!wrote) {
+        if (error != nullptr) {
+          *error = "nativevm: dl_iterate_phdr platform info fault";
+        }
+        return -1;
+      }
+      dl_phdr_infos_[mapped_base] = info_address;
+    }
+    const uint64_t info_address = dl_phdr_infos_[mapped_base];
+    A64CallResult called = cpu.CallNested(callback, {info_address, 64, data});
+    if (!called.ok) {
+      if (error != nullptr) *error = called.error;
+      return -1;
+    }
+    if (called.value != 0) {
+      return static_cast<int64_t>(called.value);
+    }
+    ++platform_count;
+  }
+  return static_cast<int64_t>(modules_.size() + platform_count);
 }
 
 void NativeRuntime::CollectLocalDependencyModules(
@@ -1941,22 +2067,29 @@ bool NativeRuntime::EnableDirectGuestImports(
     if (error != nullptr) *error = "nativevm: invalid host page size";
     return false;
   }
-  std::map<uintptr_t, std::vector<std::pair<uint64_t, void*>>> page_entries;
+  // 把每个 import 覆盖的页都登记下来：部分 ELF 的 PLT 槽位步长是 24 字节
+  // （16 字节桩 + 8 字节填充），末尾槽位的 16 字节桩可能跨越 4KB 页边界。
+  // 需要同时把相邻两页放进可执行快照并一起切 RW/RX，不能只按起始页处理。
+  std::set<uintptr_t> touched_pages;
   for (const auto& item : imports) {
     if (item.second == nullptr) {
       if (error != nullptr) *error = "nativevm: direct import host target null";
       return false;
     }
     const uint64_t plt_address = item.first;
-    const uintptr_t page_begin =
-        static_cast<uintptr_t>(plt_address & ~(page_size - 1));
-    const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
-    if (plt_address < page_begin || plt_address + 16 > page_end) {
+    if (plt_address > UINT64_MAX - 16) {
       if (error != nullptr)
-        *error = "nativevm: direct import stub crosses page boundary";
+        *error = "nativevm: direct import stub address overflow";
       return false;
     }
-    page_entries[page_begin].push_back(item);
+    const uintptr_t first_page =
+        static_cast<uintptr_t>(plt_address & ~(page_size - 1));
+    const uintptr_t last_page = static_cast<uintptr_t>(
+        (plt_address + 15) & ~(page_size - 1));
+    for (uintptr_t page = first_page;; page += page_size) {
+      touched_pages.insert(page);
+      if (page == last_page) break;
+    }
   }
   {
     std::lock_guard<ForkSafeRecursiveMutex> module_lock(module_mutex_);
@@ -1983,10 +2116,9 @@ bool NativeRuntime::EnableDirectGuestImports(
         return false;
       }
     }
-    for (const auto& page : page_entries) {
-      const uintptr_t page_begin = page.first;
+    for (uintptr_t page_begin : touched_pages) {
       const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
-      if (!address_space_.IsHostExecutableRange(page_begin, page_end)) {
+      if (!address_space_.IsHostExecutableRange(page_begin, page_size)) {
         if (!found->ApplyExecutablePages(page_begin, page_end, address_space_,
                                          error)) {
           return false;
@@ -1995,33 +2127,33 @@ bool NativeRuntime::EnableDirectGuestImports(
     }
     const uint32_t ldr_x16_literal8 = 0x58000050u;  // ldr x16, #8
     const uint32_t br_x16 = 0xD61F0200u;           // br x16
-    for (const auto& page : page_entries) {
-      const uintptr_t page_begin = page.first;
-      const uintptr_t page_end = page_begin + static_cast<uintptr_t>(page_size);
+    for (uintptr_t page_begin : touched_pages) {
       if (!address_space_.Protect(page_begin, static_cast<size_t>(page_size),
                                   PROT_READ | PROT_WRITE, error)) {
         return false;
       }
-      for (const auto& item : page.second) {
-        uint8_t stub[16] = {};
-        const uint64_t target = reinterpret_cast<uint64_t>(item.second);
-        std::memcpy(stub, &ldr_x16_literal8, sizeof(ldr_x16_literal8));
-        std::memcpy(stub + 4, &br_x16, sizeof(br_x16));
-        std::memcpy(stub + 8, &target, sizeof(target));
-        std::memcpy(
-            reinterpret_cast<void*>(static_cast<uintptr_t>(item.first)), stub,
-            sizeof(stub));
-      }
+    }
+    for (const auto& item : imports) {
+      uint8_t stub[16] = {};
+      const uint64_t target = reinterpret_cast<uint64_t>(item.second);
+      std::memcpy(stub, &ldr_x16_literal8, sizeof(ldr_x16_literal8));
+      std::memcpy(stub + 4, &br_x16, sizeof(br_x16));
+      std::memcpy(stub + 8, &target, sizeof(target));
+      std::memcpy(
+          reinterpret_cast<void*>(static_cast<uintptr_t>(item.first)), stub,
+          sizeof(stub));
+    }
+    for (uintptr_t page_begin : touched_pages) {
       __builtin___clear_cache(reinterpret_cast<char*>(page_begin),
-                              reinterpret_cast<char*>(page_end));
+                              reinterpret_cast<char*>(page_begin + page_size));
       if (!address_space_.Protect(page_begin, static_cast<size_t>(page_size),
                                   PROT_READ | PROT_EXEC, error)) {
         return false;
       }
-      for (const auto& item : page.second) {
-        NoteNativeDirectEntry(item.first);
-        direct_guest_entries_.insert(item.first);
-      }
+    }
+    for (const auto& item : imports) {
+      NoteNativeDirectEntry(item.first);
+      direct_guest_entries_.insert(item.first);
     }
     std::vector<uint64_t> table(direct_guest_entries_.begin(),
                                 direct_guest_entries_.end());

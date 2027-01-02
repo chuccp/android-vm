@@ -144,6 +144,30 @@ public final class Bitmap {
         return this.mWidth * bytesPerPixel();
     }
 
+    /**
+     * AOSP Bitmap.reconfigure：在既有像素分配容量内调整逻辑宽高与配置。
+     * BitmapPool 会复用更大的位图，再用 reconfigure 把逻辑尺寸收缩到目标大小；
+     * 若此处 no-op，后续 Canvas 会按旧尺寸绘制并导致裁剪/错位。
+     */
+    public void reconfigure(int width, int height, Config config) {
+        checkRecycled();
+        if (config == null) throw new NullPointerException("config == null");
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("width and height must be > 0");
+        }
+        int bpp = config == Config.ALPHA_8 ? 1
+                : (config == Config.RGB_565 || config == Config.ARGB_4444) ? 2 : 4;
+        long required = (long) width * height * bpp;
+        long capacity = (long) mPixelCount * 4L;
+        if (required > capacity) {
+            throw new IllegalArgumentException("new config too large for allocation");
+        }
+        mWidth = width;
+        mHeight = height;
+        mConfig = config;
+        mGeneration++;
+    }
+
     public int getByteCount() {
         return this.mPixels != 0 ? this.mPixelCount * bytesPerPixel() : 0;
     }

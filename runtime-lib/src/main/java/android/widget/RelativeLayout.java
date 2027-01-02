@@ -230,21 +230,28 @@ public class RelativeLayout extends FrameLayout {
             }
         }
         int maxAvailable = Math.max(0, tempEnd - tempStart);
+        final boolean bothEdges = hasStart && hasEnd;
+        if (bothEdges) {
+            // AOSP RelativeLayout.getChildMeasureSpec：左右/上下两侧锚点都
+            // 解出时，子项按两边界区间精确测量（layout_width=0dp +
+            // alignParentLeft + toLeftOf 即利用此语义拉伸填满区间）。
+            return MeasureSpec.makeMeasureSpec(maxAvailable, MeasureSpec.EXACTLY);
+        }
         if (childSize >= 0) {
-            // 固定尺寸：AOSP getChildMeasureSpec 语义恒为 EXACTLY(childSize)；
-            // 仅当两侧锚点都确定时才按可用区间截断。
-            if (hasStart && hasEnd && childSize > maxAvailable) childSize = maxAvailable;
+            // 单边界或无限定规则：保持声明尺寸。固定尺寸超过可用区间时
+            // 截断为 AT_MOST(maxAvailable)，由子项在可用空间内自行收敛。
+            if (childSize > maxAvailable) {
+                return MeasureSpec.makeMeasureSpec(maxAvailable, MeasureSpec.AT_MOST);
+            }
             return MeasureSpec.makeMeasureSpec(childSize, MeasureSpec.EXACTLY);
         } else if (childSize == ViewGroup.LayoutParams.MATCH_PARENT) {
             if (parentMode == MeasureSpec.UNSPECIFIED) {
                 return MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
             }
-            // 两侧锚点都确定（如 BELOW + alignParentBottom）：区间夹出精确尺寸。
-            // 否则按 AOSP getChildMeasureSpec：wrap 父容器下 MATCH_PARENT 子项
-            // 收到 AT_MOST 自然尺寸，不得强行撑满父容器（否则 wrap_content
-            // 容器会被 match_parent 背景子视图撑到整屏，遮住兄弟内容）。
-            final boolean bothEdges = hasStart && hasEnd;
-            final int mode = (parentMode == MeasureSpec.EXACTLY || bothEdges)
+            // 单边界 match_parent：wrap 父容器下收到 AT_MOST 自然尺寸，
+            // 不得强行撑满父容器（否则 wrap_content 容器会被 match_parent
+            // 背景子视图撑到整屏，遮住兄弟内容）；EXACTLY 父容器可撑满。
+            final int mode = parentMode == MeasureSpec.EXACTLY
                     ? MeasureSpec.EXACTLY : MeasureSpec.AT_MOST;
             return MeasureSpec.makeMeasureSpec(maxAvailable, mode);
         } else {

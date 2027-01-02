@@ -205,6 +205,7 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        CtxGetSystemService);
     AddIntrinsicMethod(ctx, "getSystemService", {"Ljava/lang/Class;"}, "Ljava/lang/Object;", pub,
                        CtxGetSystemServiceClass);
+    AddIntrinsicMethod(ctx, "getDisplay", {}, "Landroid/view/Display;", pub, CtxGetDisplay);
     // 主 Looper/执行器与权限面（AOSP Context 常用组；权限为已授权投影）
     AddIntrinsicMethod(ctx, "getMainLooper", {}, "Landroid/os/Looper;", pub, CtxGetMainLooper);
     AddIntrinsicMethod(ctx, "getMainExecutor", {}, "Ljava/util/concurrent/Executor;", pub,
@@ -505,6 +506,8 @@ VClass* RegisterApplicationBuiltins(ClassLinker* linker,
                        "Ljava/lang/Object;", pub, CtxGetSystemService);
     AddIntrinsicMethod(ctx_wrapper, "getSystemService", {"Ljava/lang/Class;"},
                        "Ljava/lang/Object;", pub, CtxGetSystemServiceClass);
+    AddIntrinsicMethod(ctx_wrapper, "getDisplay", {}, "Landroid/view/Display;", pub,
+                       CtxGetDisplay);
     AddIntrinsicMethod(ctx_wrapper, "checkSelfPermission", {"Ljava/lang/String;"}, "I", pub,
                        CtxCheckSelfPermission);
     AddIntrinsicMethod(ctx_wrapper, "enforceCallingOrSelfPermission",

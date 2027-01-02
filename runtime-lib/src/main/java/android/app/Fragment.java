@@ -5,8 +5,10 @@ import android.content.Intent;
 import android.content.res.Resources;
 import android.os.Bundle;
 import android.os.Parcelable;
+import android.util.AttributeSet;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 
 /** Platform Fragment state and default lifecycle semantics. */
 public class Fragment {
@@ -29,6 +31,16 @@ public class Fragment {
     boolean mUserVisibleHint = true;
     Bundle mSavedFragmentState;
     Parcelable mSavedViewState;
+    ViewGroup mContainer;
+    boolean mFromLayout;
+    boolean mInLayout;
+    boolean mAttached;
+    boolean mCalled;
+    boolean mCreated;
+    boolean mViewCreated;
+    boolean mViewAttached;
+    boolean mStarted;
+    boolean mResumed;
 
     public Fragment() {
     }
@@ -90,11 +102,11 @@ public class Fragment {
     }
 
     public final boolean isResumed() {
-        return false;
+        return mResumed;
     }
 
     public final boolean isInLayout() {
-        return false;
+        return mInLayout;
     }
 
     public final FragmentManager getFragmentManager() {
@@ -105,7 +117,10 @@ public class Fragment {
     }
 
     public final FragmentManager getChildFragmentManager() {
-        if (mChildFragmentManager == null) mChildFragmentManager = new FragmentManager(null);
+        if (mChildFragmentManager == null) {
+            mChildFragmentManager = new FragmentManager(mActivity);
+            mChildFragmentManager.setHostState(mViewAttached, mCreated, mStarted, mResumed);
+        }
         return mChildFragmentManager;
     }
 
@@ -154,10 +169,48 @@ public class Fragment {
     public void unregisterForContextMenu(View view) {
     }
 
+    public static Fragment instantiate(Context context, String fname) {
+        return instantiate(context, fname, null);
+    }
+
+    public static Fragment instantiate(Context context, String fname, Bundle args) {
+        if (context == null || fname == null) {
+            throw new IllegalArgumentException("null context or class name");
+        }
+        try {
+            Class<?> clazz = Class.forName(fname, true, context.getClassLoader());
+            Fragment fragment = (Fragment) clazz.newInstance();
+            if (args != null) {
+                args.setClassLoader(fragment.getClass().getClassLoader());
+                fragment.setArguments(args);
+            }
+            return fragment;
+        } catch (Exception e) {
+            throw new RuntimeException("Unable to instantiate fragment " + fname + ": "
+                    + e, e);
+        }
+    }
+
+    public void onInflate(Context context, AttributeSet attrs, Bundle savedInstanceState) {
+        onInflate(attrs, savedInstanceState);
+        if (context instanceof Activity) onInflate((Activity) context, attrs, savedInstanceState);
+    }
+
+    public void onInflate(Activity activity, AttributeSet attrs, Bundle savedInstanceState) {
+        mCalled = true;
+    }
+
+    public void onInflate(AttributeSet attrs, Bundle savedInstanceState) {
+        mCalled = true;
+    }
+
     public void onAttach(Context context) {
+        mCalled = true;
+        if (context instanceof Activity) onAttach((Activity) context);
     }
 
     public void onAttach(Activity activity) {
+        mCalled = true;
     }
 
     public void onCreate(Bundle savedInstanceState) {

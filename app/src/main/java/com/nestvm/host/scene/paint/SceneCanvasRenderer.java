@@ -9,6 +9,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.text.Layout;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -201,42 +202,13 @@ public final class SceneCanvasRenderer {
         int width = Math.max(0, node.bounds[2] - node.bounds[0]);
         int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return false;
-        float origin0 = geometry.originX(node);
-        float origin1 = geometry.originY(node);
-        float sx = geometry.scaleX(node) * geometry.stretchScaleX(node);
-        float sy = geometry.scaleY(node) * geometry.stretchScaleY(node);
-        float rotation = geometry.rotationDegrees(node);
-        float left;
-        float top;
-        float right;
-        float bottom;
-        if (rotation != 0f) {
-            float cx = origin0 + width * sx * 0.5f;
-            float cy = origin1 + height * sy * 0.5f;
-            float radius = (float) Math.hypot(width * sx, height * sy) * 0.5f;
-            left = cx - radius;
-            top = cy - radius;
-            right = cx + radius;
-            bottom = cy + radius;
-        } else {
-            left = origin0;
-            top = origin1;
-            right = left + width * sx;
-            bottom = top + height * sy;
-            if (right < left) {
-                float tmp = left;
-                left = right;
-                right = tmp;
-            }
-            if (bottom < top) {
-                float tmp = top;
-                top = bottom;
-                bottom = tmp;
-            }
-        }
+        // 必须用含祖先 scale/rotation 的屏幕包围盒做剔除，否则缩放容器内
+        // 靠近屏幕边缘的可见子项会因未变换原点越界而被错误跳过。
+        int[] tb = new int[4];
+        geometry.transformedBounds(node, width, height, tb);
         final float margin = 24f;
-        return right + margin >= clip.left && left - margin <= clip.right
-                && bottom + margin >= clip.top && top - margin <= clip.bottom;
+        return tb[2] + margin >= clip.left && tb[0] - margin <= clip.right
+                && tb[3] + margin >= clip.top && tb[1] - margin <= clip.bottom;
     }
 
     void draw(Canvas canvas, SceneNode node) {
@@ -289,18 +261,11 @@ public final class SceneCanvasRenderer {
         final int height = Math.max(0, node.bounds[3] - node.bounds[1]);
         if (width == 0 || height == 0) return -1;
         if (geometry.effectiveAlpha(node) <= 0f) return -1;
-        float origin0 = geometry.originX(node);
-        float origin1 = geometry.originY(node);
-        float scaleX = geometry.scaleX(node);
-        float scaleY = geometry.scaleY(node);
-        float rotation = geometry.rotationDegrees(node);
-        RectF bounds = new RectF(0, 0, width * scaleX, height * scaleY);
-        if (rotation != 0f) {
-            Matrix matrix = new Matrix();
-            matrix.setRotate(rotation);
-            matrix.mapRect(bounds);
-        }
-        bounds.offset(origin0, origin1);
+        // saveLayer 使用根画布坐标：必须包含祖先 scale/rotation 与节点自身
+        // 变换，否则缩放容器内的 overlay 层会被错误裁剪（只露出层与子树交集）。
+        int[] tb = new int[4];
+        geometry.transformedBounds(node, width, height, tb);
+        RectF bounds = new RectF(tb[0] - 2, tb[1] - 2, tb[2] + 2, tb[3] + 2);
         return canvas.saveLayer(bounds, null);
     }
 
@@ -637,32 +602,40 @@ public final class SceneCanvasRenderer {
                                 int width, int height) {
         Drawable background = null;
         boolean backgroundAttempted = false;
-        // XML drawable（selector/vector 等）在 guest 侧是注册了 resId 的
-        // 占位对象，编码流里没有像素；优先用宿主按真实 APK 资源表装载的
-        // guestBackgroundResource，取不到才回退到 guest 编码的形状规格。
-        if (node.guestBackgroundResource != 0 && drawableLoader != null) {
-            backgroundAttempted = true;
-            background = drawableLoader.load(node.guestBackgroundResource);
-        }
-        if (background == null && node.backgroundResourceId != 0) {
+        // guest 编码的简单形状/颜色反映运行时状态（例如 getBackground().setColor
+        // 后的动态着色），应优先于原始资源 id 的静态 XML 形状；selector/vector
+        // 等复杂 XML 若编码结果不是简单形状，仍回退宿主按 APK 资源表装载。
+        Drawable encodedBackground = null;
+        if (node.backgroundResourceId != 0) {
             backgroundAttempted = true;
             SceneResource encoded = resource(node.backgroundResourceId);
             if (encoded != null) {
                 long cacheKey = resourceCacheKey(
                         node.backgroundResourceId, encoded.generation);
-                background = drawableCache.get(cacheKey);
-                if (background == null && SceneResourcePayloads.ensure(encoded)) {
+                encodedBackground = drawableCache.get(cacheKey);
+                if (encodedBackground == null && SceneResourcePayloads.ensure(encoded)) {
                     try {
-                        background = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
+                        encodedBackground = SceneDrawableDecoder.decode(encoded.bytes, encoded.bytesOffset, encoded.bytesLength);
                     } finally {
                         SceneResourcePayloads.releaseTransient(encoded);
                     }
-                    if (background != null) {
-                        drawableCache.put(cacheKey, background);
+                    if (encodedBackground != null) {
+                        drawableCache.put(cacheKey, encodedBackground);
                         trimDrawableCacheByBitmapBytes(drawableCache, MAX_DRAWABLE_CACHE, Long.MAX_VALUE);
                     }
                 }
             }
+        }
+        if (encodedBackground instanceof GradientDrawable
+                || encodedBackground instanceof android.graphics.drawable.ColorDrawable
+                || encodedBackground instanceof android.graphics.drawable.ShapeDrawable) {
+            background = encodedBackground;
+        } else if (node.guestBackgroundResource != 0 && drawableLoader != null) {
+            backgroundAttempted = true;
+            background = drawableLoader.load(node.guestBackgroundResource);
+        }
+        if (background == null && encodedBackground != null) {
+            background = encodedBackground;
         }
         if (background == null && backgroundAttempted) {
             markError(node, "canvas background resource failed");
@@ -672,15 +645,18 @@ public final class SceneCanvasRenderer {
                     + " bounds=" + background.getBounds().toShortString()
                     + " alpha=" + background.getAlpha());
         }
+        // 背景色与 Drawable 可以同时存在：DecorView 主题窗口底色位于
+        // content 自定义/透明 Drawable 之下时，先铺底色再画 Drawable。
+        if (Color.alpha(node.backgroundColor) != 0) {
+            paint.setColor(node.backgroundColor);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawRect(0, 0, width, height, paint);
+        }
         if (background != null) {
             if (node.backgroundTint != 0) background.setTint(node.backgroundTint);
             applyGuestDrawableState(background, node);
             background.setBounds(0, 0, width, height);
             background.draw(canvas);
-        } else if (Color.alpha(node.backgroundColor) != 0) {
-            paint.setColor(node.backgroundColor);
-            paint.setStyle(Paint.Style.FILL);
-            canvas.drawRect(0, 0, width, height, paint);
         }
     }
 

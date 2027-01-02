@@ -1,6 +1,7 @@
 package com.nestvm.host.ui;
 
 import android.app.Activity;
+import com.nestvm.host.runtime.HostServiceSnapshot;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -44,6 +45,7 @@ final class PresentationController {
     private int lastFloatingLogState = -1;
     // 运行期系统状态栏状态：默认显示、深色图标、白底；随 guest 设置更新。
     private boolean guestStatusBarVisible = true;
+    private boolean guestNavigationBarVisible = true;
     private boolean guestLightStatusBar = true;
     private int guestStatusBarColor = 0xFFFFFFFF;
 
@@ -63,8 +65,10 @@ final class PresentationController {
     /** 新会话冷启动时恢复默认状态栏样式，等待 guest 主题/代码覆盖。 */
     void resetGuestSystemBars() {
         guestStatusBarVisible = true;
+        guestNavigationBarVisible = true;
         guestLightStatusBar = true;
         guestStatusBarColor = 0xFFFFFFFF;
+        HostServiceSnapshot.setGuestSystemBars(true, true);
     }
 
     void clearRunText() {
@@ -165,14 +169,20 @@ final class PresentationController {
             case 1: // show(types)
                 if ((first & WindowInsets.Type.statusBars()) != 0) {
                     guestStatusBarVisible = true;
-                    applyRunningSystemBars();
                 }
+                if ((first & WindowInsets.Type.navigationBars()) != 0) {
+                    guestNavigationBarVisible = true;
+                }
+                applyRunningSystemBars();
                 return true;
             case 2: // hide(types)
                 if ((first & WindowInsets.Type.statusBars()) != 0) {
                     guestStatusBarVisible = false;
-                    applyRunningSystemBars();
                 }
+                if ((first & WindowInsets.Type.navigationBars()) != 0) {
+                    guestNavigationBarVisible = false;
+                }
+                applyRunningSystemBars();
                 return true;
             case 3: { // setSystemBarsAppearance(appearance, mask)
                 int mask = second & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
@@ -189,8 +199,10 @@ final class PresentationController {
                 return true;
             case 7: { // View.setSystemUiVisibility(flags)
                 boolean fullscreen = (first & 0x00000004) != 0; // SYSTEM_UI_FLAG_FULLSCREEN
+                boolean hideNav = (first & 0x00000002) != 0;    // SYSTEM_UI_FLAG_HIDE_NAVIGATION
                 boolean light = (first & 0x00002000) != 0;      // SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                 guestStatusBarVisible = !fullscreen;
+                guestNavigationBarVisible = !hideNav;
                 guestLightStatusBar = light;
                 applyRunningSystemBars();
                 return true;
@@ -365,6 +377,8 @@ final class PresentationController {
 
     private void applyRunningSystemBars() {
         if (!sessionMode.getAsBoolean() && !running.getAsBoolean()) return;
+        HostServiceSnapshot.setGuestSystemBars(
+                guestStatusBarVisible, guestNavigationBarVisible);
         WindowInsetsController controller = activity.getWindow().getInsetsController();
         if (controller != null) {
             controller.hide(WindowInsets.Type.navigationBars());

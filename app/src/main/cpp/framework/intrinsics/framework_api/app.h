@@ -77,6 +77,8 @@ Value CRDeleteExtras(VMState& state, VObject* self, const Value* args, size_t n,
 Value CRGetType(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CROpenAssetFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n,
                                 bool* ok);
+Value CROpenFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CROpenInputStream(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRInsert(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRInsertExtras(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CRQuery(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -153,6 +155,8 @@ Value CtxIsDeviceProtected(VMState& state, VObject* self, const Value* args, siz
 Value CtxMoveDatabaseFrom(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxMoveSharedPreferencesFrom(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetProviderInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetReceiverInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value PMGetActivityInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetPackageInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMGetResourcesForApplication(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
@@ -162,6 +166,7 @@ Value PMGetApplicationInfoFlags(VMState& state, VObject* self, const Value* args
 Value PMGetPackageUidFlags(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value PMResolveContentProvider(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value CtxGetDisplay(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args, size_t n,
                                bool* ok);
 

@@ -4,6 +4,14 @@ import android.os.IBinder;
 
 /** Android WindowManager surface backed by the VM single-window bridge. */
 public interface WindowManager extends ViewManager {
+    default int addScreenRecordingCallback(java.util.concurrent.Executor executor,
+            java.util.function.Consumer<Integer> callback) {
+        return 0;
+    }
+
+    default void removeScreenRecordingCallback(java.util.function.Consumer<Integer> callback) {
+    }
+
     default boolean hasWindowExtensionsEnabled() {
         return false;
     }
@@ -25,6 +33,8 @@ public interface WindowManager extends ViewManager {
     }
 
     class LayoutParams extends ViewGroup.LayoutParams {
+        public CharSequence title;
+
         public static final int FIRST_APPLICATION_WINDOW = 1;
         public static final int LAST_APPLICATION_WINDOW = 99;
         public static final int FIRST_SUB_WINDOW = 1000;
@@ -143,6 +153,14 @@ public interface WindowManager extends ViewManager {
         public String packageName;
         public int screenOrientation;
         public int systemUiVisibility;
+
+        public void setTitle(CharSequence title) {
+            this.title = title;
+        }
+
+        public CharSequence getTitle() {
+            return this.title;
+        }
 
         public LayoutParams() {
             super();

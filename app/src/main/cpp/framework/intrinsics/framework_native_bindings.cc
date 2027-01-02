@@ -9,6 +9,7 @@
 #include "framework/intrinsics/framework_builtins.h"
 #include "framework/intrinsics/framework_dialog.h"
 #include "framework/intrinsics/framework_api/os.h"
+#include "framework/intrinsics/framework_api/app.h"
 #include "framework/intrinsics/framework_api/misc.h"
 #include "core/builtins_api/activity_window.h"
 
@@ -26,6 +27,11 @@ struct Known {
 void BindFrameworkNativeIntrinsics(VClass* klass) {
   if (klass == nullptr) return;
   static const Known kKnown[] = {
+      {"Landroid/content/VmIdentity;", "packageName", {}, "Ljava/lang/String;",
+       HostIdentityPackageName},
+      {"Landroid/content/VmIdentity;", "getActivityInfo",
+       {"Landroid/content/ComponentName;", "I"}, "Landroid/content/pm/ActivityInfo;",
+       PMGetActivityInfo},
       {"Landroid/app/VmHostDialog;", "show",
        {"Ljava/lang/Object;", "Landroid/view/View;", "I", "I", "I", "F", "Z"}, "V",
        VmDialogShow},
@@ -152,6 +158,9 @@ void BindFrameworkNativeIntrinsics(VClass* klass) {
       } else if (m.name == "dequeueOutputBuffer" && ret == "I" && p.size() == 2 &&
                  p[0] == "Landroid/media/MediaCodec$BufferInfo;" && p[1] == "J") {
         fn = MediaCodecDequeueOutputBuffer;
+      } else if (m.name == "getInputBuffers" && ret == "[Ljava/nio/ByteBuffer;" &&
+                 p.empty()) {
+        fn = MediaCodecGetInputBuffers;
       } else if (m.name == "getInputBuffer" && ret == "Ljava/nio/ByteBuffer;" &&
                  p == std::vector<std::string>{"I"}) {
         fn = MediaCodecGetInputBuffer;

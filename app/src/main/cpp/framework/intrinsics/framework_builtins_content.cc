@@ -309,11 +309,50 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
       AddStaticField(pm_cls, c.name, "I");
       pm_cls->static_storage.back().i = c.value;
     }
+    static const struct { const char* name; const char* value; } kPmFeatures[] = {
+        {"FEATURE_AUDIO_LOW_LATENCY", "android.hardware.audio.low_latency"},
+        {"FEATURE_BLUETOOTH", "android.hardware.bluetooth"},
+        {"FEATURE_BLUETOOTH_LE", "android.hardware.bluetooth_le"},
+        {"FEATURE_CAMERA", "android.hardware.camera"},
+        {"FEATURE_CAMERA_ANY", "android.hardware.camera.any"},
+        {"FEATURE_CAMERA_AUTOFOCUS", "android.hardware.camera.autofocus"},
+        {"FEATURE_CAMERA_FLASH", "android.hardware.camera.flash"},
+        {"FEATURE_CAMERA_FRONT", "android.hardware.camera.front"},
+        {"FEATURE_LOCATION", "android.hardware.location"},
+        {"FEATURE_LOCATION_GPS", "android.hardware.location.gps"},
+        {"FEATURE_LOCATION_NETWORK", "android.hardware.location.network"},
+        {"FEATURE_MICROPHONE", "android.hardware.microphone"},
+        {"FEATURE_NFC", "android.hardware.nfc"},
+        {"FEATURE_NFC_HOST_CARD_EMULATION", "android.hardware.nfc.hce"},
+        {"FEATURE_SENSOR_ACCELEROMETER", "android.hardware.sensor.accelerometer"},
+        {"FEATURE_SENSOR_GYROSCOPE", "android.hardware.sensor.gyroscope"},
+        {"FEATURE_SENSOR_LIGHT", "android.hardware.sensor.light"},
+        {"FEATURE_SENSOR_PROXIMITY", "android.hardware.sensor.proximity"},
+        {"FEATURE_TELEPHONY", "android.hardware.telephony"},
+        {"FEATURE_TELEPHONY_CDMA", "android.hardware.telephony.cdma"},
+        {"FEATURE_TELEPHONY_GSM", "android.hardware.telephony.gsm"},
+        {"FEATURE_TOUCHSCREEN", "android.hardware.touchscreen"},
+        {"FEATURE_TOUCHSCREEN_MULTITOUCH", "android.hardware.touchscreen.multitouch"},
+        {"FEATURE_USB_ACCESSORY", "android.hardware.usb.accessory"},
+        {"FEATURE_USB_HOST", "android.hardware.usb.host"},
+        {"FEATURE_WIFI", "android.hardware.wifi"},
+        {"FEATURE_WIFI_DIRECT", "android.hardware.wifi.direct"},
+    };
+    for (const auto& c : kPmFeatures) {
+      AddStaticField(pm_cls, c.name, "Ljava/lang/String;");
+      std::u16string text(c.value, c.value + std::strlen(c.value));
+      Value slot{};
+      slot.ref = reinterpret_cast<ObjHeader*>(linker->AllocString(text));
+      pm_cls->static_storage.back() = slot;
+    }
+    AddInstanceField(pm_cls, "mPM", "Landroid/content/pm/IPackageManager;", 0);
     AddMethodSkeleton(pm_cls, "<init>", {}, "V", ctor);
     AddIntrinsicMethod(pm_cls, "resolveContentProvider", {"Ljava/lang/String;", "I"},
                        "Landroid/content/pm/ProviderInfo;", pub, PMResolveContentProvider);
     AddIntrinsicMethod(pm_cls, "getProviderInfo", {"Landroid/content/ComponentName;", "I"},
                        "Landroid/content/pm/ProviderInfo;", pub, PMGetProviderInfo);
+    AddIntrinsicMethod(pm_cls, "getReceiverInfo", {"Landroid/content/ComponentName;", "I"},
+                       "Landroid/content/pm/ActivityInfo;", pub, PMGetReceiverInfo);
     // 身份面 truthful 语义：真实设备只安装当前 guest 包（以及框架包 android）；
     // 其余包名必须抛 NameNotFoundException，供社交 SDK 的已安装检测走缺省分支。
     AddIntrinsicMethod(pm_cls, "getPackageInfo", {"Ljava/lang/String;", "I"},
@@ -563,6 +602,11 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
                        VmHostFontsMeasureText);
     AddIntrinsicMethod(vm_fonts, "fontMetrics", {"J", "F", "[I"}, "Z", stat,
                        VmHostFontsFontMetrics);
+    AddIntrinsicMethod(vm_fonts, "systemFontTable", {}, "Ljava/lang/String;", stat,
+                       VmHostFontsSystemFontTable);
+    AddIntrinsicMethod(vm_fonts, "shapeTextRun",
+                       {"J", "F", "Ljava/lang/String;", "[I"},
+                       "Ljava/lang/String;", stat, VmHostFontsShapeTextRun);
   }
 
   VClass* vm_linked_list =
@@ -700,17 +744,22 @@ void RegisterContentResourcesBuiltins(ClassLinker* linker,
     AddIntrinsicMethod(cr_cls, "acquireUnstableContentProviderClient", {"Landroid/net/Uri;"},
                        "Landroid/content/ContentProviderClient;", pub, ReturnNull);
     // fd/流面 + 事务面：方法骨架（解析可达；调用 = AbstractMethodError 显式缺口）
-    AddMethodSkeleton(cr_cls, "openInputStream", {"Landroid/net/Uri;"}, "Ljava/io/InputStream;",
-                      pub);
+    AddIntrinsicMethod(cr_cls, "openInputStream", {"Landroid/net/Uri;"},
+                       "Ljava/io/InputStream;", pub, CROpenInputStream);
     AddMethodSkeleton(cr_cls, "openOutputStream", {"Landroid/net/Uri;"}, "Ljava/io/OutputStream;",
                       pub);
     AddMethodSkeleton(cr_cls, "openOutputStream", {"Landroid/net/Uri;", "Ljava/lang/String;"},
                       "Ljava/io/OutputStream;", pub);
-    AddMethodSkeleton(cr_cls, "openFileDescriptor", {"Landroid/net/Uri;", "Ljava/lang/String;"},
-                      "Landroid/os/ParcelFileDescriptor;", pub);
-    AddMethodSkeleton(cr_cls, "openFileDescriptor",
-                      {"Landroid/net/Uri;", "Ljava/lang/String;", "Landroid/os/CancellationSignal;"},
-                      "Landroid/os/ParcelFileDescriptor;", pub);
+    AddIntrinsicMethod(cr_cls, "openFile", {"Landroid/net/Uri;", "Ljava/lang/String;"},
+                       "Landroid/os/ParcelFileDescriptor;", pub, CROpenFileDescriptor);
+    AddIntrinsicMethod(cr_cls, "openFile",
+                       {"Landroid/net/Uri;", "Ljava/lang/String;", "Landroid/os/CancellationSignal;"},
+                       "Landroid/os/ParcelFileDescriptor;", pub, CROpenFileDescriptor);
+    AddIntrinsicMethod(cr_cls, "openFileDescriptor", {"Landroid/net/Uri;", "Ljava/lang/String;"},
+                       "Landroid/os/ParcelFileDescriptor;", pub, CROpenFileDescriptor);
+    AddIntrinsicMethod(cr_cls, "openFileDescriptor",
+                       {"Landroid/net/Uri;", "Ljava/lang/String;", "Landroid/os/CancellationSignal;"},
+                       "Landroid/os/ParcelFileDescriptor;", pub, CROpenFileDescriptor);
     AddIntrinsicMethod(cr_cls, "openAssetFileDescriptor",
                        {"Landroid/net/Uri;", "Ljava/lang/String;"},
                        "Landroid/content/res/AssetFileDescriptor;", pub,

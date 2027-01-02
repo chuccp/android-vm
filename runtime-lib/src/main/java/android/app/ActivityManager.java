@@ -150,6 +150,10 @@ public class ActivityManager {
     public static volatile String sTopPackage;
     public static volatile String sTopClass;
 
+    public List<RecentTaskInfo> getRecentTasks(int maxNum, int flags) {
+        return new ArrayList<RecentTaskInfo>();
+    }
+
     public List<RunningTaskInfo> getRunningTasks(int maxNum) {
         ArrayList<RunningTaskInfo> result = new ArrayList<>();
         if (maxNum <= 0) return result;
@@ -212,6 +216,16 @@ public class ActivityManager {
         worker.importance = RunningAppProcessInfo.IMPORTANCE_BACKGROUND;
         result.add(worker);
         return result;
+    }
+
+    public void setWatchHeapLimit(long pssSize) {
+    }
+
+    public void clearWatchHeapLimit() {
+    }
+
+    public long getWatchHeapLimit() {
+        return -1;
     }
 
     public void killBackgroundProcesses(String packageName) {

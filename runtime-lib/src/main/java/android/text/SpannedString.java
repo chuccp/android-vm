@@ -42,6 +42,6 @@ public final class SpannedString extends SpannableString {
 
     @Override
     public CharSequence subSequence(int start, int end) {
-        return new SpannedString(toString(), start, end);
+        return new SpannedString(this, start, end);
     }
 }

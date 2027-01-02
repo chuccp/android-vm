@@ -48,4 +48,25 @@ public class ActivityInfo extends ComponentInfo {
     public int getThemeResource() {
         return theme;
     }
+
+    @Override
+    public CharSequence loadLabel(PackageManager pm) {
+        if (nonLocalizedLabel != null) return nonLocalizedLabel;
+        ApplicationInfo ai = applicationInfo;
+        if (labelRes != 0 && pm != null) {
+            CharSequence label = pm.getText(packageName, labelRes, ai);
+            if (label != null) return label;
+        }
+        // AOSP ComponentInfo.loadUnsafeLabel：activity 未声明 label 时回落应用 label，
+        // 仍未声明则回落组件类名。
+        if (ai != null) {
+            if (ai.nonLocalizedLabel != null) return ai.nonLocalizedLabel;
+            if (ai.labelRes != 0 && pm != null) {
+                CharSequence label = pm.getText(ai.packageName != null
+                        ? ai.packageName : packageName, ai.labelRes, ai);
+                if (label != null) return label;
+            }
+        }
+        return name;
+    }
 }

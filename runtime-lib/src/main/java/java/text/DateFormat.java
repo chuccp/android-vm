@@ -58,6 +58,14 @@ public abstract class DateFormat extends java.text.Format {
         }
     }
 
+    public static DateFormat getDateInstance() {
+        return getDateInstance(DEFAULT);
+    }
+
+    public static DateFormat getTimeInstance() {
+        return getTimeInstance(DEFAULT);
+    }
+
     public static DateFormat getDateInstance(int style) {
         return getDateInstance(style, Locale.getDefault());
     }

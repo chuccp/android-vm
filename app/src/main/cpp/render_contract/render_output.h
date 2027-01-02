@@ -80,9 +80,13 @@ class DrawSink {
   virtual void OnDrawTextStyled(const uint16_t* chars, int32_t length,
                                 int32_t x, int32_t y, float text_size,
                                 uint32_t argb, int32_t align,
-                                float letter_spacing) {
+                                float letter_spacing,
+                                int64_t font_handle = 0,
+                                float scale_x = 1.0f) {
     (void)align;
     (void)letter_spacing;
+    (void)font_handle;
+    (void)scale_x;
     OnDrawText(chars, length, x, y, text_size, argb);
   }
   virtual void OnDrawBitmap(int32_t source_width, int32_t source_height,

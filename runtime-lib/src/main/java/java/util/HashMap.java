@@ -87,6 +87,11 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         return null;
     }
 
+    /** LinkedHashMap 覆写为 true 以保持插入序；普通 HashMap 按 AOSP 桶序遍历。 */
+    protected boolean isLinkedIteration() {
+        return false;
+    }
+
     protected final int find(Object key) {
         Node<K, V> node = findNode(key);
         if (node == null) return -1;
@@ -108,12 +113,34 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
             if (threshold < 1) threshold = 1;
             return;
         }
-        Node<K, V>[] newTable = newNodeArray(oldTable.length * 2);
-        int mask = newTable.length - 1;
-        for (Node<K, V> node = head; node != null; node = node.after) {
-            int index = node.hash & mask;
-            node.next = newTable[index];
-            newTable[index] = node;
+        int oldCap = oldTable.length;
+        Node<K, V>[] newTable = newNodeArray(oldCap * 2);
+        for (int j = 0; j < oldCap; j++) {
+            Node<K, V> e = oldTable[j];
+            if (e == null) continue;
+            Node<K, V> loHead = null, loTail = null;
+            Node<K, V> hiHead = null, hiTail = null;
+            while (e != null) {
+                Node<K, V> next = e.next;
+                if ((e.hash & oldCap) == 0) {
+                    if (loTail == null) loHead = e;
+                    else loTail.next = e;
+                    loTail = e;
+                } else {
+                    if (hiTail == null) hiHead = e;
+                    else hiTail.next = e;
+                    hiTail = e;
+                }
+                e = next;
+            }
+            if (loTail != null) {
+                loTail.next = null;
+                newTable[j] = loHead;
+            }
+            if (hiTail != null) {
+                hiTail.next = null;
+                newTable[j + oldCap] = hiHead;
+            }
         }
         table = newTable;
         threshold = (int) (newTable.length * loadFactor);
@@ -161,8 +188,13 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         if (size + 1 > threshold) rehash();
         Node<K, V> node = new Node<K, V>(hash, key, value);
         int index = hash & (table.length - 1);
-        node.next = table[index];
-        table[index] = node;
+        Node<K, V> bucket = table[index];
+        if (bucket == null) {
+            table[index] = node;
+        } else {
+            while (bucket.next != null) bucket = bucket.next;
+            bucket.next = node;
+        }
         appendOrder(node);
         size++;
         return node;
@@ -299,33 +331,69 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         return new EntrySetView();
     }
 
+    /**
+     * 统一遍历基类：普通 HashMap 按 AOSP 桶序（table 下标 + 桶内链表），
+     * LinkedHashMap 保持插入序（head/after）。
+     */
+    private abstract class TraversalIterator<T> implements Iterator<T> {
+        private final boolean linked;
+        private Node<K, V> next;
+        private Node<K, V> last;
+        private int index;
+
+        TraversalIterator() {
+            linked = HashMap.this.isLinkedIteration();
+            if (linked) {
+                next = head;
+            } else {
+                Node<K, V>[] tab = table;
+                if (tab != null) {
+                    while (index < tab.length && next == null) {
+                        next = tab[index++];
+                    }
+                }
+            }
+        }
+
+        @Override
+        public boolean hasNext() {
+            return next != null;
+        }
+
+        final Node<K, V> advance() {
+            if (next == null) throw new NoSuchElementException();
+            last = next;
+            if (linked) {
+                next = next.after;
+            } else {
+                next = next.next;
+                Node<K, V>[] tab = table;
+                if (next == null && tab != null) {
+                    while (index < tab.length && next == null) {
+                        next = tab[index++];
+                    }
+                }
+            }
+            return last;
+        }
+
+        @Override
+        public void remove() {
+            if (last == null) throw new IllegalStateException();
+            unlinkBucket(last);
+            unlinkOrder(last);
+            size--;
+            last = null;
+        }
+    }
+
     private final class KeySetView extends AbstractSet<K> {
         @Override
         public Iterator<K> iterator() {
-            return new Iterator<K>() {
-                private Node<K, V> next = head;
-                private Node<K, V> last;
-
-                @Override
-                public boolean hasNext() {
-                    return next != null;
-                }
-
+            return new TraversalIterator<K>() {
                 @Override
                 public K next() {
-                    if (next == null) throw new NoSuchElementException();
-                    last = next;
-                    next = next.after;
-                    return last.key;
-                }
-
-                @Override
-                public void remove() {
-                    if (last == null) throw new IllegalStateException();
-                    unlinkBucket(last);
-                    unlinkOrder(last);
-                    size--;
-                    last = null;
+                    return advance().key;
                 }
             };
         }
@@ -355,30 +423,10 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     private final class ValuesView extends AbstractCollection<V> {
         @Override
         public Iterator<V> iterator() {
-            return new Iterator<V>() {
-                private Node<K, V> next = head;
-                private Node<K, V> last;
-
-                @Override
-                public boolean hasNext() {
-                    return next != null;
-                }
-
+            return new TraversalIterator<V>() {
                 @Override
                 public V next() {
-                    if (next == null) throw new NoSuchElementException();
-                    last = next;
-                    next = next.after;
-                    return last.value;
-                }
-
-                @Override
-                public void remove() {
-                    if (last == null) throw new IllegalStateException();
-                    unlinkBucket(last);
-                    unlinkOrder(last);
-                    size--;
-                    last = null;
+                    return advance().value;
                 }
             };
         }
@@ -402,30 +450,10 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     private final class EntrySetView extends AbstractSet<Entry<K, V>> {
         @Override
         public Iterator<Entry<K, V>> iterator() {
-            return new Iterator<Entry<K, V>>() {
-                private Node<K, V> next = head;
-                private Node<K, V> last;
-
-                @Override
-                public boolean hasNext() {
-                    return next != null;
-                }
-
+            return new TraversalIterator<Entry<K, V>>() {
                 @Override
                 public Entry<K, V> next() {
-                    if (next == null) throw new NoSuchElementException();
-                    last = next;
-                    next = next.after;
-                    return new EntryImpl<K, V>(HashMap.this, last);
-                }
-
-                @Override
-                public void remove() {
-                    if (last == null) throw new IllegalStateException();
-                    unlinkBucket(last);
-                    unlinkOrder(last);
-                    size--;
-                    last = null;
+                    return new EntryImpl<K, V>(HashMap.this, advance());
                 }
             };
         }
@@ -453,10 +481,10 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
     public String toString() {
         StringBuilder result = new StringBuilder("{");
         boolean first = true;
-        for (Node<K, V> node = head; node != null; node = node.after) {
+        for (Entry<K, V> entry : entrySet()) {
             if (!first) result.append(", ");
             first = false;
-            result.append(node.key).append('=').append(node.value);
+            result.append(entry.getKey()).append('=').append(entry.getValue());
         }
         return result.append('}').toString();
     }
@@ -509,9 +537,9 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable, Serializable {
         s.defaultWriteObject();
         s.writeInt(table == null ? threshold : table.length);
         s.writeInt(size);
-        for (Node<K, V> node = head; node != null; node = node.after) {
-            s.writeObject(node.key);
-            s.writeObject(node.value);
+        for (Entry<K, V> entry : entrySet()) {
+            s.writeObject(entry.getKey());
+            s.writeObject(entry.getValue());
         }
     }
 

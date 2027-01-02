@@ -4,6 +4,7 @@ import android.content.res.AssetManager;
 import android.graphics.fonts.Font;
 import android.graphics.fonts.FontFamily;
 import android.graphics.fonts.FontStyle;
+import android.util.Pair;
 
 import java.io.File;
 import java.io.FileDescriptor;
@@ -28,6 +29,8 @@ public class Typeface {
     private static final Typeface[] sNullFamilyCache = new Typeface[4];
     private static final java.util.HashMap<String, Typeface> sNamedCache =
             new java.util.HashMap<String, Typeface>();
+    private static java.util.List<FontFamily> sDefaultFontFamilies;
+    private static java.util.List<FontFamily> sFallbackFontFamilies;
 
     public static final Typeface DEFAULT = new Typeface();
     public static final Typeface DEFAULT_BOLD = create(DEFAULT, BOLD);
@@ -43,19 +46,26 @@ public class Typeface {
     private final long mNativeHandle;
     /** 自定义字体文件路径（createFromAsset/createFromFile 的材料化落盘路径；默认 null）。 */
     private final String mFontFile;
+    /** 字族名（供场景快照还原程序化 setTypeface 的 medium/light 等字重）。 */
+    private final String mFamilyName;
 
     public Typeface() {
-        this(0, 0L, null);
+        this(0, 0L, null, "sans-serif");
     }
 
     private Typeface(int style, long nativeHandle) {
-        this(style, nativeHandle, null);
+        this(style, nativeHandle, null, "sans-serif");
     }
 
     private Typeface(int style, long nativeHandle, String fontFile) {
+        this(style, nativeHandle, fontFile, "sans-serif");
+    }
+
+    private Typeface(int style, long nativeHandle, String fontFile, String familyName) {
         this.mStyle = style;
         this.mNativeHandle = nativeHandle;
         this.mFontFile = fontFile;
+        this.mFamilyName = familyName == null ? "" : familyName;
     }
 
     public Typeface(AssetManager assetMgr, String path) {
@@ -67,7 +77,13 @@ public class Typeface {
     }
 
     public Typeface(FontFamily family) {
-        this(0, handleFromFamily(family, 0));
+        this(0, handleFromFamily(family, 0), fontFileFromFamily(family));
+    }
+
+    private static String fontFileFromFamily(FontFamily family) {
+        Font first = family != null ? family.getFirstFont() : null;
+        File file = first != null ? first.getFile() : null;
+        return file != null ? file.getAbsolutePath() : null;
     }
 
     private static long handleFromFamily(FontFamily family, int style) {
@@ -76,6 +92,16 @@ public class Typeface {
         if (first != null && first.getResourceId() != 0) {
             long h = VmHostFonts.createFromResource(first.getResourceId(), style);
             if (h != 0) return h;
+        }
+        if (first != null) {
+            File file = first.getFile();
+            if (file != null) {
+                String path = file.getAbsolutePath();
+                if (!path.isEmpty()) {
+                    long h = VmHostFonts.createFromFile(path, style);
+                    if (h != 0) return h;
+                }
+            }
         }
         return VmHostFonts.createFromFamily(null, style);
     }
@@ -118,7 +144,7 @@ public class Typeface {
         if (family.mStyle == s && family.mNativeHandle == h) {
             result = family;
         } else {
-            result = new Typeface(s, h, family.mFontFile);
+            result = new Typeface(s, h, family.mFontFile, family.mFamilyName);
         }
         cache[s] = result;
         return result;
@@ -138,7 +164,7 @@ public class Typeface {
         }
         long h = VmHostFonts.available()
                 ? VmHostFonts.createFromFamily(familyName, s) : 0L;
-        Typeface tf = new Typeface(s, h);
+        Typeface tf = new Typeface(s, h, null, familyName == null ? "sans-serif" : familyName);
         synchronized (sNamedCache) {
             Typeface prev = sNamedCache.get(key);
             if (prev != null) return prev;
@@ -188,6 +214,26 @@ public class Typeface {
 
     public int getStyle() {
         return this.mStyle;
+    }
+
+    public int getWeight() {
+        return (this.mStyle & BOLD) != 0 ? FontStyle.FONT_WEIGHT_BOLD
+                : FontStyle.FONT_WEIGHT_NORMAL;
+    }
+
+    public final String getSystemFontFamilyName() {
+        return null;
+    }
+
+    /** AOSP hidden test seam：切换默认/回退字族并返回旧值。 */
+    public static Pair<java.util.List<FontFamily>, java.util.List<FontFamily>>
+            changeDefaultFontForTest(java.util.List<FontFamily> defaultFontFamilies,
+                                     java.util.List<FontFamily> fallbackFontFamilies) {
+        java.util.List<FontFamily> oldDefault = sDefaultFontFamilies;
+        java.util.List<FontFamily> oldFallback = sFallbackFontFamilies;
+        sDefaultFontFamilies = defaultFontFamilies;
+        sFallbackFontFamilies = fallbackFontFamilies;
+        return new Pair<>(oldDefault, oldFallback);
     }
 
     public boolean isBold() {

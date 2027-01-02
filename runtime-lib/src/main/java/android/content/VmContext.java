@@ -97,6 +97,16 @@ public final class VmContext {
     /** 主题属性解析成 ARGB；失败返回 0。 */
     public static native int themeColorAttribute(Context context, int attr);
 
+    /** 主题 defStyleAttr 样式链中 textAppearance 的 bool 属性（如 textAllCaps）。 */
+    public static native boolean themeStyleBoolAttribute(
+            Context context, int defStyleAttr, int textAppearanceAttr,
+            int boolAttr, boolean fallback);
+
+    /** 主题 defStyleAttr 样式链中 textAppearance 的颜色属性（如 textColor）。 */
+    public static native int themeStyleColorAttribute(
+            Context context, int defStyleAttr, int textAppearanceAttr,
+            int colorAttr, int fallback);
+
     /** Opens a compiled resource XML file for guest framework loaders. */
     public static native XmlResourceParser openXml(Resources resources, int resId);
 

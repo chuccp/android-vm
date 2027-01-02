@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <new>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -29,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -109,6 +111,7 @@ using namespace object_access;
 // 链上首用：sun.security.provider.SeedGenerator 读 /dev/urandom（SHA1PRNG 熵源）。
 namespace {
 int CooperativePoll(int fd, short events, long long deadline_ms);
+void UntrackLocalSocketFd(int fd);
 
 std::string GuestPackageName() {
   VObject* info = GetContextApplicationInfo();
@@ -565,6 +568,7 @@ Value FDClose0(VMState& state, VObject* self, const Value* args, size_t n, bool*
   if (self != nullptr) {
     int32_t hostfd = FDHostFd(self);
     if (hostfd >= 0) {
+      UntrackLocalSocketFd(hostfd);
       ::close(hostfd);
       FDSetHostFd(self, -1);
     }
@@ -898,6 +902,7 @@ Value PFDCloseFd(VMState& state, VObject* self, const Value* args, size_t n, boo
   (void)self;
   int hostfd = n > 0 ? args[0].i : -1;
   if (hostfd < 0) return Value{};
+  UntrackLocalSocketFd(hostfd);
   if (::close(hostfd) != 0) {
     state.ThrowNew("Ljava/io/IOException;", std::strerror(errno));
     *ok = false;
@@ -3224,4 +3229,614 @@ Value NetDatagramDataAvailable(VMState& state, VObject* self, const Value* args,
 }
 
 // java.lang.StringUTF16.isBigEndian（lib native 面：byte[] UTF16 打包字节序探测；
+}  // namespace nestvm::runtime
+
+namespace nestvm::runtime {
+
+// ---- android.net.LocalSocket / LocalServerSocket AF_UNIX 原生桥 ----
+// AOSP LocalSocket 以 AF_UNIX 承载 abstract / reserved / filesystem 命名空间；
+// 宿主机核与 guest app 同进程命名空间，桥直接操作宿主 fd 即可被系统侧或其他
+// app 进程连接。阻塞原语沿用 CooperativePoll 切片等待，避免卡住宿主线程。
+namespace {
+std::mutex g_local_socket_fd_mu;
+std::unordered_map<int, VMState*> g_local_socket_fd_owners;
+
+void TrackLocalSocketFd(VMState& state, int fd) {
+  if (fd < 0) return;
+  std::lock_guard<std::mutex> lock(g_local_socket_fd_mu);
+  g_local_socket_fd_owners[fd] = &state;
+}
+
+void UntrackLocalSocketFd(int fd) {
+  if (fd < 0) return;
+  std::lock_guard<std::mutex> lock(g_local_socket_fd_mu);
+  g_local_socket_fd_owners.erase(fd);
+}
+
+void ThrowLocalSocketError(VMState& state, const char* what, int err, bool* ok) {
+  state.ThrowNew("Ljava/io/IOException;",
+                 std::string(what ? what : "local socket") + ": " + std::strerror(err));
+  *ok = false;
+}
+
+bool BuildUnixSocketAddress(const std::string& name, int namespace_kind,
+                            sockaddr_un* addr, socklen_t* addr_len,
+                            std::string* error) {
+  std::memset(addr, 0, sizeof(*addr));
+  addr->sun_family = AF_UNIX;
+  std::string path;
+  if (namespace_kind == 0) {  // ABSTRACT
+    path.reserve(name.size() + 1);
+    path.push_back('\0');
+    path.append(name);
+  } else if (namespace_kind == 1) {  // RESERVED
+    static const char kReservedPrefix[] = "android:";
+    path.reserve(sizeof(kReservedPrefix) - 1 + name.size() + 1);
+    path.push_back('\0');
+    path.append(kReservedPrefix, sizeof(kReservedPrefix) - 1);
+    path.append(name);
+  } else {  // FILESYSTEM
+    if (name.empty() || name[0] != '/') {
+      if (error != nullptr) *error = "filesystem socket name must be absolute";
+      return false;
+    }
+    path = name;
+  }
+  if (path.size() >= sizeof(addr->sun_path)) {
+    if (error != nullptr) *error = "socket path too long";
+    return false;
+  }
+  std::memcpy(addr->sun_path, path.data(), path.size());
+  if (namespace_kind == 2) {
+    *addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+  } else {
+    *addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size());
+  }
+  return true;
+}
+
+int CreateUnixSocketFd(int sock_type) {
+  int linux_type = -1;
+  switch (sock_type) {
+    case 1:  // LocalSocket.SOCKET_DGRAM
+      linux_type = SOCK_DGRAM;
+      break;
+    case 2:  // LocalSocket.SOCKET_STREAM
+      linux_type = SOCK_STREAM;
+      break;
+    case 3:  // LocalSocket.SOCKET_SEQPACKET
+      linux_type = SOCK_SEQPACKET;
+      break;
+    default:
+      errno = EINVAL;
+      return -1;
+  }
+  int fd;
+  do {
+    fd = ::socket(AF_UNIX, linux_type | SOCK_CLOEXEC, 0);
+  } while (fd < 0 && errno == EINTR);
+  if (fd >= 0) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  }
+  return fd;
+}
+
+std::string LocalSocketAddressName(const sockaddr_un& addr, socklen_t len) {
+  if (len <= offsetof(sockaddr_un, sun_path)) return std::string();
+  const size_t max_len = sizeof(addr.sun_path);
+  size_t path_len = std::min<size_t>(len - offsetof(sockaddr_un, sun_path), max_len);
+  const char* raw = addr.sun_path;
+  if (path_len > 0 && raw[0] == '\0') {
+    std::string s(raw + 1, path_len > 1 ? path_len - 1 : 0);
+    return s;
+  }
+  size_t n = 0;
+  while (n < path_len && raw[n] != '\0') ++n;
+  return std::string(raw, n);
+}
+
+bool QueryUnixSocketName(int fd, bool peer, std::string* name) {
+  sockaddr_un addr{};
+  socklen_t len = sizeof(addr);
+  int rc = peer ? ::getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &len)
+                : ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+  if (rc != 0) return false;
+  *name = LocalSocketAddressName(addr, len);
+  return true;
+}
+}  // namespace
+
+Value VmLocalSocketCreate(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)self;
+  *ok = true;
+  int sock_type = n >= 1 ? args[0].i : 2;
+  int fd = CreateUnixSocketFd(sock_type);
+  if (fd < 0) {
+    ThrowLocalSocketError(state, "socket", errno, ok);
+    return Value{};
+  }
+  TrackLocalSocketFd(state, fd);
+  Value r{};
+  r.i = fd;
+  return r;
+}
+
+Value VmLocalSocketBind(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 3 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "local socket name");
+    *ok = false;
+    return Value{};
+  }
+  int fd = args[0].i;
+  std::string name = Mutf8Arg(args[1]);
+  sockaddr_un addr{};
+  socklen_t addr_len = 0;
+  std::string err;
+  if (!BuildUnixSocketAddress(name, args[2].i, &addr, &addr_len, &err)) {
+    state.ThrowNew("Ljava/io/IOException;", err);
+    *ok = false;
+    return Value{};
+  }
+  int rc;
+  do {
+    rc = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), addr_len);
+  } while (rc < 0 && errno == EINTR);
+  if (rc != 0) ThrowLocalSocketError(state, "bind", errno, ok);
+  return Value{};
+}
+
+Value VmLocalSocketListen(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  int backlog = n >= 2 ? args[1].i : 50;
+  int rc;
+  do {
+    rc = ::listen(fd, backlog);
+  } while (rc < 0 && errno == EINTR);
+  if (rc != 0) ThrowLocalSocketError(state, "listen", errno, ok);
+  return Value{};
+}
+
+Value VmLocalSocketAccept(VMState& state, VObject* self, const Value* args, size_t n,
+                          bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  if (fd < 0) {
+    state.ThrowNew("Ljava/io/IOException;", "Socket closed");
+    *ok = false;
+    return Value{};
+  }
+  for (;;) {
+    int pr = CooperativePoll(fd, POLLIN, -1);
+    if (pr == 0) continue;
+    if (pr < 0) {
+      ThrowLocalSocketError(state, "accept poll", errno, ok);
+      return Value{};
+    }
+    int client_fd;
+    do {
+      client_fd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+    } while (client_fd < 0 && errno == EINTR);
+    if (client_fd >= 0) {
+      int flags = ::fcntl(client_fd, F_GETFL, 0);
+      if (flags >= 0) ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+      TrackLocalSocketFd(state, client_fd);
+      Value r{};
+      r.i = client_fd;
+      return r;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+    ThrowLocalSocketError(state, "accept", errno, ok);
+    return Value{};
+  }
+}
+
+Value VmLocalSocketConnect(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 4 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "local socket name");
+    *ok = false;
+    return Value{};
+  }
+  int fd = args[0].i;
+  std::string name = Mutf8Arg(args[1]);
+  int timeout_ms = args[3].i;
+  sockaddr_un addr{};
+  socklen_t addr_len = 0;
+  std::string err;
+  if (!BuildUnixSocketAddress(name, args[2].i, &addr, &addr_len, &err)) {
+    state.ThrowNew("Ljava/io/IOException;", err);
+    *ok = false;
+    return Value{};
+  }
+  int rc;
+  do {
+    rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), addr_len);
+  } while (rc < 0 && errno == EINTR);
+  if (rc == 0) return Value{};
+  if (errno != EINPROGRESS && errno != EWOULDBLOCK && errno != EAGAIN) {
+    ThrowLocalSocketError(state, "connect", errno, ok);
+    return Value{};
+  }
+  long long deadline = timeout_ms > 0 ? MonotonicNowMs() + timeout_ms : -1;
+  int pr = CooperativePoll(fd, POLLOUT, deadline);
+  if (pr == 0) {
+    state.ThrowNew("Ljava/net/SocketTimeoutException;", "connect timed out");
+    *ok = false;
+    return Value{};
+  }
+  if (pr < 0) {
+    ThrowLocalSocketError(state, "connect poll", errno, ok);
+    return Value{};
+  }
+  int soerr = 0;
+  socklen_t soerr_len = sizeof(soerr);
+  if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &soerr_len) != 0) soerr = errno;
+  if (soerr != 0) {
+    ThrowLocalSocketError(state, "connect", soerr, ok);
+  }
+  return Value{};
+}
+
+Value VmLocalSocketReadWithFds(VMState& state, VObject* self, const Value* args,
+                               size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 5 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "local socket read buffer");
+    *ok = false;
+    return Value{};
+  }
+  int fd = args[0].i;
+  int32_t off = args[2].i;
+  int32_t len = args[3].i;
+  int32_t timeout_ms = args[4].i;
+  VArray* anc_out =
+      (n >= 6 && args[5].ref != nullptr) ? static_cast<VArray*>(args[5].ref) : nullptr;
+  if (anc_out != nullptr && anc_out->length > 0) anc_out->store_raw(0, 0);
+  VArray* buf = ArgByteArray(state, args[1], off, len, ok);
+  if (!*ok) return Value{};
+  if (len == 0) {
+    Value r{};
+    r.i = 0;
+    return r;
+  }
+  long long deadline = timeout_ms > 0 ? MonotonicNowMs() + timeout_ms : -1;
+  for (;;) {
+    int pr = CooperativePoll(fd, POLLIN, deadline);
+    if (pr == 0) {
+      state.ThrowNew("Ljava/net/SocketTimeoutException;", "Read timed out");
+      *ok = false;
+      return Value{};
+    }
+    if (pr < 0) {
+      ThrowLocalSocketError(state, "read poll", errno, ok);
+      return Value{};
+    }
+    std::vector<unsigned char> tmp(static_cast<size_t>(len));
+    struct iovec iov {};
+    iov.iov_base = tmp.data();
+    iov.iov_len = tmp.size();
+    char cbuf[CMSG_SPACE(sizeof(int) * 16)] = {};
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    ssize_t r;
+    do {
+      r = ::recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    } while (r < 0 && errno == EINTR);
+    if (r >= 0) {
+      if (r > 0) ArrSetBytes(buf, off, static_cast<int32_t>(r), tmp.data());
+      std::vector<int> received_fds;
+      for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr;
+           cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+        if (cm->cmsg_len < CMSG_LEN(0)) continue;
+        size_t payload = cm->cmsg_len - CMSG_LEN(0);
+        size_t count = payload / sizeof(int);
+        const int* data = reinterpret_cast<const int*>(CMSG_DATA(cm));
+        for (size_t i = 0; i < count; ++i) {
+          if (data[i] >= 0) received_fds.push_back(data[i]);
+        }
+      }
+      int capacity = 0;
+      if (anc_out != nullptr && anc_out->length > 0) {
+        capacity = anc_out->length - 1;
+      }
+      int stored = 0;
+      for (int newfd : received_fds) {
+        if (stored < capacity) {
+          TrackLocalSocketFd(state, newfd);
+          anc_out->store_raw(static_cast<uint32_t>(stored + 1),
+                             static_cast<uint32_t>(newfd));
+          ++stored;
+        } else {
+          ::close(newfd);
+        }
+      }
+      if (anc_out != nullptr && anc_out->length > 0) {
+        anc_out->store_raw(0, static_cast<uint32_t>(stored));
+      }
+      Value out{};
+      out.i = static_cast<int32_t>(r);
+      return out;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+    ThrowLocalSocketError(state, "read", errno, ok);
+    return Value{};
+  }
+}
+
+Value VmLocalSocketRead(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  return VmLocalSocketReadWithFds(state, self, args, std::min<size_t>(n, 5), ok);
+}
+
+Value VmLocalSocketWriteWithFds(VMState& state, VObject* self, const Value* args,
+                                size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 4 || args[1].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "local socket write buffer");
+    *ok = false;
+    return Value{};
+  }
+  int fd = args[0].i;
+  int32_t off = args[2].i;
+  int32_t len = args[3].i;
+  std::vector<int> send_fds;
+  if (n >= 5 && args[4].ref != nullptr) {
+    VArray* fd_array = static_cast<VArray*>(args[4].ref);
+    for (int32_t i = 0; i < fd_array->length; ++i) {
+      int hostfd = static_cast<int32_t>(fd_array->load_raw(i));
+      if (hostfd < 0) {
+        ThrowLocalSocketError(state, "write", EBADF, ok);
+        return Value{};
+      }
+      send_fds.push_back(hostfd);
+    }
+  }
+  VArray* buf = ArgByteArray(state, args[1], off, len, ok);
+  if (!*ok) return Value{};
+  if (len == 0) return Value{};
+  std::vector<unsigned char> tmp(static_cast<size_t>(len));
+  ArrGetBytes(buf, off, len, tmp.data());
+  size_t sent = 0;
+  bool control_sent = send_fds.empty();
+  while (sent < tmp.size()) {
+    if (!control_sent) {
+      struct iovec iov {};
+      iov.iov_base = tmp.data();
+      iov.iov_len = tmp.size();
+      std::vector<char> control(CMSG_SPACE(sizeof(int) * send_fds.size()));
+      struct msghdr msg {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = control.data();
+      msg.msg_controllen = control.size();
+      struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+      cm->cmsg_level = SOL_SOCKET;
+      cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int) * send_fds.size());
+      std::memcpy(CMSG_DATA(cm), send_fds.data(), sizeof(int) * send_fds.size());
+      ssize_t r = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+      if (r > 0) {
+        sent += static_cast<size_t>(r);
+        control_sent = true;
+        continue;
+      }
+      if (r < 0 && errno == EINTR) continue;
+      if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        int pr = CooperativePoll(fd, POLLOUT, -1);
+        if (pr > 0) continue;
+        ThrowLocalSocketError(state, "write poll", errno, ok);
+        return Value{};
+      }
+      ThrowLocalSocketError(state, "write", r < 0 ? errno : EPIPE, ok);
+      return Value{};
+    }
+    ssize_t r = ::send(fd, tmp.data() + sent, tmp.size() - sent, MSG_NOSIGNAL);
+    if (r > 0) {
+      sent += static_cast<size_t>(r);
+      continue;
+    }
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int pr = CooperativePoll(fd, POLLOUT, -1);
+      if (pr > 0) continue;
+      ThrowLocalSocketError(state, "write poll", errno, ok);
+      return Value{};
+    }
+    ThrowLocalSocketError(state, "write", r < 0 ? errno : EPIPE, ok);
+    return Value{};
+  }
+  return Value{};
+}
+
+Value VmLocalSocketWrite(VMState& state, VObject* self, const Value* args, size_t n,
+                         bool* ok) {
+  return VmLocalSocketWriteWithFds(state, self, args, std::min<size_t>(n, 4), ok);
+}
+
+Value VmLocalSocketAvailable(VMState& state, VObject* self, const Value* args, size_t n,
+                             bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  int avail = 0;
+  if (fd >= 0 && ::ioctl(fd, FIONREAD, &avail) != 0) {
+    ThrowLocalSocketError(state, "available", errno, ok);
+    return Value{};
+  }
+  Value r{};
+  r.i = avail;
+  return r;
+}
+
+Value VmLocalSocketClose(VMState& state, VObject* self, const Value* args, size_t n,
+                         bool* ok) {
+  (void)self;
+  (void)state;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  if (fd >= 0) {
+    UntrackLocalSocketFd(fd);
+    ::close(fd);
+  }
+  return Value{};
+}
+
+Value VmLocalSocketShutdown(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  int how = n >= 2 ? args[1].i : 2;
+  int linux_how = how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR;
+  if (fd < 0 || ::shutdown(fd, linux_how) != 0) {
+    ThrowLocalSocketError(state, "shutdown", fd < 0 ? EBADF : errno, ok);
+  }
+  return Value{};
+}
+
+Value VmLocalSocketSetBufferSize(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  if (n < 3) {
+    state.ThrowNew("Ljava/lang/IllegalArgumentException;", "buffer size");
+    *ok = false;
+    return Value{};
+  }
+  int fd = args[0].i;
+  int opt = args[1].i == 0 ? SO_RCVBUF : SO_SNDBUF;
+  int size = args[2].i;
+  if (::setsockopt(fd, SOL_SOCKET, opt, &size, sizeof(size)) != 0) {
+    ThrowLocalSocketError(state, "setsockopt", errno, ok);
+  }
+  return Value{};
+}
+
+Value VmLocalSocketGetBufferSize(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  int opt = (n >= 2 && args[1].i == 0) ? SO_RCVBUF : SO_SNDBUF;
+  int size = 0;
+  socklen_t len = sizeof(size);
+  if (::getsockopt(fd, SOL_SOCKET, opt, &size, &len) != 0) {
+    ThrowLocalSocketError(state, "getsockopt", errno, ok);
+    return Value{};
+  }
+  Value r{};
+  r.i = size;
+  return r;
+}
+
+Value VmLocalSocketPeerCredentials(VMState& state, VObject* self, const Value* args,
+                                   size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  struct ucred cred{};
+  socklen_t len = sizeof(cred);
+  if (fd < 0 || ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+    ThrowLocalSocketError(state, "peer credentials", fd < 0 ? EBADF : errno, ok);
+    return Value{};
+  }
+  VClass* array_class = state.linker->FindClass("[I");
+  VArray* arr =
+      array_class != nullptr ? state.linker->AllocArray(array_class, 3) : nullptr;
+  if (arr == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "peer credentials array");
+    *ok = false;
+    return Value{};
+  }
+  arr->store_raw(0, static_cast<uint32_t>(cred.pid));
+  arr->store_raw(1, static_cast<uint32_t>(cred.uid));
+  arr->store_raw(2, static_cast<uint32_t>(cred.gid));
+  Value r{};
+  r.ref = arr;
+  return r;
+}
+
+Value VmLocalSocketSocketName(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  bool peer = n >= 2 && args[1].i != 0;
+  std::string name;
+  if (fd < 0 || !QueryUnixSocketName(fd, peer, &name)) {
+    Value r{};
+    return r;
+  }
+  Value r{};
+  r.ref = state.linker->AllocString(std::u16string(name.begin(), name.end()));
+  return r;
+}
+
+Value VmLocalSocketWrapFileDescriptor(VMState& state, VObject* self, const Value* args,
+                                      size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  int fd = n >= 1 ? args[0].i : -1;
+  VClass* fd_class = state.linker->FindClass("Ljava/io/FileDescriptor;");
+  VObject* descriptor = fd_class != nullptr ? state.linker->AllocObject(fd_class) : nullptr;
+  if (descriptor == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "FileDescriptor allocation failed");
+    *ok = false;
+    return Value{};
+  }
+  FDSetHostFd(descriptor, fd);
+  Value r{};
+  r.ref = descriptor;
+  return r;
+}
+
+Value VmLocalSocketFdFromFileDescriptor(VMState& state, VObject* self, const Value* args,
+                                        size_t n, bool* ok) {
+  (void)self;
+  (void)state;
+  *ok = true;
+  Value r{};
+  r.i = (n >= 1 && args[0].ref != nullptr)
+            ? FDHostFd(static_cast<VObject*>(args[0].ref))
+            : -1;
+  return r;
+}
+
+void CloseLocalSocketFdsForState(VMState* state) {
+  if (state == nullptr) return;
+  std::vector<int> fds;
+  {
+    std::lock_guard<std::mutex> lock(g_local_socket_fd_mu);
+    for (auto it = g_local_socket_fd_owners.begin();
+         it != g_local_socket_fd_owners.end();) {
+      if (it->second == state) {
+        fds.push_back(it->first);
+        it = g_local_socket_fd_owners.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (int fd : fds) {
+    ::close(fd);
+  }
+}
+
 }  // namespace nestvm::runtime

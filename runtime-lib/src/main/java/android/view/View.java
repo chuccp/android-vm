@@ -179,6 +179,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public static final int FOCUSABLE_AUTO = 0x10;
     public static final int FOCUSABLES_ALL = 0;
     public static final int FOCUSABLES_TOUCH_MODE = 1;
+    public static final int FOCUS_BEFORE_DESCENDANTS = 0x00020000;
+    public static final int FOCUS_AFTER_DESCENDANTS = 0x00040000;
+    public static final int FOCUS_BLOCK_DESCENDANTS = 0x00060000;
     public static final int MEASURED_SIZE_MASK = 0x00ffffff;
     public static final int MEASURED_STATE_MASK = 0xff000000;
     public static final int MEASURED_HEIGHT_STATE_SHIFT = 16;
@@ -243,6 +246,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected int mMeasuredHeight;
     protected int mMeasuredState;
     protected int mBackgroundColor;
+    /** 由平台控件构造器补建、而非应用显式设置的默认背景（宿主可还原默认外观）。 */
+    public boolean mPlatformDefaultBackground;
     protected int mVisibility = VISIBLE;
     private int mDrawDepth = 0;
     protected ViewGroup.LayoutParams mLayoutParams;
@@ -252,6 +257,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected float mTranslationX;
     protected float mTranslationY;
     protected float mTranslationZ;
+    protected float mElevation;
     protected float mScaleX = 1.0f;
     protected float mScaleY = 1.0f;
     protected float mRotationX;
@@ -360,6 +366,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     protected int mHandwritingDelegateFlags;
 
     private Drawable mBackground;
+    private boolean mPaddingExplicit;
+    private int mBackgroundPaddingLeft;
+    private int mBackgroundPaddingTop;
+    private int mBackgroundPaddingRight;
+    private int mBackgroundPaddingBottom;
     private Object mAnimation;
     private ViewOverlay mOverlay;
     private ViewTreeObserver mViewTreeObserver;
@@ -595,7 +606,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         }
         mOldWidthMeasureSpec = widthMeasureSpec;
         mOldHeightMeasureSpec = heightMeasureSpec;
-        mLayoutRequested = false;
     }
 
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
@@ -669,9 +679,64 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             }
             if (mBackground != null) mBackground.setBounds(0, 0, r - l, b - t);
             onLayout(changed, l, t, r, b);
+            {
+                String cn = getClass().getName();
+                if (cn.contains("ViewPager2$k") || cn.contains("ExpandSeekBarDragFrameLayout") || cn.contains("RoundFrameLayout") || cn.contains("CustomScrollViewPager") || cn.contains("NovelViewPager")) {
+                    int cc = (this instanceof ViewGroup) ? ((ViewGroup) this).getChildCount() : -1;
+                    String extra = "";
+                    if (this instanceof ViewGroup) {
+                        StringBuilder sb = new StringBuilder();
+                        ViewGroup vg = (ViewGroup) this;
+                        for (int ci = 0; ci < Math.min(cc, 12); ci++) {
+                            View cv = vg.getChildAt(ci);
+                            if (cv == null) continue;
+                            sb.append(" ch").append(ci).append("=").append(cv.getClass().getName())
+                              .append("[").append(cv.getLeft()).append(",").append(cv.getTop()).append(",")
+                              .append(cv.getWidth()).append("x").append(cv.getHeight())
+                              .append(" vis=").append(cv.getVisibility())
+                              .append(" a=").append(cv.getAlpha()).append("]");
+                        }
+                        extra += sb.toString();
+                    }
+                    try {
+                        Class<?> c = getClass();
+                        while (c != null) {
+                            try {
+                                java.lang.reflect.Field f = c.getDeclaredField("mAdapter");
+                                f.setAccessible(true);
+                                Object ad = f.get(this);
+                                extra = " adapter=" + (ad == null ? "null" : ad.getClass().getName());
+                                if (ad != null) {
+                                    try {
+                                        java.lang.reflect.Method gm = ad.getClass().getMethod("getItemCount");
+                                        extra += " count=" + gm.invoke(ad);
+                                    } catch (Throwable gme) {
+                                        extra += " gmErr=" + gme;
+                                    }
+                                }
+                                break;
+                            } catch (NoSuchFieldException nsf) {
+                                c = c.getSuperclass();
+                            }
+                        }
+                    } catch (Throwable reflE) {
+                        extra = " reflErr=" + reflE;
+                    }
+                    android.util.Log.i("NestVmRV", "layout " + cn + "@"
+                            + System.identityHashCode(this) + " " + l + "," + t + "," + r + "," + b
+                            + " vis=" + getVisibility() + " a=" + getAlpha()
+                            + " sx=" + getScrollX() + " sy=" + getScrollY()
+                            + " tx=" + getTranslationX() + " ty=" + getTranslationY()
+                            + " child=" + cc + extra);
+                }
+            }
             mLaidOut = true;
             if (changed) dispatchOnLayoutChange();
         }
+        // AOSP View.layout 尾部才清除 PFLAG_FORCE_LAYOUT（mLayoutRequested）。
+        // measure 阶段不清理：自定义容器在父布局回调里用 isLayoutRequested()
+        // 判断子项是否携待布局请求（如子项 height 变化后需要重排子树）。
+        mLayoutRequested = false;
     }
 
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
@@ -1125,8 +1190,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public float getRotationY() { return mRotationY; }
     public void setPivotX(float value) { mPivotX = value; mPivotExplicitX = true; invalidate(); }
     public void setPivotY(float value) { mPivotY = value; mPivotExplicitY = true; invalidate(); }
-    public float getPivotX() { return mPivotExplicitX ? mPivotX : getWidth() / 2f; }
-    public float getPivotY() { return mPivotExplicitY ? mPivotY : getHeight() / 2f; }
+    public float getPivotX() { return mPivotX; }
+    public float getPivotY() { return mPivotY; }
     public boolean isPivotSet() { return mPivotExplicitX || mPivotExplicitY; }
     public void resetPivot() {
         mPivotExplicitX = false;
@@ -1135,10 +1200,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
     public void setCameraDistance(float distance) { mCameraDistance = distance; invalidate(); }
     public float getCameraDistance() { return mCameraDistance; }
-    public void setElevation(float elevation) { setTranslationZ(elevation); }
-    public float getElevation() { return mTranslationZ; }
-    public float getZ() { return getTranslationZ(); }
-    public void setZ(float z) { setTranslationZ(z); }
+    public void setElevation(float elevation) { if (mElevation != elevation) { mElevation = elevation; invalidate(); } }
+    public float getElevation() { return mElevation; }
+    public float getZ() { return mElevation + mTranslationZ; }
+    public void setZ(float z) { setTranslationZ(z - mElevation); }
 
     public void getMatrix(Matrix matrix) {
         if (matrix == null) return;
@@ -1192,6 +1257,37 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void scrollTo(int x, int y) {
+        if (x < 0 && getClass().getName().contains("ViewPager")) {
+            String vpInfo = "";
+            try {
+                Object ci = getClass().getMethod("getCurrentItem").invoke(this);
+                Object ad = getClass().getMethod("getAdapter").invoke(this);
+                int cnt = -1;
+                if (ad != null) {
+                    try { cnt = (Integer) ad.getClass().getMethod("getCount").invoke(ad); }
+                    catch (Throwable t) { cnt = -2; }
+                }
+                Class<?> k = getClass();
+                String fields = "";
+                while (k != null) {
+                    try {
+                        java.lang.reflect.Field f1 = k.getDeclaredField("mFirstOffset");
+                        java.lang.reflect.Field f2 = k.getDeclaredField("mLastOffset");
+                        java.lang.reflect.Field f3 = k.getDeclaredField("mCurItem");
+                        f1.setAccessible(true); f2.setAccessible(true); f3.setAccessible(true);
+                        fields = " first=" + f1.get(this) + " last=" + f2.get(this)
+                                + " mCurItem=" + f3.get(this);
+                        break;
+                    } catch (NoSuchFieldException e) { k = k.getSuperclass(); }
+                }
+                vpInfo = " ci=" + ci + " cnt=" + cnt + " w=" + getWidth() + fields;
+            } catch (Throwable t) {
+                vpInfo = " vpErr=" + t;
+            }
+            android.util.Log.i("NestVmRV", "neg scrollTo " + getClass().getName()
+                    + " x=" + x + " y=" + y + " cur=" + mScrollX + ","
+                    + mScrollY + vpInfo + "\n" + android.util.Log.getStackTraceString(new Throwable()));
+        }
         int oldX = mScrollX;
         int oldY = mScrollY;
         if (oldX != x || oldY != y) {
@@ -1942,6 +2038,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isDuplicateParentStateEnabled() { return false; }
 
     public void setPadding(int left, int top, int right, int bottom) {
+        mPaddingExplicit = true;
         if (mPaddingLeft == left && mPaddingTop == top
                 && mPaddingRight == right && mPaddingBottom == bottom) {
             return;
@@ -1973,6 +2070,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     public void setBackgroundDrawable(Drawable background) {
+        mPlatformDefaultBackground = false;
         nativeSetBackgroundResource(0);
         if (mBackground == background) return;
         if (mBackground != null) {
@@ -1985,11 +2083,43 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             background.setBounds(0, 0, getWidth(), getHeight());
             if (background.isStateful()) background.setState(getDrawableState());
         }
+        applyBackgroundPadding(background);
         syncBackgroundColorFromDrawable();
         // 背景只作为 VM 状态导出（kPropBackgroundColor/Drawable），
         // 不再把 drawable 绑到宿主控件上。
         requestLayout();
         invalidate();
+    }
+
+    private void applyBackgroundPadding(Drawable background) {
+        if (mPaddingExplicit) return;
+        int l = 0, t = 0, r = 0, b = 0;
+        if (background != null) {
+            android.graphics.Rect padding = new android.graphics.Rect();
+            if (background.getPadding(padding)) {
+                l = Math.max(0, padding.left);
+                t = Math.max(0, padding.top);
+                r = Math.max(0, padding.right);
+                b = Math.max(0, padding.bottom);
+            }
+        }
+        if (l == mBackgroundPaddingLeft && t == mBackgroundPaddingTop
+                && r == mBackgroundPaddingRight && b == mBackgroundPaddingBottom) {
+            return;
+        }
+        mBackgroundPaddingLeft = l;
+        mBackgroundPaddingTop = t;
+        mBackgroundPaddingRight = r;
+        mBackgroundPaddingBottom = b;
+        if (mPaddingLeft != l || mPaddingTop != t
+                || mPaddingRight != r || mPaddingBottom != b) {
+            mPaddingLeft = l;
+            mPaddingTop = t;
+            mPaddingRight = r;
+            mPaddingBottom = b;
+            requestLayout();
+            invalidate();
+        }
     }
 
     public Drawable getBackground() {
@@ -2023,7 +2153,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setBackgroundTintList(ColorStateList tint) {
         mBackgroundTintList = tint;
         if (mBackground != null) mBackground.setTintList(tint);
+        nativeSetBackgroundTint(tint != null ? tint.getDefaultColor() : 0);
     }
+
+    private native void nativeSetBackgroundTint(int color);
 
     public ColorStateList getBackgroundTintList() { return mBackgroundTintList; }
     public void setBackgroundTintMode(android.graphics.PorterDuff.Mode tintMode) {
@@ -2097,6 +2230,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             mBackgroundColor =
                     ((android.graphics.drawable.GradientDrawable) background)
                             .getColor().getDefaultColor();
+        } else {
+            // 自定义 Drawable/BitmapDrawable 等没有单一实心色，AOSP
+            // getSolidColor() 返回 0；不能保留上一次背景颜色。
+            mBackgroundColor = 0;
         }
     }
 
@@ -2685,9 +2822,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         WindowInsets result = mApplyWindowInsetsListener == null
                 ? onApplyWindowInsets(insets)
                 : mApplyWindowInsetsListener.onApplyWindowInsets(this, insets);
-        if (result == null) result = insets;
-        if (!result.isConsumed()) result = result.consumeSystemWindowInsets();
-        return result;
+        return result == null ? insets : result;
     }
 
     public WindowInsets computeSystemWindowInsets(WindowInsets in, Rect outLocalInsets) {
@@ -3030,8 +3165,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isHorizontalScrollBarEnabled() { return false; }
     public void setScrollbarFadingEnabled(boolean fadeScrollbars) { }
     public boolean isScrollbarFadingEnabled() { return true; }
-    public void setDescendantFocusability(int focusability) { }
-    public int getDescendantFocusability() { return 0x00060000; }
+    private int mDescendantFocusability = FOCUS_BEFORE_DESCENDANTS;
+
+    public void setDescendantFocusability(int focusability) {
+        mDescendantFocusability = focusability;
+    }
+
+    public int getDescendantFocusability() { return mDescendantFocusability; }
     public void setWillNotDraw(boolean willNotDraw) { mWillNotDraw = willNotDraw; }
     public boolean willNotDraw() { return mWillNotDraw; }
     public void setWillNotCacheDrawing(boolean willNotCacheDrawing) { }

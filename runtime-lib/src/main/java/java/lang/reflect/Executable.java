@@ -15,6 +15,10 @@ import sun.reflect.generics.repository.ConstructorRepository;
 public abstract class Executable extends AccessibleObject
     implements Member, GenericDeclaration {
 
+    // AOSP 反射镜像布局：Executable 携带 artMethod（ART 隐藏字段），
+    // native 库通过 GetFieldID(Executable, "artMethod", "J") 读取。
+    long artMethod;
+
     Executable() {}
 
     abstract byte[] getAnnotationBytes();

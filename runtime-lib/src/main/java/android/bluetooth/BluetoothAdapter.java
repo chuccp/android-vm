@@ -42,6 +42,16 @@ public class BluetoothAdapter {
         return new BluetoothAdapter();
     }
 
+    public BluetoothDevice getRemoteDevice(String address) {
+        if (address == null) {
+            throw new IllegalArgumentException("address is null");
+        }
+        if (!address.matches("(?i)^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")) {
+            throw new IllegalArgumentException("address " + address + " is not a valid Bluetooth address");
+        }
+        return new BluetoothDevice(address.toUpperCase(java.util.Locale.US));
+    }
+
     public boolean isEnabled() {
         return snapshotInt("bluetooth.enabled", 0) != 0;
     }

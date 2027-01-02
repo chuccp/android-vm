@@ -38,6 +38,7 @@ public class ApplicationInfo implements Parcelable {
     public Bundle metaData;
 
     public int uid;
+    public int labelRes;
     public int targetSdkVersion;
     public int minSdkVersion;
     public int flags;
@@ -77,6 +78,15 @@ public class ApplicationInfo implements Parcelable {
     public static final int FLAG_NOT_INSTALLED = 0;
 
     public ApplicationInfo() {
+    }
+
+    public CharSequence loadLabel(PackageManager pm) {
+        if (nonLocalizedLabel != null) return nonLocalizedLabel;
+        if (labelRes != 0 && pm != null) {
+            CharSequence label = pm.getText(packageName, labelRes, this);
+            if (label != null) return label;
+        }
+        return packageName;
     }
 
     @Override

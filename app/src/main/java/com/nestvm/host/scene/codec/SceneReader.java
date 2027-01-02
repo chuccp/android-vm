@@ -70,7 +70,7 @@ final class SceneReader {
             }
         }
         for (int id : pendingResourceRefs) {
-            if (!resources.containsKey(id)) {
+            if (id != 0 && !resources.containsKey(id)) {
                 throw new IllegalArgumentException("scene resource reference missing");
             }
         }
@@ -380,7 +380,8 @@ final class SceneReader {
                     || key == SceneSemantics.PROPERTY_KEY_HINT_COLOR
                     || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SETTINGS
                     || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_TEXT_ZOOM
-                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ) {
+                    || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ
+                    || key == SceneSemantics.PROPERTY_KEY_PLATFORM_BACKGROUND) {
                 if (type != SceneSemantics.PROPERTY_TYPE_U32) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }

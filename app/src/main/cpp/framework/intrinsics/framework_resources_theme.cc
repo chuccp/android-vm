@@ -1,6 +1,7 @@
 // Resources, themes, XML/assets and drawable registration.
 
 #include "framework/intrinsics/framework_app_common.h"
+#include "apk_resources/session.h"
 #include "core/bitmap_pixels.h"
 #include "core/lib_object_factory.h"
 #include "runtime_lib/diag_log.h"
@@ -316,6 +317,10 @@ Value ResGetIdentifier(VMState& state, VObject* self, const Value* args, size_t 
     r.i = static_cast<int32_t>(0x01050303);
     return r;
   }
+  if (pkg == "android" && type == "dimen" && name == "navigation_bar_height") {
+    r.i = static_cast<int32_t>(0x01050242);
+    return r;
+  }
   const auto lookup_resource_id = g_resource_seam.lookup_resource_id;
   if (lookup_resource_id == nullptr) return r;
   r.i = lookup_resource_id(ResObjApkPath(self), pkg, type, name);
@@ -622,6 +627,26 @@ void PMSetStringField(VMState& state, VObject* obj, const char* name,
   if (text != nullptr) SetRefField(obj, field->offset, text);
 }
 
+void PMSetCharSequenceField(VMState& state, VObject* obj, const char* name,
+                            const std::string& value) {
+  if (obj == nullptr || obj->klass == nullptr) return;
+  VField* field = FindInstanceField(obj->klass, name);
+  if (field == nullptr) return;
+  if (field->type_descriptor != "Ljava/lang/String;" &&
+      field->type_descriptor != "Ljava/lang/CharSequence;") {
+    return;
+  }
+  VString* text = ResAllocStr(state, value);
+  if (text != nullptr) SetRefField(obj, field->offset, text);
+}
+
+std::string PMExpandComponentName(const std::string& pkg, const std::string& name) {
+  if (name.empty()) return {};
+  if (name[0] == '.') return pkg + name;
+  if (name.find('.') == std::string::npos) return pkg + "." + name;
+  return name;
+}
+
 void PMSetIntField(VObject* obj, const char* name, int32_t value) {
   if (obj == nullptr || obj->klass == nullptr) return;
   VField* field = FindInstanceField(obj->klass, name);
@@ -651,9 +676,185 @@ VObject* PMNewApplicationInfo(VMState& state, const std::string& package_name) {
                    "/data/user/0/" + package_name + "/lib");
   PMSetIntField(info, "targetSdkVersion", 35);
   PMSetIntField(info, "minSdkVersion", 31);
+  if (state.manifest != nullptr && state.manifest->package_name == package_name) {
+    // AOSP ApplicationInfo.labelRes/nonLocalizedLabel 投影：ApplicationInfo.loadLabel
+    // 与 ActivityInfo 无 activity label 时回落应用 label 都依赖这两个字段。
+    PMSetIntField(info, "labelRes", state.manifest->application_label_res);
+    if (!state.manifest->application_label.empty()) {
+      PMSetCharSequenceField(state, info, "nonLocalizedLabel",
+                             state.manifest->application_label);
+    }
+    PMSetIntField(info, "theme", state.manifest->application_theme);
+    PMSetIntField(info, "icon", state.manifest->application_icon);
+    PMSetIntField(info, "logo", state.manifest->application_logo);
+    PMSetIntField(info, "banner", state.manifest->application_banner);
+  }
   return info;
 }
 }  // namespace
+
+// PackageManager.getReceiverInfo(ComponentName, flags)（AOSP 公开查询面）：
+// Guest 无 PMS 组件表，按已安装/系统包名构造最小 ActivityInfo（receiver 在
+// PackageManager 公开形状中同样以 ActivityInfo 返回）。
+Value PMGetReceiverInfo(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  (void)self;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "component");
+    *ok = false;
+    return r;
+  }
+  VObject* comp = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  std::string pkg = ResObjStringField(comp, "mPackage");
+  std::string cls = ResObjStringField(comp, "mClass");
+  if (pkg.empty() || cls.empty()) {
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
+                   pkg + "/" + cls);
+    *ok = false;
+    return r;
+  }
+  bool known = PMPackageInstalled(pkg) || pkg == "com.android.settings" ||
+               pkg == "com.android.systemui" || pkg == "android";
+  if (!known) {
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
+                   pkg + "/" + cls);
+    *ok = false;
+    return r;
+  }
+  if (state.linker == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VClass* info_cls = state.linker->FindClass("Landroid/content/pm/ActivityInfo;");
+  if (info_cls == nullptr) {
+    state.ThrowNew("Ljava/lang/ClassNotFoundException;", "ActivityInfo");
+    *ok = false;
+    return r;
+  }
+  VObject* info = state.linker->AllocObject(info_cls);
+  if (info == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "ActivityInfo");
+    *ok = false;
+    return r;
+  }
+  PMSetStringField(state, info, "name", cls);
+  PMSetStringField(state, info, "packageName", pkg);
+  VObject* app_info = PMNewApplicationInfo(state, pkg);
+  if (app_info != nullptr) {
+    if (VField* app_field = FindInstanceField(info_cls, "applicationInfo")) {
+      SetRefField(info, app_field->offset, app_info);
+    }
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(info);
+  return r;
+}
+
+// PackageManager.getActivityInfo(ComponentName, flags)：按当前 guest
+// ManifestInfo 投影 ActivityInfo（含 labelRes/nonLocalizedLabel/theme/
+// launchMode/configChanges/applicationInfo），供 ActionBar 默认标题、
+// 显式组件查询等 AOSP 公开语义使用。
+Value PMGetActivityInfo(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  (void)self;
+  (void)n;
+  *ok = true;
+  Value r{};
+  if (args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "component");
+    *ok = false;
+    return r;
+  }
+  VObject* comp = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  std::string pkg = ResObjStringField(comp, "mPackage");
+  std::string cls = ResObjStringField(comp, "mClass");
+  if (pkg.empty() || cls.empty()) {
+    pkg = ResObjStringField(comp, "mPackage");
+    cls = ResObjStringField(comp, "mClass");
+  }
+  if (pkg.empty() || cls.empty()) {
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
+                   pkg + "/" + cls);
+    *ok = false;
+    return r;
+  }
+  const std::string full = PMExpandComponentName(pkg, cls);
+  const apk::ActivityEntry* found = nullptr;
+  if (state.manifest != nullptr && state.manifest->package_name == pkg) {
+    for (const auto& ae : state.manifest->activities) {
+      const std::string entry_full =
+          PMExpandComponentName(pkg, ae.name);
+      if (entry_full == full || ae.name == cls) {
+        found = &ae;
+        break;
+      }
+    }
+  }
+  bool known = found != nullptr || PMPackageInstalled(pkg) ||
+               pkg == "com.android.settings" || pkg == "com.android.systemui" ||
+               pkg == "android";
+  if (!known) {
+    state.ThrowNew("Landroid/content/pm/PackageManager$NameNotFoundException;",
+                   pkg + "/" + cls);
+    *ok = false;
+    return r;
+  }
+  if (state.linker == nullptr) {
+    *ok = false;
+    return r;
+  }
+  VClass* info_cls = state.linker->FindClass("Landroid/content/pm/ActivityInfo;");
+  if (info_cls == nullptr) {
+    state.ThrowNew("Ljava/lang/ClassNotFoundException;", "ActivityInfo");
+    *ok = false;
+    return r;
+  }
+  VObject* info = state.linker->AllocObject(info_cls);
+  if (info == nullptr) {
+    state.ThrowNew("Ljava/lang/OutOfMemoryError;", "ActivityInfo");
+    *ok = false;
+    return r;
+  }
+  PMSetStringField(state, info, "name", full);
+  PMSetStringField(state, info, "packageName", pkg);
+  if (found != nullptr) {
+    const std::string proc =
+        found->process_name.empty()
+            ? pkg
+            : (found->process_name[0] == ':'
+                   ? pkg + found->process_name
+                   : PMExpandComponentName(pkg, found->process_name));
+    PMSetStringField(state, info, "processName", proc);
+    PMSetIntField(info, "labelRes", found->label_res);
+    if (!found->label.empty()) {
+      PMSetCharSequenceField(state, info, "nonLocalizedLabel", found->label);
+    }
+    PMSetIntField(info, "theme", found->theme);
+    PMSetIntField(info, "launchMode", found->launch_mode);
+    PMSetIntField(info, "configChanges", found->config_changes);
+    if (!found->parent_name.empty()) {
+      PMSetStringField(state, info, "parentActivityName",
+                       PMExpandComponentName(pkg, found->parent_name));
+    }
+    if (!found->target_name.empty()) {
+      PMSetStringField(state, info, "targetActivity",
+                       PMExpandComponentName(pkg, found->target_name));
+    }
+  } else {
+    PMSetStringField(state, info, "processName", pkg);
+  }
+  VObject* app_info = PMNewApplicationInfo(state, pkg);
+  if (app_info != nullptr) {
+    if (VField* app_field = FindInstanceField(info_cls, "applicationInfo")) {
+      SetRefField(info, app_field->offset, app_info);
+    }
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(info);
+  return r;
+}
+
 
 Value PMGetApplicationInfo(VMState& state, VObject* self, const Value* args, size_t n,
                            bool* ok) {
@@ -1517,6 +1718,7 @@ bool ResolveThemeItemRec(const std::string& apk, std::vector<uint32_t>* chain,
                                   depth + 1, attr_stack)) {
             t = rt;
             d = rd;
+            if (out_rsrc != nullptr && rr != 0) *out_rsrc = rr;
             if (out_string != nullptr) *out_string = rs;
           }
         } else if (t == 0x03 && out_string != nullptr) {  // TYPE_STRING
@@ -1657,8 +1859,16 @@ VObject* BuildTypedArray(VMState& state, VObject* resources, const std::string& 
 }
 
 std::vector<uint32_t> ThemeChain(int32_t theme_res_id) {
+  // AOSP Resources.Theme 从系统默认主题起步，再在其上 applyStyle 应用
+  // manifest/Activity 主题。没有父级的自定义主题（例如只声明一两个属性的
+  // 薄样式）仍会继承 DeviceDefault 的窗口背景、色板与控件 textAppearance；
+  // 不能把主题链断在自身，否则全部属性回落到硬编码缺省值。
+  constexpr uint32_t kDefaultSystemTheme = 0x0103013fu;  // Theme.DeviceDefault.Light.DarkActionBar
   std::vector<uint32_t> chain;
   if (theme_res_id != 0) chain.push_back(static_cast<uint32_t>(theme_res_id));
+  if (chain.empty() || chain.back() != kDefaultSystemTheme) {
+    chain.push_back(kDefaultSystemTheme);
+  }
   return chain;
 }
 
@@ -1765,7 +1975,6 @@ bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
                                 int32_t app_icon_res, StartingWindowTheme* out) {
   if (out == nullptr) return false;
   StartingWindowTheme info;
-  if (theme_res_id == 0) return false;
   const ResourceSeam* seam = GetResourceSeam();
   if (seam == nullptr || seam->lookup_style == nullptr) return false;
   std::vector<uint32_t> chain = ThemeChain(theme_res_id);
@@ -1914,7 +2123,6 @@ bool ResolveWindowBackgroundTheme(const std::string& apk, int32_t theme_res_id,
                                   uint32_t* out_color, int32_t* out_resource_id) {
   if (out_color != nullptr) *out_color = 0;
   if (out_resource_id != nullptr) *out_resource_id = 0;
-  if (theme_res_id == 0) return false;
   const ResourceSeam* seam = GetResourceSeam();
   if (seam == nullptr || seam->lookup_style == nullptr) return false;
   std::vector<uint32_t> chain = ThemeChain(theme_res_id);
@@ -1950,8 +2158,171 @@ bool ResolveWindowBackgroundTheme(const std::string& apk, int32_t theme_res_id,
 }
 
 bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
+                           uint32_t attr_id, uint32_t* out_color);
+
+bool ResolveColorListDefaultColor(const std::string& apk, int32_t theme_res_id,
+                                  uint32_t res_id, uint32_t* out_color) {
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr || out_color == nullptr) {
+    return false;
+  }
+  std::string entry;
+  std::vector<uint8_t> bytes;
+  std::string err;
+  if (!seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) return false;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return false;
+  bool is_color_list = false;
+  for (const auto& e : events) {
+    if (e.type == apk::XmlResEvent::kStartTag && e.name == "selector") {
+      is_color_list = true;
+      break;
+    }
+  }
+  if (!is_color_list) return false;
+  bool have_fallback = false;
+  uint32_t fallback_color = 0;
+  for (const auto& e : events) {
+    if (e.type != apk::XmlResEvent::kStartTag || e.name != "item") continue;
+    bool has_color = false;
+    bool has_state = false;
+    uint32_t color = 0;
+    for (const auto& a : e.attrs) {
+      if (a.res_id == 0x010101a5u) {  // android:color
+        has_color = true;
+        uint8_t t = a.value_type;
+        uint32_t d = a.value_data;
+        if (t == 0x02) {  // ?attr/... 主题属性引用
+          uint32_t theme_color = 0;
+          if (ResolveThemeColorAttr(apk, theme_res_id, d, &theme_color)) {
+            t = 0x1c;
+            d = theme_color;
+          }
+        } else if (t == 0x01 || t == 0x07) {
+          uint8_t rt = 0;
+          uint32_t rd = 0;
+          std::string rs, verr;
+          if (seam->lookup_value != nullptr &&
+              seam->lookup_value(apk, d, &rt, &rd, &rs, &verr)) {
+            t = rt;
+            d = rd;
+          }
+        }
+        if (t >= 0x1c && t <= 0x1f) color = d;
+      } else if (a.res_id == 0) {
+        continue;
+      } else {
+        // 任一状态限定（即使值为 false，如 state_enabled=false）都说明该
+        // item 不是默认项；默认项应是无状态属性的兜底条目。
+        has_state = true;
+      }
+    }
+    if (!has_color) continue;
+    if (!has_state) {
+      *out_color = color;
+      return true;
+    }
+    if (!have_fallback) {
+      have_fallback = true;
+      fallback_color = color;
+    }
+  }
+  if (have_fallback) {
+    *out_color = fallback_color;
+    return true;
+  }
+  return false;
+}
+
+// 解析“主题 defStyleAttr 样式链 -> textAppearance 样式链 -> textColor”。
+// 对齐 AOSP TextView/Button 的默认 textAppearance（如 Widget.TextView 的
+// textAppearanceSmall -> ?textColorTertiary）。
+bool ResolveThemeStyleColorAttr(const std::string& apk, int32_t theme_res_id,
+                                uint32_t def_style_attr, uint32_t text_appearance_attr,
+                                uint32_t color_attr, uint32_t* out_color) {
+  if (out_color == nullptr) return false;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->lookup_style_cached == nullptr) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  auto find_style_item = [&](uint32_t style_id, uint32_t attr_id, uint8_t* t, uint32_t* d) {
+    uint32_t cur = style_id;
+    for (int depth = 0; depth < 32 && cur != 0; ++depth) {
+      std::string err;
+      const apk::StyleLookup* style = seam->lookup_style_cached(apk, cur, &err);
+      if (style == nullptr) break;
+      for (const auto& it : style->items) {
+        if (it.name != attr_id) continue;
+        *t = it.type;
+        *d = it.data;
+        return true;
+      }
+      cur = style->parent;
+    }
+    return false;
+  };
+  auto resolve_theme_ref_style = [&](uint32_t attr_id, uint32_t* out_style) {
+    uint8_t t = 0;
+    uint32_t d = 0;
+    uint32_t r = 0;
+    std::string s;
+    if (!ResolveThemeItem(apk, &chain, attr_id, &t, &d, &r, &s)) return false;
+    if ((t == 0x01 || t == 0x07 || t == 0x02) && d != 0) {
+      *out_style = r != 0 ? r : d;
+      return true;
+    }
+    if (r != 0) {
+      *out_style = r;
+      return true;
+    }
+    return false;
+  };
+  uint32_t base_style = 0;
+  if (!resolve_theme_ref_style(def_style_attr, &base_style) || base_style == 0) return false;
+  uint8_t ap_type = 0;
+  uint32_t ap_data = 0;
+  if (!find_style_item(base_style, text_appearance_attr, &ap_type, &ap_data)) return false;
+  uint32_t appearance_style = 0;
+  if (ap_type == 0x01 || ap_type == 0x07) {
+    appearance_style = ap_data;
+  } else if (ap_type == 0x02) {
+    uint8_t t = 0;
+    uint32_t d = 0;
+    uint32_t r = 0;
+    std::string s;
+    if (!ResolveThemeItem(apk, &chain, ap_data, &t, &d, &r, &s)) return false;
+    appearance_style = r != 0 ? r : d;
+  }
+  if (appearance_style == 0) return false;
+  uint8_t ct = 0;
+  uint32_t cd = 0;
+  if (!find_style_item(appearance_style, color_attr, &ct, &cd)) return false;
+  if (ct >= 0x1c && ct <= 0x1f) {
+    *out_color = cd;
+    return true;
+  }
+  if (ct == 0x02) {
+    return ResolveThemeColorAttr(apk, theme_res_id, cd, out_color);
+  }
+  if (ct == 0x01 || ct == 0x07) {
+    uint8_t vt = 0;
+    uint32_t vd = 0;
+    std::string vs, verr;
+    if (seam->lookup_value != nullptr &&
+        seam->lookup_value(apk, cd, &vt, &vd, &vs, &verr)) {
+      if (vt >= 0x1c && vt <= 0x1f) {
+        *out_color = vd;
+        return true;
+      }
+    }
+    return ResolveColorListDefaultColor(apk, theme_res_id, cd, out_color);
+  }
+  return false;
+}
+
+bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
                            uint32_t attr_id, uint32_t* out_color) {
-  if (out_color == nullptr || theme_res_id == 0) return false;
+  if (out_color == nullptr) return false;
   // 资源表在进程内不可变：按 (apk, theme, attr) 缓存解析结果，避免每帧
   // 快照重复走 style 链/资源表查询（冷解析在快照中曾达数十 ms）。
   struct ThemeColorCacheEntry {
@@ -1987,6 +2358,15 @@ bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
       data = resolved_data;
     }
   }
+  if (!(type >= 0x1c && type <= 0x1f) && rsrc != 0) {
+    // 主题颜色可能是 res/color/<selector>.xml（ColorStateList），
+    // 例如深色 Material 的 textColorPrimary；取默认可绘制态颜色。
+    uint32_t default_color = 0;
+    if (ResolveColorListDefaultColor(apk, theme_res_id, rsrc, &default_color)) {
+      type = 0x1c;
+      data = default_color;
+    }
+  }
   const bool ok = (type >= 0x1c && type <= 0x1f);
   if (ok) *out_color = data;
   {
@@ -2000,9 +2380,43 @@ bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
   return ok;
 }
 
+bool ResolveThemeReferenceAttr(const std::string& apk, int32_t theme_res_id,
+                               uint32_t attr_id, uint32_t* out_res_id) {
+  if (out_res_id == nullptr) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  uint8_t type = 0;
+  uint32_t data = 0;
+  uint32_t rsrc = 0;
+  std::string value;
+  if (!ResolveThemeItem(apk, &chain, attr_id, &type, &data, &rsrc, &value)) return false;
+  if ((type == 0x01 || type == 0x07) && data != 0) {
+    *out_res_id = data;
+    return true;
+  }
+  if (rsrc != 0) {
+    *out_res_id = rsrc;
+    return true;
+  }
+  return false;
+}
+
+bool ResolveThemeAttrValue(const std::string& apk, int32_t theme_res_id,
+                           uint32_t attr_id, uint8_t* out_type,
+                           uint32_t* out_data, std::string* out_string) {
+  if (out_type == nullptr || out_data == nullptr) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  uint32_t rsrc = 0;
+  std::string value;
+  if (!ResolveThemeItem(apk, &chain, attr_id, out_type, out_data, &rsrc, &value)) {
+    return false;
+  }
+  if (out_string != nullptr) *out_string = value;
+  return true;
+}
+
 bool ResolveThemeBoolAttr(const std::string& apk, int32_t theme_res_id,
                           uint32_t attr_id, bool* out_value) {
-  if (out_value == nullptr || theme_res_id == 0) return false;
+  if (out_value == nullptr) return false;
   std::vector<uint32_t> chain = ThemeChain(theme_res_id);
   uint8_t type = 0;
   uint32_t data = 0;
@@ -2012,6 +2426,103 @@ bool ResolveThemeBoolAttr(const std::string& apk, int32_t theme_res_id,
   if (type != 0x12 && type != 0x10 && type != 0x11) return false;  // boolean / int
   *out_value = data != 0;
   return true;
+}
+
+// 解析“主题的 defStyleAttr 样式链 -> textAppearance 样式链 -> bool 属性”。
+// 用于 Button 等控件按真实主题样式决定 textAllCaps，而不是写死某个值。
+bool ResolveThemeStyleBoolAttr(const std::string& apk, int32_t theme_res_id,
+                               uint32_t def_style_attr, uint32_t text_appearance_attr,
+                               uint32_t bool_attr, bool* out_value) {
+  if (out_value == nullptr) return false;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->lookup_style_cached == nullptr) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  auto style_lookup = [&](uint32_t style_id) -> const apk::StyleLookup* {
+    std::string err;
+    return seam->lookup_style_cached(apk, style_id, &err);
+  };
+  auto find_style_item = [&](uint32_t style_id, uint32_t attr_id, uint8_t* t, uint32_t* d) {
+    uint32_t cur = style_id;
+    for (int depth = 0; depth < 32 && cur != 0; ++depth) {
+      const apk::StyleLookup* style = style_lookup(cur);
+      if (style == nullptr) break;
+      for (const auto& it : style->items) {
+        if (it.name != attr_id) continue;
+        *t = it.type;
+        *d = it.data;
+        return true;
+      }
+      cur = style->parent;
+    }
+    return false;
+  };
+  auto resolve_theme_ref_style = [&](uint32_t attr_id, uint32_t* out_style) {
+    uint8_t t = 0;
+    uint32_t d = 0;
+    uint32_t r = 0;
+    std::string s;
+    if (!ResolveThemeItem(apk, &chain, attr_id, &t, &d, &r, &s)) return false;
+    if ((t == 0x01 || t == 0x07 || t == 0x02) && d != 0) {
+      *out_style = r != 0 ? r : d;
+      return true;
+    }
+    if (r != 0) {
+      *out_style = r;
+      return true;
+    }
+    return false;
+  };
+  uint32_t button_style = 0;
+  if (!resolve_theme_ref_style(def_style_attr, &button_style) || button_style == 0) {
+    return false;
+  }
+  uint8_t ap_type = 0;
+  uint32_t ap_data = 0;
+  if (!find_style_item(button_style, text_appearance_attr, &ap_type, &ap_data)) return false;
+  uint32_t appearance_style = 0;
+  if (ap_type == 0x01 || ap_type == 0x07) {
+    appearance_style = ap_data;
+  } else if (ap_type == 0x02) {
+    uint8_t t = 0;
+    uint32_t d = 0;
+    uint32_t r = 0;
+    std::string s;
+    if (!ResolveThemeItem(apk, &chain, ap_data, &t, &d, &r, &s)) return false;
+    appearance_style = (r != 0 ? r : d);
+  }
+  if (appearance_style == 0) return false;
+  uint8_t bt = 0;
+  uint32_t bd = 0;
+  if (!find_style_item(appearance_style, bool_attr, &bt, &bd)) return false;
+  if (bt == 0x12 || bt == 0x10 || bt == 0x11) {
+    *out_value = bd != 0;
+    return true;
+  }
+  if (bt == 0x01 || bt == 0x07) {
+    std::string err;
+    uint8_t vt = 0;
+    uint32_t vd = 0;
+    std::string vs;
+    if (seam->lookup_value != nullptr &&
+        seam->lookup_value(apk, bd, &vt, &vd, &vs, &err) &&
+        (vt == 0x12 || vt == 0x10 || vt == 0x11)) {
+      *out_value = vd != 0;
+      return true;
+    }
+    return false;
+  }
+  if (bt == 0x02) {
+    uint8_t vt = 0;
+    uint32_t vd = 0;
+    uint32_t vr = 0;
+    std::string vs;
+    if (ResolveThemeItem(apk, &chain, bd, &vt, &vd, &vr, &vs) &&
+        (vt == 0x12 || vt == 0x10 || vt == 0x11)) {
+      *out_value = vd != 0;
+      return true;
+    }
+  }
+  return false;
 }
 
 // 包装 Context 主题面（AOSP ContextThemeWrapper）：mThemeResId 字段优先于
@@ -2169,12 +2680,11 @@ Value ThemeObtainStyled28(VMState& state, VObject* self, const Value* args, size
   if (n < 2 || args[1].ref == nullptr) return r;
   std::string apk = ThemeApkPath(self);
   VObject* res = reinterpret_cast<VObject*>(GetRefField(self, 0));
-  std::vector<uint32_t> chain;
-  if (args[0].i != 0) chain.push_back(static_cast<uint32_t>(args[0].i));
   VField* f = FindInstanceField(self->klass, "mThemeResId");
-  if (f != nullptr) {
-    int32_t theme_id = GetIField(self, f->offset);
-    if (theme_id != 0) chain.push_back(static_cast<uint32_t>(theme_id));
+  int32_t theme_id = f != nullptr ? GetIField(self, f->offset) : 0;
+  std::vector<uint32_t> chain = ThemeChain(theme_id);
+  if (args[0].i != 0) {
+    chain.insert(chain.begin(), static_cast<uint32_t>(args[0].i));
   }
   VObject* ta = BuildTypedArray(state, res, apk, chain, args[1].ref);
   if (ta == nullptr) {
@@ -2539,6 +3049,11 @@ Value ResGetDimensionPx(VMState& state, VObject* self, const Value* args, size_t
     r.i = host_value > 0 ? host_value : (n >= 2 ? args[1].i : 0);
     return r;
   }
+  if (res_id == 0x01050242u) {
+    const int32_t host_value = HostMetricInt("framework.dimen.navigation_bar_height", 0);
+    r.i = host_value > 0 ? host_value : (n >= 2 ? args[1].i : 0);
+    return r;
+  }
   float px = 0;
   std::string err;
   if (LookupDimPx(ResApkPath(self), res_id, &px, &err)) {
@@ -2558,6 +3073,12 @@ Value ResGetDimension(VMState& state, VObject* self, const Value* args, size_t n
   const uint32_t res_id = static_cast<uint32_t>(args[0].i);
   if (res_id == 0x01050303u) {
     const int32_t host_value = HostMetricInt("framework.dimen.status_bar_height", 0);
+    r.f = host_value > 0 ? static_cast<float>(host_value)
+                         : (n >= 2 ? args[1].f : 0.0f);
+    return r;
+  }
+  if (res_id == 0x01050242u) {
+    const int32_t host_value = HostMetricInt("framework.dimen.navigation_bar_height", 0);
     r.f = host_value > 0 ? static_cast<float>(host_value)
                          : (n >= 2 ? args[1].f : 0.0f);
     return r;
@@ -3113,7 +3634,21 @@ Value ResOpenRawResource(VMState& state, VObject* self, const Value* args, size_
     *ok = false;
     return r;
   }
-  r.ref = reinterpret_cast<ObjHeader*>(stream);
+  // AOSP Resources.openRawResource 经 AssetManager.openNonAsset 返回
+  // AssetManager.AssetInputStream（公开类型契约，应用侧会直接强转或做
+  // instanceof 判断以决定流的所有权/关闭策略）；不能暴露裸 ByteArrayInputStream。
+  bool wrap_ok = true;
+  Value wargs[1] = {};
+  wargs[0].ref = reinterpret_cast<ObjHeader*>(stream);
+  VObject* asset_stream = NewLibObject(
+      state, "Landroid/content/res/AssetManager$AssetInputStream;",
+      {"Ljava/io/InputStream;"}, wargs, 1, &wrap_ok);
+  if (!wrap_ok) {
+    state.ClearException();
+    *ok = false;
+    return r;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(asset_stream);
   return r;
 }
 
@@ -4087,6 +4622,8 @@ Value BuildShapeDrawableFromEvents(VMState& state, const std::string& apk,
   bool has_gradient_type = false;
   int32_t start_color = 0, end_color = 0, center_color = 0;
   bool has_start = false, has_end = false, has_center = false;
+  int32_t gradient_angle = 0;
+  bool has_angle = false;
 
   for (size_t ei = root_idx; ei < end_idx && ei < events.size(); ++ei) {
     const auto& e = events[ei];
@@ -4142,6 +4679,21 @@ Value BuildShapeDrawableFromEvents(VMState& state, const std::string& apk,
           if (ShapeAttrColor(apk, a, &end_color)) has_end = true;
         } else if (std::strcmp(ShapeAttrName(a), "centerColor") == 0) {
           if (ShapeAttrColor(apk, a, &center_color)) has_center = true;
+        } else if (std::strcmp(ShapeAttrName(a), "angle") == 0) {
+          uint8_t at = 0;
+          uint32_t ad = 0;
+          std::string as;
+          if (ShapeResolveAttr(apk, a, &at, &ad, &as)) {
+            if (at == 0x10 || at == 0x11 || at == 0x12) {
+              gradient_angle = static_cast<int32_t>(ad);
+              has_angle = true;
+            } else if (at == 0x04) {
+              float af = 0;
+              std::memcpy(&af, &ad, sizeof(af));
+              gradient_angle = static_cast<int32_t>(af);
+              has_angle = true;
+            }
+          }
         }
       }
     }
@@ -4154,16 +4706,39 @@ Value BuildShapeDrawableFromEvents(VMState& state, const std::string& apk,
     int n = 2;
     int a0 = has_start ? start_color : (has_end ? end_color : 0);
     int a1 = has_end ? end_color : a0;
-    int argb[3];
+    int32_t argb[3];
     if (has_center) {
       argb[0] = a0; argb[1] = center_color; argb[2] = a1; n = 3;
     } else {
       argb[0] = a0; argb[1] = a1;
     }
-    // GradientDrawable 只保留首个颜色作为主色（导出用 mColor），渐变类型另置。
-    call_i("setColor", a0);
+    VClass* int_arr = state.linker->FindClass("[I");
+    if (int_arr != nullptr) {
+      VArray* colors = state.linker->AllocArray(int_arr, n);
+      if (colors != nullptr) {
+        for (int i = 0; i < n; ++i) {
+          colors->store_raw(i, static_cast<uint32_t>(argb[i]));
+        }
+        Value ca[1] = {};
+        ca[0].ref = reinterpret_cast<ObjHeader*>(colors);
+        VirtualCallPolicy policy;
+        policy.throw_on_null = false;
+        policy.missing_method = VirtualCallFailure::kReturnFalse;
+        InvokeVirtualByName(state, gd, "setColors", {"[I"}, "V", ca, 1,
+                            nullptr, policy);
+      }
+    }
+    if (has_angle) {
+      int angle = gradient_angle % 360;
+      if (angle < 0) angle += 360;
+      // AOSP GradientDrawable.Orientation 枚举序：
+      // TOP_BOTTOM(0), TR_BL(1), RIGHT_LEFT(2), BR_TL(3),
+      // BOTTOM_TOP(4), BL_TR(5), LEFT_RIGHT(6), TL_BR(7)
+      static const int kOrientationByAngle[8] = {6, 5, 4, 3, 2, 1, 0, 7};
+      int step = ((angle + 22) / 45) % 8;
+      call_i("setOrientationIndex", kOrientationByAngle[step]);
+    }
     if (has_gradient_type) call_i("setGradientType", gradient_type);
-    (void)n;
   }
   if (has_radius) {
     call_f("setCornerRadius", radius);
@@ -4531,6 +5106,46 @@ bool CreateBitmapDrawableFromResource(VMState& state, VObject* resources_obj,
     }
     state.ClearException();
     return false;
+  }
+  // .9.png：解析 PNG npTc 九宫格块中的内容内距，写入 BitmapDrawable，
+  // 供 TextView/EditText 量测与 View 背景内距语义使用（AOSP NinePatchDrawable
+  // getPadding 同源数据）。padding 字段在块内为 4 个 32 位大端值：
+  // left / top / right / bottom。
+  if (entry.size() >= 6 &&
+      entry.compare(entry.size() - 6, 6, ".9.png") == 0) {
+    size_t pos = 8;  // PNG signature
+    while (pos + 12 <= bytes.size()) {
+      const uint32_t chunk_len = (static_cast<uint32_t>(bytes[pos]) << 24) |
+                                 (static_cast<uint32_t>(bytes[pos + 1]) << 16) |
+                                 (static_cast<uint32_t>(bytes[pos + 2]) << 8) |
+                                 static_cast<uint32_t>(bytes[pos + 3]);
+      const uint8_t* type = bytes.data() + pos + 4;
+      const size_t data_off = pos + 8;
+      if (data_off + chunk_len + 4 > bytes.size()) break;
+      if (type[0] == 'n' && type[1] == 'p' && type[2] == 'T' && type[3] == 'c' &&
+          chunk_len >= 28) {
+        auto rd_be = [&](size_t off) -> int32_t {
+          return (static_cast<int32_t>(bytes[data_off + off]) << 24) |
+                 (static_cast<int32_t>(bytes[data_off + off + 1]) << 16) |
+                 (static_cast<int32_t>(bytes[data_off + off + 2]) << 8) |
+                 static_cast<int32_t>(bytes[data_off + off + 3]);
+        };
+        const int32_t pl = rd_be(12), pt = rd_be(16), pr = rd_be(20), pb = rd_be(24);
+        if (pl >= 0 && pt >= 0 && pr >= 0 && pb >= 0 &&
+            pl < 4096 && pt < 4096 && pr < 4096 && pb < 4096) {
+          if (VField* f = FindInstanceField(bd_cls, "mNinePatchPaddingLeft"))
+            SetIField(bd, f->offset, pl);
+          if (VField* f = FindInstanceField(bd_cls, "mNinePatchPaddingTop"))
+            SetIField(bd, f->offset, pt);
+          if (VField* f = FindInstanceField(bd_cls, "mNinePatchPaddingRight"))
+            SetIField(bd, f->offset, pr);
+          if (VField* f = FindInstanceField(bd_cls, "mNinePatchPaddingBottom"))
+            SetIField(bd, f->offset, pb);
+        }
+        break;
+      }
+      pos = data_off + chunk_len + 4;
+    }
   }
   RegisterGuestDrawableResource(state, bd, res_id, true);
   out->ref = reinterpret_cast<ObjHeader*>(bd);

@@ -12,7 +12,7 @@ import android.util.AttributeSet;
  */
 public class EditText extends TextView {
 
-    /** 平台 Material 文本框的最小高度（48dp），按密度换算成像素后缓存。 */
+    /** 平台文本框背景的固有高度（45dp），按密度换算成像素后缓存。 */
     private int mMinHeightPx = -1;
     private int mInputType;
     private boolean mSingleLine;
@@ -20,7 +20,7 @@ public class EditText extends TextView {
 
     public EditText(Context context) {
         super(context);
-        applyDefaultTextColor();
+        applyDefaultTextColor(null);
     }
 
     @Override
@@ -30,37 +30,78 @@ public class EditText extends TextView {
 
     public EditText(Context context, AttributeSet attrs) {
         super(context, attrs);
-        applyDefaultTextColor();
+        applyDefaultTextColor(attrs);
     }
 
     public EditText(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
-        applyDefaultTextColor();
+        applyDefaultTextColor(attrs);
     }
 
     public EditText(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
-        applyDefaultTextColor();
+        applyDefaultTextColor(attrs);
     }
 
     /** 输入框的主题默认文本色（直装实测 #202020，区别于普通 TextView 的 #717272）。 */
-    private void applyDefaultTextColor() {
-        setTextColor(0xFF202020);
+    private static boolean hasExplicitBackground(AttributeSet attrs) {
+        if (attrs == null) return false;
+        try {
+            android.util.AttributeSet set = attrs;
+            int count = set.getAttributeCount();
+            for (int i = 0; i < count; i++) {
+                if (set.getAttributeNameResource(i) == android.R.attr.background) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private void applyDefaultTextColor(AttributeSet attrs) {
+        int textColor = 0;
+        int controlColor = 0;
+        android.content.Context context = getContext();
+        if (context != null) {
+            textColor = android.content.VmContext.themeStyleColorAttribute(
+                    context, android.R.attr.editTextStyle,
+                    android.R.attr.textAppearance, android.R.attr.textColor, 0);
+            controlColor = android.content.VmContext.themeColorAttribute(
+                    context, android.R.attr.colorControlNormal);
+        }
+        setTextColor(textColor != 0 ? textColor : 0xFF202020);
+        // XML 显式 android:background（如 @drawable/editbox_background）时，
+        // 背景自身决定 padding 与绘制；不套用平台默认背景的 tint/内距。
+        final boolean explicitBackground = hasExplicitBackground(attrs);
+        if (!explicitBackground && controlColor != 0) {
+            setBackgroundTintList(
+                    android.content.res.ColorStateList.valueOf(controlColor));
+        }
         // AOSP 的 EditText 由主题 editTextStyle 提供非 null 背景（9-patch/ripple）。
         // 运行时主题未携带该 drawable 时补一个透明 ColorDrawable，保证
         // View.getBackground() 对 EditText 恒非 null（RN 的 underlineColorAndroid
         // 等属性 setter 直接对 getBackground() 调 getConstantState/setColorFilter）。
-        if (getBackground() == null) setBackground(new ColorDrawable(0));
+        if (!explicitBackground && getBackground() == null) {
+            setBackground(new ColorDrawable(0));
+            mPlatformDefaultBackground = true;
+            android.content.res.Resources resources = getResources();
+            float density = resources == null
+                    ? 3.0f : resources.getDisplayMetrics().density;
+            if (density <= 0f) density = 1f;
+            // 平台 edit_text_material 背景的 content inset：左右 4dp、上 14dp、下 12dp。
+            setPadding(Math.round(4f * density), Math.round(14f * density),
+                    Math.round(4f * density), Math.round(12f * density));
+        }
     }
 
     /**
      * 量测：在 TextView 的文本度量之上补平台文本框的高度下限。
      *
-     * <p>AOSP 的 EditText 高度来自主题背景 9-patch（Material 文本框 48dp），
-     * 文本只占中间一行。guest 侧没有背景 drawable，TextView.onMeasure 只按
-     * 一行字高算，于是同一个字段直装 142px、桥接只有 57px：下划线紧贴文字，
-     * 整块输入框看起来"被压扁"。这里按 48dp 兜住下限（1080×1920/3.0 下即
-     * 144px，直装实测 142px）。
+     * <p>AOSP 的 EditText 高度来自主题背景 9-patch（实测平台默认文本框
+     * 45dp，420dpi 下 118px），文本只占中间一行。guest 侧没有背景 drawable，
+     * TextView.onMeasure 只按一行字高算，字段会被压扁、下划线紧贴文字。
+     * 这里按 45dp 兜住下限，对齐平台默认主题的实际测量高度。
      *
      * <p>但 XML 显式写了内距时直装并不套这个下限：组件实验室的
      * MultiAutoCompleteTextView（padding 6dp + 14sp）直装 98px = 36 + 62，
@@ -75,7 +116,7 @@ public class EditText extends TextView {
             android.content.res.Resources resources = getResources();
             float density = resources == null
                     ? 3.0f : resources.getDisplayMetrics().density;
-            mMinHeightPx = (int) (48 * density + 0.5f);
+            mMinHeightPx = (int) (45 * density + 0.5f);
         }
         if (getMeasuredHeight() >= mMinHeightPx) return;
         final int heightMode = MeasureSpec.getMode(heightMeasureSpec);

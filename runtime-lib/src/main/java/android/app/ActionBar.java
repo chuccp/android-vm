@@ -37,7 +37,7 @@ public class ActionBar {
     private int mHeightPx;
     private CharSequence mTitle = "";
     private CharSequence mSubtitle = "";
-    private int mDisplayOptions = DISPLAY_SHOW_HOME | DISPLAY_SHOW_TITLE;
+    private int mDisplayOptions = DISPLAY_SHOW_TITLE;
     private boolean mShowing = true;
 
     public ActionBar() {
@@ -49,6 +49,10 @@ public class ActionBar {
         mContext = window.getContext();
         if (window.getCallback() instanceof Activity) {
             mActivity = (Activity) window.getCallback();
+            if (mActivity.getTitle() == null
+                    || mActivity.getTitle().length() == 0) {
+                mActivity.ensureDefaultTitle();
+            }
             mTitle = mActivity.getTitle();
             if (mTitle == null) mTitle = "";
         }
@@ -58,11 +62,26 @@ public class ActionBar {
             density = mContext.getResources().getDisplayMetrics().density;
         }
         mHeightPx = (int) (56 * density + 0.5f);
+        int barColor = android.content.VmContext.themeColorAttribute(
+                mContext, 0x01010433);
+        if (barColor == 0) barColor = 0xFF212121;
+        if (mWindow != null) {
+            // 框架默认 ActionBar 使用主题 colorPrimary：状态栏区域延续标题栏底色并使用浅色图标。
+            if (mWindow.getStatusBarColor() == 0) {
+                mWindow.setStatusBarColor(barColor);
+            }
+            android.view.VmHostWindowInsets.appearance(
+                    0, android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+        }
 
         mBar = new LinearLayout(mContext);
         mBar.setOrientation(LinearLayout.HORIZONTAL);
-        mBar.setBackgroundColor(0xFF1A1B20);
+        mBar.setBackgroundColor(barColor);
         mBar.setGravity(Gravity.CENTER_VERTICAL);
+        mBar.setClickable(true);
+        int padLeft = (int) (16 * density + 0.5f);
+        int padRight = (int) (24 * density + 0.5f);
+        mBar.setPadding(padLeft, 0, padRight, 0);
 
         mHomeView = new TextView(mContext);
         mHomeView.setText("\u2190");
@@ -86,11 +105,11 @@ public class ActionBar {
         mTitleView.setTextSize(20f);
         mTitleView.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
         mTitleView.setSingleLine(true);
+        mTitleView.setEllipsize(android.text.TextUtils$TruncateAt.END);
         mTitleView.setGravity(Gravity.CENTER_VERTICAL);
-        int pad = (int) (16 * density + 0.5f);
-        mTitleView.setPadding(pad, 0, pad, 0);
+        mTitleView.setPadding(0, 0, 0, 0);
         mBar.addView(mTitleView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         syncViews();
     }
 
@@ -100,6 +119,14 @@ public class ActionBar {
 
     public int getBarHeightPx() {
         return mHeightPx;
+    }
+
+    /** 为 ActionBar 背景区域预留系统状态栏高度（Android 15 edge-to-edge）。 */
+    public void setStatusBarInset(int insetPx) {
+        if (mBar == null) return;
+        int top = insetPx > 0 ? insetPx : 0;
+        mBar.setPadding(mBar.getPaddingLeft(), top, mBar.getPaddingRight(),
+                mBar.getPaddingBottom());
     }
 
     private void syncViews() {

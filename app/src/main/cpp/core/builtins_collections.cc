@@ -456,8 +456,27 @@ Value HashMapPut(VMState& state, VObject* self, const Value* args, size_t n, boo
   object_access::SetIField(fresh, node_shape->hash->offset, hash);
   object_access::SetRefField(fresh, node_shape->key->offset, reinterpret_cast<ObjHeader*>(key));
   object_access::SetRefField(fresh, node_shape->value->offset, value);
-  object_access::SetRefField(fresh, node_shape->next->offset, bucket_head);
-  object_access::SetArrRef(tab, static_cast<int32_t>(index), reinterpret_cast<ObjHeader*>(fresh));
+  object_access::SetRefField(fresh, node_shape->next->offset, nullptr);
+  if (bucket_head == nullptr) {
+    object_access::SetArrRef(tab, static_cast<int32_t>(index),
+                             reinterpret_cast<ObjHeader*>(fresh));
+  } else {
+    // AOSP HashMap.putVal：桶内追加到链尾，保持同桶插入顺序。
+    VObject* bucket_node = reinterpret_cast<VObject*>(bucket_head);
+    const NodeShape* bucket_shape = nullptr;
+    while (true) {
+      if (bucket_shape == nullptr) bucket_shape = NodeShapeFor(bucket_node->klass);
+      if (bucket_shape == nullptr || bucket_shape->next == nullptr) break;
+      ObjHeader* bucket_next = object_access::GetRefField(
+          bucket_node, bucket_shape->next->offset);
+      if (bucket_next == nullptr) {
+        object_access::SetRefField(bucket_node, bucket_shape->next->offset,
+                                   reinterpret_cast<ObjHeader*>(fresh));
+        break;
+      }
+      bucket_node = reinterpret_cast<VObject*>(bucket_next);
+    }
+  }
   // appendOrder
   VObject* tail = reinterpret_cast<VObject*>(
       object_access::GetRefField(self, shape->tail->offset));
@@ -1432,13 +1451,6 @@ bool BindRuntimeCollectionIntrinsics(VClass* klass, const std::string& desc) {
       desc == "Ljava/util/HashMap$Node;") {
     BindMethod(klass, "getKey", {}, "Ljava/lang/Object;", MapEntryGetKey);
     BindMethod(klass, "getValue", {}, "Ljava/lang/Object;", MapEntryGetValue);
-    return true;
-  }
-  if (desc == "Ljava/util/HashMap$EntrySetView$1;" ||
-      desc == "Ljava/util/HashMap$KeySetView$1;" ||
-      desc == "Ljava/util/HashMap$ValuesView$1;") {
-    BindMethod(klass, "hasNext", {}, "Z", HashMapIterHasNext);
-    BindMethod(klass, "next", {}, "Ljava/lang/Object;", HashMapIterNext);
     return true;
   }
   if (desc == "Ljava/util/Collections$UnmodifiableCollection;") {

@@ -94,6 +94,13 @@ namespace {
 void MarkLayoutRequestedChain(VMState &state, VObject *v) {
   for (int depth = 0; v != nullptr && depth < 64; ++depth) {
     state.guest.view.layout_requested_views.insert(v);
+    // AOSP requestLayout 沿父链置 PFLAG_FORCE_LAYOUT；View.isLayoutRequested()
+    // 读 mPrivateFlags。本运行时把该标志投影到 mLayoutRequested 字段，原生
+    // addView/removeView 等路径也必须同步写入，否则自定义容器（按
+    // isLayoutRequested() 决定是否重排子项）会误判为无需布局而跳过子树。
+    if (VField *lf = FindInstanceField(v->klass, "mLayoutRequested")) {
+      SetIField(v, lf->offset, 1);
+    }
     VField *pf = FindInstanceField(v->klass, "mParent");
     v = pf != nullptr ? reinterpret_cast<VObject *>(GetRefField(v, pf->offset))
                       : nullptr;
@@ -2781,6 +2788,24 @@ Value ViewGetRootWindowInsets(VMState &state, VObject *self, const Value *args,
       {"top", "window.insetsTop"},
       {"right", "window.insetsRight"},
       {"bottom", "window.insetsBottom"},
+      {"sysGestureLeft", "window.systemGestureLeft"},
+      {"sysGestureTop", "window.systemGestureTop"},
+      {"sysGestureRight", "window.systemGestureRight"},
+      {"sysGestureBottom", "window.systemGestureBottom"},
+      {"mandatoryLeft", "window.mandatoryGestureLeft"},
+      {"mandatoryTop", "window.mandatoryGestureTop"},
+      {"mandatoryRight", "window.mandatoryGestureRight"},
+      {"mandatoryBottom", "window.mandatoryGestureBottom"},
+      {"tappableLeft", "window.tappableElementLeft"},
+      {"tappableTop", "window.tappableElementTop"},
+      {"tappableRight", "window.tappableElementRight"},
+      {"tappableBottom", "window.tappableElementBottom"},
+      {"stableLeft", "window.stableLeft"},
+      {"stableTop", "window.stableTop"},
+      {"stableRight", "window.stableRight"},
+      {"stableBottom", "window.stableBottom"},
+      {"statusBarVisible", "window.statusBarVisible"},
+      {"navigationBarVisible", "window.navigationBarVisible"},
   };
   for (const auto &entry : inset_fields) {
     if (VField *f = FindInstanceField(klass, entry.field)) {
@@ -2797,28 +2822,63 @@ Value ViewGetRootWindowInsets(VMState &state, VObject *self, const Value *args,
   return result;
 }
 
+static VObject *ResolveViewInsetsListener(VMState &state, VObject *view) {
+  if (view == nullptr) return nullptr;
+  if (VField *field = FindInstanceField(view->klass,
+                                        "mApplyWindowInsetsListener")) {
+    VObject *listener = reinterpret_cast<VObject *>(
+        GetRefField(view, field->offset));
+    if (listener != nullptr) return listener;
+  }
+  auto found = state.guest.view.view_insets_listener.find(view);
+  if (found != state.guest.view.view_insets_listener.end()) {
+    return found->second;
+  }
+  return nullptr;
+}
+
+static void LogInsetsDispatchFailure(VMState &state, const char *prefix) {
+#if defined(__ANDROID__)
+  std::string exception = "unknown";
+  if (state.pending_exception != nullptr &&
+      state.pending_exception->klass != nullptr) {
+    exception = state.pending_exception->klass->descriptor;
+    for (VClass *k = state.pending_exception->klass; k != nullptr;
+         k = k->super_class) {
+      for (const VField &field : k->instance_fields) {
+        if (field.name != "detailMessage") continue;
+        VString *message = reinterpret_cast<VString *>(
+            GetRefField(reinterpret_cast<VObject *>(state.pending_exception.get()),
+                        field.offset));
+        if (message != nullptr) {
+          exception += ": ";
+          exception += message->ToModifiedUtf8();
+        }
+        break;
+      }
+    }
+  }
+  __android_log_print(ANDROID_LOG_WARN, "NestVmInsets", "%s %s", prefix,
+                      exception.c_str());
+#else
+  (void)state;
+  (void)prefix;
+#endif
+}
+
 Value ViewRequestApplyInsets(VMState &state, VObject *self, const Value *args,
                              size_t n, bool *ok) {
   (void)args;
   (void)n;
   *ok = true;
-  auto found = state.guest.view.view_insets_listener.find(self);
-  if (found == state.guest.view.view_insets_listener.end() ||
-      found->second == nullptr) {
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_WARN, "NestVmInsets",
-                        "request without listener self=%p",
-                        static_cast<void *>(self));
-#endif
+  VObject *listener = ResolveViewInsetsListener(state, self);
+  if (listener == nullptr) {
     return Value{};
   }
-  VObject *listener = found->second;
   Value insets = ViewGetRootWindowInsets(state, self, nullptr, 0, ok);
   if (!*ok || insets.ref == nullptr) {
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_WARN, "NestVmInsets",
-                        "request got null insets");
-#endif
+    state.ClearException();
+    *ok = true;
     return Value{};
   }
   Value call[2] = {};
@@ -2828,33 +2888,31 @@ Value ViewRequestApplyInsets(VMState &state, VObject *self, const Value *args,
   if (!CallVirtual(state, listener, "onApplyWindowInsets",
                    {"Landroid/view/View;", "Landroid/view/WindowInsets;"},
                    "Landroid/view/WindowInsets;", call, 2, &result)) {
-#if defined(__ANDROID__)
-    std::string exception = "unknown";
-    if (state.pending_exception != nullptr &&
-        state.pending_exception->klass != nullptr) {
-      exception = state.pending_exception->klass->descriptor;
-      for (VClass *k = state.pending_exception->klass; k != nullptr;
-           k = k->super_class) {
-        for (const VField &field : k->instance_fields) {
-          if (field.name != "detailMessage")
-            continue;
-          VString *message = reinterpret_cast<VString *>(
-              GetRefField(reinterpret_cast<VObject *>(state.pending_exception.get()),
-                          field.offset));
-          if (message != nullptr) {
-            exception += ": ";
-            exception += message->ToModifiedUtf8();
-          }
-          break;
-        }
-      }
-    }
-    __android_log_print(ANDROID_LOG_WARN, "NestVmInsets",
-                        "listener dispatch failed %s", exception.c_str());
-#endif
+    LogInsetsDispatchFailure(state, "listener dispatch failed:");
     state.ClearException();
   }
   return result;
+}
+
+// AOSP ViewRootImpl dispatchApplyInsets：窗口 attach 后从根 View 向子树派发
+// 根窗口 insets。ViewGroup 覆写会继续遍历子节点，根节点 listener 正常收到
+// 与直装一致的窗口 inset。
+void DispatchViewWindowInsets(VMState &state, VObject *root) {
+  if (root == nullptr) return;
+  bool ok = true;
+  Value insets = ViewGetRootWindowInsets(state, root, nullptr, 0, &ok);
+  if (!ok || insets.ref == nullptr) {
+    state.ClearException();
+    return;
+  }
+  Value call[1] = {insets};
+  Value result{};
+  if (!CallVirtual(state, root, "dispatchApplyWindowInsets",
+                   {"Landroid/view/WindowInsets;"},
+                   "Landroid/view/WindowInsets;", call, 1, &result)) {
+    LogInsetsDispatchFailure(state, "root dispatch failed:");
+    state.ClearException();
+  }
 }
 
 // View.getWindowInsetsController()（API 30）：androidx

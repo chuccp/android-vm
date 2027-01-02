@@ -198,6 +198,26 @@ final class McpVmGateway {
         });
     }
 
+    static JSONObject launchActivity(String packageOrName, String activityClass) throws Exception {
+        return call(activity -> {
+            ApkCatalog catalog = activity.mcpCatalog();
+            ApkEntry entry = findPackageOrName(catalog, packageOrName);
+            if (entry == null) throw new IllegalArgumentException("package not found: " + packageOrName);
+            if (activity.mcpIsRunning()) {
+                throw new IllegalStateException("stop the running app before launching a specific activity");
+            }
+            String target = activityClass.trim();
+            if (target.startsWith(".")) target = entry.packageName + target;
+            activity.mcpLaunchApkActivity(entry.apk.getName(), target);
+            return new JSONObject()
+                    .put("package", entry.packageName)
+                    .put("apk", entry.apk.getName())
+                    .put("activity", target)
+                    .put("launched", true)
+                    .put("already_running", false);
+        });
+    }
+
     static JSONObject stop(String packageOrName) throws Exception {
         return call(activity -> {
             JSONObject status = statusOnMain(activity);

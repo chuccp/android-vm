@@ -17,6 +17,8 @@ jstring NativeFontString(JNIEnv* env, jclass, jlong id);
 jstring NativeFontText(JNIEnv* env, jclass, jlong id);
 void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat width,
                         jintArray metrics, jboolean metrics_ok);
+void NativeFontCompleteText(JNIEnv* env, jclass, jlong id, jlong handle,
+                            jstring text);
 jint NativeFontColor(JNIEnv* env, jclass, jlong id);
 jint NativeFontAlign(JNIEnv* env, jclass, jlong id);
 jfloat NativeFontX(JNIEnv* env, jclass, jlong id);

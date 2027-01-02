@@ -1242,6 +1242,19 @@ public final class Parcel {
         putIntAt(lengthPos, end - start);
     }
 
+    public void writePersistableBundle(PersistableBundle value) {
+        writeBundle(value == null ? null : new Bundle());
+    }
+
+    public PersistableBundle readPersistableBundle() {
+        return readPersistableBundle(null);
+    }
+
+    public PersistableBundle readPersistableBundle(ClassLoader loader) {
+        readBundle(loader);
+        return null;
+    }
+
     public Bundle readBundle() {
         return readBundle(null);
     }

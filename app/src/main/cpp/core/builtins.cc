@@ -73,6 +73,7 @@
 #include "core/builtins_api/runtime_primitives.h"
 #include "core/builtins_api/io.h"
 #include "core/builtins_api/bitmapfactory.h"
+#include "core/builtins_api/glutils.h"
 #include "core/builtins_api/surface_texture.h"
 #include "core/builtins_api/exceptions.h"
 #include "core/builtins_api/ref.h"
@@ -721,6 +722,40 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljava/io/VmFileIO;", "fileOutputStreamWriteBytes",
        {"Ljava/io/FileOutputStream;", "[B", "I", "I", "Z"}, "V",
        ForwardInstanceIntrinsic<FOSWriteBytes>},
+      {"Landroid/net/VmHostLocalSocket;", "create", {"I"}, "I", VmLocalSocketCreate},
+      {"Landroid/net/VmHostLocalSocket;", "bind",
+       {"I", "Ljava/lang/String;", "I"}, "V", VmLocalSocketBind},
+      {"Landroid/net/VmHostLocalSocket;", "listen", {"I", "I"}, "V",
+       VmLocalSocketListen},
+      {"Landroid/net/VmHostLocalSocket;", "accept", {"I"}, "I",
+       VmLocalSocketAccept},
+      {"Landroid/net/VmHostLocalSocket;", "connect",
+       {"I", "Ljava/lang/String;", "I", "I"}, "V", VmLocalSocketConnect},
+      {"Landroid/net/VmHostLocalSocket;", "read",
+       {"I", "[B", "I", "I", "I"}, "I", VmLocalSocketRead},
+      {"Landroid/net/VmHostLocalSocket;", "readWithFds",
+       {"I", "[B", "I", "I", "I", "[I"}, "I", VmLocalSocketReadWithFds},
+      {"Landroid/net/VmHostLocalSocket;", "writeWithFds",
+       {"I", "[B", "I", "I", "[I"}, "V", VmLocalSocketWriteWithFds},
+      {"Landroid/net/VmHostLocalSocket;", "write",
+       {"I", "[B", "I", "I"}, "V", VmLocalSocketWrite},
+      {"Landroid/net/VmHostLocalSocket;", "available", {"I"}, "I",
+       VmLocalSocketAvailable},
+      {"Landroid/net/VmHostLocalSocket;", "close", {"I"}, "V", VmLocalSocketClose},
+      {"Landroid/net/VmHostLocalSocket;", "shutdown", {"I", "I"}, "V",
+       VmLocalSocketShutdown},
+      {"Landroid/net/VmHostLocalSocket;", "setBufferSize",
+       {"I", "I", "I"}, "V", VmLocalSocketSetBufferSize},
+      {"Landroid/net/VmHostLocalSocket;", "getBufferSize", {"I", "I"}, "I",
+       VmLocalSocketGetBufferSize},
+      {"Landroid/net/VmHostLocalSocket;", "peerCredentials", {"I"}, "[I",
+       VmLocalSocketPeerCredentials},
+      {"Landroid/net/VmHostLocalSocket;", "socketName",
+       {"I", "Z"}, "Ljava/lang/String;", VmLocalSocketSocketName},
+      {"Landroid/net/VmHostLocalSocket;", "wrapFileDescriptor",
+       {"I"}, "Ljava/io/FileDescriptor;", VmLocalSocketWrapFileDescriptor},
+      {"Landroid/net/VmHostLocalSocket;", "fdFromFileDescriptor",
+       {"Ljava/io/FileDescriptor;"}, "I", VmLocalSocketFdFromFileDescriptor},
       {"Ljava/net/VmPlainSocketImpl;", "socketCreate",
        {"Ljava/net/PlainSocketImpl;", "Z"}, "V",
        ForwardInstanceIntrinsic<NetSocketCreate>},
@@ -1066,6 +1101,12 @@ void BindWellKnownNatives(VClass* klass) {
       {"Ljavax/net/ssl/VmTls;", "close", {"J"}, "V", TlsNativeClose},
       {"Ljavax/net/ssl/VmTls;", "trustAnchors", {}, "Ljava/lang/String;",
        TlsNativeTrustAnchors},
+      {"Landroid/opengl/GLUtils;", "texImage2D",
+       {"I", "I", "I", "Landroid/graphics/Bitmap;", "I", "I"}, "V",
+       GlUtilsTexImage2D},
+      {"Landroid/opengl/GLUtils;", "texSubImage2D",
+       {"I", "I", "I", "I", "Landroid/graphics/Bitmap;", "I", "I"}, "V",
+       GlUtilsTexSubImage2D},
       {"Ljava/lang/VmFence;", "acquire", {}, "V", VmFenceAcquire},
       {"Ljava/lang/VmFence;", "release", {}, "V", VmFenceRelease},
       {"Ljava/lang/VmFence;", "acqRel", {}, "V", VmFenceAcqRel},
@@ -1766,6 +1807,12 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(string, "format",
                          {"Ljava/util/Locale;", "Ljava/lang/String;", "[Ljava/lang/Object;"},
                          "Ljava/lang/String;", stat, StrFormatLocale);
+      AddIntrinsicMethod(string, "join",
+                         {"Ljava/lang/CharSequence;", "[Ljava/lang/CharSequence;"},
+                         "Ljava/lang/String;", stat, StrJoinArray);
+      AddIntrinsicMethod(string, "join",
+                         {"Ljava/lang/CharSequence;", "Ljava/lang/Iterable;"},
+                         "Ljava/lang/String;", stat, StrJoinIterable);
       AddIntrinsicMethod(string, "intern", {}, "Ljava/lang/String;", pub_final, StrIntern);
     }
 
@@ -2358,6 +2405,8 @@ void RegisterBuiltins(ClassLinker* linker) {
       AddIntrinsicMethod(jl_method, "getTypeParameters", {},
                          "[Ljava/lang/reflect/TypeVariable;", pub,
                          MethodGetTypeParameters);
+      AddIntrinsicMethod(jl_method, "getDefaultValue", {}, "Ljava/lang/Object;", pub,
+                         MethodGetDefaultValue);
       AddIntrinsicMethod(jl_method, "invoke",
                          {"Ljava/lang/Object;", "[Ljava/lang/Object;"},
                          "Ljava/lang/Object;", pub, MethodInvoke);

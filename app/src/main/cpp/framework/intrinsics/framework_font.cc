@@ -67,6 +67,7 @@ struct HostFontRequest {
   int32_t width_px = 0;
   int32_t height_px = 0;
   float scale_x = 1.0f;
+  std::string result;
   std::vector<uint32_t> pixels;
 };
 
@@ -296,6 +297,35 @@ bool RequestHostFont(int op, int style, float size, int64_t base, const std::str
   return true;
 }
 
+bool RequestHostFontString(int op, int style, float size, int64_t base,
+                           const std::string& str, const std::u16string& text,
+                           std::string* out_result, int64_t* out_handle,
+                           int timeout_ms) {
+  if (HostJavaVM() == nullptr) return false;
+  std::shared_ptr<HostFontRequest> req;
+  {
+    std::lock_guard<std::mutex> lk(g_font_mu);
+    req = std::make_shared<HostFontRequest>();
+    req->id = g_font_next_id++;
+    req->op = op;
+    req->style = style;
+    req->size = size;
+    req->base = base;
+    req->str = str;
+    req->text = text;
+    g_font_pending.push_back(req);
+  }
+  g_font_cv.notify_all();
+  std::unique_lock<std::mutex> lk(g_font_mu);
+  if (!g_font_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                          [&] { return req->done; })) {
+    return false;
+  }
+  if (out_handle != nullptr) *out_handle = req->handle;
+  if (out_result != nullptr) *out_result = req->result;
+  return true;
+}
+
 bool RenderHostText(int64_t base, float size, float scale_x, uint32_t color,
                     int32_t align, float x, float y, int32_t width, int32_t height,
                     const std::u16string& text, uint32_t* out_pixels,
@@ -396,6 +426,18 @@ void HostFontComplete(uint64_t id, int64_t handle, float width, const int32_t* m
   if (req->metrics_ok) {
     for (int i = 0; i < 5; i++) req->metrics[i] = metrics[i];
   }
+  req->done = true;
+  g_font_inflight.erase(it);
+  g_font_cv.notify_all();
+}
+
+void HostFontCompleteText(uint64_t id, int64_t handle, const std::string& text) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  auto it = g_font_inflight.find(id);
+  if (it == g_font_inflight.end()) return;
+  std::shared_ptr<HostFontRequest> req = it->second;
+  req->handle = handle;
+  req->result = text;
   req->done = true;
   g_font_inflight.erase(it);
   g_font_cv.notify_all();
@@ -694,6 +736,50 @@ Value VmHostFontsFontMetrics(VMState& state, VObject* self, const Value* args, s
     arr->store_raw(i, static_cast<uint32_t>(metrics[i]));
   }
   r.i = 1;
+  return r;
+}
+
+Value VmHostFontsSystemFontTable(VMState& state, VObject* self, const Value* args,
+                                 size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  std::string table;
+  if (!RequestHostFontString(kFontOpListSystemFonts, 0, 0.0f, 0, std::string(),
+                             std::u16string(), &table, nullptr)) {
+    return r;
+  }
+  if (table.empty()) return r;
+  r.ref = reinterpret_cast<ObjHeader*>(
+      state.linker->AllocString(std::u16string(table.begin(), table.end())));
+  return r;
+}
+
+Value VmHostFontsShapeTextRun(VMState& state, VObject* self, const Value* args,
+                              size_t n, bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 4 || args[2].ref == nullptr || args[3].ref == nullptr) return r;
+  VString* s = static_cast<VString*>(args[2].ref);
+  std::u16string text(reinterpret_cast<const char16_t*>(s->chars()),
+                      static_cast<size_t>(s->length));
+  std::string path;
+  int64_t glyph_count = 0;
+  if (!RequestHostFontString(kFontOpShapeTextRun, 0, args[1].f, args[0].l,
+                             std::string(), text, &path, &glyph_count)) {
+    return r;
+  }
+  VArray* out = reinterpret_cast<VArray*>(args[3].ref);
+  if (out->length > 0) {
+    out->store_raw(0, static_cast<uint32_t>(glyph_count));
+  }
+  if (!path.empty()) {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        state.linker->AllocString(std::u16string(path.begin(), path.end())));
+  }
   return r;
 }
 

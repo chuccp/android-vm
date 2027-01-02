@@ -39,6 +39,15 @@ public final class R {
         public static final int state_checkable = 16842911;
         public static final int state_checked = 16842912;
         public static final int state_window_focused = 16842909;
+        public static final int buttonStyle = 16842824;
+        public static final int textAppearance = 16842804;
+        public static final int textAppearanceButton = 16843271;
+        public static final int textAllCaps = 16843660;
+        public static final int textViewStyle = 16842884;
+        public static final int textColor = 16842904;
+        public static final int textColorTertiary = 16843282;
+        public static final int editTextStyle = 16842862;
+        public static final int colorControlNormal = 16843817;
     }
 
     public final class id {

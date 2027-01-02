@@ -21,4 +21,10 @@ public class LoadedApk {
     public LoadedApk() {
         mClassLoader = VmClassLoader.get();
     }
+
+    /** AOSP LoadedApk.getClassLoader()：返回应用类加载器。 */
+    public ClassLoader getClassLoader() {
+        if (mClassLoader == null) mClassLoader = VmClassLoader.get();
+        return mClassLoader;
+    }
 }

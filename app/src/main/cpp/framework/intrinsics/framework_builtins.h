@@ -129,7 +129,8 @@ int32_t GetViewNextFocusId(VMState& state, VObject* view, int direction);
 void GetViewNextFocusIds(VMState& state, VObject* view, int32_t out_ids[4]);
 void SetViewFocusListener(VMState& state, VObject* view, ObjHeader* listener);
 ObjHeader* GetViewFocusListener(VMState& state, VObject* view);
-bool RequestViewFocus(VMState& state, VObject* view);
+bool RequestViewFocus(VMState& state, VObject* view, int direction = 130,
+                      ObjHeader* previously_focused_rect = nullptr);
 void ClearViewFocus(VMState& state);
 void SetViewScale(VMState& state, VObject* view, float x, float y);
 void SetViewScaleX(VMState& state, VObject* view, float x);
@@ -313,6 +314,13 @@ struct StartingWindowTheme {
 bool ResolveStartingWindowTheme(const std::string& apk, int32_t theme_res_id,
                                 int32_t app_icon_res, StartingWindowTheme* out);
 
+// Activity 内容视图对应的窗口 decor 及其背景（窗口背景真实语义在 decor 上，
+// 宿主以内容根为渲染根，需要在快照时把 decor 背景镜像到无自背景的内容根）。
+VObject* ActivityWindowDecorForContentView(VMState& state, VObject* content_view);
+ObjHeader* ActivityWindowBackgroundForContent(VMState& state, VObject* content_view);
+// decor 背景仅以纯色 mBackgroundColor 存在时的取色（快照根背景回退）。
+int32_t ActivityWindowBackgroundColorForContent(VMState& state, VObject* content_view);
+
 // 解析主题 android:windowBackground：返回颜色或资源 id（供首帧后窗口背景绘制）。
 bool ResolveWindowBackgroundTheme(const std::string& apk, int32_t theme_res_id,
                                   uint32_t* out_color, int32_t* out_resource_id);
@@ -321,10 +329,25 @@ bool ResolveWindowBackgroundTheme(const std::string& apk, int32_t theme_res_id,
 // theme cannot inherit the guest APK's Theme).
 bool ResolveThemeColorAttr(const std::string& apk, int32_t theme_res_id,
                            uint32_t attr_id, uint32_t* out_color);
+// 主题属性为资源引用（例如 style=?attr/headersVerticalGridStyle）时取目标资源 id。
+bool ResolveThemeReferenceAttr(const std::string& apk, int32_t theme_res_id,
+                               uint32_t attr_id, uint32_t* out_res_id);
+// 通用主题属性取值：解析 ?attr/... 到最终类型/数据（维度、颜色、字符串、布尔等）。
+bool ResolveThemeAttrValue(const std::string& apk, int32_t theme_res_id,
+                           uint32_t attr_id, uint8_t* out_type,
+                           uint32_t* out_data, std::string* out_string);
 
 // 解析主题里的布尔/整数属性（如 android:windowLightStatusBar / windowFullscreen）。
 bool ResolveThemeBoolAttr(const std::string& apk, int32_t theme_res_id,
                           uint32_t attr_id, bool* out_value);
+// 解析主题 defStyleAttr -> textAppearance -> bool 属性（如 Button textAllCaps）。
+bool ResolveThemeStyleBoolAttr(const std::string& apk, int32_t theme_res_id,
+                               uint32_t def_style_attr, uint32_t text_appearance_attr,
+                               uint32_t bool_attr, bool* out_value);
+// 解析主题 defStyleAttr -> textAppearance -> color 属性。
+bool ResolveThemeStyleColorAttr(const std::string& apk, int32_t theme_res_id,
+                                uint32_t def_style_attr, uint32_t text_appearance_attr,
+                                uint32_t color_attr, uint32_t* out_color);
 
 // PackageManager.resolveContentProvider 数据源（manifest ProviderEntry ->
 // ProviderInfo 实例，authority 键注册表；AOSP PMS 查询面 VM 等价）。实例经

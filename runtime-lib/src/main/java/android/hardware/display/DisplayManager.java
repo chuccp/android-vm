@@ -22,16 +22,24 @@ public final class DisplayManager {
     public DisplayManager() {
     }
 
-    public android.view.Display getDisplay(int a0) {
-        return null;
+    private static android.view.Display defaultDisplay() {
+        return new android.view.Display(android.content.VmContext.widthPixels(),
+                android.content.VmContext.heightPixels());
+    }
+
+    public android.view.Display getDisplay(int displayId) {
+        return displayId == android.view.Display.DEFAULT_DISPLAY ? defaultDisplay() : null;
     }
 
     public android.view.Display[] getDisplays() {
-        return null;
+        return new android.view.Display[] { defaultDisplay() };
     }
 
-    public android.view.Display[] getDisplays(java.lang.String a0) {
-        return null;
+    public android.view.Display[] getDisplays(java.lang.String category) {
+        if (category == null || category.isEmpty()) {
+            return getDisplays();
+        }
+        return new android.view.Display[0];
     }
 
     public void registerDisplayListener(android.hardware.display.DisplayManager.DisplayListener a0, android.os.Handler a1) {

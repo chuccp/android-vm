@@ -93,6 +93,9 @@ class Canvas {
   void Restore();
   void RestoreToCount(int32_t count);
   bool ClipRectF(float l, float t, float r, float b);
+  // Region.Op 语义（ordinal 同 android.graphics.Region.Op）：INTERSECT=1，
+  // DIFFERENCE=0 时把矩形从当前裁剪中扣除（用 EVEN_ODD 路径表达非矩形差集）。
+  bool ClipRectOp(float l, float t, float r, float b, int32_t op);
   // Canvas(Bitmap) clipPath：把路径在设备空间光栅化为覆盖掩码并交给
   // 后续像素写入检查（外置像素面没有 Skia clip stack）。
   void ClipPathMask(const std::vector<float>& commands, int32_t fill_type);

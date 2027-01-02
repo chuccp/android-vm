@@ -115,6 +115,7 @@ public abstract class Context {
     public static final String SERIAL_SERVICE = "serial";
     public static final String SHORTCUT_SERVICE = "shortcut";
     public static final String STATUS_BAR_SERVICE = "statusbar";
+    public static final String CONTENT_CAPTURE_MANAGER_SERVICE = "content_capture";
     public static final String STORAGE_SERVICE = "storage";
     public static final String STORAGE_STATS_SERVICE = "storagestats";
     public static final String SYSTEM_HEALTH_SERVICE = "systemhealth";
@@ -657,6 +658,21 @@ public abstract class Context {
         if (USER_SERVICE.equals(name)) {
             return sUserManager;
         }
+        if (STATUS_BAR_SERVICE.equals(name)) {
+            return android.app.StatusBarManager.getInstance();
+        }
+        if (CONTENT_CAPTURE_MANAGER_SERVICE.equals(name)) {
+            return android.view.contentcapture.ContentCaptureManager.getInstance();
+        }
+        if (CROSS_PROFILE_APPS_SERVICE.equals(name)) {
+            return android.content.pm.CrossProfileApps.getInstance();
+        }
+        if (GAME_SERVICE.equals(name)) {
+            return android.app.GameManager.getInstance();
+        }
+        if (DEVICE_POLICY_SERVICE.equals(name)) {
+            return sDevicePolicyManager;
+        }
         return null;
     }
 
@@ -697,6 +713,21 @@ public abstract class Context {
         if (serviceClass == android.os.UserManager.class) {
             return USER_SERVICE;
         }
+        if (serviceClass == android.app.StatusBarManager.class) {
+            return STATUS_BAR_SERVICE;
+        }
+        if (serviceClass == android.view.contentcapture.ContentCaptureManager.class) {
+            return CONTENT_CAPTURE_MANAGER_SERVICE;
+        }
+        if (serviceClass == android.content.pm.CrossProfileApps.class) {
+            return CROSS_PROFILE_APPS_SERVICE;
+        }
+        if (serviceClass == android.app.GameManager.class) {
+            return GAME_SERVICE;
+        }
+        if (serviceClass == android.app.admin.DevicePolicyManager.class) {
+            return DEVICE_POLICY_SERVICE;
+        }
         return null;
     }
 
@@ -706,6 +737,8 @@ public abstract class Context {
     private static final android.app.KeyguardManager sKeyguardManager = new android.app.KeyguardManager();
     private static final android.app.NotificationManager sNotificationManager = new android.app.NotificationManager();
     private static final android.os.UserManager sUserManager = new android.os.UserManager();
+    private static final android.app.admin.DevicePolicyManager sDevicePolicyManager =
+            new android.app.admin.DevicePolicyManager();
 
     public CharSequence getText(int resId) {
         // 资源文本是宿主提供的能力，经 VmContext 解析；失败回落 guest Resources。

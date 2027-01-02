@@ -4,6 +4,38 @@ import android.content.ComponentName;
 import android.content.Intent;
 
 public class PackageManager {
+    public static final String FEATURE_AUDIO_LOW_LATENCY = "android.hardware.audio.low_latency";
+    public static final String FEATURE_BLUETOOTH = "android.hardware.bluetooth";
+    public static final String FEATURE_BLUETOOTH_LE = "android.hardware.bluetooth_le";
+    public static final String FEATURE_CAMERA = "android.hardware.camera";
+    public static final String FEATURE_CAMERA_ANY = "android.hardware.camera.any";
+    public static final String FEATURE_CAMERA_AUTOFOCUS = "android.hardware.camera.autofocus";
+    public static final String FEATURE_CAMERA_FLASH = "android.hardware.camera.flash";
+    public static final String FEATURE_CAMERA_FRONT = "android.hardware.camera.front";
+    public static final String FEATURE_LOCATION = "android.hardware.location";
+    public static final String FEATURE_LOCATION_GPS = "android.hardware.location.gps";
+    public static final String FEATURE_LOCATION_NETWORK = "android.hardware.location.network";
+    public static final String FEATURE_MICROPHONE = "android.hardware.microphone";
+    public static final String FEATURE_NFC = "android.hardware.nfc";
+    public static final String FEATURE_NFC_HOST_CARD_EMULATION = "android.hardware.nfc.hce";
+    public static final String FEATURE_SENSOR_ACCELEROMETER = "android.hardware.sensor.accelerometer";
+    public static final String FEATURE_SENSOR_GYROSCOPE = "android.hardware.sensor.gyroscope";
+    public static final String FEATURE_SENSOR_LIGHT = "android.hardware.sensor.light";
+    public static final String FEATURE_SENSOR_PROXIMITY = "android.hardware.sensor.proximity";
+    public static final String FEATURE_TELEPHONY = "android.hardware.telephony";
+    public static final String FEATURE_TELEPHONY_CDMA = "android.hardware.telephony.cdma";
+    public static final String FEATURE_TELEPHONY_GSM = "android.hardware.telephony.gsm";
+    public static final String FEATURE_TOUCHSCREEN = "android.hardware.touchscreen";
+    public static final String FEATURE_TOUCHSCREEN_MULTITOUCH = "android.hardware.touchscreen.multitouch";
+    public static final String FEATURE_USB_ACCESSORY = "android.hardware.usb.accessory";
+    public static final String FEATURE_USB_HOST = "android.hardware.usb.host";
+    public static final String FEATURE_WIFI = "android.hardware.wifi";
+    public static final String FEATURE_WIFI_DIRECT = "android.hardware.wifi.direct";
+    public static final String FEATURE_WIFI_P2P = FEATURE_WIFI_DIRECT;
+
+    /** AOSP 隐藏字段：部分系统库通过 JNI 读取。 */
+    public IPackageManager mPM;
+
     /** API 33+ int-flag wrapper overloads used by modern AndroidX/Compose code. */
     public static final class PackageInfoFlags {
         private final long mValue;
@@ -146,7 +178,14 @@ public class PackageManager {
 
     public ActivityInfo getActivityInfo(ComponentName component, int flags)
             throws NameNotFoundException {
-        throw new NameNotFoundException(String.valueOf(component));
+        if (component == null) {
+            throw new NullPointerException("component");
+        }
+        ActivityInfo info = android.content.VmIdentity.getActivityInfo(component, flags);
+        if (info == null) {
+            throw new NameNotFoundException(component.toString());
+        }
+        return info;
     }
 
     public Intent getLaunchIntentForPackage(String packageName) {

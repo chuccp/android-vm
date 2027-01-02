@@ -26,6 +26,10 @@ public class BitmapDrawable extends Drawable {
             ? android.content.VmContext.densityDpi()
             : DisplayMetrics.DENSITY_DEVICE_STABLE;
     private int mGravity = android.view.Gravity.FILL;
+    public int mNinePatchPaddingLeft;
+    public int mNinePatchPaddingTop;
+    public int mNinePatchPaddingRight;
+    public int mNinePatchPaddingBottom;
 
     public BitmapDrawable() {
     }
@@ -133,6 +137,19 @@ public class BitmapDrawable extends Drawable {
     @Override
     public int getIntrinsicHeight() {
         return mBitmap != null ? mBitmap.getScaledHeight(mTargetDensity) : -1;
+    }
+
+    @Override
+    public boolean getPadding(Rect padding) {
+        if (padding == null) return false;
+        if (mNinePatchPaddingLeft != 0 || mNinePatchPaddingTop != 0
+                || mNinePatchPaddingRight != 0 || mNinePatchPaddingBottom != 0) {
+            padding.set(mNinePatchPaddingLeft, mNinePatchPaddingTop,
+                    mNinePatchPaddingRight, mNinePatchPaddingBottom);
+            return true;
+        }
+        padding.set(0, 0, 0, 0);
+        return false;
     }
 
     @Override

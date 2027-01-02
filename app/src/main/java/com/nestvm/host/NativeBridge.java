@@ -36,6 +36,7 @@ public final class NativeBridge {
 
     public static native void nativeFontComplete(long id, long handle, float width,
                                                  int[] metrics, boolean metricsOk);
+    public static native void nativeFontCompleteText(long id, long handle, String text);
     public static native int nativeFontColor(long id);
 
     public static native int nativeFontAlign(long id);

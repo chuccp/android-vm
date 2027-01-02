@@ -258,6 +258,10 @@ public class Resources {
     }
 
     public static class Theme {
+        public boolean resolveAttribute(int resid, TypedValue outValue, boolean resolveRefs) {
+            return false;
+        }
+
         public TypedArray obtainStyledAttributes(int[] attrs) {
             return new TypedArray(null, new int[0], new int[0], 0);
         }

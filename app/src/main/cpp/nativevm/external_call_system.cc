@@ -495,7 +495,8 @@ bool NativeRuntime::ExternalCallContext::DispatchSystemAndLogging(
   }
   if (name == "__android_log_write") {
     const std::string tag = read_string(cpu.ReadX(1));
-    const std::string message = read_string(cpu.ReadX(2));
+    const uint64_t msg_ptr = cpu.ReadX(2);
+    const std::string message = read_string(msg_ptr);
     return finish(set_result(static_cast<uint64_t>(
         EmitGuestLog(static_cast<int>(cpu.ReadX(0)), tag, message))));
   }

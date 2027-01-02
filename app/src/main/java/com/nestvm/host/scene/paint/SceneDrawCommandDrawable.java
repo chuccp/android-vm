@@ -18,8 +18,10 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 
+import com.nestvm.host.platform.FontBridge;
 import com.nestvm.host.scene.model.SceneResource;
 
 import java.nio.ByteBuffer;
@@ -431,6 +433,15 @@ public final class SceneDrawCommandDrawable extends Drawable {
         paint.setTextAlign(ALIGNS[Math.max(0,
                 Math.min(command.i[2], ALIGNS.length - 1))]);
         paint.setLetterSpacing(command.i[3] / 4096f);
+        // guest 文本绘制会携带 Typeface 句柄（i[4..5] 低/高 32 位）和
+        // textScaleX（f[1]）。不绑定字体时，APK 自带图标字体的私有区码点
+        // 在宿主默认字体里没有字形，会退化成方框占位。
+        long fontHandle = (command.i[4] & 0xffffffffL)
+                | (((long) command.i[5]) << 32);
+        Typeface typeface = fontHandle != 0 ? FontBridge.get(fontHandle) : null;
+        paint.setTypeface(typeface);
+        float scaleX = command.f[1];
+        paint.setTextScaleX(scaleX > 0f ? scaleX : 1f);
         applyColor(command.color);
         canvas.drawText(command.text, command.i[0], command.i[1], paint);
         canvas.restore();

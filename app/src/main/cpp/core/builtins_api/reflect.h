@@ -110,6 +110,8 @@ Value MethodGetGenericReturnType(VMState& state, VObject* self, const Value* arg
                                  bool* ok);
 Value MethodGetTypeParameters(VMState& state, VObject* self, const Value* args, size_t n,
                               bool* ok);
+Value MethodGetDefaultValue(VMState& state, VObject* self, const Value* args, size_t n,
+                            bool* ok);
 Value MethodGetParameterTypes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value MethodGetParameterAnnotations(VMState& state, VObject* self, const Value* args, size_t n,
                                     bool* ok);

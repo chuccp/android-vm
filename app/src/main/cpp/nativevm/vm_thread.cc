@@ -304,10 +304,17 @@ GuestThread *GuestThreadManager::CreateThread(
       !address_space_.WriteU64(thread_pointer - 3 * sizeof(uint64_t), 0) ||
       !address_space_.WriteU64(dtv_address, 0) ||
       !address_space_.WriteU64(dtv_address + sizeof(uint64_t), 0) ||
-      !address_space_.WriteU64(identity, kPthreadIdentityMagic) ||
-      !address_space_.WriteU64(identity + 8, tid) ||
-      !address_space_.WriteU64(identity + 16, stack_base) ||
-      !address_space_.WriteU64(identity + 24, requested_stack_size)) {
+      // 与 bionic pthread_internal_t 的前置字段对齐：
+      // +0 next（遍历线程链表用，必须为 0）、+8 prev、+16 tid/cached_pid。
+      // VM 自身的魔数/tid/栈信息放到独立偏移，避免外部库遍历线程链表时
+      // 把魔数误当成 next 指针。
+      !address_space_.WriteU64(identity, 0) ||
+      !address_space_.WriteU64(identity + 8, 0) ||
+      !address_space_.WriteU64(identity + 16, tid) ||
+      !address_space_.WriteU64(identity + 24, tid) ||
+      !address_space_.WriteU64(identity + 32, kPthreadIdentityMagic) ||
+      !address_space_.WriteU64(identity + 40, stack_base) ||
+      !address_space_.WriteU64(identity + 48, requested_stack_size)) {
     if (error != nullptr)
       *error = "nativevm: failed to initialize Guest TLS";
     return nullptr;
@@ -343,9 +350,9 @@ GuestThread *GuestThreadManager::Find(uint32_t tid) {
 GuestThread *GuestThreadManager::FindByPthread(uint64_t identity) {
   uint64_t magic = 0;
   uint64_t tid = 0;
-  if (identity == 0 || !address_space_.ReadU64(identity, &magic) ||
+  if (identity == 0 || !address_space_.ReadU64(identity + 32, &magic) ||
       magic != kPthreadIdentityMagic ||
-      !address_space_.ReadU64(identity + 8, &tid) ||
+      !address_space_.ReadU64(identity + 16, &tid) ||
       tid > std::numeric_limits<uint32_t>::max()) {
     return nullptr;
   }

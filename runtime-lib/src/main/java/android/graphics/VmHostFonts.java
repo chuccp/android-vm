@@ -21,4 +21,10 @@ public final class VmHostFonts {
     public static native float measureText(long handle, String text, float sizePx);
 
     public static native boolean fontMetrics(long handle, float sizePx, int[] out);
+
+    /** 系统字体表（每行以 U+001F 分隔 path/weight/slant/ttc/axes）。 */
+    public static native String systemFontTable();
+
+    /** 宿主 Minikin/HarfBuzz shaping：返回首字形字体路径，outGlyphCount[0]=字形数。 */
+    public static native String shapeTextRun(long handle, float sizePx, String text, int[] outGlyphCount);
 }

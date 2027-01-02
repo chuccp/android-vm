@@ -139,7 +139,7 @@ public final class KeyGenParameterSpec implements java.security.spec.AlgorithmPa
         return null;
     }
 
-    public final class Builder {
+    public static final class Builder {
 
         public Builder() {
         }
@@ -148,123 +148,123 @@ public final class KeyGenParameterSpec implements java.security.spec.AlgorithmPa
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setKeySize(int a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setAlgorithmParameterSpec(java.security.spec.AlgorithmParameterSpec a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setCertificateSubject(javax.security.auth.x500.X500Principal a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setCertificateSerialNumber(java.math.BigInteger a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setCertificateNotBefore(java.util.Date a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setCertificateNotAfter(java.util.Date a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setKeyValidityStart(java.util.Date a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setKeyValidityEnd(java.util.Date a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setKeyValidityForOriginationEnd(java.util.Date a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setKeyValidityForConsumptionEnd(java.util.Date a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setDigests(java.lang.String[] a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setMgf1Digests(java.lang.String[] a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setEncryptionPaddings(java.lang.String[] a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setSignaturePaddings(java.lang.String[] a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setBlockModes(java.lang.String[] a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setRandomizedEncryptionRequired(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUserAuthenticationRequired(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUserConfirmationRequired(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUserAuthenticationValidityDurationSeconds(int a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUserAuthenticationParameters(int a0, int a1) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUserPresenceRequired(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setAttestationChallenge(byte[] a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setDevicePropertiesAttestationIncluded(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUserAuthenticationValidWhileOnBody(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setInvalidatedByBiometricEnrollment(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setIsStrongBoxBacked(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setUnlockedDeviceRequired(boolean a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setMaxUsageCount(int a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec.Builder setAttestKeyAlias(java.lang.String a0) {
-            return null;
+            return this;
         }
 
         public android.security.keystore.KeyGenParameterSpec build() {
-            return null;
+            return new android.security.keystore.KeyGenParameterSpec();
         }
     }
 }

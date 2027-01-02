@@ -2598,6 +2598,23 @@ bool StackGuardTripped(VMState& state, ExecutionContext* context) {
   if (lo == 0) return false;
   uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
   if (sp <= lo || sp - lo < kStackGuardSlack) {
+    char dbgv[PROP_VALUE_MAX] = {0};
+    const bool dbg_on = __system_property_get("debug.nestvm.mcurdbg", dbgv) > 0 &&
+                        dbgv[0] == '1';
+    if (dbg_on && context != nullptr) {
+      const auto& fs = context->frame_stack;
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmMcurDbg",
+                          "stack guard depth=%zu sp=%p lo=%p", fs.size(), (void*)sp,
+                          (void*)lo);
+      size_t printed = 0;
+      for (size_t i = fs.size(); i > 0 && printed < 40; --i) {
+        Frame* fr = fs[i - 1];
+        if (fr == nullptr || fr->method == nullptr) continue;
+        __android_log_print(ANDROID_LOG_ERROR, "NestVmMcurDbg", "  frame[%zu]=%s@%u",
+                            i - 1, MethodSigStr(fr->method).c_str(), fr->dex_pc);
+        ++printed;
+      }
+    }
     state.ThrowNew("Ljava/lang/StackOverflowError;",
                    "deep recursion (interpreter C++ stack guard)");
     return true;
@@ -3462,6 +3479,11 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
   return true;
 }
 
+static const bool g_mcur_dbg = [] {
+  char v[PROP_VALUE_MAX] = {0};
+  return __system_property_get("debug.nestvm.mcurdbg", v) > 0 && v[0] == '1';
+}();
+
 #define NESTVM_IGET_CASE(OPC, NARROW)                                                     \
   case dex::OPC: {                                                                      \
     VField* f = CachedField(method, ins[1]);                                           \
@@ -3490,7 +3512,16 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
       break;                                                                           \
     }                                                                                  \
     uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;           \
-    SetP(frame, a4, NarrowRead(Narrow::NARROW, LoadSlot(slot_ptr)));                    \
+    uint64_t loaded = NarrowRead(Narrow::NARROW, LoadSlot(slot_ptr));                   \
+    if (__builtin_expect(g_mcur_dbg && f->name == "mCurTransaction", 0)) {              \
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmMcurDbg",                           \
+                          "iget obj=%p off=%u val=%p pc=%u method=%s.%s",               \
+                          (void*)obj, f->offset, (void*)(uintptr_t)loaded, frame.dex_pc, \
+                          frame.method && frame.method->declaring                       \
+                              ? frame.method->declaring->descriptor.c_str() : "?",       \
+                          frame.method ? frame.method->name.c_str() : "?");              \
+    }                                                                                  \
+    SetP(frame, a4, loaded);                                                            \
     break;                                                                             \
   }
 
@@ -3520,7 +3551,17 @@ inline __attribute__((noinline)) bool ExecuteFieldSlow(VMState& state, Frame& fr
       break;                                                                           \
     }                                                                                  \
     uint8_t* slot_ptr = static_cast<VObject*>(obj)->field_data() + f->offset;           \
-    StoreSlot(slot_ptr, NarrowWrite(Narrow::NARROW, GetP(frame, a4)));                  \
+    uint64_t wval = NarrowWrite(Narrow::NARROW, GetP(frame, a4));                       \
+    if (__builtin_expect(g_mcur_dbg && f->name == "mCurTransaction", 0)) {              \
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmMcurDbg",                           \
+                          "iput obj=%p off=%u val=%p old=%p pc=%u method=%s.%s",        \
+                          (void*)obj, f->offset, (void*)(uintptr_t)wval,                \
+                          (void*)(uintptr_t)LoadSlot(slot_ptr), frame.dex_pc,           \
+                          frame.method && frame.method->declaring                       \
+                              ? frame.method->declaring->descriptor.c_str() : "?",       \
+                          frame.method ? frame.method->name.c_str() : "?");              \
+    }                                                                                  \
+    StoreSlot(slot_ptr, wval);                                                          \
     break;                                                                             \
   }
 
@@ -3742,6 +3783,22 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
       uint32_t handler_pc = 0;
       if (FindCatchBlock(state, frame, frame.dex_pc, &handler_pc)) {
         ObjHeader* ex = pending_exception;
+        if (__builtin_expect(g_mcur_dbg && frame.method && frame.method->name == "finishUpdate", 0)) {
+          std::string desc = ex->klass != nullptr ? ex->klass->descriptor : "?";
+          std::string msg;
+          for (VClass* k = ex->klass; k != nullptr && msg.empty(); k = k->super_class) {
+            for (auto& f : k->instance_fields) {
+              if (f.name == "detailMessage") {
+                ObjHeader* m = nullptr;
+                std::memcpy(&m, reinterpret_cast<VObject*>(ex)->field_data() + f.offset, sizeof(m));
+                if (m != nullptr) msg = static_cast<VString*>(m)->ToModifiedUtf8();
+                break;
+              }
+            }
+          }
+          __android_log_print(ANDROID_LOG_ERROR, "NestVmMcurDbg", "caught ex=%s: %s at pc=%u",
+                              desc.c_str(), msg.c_str(), frame.dex_pc);
+        }
         pending_exception = nullptr;
         frame.dex_pc = handler_pc;
         if (handler_pc < insns_size && (insns[handler_pc] & 0xffu) == dex::kMoveException) {
@@ -3756,6 +3813,10 @@ bool ExecuteFrameWithSlots(VMState& state, ExecutionContext* context,
     if (frame.dex_pc >= insns_size) return true;  // 防御：非法落出
 
     const uint32_t pc = frame.dex_pc;
+    if (__builtin_expect(g_mcur_dbg && frame.method && frame.method->name == "finishUpdate", 0)) {
+      __android_log_print(ANDROID_LOG_ERROR, "NestVmMcurDbg", "step pc=%u word=%04x", pc,
+                          static_cast<unsigned>(insns[pc]));
+    }
     const uint16_t* ins = insns + pc;
     const uint32_t u0 = ins[0];
     const uint8_t op = static_cast<uint8_t>(u0 & 0xffu);

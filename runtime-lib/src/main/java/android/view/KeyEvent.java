@@ -162,6 +162,10 @@ public class KeyEvent extends InputEvent {
         return event;
     }
 
+    public static int getMaxKeyCode() {
+        return 300;
+    }
+
     public static boolean isModifierKey(int keyCode) {
         return keyCode == KEYCODE_SHIFT_LEFT || keyCode == KEYCODE_SHIFT_RIGHT;
     }

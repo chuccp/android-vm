@@ -3,6 +3,9 @@ package android.app;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -22,6 +25,7 @@ import android.view.accessibility.AccessibilityEvent;
 /** Android Activity object state and lifecycle defaults. */
 public class Activity extends ContextThemeWrapper implements Window.Callback {
     Intent mIntent;
+    Application mApplication;
     ActivityThread mActivityThread;
     Instrumentation mInstrumentation;
     public View mContentView;
@@ -43,6 +47,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         attachBaseContext(base);
         mActivityThread = activityThread;
         mInstrumentation = instrumentation;
+        mApplication = activityThread != null ? activityThread.mInitialApplication : null;
         mIntent = intent;
         // AOSP：Activity 创建前由 ActivityThread.H 处理 LAUNCH_ACTIVITY（H 的
         // mCallback 可能被应用桥接替换）；VM 直接驱动生命周期时补上这一消息面。
@@ -56,6 +61,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         Application app = getApplication();
         if (app != null) app.dispatchActivityPreCreated(this, savedInstanceState);
         onCreate(savedInstanceState);
+        getFragmentManager().dispatchActivityCreated();
         if (app != null) app.dispatchActivityCreated(this, savedInstanceState);
         if (app != null) app.dispatchActivityPostCreated(this, savedInstanceState);
     }
@@ -64,6 +70,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         Application app = getApplication();
         if (app != null) app.dispatchActivityPreStarted(this);
         onStart();
+        getFragmentManager().dispatchStart();
         if (app != null) app.dispatchActivityStarted(this);
         if (app != null) app.dispatchActivityPostStarted(this);
     }
@@ -76,6 +83,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         Application app = getApplication();
         if (app != null) app.dispatchActivityPreResumed(this);
         onResume();
+        getFragmentManager().dispatchResume();
         if (app != null) app.dispatchActivityResumed(this);
         if (app != null) app.dispatchActivityPostResumed(this);
     }
@@ -83,6 +91,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
     protected void performPause() {
         Application app = getApplication();
         if (app != null) app.dispatchActivityPrePaused(this);
+        getFragmentManager().dispatchPause();
         onPause();
         if (app != null) app.dispatchActivityPaused(this);
         if (app != null) app.dispatchActivityPostPaused(this);
@@ -92,6 +101,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         Application app = getApplication();
         if (app != null) app.dispatchActivityPreStopped(this);
         onStop();
+        getFragmentManager().dispatchStop();
         if (app != null) app.dispatchActivityStopped(this);
         if (app != null) app.dispatchActivityPostStopped(this);
     }
@@ -99,6 +109,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
     protected void performDestroy() {
         Application app = getApplication();
         if (app != null) app.dispatchActivityPreDestroyed(this);
+        getFragmentManager().dispatchDestroy();
         onDestroy();
         if (app != null) app.dispatchActivityDestroyed(this);
         if (app != null) app.dispatchActivityPostDestroyed(this);
@@ -113,6 +124,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
     }
 
     protected void onSaveInstanceState(Bundle outState) {
+    }
+
+    protected void onRestoreInstanceState(Bundle savedInstanceState) {
     }
 
     protected void onCreate(Bundle savedInstanceState) {
@@ -277,6 +291,43 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
 
     public final CharSequence getTitle() {
         return mTitle;
+    }
+
+    /** AOSP ActivityThread：窗口默认标题来自 ActivityInfo label（回落应用 label）。 */
+    public void ensureDefaultTitle() {
+        if (mTitle != null && mTitle.length() > 0) return;
+        try {
+            PackageManager pm = getPackageManager();
+            CharSequence label = null;
+            ComponentName component = getComponentName();
+            if (pm != null && component != null) {
+                try {
+                    ActivityInfo activityInfo =
+                            pm.getActivityInfo(component, 0);
+                    if (activityInfo != null) {
+                        label = activityInfo.loadLabel(pm);
+                    }
+                } catch (Throwable ignored) {
+                    label = null;
+                }
+            }
+            if (label == null || label.length() == 0) {
+                ApplicationInfo info = getApplicationInfo();
+                if (info != null && pm != null
+                        && (info.nonLocalizedLabel != null || info.labelRes != 0)) {
+                    label = info.loadLabel(pm);
+                }
+            }
+            if (label == null || label.length() == 0) {
+                // 清单未声明 label 时，AOSP ActivityInfo.loadLabel 回退到组件类名。
+                if (component != null) label = component.getClassName();
+            }
+            if (label != null && label.length() > 0) {
+                mTitle = label;
+                if (mWindow != null) mWindow.updateActionBarTitle(mTitle);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     public void startActivity(Intent intent) {

@@ -554,6 +554,18 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
         static_cast<size_t>(cpu.ReadX(1)), static_cast<size_t>(cpu.ReadX(0)),
         error)));
   }
+  if (name == "aligned_alloc") {
+    const uint64_t alignment = cpu.ReadX(0);
+    const uint64_t size = cpu.ReadX(1);
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+      errno = EINVAL;
+      set_syscall_error(EINVAL);
+      return finish(set_result(0));
+    }
+    return finish(set_result(owner.guest_heap_->Allocate(
+        static_cast<size_t>(size),
+        static_cast<size_t>(alignment < 16 ? 16 : alignment), error)));
+  }
   if (name == "funopen") {
     const uint64_t cookie = cpu.ReadX(0);
     const uint64_t read_fn = cpu.ReadX(1);
@@ -696,10 +708,12 @@ bool NativeRuntime::ExternalCallContext::DispatchMemoryAndStdio(bool *handled) {
     guest_files_[handle] = std::move(file);
     return finish(set_result(handle));
   }
-  if (name == "fgets") {
+  if (name == "fgets" || name == "__fgets_chk") {
     const uint64_t buffer = cpu.ReadX(0);
     const int count = static_cast<int>(cpu.ReadX(1));
-    GuestFileState *file = guest_file(cpu.ReadX(2));
+    // bionic __fgets_chk(dst, size, dst_len, fp)：第 3 参仅为编译期目标大小。
+    GuestFileState *file =
+        guest_file(name == "__fgets_chk" ? cpu.ReadX(3) : cpu.ReadX(2));
     if (file == nullptr)
       return finish(set_result(0));
     if (!address_space_.IsWritable(buffer, count)) {

@@ -698,6 +698,20 @@ public class MainActivity extends Activity {
         activateGuestTask(task);
     }
 
+    /** 自动化诊断/测试入口：冷启动时指定 Activity 覆盖默认 launcher 入口。 */
+    void openGuestAppActivity(final ApkEntry app, final String activityClass) {
+        if (app == null || app.apk == null) return;
+        AppTask task = taskManager.findOrCreate(app);
+        if (task.hasLiveProcess()) {
+            task.pendingShortcut = null;
+            resumeBackgroundTask(task);
+            return;
+        }
+        task.pendingShortcut = new AppShortcut("", "", "", "", "", activityClass);
+        taskManager.suspendActiveForSwitch(task);
+        activateGuestTask(task);
+    }
+
     /** 桌面长按菜单启动应用自身快捷方式（冷启动通过 launch Intent 直达）。 */
     void openGuestAppShortcut(final ApkEntry app, final AppShortcut shortcut) {
         if (app == null || app.apk == null) return;

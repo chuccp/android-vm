@@ -38,6 +38,9 @@ public class LocationManager {
     public static final int AVAILABLE = 2;
 
     private static final LocationManager INSTANCE = new LocationManager();
+    /** AOSP 隐藏字段：部分系统库通过 JNI 读取。 */
+    private ILocationManager mService;
+
     private final Map<LocationListener, Runnable> mUpdates = new HashMap<>();
     private final Map<OnNmeaMessageListener, Handler> mNmeaListeners = new HashMap<>();
 
@@ -161,6 +164,11 @@ public class LocationManager {
 
     public boolean isLocationEnabled() {
         return VmContext.locationEnabled();
+    }
+
+    /** AOSP 定位 facade：返回当前 provider 的最近一次有效定位。 */
+    public Location getLastLocation() {
+        return getLastKnownLocation(configuredProvider());
     }
 
     public Location getLastKnownLocation(String provider) {

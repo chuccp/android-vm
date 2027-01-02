@@ -1437,12 +1437,15 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
         next_offset += sizeof(uint64_t);
         continue;
       }
+      // RELR bitmap：bit 0 为标记位，bit 1..63 依次对应 next_offset
+      // 起的连续 63 个字；处理后游标前进 63 个字。
       for (unsigned bit = 1; bit < 64; ++bit) {
-        next_offset += sizeof(uint64_t);
         if ((entry & (uint64_t{1} << bit)) == 0)
           continue;
         uint64_t value = 0;
-        const uintptr_t target = image->load_bias_ + next_offset;
+        const uintptr_t target = image->load_bias_ + next_offset +
+                                 static_cast<uintptr_t>(bit - 1) *
+                                     sizeof(uint64_t);
         if (!address_space.ReadU64(target, &value) ||
             !address_space.WriteU64(target, value + image->load_bias_)) {
           if (error != nullptr) {
@@ -1451,6 +1454,7 @@ ElfImage::LoadWithResolver(GuestAddressSpace &address_space,
           return false;
         }
       }
+      next_offset += 63 * sizeof(uint64_t);
     }
     return true;
   };

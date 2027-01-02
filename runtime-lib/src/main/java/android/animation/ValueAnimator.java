@@ -386,6 +386,11 @@ public class ValueAnimator extends Animator {
         return mStarted;
     }
 
+    /** TimeAnimator 等按帧驱动子类扩展点：返回 true 表示本帧已处理。 */
+    protected boolean onTimeFrame(long nowMs) {
+        return false;
+    }
+
     private void pulse() {
         if (!mRunning) {
             return;
@@ -395,6 +400,10 @@ public class ValueAnimator extends Animator {
             android.util.Log.i("NestVmAnimDbg", "pulse " + mDebugPulse + " now=" + SystemClock.uptimeMillis() + " start=" + mStartTime);
         }
         long now = SystemClock.uptimeMillis();
+        if (onTimeFrame(now)) {
+            if (mRunning) mChoreographer.postFrameCallback(mFrameCallback);
+            return;
+        }
         if (now < mStartTime) {
             mChoreographer.postFrameCallback(mFrameCallback);
             return;

@@ -81,6 +81,12 @@ public class GradientDrawable extends Drawable {
         mOrientation = orientation;
     }
 
+    /** VM 资源解析桥：按 AOSP Orientation 枚举序号设置渐变方向。 */
+    public void setOrientationIndex(int index) {
+        Orientation[] values = Orientation.values();
+        if (index >= 0 && index < values.length) mOrientation = values[index];
+    }
+
     public Orientation getOrientation() {
         return mOrientation;
     }
@@ -183,6 +189,153 @@ public class GradientDrawable extends Drawable {
 
     @Override
     public void draw(Canvas canvas) {
+        if (canvas == null) return;
+        android.graphics.Rect bounds = getBounds();
+        if (bounds.isEmpty()) return;
+        float left = bounds.left;
+        float top = bounds.top;
+        float right = bounds.right;
+        float bottom = bounds.bottom;
+
+        // AOSP GradientDrawable.draw：按 shape / 颜色（或渐变）/ 圆角 / 描边
+        // 直接向 Canvas 产出绘制命令。自定义控件（如下划线/指示器）会直接持有
+        // GradientDrawable 并在 onDraw 里调用 draw(canvas)，不能只依赖 View
+        // 背景快照，否则该控件自绘内容会缺失。
+        android.graphics.Paint paint = new android.graphics.Paint();
+        paint.setAntiAlias(true);
+
+        int fillColor = mColorStateList != null
+                ? mColorStateList.getColorForState(getState(), 0)
+                : mColor;
+        if (mColors != null && mColors.length >= 2) {
+            int[] colors = mColors.clone();
+            float alphaScale = mAlpha / 255f;
+            if (alphaScale < 1f) {
+                for (int i = 0; i < colors.length; i++) {
+                    int a = (int) ((colors[i] >>> 24) * alphaScale);
+                    colors[i] = (a << 24) | (colors[i] & 0x00ffffff);
+                }
+            }
+            float x0 = left;
+            float y0 = top;
+            float x1 = left;
+            float y1 = bottom;
+            if (mOrientation != null) {
+                switch (mOrientation) {
+                    case LEFT_RIGHT:
+                    case RIGHT_LEFT:
+                        x0 = left;
+                        x1 = right;
+                        y0 = top;
+                        y1 = top;
+                        if (mOrientation == Orientation.RIGHT_LEFT) {
+                            x0 = right;
+                            x1 = left;
+                        }
+                        break;
+                    case BOTTOM_TOP:
+                        y0 = bottom;
+                        y1 = top;
+                        break;
+                    case BL_TR:
+                        x0 = left; y0 = bottom; x1 = right; y1 = top;
+                        break;
+                    case BR_TL:
+                        x0 = right; y0 = bottom; x1 = left; y1 = top;
+                        break;
+                    case TR_BL:
+                        x0 = right; y0 = top; x1 = left; y1 = bottom;
+                        break;
+                    case TL_BR:
+                    case TOP_BOTTOM:
+                    default:
+                        break;
+                }
+            }
+            paint.setShader(new android.graphics.LinearGradient(
+                    x0, y0, x1, y1, colors, null,
+                    android.graphics.Shader.TileMode.CLAMP));
+        } else {
+            int a = (int) (((fillColor >>> 24) * mAlpha) / 255f);
+            paint.setColor((a << 24) | (fillColor & 0x00ffffff));
+        }
+
+        boolean hasStroke = mStrokeWidth > 0;
+        if (hasStroke) {
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+        }
+        drawShape(canvas, paint, left, top, right, bottom, false);
+
+        if (hasStroke) {
+            int strokeColor = mStrokeColorStateList != null
+                    ? mStrokeColorStateList.getColorForState(getState(), mStrokeColor)
+                    : mStrokeColor;
+            int sa = (int) (((strokeColor >>> 24) * mAlpha) / 255f);
+            paint.setShader(null);
+            paint.setColor((sa << 24) | (strokeColor & 0x00ffffff));
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeWidth(mStrokeWidth);
+            drawShape(canvas, paint, left, top, right, bottom, true);
+        }
+    }
+
+    private void drawShape(Canvas canvas, android.graphics.Paint paint,
+                           float left, float top, float right, float bottom,
+                           boolean strokePass) {
+        float w = right - left;
+        float h = bottom - top;
+        if (w <= 0 || h <= 0) return;
+        if (mShape == OVAL) {
+            canvas.drawOval(new android.graphics.RectF(left, top, right, bottom), paint);
+            return;
+        }
+        if (mShape == LINE) {
+            if (mStrokeWidth > 0) {
+                paint.setStyle(android.graphics.Paint.Style.STROKE);
+                paint.setStrokeWidth(mStrokeWidth);
+            }
+            float cy = (top + bottom) * 0.5f;
+            canvas.drawLine(left, cy, right, cy, paint);
+            return;
+        }
+        if (mShape == RING) {
+            canvas.drawOval(new android.graphics.RectF(left, top, right, bottom), paint);
+            return;
+        }
+        float[] radii = mCornerRadii;
+        if (radii != null && radii.length >= 8) {
+            boolean any = false;
+            for (int i = 0; i < 8; i++) if (radii[i] > 0f) { any = true; break; }
+            if (any) {
+                float[] clamped = new float[8];
+                for (int i = 0; i < 8; i += 2) {
+                    float rx = Math.min(radii[i], w * 0.5f);
+                    float ry = Math.min(radii[i + 1], h * 0.5f);
+                    clamped[i] = rx;
+                    clamped[i + 1] = ry;
+                }
+                boolean uniform = true;
+                for (int i = 2; i < 8; i++) {
+                    if (clamped[i] != clamped[i % 2]) { uniform = false; break; }
+                }
+                if (uniform) {
+                    canvas.drawRoundRect(left, top, right, bottom,
+                            clamped[0], clamped[1], paint);
+                } else {
+                    android.graphics.Path path = new android.graphics.Path();
+                    path.addRoundRect(new android.graphics.RectF(left, top, right, bottom),
+                            clamped, android.graphics.Path.Direction.CW);
+                    canvas.drawPath(path, paint);
+                }
+                return;
+            }
+        }
+        if (mCornerRadius > 0f) {
+            float r = Math.min(mCornerRadius, Math.min(w, h) * 0.5f);
+            canvas.drawRoundRect(left, top, right, bottom, r, r, paint);
+            return;
+        }
+        canvas.drawRect(left, top, right, bottom, paint);
     }
 
     @Override

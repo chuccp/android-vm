@@ -18,6 +18,18 @@ public class SpannableStringBuilder implements Editable {
 
     public SpannableStringBuilder(CharSequence text) {
         mText = new StringBuilder(text == null ? "" : text.toString());
+        if (text instanceof Spanned) {
+            Spanned sp = (Spanned) text;
+            Object[] spans = sp.getSpans(0, text.length(), Object.class);
+            if (spans != null) {
+                for (Object span : spans) {
+                    if (span != null) {
+                        setSpan(span, sp.getSpanStart(span), sp.getSpanEnd(span),
+                                sp.getSpanFlags(span));
+                    }
+                }
+            }
+        }
     }
 
     @Override
@@ -32,7 +44,7 @@ public class SpannableStringBuilder implements Editable {
 
     @Override
     public CharSequence subSequence(int start, int end) {
-        return mText.subSequence(start, end);
+        return new SpannableString(this, start, end);
     }
 
     @Override

@@ -178,6 +178,7 @@ public final class MessageQueue {
      */
     synchronized Message nextBlocking() {
         boolean interrupted = false;
+        boolean idleDispatched = false;
         try {
             for (;;) {
                 if (Thread.interrupted()) interrupted = true;
@@ -186,13 +187,16 @@ public final class MessageQueue {
                 if (msg != null) {
                     return msg;
                 }
-                Message head = mMessages;
-                if (head == null) {
+                // AOSP MessageQueue.next()：没有到期消息时（含队首在未来或队列为空），
+                // 先执行 IdleHandler，再进入阻塞等待。
+                if (!idleDispatched && !mQuitting) {
+                    idleDispatched = true;
                     runIdleHandlers();
                     msg = dequeueDueLocked(VmLooper.uptimeMillis());
                     if (msg != null) return msg;
-                    head = mMessages;
+                    now = VmLooper.uptimeMillis();
                 }
+                Message head = mMessages;
                 if (mQuitting) return null;
                 try {
                     if (head == null) {

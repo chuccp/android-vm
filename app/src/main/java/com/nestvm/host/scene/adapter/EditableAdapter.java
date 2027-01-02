@@ -58,6 +58,22 @@ public final class EditableAdapter implements HostWidgetAdapter {
             }
         }
         HostViewSupport.applyBackground(binding.view, node, environment);
+        if (binding.view instanceof EditText) {
+            com.nestvm.host.scene.model.SceneTypedProperty platformBg =
+                    node.typedProperties.get(
+                            SceneSemantics.PROPERTY_KEY_PLATFORM_BACKGROUND);
+            if (platformBg != null && platformBg.uint32Value() != 0) {
+                android.graphics.drawable.Drawable bg = binding.view.getBackground();
+                if (bg == null || bg instanceof android.graphics.drawable.ColorDrawable) {
+                    android.graphics.drawable.Drawable restored =
+                            defaultEditBackground(binding.view.getContext());
+                    if (restored != null) {
+                        if (node.backgroundTint != 0) restored.setTint(node.backgroundTint);
+                        binding.view.setBackground(restored);
+                    }
+                }
+            }
+        }
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }
@@ -69,6 +85,26 @@ public final class EditableAdapter implements HostWidgetAdapter {
     @Override
     public void describeAccessibility(ViewBinding binding, SceneNode node) {
         HostViewSupport.describeAccessibility(binding.view, node);
+    }
+
+    private static android.graphics.drawable.Drawable.ConstantState sDefaultEditBgState;
+    private static boolean sDefaultEditBgResolved;
+
+    private static android.graphics.drawable.Drawable defaultEditBackground(
+            Context context) {
+        if (!sDefaultEditBgResolved) {
+            sDefaultEditBgResolved = true;
+            try {
+                EditText probe = new EditText(context);
+                android.graphics.drawable.Drawable drawable = probe.getBackground();
+                if (drawable != null) sDefaultEditBgState = drawable.getConstantState();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (sDefaultEditBgState == null) return null;
+        android.graphics.drawable.Drawable drawable =
+                sDefaultEditBgState.newDrawable(context.getResources());
+        return drawable != null ? drawable.mutate() : null;
     }
 
     @Override

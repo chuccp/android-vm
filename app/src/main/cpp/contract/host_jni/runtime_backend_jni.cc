@@ -90,6 +90,19 @@ void NativeFontComplete(JNIEnv* env, jclass, jlong id, jlong handle, jfloat widt
       static_cast<uint64_t>(id), handle, width, out, ok);
 }
 
+void NativeFontCompleteText(JNIEnv* env, jclass, jlong id, jlong handle,
+                            jstring text) {
+  std::string value;
+  if (text != nullptr) {
+    const char* utf = env->functions->GetStringUTFChars(env, text, nullptr);
+    if (utf != nullptr) {
+      value = utf;
+      env->functions->ReleaseStringUTFChars(env, text, utf);
+    }
+  }
+  nestvm::runtime::HostFontCompleteText(static_cast<uint64_t>(id), handle, value);
+}
+
 jint NativeFontColor(JNIEnv*, jclass, jlong id) {
   return nestvm::runtime::HostFontColor(static_cast<uint64_t>(id));
 }

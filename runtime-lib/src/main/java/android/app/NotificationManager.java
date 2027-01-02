@@ -53,6 +53,13 @@ public class NotificationManager {
         VmHostNotifications.cancelAll();
     }
 
+    public void setNotificationDelegate(String delegate) {
+    }
+
+    public String getNotificationDelegate() {
+        return null;
+    }
+
     public boolean areNotificationsEnabled() {
         return true;
     }

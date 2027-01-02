@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cstdio>
 #include <deque>
 #include <thread>
 #include <fstream>
@@ -1683,6 +1684,8 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
           AttrRef(f, "theme", &e.theme);
           AttrInt(f, "launchMode", &e.launch_mode);
           AttrInt(f, "configChanges", &e.config_changes);
+          AttrRef(f, "label", &e.label_res);
+          e.label = AttrStr(f, "label");
           e.meta_data = std::move(f.metas);
           e.intent_filters = std::move(f.filters);
           manifest_.activities.push_back(std::move(e));
@@ -1758,40 +1761,57 @@ bool Session::ParseManifest(const std::vector<uint8_t>& axml, std::string* error
     // 解析；真实 LAUNCHER 入口优先于 activity-alias，alias 需解析到
     // targetActivity。LeakCanary 的 DisplayLeakActivity（enabled=false）等
     // 调试组件不能抢占入口。
-    auto has_main_launcher = [](const ActivityEntry &a) {
+    auto has_main_category = [](const ActivityEntry &a, const char *category) {
       for (const auto &flt : a.intent_filters) {
         bool main = false;
-        bool launcher = false;
+        bool match = false;
         for (const auto &act : flt.actions) {
           if (act == "android.intent.action.MAIN") main = true;
         }
         for (const auto &cat : flt.categories) {
-          if (cat == "android.intent.category.LAUNCHER") launcher = true;
+          if (cat == category) match = true;
         }
-        if (main && launcher) return true;
+        if (main && match) return true;
       }
       return false;
     };
-    manifest_.launcher_activity.clear();
-    for (const auto &a : manifest_.activities) {
-      if (!a.enabled || !a.target_name.empty() || !has_main_launcher(a)) continue;
-      manifest_.launcher_activity = a.name;
-      break;
-    }
-    if (manifest_.launcher_activity.empty()) {
+    auto pick_launcher = [&](bool require_enabled, bool alias,
+                             const char *category) -> std::string {
       for (const auto &a : manifest_.activities) {
-        if (!a.enabled || a.target_name.empty() || !has_main_launcher(a)) continue;
-        manifest_.launcher_activity = a.target_name;
-        break;
+        if (require_enabled && !a.enabled) continue;
+        if (alias != !a.target_name.empty()) continue;
+        if (!has_main_category(a, category)) continue;
+        return alias ? a.target_name : a.name;
       }
+      return {};
+    };
+    manifest_.launcher_activity.clear();
+    manifest_.launcher_category.clear();
+    const char *kLauncherCategories[] = {
+        "android.intent.category.LAUNCHER",
+        "android.intent.category.LEANBACK_LAUNCHER",
+    };
+    for (const char *category : kLauncherCategories) {
+      for (bool alias : {false, true}) {
+        std::string picked = pick_launcher(true, alias, category);
+        if (!picked.empty()) {
+          manifest_.launcher_activity = picked;
+          manifest_.launcher_category = category;
+          break;
+        }
+      }
+      if (!manifest_.launcher_activity.empty()) break;
     }
     if (manifest_.launcher_activity.empty()) {
-      // 兼容极端 APK：无显式 enabled 入口时退回旧行为（任一 LAUNCHER 声明）。
-      for (const auto &a : manifest_.activities) {
-        if (!has_main_launcher(a)) continue;
-        manifest_.launcher_activity =
-            a.target_name.empty() ? a.name : a.target_name;
-        break;
+      // 兼容极端 APK：无显式 enabled 入口时退回旧行为（任一入口声明）。
+      for (const char *category : kLauncherCategories) {
+        std::string picked = pick_launcher(false, false, category);
+        if (picked.empty()) picked = pick_launcher(false, true, category);
+        if (!picked.empty()) {
+          manifest_.launcher_activity = picked;
+          manifest_.launcher_category = category;
+          break;
+        }
       }
     }
   }
@@ -2093,6 +2113,16 @@ void ResDiag(const char* kind, uint32_t res_id, const ResTypeChunk* hit, int sco
 #endif
 }
 
+bool ResChunkMatchesDevice(const ResTypeChunk& chunk) {
+  if (chunk.default_config || chunk.config.size() <= 30) return true;
+  // Android 资源匹配中 UI_MODE_TYPE 属于硬限定符：手机/平板不会命中
+  // watch、car、tv 等专属资源目录，缺失时由调用方回落到默认主题/资源。
+  // 这里 guest 设备形态固定为普通触屏设备（NORMAL/UNDEFINED）。
+  const uint8_t ui_mode = chunk.config[29];
+  const uint8_t ui_mode_type = ui_mode & 0x0f;
+  return ui_mode_type == 0 || ui_mode_type == 1;
+}
+
 int ResChunkScore(const ResTypeChunk& chunk) {
   if (chunk.default_config) return 0;
   int score = 16;
@@ -2103,20 +2133,31 @@ int ResChunkScore(const ResTypeChunk& chunk) {
     std::string chunk_script;
     ReadChunkLocale(chunk, &chunk_language, &chunk_country, &chunk_script);
     if (!chunk_language.empty() && chunk_language == eff.language) {
-      score -= 100;
-      // 文字（script）匹配：APK 的 config 一般没有 localeScript，按 language+country
-      // 推隐式 script（zh-rHK → Hant，zh-rCN/zh → Hans）。语言相同但繁简不同
-      // （请求 zh-Hans、候选项 zh-rHK）不能算命中——要让默认 config（简体）胜出。
-      if (!eff.script.empty() && !chunk_script.empty()) {
-        if (eff.script == chunk_script) {
-          score -= 30;
-        } else {
-          score += 120;
+      // AOSP locale 匹配：地区限定资源只有在地区也兼容时才优于默认资源。
+      // 例如设备 en-US 时 values-en-XA（伪 locale/其他地区）不应压过默认
+      // values；否则界面会错误套用其他地区或伪 locale 文案。
+      const bool country_conflict =
+          !chunk_country.empty() && !eff.country.empty() &&
+          chunk_country != eff.country;
+      if (country_conflict) {
+        score += 40;
+      } else {
+        score -= 100;
+        // 文字（script）匹配：APK 的 config 一般没有 localeScript，按
+        // language+country 推隐式 script（zh-rHK → Hant，zh-rCN/zh → Hans）。
+        // 语言相同但繁简不同（请求 zh-Hans、候选项 zh-rHK）不能算命中——
+        // 要让默认 config（简体）胜出。
+        if (!eff.script.empty() && !chunk_script.empty()) {
+          if (eff.script == chunk_script) {
+            score -= 30;
+          } else {
+            score += 120;
+          }
+        }
+        if (!chunk_country.empty() && chunk_country == eff.country) {
+          score -= 20;
         }
       }
-    }
-    if (!chunk_country.empty() && chunk_country == eff.country) {
-      score -= 20;
     }
   }
   if (chunk.config.size() > 30) {
@@ -2166,6 +2207,7 @@ bool ReadResourceFile(const std::string& apk_path, uint32_t res_id, std::string*
     if (chunk.type_id != type_id || entry_idx >= chunk.entries.size()) continue;
     const ResSimpleEntry& e = chunk.entries[entry_idx];
     if (!e.defined) continue;
+    if (!ResChunkMatchesDevice(chunk)) continue;
     int score = ResChunkScore(chunk);
     if (score < hit_score) {
       hit_score = score;
@@ -2223,6 +2265,7 @@ bool LookupResourceDensity(const std::string& apk_path, uint32_t res_id,
     if (chunk.type_id != type_id || entry_idx >= chunk.entries.size()) continue;
     const ResSimpleEntry& e = chunk.entries[entry_idx];
     if (!e.defined) continue;
+    if (!ResChunkMatchesDevice(chunk)) continue;
     int score = ResChunkScore(chunk);
     if (score < hit_score) {
       hit_score = score;
@@ -2701,6 +2744,7 @@ const ResSimpleEntry* FindResEntryFor(const ResTableData& table, uint32_t pkg_id
     if (chunk.type_id != type_id || entry_idx >= chunk.entries.size()) continue;
     const ResSimpleEntry& e = chunk.entries[entry_idx];
     if (!e.defined) continue;
+    if (!ResChunkMatchesDevice(chunk)) continue;
     int score = ResChunkScore(chunk);
     if (score < hit_score) {
       hit_score = score;
@@ -2720,6 +2764,43 @@ const ResBag& BagOf(const ResTableData& table, const ResSimpleEntry& e) {
 }
 }  // namespace
 
+namespace {
+// 与 Android TypedValue.coerceToString 对齐：Resources.getText/getString 对
+// 标量型资源也做字符串化（aapt2 会把纯数字 string 条目压缩成整型值）。
+bool CoerceScalarResourceString(const ResSimpleEntry& hit, std::string* out) {
+  char buf[64];
+  switch (hit.vtype) {
+    case 0x04: {  // TYPE_FLOAT
+      float f = 0.0f;
+      uint32_t bits = hit.data;
+      std::memcpy(&f, &bits, sizeof(f));
+      std::snprintf(buf, sizeof(buf), "%.8g", static_cast<double>(f));
+      *out = buf;
+      return true;
+    }
+    case 0x10:  // TYPE_INT_DEC
+      *out = std::to_string(static_cast<int32_t>(hit.data));
+      return true;
+    case 0x11:  // TYPE_INT_HEX
+      std::snprintf(buf, sizeof(buf), "0x%x", hit.data);
+      *out = buf;
+      return true;
+    case 0x12:  // TYPE_INT_BOOLEAN
+      *out = hit.data != 0 ? "true" : "false";
+      return true;
+    case 0x1c:  // TYPE_INT_COLOR_RGB8
+    case 0x1d:  // TYPE_INT_COLOR_ARGB8
+    case 0x1e:  // TYPE_INT_COLOR_RGB4
+    case 0x1f:  // TYPE_INT_COLOR_ARGB4
+      std::snprintf(buf, sizeof(buf), "#%08x", hit.data);
+      *out = buf;
+      return true;
+    default:
+      return false;
+  }
+}
+}  // namespace
+
 bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::string* out,
                           std::string* error) {
   if (out == nullptr) return false;
@@ -2734,7 +2815,12 @@ bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::str
     const ResSimpleEntry* hit =
         FindResEntryFor(*table, current >> 24, (current >> 16) & 0xFF, current & 0xFFFF);
     if (hit == nullptr) {
-      if (error != nullptr) *error = "resId: no string value";
+      if (error != nullptr) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "resId: no string value (0x%08x not found)",
+                      current);
+        *error = buf;
+      }
       return false;
     }
     // TYPE_REFERENCE (0x01)：同样作用于 framework（0x01 包）资源。
@@ -2742,12 +2828,19 @@ bool LookupResourceString(const std::string& apk_path, uint32_t res_id, std::str
       current = hit->data;
       continue;
     }
-    if (!hit->is_string || hit->data >= table->global_strings.size()) {
-      if (error != nullptr) *error = "resId: no string value";
-      return false;
+    if (hit->is_string && hit->data < table->global_strings.size()) {
+      *out = table->global_strings[hit->data];
+      return true;
     }
-    *out = table->global_strings[hit->data];
-    return true;
+    if (CoerceScalarResourceString(*hit, out)) return true;
+    if (error != nullptr) {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf),
+                    "resId: no string value (0x%08x vtype=0x%02x is_string=%d)",
+                    current, hit->vtype, hit->is_string ? 1 : 0);
+      *error = buf;
+    }
+    return false;
   }
   if (error != nullptr) *error = "resId: string reference cycle";
   return false;
@@ -2918,6 +3011,22 @@ bool LookupResourceValue(const std::string& apk_path, uint32_t res_id, uint8_t* 
                          uint32_t* out_data, std::string* out_string, std::string* error) {
   uint32_t cur = res_id;
   for (int depth = 0; depth < 16; depth++) {
+    // 宿主下发的 framework 运行时配置覆盖（RRO overlay 生效值）：只读基础
+    // framework-res.apk 时某些配置值与直装实际值不同，按资源 id 以宿主值为准。
+    if ((cur >> 24) == 0x01) {
+      std::string override_value;
+      if (nestvm::hostbridge::GetHostValue("framework.res." + std::to_string(cur),
+                                            &override_value) &&
+          !override_value.empty()) {
+        unsigned int ot = 0, od = 0;
+        if (std::sscanf(override_value.c_str(), "%x:%x", &ot, &od) == 2) {
+          if (out_type != nullptr) *out_type = static_cast<uint8_t>(ot);
+          if (out_data != nullptr) *out_data = static_cast<uint32_t>(od);
+          if (out_string != nullptr) out_string->clear();
+          return true;
+        }
+      }
+    }
     const std::string& res_apk = ResourceApkPathFor(apk_path, cur);
     const ResTableData* table = GetResTable(res_apk, error);
     if (table == nullptr) return false;

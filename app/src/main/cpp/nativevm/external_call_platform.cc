@@ -808,6 +808,37 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     *handled = true;
     return value;
   };
+  if (name == "_Unwind_Resume" || name == "_Unwind_DeleteException" ||
+      name == "_Unwind_SetGR" || name == "_Unwind_SetIP" ||
+      name == "_Unwind_GetIP" || name == "_Unwind_GetRegionStart" ||
+      name == "_Unwind_GetLanguageSpecificData" || name == "_Unwind_GetCFA" ||
+      name == "_Unwind_Backtrace") {
+    // Guest C++ 运行时异常展开钩子：正常控制流不应触发；保持动态链接可解析。
+    return finish(set_result(0));
+  }
+  if (name == "_Unwind_RaiseException") {
+    return finish(set_result(5 /* _URC_END_OF_STACK */));
+  }
+  if (name.rfind("vk", 0) == 0) {
+#if defined(__ANDROID__)
+    static void* vk_handle = []() -> void* {
+      void* h = ::dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+      return h;
+    }();
+    void* sym = vk_handle != nullptr ? ::dlsym(vk_handle, name.c_str()) : nullptr;
+    if (sym != nullptr) {
+      using VkGenericFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                       uint64_t, uint64_t, uint64_t, uint64_t);
+      auto fn = reinterpret_cast<VkGenericFn>(sym);
+      const uint64_t result = fn(cpu.ReadX(0), cpu.ReadX(1), cpu.ReadX(2),
+                                 cpu.ReadX(3), cpu.ReadX(4), cpu.ReadX(5),
+                                 cpu.ReadX(6), cpu.ReadX(7));
+      return finish(set_result(result));
+    }
+#endif
+    // 宿主无 Vulkan 驱动：vkCreateInstance 等返回 VK_ERROR_INCOMPATIBLE_DRIVER。
+    return finish(set_result(static_cast<uint64_t>(static_cast<int64_t>(-9))));
+  }
   auto release_guest_addrinfo = [&](uint64_t chain) {
     while (chain != 0) {
       uint64_t next = 0;
@@ -4727,10 +4758,45 @@ bool NativeRuntime::ExternalCallContext::DispatchPlatformRuntime(
     return finish(set_result(
         static_cast<uint64_t>(::towupper(static_cast<wint_t>(cpu.ReadX(0))))));
   }
-  if (name == "tolower_l" || name == "toupper_l") {
+  if (name == "tolower_l" || name == "toupper_l" ||
+      name == "tolower" || name == "toupper") {
     const int value = static_cast<int>(cpu.ReadX(0));
-    const int result = name == "tolower_l" ? ::tolower(value) : ::toupper(value);
+    const int result = (name == "tolower_l" || name == "tolower")
+                           ? ::tolower(value)
+                           : ::toupper(value);
     return finish(set_result(static_cast<uint64_t>(result)));
+  }
+  if (name == "isalnum_l" || name == "isalpha_l" || name == "isblank_l" ||
+      name == "iscntrl_l" || name == "isdigit_l" || name == "isgraph_l" ||
+      name == "islower_l" || name == "isprint_l" || name == "ispunct_l" ||
+      name == "isspace_l" || name == "isupper_l" || name == "isxdigit_l") {
+    const int value = static_cast<int>(cpu.ReadX(0));
+    int result = 0;
+    if (name == "isalnum_l")
+      result = ::isalnum(value);
+    else if (name == "isalpha_l")
+      result = ::isalpha(value);
+    else if (name == "isblank_l")
+      result = ::isblank(value);
+    else if (name == "iscntrl_l")
+      result = ::iscntrl(value);
+    else if (name == "isdigit_l")
+      result = ::isdigit(value);
+    else if (name == "isgraph_l")
+      result = ::isgraph(value);
+    else if (name == "islower_l")
+      result = ::islower(value);
+    else if (name == "isprint_l")
+      result = ::isprint(value);
+    else if (name == "ispunct_l")
+      result = ::ispunct(value);
+    else if (name == "isspace_l")
+      result = ::isspace(value);
+    else if (name == "isupper_l")
+      result = ::isupper(value);
+    else
+      result = ::isxdigit(value);
+    return finish(set_result(result != 0));
   }
   if (name == "strcoll_l" || name == "strcoll") {
     return finish(set_result(

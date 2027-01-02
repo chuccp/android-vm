@@ -189,6 +189,11 @@ class GuestAddressSpace {
                       uint32_t generation, size_t page_size,
                       std::string* error);
   const GuestRange* FindRangeLocked(uintptr_t address) const;
+  // 检查 [address, end) 是否被若干相邻 range 连续覆盖，返回所有覆盖 range 的权限交集。
+  // 真实 Linux 上跨相邻 VMA（例如 ELF 文件映射尾页与匿名 BSS 页）的访问是合法的，
+  // 尤其 16 字节 SIMD 读写可能横跨页/range 边界。
+  bool SpanProtectionLocked(uintptr_t address, uintptr_t end,
+                            int* protection) const;
   bool ContainsLocked(uintptr_t address, size_t size) const;
   bool IsReadableLocked(uintptr_t address, size_t size) const;
   bool IsWritableLocked(uintptr_t address, size_t size) const;

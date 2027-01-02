@@ -38,6 +38,7 @@ final class McpToolCatalog {
                 new JSONObject()
                         .put("package", stringProperty("Package name"))
                         .put("name", stringProperty("APK filename or label"))
+                        .put("activity", stringProperty("Optional activity class or .RelativeName override"))
                         .put("wait_for_ui", booleanProperty("Wait for first rendered UI"))
                         .put("timeout_ms", integerProperty("UI wait timeout", 100, 120_000)),
                 new JSONArray()));

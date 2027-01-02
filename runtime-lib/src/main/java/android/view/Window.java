@@ -3,6 +3,7 @@ import android.os.IBinder;
 
 import android.content.Context;
 import android.graphics.drawable.Drawable;
+import android.util.TypedValue;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
@@ -153,11 +154,63 @@ public class Window {
     public void setChildInt(int featureId, int value) {
     }
 
+    private boolean mRequestedNoTitle;
+    private boolean mRequestedActionBar;
+
+    private static final int ATTR_WINDOW_NO_TITLE = 16842838;
+    private static final int ATTR_WINDOW_ACTION_BAR = 16843469;
+    private static final int ATTR_WINDOW_OPT_OUT_EDGE_TO_EDGE = 16844442;
+
+    private boolean resolveThemeBoolean(int attr, boolean defaultValue) {
+        if (mContext == null) return defaultValue;
+        android.content.res.Resources.Theme theme = mContext.getTheme();
+        if (theme == null) return defaultValue;
+        TypedValue value = new TypedValue();
+        if (!theme.resolveAttribute(attr, value, true)) return defaultValue;
+        if (value.type == TypedValue.TYPE_INT_BOOLEAN) return value.data != 0;
+        return defaultValue;
+    }
+
+    private boolean shouldShowFrameworkActionBar() {
+        if (hasAppCompatSubDecor()) return false;
+        if (mRequestedNoTitle) return false;
+        if (resolveThemeBoolean(ATTR_WINDOW_NO_TITLE, false)) return false;
+        boolean themeActionBar = resolveThemeBoolean(ATTR_WINDOW_ACTION_BAR, true);
+        return themeActionBar || mRequestedActionBar;
+    }
+
+    /** AOSP PhoneWindow.installDecor 默认按主题安装框架 ActionBar。 */
+    public void ensureActionBarForContent() {
+        if (!shouldShowFrameworkActionBar()) return;
+        if (mActionBar == null) {
+            mActionBar = new android.app.ActionBar();
+            mActionBar.attach(this);
+        }
+        installActionBar();
+    }
+
     public boolean hasFeature(int feature) {
+        if (feature == FEATURE_NO_TITLE) {
+            return mRequestedNoTitle || resolveThemeBoolean(ATTR_WINDOW_NO_TITLE, false);
+        }
+        if (feature == FEATURE_ACTION_BAR) {
+            return !hasFeature(FEATURE_NO_TITLE) && shouldShowFrameworkActionBar();
+        }
+        if (feature == FEATURE_ACTION_BAR_OVERLAY) return false;
         return false;
     }
 
-    public void requestFeature(int featureId) {
+    public boolean requestFeature(int featureId) {
+        if (featureId == FEATURE_NO_TITLE) {
+            mRequestedNoTitle = true;
+            mRequestedActionBar = false;
+            return true;
+        } else if (featureId == FEATURE_ACTION_BAR || featureId == FEATURE_ACTION_BAR_OVERLAY) {
+            mRequestedActionBar = true;
+            mRequestedNoTitle = false;
+            return true;
+        }
+        return true;
     }
 
     public void setFlags(int flags, int mask) {
@@ -235,9 +288,19 @@ public class Window {
         if (mActionBar == null) {
             mActionBar = new android.app.ActionBar();
             mActionBar.attach(this);
-            installActionBar();
         }
+        installActionBar();
         return mActionBar;
+    }
+
+    private boolean isDescendantOf(View ancestor, View view) {
+        View cur = view;
+        while (cur != null) {
+            if (cur == ancestor) return true;
+            View parent = cur.getParent() instanceof View ? (View) cur.getParent() : null;
+            cur = parent;
+        }
+        return false;
     }
 
     /** Activity.setTitle 同步已存在的框架 ActionBar 标题。 */
@@ -245,35 +308,122 @@ public class Window {
         if (mActionBar != null) mActionBar.setTitle(title);
     }
 
+    private int resolveNavigationBarInsetPx() {
+        try {
+            if (mContext != null && mContext.getResources() != null) {
+                // 公共框架资源 android:dimen/navigation_bar_height（VM 资源桥接
+                // 返回宿主实测导航栏高度）。
+                int h = mContext.getResources().getDimensionPixelSize(0x01050242);
+                if (h > 0) return h;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private int resolveStatusBarInsetPx() {
+        try {
+            WindowManager.LayoutParams attrs = getAttributes();
+            if (attrs != null
+                    && (attrs.flags & WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0) {
+                return 0;
+            }
+            if (mContext != null && mContext.getResources() != null) {
+                // 公共框架资源 android:dimen/status_bar_height，VM 资源桥接会返回宿主实测值。
+                int h = mContext.getResources().getDimensionPixelSize(0x01050303);
+                if (h > 0) return h;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
+    private static boolean isEdgeToEdgeEnforced(android.app.Activity activity) {
+        try {
+            android.content.pm.ApplicationInfo info = activity.getApplicationInfo();
+            return info != null && info.targetSdkVersion >= 35;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void installActionBar() {
-        if (mActionBar == null || mActionBarRoot != null) return;
+        if (mActionBar == null) return;
         if (!(mCallback instanceof android.app.Activity)) return;
         android.app.Activity activity = (android.app.Activity) mCallback;
         View content = activity.mContentView;
+        if (content == null) return;
+        if (mActionBarRoot != null) {
+            if (content == mActionBarRoot || isDescendantOf(mActionBarRoot, content)) return;
+            View barView = mActionBar.getBarView();
+            if (barView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) barView.getParent()).removeView(barView);
+            }
+            mActionBarRoot = null;
+        }
         int barH = mActionBar.getBarHeightPx();
+        int statusH = resolveStatusBarInsetPx();
+        int navH = resolveNavigationBarInsetPx();
+        boolean optOutEdgeToEdge = resolveThemeBoolean(
+                ATTR_WINDOW_OPT_OUT_EDGE_TO_EDGE, false);
+        boolean edgeToEdge = isEdgeToEdgeEnforced(activity) && !optOutEdgeToEdge;
         android.widget.FrameLayout wrapper = new android.widget.FrameLayout(activity);
-        wrapper.addView(mActionBar.getBarView(), new android.widget.FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, barH));
-        if (content != null) {
-            ViewGroup parent = (ViewGroup) content.getParent();
-            if (parent != null) parent.removeView(content);
-            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            lp.topMargin = barH;
+        ViewGroup parent = content.getParent() instanceof ViewGroup
+                ? (ViewGroup) content.getParent() : null;
+        if (parent != null) parent.removeView(content);
+        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        android.widget.FrameLayout.LayoutParams barLp;
+        if (edgeToEdge) {
+            // Android 15 起 targetSdk >= 35 默认强制 edge-to-edge：仅窗口装饰背景
+            // 延伸到系统栏区域，框架 ActionBar 仍占据 content 上方空间（AOSP
+            // screen_action_bar 纵向堆叠），内容根不能覆盖 ActionBar 区域。
+            mActionBar.setStatusBarInset(statusH);
+            lp.topMargin = barH + statusH;
             wrapper.addView(content, lp);
+            barLp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, barH + statusH);
+            wrapper.addView(mActionBar.getBarView(), barLp);
+        } else {
+            // 传统 decorFitsSystemWindows（targetSdk < 35 或主题声明
+            // windowOptOutEdgeToEdgeEnforcement）：decor 内容区从状态栏下开始、
+            // 到导航栏上结束，ActionBar 位于内容区顶部，状态栏/导航栏各自保留
+            // 背景区域。
+            mActionBar.setStatusBarInset(0);
+            barLp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, barH);
+            barLp.topMargin = statusH;
+            wrapper.addView(mActionBar.getBarView(), barLp);
+            lp.topMargin = statusH + barH;
+            lp.bottomMargin = navH;
+            wrapper.addView(content, lp);
+            if (statusH > 0) {
+                View statusBackdrop = new View(activity);
+                int color = getStatusBarColor();
+                statusBackdrop.setBackgroundColor(color != 0 ? color : 0xFF000000);
+                android.widget.FrameLayout.LayoutParams slp =
+                        new android.widget.FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, statusH);
+                wrapper.addView(statusBackdrop, slp);
+            }
+            if (navH > 0) {
+                View navBackdrop = new View(activity);
+                int color = getNavigationBarColor();
+                navBackdrop.setBackgroundColor(color != 0 ? color : 0xFF000000);
+                android.widget.FrameLayout.LayoutParams nlp =
+                        new android.widget.FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, navH);
+                nlp.gravity = Gravity.BOTTOM;
+                wrapper.addView(navBackdrop, nlp);
+            }
         }
         mActionBarRoot = wrapper;
         // AOSP：框架 ActionBar 由 PhoneWindow Decor 安装，不回调 Activity.setContentView
         // （AppCompat Activity 的 setContentView 是 delegate 动态覆盖，会重新挂载并成环）。
-        if (content != null) {
-            ViewGroup parent = (ViewGroup) content.getParent();
-            if (parent != null) {
-                int idx = parent.indexOfChild(content);
-                parent.removeView(content);
-                android.widget.FrameLayout.LayoutParams wlp = new android.widget.FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-                if (idx >= 0) parent.addView(wrapper, idx, wlp); else parent.addView(wrapper, wlp);
-            }
+        if (parent != null) {
+            android.widget.FrameLayout.LayoutParams wlp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            parent.addView(wrapper, wlp);
         }
         activity.mContentView = wrapper;
     }

@@ -224,6 +224,7 @@ NativeRuntime::NativeRuntime()
       "getpid",
       "fread",
       "__fread_chk",
+      "__fgets_chk",
       "__sF",
       "memset",
       "strlen",
@@ -630,6 +631,17 @@ NativeRuntime::NativeRuntime()
       "ASharedMemory_getSize",
       "ASharedMemory_setProt",
       "__assert2",
+      "aligned_alloc",
+      "_Unwind_Resume",
+      "_Unwind_RaiseException",
+      "_Unwind_DeleteException",
+      "_Unwind_GetIP",
+      "_Unwind_GetLanguageSpecificData",
+      "_Unwind_GetRegionStart",
+      "_Unwind_SetGR",
+      "_Unwind_SetIP",
+      "_Unwind_Backtrace",
+      "_Unwind_GetCFA",
       "__memcpy_chk",
       "__memmove_chk",
       "alphasort",
@@ -682,6 +694,7 @@ NativeRuntime::NativeRuntime()
       "fnmatch",
       "scandir",
       "execl",
+      "execlp",
       "readdir_r",
       "__cmsg_nxthdr",
       "getchar",
@@ -772,6 +785,9 @@ NativeRuntime::NativeRuntime()
       "eventfd_read",
       "eventfd_write",
       "pselect",
+      "timer_create",
+      "timer_settime",
+      "timer_delete",
       "timerfd_create",
       "timerfd_settime",
       "timerfd_gettime",
@@ -1202,6 +1218,29 @@ NativeRuntime::NativeRuntime()
       "AMediaExtractor_getSampleTime",
       "AMediaExtractor_advance",
   };
+  const char *platform_vulkan_symbols[] = {
+      "vkCreateInstance",
+      "vkEnumerateInstanceExtensionProperties",
+      "vkEnumeratePhysicalDevices",
+      "vkGetPhysicalDeviceProperties",
+      "vkGetPhysicalDeviceFeatures",
+      "vkGetPhysicalDeviceQueueFamilyProperties",
+      "vkCreateDevice",
+      "vkDestroyInstance",
+      "vkEnumerateDeviceExtensionProperties",
+      "vkGetDeviceQueue",
+      "vkQueueSubmit",
+      "vkQueueWaitIdle",
+      "vkDeviceWaitIdle",
+      "vkDestroyDevice",
+      "vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr",
+  };
+  for (const char *symbol : platform_vulkan_symbols) {
+    external_symbols_[symbol] = token;
+    SetExternalName(token, symbol);
+    ++token;
+  }
   for (const char *symbol : platform_media_symbols) {
     external_symbols_[symbol] = token;
     SetExternalName(token, symbol);

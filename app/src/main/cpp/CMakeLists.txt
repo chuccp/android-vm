@@ -160,6 +160,7 @@ add_library(nestvm_runtime STATIC
   core/builtins_inflater.cc
   core/builtins_bitmapfactory.cc
   core/builtins_bitmap.cc
+  core/builtins_glutils.cc
   core/builtins_surface_texture.cc
   core/surface_texture_bridge.cc
   core/bitmap_pixels.cc
@@ -274,6 +275,7 @@ add_library(nestvm_framework STATIC
   framework/intrinsics/framework_builtins_content.cc
   framework/intrinsics/framework_builtins_app.cc
   framework/intrinsics/framework_gles.cc
+  framework/intrinsics/framework_vmgl10.cc
   framework/intrinsics/framework_dialog.cc
   framework/intrinsics/framework_digest.cc
   framework/intrinsics/framework_collections.cc
@@ -359,6 +361,7 @@ target_link_libraries(nestvm
     EGL
     GLESv2
     GLESv3
+    GLESv1_CM
     jnigraphics
     log
     m

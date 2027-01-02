@@ -208,13 +208,6 @@ public final class ViewportController {
                 }
             }
             guestOffsets.put(node.objectId, guest);
-            int clampedX = clamp(offset[0], 0, Math.max(0, node.scrollRange[0]));
-            int clampedY = clamp(offset[1], 0, Math.max(0, node.scrollRange[1]));
-            if (clampedX != offset[0] || clampedY != offset[1]) {
-                offset[0] = clampedX;
-                offset[1] = clampedY;
-                changed = true;
-            }
         }
         if (offsets.size() != live.size()) {
             offsets.keySet().retainAll(live);
@@ -432,9 +425,7 @@ public final class ViewportController {
     private int[] currentOffset(SceneNode node) {
         int[] offset = offsets.get(node.objectId);
         if (offset != null) return offset;
-        int[] initial = new int[] {
-                clamp(node.scrollOffset[0], 0, Math.max(0, node.scrollRange[0])),
-                clamp(node.scrollOffset[1], 0, Math.max(0, node.scrollRange[1]))};
+        int[] initial = new int[] {node.scrollOffset[0], node.scrollOffset[1]};
         offsets.put(node.objectId, initial);
         return initial;
     }

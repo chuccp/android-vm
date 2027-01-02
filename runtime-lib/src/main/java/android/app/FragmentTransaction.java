@@ -6,6 +6,7 @@ import java.util.ArrayList;
 public class FragmentTransaction {
     private final FragmentManager mManager;
     private final ArrayList<Fragment> mAdds = new ArrayList<>();
+    private final ArrayList<Fragment> mRemoves = new ArrayList<>();
 
     FragmentTransaction(FragmentManager manager) {
         mManager = manager;
@@ -25,15 +26,23 @@ public class FragmentTransaction {
     }
 
     public FragmentTransaction remove(Fragment fragment) {
+        if (fragment != null && !mRemoves.contains(fragment)) mRemoves.add(fragment);
         return this;
     }
 
     public FragmentTransaction replace(int containerViewId, Fragment fragment, String tag) {
+        if (fragment == null) {
+            throw new IllegalArgumentException("FragmentTransaction.replace: null fragment");
+        }
+        for (Fragment old : mManager.fragmentsInContainer(containerViewId)) {
+            if (old != fragment && !mRemoves.contains(old)) mRemoves.add(old);
+        }
+        prepare(fragment, containerViewId, tag);
         return this;
     }
 
     public FragmentTransaction replace(int containerViewId, Fragment fragment) {
-        return this;
+        return replace(containerViewId, fragment, null);
     }
 
     public FragmentTransaction hide(Fragment fragment) {
@@ -72,7 +81,9 @@ public class FragmentTransaction {
     }
 
     public int commit() {
+        for (Fragment fragment : mRemoves) mManager.removeFragment(fragment);
         for (Fragment fragment : mAdds) mManager.attachAndDispatch(fragment);
+        mRemoves.clear();
         mAdds.clear();
         return mManager.nextTransactionId();
     }

@@ -64,6 +64,7 @@ public class ViewTreeObserver {
             new ArrayList<OnGlobalFocusChangeListener>();
     private final List<OnWindowVisibilityChangeListener> mOnWindowVisibilityChangeListeners =
             new ArrayList<OnWindowVisibilityChangeListener>();
+    private final List<Runnable> mFrameCommitCallbacks = new ArrayList<Runnable>();
     private boolean mAlive = true;
 
     public ViewTreeObserver() {
@@ -207,6 +208,13 @@ public class ViewTreeObserver {
                 : new ArrayList<OnDrawListener>(this.mOnDrawListeners)) {
             listener.onDraw();
         }
+        if (!mFrameCommitCallbacks.isEmpty()) {
+            List<Runnable> callbacks = new ArrayList<Runnable>(mFrameCommitCallbacks);
+            mFrameCommitCallbacks.clear();
+            for (Runnable callback : callbacks) {
+                callback.run();
+            }
+        }
     }
 
     public void dispatchOnScrollChanged() {
@@ -244,6 +252,14 @@ public class ViewTreeObserver {
                         mOnWindowVisibilityChangeListeners)) {
             listener.onWindowVisibilityChanged(visibility);
         }
+    }
+
+    public void registerFrameCommitCallback(Runnable callback) {
+        if (callback != null) mFrameCommitCallbacks.add(callback);
+    }
+
+    public void unregisterFrameCommitCallback(Runnable callback) {
+        mFrameCommitCallbacks.remove(callback);
     }
 
     public void requestFitSystemWindows() {

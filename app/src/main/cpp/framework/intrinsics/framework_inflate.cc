@@ -60,9 +60,12 @@ constexpr int32_t kWrapContent = -2;
 // 常用 framework 属性 id -> 名（编译态 string pool 未留名时的归名面）。
 const char* AttrNameById(uint32_t id) {
   switch (id) {
+    case 0x01010003: return "name";
     case 0x010100d0: return "id";
     case 0x010100d1: return "tag";
     case 0x010100d4: return "background";
+    case 0x010100da: return "focusable";
+    case 0x010100db: return "focusableInTouchMode";
     case 0x010100d5: return "padding";
     case 0x010100d6: return "paddingLeft";
     case 0x010103b3: return "paddingLeft";
@@ -71,10 +74,12 @@ const char* AttrNameById(uint32_t id) {
     case 0x010103b4: return "paddingRight";
     case 0x010100d9: return "paddingBottom";
     case 0x010100dc: return "visibility";
+    case 0x0101031f: return "alpha";
     case 0x010100ea: return "clipChildren";
     case 0x010100eb: return "clipToPadding";
     case 0x010100af: return "gravity";
     case 0x010100c4: return "orientation";
+    case 0x01010149: return "stretchColumns";
     case 0x010100f2: return "layout";
     case 0x010100f3: return "inflatedId";
     case 0x010100f4: return "layout_width";
@@ -133,6 +138,10 @@ const char* AttrNameById(uint32_t id) {
     case 0x01010585: return "textFontWeight";
     case 0x0101057f: return "lineHeight";
     case 0x01010119: return "src";
+    case 0x0101011d: return "scaleType";
+    case 0x0101011e: return "adjustViewBounds";
+    case 0x0101011f: return "maxWidth";
+    case 0x01010120: return "maxHeight";
     case 0x0101038c: return "textAllCaps";
     case 0x010103ac: return "fontFamily";
     case 0x0101046b: return "backgroundTint";
@@ -262,6 +271,12 @@ struct InflateContext {
   VObject* inflater = nullptr;
 };
 
+int32_t ThemeIdForContext(const InflateContext& ctx) {
+  int32_t theme_id = ctx.activity != nullptr ? ContextOwnThemeResId(ctx.activity) : 0;
+  if (theme_id == 0) theme_id = GetAppThemeResId();
+  return theme_id;
+}
+
 const ResourceSeam* Seam() {
   static const ResourceSeam kEmpty{};
   const ResourceSeam* seam = GetResourceSeam();
@@ -333,7 +348,38 @@ bool ResolveAttrValue(InflateContext& ctx, const apk::XmlResAttr& attr, Resolved
     out->string = s;
     return true;
   }
-  if (attr.value_type == kValueAttribute) return false;  // ?attr：无主题面
+  if (attr.value_type == kValueAttribute) {
+    // ?attr/...：按 AOSP TypedArray 语义用当前主题解析到最终值（dimension /
+    // color / boolean / string / reference），否则 style 链里的 paddingStart、
+    // drawable 等主题属性全部丢失。
+    const int32_t theme_id = ThemeIdForContext(ctx);
+    if (theme_id == 0) return false;
+    std::vector<std::string> chain = ResolveApkPaths(ctx.state.linker, ctx.activity);
+    if (chain.empty() && !ctx.apk_path.empty()) chain.push_back(ctx.apk_path);
+    for (const std::string& apk : chain) {
+      uint8_t t = 0;
+      uint32_t d = 0;
+      std::string str;
+      if (ResolveThemeAttrValue(apk, theme_id, attr.value_data, &t, &d, &str)) {
+        out->type = t;
+        out->data = d;
+        out->string = str;
+        return true;
+      }
+    }
+    if (!ctx.apk_path.empty()) {
+      uint8_t t = 0;
+      uint32_t d = 0;
+      std::string str;
+      if (ResolveThemeAttrValue(ctx.apk_path, theme_id, attr.value_data, &t, &d, &str)) {
+        out->type = t;
+        out->data = d;
+        out->string = str;
+        return true;
+      }
+    }
+    return false;
+  }
   return true;
 }
 
@@ -352,6 +398,45 @@ const apk::StyleLookup* LookupStyleInChain(InflateContext& ctx, uint32_t style_i
   }
   if (err != nullptr) *err = "style not found";
   return nullptr;
+}
+
+uint32_t ResolveStyleAttrId(InflateContext& ctx, const apk::XmlResAttr& attr) {
+  if (attr.value_type == kValueReference ||
+      attr.value_type == kValueDynamicReference) {
+    return attr.value_data;
+  }
+  if (attr.value_type == kValueAttribute) {
+    uint32_t resolved = 0;
+    if (ResolveThemeReferenceAttr(ctx.apk_path, ThemeIdForContext(ctx),
+                                  attr.value_data, &resolved)) {
+      return resolved;
+    }
+  }
+  return 0;
+}
+
+void AppendStyleChainAttrs(InflateContext& ctx, uint32_t style_id,
+                           std::vector<apk::XmlResAttr>* out) {
+  if (style_id == 0 || out == nullptr) return;
+  std::vector<const apk::StyleLookup*> levels;
+  uint32_t current_style = style_id;
+  for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
+    std::string ignored;
+    const apk::StyleLookup* style = LookupStyleInChain(ctx, current_style, &ignored);
+    if (style == nullptr) break;
+    levels.push_back(style);
+    current_style = style->parent;
+  }
+  for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
+    for (const auto& item : (*level)->items) {
+      apk::XmlResAttr attr;
+      attr.res_id = item.name;
+      attr.value_type = item.type;
+      attr.value_data = item.data;
+      attr.value = item.string;
+      out->push_back(std::move(attr));
+    }
+  }
 }
 
 bool ResolveStringValue(InflateContext& ctx, const apk::XmlResAttr& attr, std::string* out) {
@@ -1733,22 +1818,124 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
 
       bool constraint_approx = false;
       VObject* view = nullptr;
-      // AOSP LayoutInflater：构造器/Factory 的 AttributeSet 为当前 XML 元素的
-      // 显式属性集（style/主题链由 obtainStyledAttributes 另行解析）。
-      VObject* view_attr_set = BuildVmAttributeSet(ctx, ev.attrs);
+      // AOSP LayoutInflater：<view class="..."> 是通用标签，真实类名取自
+      // 无命名空间的 class 属性；必须在 Factory2/Factory 与类解析前完成替换，
+      // 否则会落成默认容器，后续 findViewById 强转触发 ClassCastException。
+      std::string tag_name = ev.name;
+      if (tag_name == "view") {
+        std::string class_name;
+        bool found_class = false;
+        for (const auto& attr : ev.attrs) {
+          if (AttrName(attr) != "class") continue;
+          if (ResolveStringValue(ctx, attr, &class_name) && !class_name.empty()) {
+            tag_name = class_name;
+            found_class = true;
+          }
+          break;
+        }
+        if (!found_class) {
+          ctx.error = "inflate: <view> requires a class attribute";
+          ctx.state.ThrowNew("Ljava/lang/RuntimeException;", ctx.error.c_str());
+          return false;
+        }
+      }
+      // AOSP LayoutInflater：构造器/Factory 的 AttributeSet 同时携带解析后的
+      // style/主题链属性与 XML 显式属性（显式属性覆盖 style），供库控件构造器
+      // 通过 obtainStyledAttributes 读取自定义属性（如 GridView rowHeight）。
+      std::vector<apk::XmlResAttr> ctor_attrs;
+      for (const auto& attr : ev.attrs) {
+        if (AttrName(attr) != "style") continue;
+        uint32_t resolved_style = ResolveStyleAttrId(ctx, attr);
+        if (resolved_style != 0) {
+          AppendStyleChainAttrs(ctx, resolved_style, &ctor_attrs);
+        }
+        break;
+      }
+      ctor_attrs.insert(ctor_attrs.end(), ev.attrs.begin(), ev.attrs.end());
+      VObject* view_attr_set = BuildVmAttributeSet(ctx, ctor_attrs);
       {
-        // AOSP createView 顺序：Factory2/Factory 优先（tag 替换面——TextView →
-        // ZHTextView 等），工厂未处理再走类解析。
         VObject* container_for_factory = nullptr;
         if (!stack.empty()) {
           container_for_factory = stack.back().view;
         } else {
           container_for_factory = lp_root != nullptr ? lp_root : parent;
         }
-        view = TryCreateViaFactory(ctx, container_for_factory, ev.name, view_attr_set);
+        if (tag_name == "fragment" && ctx.activity != nullptr) {
+          // AOSP Activity 的 private factory：<fragment android:name=...>
+          // 由 FragmentManager 实例化并挂接生命周期，返回承载其视图的容器。
+          std::string fname;
+          std::string ftag;
+          int32_t fid = 0;
+          for (const auto& attr : ev.attrs) {
+            std::string_view an = AttrName(attr);
+            if (an == "name") {
+              ResolveStringValue(ctx, attr, &fname);
+            } else if (an == "tag") {
+              ResolveStringValue(ctx, attr, &ftag);
+            } else if (an == "id") {
+              if (attr.value_type == kValueReference ||
+                  attr.value_type == kValueDynamicReference) {
+                fid = static_cast<int32_t>(attr.value_data);
+              } else {
+                fid = ResolveIntValue(ctx, attr, 0);
+              }
+            }
+          }
+          if (!fname.empty()) {
+            VClass* fm_cls = ctx.state.linker->FindClass("Landroid/app/FragmentManager;");
+            VMethod* target = nullptr;
+            if (fm_cls != nullptr &&
+                ctx.state.linker->InitializeClass(fm_cls, &ctx.state)) {
+              const std::vector<std::string> params = {
+                  "Landroid/app/Activity;", "Ljava/lang/String;", "I",
+                  "Ljava/lang/String;", "Landroid/view/LayoutInflater;",
+                  "Landroid/view/ViewGroup;", "Landroid/util/AttributeSet;"};
+              for (auto& m : fm_cls->direct_methods) {
+                if (m.IsStatic() && m.name == "inflateFragment" &&
+                    m.param_types == params) {
+                  target = &m;
+                  break;
+                }
+              }
+            }
+            if (target != nullptr) {
+              Value av[7] = {};
+              av[0].ref = reinterpret_cast<ObjHeader*>(ctx.activity);
+              av[1].ref = reinterpret_cast<ObjHeader*>(
+                  ctx.state.linker->AllocString(Utf8ToUtf16(fname)));
+              av[2].i = fid;
+              if (!ftag.empty()) {
+                av[3].ref = reinterpret_cast<ObjHeader*>(
+                    ctx.state.linker->AllocString(Utf8ToUtf16(ftag)));
+              }
+              av[4].ref = reinterpret_cast<ObjHeader*>(ctx.inflater);
+              av[5].ref = reinterpret_cast<ObjHeader*>(container_for_factory);
+              av[6].ref = reinterpret_cast<ObjHeader*>(view_attr_set);
+              Value rv{};
+              if (InvokeMethod(ctx.state, target, av, 7, &rv) &&
+                  !ctx.state.HasPendingException() && rv.ref != nullptr) {
+                view = reinterpret_cast<VObject*>(rv.ref);
+              } else {
+                std::string ex = ctx.state.pending_exception != nullptr &&
+                                         ctx.state.pending_exception->klass != nullptr
+                                     ? ctx.state.pending_exception->klass->descriptor
+                                     : "no-result";
+                ctx.state.ClearException();
+                NESTVM_VERBOSE_LOGI("NestVmInflate",
+                                    "fragment inflate failed name=%s ex=%s",
+                                    fname.c_str(), ex.c_str());
+              }
+            }
+          }
+        }
+        if (view == nullptr) {
+          // AOSP createView 顺序：Factory2/Factory 优先（tag 替换面——TextView →
+          // ZHTextView 等），工厂未处理再走类解析。
+          view = TryCreateViaFactory(ctx, container_for_factory, tag_name, view_attr_set);
+        }
       }
       if (view == nullptr) {
-        std::string descriptor = WidgetDescriptorForTag(ev.name, &constraint_approx);
+        std::string descriptor = WidgetDescriptorForTag(tag_name, &constraint_approx);
         VClass* klass = nullptr;
         if (!descriptor.empty()) {
           klass = ctx.state.linker->FindClass(descriptor);
@@ -1757,7 +1944,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           // 容器只有在类确实不可用时才近似为 LinearLayout——否则 app 侧
           // findViewById 的强转（ConstraintLayout）会 CCE，且约束布局语义
           // 完全丢失（0dp/约束边距）。未知 tag 同样走通用容器承载。
-          klass = FindGuestClass(ctx.state, ctx.activity, ev.name);
+          klass = FindGuestClass(ctx.state, ctx.activity, tag_name);
           if (klass == nullptr) {
             constraint_approx = true;
           }
@@ -1766,7 +1953,7 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
         view = NewView(ctx, klass, view_attr_set);
       }
       if (view == nullptr) {
-        ctx.error = "inflate: cannot instantiate " + ev.name;
+        ctx.error = "inflate: cannot instantiate " + tag_name;
         return false;
       }
       if (constraint_approx) SetIntFieldByName(view, "mOrientation", 1);  // VERTICAL
@@ -1788,35 +1975,13 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
       std::vector<apk::XmlResAttr> explicit_attrs = ev.attrs;
       uint32_t style_id = 0;
       for (const auto& attr : explicit_attrs) {
-        if (AttrName(attr) == "style" &&
-            (attr.value_type == kValueReference ||
-             attr.value_type == kValueDynamicReference)) {
-          style_id = attr.value_data;
-          break;
+        if (AttrName(attr) == "style") {
+          style_id = ResolveStyleAttrId(ctx, attr);
+          if (style_id != 0) break;
         }
       }
       std::vector<apk::XmlResAttr> style_attrs;
-      if (style_id != 0) {
-        std::vector<const apk::StyleLookup*> levels;
-        uint32_t current_style = style_id;
-        for (int depth = 0; depth < 32 && current_style != 0; ++depth) {
-          std::string ignored;
-          const apk::StyleLookup* style = LookupStyleInChain(ctx, current_style, &ignored);
-          if (style == nullptr) break;
-          levels.push_back(style);
-          current_style = style->parent;
-        }
-        for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
-          for (const auto& item : (*level)->items) {
-            apk::XmlResAttr attr;
-            attr.res_id = item.name;
-            attr.value_type = item.type;
-            attr.value_data = item.data;
-            attr.value = item.string;
-            style_attrs.push_back(std::move(attr));
-          }
-        }
-      }
+      AppendStyleChainAttrs(ctx, style_id, &style_attrs);
       // android:textAppearance：按 AOSP 语义展开 TextAppearance 样式链，
       // 仅提取文字属性并置于显式属性之前（显式属性最高优先级）。
       std::vector<apk::XmlResAttr> appearance_attrs;
@@ -2306,6 +2471,56 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                 IntFieldByName(view, "mPaddingRight"),
                 IntFieldByName(view, "mPaddingBottom"));
           }
+        } else if (name == "scaleType") {
+          int32_t st = -1;
+          if (attr.value_type == kValueString && !attr.value.empty()) {
+            static const char* kScaleNames[] = {
+                "matrix", "fitXY", "fitStart", "fitCenter",
+                "fitEnd", "center", "centerCrop", "centerInside"};
+            for (int si = 0; si < 8; ++si) {
+              if (attr.value == kScaleNames[si]) { st = si; break; }
+            }
+          } else {
+            st = ResolveIntValue(ctx, attr, -1);
+          }
+          if (st >= 0 && st <= 7) {
+            Value arg{};
+            arg.i = st;
+            nestvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method =
+                nestvm::runtime::VirtualCallFailure::kReturnFalse;
+            nestvm::runtime::InvokeVirtualByName(
+                ctx.state, view, "setScaleTypeOrdinal", {"I"}, "V",
+                &arg, 1, nullptr, policy);
+          }
+        } else if (name == "adjustViewBounds") {
+          int32_t av = ResolveIntValue(ctx, attr, -1);
+          if (av < 0 && !attr.value.empty()) av = (attr.value == "true") ? 1 : 0;
+          Value arg{};
+          arg.i = av != 0 ? 1 : 0;
+          nestvm::runtime::VirtualCallPolicy policy;
+          policy.throw_on_null = false;
+          policy.missing_method = nestvm::runtime::VirtualCallFailure::kReturnFalse;
+          nestvm::runtime::InvokeVirtualByName(
+              ctx.state, view, "setAdjustViewBounds", {"Z"}, "V", &arg, 1,
+              nullptr, policy);
+        } else if (name == "maxWidth" || name == "maxHeight") {
+          float px = 0;
+          int32_t value = ResolveIntValue(ctx, attr, -1);
+          if (ResolveDimensionPx(ctx, attr, &px)) {
+            value = static_cast<int32_t>(std::lround(px));
+          }
+          if (value >= 0) {
+            Value arg{};
+            arg.i = value;
+            nestvm::runtime::VirtualCallPolicy policy;
+            policy.throw_on_null = false;
+            policy.missing_method = nestvm::runtime::VirtualCallFailure::kReturnFalse;
+            const char* setter = name == "maxWidth" ? "setMaxWidth" : "setMaxHeight";
+            nestvm::runtime::InvokeVirtualByName(
+                ctx.state, view, setter, {"I"}, "V", &arg, 1, nullptr, policy);
+          }
         } else if (name == "gravity") {
           int32_t g = ResolveIntValue(ctx, attr, 0);
           if (g == 0 && !attr.value.empty()) g = ParseGravityString(attr.value);
@@ -2346,6 +2561,13 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           if (ResolveFloatValue(ctx, attr, &weight_sum)) {
             SetFloatFieldByName(view, "mWeightSum", weight_sum);
           }
+        } else if (name == "focusable" || name == "focusableInTouchMode") {
+          int32_t fv = ResolveIntValue(ctx, attr, -1);
+          if (fv < 0 && !attr.value.empty()) fv = (attr.value == "true") ? 1 : 0;
+          SetIntFieldByName(view,
+                            name == "focusable" ? "mFocusable"
+                                                : "mFocusableInTouchMode",
+                            fv != 0 ? 1 : 0);
         } else if (name == "visibility") {
           // XML 枚举 0/1/2（visible/invisible/gone）-> View 常量 0/4/8
           // （AOSP View 构造器同映射）
@@ -2353,6 +2575,58 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           if (vis == 1) vis = 4;
           else if (vis == 2) vis = 8;
           SetIntFieldByName(view, "mVisibility", vis);
+        } else if (name == "focusable" || name == "focusableInTouchMode") {
+          int32_t fv = ResolveIntValue(ctx, attr, -1);
+          if (fv < 0 && !attr.value.empty()) fv = (attr.value == "true") ? 1 : 0;
+          SetIntFieldByName(view,
+                            name == "focusable" ? "mFocusable"
+                                                : "mFocusableInTouchMode",
+                            fv != 0 ? 1 : 0);
+        } else if (name == "stretchColumns") {
+          // AOSP TableLayout 构造器读取 android:stretchColumns（如 "1" 或
+          // "1,2"）。TableRow 测量时据此把对应列拉到剩余宽度。
+          int mask = 0;
+          std::string spec = attr.value;
+          if (spec.empty() && attr.value_type == kValueReference) {
+            ResolvedValue rv;
+            if (ResolveAttrValue(ctx, attr, &rv) && rv.type == kValueString) {
+              // 资源字符串场景较少，保持原始 int 兜底。
+            }
+          }
+          if (!spec.empty()) {
+            size_t pos = 0;
+            while (pos <= spec.size()) {
+              size_t comma = spec.find(',', pos);
+              std::string part = spec.substr(pos, comma == std::string::npos
+                                                     ? std::string::npos
+                                                     : comma - pos);
+              // trim spaces
+              size_t b = part.find_first_not_of(" \t");
+              size_t e = part.find_last_not_of(" \t");
+              if (b != std::string::npos) {
+                int col = std::atoi(part.substr(b, e - b + 1).c_str());
+                if (col >= 0 && col < 31) mask |= (1 << col);
+              }
+              if (comma == std::string::npos) break;
+              pos = comma + 1;
+            }
+          } else {
+            int col = ResolveIntValue(ctx, attr, -1);
+            if (col >= 0 && col < 31) mask |= (1 << col);
+          }
+          if (FindFieldInChain(view->klass, "mStretchColumnMask") != nullptr) {
+            SetIntFieldByName(view, "mStretchColumnMask", mask);
+          }
+        } else if (name == "alpha") {
+          // AOSP View 构造器读取 android:alpha（float，默认 1.0），并 clamp 到
+          // [0,1]。这是视图树的合成属性：不落 mAlpha 时，XML 里 alpha=0 的
+          // 引导/动画遮罩层会被当成完全不透明渲染，盖住真实内容。
+          float alpha = 1.0f;
+          if (ResolveFloatValue(ctx, attr, &alpha)) {
+            if (alpha < 0.0f) alpha = 0.0f;
+            if (alpha > 1.0f) alpha = 1.0f;
+            SetFloatFieldByName(view, "mAlpha", alpha);
+          }
         } else if (name == "checked") {
           int32_t checked = ResolveIntValue(ctx, attr, 0);
           SetIntFieldByName(view, "mChecked", checked);
@@ -2875,8 +3149,41 @@ bool ResolveGuestThemeColorAttribute(VMState& state, VObject* context,
   if (out == nullptr || attr_id == 0) return false;
   InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
   if (ctx.apk_path.empty()) return false;
+  int32_t theme_id = ContextOwnThemeResId(context);
+  if (theme_id == 0) theme_id = GetAppThemeResId();
   uint32_t color = 0;
-  if (!ResolveThemeColorAttr(ctx.apk_path, GetAppThemeResId(), attr_id, &color)) {
+  if (!ResolveThemeColorAttr(ctx.apk_path, theme_id, attr_id, &color)) {
+    return false;
+  }
+  *out = static_cast<int32_t>(color);
+  return true;
+}
+
+bool ResolveGuestThemeStyleBoolAttribute(VMState& state, VObject* context,
+                                         uint32_t def_style_attr,
+                                         uint32_t text_appearance_attr,
+                                         uint32_t bool_attr, bool* out) {
+  if (out == nullptr || def_style_attr == 0 || bool_attr == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  int32_t theme_id = ContextOwnThemeResId(context);
+  if (theme_id == 0) theme_id = GetAppThemeResId();
+  return ResolveThemeStyleBoolAttr(ctx.apk_path, theme_id, def_style_attr,
+                                   text_appearance_attr, bool_attr, out);
+}
+
+bool ResolveGuestThemeStyleColorAttribute(VMState& state, VObject* context,
+                                          uint32_t def_style_attr,
+                                          uint32_t text_appearance_attr,
+                                          uint32_t color_attr, int32_t* out) {
+  if (out == nullptr || def_style_attr == 0 || color_attr == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  int32_t theme_id = ContextOwnThemeResId(context);
+  if (theme_id == 0) theme_id = GetAppThemeResId();
+  uint32_t color = 0;
+  if (!ResolveThemeStyleColorAttr(ctx.apk_path, theme_id, def_style_attr,
+                                  text_appearance_attr, color_attr, &color)) {
     return false;
   }
   *out = static_cast<int32_t>(color);

@@ -17,6 +17,14 @@ public class Canvas {
      * true；Canvas(Bitmap)/setBitmap(Bitmap) 建立的离屏像素画布属于软件画布，
      * 按 AOSP 语义返回 false（依赖该判断选择录制/直接光栅化路径的库据此走软件轨）。
      */
+    /** AOSP Canvas.enableZ()：软件画布不维护显示列表层级，空操作即可。 */
+    public void enableZ() {
+    }
+
+    /** AOSP Canvas.disableZ()：与 enableZ 配对，软件画布空操作。 */
+    public void disableZ() {
+    }
+
     public boolean isHardwareAccelerated() {
         return !nativeIsBitmap();
     }
@@ -95,18 +103,29 @@ public class Canvas {
 
     public native boolean clipRect(RectF rect);
 
-    public native boolean clipRect(Rect rect, Region.Op op);
+    private native boolean nativeClipRectOp(float left, float top, float right,
+                                            float bottom, int op);
+
+    public boolean clipRect(Rect rect, Region.Op op) {
+        if (rect == null) return false;
+        return nativeClipRectOp(rect.left, rect.top, rect.right, rect.bottom,
+                op != null ? op.ordinal() : Region.Op.INTERSECT.ordinal());
+    }
 
     public boolean clipRect(float left, float top, float right, float bottom, Region.Op op) {
-        return clipRect(left, top, right, bottom);
+        return nativeClipRectOp(left, top, right, bottom,
+                op != null ? op.ordinal() : Region.Op.INTERSECT.ordinal());
     }
 
     public boolean clipRect(int left, int top, int right, int bottom, Region.Op op) {
-        return clipRect(left, top, right, bottom);
+        return nativeClipRectOp(left, top, right, bottom,
+                op != null ? op.ordinal() : Region.Op.INTERSECT.ordinal());
     }
 
     public boolean clipRect(RectF rect, Region.Op op) {
-        return clipRect(rect);
+        if (rect == null) return false;
+        return nativeClipRectOp(rect.left, rect.top, rect.right, rect.bottom,
+                op != null ? op.ordinal() : Region.Op.INTERSECT.ordinal());
     }
 
     public native boolean clipPath(Path path);

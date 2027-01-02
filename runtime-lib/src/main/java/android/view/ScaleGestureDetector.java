@@ -23,6 +23,12 @@ public class ScaleGestureDetector {
 
     public ScaleGestureDetector(Context context,
                                 OnScaleGestureListener listener) {
+        this(context, listener, null);
+    }
+
+    public ScaleGestureDetector(Context context,
+                                OnScaleGestureListener listener,
+                                android.os.Handler handler) {
         mListener = listener;
     }
 

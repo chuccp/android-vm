@@ -35,6 +35,18 @@ public class LinkProperties {
         return true;
     }
 
+    public List<LinkAddress> getLinkAddresses() {
+        return Collections.emptyList();
+    }
+
+    public List<RouteInfo> getRoutes() {
+        return Collections.emptyList();
+    }
+
+    public List<RouteInfo> getAllRoutes() {
+        return Collections.emptyList();
+    }
+
     public String getDomains() {
         return null;
     }

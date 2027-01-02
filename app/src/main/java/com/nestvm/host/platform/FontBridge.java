@@ -34,6 +34,8 @@ public final class FontBridge {
     static final int OP_MEASURE_TEXT = 4;
     static final int OP_FONT_METRICS = 5;
     static final int OP_DRAW_TEXT = 6;
+    static final int OP_LIST_SYSTEM_FONTS = 7;
+    static final int OP_SHAPE_TEXT_RUN = 8;
 
     private static final Map<Long, Typeface> TYPEFACES = new HashMap<>();
 
@@ -126,6 +128,14 @@ public final class FontBridge {
                         drawTextToBitmap(id, base, size);
                         continue;
                     }
+                    case OP_LIST_SYSTEM_FONTS: {
+                        listSystemFonts(id);
+                        continue;
+                    }
+                    case OP_SHAPE_TEXT_RUN: {
+                        shapeTextRun(id, base, size);
+                        continue;
+                    }
                     default:
                         break;
                 }
@@ -187,6 +197,61 @@ public final class FontBridge {
             return PAINTS.get().prepare(handle, sizePx).measureText(text);
         } catch (Throwable t) {
             return -1f;
+        }
+    }
+
+    private static void listSystemFonts(long id) {
+        StringBuilder table = new StringBuilder();
+        try {
+            java.util.Set<android.graphics.fonts.Font> fonts =
+                    android.graphics.fonts.SystemFonts.getAvailableFonts();
+            for (android.graphics.fonts.Font font : fonts) {
+                java.io.File file = font.getFile();
+                if (file == null) continue;
+                android.graphics.fonts.FontStyle style = font.getStyle();
+                android.graphics.fonts.FontVariationAxis[] axes = font.getAxes();
+                String settings =
+                        android.graphics.fonts.FontVariationAxis.toFontVariationSettings(axes);
+                table.append(file.getAbsolutePath()).append('\u001f')
+                        .append(style != null ? style.getWeight() : 400).append('\u001f')
+                        .append(style != null ? style.getSlant() : 0).append('\u001f')
+                        .append(font.getTtcIndex()).append('\u001f')
+                        .append(settings != null ? settings : "").append('\n');
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            NativeBridge.nativeFontCompleteText(id, 0L, table.toString());
+        } catch (Throwable t) {
+        }
+    }
+
+    private static void shapeTextRun(long id, long base, float sizePx) {
+        long glyphCount = 0L;
+        String path = "";
+        try {
+            String text = NativeBridge.nativeFontText(id);
+            if (text != null && !text.isEmpty()) {
+                Paint paint = PAINTS.get().prepare(base, sizePx);
+                android.graphics.text.PositionedGlyphs glyphs =
+                        android.graphics.text.TextRunShaper.shapeTextRun(
+                                text, 0, text.length(), 0, text.length(),
+                                0f, 0f, false, paint);
+                if (glyphs != null) {
+                    glyphCount = glyphs.glyphCount();
+                    if (glyphCount > 0) {
+                        android.graphics.fonts.Font font = glyphs.getFont(0);
+                        if (font != null && font.getFile() != null) {
+                            path = font.getFile().getAbsolutePath();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            NativeBridge.nativeFontCompleteText(id, glyphCount, path);
+        } catch (Throwable t) {
         }
     }
 

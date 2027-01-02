@@ -38,6 +38,7 @@ public class LinearLayout extends ViewGroup {
 
     private int mGravity = -1;
     private float mWeightSum = 0f;
+    private boolean mBaselineAligned = true;
 
     /** AOSP 同形：子项对齐（自定义容器常直接调用）。 */
     public void setGravity(int gravity) {
@@ -69,6 +70,11 @@ public class LinearLayout extends ViewGroup {
     }
 
     public void setBaselineAligned(boolean baselineAligned) {
+        mBaselineAligned = baselineAligned;
+    }
+
+    public boolean isBaselineAligned() {
+        return mBaselineAligned;
     }
 
     public void setOrientation(int orientation) {
@@ -350,6 +356,15 @@ public class LinearLayout extends ViewGroup {
         int cursorX = padLeft;
         int cursorY = padTop;
         if (vertical) cursorY += mainOffset; else cursorX += mainOffset;
+        int maxBaseline = -1;
+        if (!vertical && mBaselineAligned) {
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                if (child == null || child.getVisibility() == GONE) continue;
+                int b = child.getBaseline();
+                if (b >= 0) maxBaseline = Math.max(maxBaseline, b + child.getTop());
+            }
+        }
         for (int i = 0; i < getChildCount(); i++) {
             View child = getChildAt(i);
             if (child == null || child.getVisibility() == GONE) continue;
@@ -386,8 +401,16 @@ public class LinearLayout extends ViewGroup {
             } else {
                 final int crossSlack = contentH - (childHeight + mt + mb);
                 final int childLeft = cursorX + ml;
-                final int childTop = cursorY + mt
+                int childTop = cursorY + mt
                         + Math.round(crossSlack * gravityFactor(childVGrav));
+                if (mBaselineAligned && childVGrav == 0 && maxBaseline >= 0) {
+                    int cb = child.getBaseline();
+                    // AOSP 横向 LinearLayout 默认按首行基线对齐（标签与 EditText
+                    // 同一行时两者文本基线一致，标签在输入框高度内垂直居中）。
+                    if (cb >= 0) {
+                        childTop = cursorY + maxBaseline - cb;
+                    }
+                }
                 child.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
                 cursorX = childLeft + childWidth + mr;
             }

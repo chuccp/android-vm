@@ -146,6 +146,13 @@ final class ActivitySessionGateway implements SessionGateway {
     }
 
     @Override
+    public void mcpLaunchApkActivity(String filename, String activityClass) {
+        File apk = activity.catalogController.appsFile(filename);
+        if (!apk.isFile()) throw new IllegalArgumentException("APK not found: " + filename);
+        activity.openGuestAppActivity(activity.apkCatalog.entry(apk), activityClass);
+    }
+
+    @Override
     public void mcpStopSession() {
         if (activity.running) activity.requestSessionExit();
     }

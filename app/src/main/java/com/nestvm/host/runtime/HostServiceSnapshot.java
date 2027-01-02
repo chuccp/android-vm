@@ -10,25 +10,89 @@ import com.nestvm.host.settings.VmSettings;
 public final class HostServiceSnapshot {
     private static final Object PUSH_LOCK = new Object();
     private static volatile int[] windowInsets = new int[5];
+    // 16 个窗口 inset 明细（手势/强制手势/可点击/稳定）+ 状态栏/导航栏可见性。
+    private static volatile int[] windowInsetDetail = new int[18];
+    private static volatile boolean guestStatusBarVisible = true;
+    private static volatile boolean guestNavigationBarVisible = true;
+    private static volatile int statusBarHeightPx;
+    private static volatile int navigationBarHeightPx;
 
     private HostServiceSnapshot() {
     }
 
-    public static void updateWindowInsets(android.view.WindowInsets insets) {
+    /** Guest 请求 show/hide 系统栏时同步可见性，供窗口 WindowInsets 口径计算。 */
+    public static void setGuestSystemBars(boolean statusVisible, boolean navigationVisible) {
+        guestStatusBarVisible = statusVisible;
+        guestNavigationBarVisible = navigationVisible;
+        int[] current = windowInsetDetail;
+        if (current != null && current.length >= 18) {
+            int[] copy = current.clone();
+            copy[16] = statusVisible ? 1 : 0;
+            copy[17] = navigationVisible ? 1 : 0;
+            windowInsetDetail = copy;
+        }
+    }
+
+    private static int dimenPx(Context context, String name, int fallback) {
+        if (context == null || context.getResources() == null) return fallback;
+        try {
+            int id = context.getResources().getIdentifier(name, "dimen", "android");
+            if (id != 0) {
+                int value = context.getResources().getDimensionPixelSize(id);
+                if (value > 0) return value;
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    public static void updateWindowInsets(Context context, android.view.WindowInsets insets) {
         if (insets == null) return;
+        statusBarHeightPx = dimenPx(context, "status_bar_height", statusBarHeightPx);
+        navigationBarHeightPx =
+                dimenPx(context, "navigation_bar_height", navigationBarHeightPx);
         int left = insets.getSystemWindowInsetLeft();
-        int top = insets.getSystemWindowInsetTop();
         int right = insets.getSystemWindowInsetRight();
-        int bottom = insets.getSystemWindowInsetBottom();
         int imeBottom = 0;
+        int[] detail = new int[18];
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             imeBottom = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+            android.graphics.Insets gesture = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.systemGestures());
+            android.graphics.Insets mandatory = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.mandatorySystemGestures());
+            android.graphics.Insets tappable = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.tappableElement());
+            android.graphics.Insets stable = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.systemBars());
+            detail[0] = gesture.left;
+            detail[1] = gesture.top;
+            detail[2] = gesture.right;
+            detail[3] = gesture.bottom;
+            detail[4] = mandatory.left;
+            detail[5] = mandatory.top;
+            detail[6] = mandatory.right;
+            detail[7] = mandatory.bottom;
+            detail[8] = tappable.left;
+            detail[9] = tappable.top;
+            detail[10] = tappable.right;
+            detail[11] = tappable.bottom;
+            detail[12] = stable.left;
+            detail[13] = stable.top;
+            detail[14] = stable.right;
+            detail[15] = stable.bottom;
         }
-        // 宿主根布局已按状态栏 inset 给 guest 画面让位（状态栏显示时 guest
-        // 窗口从状态栏下方开始，隐藏时占满全屏），因此 guest 内容区顶部 inset
-        // 恒为 0，与直装窗口（decorFitsSystemWindows 默认）口径一致，避免重复留白。
-        top = 0;
+        detail[16] = guestStatusBarVisible ? 1 : 0;
+        detail[17] = guestNavigationBarVisible ? 1 : 0;
+        // Guest 视口始终是全屏显示器：宿主只是隐藏自己的导航栏并曾把状态栏
+        // 让位给 guest 自绘，但不能把宿主根布局 insets 直接当作 guest 窗口
+        // insets。这里按 guest 自身的系统栏可见性下发真实系统栏尺寸，使
+        // View.getRootWindowInsets()/onApplyWindowInsets 与直装口径一致。
+        int top = guestStatusBarVisible ? statusBarHeightPx : 0;
+        int navigationBottom = guestNavigationBarVisible ? navigationBarHeightPx : 0;
+        int bottom = Math.max(navigationBottom, imeBottom);
         windowInsets = new int[] {left, top, right, bottom, imeBottom};
+        windowInsetDetail = detail;
     }
 
     // Every protected probe below is optional and already guarded by the outer catch.
@@ -42,6 +106,7 @@ public final class HostServiceSnapshot {
             appendBluetooth(context, values);
             appendAudio(context, values);
             appendUiMode(context, values);
+            appendFrameworkConfig(context, values);
             appendWindowInsets(values);
             appendLocale(context, values);
             appendNetwork(context, values);
@@ -53,6 +118,23 @@ public final class HostServiceSnapshot {
                 NativeBridge.nativeSetHostValues(values.toString());
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    // 宿主 framework 资源配置（含 RRO overlay 生效值）桥：guest 资源表本身只读
+    // 基础 framework-res.apk，不包含运行时 overlay 对配置布尔值的覆盖，这里把
+    // 与控件/主题语义相关的最终配置值按 resource id 下发，供资源查表按 id 覆盖。
+    private static void appendFrameworkConfig(Context context, StringBuilder values) {
+        if (context == null || context.getResources() == null) return;
+        try {
+            android.content.res.Resources res = context.getResources();
+            int id = res.getIdentifier("config_buttonTextAllCaps", "bool", "android");
+            if (id != 0) {
+                boolean enabled = res.getBoolean(id);
+                values.append("framework.res.").append(id).append("=0x12:")
+                        .append(enabled ? 1 : 0).append('\n');
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -123,6 +205,15 @@ public final class HostServiceSnapshot {
             if (statusBarHeight > 0) {
                 values.append("framework.dimen.status_bar_height=")
                         .append(statusBarHeight).append('\n');
+            }
+            int navBarId = res.getIdentifier(
+                    "navigation_bar_height", "dimen", "android");
+            if (navBarId != 0) {
+                int navBarHeight = res.getDimensionPixelSize(navBarId);
+                if (navBarHeight > 0) {
+                    values.append("framework.dimen.navigation_bar_height=")
+                            .append(navBarHeight).append('\n');
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -347,6 +438,27 @@ public final class HostServiceSnapshot {
         values.append("window.insetsRight=").append(current[2]).append('\n');
         values.append("window.insetsBottom=").append(current[3]).append('\n');
         values.append("window.imeBottom=").append(current[4]).append('\n');
+        int[] detail = windowInsetDetail;
+        if (detail != null && detail.length >= 18) {
+            values.append("window.systemGestureLeft=").append(detail[0]).append('\n');
+            values.append("window.systemGestureTop=").append(detail[1]).append('\n');
+            values.append("window.systemGestureRight=").append(detail[2]).append('\n');
+            values.append("window.systemGestureBottom=").append(detail[3]).append('\n');
+            values.append("window.mandatoryGestureLeft=").append(detail[4]).append('\n');
+            values.append("window.mandatoryGestureTop=").append(detail[5]).append('\n');
+            values.append("window.mandatoryGestureRight=").append(detail[6]).append('\n');
+            values.append("window.mandatoryGestureBottom=").append(detail[7]).append('\n');
+            values.append("window.tappableElementLeft=").append(detail[8]).append('\n');
+            values.append("window.tappableElementTop=").append(detail[9]).append('\n');
+            values.append("window.tappableElementRight=").append(detail[10]).append('\n');
+            values.append("window.tappableElementBottom=").append(detail[11]).append('\n');
+            values.append("window.stableLeft=").append(detail[12]).append('\n');
+            values.append("window.stableTop=").append(detail[13]).append('\n');
+            values.append("window.stableRight=").append(detail[14]).append('\n');
+            values.append("window.stableBottom=").append(detail[15]).append('\n');
+            values.append("window.statusBarVisible=").append(detail[16]).append('\n');
+            values.append("window.navigationBarVisible=").append(detail[17]).append('\n');
+        }
     }
 
     private static void appendLocale(Context context, StringBuilder values) {

@@ -81,7 +81,7 @@ class DirectByteBuffer extends MappedByteBuffer {
         return this;
     }
 
-    @Override public CharBuffer asCharBuffer() { throw uoe(); }
+    @Override public CharBuffer asCharBuffer() { return new ViewCharBuffer(this); }
 
     @Override public ShortBuffer asShortBuffer() { return new ShortBuffer(this); }
 

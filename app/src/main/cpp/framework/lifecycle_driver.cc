@@ -165,6 +165,9 @@ LifecycleConfig ConfigFromManifest(const apk::ManifestInfo& manifest) {
     cfg.providers.push_back(std::move(spec));
   }
   cfg.activity_class = ExpandName(manifest.package_name, manifest.launcher_activity);
+  if (!manifest.launcher_category.empty()) {
+    cfg.launcher_category = manifest.launcher_category;
+  }
   cfg.application_theme = manifest.application_theme;
   for (const auto& a : manifest.activities) {
     const std::string full = ExpandName(manifest.package_name, a.name);
@@ -345,6 +348,25 @@ bool LifecycleDriver::CallVirtualOn(VObject* obj, const char* name,
   return true;
 }
 
+nestvm::runtime::VObject* LifecycleDriver::CurrentInstrumentation() {
+  if (activity_thread_ != nullptr && activity_thread_->klass != nullptr) {
+    VField* instr_f = FindInstanceField(activity_thread_->klass, "mInstrumentation");
+    if (instr_f != nullptr) {
+      ObjHeader* ref = GetRefField(activity_thread_, instr_f->offset);
+      if (ref != nullptr) return reinterpret_cast<VObject*>(ref);
+    }
+  }
+  return instrumentation_;
+}
+
+bool LifecycleDriver::CallInstrumentation(const char* name,
+                                          std::vector<std::string> params,
+                                          const Value* args, size_t n) {
+  VObject* instr = CurrentInstrumentation();
+  if (instr == nullptr) return Fail(std::string(name) + ": instrumentation == null");
+  return CallVirtualOn(instr, name, std::move(params), "V", args, n, nullptr);
+}
+
 // 实例化：FindClass -> InitializeClass -> AllocObject -> <init>()V
 bool LifecycleDriver::Instantiate(const std::string& class_name, VObject** out) {
   std::string desc = classpath::DotToDescriptor(class_name);
@@ -390,9 +412,11 @@ bool LifecycleDriver::InstantiateAppComponentFactory(VObject* app_info) {
   VObject* factory = nullptr;
   if (!Instantiate(factory_name, &factory)) {
     // AOSP LoadedApk.createAppFactory：自定义工厂实例化失败回落 DEFAULT，
-    // 不阻断进程启动。
+    // 不阻断进程启动，也不把已回落的尝试记为启动错误。
     state_.ClearException();
     if (factory_name == "android.app.AppComponentFactory") return false;
+    error_.clear();
+    ok_ = true;
     factory_name = "android.app.AppComponentFactory";
     if (!Instantiate(factory_name, &factory)) {
       state_.ClearException();
@@ -535,6 +559,7 @@ void LifecycleDriver::ApplyActivityTheme(VObject* activity, const std::string& c
   auto it = activity_themes_.find(class_name);
   if (it != activity_themes_.end()) theme = it->second;
   if (theme == 0) theme = application_theme_;
+  nestvm::runtime::SetAppThemeResId(theme);
   if (VField* tf = FindInstanceField(activity->klass, "mThemeResId")) {
     SetIField(activity, tf->offset, theme);
   }
@@ -589,10 +614,12 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
       if (VField* intent_f = FindInstanceField(activity_->klass, "mIntent")) {
         SetRefField(activity_, intent_f->offset, intent);
       }
-      Value ni_arg[1] = {};
-      ni_arg[0].ref = intent;
-      if (!CallVirtualOn(activity_, "onNewIntent", {"Landroid/content/Intent;"}, "V",
-                         ni_arg, 1, nullptr)) {
+      Value ni_arg[2] = {};
+      ni_arg[0].ref = activity_;
+      ni_arg[1].ref = intent;
+      if (!CallInstrumentation("callActivityOnNewIntent",
+                               {"Landroid/app/Activity;", "Landroid/content/Intent;"},
+                               ni_arg, 2)) {
         return false;
       }
       mark("onNewIntent");
@@ -628,7 +655,7 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
   Value attach_args[4] = {};
   attach_args[0].ref = base_context_;
   attach_args[1].ref = activity_thread_;
-  attach_args[2].ref = instrumentation_;
+  attach_args[2].ref = CurrentInstrumentation();
   attach_args[3].ref = intent;
   if (!CallVirtualOn(next_activity, "attach",
                      {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
@@ -637,9 +664,11 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     return false;
   }
   mark("attach");
-  Value create_arg[1] = {};
-  if (!CallVirtualOn(next_activity, "performCreate", {"Landroid/os/Bundle;"}, "V",
-                     create_arg, 1, nullptr)) {
+  Value create_arg[2] = {};
+  create_arg[0].ref = next_activity;
+  if (!CallInstrumentation("callActivityOnCreate",
+                           {"Landroid/app/Activity;", "Landroid/os/Bundle;"},
+                           create_arg, 2)) {
     return false;
   }
   mark("onCreate");
@@ -647,9 +676,11 @@ bool LifecycleDriver::LaunchActivity(const std::string& class_name, ObjHeader* i
     return false;
   }
   mark("onStart");
-  Value post_create_arg[1] = {};
-  if (!CallVirtualOn(next_activity, "onPostCreate", {"Landroid/os/Bundle;"}, "V",
-                     post_create_arg, 1, nullptr)) {
+  Value post_create_arg[2] = {};
+  post_create_arg[0].ref = next_activity;
+  if (!CallInstrumentation("callActivityOnPostCreate",
+                           {"Landroid/app/Activity;", "Landroid/os/Bundle;"},
+                           post_create_arg, 2)) {
     return false;
   }
   mark("onPostCreate");
@@ -1014,7 +1045,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
                   : config.launch_action;
           if (!set_intent_str("setAction", launch_action) ||
               (!shortcut_launch &&
-               !set_intent_str("addCategory", "android.intent.category.LAUNCHER"))) {
+               !set_intent_str("addCategory", config.launcher_category))) {
             *reason = error_;
             return false;
           }
@@ -1273,7 +1304,10 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
   state_.guest.services.current_process_name = config.package_name;
 
   if (!phase("application.onCreate", [&](std::string* reason) {
-        if (!CallVirtualOn(application_, "onCreate", {}, "V", nullptr, 0, nullptr)) {
+        Value app_arg[1] = {};
+        app_arg[0].ref = application_;
+        if (!CallInstrumentation("callApplicationOnCreate",
+                                 {"Landroid/app/Application;"}, app_arg, 1)) {
           *reason = error_;
           return false;
         }
@@ -1316,7 +1350,7 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
           Value args[4] = {};
           args[0].ref = base_context_;
           args[1].ref = activity_thread_;
-          args[2].ref = instrumentation_;
+          args[2].ref = CurrentInstrumentation();
           args[3].ref = reinterpret_cast<ObjHeader*>(launch_intent);
           if (!CallVirtualOn(activity_, "attach",
                              {"Landroid/content/Context;", "Landroid/app/ActivityThread;",
@@ -1347,6 +1381,28 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
     };
     for (const Step& s : kSteps) {
       if (!phase(s.name, [&](std::string* reason) {
+            if (std::strcmp(s.method, "performCreate") == 0) {
+              Value args[2] = {};
+              args[0].ref = activity_;
+              if (!CallInstrumentation("callActivityOnCreate",
+                                       {"Landroid/app/Activity;", "Landroid/os/Bundle;"},
+                                       args, 2)) {
+                *reason = error_;
+                return false;
+              }
+              return true;
+            }
+            if (std::strcmp(s.method, "onPostCreate") == 0) {
+              Value args[2] = {};
+              args[0].ref = activity_;
+              if (!CallInstrumentation("callActivityOnPostCreate",
+                                       {"Landroid/app/Activity;", "Landroid/os/Bundle;"},
+                                       args, 2)) {
+                *reason = error_;
+                return false;
+              }
+              return true;
+            }
             Value args[1] = {};  // savedInstanceState = null
             const Value* ap = nullptr;
             size_t an = 0;
@@ -1381,6 +1437,20 @@ bool LifecycleDriver::RunOnCurrentGuestThread(const LifecycleConfig& config) {
                                                      &launch_from_lifecycle,
                                                      &launch_request_code)) {
         break;
+      }
+      // 同一 Activity 的 singleTask/singleTop 自拉起（常见于启动路由把 launcher
+      // intent 转成 app 内 schema）在 AOSP 中要经过主 Looper 的下一条消息。
+      // 先把当前已到期的立即消息（如已排队的观察者回调）派发掉，再投递
+      // onNewIntent，避免新 intent 回调抢在已排队的 UI 状态更新之前执行。
+      if (activity_ != nullptr && activity_->klass != nullptr) {
+        const std::string current = nestvm::classpath::DescriptorToDot(
+            activity_->klass->descriptor);
+        if (current == launch_cls) {
+          std::string pump_err;
+          nestvm::runtime::PumpLooperQueuesRealtimeBudget(
+              state_, &pump_err, nullptr, 128, false);
+          if (state_.HasPendingException()) state_.ClearException();
+        }
       }
       const std::string tag = "activity.launch[" +
                               nestvm::classpath::DescriptorToDot(launch_cls) + "]";
@@ -1470,6 +1540,15 @@ bool LifecycleDriver::WaitForActivityContent(int timeout_ms) {
     total_pumped += pumped;
     if (state_.HasPendingException()) state_.ClearException();
     if (ActivityContentView(state_, activity_) != nullptr || has_dialog_window()) return true;
+    // Activity 已 RESUMED 且主线程队列已空闲，仍没有 setContentView：这是合法的
+    // 空内容窗口（AOSP 仍会安装 Decor/ActionBar 并绘制窗口背景），按可渲染空根
+    // 继续首帧，而不是等待到超时。仍有待处理消息（异步 setContentView）时继续等。
+    bool has_pending_message = false;
+    (void)nestvm::runtime::NextLooperMessageDelayMs(state_, &has_pending_message);
+    if (!has_pending_message &&
+        nestvm::runtime::ResolveActivityWindowContent(state_, activity_, true) != nullptr) {
+      return true;
+    }
     if (!reported) {
       reported = true;
 #if defined(__ANDROID__)

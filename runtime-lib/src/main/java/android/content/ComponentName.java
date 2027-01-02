@@ -64,6 +64,14 @@ public final class ComponentName implements java.io.Serializable, Cloneable, Com
         return new ComponentName(pkg, cls);
     }
 
+    public static ComponentName createRelative(android.content.Context pkg, String cls) {
+        String packageName = pkg != null ? pkg.getPackageName() : null;
+        if (cls != null && cls.length() > 0 && cls.charAt(0) == '.') {
+            cls = packageName + cls;
+        }
+        return new ComponentName(packageName, cls);
+    }
+
     public static ComponentName createRelative(String pkg, String cls) {
         if (cls != null && cls.startsWith(".")) return new ComponentName(pkg, pkg + cls);
         return new ComponentName(pkg, cls);

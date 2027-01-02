@@ -103,6 +103,8 @@ struct GuestServiceState {
   VObject* telephony_manager = nullptr;
   VObject* sensor_manager = nullptr;
   VObject* location_manager = nullptr;
+  VObject* display_manager = nullptr;
+  VObject* vibrator = nullptr;
   VObject* input_method_manager = nullptr;
   VObject* display_metrics_fallback = nullptr;
   int32_t vm_process_id = 0;

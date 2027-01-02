@@ -126,6 +126,18 @@ public abstract class Drawable {
         return this.mBounds;
     }
 
+    /** AOSP Drawable.copyBounds：返回 bounds 的副本，调用方修改副本不影响本对象。 */
+    public Rect copyBounds() {
+        return new Rect(this.mBounds);
+    }
+
+    /** AOSP Drawable.copyBounds(Rect)：把 bounds 写入调用方提供的 Rect。 */
+    public void copyBounds(Rect bounds) {
+        if (bounds != null) {
+            bounds.set(this.mBounds);
+        }
+    }
+
     public final Rect getDirtyBounds() {
         return this.mBounds;
     }

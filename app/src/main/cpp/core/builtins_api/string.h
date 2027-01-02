@@ -95,6 +95,8 @@ Value StrEquals(VMState& state, VObject* self, const Value* args, size_t n, bool
 Value StrEqualsIgnoreCase(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrFormat(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrFormatLocale(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value StrJoinArray(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value StrJoinIterable(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrGetBytes(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrGetBytesCharset(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value StrGetBytesInternal(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);

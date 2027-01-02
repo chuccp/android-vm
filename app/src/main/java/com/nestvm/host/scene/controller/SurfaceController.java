@@ -205,8 +205,38 @@ public final class SurfaceController {
         if (view.getRotation() != rotation) view.setRotation(rotation);
         if (view instanceof SurfaceHostView) {
             ((SurfaceHostView) view).applyNode(node);
-            ((SurfaceHostView) view).applyEffectiveAlpha(
-                    node, geometry.effectiveAlpha(node));
+            float effA = geometry.effectiveAlpha(node);
+            ((SurfaceHostView) view).applyEffectiveAlpha(node, effA);
+            if (node.guestSurfaceId != 0) {
+                String key = node.guestSurfaceId + ":" + origin[0] + "," + origin[1]
+                        + " " + width + "x" + height
+                        + " ext=" + node.surfaceExternalActive
+                        + " vis=" + geometry.isEffectivelyVisible(node)
+                        + " flags=" + node.flags
+                        + " na=" + node.alpha + " eff=" + effA
+                        + " va=" + view.getAlpha() + " vv=" + view.getVisibility();
+                if (!key.equals(((SurfaceHostView) view).debugState)) {
+                    ((SurfaceHostView) view).debugState = key;
+                    StringBuilder chain = new StringBuilder();
+                    SceneNode cur = node;
+                    for (int d = 0; cur != null && d < 16; d++) {
+                        chain.append(" <-{id=").append(cur.objectId)
+                                .append(" p=").append(cur.parentId)
+                                .append(" role=").append(cur.semanticRole)
+                                .append(" b=").append(cur.bounds[0]).append(",").append(cur.bounds[1])
+                                .append(",").append(cur.bounds[2]).append(",").append(cur.bounds[3])
+                                .append(" m=").append(cur.matrix[2]).append(",").append(cur.matrix[5])
+                                .append(" sc=").append(cur.scrollOffset[0]).append(",").append(cur.scrollOffset[1])
+                                .append(" vx=").append(geometry.viewportOffsetX(cur)).append(",").append(geometry.viewportOffsetY(cur))
+                                .append(" rg=").append(cur.scrollRange[0]).append(",").append(cur.scrollRange[1])
+                                .append("}");
+                        if (cur.parentId == -1) break;
+                        cur = store.node(cur.parentId);
+                    }
+                    android.util.Log.i("NestVmSurface", "layout guest=" + node.guestSurfaceId
+                            + " object=" + node.objectId + " " + key + chain);
+                }
+            }
         }
         // SurfaceHostView 的 TextureView 壳需要常驻 VISIBLE 才能拿到 SurfaceTexture
         // 并注册 ANativeWindow；隐藏语义由壳内 content 的 alpha 控制，这里不再

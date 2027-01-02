@@ -17,7 +17,7 @@ final class SpinnerArrow extends View {
 
     SpinnerArrow(Context context) {
         super(context);
-        mPaint.setColor(0xFF666666);
+        mPaint.setColor(0xFF646464);
         mPaint.setStyle(Paint.Style.FILL);
         mPaint.setAntiAlias(true);
     }

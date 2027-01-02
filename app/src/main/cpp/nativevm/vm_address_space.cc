@@ -991,11 +991,35 @@ const GuestRange* GuestAddressSpace::FindRangeLocked(
   return address < range.end ? &range : nullptr;
 }
 
+bool GuestAddressSpace::SpanProtectionLocked(uintptr_t address, uintptr_t end,
+                                            int* protection) const {
+  if (address >= end || ranges_.empty()) return false;
+  auto it = std::upper_bound(
+      ranges_.begin(), ranges_.end(), address,
+      [](uintptr_t value, const GuestRange& range) {
+        return value < range.begin;
+      });
+  if (it == ranges_.begin()) return false;
+  --it;
+  uintptr_t cursor = address;
+  int combined = PROT_READ | PROT_WRITE | PROT_EXEC;
+  while (cursor < end) {
+    if (cursor < it->begin || cursor >= it->end) return false;
+    combined &= it->protection;
+    cursor = std::min(end, it->end);
+    if (cursor < end) {
+      ++it;
+      if (it == ranges_.end() || it->begin != cursor) return false;
+    }
+  }
+  if (protection != nullptr) *protection = combined;
+  return true;
+}
+
 bool GuestAddressSpace::ContainsLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;
-  const GuestRange* range = FindRangeLocked(address);
-  return range != nullptr && end <= range->end;
+  return SpanProtectionLocked(address, end, nullptr);
 }
 
 bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
@@ -1022,6 +1046,10 @@ bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
     }
     return (range->protection & PROT_READ) != 0;
   }
+  int protection = 0;
+  if (SpanProtectionLocked(address, end, &protection)) {
+    return (protection & PROT_READ) != 0;
+  }
   if (RetiredReadableLocked(address, size)) return true;
   return nestvm::mem::HostAccessibleRangeCovers(address, size, false);
 }
@@ -1029,9 +1057,9 @@ bool GuestAddressSpace::IsReadable(uintptr_t address, size_t size) const {
 bool GuestAddressSpace::IsReadableLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;
-  const GuestRange* range = FindRangeLocked(address);
-  return range != nullptr && end <= range->end &&
-         (range->protection & PROT_READ) != 0;
+  int protection = 0;
+  return SpanProtectionLocked(address, end, &protection) &&
+         (protection & PROT_READ) != 0;
 }
 
 bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
@@ -1057,6 +1085,10 @@ bool GuestAddressSpace::IsWritable(uintptr_t address, size_t size) const {
       StoreCachedGuestRange(this, generation, address, *range);
     }
     return (range->protection & PROT_WRITE) != 0;
+  }
+  int protection = 0;
+  if (SpanProtectionLocked(address, end, &protection)) {
+    return (protection & PROT_WRITE) != 0;
   }
   return nestvm::mem::HostAccessibleRangeCovers(address, size);
 }
@@ -1092,9 +1124,9 @@ size_t GuestAddressSpace::WritableBytesFrom(uintptr_t address) const {
 bool GuestAddressSpace::IsWritableLocked(uintptr_t address, size_t size) const {
   if (size == 0 || AddOverflows(address, size)) return false;
   const uintptr_t end = address + size;
-  const GuestRange* range = FindRangeLocked(address);
-  return range != nullptr && end <= range->end &&
-         (range->protection & PROT_WRITE) != 0;
+  int protection = 0;
+  return SpanProtectionLocked(address, end, &protection) &&
+         (protection & PROT_WRITE) != 0;
 }
 
 bool GuestAddressSpace::IsExecutable(uintptr_t address) const {
@@ -1269,6 +1301,12 @@ bool GuestAddressSpace::Read(uintptr_t address, void* out, size_t size) const {
       range_generation_.load(std::memory_order_acquire);
   const GuestRange* range = FindRangeLocked(address);
   if (range == nullptr || end > range->end) {
+    int protection = 0;
+    if (SpanProtectionLocked(address, end, &protection)) {
+      if ((protection & PROT_READ) == 0) return false;
+      std::memcpy(out, reinterpret_cast<const void*>(address), size);
+      return true;
+    }
     if (RetiredReadableLocked(address, size)) {
       std::memcpy(out, reinterpret_cast<const void*>(address), size);
       return true;
@@ -1496,13 +1534,29 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
         range_generation_.load(std::memory_order_acquire);
     const GuestRange* range = FindRangeLocked(address);
     if (range == nullptr || end > range->end) {
-      if (nestvm::mem::HostAccessibleRangeCovers(address, size)) {
+      int protection = 0;
+      if (SpanProtectionLocked(address, end, &protection)) {
+        if ((protection & PROT_WRITE) == 0) {
+#if defined(__ANDROID__)
+          __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
+              "write-deny-span-shared addr=0x%llx size=%zu prot=0x%x",
+              (unsigned long long)address, size, protection);
+#endif
+          return false;
+        }
+        if ((protection & PROT_EXEC) == 0) {
+          NoteMemoryWrite();
+          std::memcpy(reinterpret_cast<void*>(address), data, size);
+          return true;
+        }
+        // 跨 range 且含可执行段：交给下面的独占锁慢路径处理。
+      } else if (nestvm::mem::HostAccessibleRangeCovers(address, size)) {
         std::memcpy(reinterpret_cast<void*>(address), data, size);
         return true;
+      } else {
+        return false;
       }
-      return false;
-    }
-    if ((range->protection & PROT_WRITE) == 0) {
+    } else if ((range->protection & PROT_WRITE) == 0) {
 #if defined(__ANDROID__)
       __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
           "write-deny-range addr=0x%llx size=%zu prot=0x%x gen=%llu "
@@ -1528,6 +1582,63 @@ bool GuestAddressSpace::Write(uintptr_t address, const void* data, size_t size) 
   std::unique_lock<std::shared_mutex> lock(mutex_);
   const GuestRange* range = FindRangeLocked(address);
   if (range == nullptr || end > range->end) {
+    int protection = 0;
+    if (SpanProtectionLocked(address, end, &protection)) {
+      if ((protection & PROT_WRITE) == 0) {
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_WARN, "NestVmMemGuard",
+            "write-deny-span addr=0x%llx size=%zu prot=0x%x",
+            (unsigned long long)address, size, protection);
+#endif
+        return false;
+      }
+      // 跨相邻 range：按段拷贝。若某段为宿主 RX（guest RWX）则临时切 RW 再恢复 RX。
+      const uintptr_t host_page =
+          static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+      const bool host_page_valid =
+          host_page != 0 && (host_page & (host_page - 1)) == 0;
+      const bool has_exec = (protection & PROT_EXEC) != 0;
+      if (has_exec && !host_page_valid) return false;
+      auto it = std::upper_bound(
+          ranges_.begin(), ranges_.end(), address,
+          [](uintptr_t value, const GuestRange& r) {
+            return value < r.begin;
+          });
+      if (it == ranges_.begin()) return false;
+      --it;
+      uintptr_t cursor = address;
+      while (cursor < end) {
+        if (cursor < it->begin || cursor >= it->end) return false;
+        const uintptr_t chunk_end = std::min(end, it->end);
+        const size_t chunk = static_cast<size_t>(chunk_end - cursor);
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(data) + (cursor - address);
+        if ((it->protection & PROT_EXEC) != 0 && !it->host_writable) {
+          const uintptr_t page_begin = cursor & ~(host_page - 1);
+          const uintptr_t page_end = (chunk_end + host_page - 1) &
+                                     ~(host_page - 1);
+          if (::mprotect(reinterpret_cast<void*>(page_begin),
+                         page_end - page_begin, PROT_READ | PROT_WRITE) != 0) {
+            return false;
+          }
+          std::memcpy(reinterpret_cast<void*>(cursor), src, chunk);
+          if (::mprotect(reinterpret_cast<void*>(page_begin),
+                         page_end - page_begin, PROT_READ | PROT_EXEC) != 0) {
+            return false;
+          }
+        } else {
+          std::memcpy(reinterpret_cast<void*>(cursor), src, chunk);
+        }
+        cursor = chunk_end;
+        if (cursor < end) {
+          ++it;
+          if (it == ranges_.end() || it->begin != cursor) return false;
+        }
+      }
+      NoteMemoryWrite();
+      if (has_exec) TouchCodeLocked(address, size);
+      return true;
+    }
     if (nestvm::mem::HostAccessibleRangeCovers(address, size)) {
       std::memcpy(reinterpret_cast<void*>(address), data, size);
       return true;

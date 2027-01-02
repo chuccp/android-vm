@@ -18,11 +18,41 @@ public class SpannableString implements Spannable, CharSequence {
     private final ArrayList<int[]> mSpanRange = new ArrayList<>();
 
     public SpannableString(CharSequence source) {
-        mText = source == null ? "" : source.toString();
+        this(source, 0, source == null ? 0 : source.length());
     }
 
     public SpannableString(CharSequence source, int start, int end) {
-        mText = source == null ? "" : source.subSequence(start, end).toString();
+        if (source == null) {
+            mText = "";
+            return;
+        }
+        if (start < 0) start = 0;
+        if (end > source.length()) end = source.length();
+        if (end < start) end = start;
+        StringBuilder sb = new StringBuilder(end - start);
+        for (int i = start; i < end; i++) {
+            sb.append(source.charAt(i));
+        }
+        mText = sb.toString();
+        // AOSP 语义：subSequence/切片构造保留区间内 span，并平移区间坐标。
+        if (source instanceof Spanned) {
+            Spanned sp = (Spanned) source;
+            Object[] spans = sp.getSpans(start, end, Object.class);
+            if (spans != null) {
+                for (Object span : spans) {
+                    if (span == null) continue;
+                    int s = sp.getSpanStart(span);
+                    int e = sp.getSpanEnd(span);
+                    if (e < start || s > end) continue;
+                    int ns = Math.max(s, start) - start;
+                    int ne = Math.min(e, end) - start;
+                    if (ns < 0) ns = 0;
+                    if (ne > mText.length()) ne = mText.length();
+                    if (ne < ns) ne = ns;
+                    setSpan(span, ns, ne, sp.getSpanFlags(span));
+                }
+            }
+        }
     }
 
     @Override
@@ -37,7 +67,7 @@ public class SpannableString implements Spannable, CharSequence {
 
     @Override
     public CharSequence subSequence(int start, int end) {
-        return mText.subSequence(start, end);
+        return new SpannableString(this, start, end);
     }
 
     public static SpannableString valueOf(CharSequence source) {

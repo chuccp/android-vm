@@ -1314,25 +1314,102 @@ struct DirectGuestAutoOptimizer::Impl {
                 module.short_name.c_str());
       return false;
     }
+    if (!code_patches.empty()) {
+      const uint64_t host_page = static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+      std::vector<uint64_t> patch_pages;
+      for (const auto& patch : code_patches) {
+        const uint64_t page =
+            (module_base + patch.first) & ~(host_page - 1);
+        if (std::find(patch_pages.begin(), patch_pages.end(), page) ==
+            patch_pages.end()) {
+          patch_pages.push_back(page);
+        }
+      }
+      bool protect_ok = true;
+      std::string protect_error;
+      for (uint64_t page : patch_pages) {
+        if (!runtime->address_space().Protect(
+                page, static_cast<size_t>(host_page),
+                PROT_READ | PROT_WRITE, &protect_error)) {
+          protect_ok = false;
+          break;
+        }
+      }
+      bool patch_ok = protect_ok;
+      if (patch_ok) {
+        for (const auto& patch : code_patches) {
+          if (!runtime->address_space().WriteU32(module_base + patch.first,
+                                                 patch.second)) {
+            AUTO_LOGW("module %s sanitize patch write failed off=0x%llx word=0x%08x",
+                      module.short_name.c_str(),
+                      static_cast<unsigned long long>(patch.first), patch.second);
+            patch_ok = false;
+            break;
+          }
+        }
+      } else {
+        AUTO_LOGW("module %s sanitize protect failed: %s",
+                  module.short_name.c_str(), protect_error.c_str());
+      }
+      for (uint64_t page : patch_pages) {
+        std::string restore_error;
+        runtime->address_space().Protect(
+            page, static_cast<size_t>(host_page),
+            PROT_READ | PROT_EXEC, &restore_error);
+      }
+      if (!patch_ok) {
+        // 代码页受保护/自解密模块无法完成整模块净化，后续也不做函数级
+        // 热提升：逐页快照会在运行时改写代码或校验页内容时产生不一致。
+        module.direct_blocked = true;
+        AUTO_LOGW("module %s moduledirect=skip reason=sanitize-write-failed",
+                  module.short_name.c_str());
+        return false;
+      }
+#if defined(__aarch64__)
+      for (const auto& seg : exec_segments) {
+        __builtin___clear_cache(
+            reinterpret_cast<char*>(module_base + seg.first),
+            reinterpret_cast<char*>(module_base + seg.second));
+      }
+#endif
+    }
     // 只有在通过上面的可直执行性检查后才改写 PLT：若模块最终留在
     // JIT（例如含 hlt 的运行时解密库），它必须继续使用原始 guest PLT，
     // 否则会跳到仅直执行可用的宿主 stub 地址，JIT 取指会越界崩溃。
     const auto t_import_begin = std::chrono::steady_clock::now();
-    bool raw_ok = module.pending_raw_imports.empty() ||
-                  runtime->EnableDirectGuestImports(module.pending_raw_imports,
-                                                    nullptr);
-    if (!raw_ok) {
-      AUTO_LOGW("module %s raw imports failed during direct enable",
+    // 先校验 raw 目标（非空且在本模块范围内），再动 PLT；compat 导入桥接
+    // 失败时模块必须保持原始 guest PLT，不能被前面 raw import 改写残留。
+    bool raw_precheck_ok = true;
+    for (const auto& raw_item : module.pending_raw_imports) {
+      if (raw_item.second == nullptr ||
+          raw_item.first < module_base ||
+          raw_item.first + 16 > module_base + module.mapped_size) {
+        raw_precheck_ok = false;
+        break;
+      }
+    }
+    if (!raw_precheck_ok) {
+      AUTO_LOGW("module %s raw imports precheck failed during direct enable",
                 module.short_name.c_str());
       return false;
     }
+    std::string compat_error;
     bool compat_ok =
         module.pending_compat_imports.empty() ||
         runtime->EnableDirectGuestExternalImports(
-            module.pending_compat_imports, nullptr);
+            module.pending_compat_imports, &compat_error);
     if (!compat_ok) {
-      AUTO_LOGW("module %s compat imports failed during direct enable",
-                module.short_name.c_str());
+      AUTO_LOGW("module %s compat imports failed during direct enable: %s",
+                module.short_name.c_str(), compat_error.c_str());
+      return false;
+    }
+    std::string raw_error;
+    bool raw_ok = module.pending_raw_imports.empty() ||
+                  runtime->EnableDirectGuestImports(module.pending_raw_imports,
+                                                    &raw_error);
+    if (!raw_ok) {
+      AUTO_LOGW("module %s raw imports failed during direct enable: %s",
+                module.short_name.c_str(), raw_error.c_str());
       return false;
     }
     for (const auto& raw_item : module.pending_raw_imports) {
@@ -1403,31 +1480,6 @@ struct DirectGuestAutoOptimizer::Impl {
       entries.push_back(module_base + plt_item.first);
     }
     const auto t_token_end = std::chrono::steady_clock::now();
-    if (!code_patches.empty()) {
-      bool patch_ok = true;
-      for (const auto& patch : code_patches) {
-        if (!runtime->address_space().WriteU32(module_base + patch.first,
-                                               patch.second)) {
-          patch_ok = false;
-          break;
-        }
-      }
-      if (!patch_ok) {
-        // 代码页受保护/自解密模块无法完成整模块净化，后续也不做函数级
-        // 热提升：逐页快照会在运行时改写代码或校验页内容时产生不一致。
-        module.direct_blocked = true;
-        AUTO_LOGW("module %s moduledirect=skip reason=sanitize-write-failed",
-                  module.short_name.c_str());
-        return false;
-      }
-#if defined(__aarch64__)
-      for (const auto& seg : exec_segments) {
-        __builtin___clear_cache(
-            reinterpret_cast<char*>(module_base + seg.first),
-            reinterpret_cast<char*>(module_base + seg.second));
-      }
-#endif
-    }
     std::string enable_error;
     if (!runtime->EnableDirectGuestModule(module_base, entries,
                                           &enable_error)) {

@@ -190,6 +190,8 @@ enum PropKey : uint16_t {
   kPropIsSeekBar = 117,          // kBool — guest 类继承自 android.widget.SeekBar
   kPropIsProgressBar = 118,      // kBool — guest 类继承自 android.widget.ProgressBar
   kPropIsRatingBar = 119,        // kBool — guest 类继承自 android.widget.RatingBar
+  kPropPlatformDefaultBackground = 120, // kBool — 平台控件构造器补建的默认背景
+  kPropPivot = 121,             // kPoint — (pivot - center) fixed 4096
 };
 
 struct PropValue {

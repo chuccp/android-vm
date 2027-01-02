@@ -48,6 +48,7 @@ public final class SurfaceHostView extends FrameLayout {
     private boolean webPageFinished;
     private boolean webPayloadLoaded;
     private String loadedWebPayload = "";
+    public String debugState = "";
 
     public SurfaceHostView(Context context, String apkPath) {
         super(context);

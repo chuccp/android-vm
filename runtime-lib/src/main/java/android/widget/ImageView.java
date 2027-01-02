@@ -38,6 +38,7 @@ public class ImageView extends View {
     private int mImageTintColor;
     private int mMaxWidth = Integer.MAX_VALUE;
     private int mMaxHeight = Integer.MAX_VALUE;
+    private boolean mAdjustViewBounds;
     private Matrix mDrawMatrix;
     private boolean mCropToPadding;
 
@@ -49,19 +50,53 @@ public class ImageView extends View {
      */
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int desiredWidth = 0;
-        int desiredHeight = 0;
         Drawable drawable = getDrawable();
+        int widthPadding = getPaddingLeft() + getPaddingRight();
+        int heightPadding = getPaddingTop() + getPaddingBottom();
+        int desiredWidth = widthPadding;
+        int desiredHeight = heightPadding;
+        int dw = 0, dh = 0;
         if (drawable != null) {
-            desiredWidth = drawable.getIntrinsicWidth();
-            desiredHeight = drawable.getIntrinsicHeight();
+            dw = drawable.getIntrinsicWidth();
+            dh = drawable.getIntrinsicHeight();
+            if (dw > 0) desiredWidth += dw;
+            if (dh > 0) desiredHeight += dh;
         }
-        if (desiredWidth < 0) desiredWidth = 0;
-        if (desiredHeight < 0) desiredHeight = 0;
-        desiredWidth += getPaddingLeft() + getPaddingRight();
-        desiredHeight += getPaddingTop() + getPaddingBottom();
-        int width = resolveAdjustedSize(desiredWidth, mMaxWidth, widthMeasureSpec);
-        int height = resolveAdjustedSize(desiredHeight, mMaxHeight, heightMeasureSpec);
+        int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+        int heightSize = MeasureSpec.getSize(heightMeasureSpec);
+        boolean resizeWidth = widthMode != MeasureSpec.EXACTLY && mAdjustViewBounds;
+        boolean resizeHeight = heightMode != MeasureSpec.EXACTLY && mAdjustViewBounds;
+        int width = desiredWidth;
+        int height = desiredHeight;
+        if (drawable != null && dw > 0 && dh > 0 && (resizeWidth || resizeHeight)) {
+            // AOSP ImageView.onMeasure adjustViewBounds：按 drawable 固有宽高比，
+            // 由已定维度推另一维，并受 maxWidth/maxHeight 与 MeasureSpec 约束。
+            if (resizeWidth && !resizeHeight) {
+                int h = heightMode == MeasureSpec.EXACTLY ? heightSize : desiredHeight;
+                int availH = Math.max(0, h - heightPadding);
+                width = (int) ((long) availH * dw / dh) + widthPadding;
+                height = h;
+            } else if (resizeHeight && !resizeWidth) {
+                int w = widthMode == MeasureSpec.EXACTLY ? widthSize : desiredWidth;
+                int availW = Math.max(0, w - widthPadding);
+                height = (int) ((long) availW * dh / dw) + heightPadding;
+                width = w;
+            }
+            if (width > mMaxWidth) {
+                int availW = Math.max(0, mMaxWidth - widthPadding);
+                height = (int) ((long) availW * dh / dw) + heightPadding;
+                width = mMaxWidth;
+            }
+            if (height > mMaxHeight) {
+                int availH = Math.max(0, mMaxHeight - heightPadding);
+                width = (int) ((long) availH * dw / dh) + widthPadding;
+                height = mMaxHeight;
+            }
+        }
+        width = resolveAdjustedSize(width, mMaxWidth, widthMeasureSpec);
+        height = resolveAdjustedSize(height, mMaxHeight, heightMeasureSpec);
         setMeasuredDimension(width, height);
     }
 
@@ -178,6 +213,10 @@ public class ImageView extends View {
 
     public void setMaxWidth(int maxWidth) { mMaxWidth = maxWidth; }
     public void setMaxHeight(int maxHeight) { mMaxHeight = maxHeight; }
+    public void setAdjustViewBounds(boolean adjustViewBounds) {
+        mAdjustViewBounds = adjustViewBounds;
+    }
+    public boolean getAdjustViewBounds() { return mAdjustViewBounds; }
     public int getMaxWidth() { return mMaxWidth; }
     public int getMaxHeight() { return mMaxHeight; }
 
@@ -279,6 +318,12 @@ public class ImageView extends View {
 
     public void setScaleType(ScaleType scaleType) {
         if (scaleType != null) mScaleType = scaleType;
+    }
+
+    /** 供 XML/主题枚举属性按 ordinal 写入 ScaleType（AOSP 枚举值即声明顺序）。 */
+    public void setScaleTypeOrdinal(int ordinal) {
+        ScaleType[] values = ScaleType.values();
+        if (ordinal >= 0 && ordinal < values.length) mScaleType = values[ordinal];
     }
 
     public ScaleType getScaleType() {

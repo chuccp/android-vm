@@ -1,6 +1,7 @@
 package android.content;
 
 import android.net.Uri;
+import android.os.Parcel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -215,5 +216,21 @@ public class IntentFilter {
             return NO_MATCH_CATEGORY;
         }
         return dataMatch;
+    }
+
+    public final void writeToParcel(Parcel dest, int flags) {
+        if (dest == null) return;
+        dest.writeInt(actions.size());
+        for (int i = 0; i < actions.size(); i++) dest.writeString(actions.get(i));
+        dest.writeInt(categories.size());
+        for (int i = 0; i < categories.size(); i++) dest.writeString(categories.get(i));
+        dest.writeInt(dataSchemes.size());
+        for (int i = 0; i < dataSchemes.size(); i++) dest.writeString(dataSchemes.get(i));
+        dest.writeInt(dataTypes.size());
+        for (int i = 0; i < dataTypes.size(); i++) dest.writeString(dataTypes.get(i));
+        dest.writeInt(0); // scheme specific parts
+        dest.writeInt(0); // authorities
+        dest.writeInt(0); // paths
+        dest.writeInt(priority);
     }
 }

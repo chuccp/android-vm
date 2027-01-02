@@ -13,21 +13,25 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
     public Spinner(Context context) {
         super(context);
         applyDefaultSpinnerMetrics(context);
+        ensureArrow();
     }
 
     public Spinner(Context context, AttributeSet attrs) {
         super(context, attrs);
         applyDefaultSpinnerMetrics(context);
+        ensureArrow();
     }
 
     public Spinner(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
         applyDefaultSpinnerMetrics(context);
+        ensureArrow();
     }
 
     public Spinner(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
         applyDefaultSpinnerMetrics(context);
+        ensureArrow();
     }
 
     /**
@@ -43,6 +47,14 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
         }
         setPadding(getPaddingLeft(), getPaddingTop(),
                 Math.round(48f * density), getPaddingBottom());
+        setClickable(true);
+    }
+
+    private void ensureArrow() {
+        if (mArrow == null) {
+            mArrow = new SpinnerArrow(getContext());
+            addView(mArrow);
+        }
     }
 
     private android.view.View mArrow;
@@ -58,10 +70,7 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
             android.view.View child = adapter.getView(0, null, this);
             if (child != null) addView(child);
         }
-        if (mArrow == null) {
-            mArrow = new SpinnerArrow(getContext());
-            addView(mArrow);
-        }
+        ensureArrow();
         requestLayout();
         invalidate();
     }
@@ -79,10 +88,10 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
             float v = getContext().getResources().getDisplayMetrics().density;
             if (v > 0f) d = v;
         }
-        final int arrowW = Math.max(1, Math.round(8.5f * d));
-        final int arrowH = Math.max(1, Math.round(4.3f * d));
+        final int arrowW = Math.max(1, Math.round(10f * d));
+        final int arrowH = Math.max(1, Math.round(5.2f * d));
         final int x = getWidth() - Math.round(19f * d) - arrowW;
-        final int y = Math.round((getHeight() - arrowH) * 0.5f);
+        final int y = Math.round((getHeight() - arrowH) * 0.5f) + 1;
         mArrow.layout(x, y, x + arrowW, y + arrowH);
     }
 

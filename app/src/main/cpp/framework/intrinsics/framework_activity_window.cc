@@ -377,15 +377,42 @@ Value ActAttach(VMState& state, VObject* self, const Value* args, size_t n, bool
     VField* intent_f = FindActivityDeclaredField(self, "mIntent");
     if (intent_f != nullptr) SetRefField(self, intent_f->offset, args[3].ref);
   }
+  Value ignored{};
+  if (!InvokeVirtualNamed(state, self, "ensureDefaultTitle", {}, "V", nullptr, 0, &ignored)) {
+    if (state.HasPendingException()) state.ClearException();
+  }
   return Value{};
 }
 
+Value ActGetWindow(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+
+namespace {
+void EnsureFrameworkActionBar(VMState& state, VObject* activity) {
+  if (activity == nullptr || activity->klass == nullptr) return;
+  VField* win_f = FindActivityDeclaredField(activity, "mWindow");
+  VObject* window =
+      win_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(activity, win_f->offset))
+                       : nullptr;
+  if (window == nullptr) {
+    bool wok = true;
+    Value w = ActGetWindow(state, activity, nullptr, 0, &wok);
+    if (!wok || w.ref == nullptr) return;
+    window = reinterpret_cast<VObject*>(w.ref);
+  }
+  Value ignored{};
+  if (!InvokeVirtualNamed(state, window, "ensureActionBarForContent", {}, "V", nullptr, 0,
+                          &ignored)) {
+    if (state.HasPendingException()) state.ClearException();
+  }
+}
+}  // namespace
+
 Value ActSetContentView(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
-  (void)state;
   *ok = true;
   if (n >= 1) {
     VField* cv_f = FindActivityDeclaredField(self, "mContentView");
     if (cv_f != nullptr) SetRefField(self, cv_f->offset, args[0].ref);
+    EnsureFrameworkActionBar(state, self);
   }
   return Value{};
 }
@@ -722,7 +749,7 @@ int ViewGroupChildCount(VObject* view) {
 // 容器（如拼多多登录页）；此时真实 Android 屏幕显示的就是该容器内容。
 // 本 VM 以 mContentView 作为桥接出画/生命周期判定的内容根，这里在字段为空时
 // 用窗口实际内容容器补齐（仅当容器已有子内容时，避免把空窗口误判为就绪）。
-VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
+VObject* ResolveActivityWindowContent(VMState& state, VObject* activity, bool allow_empty) {
   if (activity == nullptr) return nullptr;
   VField* cv_f = FindActivityDeclaredField(activity, "mContentView");
   VObject* content =
@@ -731,7 +758,15 @@ VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
   VField* win_f = FindActivityDeclaredField(activity, "mWindow");
   VObject* window =
       win_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(activity, win_f->offset)) : nullptr;
-  if (window == nullptr) return nullptr;
+  if (window == nullptr) {
+    // AOSP Activity.attach 会立即创建 PhoneWindow；VM 延迟到 getWindow()。
+    // 空内容 Activity 可能从未调用 getWindow/setContentView，这里按需补齐。
+    bool wok = true;
+    Value w = ActGetWindow(state, activity, nullptr, 0, &wok);
+    if (state.HasPendingException()) state.ClearException();
+    if (!wok || w.ref == nullptr) return nullptr;
+    window = reinterpret_cast<VObject*>(w.ref);
+  }
   auto cit = state.guest.activity.content_by_window.find(reinterpret_cast<ObjHeader*>(window));
   if (cit == state.guest.activity.content_by_window.end() || cit->second == nullptr) {
     // AOSP PhoneWindow.findViewById(android.R.id.content) -> getDecorView()：
@@ -744,20 +779,75 @@ VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
   }
   VObject* container = cit != state.guest.activity.content_by_window.end() ? cit->second : nullptr;
   if (container == nullptr) return nullptr;
-  if (ViewGroupChildCount(container) <= 0) return nullptr;
+  if (!allow_empty && ViewGroupChildCount(container) <= 0) return nullptr;
   if (cv_f != nullptr) {
     SetRefField(activity, cv_f->offset, reinterpret_cast<ObjHeader*>(container));
+  }
+  // Fragment 直接挂到 android.R.id.content、或空内容窗口由 decor 承载时，
+  // 同样需要按主题安装框架 ActionBar。
+  EnsureFrameworkActionBar(state, activity);
+  VObject* resolved = container;
+  if (cv_f != nullptr) {
+    VObject* after = reinterpret_cast<VObject*>(GetRefField(activity, cv_f->offset));
+    if (after != nullptr) resolved = after;
   }
 #if defined(__ANDROID__)
   NESTVM_VERBOSE_LOGI("NestVmWinDiag",
                       "ResolveActivityContentView act=%p(%s) -> content container=%p(%s) children=%d",
                       (void*)activity,
                       activity->klass ? activity->klass->descriptor.c_str() : "?",
-                      (void*)container,
-                      container->klass ? container->klass->descriptor.c_str() : "?",
+                      (void*)resolved,
+                      resolved->klass ? resolved->klass->descriptor.c_str() : "?",
                       ViewGroupChildCount(container));
 #endif
-  return container;
+  return resolved;
+}
+
+VObject* ResolveActivityContentView(VMState& state, VObject* activity) {
+  return ResolveActivityWindowContent(state, activity, false);
+}
+
+// 查找渲染根 content_view 所属 Activity 窗口的 decor。（VM 以 Activity 内容根作为
+// 宿主快照根，但 Window.getDecorView() 返回的是独立 decor；窗口级背景如
+// BackgroundManager 写在 decor 上，需要在快照时体现。）
+VObject* ActivityWindowDecorForContentView(VMState& state, VObject* content_view) {
+  if (content_view == nullptr) return nullptr;
+  for (auto& kv : state.guest.activity.decor_by_window) {
+    ObjHeader* window = kv.first;
+    VObject* decor = kv.second;
+    if (window == nullptr || decor == nullptr || decor == content_view) continue;
+    auto cb_it = state.guest.activity.window_callback.find(window);
+    if (cb_it == state.guest.activity.window_callback.end() || cb_it->second == nullptr) {
+      continue;
+    }
+    VObject* activity = reinterpret_cast<VObject*>(cb_it->second);
+    if (!IsActivityObject(activity)) continue;
+    VField* cv_f = FindActivityDeclaredField(activity, "mContentView");
+    if (cv_f == nullptr) continue;
+    ObjHeader* content = GetRefField(activity, cv_f->offset);
+    if (content == reinterpret_cast<ObjHeader*>(content_view)) return decor;
+  }
+  return nullptr;
+}
+
+ObjHeader* ActivityWindowBackgroundForContent(VMState& state, VObject* content_view) {
+  VObject* decor = ActivityWindowDecorForContentView(state, content_view);
+  if (decor == nullptr) return nullptr;
+  ObjHeader* bg = nullptr;
+  if (VField* bf = FindInstanceField(decor->klass, "mBackground")) {
+    bg = GetRefField(decor, bf->offset);
+  }
+  if (bg == nullptr) bg = GetViewBackgroundDrawable(state, decor);
+  return bg;
+}
+
+int32_t ActivityWindowBackgroundColorForContent(VMState& state, VObject* content_view) {
+  VObject* decor = ActivityWindowDecorForContentView(state, content_view);
+  if (decor == nullptr) return 0;
+  if (VField* cf = FindInstanceField(decor->klass, "mBackgroundColor")) {
+    return GetIField(decor, cf->offset);
+  }
+  return 0;
 }
 
 // Window.peekDecorView()：不创建 decor，只返回已安装的窗口 decor 视图
@@ -864,6 +954,7 @@ Value WindowSetContentView(VMState& state, VObject* self, const Value* args, siz
       if (!*ok) return Value{};
       AddChildV(state, cit->second, view);
     }
+    EnsureFrameworkActionBar(state, activity);
     return Value{};
   }
   // Dialog/普通 Window：内容归属窗口自身（lib Window.mContentView）；decor
@@ -1088,12 +1179,17 @@ Value ActGetApplication(VMState& state, VObject* self, const Value* args, size_t
   (void)n;
   *ok = true;
   Value r{};
+  // AOSP Activity.getApplication() 返回 Activity.mApplication（attach 时由
+  // ActivityThread 注入，随后可被 Instrumentation/插件框架替换）；仅当字段
+  // 缺失时回退到 ActivityThread.mInitialApplication。
+  VField* self_app_f = FindActivityDeclaredField(self, "mApplication");
+  if (self_app_f != nullptr) r.ref = GetRefField(self, self_app_f->offset);
   VField* thread_f = FindActivityDeclaredField(self, "mActivityThread");
   VObject* thread =
       thread_f != nullptr ? reinterpret_cast<VObject*>(GetRefField(self, thread_f->offset))
                           : nullptr;
   VField* app_f = nullptr;
-  if (thread != nullptr) {
+  if (r.ref == nullptr && thread != nullptr) {
     app_f = FindInstanceField(thread->klass, "mInitialApplication");
     if (app_f != nullptr) r.ref = GetRefField(thread, app_f->offset);
   }

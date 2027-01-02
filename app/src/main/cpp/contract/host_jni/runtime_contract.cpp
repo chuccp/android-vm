@@ -1273,6 +1273,8 @@ const JNINativeMethod kMethods[] = {
      reinterpret_cast<void*>(nestvm::contract::NativeFontText)},
     {"nativeFontComplete", "(JJF[IZ)V",
      reinterpret_cast<void*>(nestvm::contract::NativeFontComplete)},
+    {"nativeFontCompleteText", "(JJLjava/lang/String;)V",
+     reinterpret_cast<void*>(nestvm::contract::NativeFontCompleteText)},
     {"nativeFontColor", "(J)I",
      reinterpret_cast<void*>(nestvm::contract::NativeFontColor)},
     {"nativeFontAlign", "(J)I",

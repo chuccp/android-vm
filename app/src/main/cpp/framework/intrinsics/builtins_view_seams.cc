@@ -380,7 +380,11 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
   }
   // ③ 逐方法桥接：转发到 Landroid/content/Context; 上同签名方法的 intrinsic。
   // 首个参数是 Context 实例，其余参数原样转给目标方法；目标未绑定即显式失败。
-  if (!method->param_types.empty() && name != "openXml") {
+  const bool direct_vm_context =
+      name == "resolveString" || name == "resolveDimension" ||
+      name == "themeColorAttribute" || name == "themeStyleBoolAttribute" ||
+      name == "themeStyleColorAttribute" || name == "openXml";
+  if (!method->param_types.empty() && !direct_vm_context) {
     VObject* bridge_context =
         (n >= 1 && args[0].ref != nullptr)
             ? reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref))
@@ -467,6 +471,36 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     }
     Value value{};
     value.i = color;
+    return value;
+  }
+  if (name == "themeStyleColorAttribute") {
+    int32_t color = 0;
+    int32_t fallback = n >= 5 ? static_cast<int32_t>(args[4].i) : 0;
+    if (n >= 5 &&
+        ResolveGuestThemeStyleColorAttribute(
+            state, context, static_cast<uint32_t>(args[1].i),
+            static_cast<uint32_t>(args[2].i), static_cast<uint32_t>(args[3].i), &color)) {
+      Value value{};
+      value.i = color;
+      return value;
+    }
+    Value value{};
+    value.i = fallback;
+    return value;
+  }
+  if (name == "themeStyleBoolAttribute") {
+    bool result = false;
+    bool fallback = n >= 5 ? args[4].i != 0 : false;
+    if (n >= 5 &&
+        ResolveGuestThemeStyleBoolAttribute(
+            state, context, static_cast<uint32_t>(args[1].i),
+            static_cast<uint32_t>(args[2].i), static_cast<uint32_t>(args[3].i), &result)) {
+      Value value{};
+      value.i = result ? 1 : 0;
+      return value;
+    }
+    Value value{};
+    value.i = fallback ? 1 : 0;
     return value;
   }
   // AOSP Context.startActivity：Application/ContextImpl 等非 Activity Context

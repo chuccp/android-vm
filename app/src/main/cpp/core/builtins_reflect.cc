@@ -1726,6 +1726,15 @@ Value MethodGetGenericReturnType(VMState &state, VObject *self,
       reinterpret_cast<ObjHeader *>(state.linker->FindClass(m->return_type));
   return r;
 }
+Value MethodGetDefaultValue(VMState &state, VObject *self, const Value *args,
+                            size_t n, bool *ok) {
+  (void)state;
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  return Value{};
+}
 Value MethodGetTypeParameters(VMState &state, VObject *self,
                               const Value *args, size_t n, bool *ok) {
   (void)args;

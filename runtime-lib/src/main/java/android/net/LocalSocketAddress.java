@@ -1,34 +1,32 @@
 package android.net;
 
-/**
- * Guest 侧 android.net.LocalSocketAddress（AOSP 公开面补齐）。
- *
- * <p>能力边界：仅承载 AOSP 公开签名（含嵌套类型），方法体为默认返回；
- * 无对应后端时不伪造数据。
- */
+/** android.net.LocalSocketAddress（AOSP 抽象/保留/文件系统命名空间）。 */
 public class LocalSocketAddress {
+    private final String mName;
+    private final Namespace mNamespace;
 
-    public LocalSocketAddress() {
+    public LocalSocketAddress(String name, Namespace namespace) {
+        if (name == null) throw new NullPointerException("name");
+        if (namespace == null) throw new NullPointerException("namespace");
+        this.mName = name;
+        this.mNamespace = namespace;
     }
 
-    public LocalSocketAddress(java.lang.String a0, android.net.LocalSocketAddress.Namespace a1) {
+    public LocalSocketAddress(String name) {
+        this(name, Namespace.ABSTRACT);
     }
 
-    public LocalSocketAddress(java.lang.String a0) {
+    public String getName() {
+        return mName;
     }
 
-    public java.lang.String getName() {
-        return null;
-    }
-
-    public android.net.LocalSocketAddress.Namespace getNamespace() {
-        return null;
+    public Namespace getNamespace() {
+        return mNamespace;
     }
 
     public enum Namespace {
-
-        ABSTRACT, RESERVED, FILESYSTEM;
-
-
+        ABSTRACT,
+        RESERVED,
+        FILESYSTEM
     }
 }

@@ -17,4 +17,10 @@ public final class VmAssetFileHelper {
         long len = file.length();
         return new AssetFileDescriptor(pfd, 0, len, len);
     }
+
+    public static ParcelFileDescriptor openFd(String path, String mode)
+            throws FileNotFoundException {
+        if (path == null) throw new FileNotFoundException("null path");
+        return ParcelFileDescriptor.open(new File(path), ParcelFileDescriptor.parseMode(mode));
+    }
 }

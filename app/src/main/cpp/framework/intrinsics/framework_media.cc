@@ -122,6 +122,48 @@ VObject* AllocLocationManager(VMState& state) {
   return obj;
 }
 
+// DisplayManager 单例（AOSP getSystemService(DISPLAY_SERVICE) 缓存面同形）。
+VObject* AllocDisplayManager(VMState& state) {
+  if (state.guest.services.display_manager != nullptr) {
+    return state.guest.services.display_manager;
+  }
+  bool lib_ok = true;
+  VObject* obj = NewLibObject(state, "Landroid/hardware/display/DisplayManager;", {},
+                              nullptr, 0, &lib_ok);
+  if (obj == nullptr) {
+    state.ClearException();
+    VClass* klass =
+        state.linker->FindClass("Landroid/hardware/display/DisplayManager;");
+    if (klass == nullptr) return nullptr;
+    obj = state.linker->AllocObject(klass);
+  }
+  if (obj == nullptr) return nullptr;
+  state.guest.services.display_manager = obj;
+  if (state.heap != nullptr) state.heap->Pin(obj);
+  return obj;
+}
+
+// Vibrator 单例（AOSP getSystemService(VIBRATOR_SERVICE) 缓存面同形）。
+// Compose AndroidCompositionLocals 在构造期通过 getSystemService(Vibrator.class)
+// 获取并查询 primitive 支持情况，null 会直接 NPE 打断遍历提交。
+VObject* AllocVibrator(VMState& state) {
+  if (state.guest.services.vibrator != nullptr) {
+    return state.guest.services.vibrator;
+  }
+  bool lib_ok = true;
+  VObject* obj = NewLibObject(state, "Landroid/os/Vibrator;", {}, nullptr, 0, &lib_ok);
+  if (obj == nullptr) {
+    state.ClearException();
+    VClass* klass = state.linker->FindClass("Landroid/os/Vibrator;");
+    if (klass == nullptr) return nullptr;
+    obj = state.linker->AllocObject(klass);
+  }
+  if (obj == nullptr) return nullptr;
+  state.guest.services.vibrator = obj;
+  if (state.heap != nullptr) state.heap->Pin(obj);
+  return obj;
+}
+
 VObject* AllocTelephonyManager(VMState& state) {
   if (state.guest.services.telephony_manager != nullptr) {
     return state.guest.services.telephony_manager;
@@ -232,6 +274,12 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
     VObject* um = NewLibObject(state, "Landroid/app/UiModeManager;", {}, nullptr, 0, &um_ok);
     if (um == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(um);
+  } else if (name == "display") {
+    // AOSP Context.DISPLAY_SERVICE = "display"
+    r.ref = reinterpret_cast<ObjHeader*>(AllocDisplayManager(state));
+  } else if (name == "vibrator") {
+    // AOSP Context.VIBRATOR_SERVICE = "vibrator"
+    r.ref = reinterpret_cast<ObjHeader*>(AllocVibrator(state));
   } else if (name == "window") {
     // AOSP Context.WINDOW_SERVICE = "window"：lib WindowManagerImpl（恒非空
     // Display 度量面）。缺此返回 null → 悬浮广告等视图构造 getDefaultDisplay NPE，
@@ -329,7 +377,27 @@ Value CtxGetSystemService(VMState& state, VObject* self, const Value* args, size
                                &bm_ok);
     if (bm == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(bm);
+  } else if (name == "device_policy") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/app/admin/DevicePolicyManager;", {}, nullptr, 0, ok));
+  } else if (name == "statusbar") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/app/StatusBarManager;", {}, nullptr, 0, ok));
+  } else if (name == "content_capture") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/view/contentcapture/ContentCaptureManager;", {},
+                     nullptr, 0, ok));
+  } else if (name == "crossprofileapps") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/content/pm/CrossProfileApps;", {}, nullptr, 0, ok));
+  } else if (name == "game") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/app/GameManager;", {}, nullptr, 0, ok));
+  } else if (name == "companiondevice") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/companion/CompanionDeviceManager;", {}, nullptr, 0, ok));
   }
+  if (r.ref == nullptr) state.ClearException();
   return r;
 }
 
@@ -350,6 +418,10 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
     r.ref = reinterpret_cast<ObjHeader*>(wm);
   } else if (klass->descriptor == "Landroid/media/AudioManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocAudioManager(state));
+  } else if (klass->descriptor == "Landroid/hardware/display/DisplayManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(AllocDisplayManager(state));
+  } else if (klass->descriptor == "Landroid/os/Vibrator;") {
+    r.ref = reinterpret_cast<ObjHeader*>(AllocVibrator(state));
   } else if (klass->descriptor == "Landroid/telephony/TelephonyManager;") {
     r.ref = reinterpret_cast<ObjHeader*>(AllocTelephonyManager(state));
   } else if (klass->descriptor == "Landroid/app/ActivityManager;") {
@@ -474,7 +546,47 @@ Value CtxGetSystemServiceClass(VMState& state, VObject* self, const Value* args,
                                &bm_ok);
     if (bm == nullptr) state.ClearException();
     r.ref = reinterpret_cast<ObjHeader*>(bm);
+  } else if (klass->descriptor == "Landroid/app/admin/DevicePolicyManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/app/admin/DevicePolicyManager;", {}, nullptr, 0, ok));
+  } else if (klass->descriptor == "Landroid/app/StatusBarManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/app/StatusBarManager;", {}, nullptr, 0, ok));
+  } else if (klass->descriptor == "Landroid/view/contentcapture/ContentCaptureManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/view/contentcapture/ContentCaptureManager;", {},
+                     nullptr, 0, ok));
+  } else if (klass->descriptor == "Landroid/content/pm/CrossProfileApps;") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/content/pm/CrossProfileApps;", {}, nullptr, 0, ok));
+  } else if (klass->descriptor == "Landroid/app/GameManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/app/GameManager;", {}, nullptr, 0, ok));
+  } else if (klass->descriptor == "Landroid/companion/CompanionDeviceManager;") {
+    r.ref = reinterpret_cast<ObjHeader*>(
+        NewLibObject(state, "Landroid/companion/CompanionDeviceManager;", {}, nullptr, 0, ok));
   }
+  if (r.ref == nullptr) state.ClearException();
+  return r;
+}
+
+Value CtxGetDisplay(VMState& state, VObject* self, const Value* args, size_t n, bool* ok) {
+  (void)self;
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value r{};
+  Value cargs[2] = {};
+  cargs[0].i = 1080;
+  cargs[1].i = 1920;
+  VObject* display =
+      NewLibObject(state, "Landroid/view/Display;", {"I", "I"}, cargs, 2, ok);
+  if (display == nullptr) {
+    state.ClearException();
+    *ok = true;
+    return r;
+  }
+  r.ref = reinterpret_cast<ObjHeader*>(display);
   return r;
 }
 

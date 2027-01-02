@@ -2,6 +2,8 @@
 
 #include "runtime_lib/diag_log.h"
 #include "framework/intrinsics/framework_app_common.h"
+#include "classpath/loader_registry.h"
+#include "core/virtual_invoke.h"
 #include "common/text_utf.h"
 #include <chrono>
 #include <cstdio>
@@ -1922,6 +1924,14 @@ Value CROpenAssetFileDescriptor(VMState& state, VObject* self, const Value* args
   UriParts parts;
   ParseUriString(uri16, &parts);
   std::string scheme = parts.has_scheme ? U16ToMutf8(parts.scheme) : std::string();
+  if (scheme == "content") {
+    // Guest 无 content provider 授权链路：访问 content:// 等同 Android 上
+    // 未授予 provider 权限的 SecurityException（公开语义失败面）。
+    state.ThrowNew("Ljava/lang/SecurityException;",
+                   "Permission Denial: opening provider " + U16ToMutf8(uri16));
+    *ok = false;
+    return r;
+  }
   if (scheme != "file") {
     state.ThrowNew("Ljava/io/FileNotFoundException;",
                    "Unsupported URI: " + U16ToMutf8(uri16));
@@ -1944,6 +1954,208 @@ Value CROpenAssetFileDescriptor(VMState& state, VObject* self, const Value* args
     return r;
   }
   r.ref = out.ref;
+  return r;
+}
+
+// AOSP ContentResolver.openFileDescriptor(Uri, String[, CancellationSignal])：
+// file:// URI 打开真实 ParcelFileDescriptor；content:// 暂无 provider fd 面按 AOSP 抛 FNF。
+Value CROpenFileDescriptor(VMState& state, VObject* self, const Value* args, size_t n,
+                           bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "uri");
+    *ok = false;
+    return r;
+  }
+  VObject* uri = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  std::u16string uri16 = UriSelfString(uri);
+  UriParts parts;
+  ParseUriString(uri16, &parts);
+  std::string scheme = parts.has_scheme ? U16ToMutf8(parts.scheme) : std::string();
+  if (scheme == "content") {
+    // Guest 无 content provider 授权链路：访问 content:// 等同 Android 上
+    // 未授予 provider 权限的 SecurityException（公开语义失败面）。
+    state.ThrowNew("Ljava/lang/SecurityException;",
+                   "Permission Denial: opening provider " + U16ToMutf8(uri16));
+    *ok = false;
+    return r;
+  }
+  if (scheme != "file") {
+    state.ThrowNew("Ljava/io/FileNotFoundException;",
+                   "Unsupported URI: " + U16ToMutf8(uri16));
+    *ok = false;
+    return r;
+  }
+  std::string path = parts.has_path ? U16ToMutf8(parts.path_raw) : std::string();
+  std::string mode = "r";
+  if (n >= 2 && args[1].ref != nullptr) {
+    std::string requested = Mutf8Arg(args[1]);
+    if (!requested.empty()) mode = requested;
+  }
+  Value cargs[2] = {};
+  cargs[0].ref = state.linker->AllocString(ResU8ToU16Ascii(path));
+  cargs[1].ref = state.linker->AllocString(ResU8ToU16Ascii(mode));
+  Value out{};
+  if (!InvokeStaticGuestMethod(state, "Landroid/content/res/VmAssetFileHelper;", "openFd",
+                               {"Ljava/lang/String;", "Ljava/lang/String;"}, cargs, 2, &out)) {
+    *ok = false;
+    return r;
+  }
+  r.ref = out.ref;
+  return r;
+}
+
+
+// android.resource:// URI 解析（AOSP ContentResolver/Resources 资源流语义）：
+// 资源名/id -> 当前 guest APK 资源表，读出字节返回 ByteArrayInputStream。
+Value CROpenInputStream(VMState& state, VObject* self, const Value* args, size_t n,
+                        bool* ok) {
+  (void)self;
+  *ok = true;
+  Value r{};
+  if (n < 1 || args[0].ref == nullptr) {
+    state.ThrowNew("Ljava/lang/NullPointerException;", "uri");
+    *ok = false;
+    return r;
+  }
+  VObject* uri = reinterpret_cast<VObject*>(const_cast<ObjHeader*>(args[0].ref));
+  std::u16string uri16 = UriSelfString(uri);
+  UriParts parts;
+  ParseUriString(uri16, &parts);
+  std::string scheme = parts.has_scheme ? U16ToMutf8(parts.scheme) : std::string();
+  std::string path = parts.has_path ? U16ToMutf8(parts.path_raw) : std::string();
+  if (scheme == "android.resource") {
+    std::string apk;
+    if (state.linker != nullptr) {
+      auto scan = [](classpath::LoaderState* loader) -> std::string {
+        if (loader == nullptr) return {};
+        for (const std::string& z : loader->resource_zips) {
+          if (z.size() >= 4 && z.compare(z.size() - 4, 4, ".apk") == 0) return z;
+        }
+        return {};
+      };
+      apk = scan(state.linker->loaders().default_app());
+    }
+    const ResourceSeam* seam = GetResourceSeam();
+    if (apk.empty() || seam == nullptr || seam->open_resource_file == nullptr ||
+        seam->lookup_resource_id == nullptr) {
+      state.ThrowNew("Ljava/io/FileNotFoundException;",
+                     "Unsupported URI: " + U16ToMutf8(uri16));
+      *ok = false;
+      return r;
+    }
+    std::string pkg = parts.has_authority ? U16ToMutf8(parts.authority_raw) : std::string();
+    if (pkg.empty() && state.manifest != nullptr) pkg = state.manifest->package_name;
+    while (!path.empty() && path.front() == '/') path.erase(path.begin());
+    std::string type, entry;
+    size_t slash = path.find('/');
+    if (slash != std::string::npos) {
+      type = path.substr(0, slash);
+      entry = path.substr(slash + 1);
+    } else {
+      entry = path;
+    }
+    uint32_t res_id = 0;
+    bool numeric = !entry.empty();
+    for (char c : entry) {
+      if (c < '0' || c > '9') { numeric = false; break; }
+    }
+    if (numeric) {
+      res_id = static_cast<uint32_t>(std::strtoul(entry.c_str(), nullptr, 10));
+    } else if (!type.empty() && !entry.empty()) {
+      res_id = static_cast<uint32_t>(
+          seam->lookup_resource_id(apk, pkg, type, entry));
+    }
+    std::string entry_path, err;
+    std::vector<uint8_t> bytes;
+    if (res_id != 0) {
+      seam->open_resource_file(apk, res_id, &entry_path, &bytes, &err);
+    }
+    if (res_id == 0 || bytes.empty() || state.linker == nullptr) {
+      state.ThrowNew("Ljava/io/FileNotFoundException;",
+                     "Unsupported URI: " + U16ToMutf8(uri16));
+      *ok = false;
+      return r;
+    }
+    VClass* arr_cls = state.linker->FindClass("[B");
+    if (arr_cls == nullptr) {
+      state.ThrowNew("Ljava/io/FileNotFoundException;", "byte array class missing");
+      *ok = false;
+      return r;
+    }
+    VArray* barr = state.linker->AllocArray(arr_cls, static_cast<int32_t>(bytes.size()));
+    if (barr == nullptr) {
+      state.ThrowNew("Ljava/lang/OutOfMemoryError;", "resource stream");
+      *ok = false;
+      return r;
+    }
+    std::memcpy(barr->data(), bytes.data(), bytes.size());
+    VClass* bais_cls = state.linker->FindClass("Ljava/io/ByteArrayInputStream;");
+    if (bais_cls == nullptr || !CheckClassDefinition(state, bais_cls) ||
+        !state.linker->InitializeClass(bais_cls, &state)) {
+      state.ThrowNew("Ljava/io/FileNotFoundException;", "ByteArrayInputStream missing");
+      *ok = false;
+      return r;
+    }
+    VObject* bais = state.linker->AllocObject(bais_cls);
+    if (bais == nullptr) {
+      state.ThrowNew("Ljava/lang/OutOfMemoryError;", "resource stream");
+      *ok = false;
+      return r;
+    }
+    for (auto& m : bais_cls->direct_methods) {
+      if (m.name != "<init>" || m.param_types.size() != 1 ||
+          m.param_types[0] != "[B") continue;
+      Value ca[2] = {};
+      ca[0].ref = reinterpret_cast<ObjHeader*>(bais);
+      ca[1].ref = reinterpret_cast<ObjHeader*>(barr);
+      Value out{};
+      if (!InvokeMethod(state, &m, ca, 2, &out) || state.HasPendingException()) {
+        *ok = false;
+        return r;
+      }
+      r.ref = reinterpret_cast<ObjHeader*>(bais);
+      return r;
+    }
+    state.ThrowNew("Ljava/io/FileNotFoundException;", "ByteArrayInputStream ctor missing");
+    *ok = false;
+    return r;
+  }
+  if (scheme == "file") {
+    std::string mode = "r";
+    Value cargs[2] = {};
+    cargs[0].ref = state.linker->AllocString(ResU8ToU16Ascii(path));
+    cargs[1].ref = state.linker->AllocString(ResU8ToU16Ascii(mode));
+    Value out{};
+    if (!InvokeStaticGuestMethod(state, "Landroid/content/res/VmAssetFileHelper;", "openFile",
+                                 {"Ljava/lang/String;", "Ljava/lang/String;"}, cargs, 2, &out)) {
+      *ok = false;
+      return r;
+    }
+    if (out.ref != nullptr) {
+      Value stream{};
+      VirtualCallPolicy policy;
+      policy.throw_on_null = false;
+      policy.missing_method = VirtualCallFailure::kReturnFalse;
+      if (!InvokeVirtualByName(state,
+                               reinterpret_cast<VObject*>(out.ref),
+                               "createInputStream", {}, "Ljava/io/FileInputStream;",
+                               nullptr, 0, &stream, policy) ||
+          stream.ref == nullptr) {
+        state.ThrowNew("Ljava/io/FileNotFoundException;",
+                       "Unsupported URI: " + U16ToMutf8(uri16));
+        *ok = false;
+        return r;
+      }
+      r.ref = stream.ref;
+      return r;
+    }
+  }
+  state.ThrowNew("Ljava/io/FileNotFoundException;",
+                 "Unsupported URI: " + U16ToMutf8(uri16));
+  *ok = false;
   return r;
 }
 

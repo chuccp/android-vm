@@ -126,6 +126,48 @@ public class Date {
         return -(java.util.TimeZone.getDefault().getOffset(millis) / 60000);
     }
 
+    @Deprecated
+    public void setYear(int year) {
+        java.util.Calendar c = legacyCalendar();
+        c.set(java.util.Calendar.YEAR, year + 1900);
+        millis = c.getTimeInMillis();
+    }
+
+    @Deprecated
+    public void setMonth(int month) {
+        java.util.Calendar c = legacyCalendar();
+        c.set(java.util.Calendar.MONTH, month);
+        millis = c.getTimeInMillis();
+    }
+
+    @Deprecated
+    public void setDate(int date) {
+        java.util.Calendar c = legacyCalendar();
+        c.set(java.util.Calendar.DAY_OF_MONTH, date);
+        millis = c.getTimeInMillis();
+    }
+
+    @Deprecated
+    public void setHours(int hours) {
+        java.util.Calendar c = legacyCalendar();
+        c.set(java.util.Calendar.HOUR_OF_DAY, hours);
+        millis = c.getTimeInMillis();
+    }
+
+    @Deprecated
+    public void setMinutes(int minutes) {
+        java.util.Calendar c = legacyCalendar();
+        c.set(java.util.Calendar.MINUTE, minutes);
+        millis = c.getTimeInMillis();
+    }
+
+    @Deprecated
+    public void setSeconds(int seconds) {
+        java.util.Calendar c = legacyCalendar();
+        c.set(java.util.Calendar.SECOND, seconds);
+        millis = c.getTimeInMillis();
+    }
+
     // ---- AOSP/OpenJDK legacy 格式化 API（kotlinx-coroutines 调试日志等调用） ----
     @Deprecated
     public String toLocaleString() {

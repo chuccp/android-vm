@@ -137,11 +137,15 @@ public abstract class Uri implements Comparable<Uri> {
         }
     }
 
-    public String getUserInfo() {
+    public String getEncodedUserInfo() {
         String auth = getEncodedAuthority();
         if (auth == null) return null;
         int at = auth.lastIndexOf('@');
         return at < 0 ? null : auth.substring(0, at);
+    }
+
+    public String getUserInfo() {
+        return decode(getEncodedUserInfo());
     }
 
     public List<String> getPathSegments() {

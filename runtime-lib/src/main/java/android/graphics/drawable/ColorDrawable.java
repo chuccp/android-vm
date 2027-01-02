@@ -10,6 +10,7 @@ import android.graphics.PorterDuff;
  */
 public class ColorDrawable extends Drawable {
     private int mColor = 0;
+    private int mDrawAlpha = 255;
 
     public ColorDrawable() {
     }
@@ -29,11 +30,25 @@ public class ColorDrawable extends Drawable {
 
     @Override
     public void draw(Canvas canvas) {
-        // 像素由桥接渲染层落（VM 桥轨不消费 drawable 位图）
+        if (canvas == null) return;
+        android.graphics.Rect bounds = getBounds();
+        if (bounds.isEmpty()) return;
+        int color = mColor;
+        int a = (int) (((color >>> 24) * mDrawAlpha) / 255f);
+        android.graphics.Paint paint = new android.graphics.Paint();
+        paint.setColor((a << 24) | (color & 0x00ffffff));
+        canvas.drawRect(bounds, paint);
     }
 
     @Override
     public void setAlpha(int alpha) {
+        mDrawAlpha = alpha;
+        invalidateSelf();
+    }
+
+    @Override
+    public int getAlpha() {
+        return mDrawAlpha;
     }
 
     @Override

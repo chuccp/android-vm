@@ -800,6 +800,25 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
     return finish(
         dispatch_syscall(syscall_numbers::kEventFd2, arguments, true));
   }
+  if (name == "timer_create") {
+    // POSIX 定时器仅用于 native 侧统计；分配单调句柄并回写 timer_t。
+    static std::atomic<uint64_t> next_timer{1};
+    const uint64_t timer_id = next_timer.fetch_add(1);
+    const uint64_t out = cpu.ReadX(2);
+    if (out != 0 && !address_space_.WriteU64(out, timer_id))
+      return finish(set_negative_result(EFAULT));
+    return finish(set_result(0));
+  }
+  if (name == "timer_settime") {
+    const uint64_t old_value = cpu.ReadX(3);
+    if (old_value != 0 && !address_space_.WriteU64(old_value, 0)) {
+      return finish(set_negative_result(EFAULT));
+    }
+    return finish(set_result(0));
+  }
+  if (name == "timer_delete") {
+    return finish(set_result(0));
+  }
   if (name == "timerfd_create") {
     GuestSyscallDispatcher::Arguments arguments{
         cpu.ReadX(0), cpu.ReadX(1), 0, 0, 0, 0};
@@ -1027,7 +1046,7 @@ bool NativeRuntime::ExternalCallContext::DispatchProcessFilesystem(
       address_space_.WriteU32(cpu.ReadX(0), status);
     return finish(set_result(static_cast<uint64_t>(guest_result)));
   }
-  if (name == "execl") {
+  if (name == "execl" || name == "execlp") {
     // 仅崩溃转储子进程会走 exec 辅助路径；未处于 fork 子进程时无可用
     // guest 可执行映像，按 ENOSYS 失败。
     if (!forked_child_process_)

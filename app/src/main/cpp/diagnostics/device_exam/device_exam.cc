@@ -727,6 +727,9 @@ struct ExamDeviceContext {
   nestvm::runtime::VObject* app_loader = nullptr;
   ApkSoIndex so_index;
   std::string native_lib_dir;
+  // 应用运行时解包目录（如 files/solib/arm64-v8a）：System.load 解包库与
+  // APK nativeLibDir 可互相作为 DT_NEEDED 依赖来源。
+  std::string solib_dir;
   std::vector<LibLoadRecord> log;
   // JNI 面包屑（诊断）：FindClass/Get*ID/字段/字符串面调用轨迹（尾部 40 条入报告）
   std::vector<std::string> jni_trace;
@@ -3208,6 +3211,12 @@ void Complete(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker* lin
     k->klass = class_mirror;
     if (existing != nullptr && existing != k) {
       if (existing->object_size > k->object_size) k->object_size = existing->object_size;
+      // 既有 boot dex 类的方法体仍以原 dex 的 code_off/field_idx/method_idx 编码；
+      // 复制方法表时必须保留 dex 归属，否则反射/字段解析拿不到 DexFile。
+      k->dex_file = existing->dex_file;
+      k->class_def_idx = existing->class_def_idx;
+      k->class_loader = existing->class_loader;
+      k->access_flags = existing->access_flags;
       // 既有 boot dex 类的真实父类优先于调用方给的通用 super（如 ServiceInfo
       // 必须保持 extends ComponentInfo，否则继承字段/方法全部丢失）。
       if (existing->super_class != nullptr) k->super_class = existing->super_class;
@@ -3276,13 +3285,13 @@ void Complete(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker* lin
     AddField(ai, "backupAgentName", "Ljava/lang/String;", 232);
     AddField(ai, "manageSpaceActivityName", "Ljava/lang/String;", 240);
     AddField(ai, "appComponentFactory", "Ljava/lang/String;", 248);
-    AddIntrinsic(ai, "loadLabel", {"Landroid/content/pm/PackageManager;"},
-                 "Ljava/lang/CharSequence;", kPublic, I_LoadLabel);
+    // loadLabel 使用 runtime-lib ApplicationInfo 的 AOSP 实现（nonLocalizedLabel
+    // → labelRes/pm.getText → packageName）；此处不再以 native 桩覆盖。
     AddIntrinsic(ai, "loadIcon", {"Landroid/content/pm/PackageManager;"},
                  "Landroid/graphics/drawable/Drawable;", kPublic, I_ReturnNullRef);
     AddIntrinsic(ai, "loadLogo", {"Landroid/content/pm/PackageManager;"},
                  "Landroid/graphics/drawable/Drawable;", kPublic, I_ReturnNullRef);
-    added->push_back("method ApplicationInfo.{loadLabel,loadIcon,loadLogo}");
+    added->push_back("method ApplicationInfo.{loadIcon,loadLogo}");
     added->push_back("field ApplicationInfo.{packageName,sourceDir,publicSourceDir,dataDir,"
                      "nativeLibraryDir,targetSdkVersion,metaData,flags}");
   }
@@ -3802,6 +3811,13 @@ void Complete(nestvm::runtime::VMState& state, nestvm::runtime::ClassLinker* lin
         set_int("theme", ae.theme);
         set_int("launchMode", ae.launch_mode);
         set_int("configChanges", ae.config_changes);
+        // AOSP ActivityInfo.loadLabel：activity 自有 android:label（字面量或资源引用）
+        // 优先于应用 label；未声明这两项时由 ApplicationInfo 回落。
+        set_int("labelRes", ae.label_res);
+        if (!ae.label.empty()) {
+          set_ref("nonLocalizedLabel",
+                  reinterpret_cast<ObjHeader*>(AllocStr(linker, ae.label)));
+        }
         // parentActivityName（NavUtils.getParentActivityName 消费面；缺省 null）
         if (!ae.parent_name.empty()) {
           set_ref("parentActivityName", reinterpret_cast<ObjHeader*>(
@@ -4411,6 +4427,8 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
   ctx.vm = &vm;
   ctx.env = &jni_env;
   ctx.app_loader = run->app_loader;
+  ctx.solib_dir = run->files_dir + "/" + run->manifest->package_name +
+                  "/files/solib/arm64-v8a";
   nestvm::runtime::LibraryLoader previous_loader = nestvm::runtime::GetLibraryLoader();
   nestvm::runtime::NamedMemoryMapper previous_mapper =
       nestvm::runtime::GetNamedMemoryMapper();
@@ -4476,6 +4494,11 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
     // ---- 常驻会话：首帧后保持 VM 存活，泵消息/增量出画/处理点击 ----
     nestvm::runtime::VObject* activity =
         run->activity_slot != nullptr ? *run->activity_slot : nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "NestVmAppDiag",
+                        "driver_run ok=%d phases=%zu err=[%s] activity=%p",
+                        run->driver_ok ? 1 : 0, run->driver->phases().size(),
+                        run->driver->error().c_str(),
+                        static_cast<void*>(activity));
     if (run->keep_alive && run->driver_ok && run->ui != nullptr && activity != nullptr) {
       nestvm::runtime::VObject* content =
           nestvm::runtime::ResolveActivityContentView(s, activity);
@@ -4483,6 +4506,10 @@ bool RunApkLifecycleGuest(LifecycleGuestRun* run, std::string* error) {
       const bool has_dialog_session =
           content == nullptr &&
           nestvm::runtime::CollectDialogWindows(session_dialogs, 8) > 0;
+      __android_log_print(ANDROID_LOG_INFO, "NestVmAppDiag",
+                          "keep_alive content=%p dialog_session=%d",
+                          static_cast<void*>(content),
+                          has_dialog_session ? 1 : 0);
       // AOSP：Activity content 可以尚未 setContentView（隐私/协议 Dialog
       // 先行覆盖窗口）；此时会话仍应接管首帧/后续输入，窗口根是 Dialog。
       if (content != nullptr || has_dialog_session) {
@@ -5765,15 +5792,27 @@ bool ExtractNativeDependencies(ExamDeviceContext* ctx, const std::string& path,
     if (kPlatformLibraries.find(dependency) != kPlatformLibraries.end()) {
       continue;
     }
-    const std::string target = ctx->native_lib_dir + "/" + dependency;
-    if (!FileExists(target)) {
-      const ApkSoEntry* entry = ctx->so_index.Find(dependency);
-      if (entry == nullptr) {
-        *error = "DT_NEEDED missing from APK: " + dependency +
-                 " (required by " + path + ")";
-        return false;
+    std::string target;
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) {
+      const std::string sibling = path.substr(0, slash + 1) + dependency;
+      if (FileExists(sibling)) target = sibling;
+    }
+    if (target.empty() && !ctx->solib_dir.empty()) {
+      const std::string solib_candidate = ctx->solib_dir + "/" + dependency;
+      if (FileExists(solib_candidate)) target = solib_candidate;
+    }
+    if (target.empty()) {
+      target = ctx->native_lib_dir + "/" + dependency;
+      if (!FileExists(target)) {
+        const ApkSoEntry* entry = ctx->so_index.Find(dependency);
+        if (entry == nullptr) {
+          *error = "DT_NEEDED missing from APK: " + dependency +
+                   " (required by " + path + ")";
+          return false;
+        }
+        if (!ctx->so_index.ExtractTo(*entry, target, error)) return false;
       }
-      if (!ctx->so_index.ExtractTo(*entry, target, error)) return false;
     }
     if (!ExtractNativeDependencies(ctx, target, visiting, error)) return false;
   }

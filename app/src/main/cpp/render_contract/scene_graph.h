@@ -164,6 +164,7 @@ enum class ScenePropertyKey : uint16_t {
   kWebViewScript = 11,       // kStringUtf8 — 最近一次待执行 JS 脚本
   kForegroundDrawResource = 12, // kResourceRef — View.onDrawForeground 绘制流
   kForegroundSpecResource = 13, // kResourceRef — View.mForeground Drawable 规格
+  kPlatformDefaultBackground = 14, // kU32 — 平台控件补建的默认背景标记
 };
 
 struct SceneProperty {

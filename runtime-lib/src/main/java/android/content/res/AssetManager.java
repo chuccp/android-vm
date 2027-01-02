@@ -165,7 +165,7 @@ public final class AssetManager {
      * ownership rules, so returning a plain ByteArrayInputStream is not
      * equivalent even though the byte stream itself is the same.
      */
-    public final class AssetInputStream extends InputStream {
+    public static final class AssetInputStream extends InputStream {
         private final InputStream delegate;
 
         AssetInputStream(InputStream delegate) {

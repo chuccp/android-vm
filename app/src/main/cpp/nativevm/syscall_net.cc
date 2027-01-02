@@ -224,15 +224,18 @@ GuestSyscallResult GuestSyscallDispatcher::Connect(uint64_t guest_fd,
   const sockaddr *sa = reinterpret_cast<const sockaddr *>(address);
   int fam = sa != nullptr ? sa->sa_family : -1;
   int port = 0;
+  char ipbuf[64] = {};
   if (sa != nullptr && fam == AF_INET) {
     const auto *s4 = reinterpret_cast<const sockaddr_in *>(sa);
     port = ntohs(s4->sin_port);
+    ::inet_ntop(AF_INET, &s4->sin_addr, ipbuf, sizeof(ipbuf));
   } else if (sa != nullptr && fam == AF_INET6) {
     const auto *s6 = reinterpret_cast<const sockaddr_in6 *>(sa);
     port = ntohs(s6->sin6_port);
+    ::inet_ntop(AF_INET6, &s6->sin6_addr, ipbuf, sizeof(ipbuf));
   }
-  __android_log_print(ANDROID_LOG_INFO, "NestVmNet", "connect gfd=%llu hfd=%d fam=%d port=%d len=%llu -> rc=%d errno=%d",
-                      static_cast<unsigned long long>(guest_fd), host_fd, fam, port,
+  __android_log_print(ANDROID_LOG_INFO, "NestVmNet", "connect gfd=%llu hfd=%d fam=%d addr=%s port=%d len=%llu -> rc=%d errno=%d",
+                      static_cast<unsigned long long>(guest_fd), host_fd, fam, ipbuf, port,
                       static_cast<unsigned long long>(address_length), rc, err);
 #endif
   return GuestSyscallResult::Error(err);
@@ -268,7 +271,7 @@ GuestSyscallDispatcher::SendTo(uint64_t guest_fd, uint64_t buffer,
                                   : reinterpret_cast<const sockaddr *>(address),
                      static_cast<socklen_t>(address_length));
 #if defined(__ANDROID__)
-  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
     struct stat st{};
     if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
       static std::atomic<uint64_t> io_logs{0};
@@ -378,7 +381,7 @@ GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
       offset += GuestControlAlign(header.length);
     }
   }
-  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
     static std::atomic<uint64_t> smsg_logs{0};
     if (smsg_logs.fetch_add(1) < 1000) {
       size_t total = 0;
@@ -405,6 +408,15 @@ GuestSyscallResult GuestSyscallDispatcher::SendMsg(uint64_t guest_fd,
     return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result = ::sendmsg(host_fd, &host, flags);
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
+    static std::atomic<uint64_t> smsg_res_logs{0};
+    if (smsg_res_logs.fetch_add(1) < 2000) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                          "sendmsg_rc gfd=%llu hfd=%d rc=%zd err=%d",
+                          static_cast<unsigned long long>(guest_fd), host_fd, result,
+                          result < 0 ? errno : 0);
+    }
+  }
   if (result < 0) {
     const int error = errno;
     if (error == EAGAIN || error == EWOULDBLOCK) {
@@ -420,7 +432,7 @@ GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
                                                    int flags) {
   const int host_fd = HostFd(guest_fd);
   if (host_fd < 0) return GuestSyscallResult::Error(EBADF);
-  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
     static std::atomic<uint64_t> rmsg_logs{0};
     if (rmsg_logs.fetch_add(1) < 1000) {
       __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
@@ -468,6 +480,15 @@ GuestSyscallResult GuestSyscallDispatcher::RecvMsg(uint64_t guest_fd,
     return GuestSyscallResult::Error(NetCancelled(threads_) ? EINTR : errno);
   }
   const ssize_t result = ::recvmsg(host_fd, &host, flags);
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
+    static std::atomic<uint64_t> rmsg_res_logs{0};
+    if (rmsg_res_logs.fetch_add(1) < 2000) {
+      __android_log_print(ANDROID_LOG_INFO, "NestVmNetIO",
+                          "recvmsg_rc gfd=%llu hfd=%d rc=%zd err=%d",
+                          static_cast<unsigned long long>(guest_fd), host_fd, result,
+                          result < 0 ? errno : 0);
+    }
+  }
   if (result < 0) {
     const int error = errno;
     if (error == EAGAIN || error == EWOULDBLOCK) {

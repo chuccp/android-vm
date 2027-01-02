@@ -1039,6 +1039,10 @@ bool A64Cpu::Step(std::string* error, bool check_boundary) {
       case 0xD801:
         value = 0x8444u;
         break;
+      case 0xD807:
+        // DCZID_EL0: DZP=0, BS=4 (64-byte DC ZVA block).
+        value = 0x4u;
+        break;
       case 0xC000:
         value = 0x410FD034u;
         break;

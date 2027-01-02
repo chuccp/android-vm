@@ -89,6 +89,7 @@ Value ViewGetRootWindowInsets(VMState& state, VObject* self, const Value* args, 
                               bool* ok);
 Value ViewRequestApplyInsets(VMState& state, VObject* self, const Value* args, size_t n,
                              bool* ok);
+void DispatchViewWindowInsets(VMState& state, VObject* root);
 Value ViewScrollTo(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewScrollBy(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value ViewOverScrollBy(VMState& state, VObject* self, const Value* args, size_t n,

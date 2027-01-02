@@ -317,12 +317,12 @@ Value EglChooseConfig(VMState &state, VObject *, const Value *args, size_t n,
   *ok = true;
   Value result{};
   if (n < 8 || args[0].ref == nullptr || args[1].ref == nullptr ||
-      args[3].ref == nullptr || args[6].ref == nullptr) {
+      args[6].ref == nullptr) {
     return result;
   }
   std::vector<EGLint> attributes =
       ReadEglAttributes(static_cast<VArray *>(args[1].ref), args[2].i);
-  constexpr int32_t kMaxConfigs = 32;
+  constexpr int32_t kMaxConfigs = 128;
   EGLConfig configs[kMaxConfigs] = {};
   EGLint count = 0;
   result.i = eglChooseConfig(reinterpret_cast<EGLDisplay>(EglNativeValue(
@@ -339,7 +339,7 @@ Value EglChooseConfig(VMState &state, VObject *, const Value *args, size_t n,
 #else
   (void)choose_error;
 #endif
-  VArray *output = static_cast<VArray *>(args[3].ref);
+  VArray *output = args[3].ref != nullptr ? static_cast<VArray *>(args[3].ref) : nullptr;
   int32_t output_offset = args[4].i;
   int32_t requested = args[5].i;
   int32_t written = std::min(
@@ -353,7 +353,9 @@ Value EglChooseConfig(VMState &state, VObject *, const Value *args, size_t n,
                   &wrapped.ref, sizeof(wrapped.ref));
     }
   }
-  WriteIntArray(static_cast<VArray *>(args[6].ref), args[7].i, written);
+  // EGL spec: num_config 返回匹配配置总数，与本次是否写出数组无关；
+  // 两段式调用先传 configs=null/config_size=0 探测总数，必须得到真实 count。
+  WriteIntArray(static_cast<VArray *>(args[6].ref), args[7].i, count);
   return result;
 }
 
@@ -472,6 +474,21 @@ Value EglCreateWindowSurface(VMState &state, VObject *, const Value *args,
     return Value{};
   }
   VObject *guest_surface = reinterpret_cast<VObject *>(args[2].ref);
+  // EGL10 旧路径传入 SurfaceHolder（SurfaceView.getHolder()）而非 Surface；
+  // AOSP EGL 实现同样接受 SurfaceHolder 并落到其当前 Surface。先解包，
+  // 否则拿不到 mSurfaceTexture/mBitmap，只能回落 1x1 pbuffer。
+  if (FindInstanceField(guest_surface->klass, "mBitmap") == nullptr &&
+      FindInstanceField(guest_surface->klass, "mSurfaceTexture") == nullptr) {
+    Value surface_value{};
+    nestvm::runtime::VirtualCallPolicy read_policy{
+        false, nestvm::runtime::VirtualCallFailure::kReturnFalse};
+    if (InvokeVirtualByName(state, guest_surface, "getSurface", {},
+                            "Landroid/view/Surface;", nullptr, 0,
+                            &surface_value, read_policy) &&
+        surface_value.ref != nullptr) {
+      guest_surface = reinterpret_cast<VObject *>(surface_value.ref);
+    }
+  }
   VField *bitmap_field = FindInstanceField(guest_surface->klass, "mBitmap");
   VObject *bitmap = bitmap_field == nullptr
                         ? nullptr
@@ -511,8 +528,15 @@ Value EglCreateWindowSurface(VMState &state, VObject *, const Value *args,
         GetRefField(guest_surface, texture_field->offset));
   }
   if (native_window == nullptr && surface_texture != nullptr) {
-    native_window = nestvm::bridge::FindExternalNativeWindow(
-        nestvm::framework::GuestStableObjectId(state, surface_texture));
+    const uint32_t surface_texture_id =
+        nestvm::framework::GuestStableObjectId(state, surface_texture);
+    native_window = nestvm::bridge::FindExternalNativeWindow(surface_texture_id);
+    if (native_window == nullptr) {
+      // SurfaceView 的 surfaceCreated 异步派发，宿主侧按稳定 id 注册窗口可能
+      // 稍晚到达；等待短暂窗口避免永久落到 1x1 pbuffer。
+      native_window =
+          nestvm::bridge::WaitExternalNativeWindow(surface_texture_id, 1500);
+    }
   }
   EGLSurface surface =
       native_window == nullptr
@@ -881,6 +905,35 @@ Value GlesDrawElements(VMState &, VObject *, const Value *args, size_t n, bool *
   VObject *indices = args[3].ref != nullptr ? reinterpret_cast<VObject *>(args[3].ref) : nullptr;
   glDrawElements(static_cast<GLenum>(args[0].i), args[1].i, static_cast<GLenum>(args[2].i),
                  BufferAddress(indices));
+  return Value{};
+}
+
+Value GlesDrawElementsOffset(VMState &, VObject *, const Value *args, size_t n, bool *ok) {
+  *ok = true;
+  if (n < 4) return Value{};
+  glDrawElements(static_cast<GLenum>(args[0].i), args[1].i, static_cast<GLenum>(args[2].i),
+                 reinterpret_cast<void *>(static_cast<uintptr_t>(static_cast<uint32_t>(args[3].i))));
+  return Value{};
+}
+
+Value GlesBufferSubDataInt(VMState &, VObject *, const Value *args, size_t n, bool *ok) {
+  *ok = true;
+  if (n < 4) return Value{};
+  VObject *buffer = args[3].ref != nullptr ? reinterpret_cast<VObject *>(args[3].ref) : nullptr;
+  glBufferSubData(static_cast<GLenum>(args[0].i), static_cast<GLintptr>(args[1].i),
+                  static_cast<GLsizeiptr>(args[2].i), BufferAddress(buffer));
+  return Value{};
+}
+
+Value GlesVertexAttribPointerOffset(VMState &, VObject *, const Value *args, size_t n,
+                                    bool *ok) {
+  *ok = true;
+  if (n < 6) return Value{};
+  glVertexAttribPointer(static_cast<GLuint>(args[0].i), args[1].i,
+                        static_cast<GLenum>(args[2].i), args[3].i != 0,
+                        args[4].i,
+                        reinterpret_cast<void *>(static_cast<uintptr_t>(
+                            static_cast<uint32_t>(args[5].i))));
   return Value{};
 }
 
@@ -1824,6 +1877,25 @@ Value EglQuerySurface(VMState &, VObject *, const Value *args, size_t n,
       reinterpret_cast<EGLDisplay>(EglNativeValue(
           static_cast<VObject *>(args[0].ref))),
       reinterpret_cast<EGLSurface>(EglNativeValue(
+          static_cast<VObject *>(args[1].ref))),
+      static_cast<EGLint>(args[2].i), &value);
+  if (okv) WriteIntArray(static_cast<VArray *>(args[3].ref), args[4].i, value);
+  result.i = okv ? 1 : 0;
+  return result;
+}
+
+Value EglQueryContext(VMState &, VObject *, const Value *args, size_t n,
+                      bool *ok) {
+  *ok = true;
+  Value result{};
+  if (n < 5 || args[0].ref == nullptr || args[1].ref == nullptr ||
+      args[3].ref == nullptr)
+    return result;
+  EGLint value = 0;
+  EGLBoolean okv = eglQueryContext(
+      reinterpret_cast<EGLDisplay>(EglNativeValue(
+          static_cast<VObject *>(args[0].ref))),
+      reinterpret_cast<EGLContext>(EglNativeValue(
           static_cast<VObject *>(args[1].ref))),
       static_cast<EGLint>(args[2].i), &value);
   if (okv) WriteIntArray(static_cast<VArray *>(args[3].ref), args[4].i, value);

@@ -22,6 +22,45 @@ public class SimpleDateFormat extends DateFormat {
         this.locale = locale == null ? Locale.getDefault() : locale;
     }
 
+    // Java 从 DateFormat 继承的静态工厂；部分调用点以 SimpleDateFormat 为
+    // 方法解析起始类，补齐同签名的静态转发保持与 AOSP 行为一致。
+    public static DateFormat getDateInstance() {
+        return DateFormat.getDateInstance(DateFormat.DEFAULT);
+    }
+
+    public static DateFormat getDateInstance(int style) {
+        return DateFormat.getDateInstance(style);
+    }
+
+    public static DateFormat getDateInstance(int style, Locale locale) {
+        return DateFormat.getDateInstance(style, locale);
+    }
+
+    public static DateFormat getTimeInstance() {
+        return DateFormat.getTimeInstance(DateFormat.DEFAULT);
+    }
+
+    public static DateFormat getTimeInstance(int style) {
+        return DateFormat.getTimeInstance(style);
+    }
+
+    public static DateFormat getTimeInstance(int style, Locale locale) {
+        return DateFormat.getTimeInstance(style, locale);
+    }
+
+    public static DateFormat getDateTimeInstance() {
+        return DateFormat.getDateTimeInstance();
+    }
+
+    public static DateFormat getDateTimeInstance(int dateStyle, int timeStyle) {
+        return DateFormat.getDateTimeInstance(dateStyle, timeStyle);
+    }
+
+    public static DateFormat getDateTimeInstance(int dateStyle, int timeStyle,
+            Locale locale) {
+        return DateFormat.getDateTimeInstance(dateStyle, timeStyle, locale);
+    }
+
     public void applyPattern(String pattern) {
         if (pattern == null) throw new NullPointerException("pattern");
         this.pattern = pattern;

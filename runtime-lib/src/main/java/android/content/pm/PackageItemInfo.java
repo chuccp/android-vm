@@ -43,6 +43,17 @@ public class PackageItemInfo {
         return name;
     }
 
+    public void writeToParcel(android.os.Parcel dest, int parcelableFlags) {
+        dest.writeString(name);
+        dest.writeString(packageName);
+        dest.writeInt(labelRes);
+        android.text.TextUtils.writeToParcel(nonLocalizedLabel, dest, parcelableFlags);
+        dest.writeInt(icon);
+        dest.writeInt(banner);
+        dest.writeInt(logo);
+        dest.writeBundle(metaData);
+    }
+
     public XmlResourceParser loadXmlMetaData(PackageManager pm, String name) {
         if (metaData == null || pm == null || name == null) return null;
         int resid = metaData.getInt(name);

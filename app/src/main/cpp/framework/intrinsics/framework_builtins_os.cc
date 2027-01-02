@@ -450,6 +450,9 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(egl14, "eglQuerySurface",
                        {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLSurface;",
                         "I", "[I", "I"}, "Z", stat, EglQuerySurface);
+    AddIntrinsicMethod(egl14, "eglQueryContext",
+                       {"Landroid/opengl/EGLDisplay;", "Landroid/opengl/EGLContext;",
+                        "I", "[I", "I"}, "Z", stat, EglQueryContext);
     AddIntrinsicMethod(egl14, "eglGetCurrentContext", {},
                        "Landroid/opengl/EGLContext;", stat, EglGetCurrentContext);
     AddIntrinsicMethod(egl14, "eglGetCurrentDisplay", {},
@@ -541,7 +544,9 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(gles20, "glDeleteRenderbuffers", {"I", "[I", "I"}, "V", stat, GlesDeleteRenderbuffers);
     AddIntrinsicMethod(gles20, "glFramebufferRenderbuffer", {"I", "I", "I", "I"}, "V", stat, GlesFramebufferRenderbuffer);
     AddIntrinsicMethod(gles20, "glDrawElements", {"I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat, GlesDrawElements);
+    AddIntrinsicMethod(gles20, "glDrawElements", {"I", "I", "I", "I"}, "V", stat, GlesDrawElementsOffset);
     AddIntrinsicMethod(gles20, "glBufferSubData", {"I", "J", "J", "Ljava/nio/Buffer;"}, "V", stat, GlesBufferSubData);
+    AddIntrinsicMethod(gles20, "glBufferSubData", {"I", "I", "I", "Ljava/nio/Buffer;"}, "V", stat, GlesBufferSubDataInt);
     AddIntrinsicMethod(gles20, "glValidateProgram", {"I"}, "V", stat, GlesValidateProgram);
     AddIntrinsicMethod(gles20, "glClearColor", {"F", "F", "F", "F"}, "V", stat,
                        GlesClearColor);
@@ -620,6 +625,9 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(gles20, "glVertexAttribPointer",
                        {"I", "I", "I", "Z", "I", "Ljava/nio/Buffer;"}, "V", stat,
                        GlesVertexAttribPointer);
+    AddIntrinsicMethod(gles20, "glVertexAttribPointer",
+                       {"I", "I", "I", "Z", "I", "I"}, "V", stat,
+                       GlesVertexAttribPointerOffset);
     AddIntrinsicMethod(gles20, "glEnableVertexAttribArray", {"I"}, "V", stat,
                        GlesEnableVertexAttribArray);
     AddIntrinsicMethod(gles20, "glDisableVertexAttribArray", {"I"}, "V", stat,
@@ -630,6 +638,8 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(gles20, "glBindBuffer", {"I", "I"}, "V", stat, GlesBindBuffer);
     AddIntrinsicMethod(gles20, "glBufferData",
                        {"I", "J", "Ljava/nio/Buffer;", "I"}, "V", stat, GlesBufferData);
+    AddIntrinsicMethod(gles20, "glBufferData",
+                       {"I", "I", "Ljava/nio/Buffer;", "I"}, "V", stat, GlesBufferDataInt);
     AddIntrinsicMethod(gles20, "glDrawArrays", {"I", "I", "I"}, "V", stat, GlesDrawArrays);
     AddIntrinsicMethod(gles20, "glGenFramebuffers", {"I", "[I", "I"}, "V", stat,
                        GlesGenFramebuffers);
@@ -865,7 +875,7 @@ void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
     AddIntrinsicMethod(errno_ex, "<init>", {"Ljava/lang/String;", "I"}, "V", ctor,
                        ErrnoExceptionInit);
   }
-
+  RegisterVmGl10Builtins(linker, all, object, pub, stat);
 }
 
 }  // namespace nestvm::runtime

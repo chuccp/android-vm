@@ -43,6 +43,8 @@ Value EglGetConfigs(VMState &state, VObject *self, const Value *args,
                     size_t count, bool *ok);
 Value EglQuerySurface(VMState &state, VObject *self, const Value *args,
                       size_t count, bool *ok);
+Value EglQueryContext(VMState &state, VObject *self, const Value *args,
+                      size_t count, bool *ok);
 Value EglHandleGetNativeHandle(VMState &state, VObject *self, const Value *args,
                                size_t count, bool *ok);
 Value EglHandleToString(VMState &state, VObject *self, const Value *args,
@@ -146,6 +148,12 @@ Value GlesDeleteRenderbuffers(VMState &state, VObject *self, const Value *args,
                               size_t count, bool *ok);
 Value GlesFramebufferRenderbuffer(VMState &state, VObject *self,
                                   const Value *args, size_t count, bool *ok);
+Value GlesDrawElementsOffset(VMState &state, VObject *self, const Value *args,
+                             size_t n, bool *ok);
+Value GlesBufferSubDataInt(VMState &state, VObject *self, const Value *args,
+                           size_t n, bool *ok);
+Value GlesVertexAttribPointerOffset(VMState &state, VObject *self, const Value *args,
+                                    size_t n, bool *ok);
 Value GlesDrawElements(VMState &state, VObject *self, const Value *args,
                        size_t count, bool *ok);
 Value GlesBufferSubData(VMState &state, VObject *self, const Value *args,

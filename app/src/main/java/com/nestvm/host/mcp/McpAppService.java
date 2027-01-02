@@ -53,7 +53,10 @@ final class McpAppService {
     JSONObject launch(JSONObject args) throws Exception {
         String target = McpArgs.stringArg(args, "package", "name");
         if (target.isEmpty()) throw new IllegalArgumentException("package or name is required");
-        JSONObject launched = McpVmGateway.launch(target);
+        String activityClass = McpArgs.stringArg(args, "activity", "");
+        JSONObject launched = activityClass.isEmpty()
+                ? McpVmGateway.launch(target)
+                : McpVmGateway.launchActivity(target, activityClass);
         if (args.optBoolean("wait_for_ui", false)) {
             launched.put("wait", uiWaiter.waitForUi(new JSONObject()
                     .put("package", launched.optString("package"))

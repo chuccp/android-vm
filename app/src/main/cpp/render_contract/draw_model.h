@@ -224,19 +224,26 @@ class DrawCommandRecorder final : public DrawSink {
 
   void OnDrawText(const uint16_t* chars, int32_t length, int32_t x, int32_t y,
                   float text_size, uint32_t argb) override {
-    OnDrawTextStyled(chars, length, x, y, text_size, argb, 0, 0.0f);
+    OnDrawTextStyled(chars, length, x, y, text_size, argb, 0, 0.0f, 0, 1.0f);
   }
 
   void OnDrawTextStyled(const uint16_t* chars, int32_t length, int32_t x,
                         int32_t y, float text_size, uint32_t argb,
-                        int32_t align, float letter_spacing) override {
+                        int32_t align, float letter_spacing,
+                        int64_t font_handle, float scale_x) override {
     DrawCommand command;
     command.op = DrawOp::kDrawText;
     command.i[0] = x;
     command.i[1] = y;
     command.i[2] = align;
     command.i[3] = static_cast<int32_t>(letter_spacing * 4096.0f);
+    // i[4..5] 存 Typeface 宿主字体句柄（低/高 32 位），f[1] 存 textScaleX；
+    // 宿主回放据此给 Paint 绑定字体，保证 APK 图标字体（私有区码点）出字形。
+    command.i[4] = static_cast<int32_t>(static_cast<uint32_t>(font_handle));
+    command.i[5] = static_cast<int32_t>(
+        static_cast<uint32_t>(static_cast<uint64_t>(font_handle) >> 32));
     command.f[0] = text_size;
+    command.f[1] = scale_x > 0.0f ? scale_x : 1.0f;
     command.color = argb;
     if (chars != nullptr && length > 0) {
       command.text.assign(reinterpret_cast<const char16_t*>(chars),

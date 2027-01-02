@@ -566,7 +566,7 @@ GuestSyscallResult GuestSyscallDispatcher::Read(uint64_t fd, uint64_t address,
   }
   if (DbLogMatch(read_path)) DbLog("read", read_path, (long long)count, (long long)fd, result < 0 ? -errno : result);
 #if defined(__ANDROID__)
-  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
     struct stat st{};
     if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
       static std::atomic<uint64_t> rd_logs{0};
@@ -688,7 +688,7 @@ std::shared_ptr<EventState> event;
   }
   if (DbLogMatch(wr_path)) DbLog("write", wr_path, (long long)count, (long long)fd, result < 0 ? -errno : result);
 #if defined(__ANDROID__)
-  if (nestvm::runtime::VerboseDiagnosticsEnabled()) {
+  if (nestvm::runtime::NetIoDiagnosticsEnabled()) {
     struct stat st{};
     if (::fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode)) {
       static std::atomic<uint64_t> wr_logs2{0};

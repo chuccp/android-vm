@@ -34,6 +34,34 @@ public final class ActionAdapter implements HostWidgetAdapter {
         android.view.View view = node.platformWidget()
                 == SceneSemantics.PLATFORM_WIDGET_IMAGE_BUTTON
                 ? new ImageButton(context) : new Button(context);
+        if (view instanceof Button || view instanceof ImageButton) {
+            // 平台默认填充按钮/图像按钮外观：4dp 圆角、左右 4dp / 上下 6dp
+            // inset 的填充形状（btn_default_mtrl_shape）。
+            float density = context.getResources().getDisplayMetrics().density;
+            android.graphics.drawable.GradientDrawable fill =
+                    new android.graphics.drawable.GradientDrawable();
+            fill.setColor(0xFFD6D7D7);
+            fill.setCornerRadius(4f * density);
+            int insetH = (int) (4f * density);
+            int insetV = (int) (6f * density);
+            android.graphics.drawable.InsetDrawable background =
+                    new android.graphics.drawable.InsetDrawable(
+                            fill, insetH, insetV, insetH, insetV);
+            view.setBackground(background);
+            view.setElevation(0f);
+            if (view instanceof Button) {
+                // Guest 侧换行/单行判定与按钮宽度使用同一文本度量；宿主 Button 主题默认
+                // 字重/字距略宽会在同一 bounds 内裁掉末尾字符，这里保持度量口径一致。
+                ((Button) view).setTypeface(android.graphics.Typeface.DEFAULT);
+                ((Button) view).setLetterSpacing(0f);
+            } else {
+                ImageButton imageButton = (ImageButton) view;
+                int padH = (int) (4f * density) + (int) (8f * density);
+                int padV = (int) (6f * density) + (int) (4f * density);
+                imageButton.setPadding(padH, padV, padH, padV);
+                imageButton.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+            }
+        }
         ViewBinding binding = new ViewBinding(view, node);
         binding.adapterState = new State();
         update(binding, node);
@@ -66,7 +94,16 @@ public final class ActionAdapter implements HostWidgetAdapter {
                 state.imageKey = key;
             }
         }
-        HostViewSupport.applyBackground(binding.view, node, environment);
+        boolean hasGuestBackground = node.guestBackgroundResource != 0
+                || node.backgroundResourceId != 0
+                || android.graphics.Color.alpha(node.backgroundColor) != 0;
+        boolean preservePlatformButtonBackground = (node.platformWidget()
+                == SceneSemantics.PLATFORM_WIDGET_BUTTON
+                || node.platformWidget() == SceneSemantics.PLATFORM_WIDGET_IMAGE_BUTTON)
+                && !hasGuestBackground;
+        if (!preservePlatformButtonBackground) {
+            HostViewSupport.applyBackground(binding.view, node, environment);
+        }
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
     }

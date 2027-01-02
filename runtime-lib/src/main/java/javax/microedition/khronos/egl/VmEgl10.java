@@ -69,7 +69,7 @@ public final class VmEgl10 implements EGL10 {
 
         @Override
         public javax.microedition.khronos.opengles.GL getGL() {
-            return null;
+            return VmEglBridge.createGL();
         }
     }
 

@@ -226,6 +226,9 @@ Value CtxGetClassLoaderIntrinsic(VMState& state, VObject* self, const Value* arg
                                  bool* ok);
 
 // ---- 内建类注册分片（framework_builtins_*.cc）----
+void RegisterVmGl10Builtins(ClassLinker* linker, std::vector<VClass*>& all,
+                            VClass* object, uint32_t pub, uint32_t stat);
+
 void RegisterOsPlatformBuiltins(ClassLinker* linker, std::vector<VClass*>& all,
                                 VClass* object, uint32_t ctor, uint32_t pub,
                                 uint32_t stat, uint32_t pub_final,

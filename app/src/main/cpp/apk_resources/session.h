@@ -155,6 +155,8 @@ struct ActivityEntry {
   int32_t theme = 0;          // android:theme
   int32_t launch_mode = 0;    // android:launchMode
   int32_t config_changes = 0; // android:configChanges
+  int32_t label_res = 0;      // android:label 资源引用（ActivityInfo.labelRes）
+  std::string label;          // android:label 内联字符串（nonLocalizedLabel）
   std::vector<MetaEntry> meta_data;  // <meta-data> 子元素（声明序）
   std::vector<IntentFilterEntry> intent_filters;  // <intent-filter>（隐式解析源）
 };
@@ -185,7 +187,8 @@ struct ManifestInfo {
   std::vector<ProviderEntry> providers;   // 声明顺序
   std::vector<ServiceEntry> services;     // 声明顺序（getServiceInfo 投影面）
   std::vector<ActivityEntry> activities;  // 声明顺序（getActivityInfo 投影面）
-  std::string launcher_activity;          // MAIN/LAUNCHER activity（android:name）
+  std::string launcher_activity;          // MAIN/LAUNCHER（或 LEANBACK_LAUNCHER）activity（android:name）
+  std::string launcher_category;          // 命中入口的 category（LAUNCHER / LEANBACK_LAUNCHER）
   std::vector<MetaEntry> application_meta_data;  // <application> 下 <meta-data>
   // <application> 属性投影（ApplicationInfo.flags 源；AOSP parseBaseApplication
   // 同口径：hasCode 缺省 true，其余缺省 false）

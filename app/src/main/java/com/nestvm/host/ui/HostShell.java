@@ -202,7 +202,7 @@ final class HostShell {
                 HostTheme.dp(activity, 10), 0);
         root.addView(debugOverlay, debugParams);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            HostServiceSnapshot.updateWindowInsets(insets);
+            HostServiceSnapshot.updateWindowInsets(activity, insets);
             // Guest 画面是独立显示器：逻辑视口必须始终等于整块屏幕（与直装 Activity
             // 的窗口口径一致），系统栏只以 inset 方式下发给 guest 自行处理，不能把
             // 宿主根布局 padding 后再把缩小后的区域当成 guest 窗口尺寸——那会让 guest

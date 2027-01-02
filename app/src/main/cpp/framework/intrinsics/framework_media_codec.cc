@@ -154,6 +154,7 @@ struct HostMediaCodec {
   VObject* pump_event = nullptr;      // pinned VmHostCodecEvent 周期泵
   bool pump_active = false;
   std::set<int32_t> delivered_inputs;
+  std::vector<uint8_t> dummy_input;
   // Android 要求同一 index 的 getInputBuffer/getOutputBuffer 返回同一
   // ByteBuffer 对象（ExoPlayer AudioSink 会用对象身份做断言）。
   std::unordered_map<int32_t, VObject*> input_buffers;
@@ -740,7 +741,12 @@ Value MediaCodecDequeueInputBuffer(VMState& state, VObject* self,
   auto st = FindCodec(self);
   if (!st) return result;
   std::lock_guard<std::mutex> lock(st->mu);
-  if (st->host == nullptr || !st->started) return result;
+  if (!st->started) return result;
+  if (st->host == nullptr) {
+    // 宿主无对应 codec 时保持同步缓冲模型可用：返回 0 号空输入槽。
+    result.i = 0;
+    return result;
+  }
   HostCodecApi& api = HostApi();
   if (api.dequeueInputBuffer == nullptr) return result;
   result.i = static_cast<int32_t>(
@@ -764,6 +770,41 @@ Value MediaCodecGetInputBuffer(VMState& state, VObject* self,
   if (ptr == nullptr || size == 0) return result;
   CachedDirectBuffer(state, *st, st->input_buffers, args[0].i, ptr, size,
                      &result);
+  return result;
+}
+
+Value MediaCodecGetInputBuffers(VMState& state, VObject* self,
+                               const Value* args, size_t n, bool* ok) {
+  (void)args;
+  (void)n;
+  *ok = true;
+  Value result{};
+  auto st = FindCodec(self);
+  if (!st || state.linker == nullptr) return result;
+  VClass* arr_cls = state.linker->FindClass("[Ljava/nio/ByteBuffer;");
+  if (arr_cls == nullptr) return result;
+  std::lock_guard<std::mutex> lock(st->mu);
+  VArray* arr = state.linker->AllocArray(arr_cls, 16);
+  if (arr == nullptr) return result;
+  if (st->host == nullptr) {
+    if (st->dummy_input.empty()) st->dummy_input.resize(65536);
+    Value one{};
+    CachedDirectBuffer(state, *st, st->input_buffers, 0, st->dummy_input.data(),
+                       st->dummy_input.size(), &one);
+    if (one.ref != nullptr) arr->store_raw(0, reinterpret_cast<uintptr_t>(one.ref));
+  } else {
+    HostCodecApi& api = HostApi();
+    if (api.getInputBuffer == nullptr) return result;
+    for (int32_t i = 0; i < 16; i++) {
+      size_t size = 0;
+      uint8_t* ptr = api.getInputBuffer(st->host, static_cast<size_t>(i), &size);
+      if (ptr == nullptr || size == 0) continue;
+      Value one{};
+      CachedDirectBuffer(state, *st, st->input_buffers, i, ptr, size, &one);
+      if (one.ref != nullptr) arr->store_raw(i, reinterpret_cast<uintptr_t>(one.ref));
+    }
+  }
+  result.ref = reinterpret_cast<ObjHeader*>(arr);
   return result;
 }
 

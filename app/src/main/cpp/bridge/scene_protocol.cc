@@ -237,6 +237,13 @@ void BuildMatrix(const ViewNode& node, float matrix[6]) {
   matrix[3] = s * sx;
   matrix[4] = c * sy;
   matrix[5] = ty;
+  if (const PropValue* pivot = FindProp(node, kPropPivot)) {
+    const float dx = static_cast<float>(pivot->rect[0]) / 4096.0f;
+    const float dy = static_cast<float>(pivot->rect[1]) / 4096.0f;
+    // 宿主按节点中心应用旋转/缩放；将显式 pivot 与中心之差折算为平移补偿。
+    matrix[2] += dx - (matrix[0] * dx + matrix[1] * dy);
+    matrix[5] += dy - (matrix[3] * dx + matrix[4] * dy);
+  }
 }
 
 bool IsViewGroup(const ViewNode& node) {
@@ -1375,7 +1382,8 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       node.overscroll[1] = overscroll->rect[1];
     }
     node.alpha = FloatProp(view, kPropAlpha, 1.0f);
-    node.elevation = FloatProp(view, kPropElevation, 0.0f);
+    node.elevation = FloatProp(view, kPropElevation, 0.0f) +
+                     FloatProp(view, kPropTranslationZ, 0.0f);
     node.background_color = ColorProp(view, kPropBackgroundColor);
     node.background_tint = ColorProp(view, kPropBackgroundTint);
     node.text_gravity = IntProp(view, kPropGravity, 0);
@@ -1560,6 +1568,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
       AddU32Property(&node, render::ScenePropertyKey::kHintColor,
                      static_cast<uint32_t>(hint_color));
     }
+    if (IntProp(view, kPropPlatformDefaultBackground, 0) != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kPlatformDefaultBackground, 1u);
+    }
     if (int32_t wv_settings = IntProp(view, kPropWebViewSettings, -1);
         wv_settings >= 0) {
       AddU32Property(&node, render::ScenePropertyKey::kWebViewSettings,
@@ -1689,6 +1700,9 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
         AddResourceRefProperty(&node, render::ScenePropertyKey::kOverlayDrawResource,
                                rid);
       }
+    } else if (overlay_draw != nullptr) {
+      // 空命令流表示 overlay 已清除，必须显式下发 0 覆盖上一帧的引用。
+      AddResourceRefProperty(&node, render::ScenePropertyKey::kOverlayDrawResource, 0);
     }
     const auto node_t3 = scene_timing ? std::chrono::steady_clock::now()
                                       : std::chrono::steady_clock::time_point{};
@@ -1933,15 +1947,11 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
           std::max(0, node.scroll_content[0] - node.scroll_viewport[0]);
       node.scroll_range[1] =
           std::max(0, node.scroll_content[1] - node.scroll_viewport[1]);
-      // AOSP HorizontalScrollView/ScrollView 的 scroll 位置始终夹在
-      // [0, content-viewport]；guest 侧部分路径直接写 mScrollX（如 TabLayout
-      // 首帧居中为负值）会同时污染渲染与 HitGuestView。这里回写规范化值。
-      const int32_t clamped_x =
-          std::clamp(node.scroll_offset[0], 0, node.scroll_range[0]);
-      const int32_t clamped_y =
-          std::clamp(node.scroll_offset[1], 0, node.scroll_range[1]);
-      node.scroll_offset[0] = clamped_x;
-      node.scroll_offset[1] = clamped_y;
+      // 与 AOSP View.scrollTo 语义一致：通用 View 的 mScrollX/mScrollY
+      // 可以为负（ViewPager 在首帧前设置 currentItem 后页面坐标相对当前项
+      // 排布，使用负 scroll 值把相邻页移入视口）。ScrollView /
+      // HorizontalScrollView 自身在 guest 侧负责夹紧到合法范围，宿主不得
+      // 统一夹到 [0, range]，否则负 scroll 会被抹成 0 导致页面整体偏移。
     }
 
     uint32_t traits = 0;
@@ -2053,7 +2063,8 @@ bool IsKnownPropertyKey(uint16_t key) {
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScriptSeq)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScript)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundDrawResource)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundSpecResource);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundSpecResource)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformDefaultBackground);
 }
 
 bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
@@ -2064,7 +2075,8 @@ bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
       key == static_cast<uint16_t>(Key::kHintColor) ||
       key == static_cast<uint16_t>(Key::kWebViewSettings) ||
       key == static_cast<uint16_t>(Key::kWebViewTextZoom) ||
-      key == static_cast<uint16_t>(Key::kWebViewScriptSeq)) {
+      key == static_cast<uint16_t>(Key::kWebViewScriptSeq) ||
+      key == static_cast<uint16_t>(Key::kPlatformDefaultBackground)) {
     return type == Type::kU32;
   }
   if (key == static_cast<uint16_t>(Key::kHintText) ||
@@ -2969,7 +2981,8 @@ bool ValidateSceneFrame(const render::SceneFrame& frame, std::string* error) {
           return fail("scene node reference missing");
         }
       } else if (property.type == render::ScenePropertyType::kResourceRef) {
-        if (resources.find(ReadU32(property.payload)) == resources.end()) {
+        const uint32_t resource_id = ReadU32(property.payload);
+        if (resource_id != 0 && resources.find(resource_id) == resources.end()) {
           return fail("scene resource reference missing");
         }
       }
@@ -3059,6 +3072,7 @@ bool ParseSceneFrame(const uint8_t* data, size_t size,
     if (!found) return fail("scene node reference missing");
   }
   for (uint32_t id : pending.resource_refs) {
+    if (id == 0) continue;
     bool found = false;
     for (const render::SceneResource& resource : parsed.resources) {
       if (resource.resource_id == id) {

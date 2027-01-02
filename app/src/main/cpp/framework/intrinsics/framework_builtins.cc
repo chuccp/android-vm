@@ -119,6 +119,21 @@ void ApplyFrameworkApiStubs(ClassLinker* linker) {
       }
     }
   }
+  // VmGL10 内建类在 boot dex 之前登记；GL10 接口来自 runtime.dex，装载后补接口
+  // 关系，保证应用把 EGLContext.getGL() 强转为 GL10/做 instanceof 时类型成立。
+  if (VClass* vmgl10 = linker->FindClass("Ljavax/microedition/khronos/opengles/VmGL10;")) {
+    for (const char* iface_desc : {"Ljavax/microedition/khronos/opengles/GL11Ext;",
+                                   "Ljavax/microedition/khronos/opengles/GL10Ext;",
+                                   "Ljavax/microedition/khronos/opengles/GL11;",
+                                   "Ljavax/microedition/khronos/opengles/GL10;"}) {
+      VClass* iface = linker->FindClass(iface_desc);
+      if (iface == nullptr) continue;
+      if (std::find(vmgl10->interfaces.begin(), vmgl10->interfaces.end(), iface) ==
+          vmgl10->interfaces.end()) {
+        vmgl10->interfaces.push_back(iface);
+      }
+    }
+  }
   if (VClass* application_info = linker->FindClass("Landroid/content/pm/ApplicationInfo;")) {
     if (FindInstanceField(application_info, "nonLocalizedLabel") == nullptr) {
       VField field;
@@ -346,6 +361,10 @@ void RegisterFrameworkBuiltins(ClassLinker* linker) {
     if (vm_identity != nullptr) {
       AddIntrinsicMethod(vm_identity, "packageName", {},
                          "Ljava/lang/String;", stat, HostIdentityPackageName);
+      AddIntrinsicMethod(vm_identity, "getActivityInfo",
+                         {"Landroid/content/ComponentName;", "I"},
+                         "Landroid/content/pm/ActivityInfo;", stat,
+                         PMGetActivityInfo);
     }
     VClass* vm_services = MakeClass(
         linker, &all, "Landroid/content/VmServices;", object, 0, pub_final);
@@ -463,6 +482,10 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
   if (vm_identity != nullptr) {
     AddIntrinsicMethod(vm_identity, "packageName", {},
                        "Ljava/lang/String;", stat, HostIdentityPackageName);
+    AddIntrinsicMethod(vm_identity, "getActivityInfo",
+                       {"Landroid/content/ComponentName;", "I"},
+                       "Landroid/content/pm/ActivityInfo;", stat,
+                       PMGetActivityInfo);
   }
 
   VClass* vm_services = MakeClass(
@@ -528,6 +551,11 @@ void RegisterBridgeOnlySeams(ClassLinker* linker) {
                        VmHostFontsMeasureText);
     AddIntrinsicMethod(vm_fonts, "fontMetrics", {"J", "F", "[I"}, "Z", stat,
                        VmHostFontsFontMetrics);
+    AddIntrinsicMethod(vm_fonts, "systemFontTable", {}, "Ljava/lang/String;", stat,
+                       VmHostFontsSystemFontTable);
+    AddIntrinsicMethod(vm_fonts, "shapeTextRun",
+                       {"J", "F", "Ljava/lang/String;", "[I"},
+                       "Ljava/lang/String;", stat, VmHostFontsShapeTextRun);
   }
 
   // VmViewHost is not registered in the bridge-only C++ class path.

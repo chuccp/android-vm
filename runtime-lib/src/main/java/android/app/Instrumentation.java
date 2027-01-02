@@ -1,5 +1,7 @@
 package android.app;
 
+import android.content.Context;
+
 /**
  * AOSP android.app.Instrumentation 的 guest 面。
  *
@@ -10,6 +12,44 @@ package android.app;
  */
 public class Instrumentation {
     public Instrumentation() {
+    }
+
+    public Application newApplication(ClassLoader cl, String className, Context context)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        Application app = (Application) cl.loadClass(className).newInstance();
+        app.attach(context);
+        return app;
+    }
+
+    public void callApplicationOnCreate(Application app) {
+        app.onCreate();
+    }
+
+    public Activity newActivity(ClassLoader cl, String className, android.content.Intent intent)
+            throws InstantiationException, IllegalAccessException, ClassNotFoundException {
+        return (Activity) cl.loadClass(className).newInstance();
+    }
+
+    public void callActivityOnCreate(Activity activity, android.os.Bundle icicle) {
+        activity.performCreate(icicle);
+    }
+
+    public void callActivityOnPostCreate(Activity activity, android.os.Bundle icicle) {
+        activity.onPostCreate(icicle);
+    }
+
+    public void callActivityOnNewIntent(Activity activity, android.content.Intent intent) {
+        activity.onNewIntent(intent);
+    }
+
+    public void callActivityOnDestroy(Activity activity) {
+        activity.performDestroy();
+    }
+
+    public void callActivityOnRestoreInstanceState(Activity activity, android.os.Bundle savedInstanceState) {
+        if (activity != null) {
+            activity.onRestoreInstanceState(savedInstanceState);
+        }
     }
 
     public class ActivityMonitor {

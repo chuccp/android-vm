@@ -29,6 +29,7 @@
 #include "core/object_access.h"
 #include "core/process_context.h"
 #include "hostbridge/display_metrics.h"
+#include "core/builtins_api/io.h"
 #include "core/builtins_api/system.h"
 #include "core/scope_state.h"
 #include "dex/dex_file.h"
@@ -338,6 +339,7 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
         if (state != nullptr) {
           nestvm::jni::UnregisterEnvForState(state);
           nestvm::gc::GcDetach(*state);
+          nestvm::runtime::CloseLocalSocketFdsForState(state);
           nestvm::runtime::EraseSessionDataFor(state);
         }
       }
@@ -598,6 +600,9 @@ std::string RunApkLifecycle(const char* boot_path, const char* app_path) {
         set_int("flags", static_cast<int32_t>(app_flags));
         set_int("theme", mi.application_theme);
         if (mi.application_label_res != 0) set_int("labelRes", mi.application_label_res);
+        if (!mi.application_label.empty()) {
+          set_str("nonLocalizedLabel", mi.application_label);
+        }
         if (mi.application_icon != 0) set_int("icon", mi.application_icon);
         int32_t vm_pid = state.guest.services.vm_process_id != 0
                              ? state.guest.services.vm_process_id

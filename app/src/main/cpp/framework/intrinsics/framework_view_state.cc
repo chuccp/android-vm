@@ -291,12 +291,62 @@ ObjHeader *GetViewFocusListener(VMState &state, VObject *view) {
                                                         : found->second;
 }
 
-bool RequestViewFocus(VMState &state, VObject *view) {
-  if (view == nullptr || !IsViewFocusable(state, view))
-    return false;
+namespace {
+
+int32_t ViewIntField(VObject *view, const char *name, int32_t fallback) {
+  if (view == nullptr || view->klass == nullptr) return fallback;
+  VField *f = FindInstanceField(view->klass, name);
+  return f != nullptr ? GetIField(view, f->offset) : fallback;
+}
+
+VObject *FirstFocusableDescendant(VMState &state, VObject *view, int depth) {
+  if (view == nullptr || view->klass == nullptr || depth > 64) return nullptr;
+  VField *cf = FindInstanceField(view->klass, "mChildren");
+  if (cf == nullptr) return nullptr;
+  VArray *children =
+      reinterpret_cast<VArray *>(GetRefField(view, cf->offset));
+  if (children == nullptr) return nullptr;
+  for (int32_t i = 0; i < children->length; ++i) {
+    VObject *child = reinterpret_cast<VObject *>(GetArrRef(children, i));
+    if (child == nullptr || child->klass == nullptr) continue;
+    if (ViewIntField(child, "mVisibility", 0) != 0) continue;
+    if (!IsViewEnabled(state, child)) continue;
+    if (ViewIntField(child, "mDescendantFocusability",
+                     0x00020000) !=
+        0x00060000) {
+      VObject *descendant = FirstFocusableDescendant(state, child, depth + 1);
+      if (descendant != nullptr) return descendant;
+    }
+    if (IsViewFocusable(state, child)) return child;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+bool RequestViewFocus(VMState &state, VObject *view, int direction,
+                      ObjHeader *previously_focused_rect) {
+  if (view == nullptr) return false;
+  if (view->klass != nullptr &&
+      FindInstanceField(view->klass, "mChildren") != nullptr) {
+    Value focus_args[2] = {};
+    focus_args[0].i = direction;
+    focus_args[1].ref = previously_focused_rect;
+    Value handled{};
+    if (CallVirtual(state, view, "onRequestFocusInDescendants",
+                    {"I", "Landroid/graphics/Rect;"}, "Z", focus_args, 2,
+                    &handled)) {
+      if (handled.i != 0) return true;
+    } else if (state.HasPendingException()) {
+      state.ClearException();
+    }
+  }
+  VObject *target = FirstFocusableDescendant(state, view, 0);
+  if (target == nullptr && IsViewFocusable(state, view)) target = view;
+  if (target == nullptr) return false;
   std::vector<VObject *> stale;
   for (auto &[candidate, focused] : state.guest.view.view_focused) {
-    if (focused && candidate != view)
+    if (focused && candidate != target)
       stale.push_back(candidate);
   }
   for (VObject *candidate : stale) {
@@ -304,12 +354,12 @@ bool RequestViewFocus(VMState &state, VObject *view) {
     RefreshViewDrawableState(state, candidate);
     NotifyViewFocus(state, candidate, false);
   }
-  if (state.guest.view.focused_view == view)
+  if (state.guest.view.focused_view == target)
     return true;
-  state.guest.view.focused_view = view;
-  state.guest.view.view_focused[view] = true;
-  RefreshViewDrawableState(state, view);
-  NotifyViewFocus(state, view, true);
+  state.guest.view.focused_view = target;
+  state.guest.view.view_focused[target] = true;
+  RefreshViewDrawableState(state, target);
+  NotifyViewFocus(state, target, true);
   RequestGuestLayout(state);
   return true;
 }
@@ -335,6 +385,14 @@ void SetViewScale(VMState &state, VObject *view, float x, float y) {
   ViewSnapshotAux &aux = AuxOf(state, view);
   aux.scale_x = x;
   aux.scale_y = y;
+  if (view->klass != nullptr) {
+    if (VField *fx = FindInstanceField(view->klass, "mScaleX")) {
+      SetFField(view, fx->offset, x);
+    }
+    if (VField *fy = FindInstanceField(view->klass, "mScaleY")) {
+      SetFField(view, fy->offset, y);
+    }
+  }
 }
 
 void SetViewScaleX(VMState &state, VObject *view, float x) {

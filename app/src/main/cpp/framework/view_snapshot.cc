@@ -161,6 +161,8 @@ struct QuickClassInfo {
   int32_t off_focusable = -1;
   int32_t off_focused = -1;
   int32_t off_focused_by_default = -1;
+  int32_t off_clickable = -1;
+  int32_t off_long_clickable = -1;
   int32_t off_on_click_listener = -1;
   int32_t off_on_long_click_listener = -1;
   int32_t off_on_item_click_listener = -1;
@@ -322,6 +324,8 @@ QuickClassInfo& ClassInfoFor(VClass* klass) {
     fresh.off_focusable = field_off("mFocusable");
     fresh.off_focused = field_off("mFocused");
     fresh.off_focused_by_default = field_off("mFocusedByDefault");
+    fresh.off_clickable = field_off("mClickable");
+    fresh.off_long_clickable = field_off("mLongClickable");
     fresh.off_on_click_listener = field_off("mOnClickListener");
     fresh.off_on_long_click_listener = field_off("mOnLongClickListener");
     fresh.off_on_item_click_listener = field_off("mOnItemClickListener");
@@ -823,7 +827,16 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
     EncodeDrawableSpec(state, current, out, depth + 1, width, height);
     return;
   }
-  if (desc == "Landroid/graphics/drawable/LayerDrawable;") {
+  bool is_layer_drawable = desc == "Landroid/graphics/drawable/LayerDrawable;";
+  if (!is_layer_drawable) {
+    for (VClass* k = drawable->klass; k != nullptr; k = k->super_class) {
+      if (k->descriptor == "Landroid/graphics/drawable/LayerDrawable;") {
+        is_layer_drawable = true;
+        break;
+      }
+    }
+  }
+  if (is_layer_drawable) {
     VArray* layers = reinterpret_cast<VArray*>(ViewRef(d, "mDrawables"));
     int32_t count = layers != nullptr ? layers->length : 0;
     if (count < 0) count = 0;
@@ -837,6 +850,42 @@ void EncodeDrawableSpec(VMState& state, ObjHeader* drawable,
       EncodeDrawableSpec(state, child, out, depth + 1, width, height);
     }
     return;
+  }
+  if (desc == "Landroid/graphics/drawable/ShapeDrawable;") {
+    ObjHeader* shape_ref = ViewRef(d, "mShape");
+    ObjHeader* paint_ref = ViewRef(d, "mPaint");
+    int32_t shape_kind = -1;
+    if (shape_ref != nullptr && shape_ref->klass != nullptr) {
+      const std::string& shape_desc = shape_ref->klass->descriptor;
+      if (shape_desc == "Landroid/graphics/drawable/shapes/OvalShape;") {
+        shape_kind = 1;
+      } else if (shape_desc == "Landroid/graphics/drawable/shapes/RectShape;") {
+        shape_kind = 0;
+      }
+    }
+    if (shape_kind >= 0) {
+      int32_t color = 0;
+      if (paint_ref != nullptr) {
+        VObject* paint = reinterpret_cast<VObject*>(paint_ref);
+        color = ViewI(paint, "mColor");
+        int32_t alpha = ViewI(paint, "mAlpha");
+        if (alpha >= 0 && alpha < 255) {
+          color = (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+        }
+      }
+      PutU8(out, 2);
+      PutI32(out, shape_kind);
+      PutI32(out, 0);
+      PutI32(out, color);
+      PutI32(out, 0);
+      PutF32(out, 0.0f);
+      PutI32(out, 0);
+      PutI32(out, 0);
+      PutI32(out, 0);
+      PutF32(out, 0.0f);
+      PutF32(out, 0.0f);
+      return;
+    }
   }
   // React Native 的 View 背景统一是 ReactViewBackgroundDrawable（自定义
   // Drawable：纯色/圆角/边框），不在 AOSP Drawable 类型面内。按 AOSP
@@ -968,11 +1017,19 @@ std::shared_ptr<const std::vector<uint8_t>> TryEncodeDrawableSpecFast(
   // FocusSkin）走原路径：它们的规格只有几字节，不含整屏像素。
   if (desc == "Landroid/graphics/drawable/ColorDrawable;" ||
       desc == "Landroid/graphics/drawable/GradientDrawable;" ||
+      desc == "Landroid/graphics/drawable/ShapeDrawable;" ||
       desc == "Landroid/graphics/drawable/StateListDrawable;" ||
       desc == "Landroid/graphics/drawable/LayerDrawable;" ||
       desc == "Lcom/facebook/react/views/view/ReactViewBackgroundDrawable;" ||
       desc.find("FocusSkinDrawable") != std::string::npos) {
     return nullptr;
+  }
+  // LayerDrawable 子类（如覆写 draw 的容器）也应按层结构编码，
+  // 而不是走自定义 Drawable 的光栅化路径。
+  for (VClass* k = drawable->klass; k != nullptr; k = k->super_class) {
+    if (k->descriptor == "Landroid/graphics/drawable/LayerDrawable;") {
+      return nullptr;
+    }
   }
   const bool standard_bitmap_drawable =
       desc == "Landroid/graphics/drawable/BitmapDrawable;" ||
@@ -2285,13 +2342,31 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         }
         add(kPropTextColorHint, PropValue::Int(ViewI(view, "mHintTextColor")));
-        add(kPropBackgroundColor, PropValue::Int(ViewI(view, "mBackgroundColor")));
+        int32_t node_background_color = ViewI(view, "mBackgroundColor");
+        if (parent_id == kNoObject && node_background_color == 0) {
+          bool root_has_drawable = false;
+          if (VField* root_bg_field = FindInstanceField(view->klass, "mBackground")) {
+            root_has_drawable = GetRefField(view, root_bg_field->offset) != nullptr;
+          }
+          if (!root_has_drawable) {
+            int32_t decor_color =
+                nestvm::runtime::ActivityWindowBackgroundColorForContent(state, view);
+            if (decor_color != 0) node_background_color = decor_color;
+          }
+        }
+        add(kPropBackgroundColor, PropValue::Int(node_background_color));
         // 背景资源/tint、nextFocus、scale 合并为单次辅助状态查找。
         int32_t background_res = 0;
         int32_t background_tint = 0;
         int32_t next_focus_ids[4] = {0, 0, 0, 0};
         float scale_x = 1.0f;
         float scale_y = 1.0f;
+        if (FindInstanceField(view->klass, "mScaleX") != nullptr) {
+          scale_x = ViewF(view, "mScaleX");
+        }
+        if (FindInstanceField(view->klass, "mScaleY") != nullptr) {
+          scale_y = ViewF(view, "mScaleY");
+        }
         if (!state.guest.view.view_aux.empty()) {
           auto aux_it = state.guest.view.view_aux.find(view);
           if (aux_it != state.guest.view.view_aux.end()) {
@@ -2299,8 +2374,8 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             background_res = aux.bg_resource;
             background_tint = aux.bg_tint;
             for (int i = 0; i < 4; ++i) next_focus_ids[i] = aux.next_focus[i];
-            scale_x = aux.scale_x;
-            scale_y = aux.scale_y;
+            if (FindInstanceField(view->klass, "mScaleX") == nullptr) scale_x = aux.scale_x;
+            if (FindInstanceField(view->klass, "mScaleY") == nullptr) scale_y = aux.scale_y;
           }
         }
         add(kPropBackgroundTint, PropValue::Int(background_tint));
@@ -2311,6 +2386,9 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropIsSeekBar, PropValue::Bool(IsSeekBarInstance(view)));
         add(kPropIsProgressBar, PropValue::Bool(IsProgressBarInstance(view)));
         add(kPropIsRatingBar, PropValue::Bool(IsRatingBarInstance(view)));
+        if (ViewI(view, "mPlatformDefaultBackground") != 0) {
+          add(kPropPlatformDefaultBackground, PropValue::Bool(true));
+        }
         if (IsWebViewInstance(view)) {
           VObject* web_settings =
               reinterpret_cast<VObject*>(ViewRef(view, "mSettings"));
@@ -2355,6 +2433,24 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (background_res == 0 && bg_drawable != nullptr) {
           background_res = static_cast<int32_t>(
               ResolveCurrentDrawableResource(bg_drawable));
+        }
+        // 窗口级背景（主题 windowBackground / BackgroundManager）写在
+        // Window.getDecorView() 的 decor 上；宿主快照根是 Activity 内容根。
+        // 内容根自身没有背景时，将 decor 背景作为根背景输出。
+        if (parent_id == kNoObject && background_res == 0 &&
+            ViewI(view, "mBackgroundColor") == 0) {
+          bool has_own_bg = false;
+          if (cinfo.off_background >= 0) {
+            has_own_bg = GetRefField(view, static_cast<uint32_t>(cinfo.off_background)) != nullptr;
+          }
+          if (!has_own_bg) {
+            if (ObjHeader* decor_bg =
+                    nestvm::runtime::ActivityWindowBackgroundForContent(state, view)) {
+              bg_drawable = decor_bg;
+              background_res = static_cast<int32_t>(
+                  ResolveCurrentDrawableResource(bg_drawable));
+            }
+          }
         }
         add(kPropBackgroundResource, PropValue::Int(background_res));
         const int32_t view_w =
@@ -2410,13 +2506,11 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             auto it = state.guest.view.view_text_style.find(view);
             if (it != state.guest.view.view_text_style.end()) text_style = it->second;
           }
-          add(kPropTextStyle, PropValue::Int(text_style));
           std::string font_family;
           if (!state.guest.view.view_font_family.empty()) {
             auto it = state.guest.view.view_font_family.find(view);
             if (it != state.guest.view.view_font_family.end()) font_family = it->second;
           }
-          add(kPropFontFamily, PropValue::String(std::move(font_family)));
           std::string custom_font;
           if (cinfo.off_typeface >= 0) {
             ObjHeader* typeface_ref =
@@ -2432,8 +2526,31 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
                   custom_font = static_cast<VString*>(file_ref)->ToModifiedUtf8();
                 }
               }
+              // 程序化 setTypeface(Typeface.create("sans-serif-medium", ...))
+              // 不在 inflate 属性表里；从 Typeface 实例补全字族与粗斜体态。
+              if (font_family.empty()) {
+                VField* family_field =
+                    FindInstanceFieldLit(typeface_ref->klass, "mFamilyName");
+                if (family_field != nullptr) {
+                  ObjHeader* family_ref = GetRefField(
+                      reinterpret_cast<VObject*>(typeface_ref), family_field->offset);
+                  if (family_ref != nullptr && family_ref->klass != nullptr &&
+                      family_ref->klass->descriptor == "Ljava/lang/String;") {
+                    font_family = static_cast<VString*>(family_ref)->ToModifiedUtf8();
+                  }
+                }
+              }
+              VField* style_field =
+                  FindInstanceFieldLit(typeface_ref->klass, "mStyle");
+              if (style_field != nullptr) {
+                text_style |= static_cast<int32_t>(LocalGetIField(
+                    reinterpret_cast<VObject*>(typeface_ref),
+                    static_cast<uint32_t>(style_field->offset))) & 3;
+              }
             }
           }
+          add(kPropTextStyle, PropValue::Int(text_style));
+          add(kPropFontFamily, PropValue::String(std::move(font_family)));
           if (!custom_font.empty()) {
             add(kPropCustomFont, PropValue::String(std::move(custom_font)));
           }
@@ -2479,13 +2596,13 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             cinfo.off_rotation >= 0
                 ? LocalGetFField(view, static_cast<uint32_t>(cinfo.off_rotation))
                 : GuestViewFloat(state, view, "getRotation", 0.0f)));
-        float elevation = 0.0f;
+        float elevation = ViewF(view, "mElevation");
         if (!state.guest.view.view_elevation.empty()) {
           auto it = state.guest.view.view_elevation.find(view);
           if (it != state.guest.view.view_elevation.end()) elevation = it->second;
         }
         add(kPropElevation, PropValue::Float(elevation));
-        float translation_z = 0.0f;
+        float translation_z = ViewF(view, "mTranslationZ");
         if (!state.guest.view.view_translation_z.empty()) {
           auto it = state.guest.view.view_translation_z.find(view);
           if (it != state.guest.view.view_translation_z.end()) {
@@ -2563,6 +2680,20 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             GetRefField(view, static_cast<uint32_t>(
                                  cinfo.off_on_long_click_listener)) != nullptr) {
           has_long_click = true;
+        }
+        // AOSP View.isClickable/isLongClickable = 对应字段 || 已注册监听器；
+        // 仅看监听器会漏掉 setClickable(true) 的控件语义与触摸消费。
+        if (cinfo.off_clickable >= 0
+                && LocalGetIField(view, static_cast<uint32_t>(cinfo.off_clickable)) != 0) {
+          has_click = true;
+        } else if (cinfo.off_clickable < 0) {
+          if (GuestViewBool(state, view, "isClickable", false)) has_click = true;
+        }
+        if (cinfo.off_long_clickable >= 0
+                && LocalGetIField(view, static_cast<uint32_t>(cinfo.off_long_clickable)) != 0) {
+          has_long_click = true;
+        } else if (cinfo.off_long_clickable < 0) {
+          if (GuestViewBool(state, view, "isLongClickable", false)) has_long_click = true;
         }
         add(kPropHasClickListener, PropValue::Bool(has_click));
         add(kPropHasLongClickListener, PropValue::Bool(has_long_click));
@@ -2951,17 +3082,79 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropScale,
             PropValue::Point(static_cast<int32_t>(scale_x * 4096.0f),
                              static_cast<int32_t>(scale_y * 4096.0f)));
+        {
+          const float view_w = static_cast<float>(ViewI(view, "mRight") - ViewI(view, "mLeft"));
+          const float view_h = static_cast<float>(ViewI(view, "mBottom") - ViewI(view, "mTop"));
+          float pivot_dx = 0.0f;
+          float pivot_dy = 0.0f;
+          if (FindInstanceField(view->klass, "mPivotExplicitX") != nullptr &&
+              ViewI(view, "mPivotExplicitX") != 0) {
+            pivot_dx = ViewF(view, "mPivotX") - view_w * 0.5f;
+          }
+          if (FindInstanceField(view->klass, "mPivotExplicitY") != nullptr &&
+              ViewI(view, "mPivotExplicitY") != 0) {
+            pivot_dy = ViewF(view, "mPivotY") - view_h * 0.5f;
+          }
+          if (pivot_dx != 0.0f || pivot_dy != 0.0f) {
+            add(kPropPivot,
+                PropValue::Point(static_cast<int32_t>(pivot_dx * 4096.0f),
+                                 static_cast<int32_t>(pivot_dy * 4096.0f)));
+          }
+        }
 
         uint32_t self_id = nd.handle.object_id;
         snap.nodes.push_back(std::move(nd));
 
         VArray* children = reinterpret_cast<VArray*>(ViewRef(view, "mChildren"));
         if (children != nullptr) {
-          for (int32_t i = 0; i < children->length; i++) {
+          const int32_t child_count = children->length;
+          std::vector<int32_t> drawing_order;
+          if (child_count > 1 && ViewI(view, "mChildrenDrawingOrderEnabled") != 0) {
+            drawing_order.resize(static_cast<size_t>(child_count));
+            std::vector<uint8_t> used(static_cast<size_t>(child_count), 0);
+            int32_t next_natural = 0;
+            for (int32_t pos = 0; pos < child_count; ++pos) {
+              int32_t candidate = -1;
+              nestvm::runtime::Value args[2] = {};
+              args[0].i = child_count;
+              args[1].i = pos;
+              nestvm::runtime::Value out{};
+              if (nestvm::runtime::InvokeVirtualByName(
+                      state, view, "getChildDrawingOrder", {"I", "I"}, "I",
+                      args, 2, &out, kGuestRead)) {
+                candidate = out.i;
+              }
+              if (candidate < 0 || candidate >= child_count ||
+                  used[static_cast<size_t>(candidate)] != 0) {
+                while (next_natural < child_count &&
+                       used[static_cast<size_t>(next_natural)] != 0) {
+                  ++next_natural;
+                }
+                candidate = next_natural < child_count ? next_natural : -1;
+                if (candidate < 0) {
+                  for (int32_t k = 0; k < child_count; ++k) {
+                    if (used[static_cast<size_t>(k)] == 0) {
+                      candidate = k;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (candidate < 0) break;
+              used[static_cast<size_t>(candidate)] = 1;
+              drawing_order[static_cast<size_t>(pos)] = candidate;
+            }
+          }
+          for (int32_t pos = 0; pos < child_count; pos++) {
+            const int32_t child_index =
+                drawing_order.empty() ? pos : drawing_order[static_cast<size_t>(pos)];
             ObjHeader* ref = nullptr;
-            std::memcpy(&ref, children->data() + static_cast<size_t>(i) * 8, sizeof(ref));
+            std::memcpy(&ref,
+                        children->data() + static_cast<size_t>(child_index) * 8,
+                        sizeof(ref));
             if (ref == nullptr) continue;
-            walk(reinterpret_cast<VObject*>(ref), self_id, static_cast<uint32_t>(i));
+            walk(reinterpret_cast<VObject*>(ref), self_id,
+                 static_cast<uint32_t>(pos));
           }
         }
       };

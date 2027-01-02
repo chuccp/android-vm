@@ -89,7 +89,8 @@ constexpr UnaryLongDouble kUnaryLongDouble[] = {
 };
 
 constexpr BinaryLongDouble kBinaryLongDouble[] = {
-    {"powl", ::powl}, {"atan2l", ::atan2l}, {"fmodl", ::fmodl},
+    {"powl", ::powl},   {"atan2l", ::atan2l}, {"fmodl", ::fmodl},
+    {"fmaxl", ::fmaxl}, {"fminl", ::fminl},
 };
 
 constexpr BinaryFloat kBinaryFloat[] = {
@@ -126,6 +127,7 @@ void VisitGuestMathSymbols(const GuestMathSymbolVisitor& visitor) {
   visitor("frexp");
   visitor("frexpf");
   visitor("frexpl");
+  visitor("ilogb");
   visitor("ilogbf");
   visitor("fma");
   visitor("fmaf");
@@ -273,6 +275,11 @@ bool HandleGuestMathSymbol(const std::string& name, A64Cpu& cpu,
       std::memcpy(cpu.context().vector[0], &result, sizeof(result));
       return true;
     }
+  }
+  if (name == "ilogb") {
+    cpu.SetReturnValue(static_cast<uint64_t>(static_cast<int64_t>(
+        ::ilogb(cpu.ReadDouble(0)))));
+    return true;
   }
   if (name == "ilogbf") {
     cpu.SetReturnValue(static_cast<uint64_t>(static_cast<int64_t>(

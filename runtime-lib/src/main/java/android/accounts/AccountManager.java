@@ -48,6 +48,19 @@ public class AccountManager {
     }
 
     public Account[] getAccounts() { return EMPTY; }
+    public boolean addAccountExplicitly(Account account, String password, Bundle userdata) {
+        return account != null;
+    }
+
+    public boolean addAccountExplicitly(Account account, String password, Bundle userdata,
+            java.util.Map<String, Integer> visibility) {
+        return account != null;
+    }
+
+    public boolean removeAccountExplicitly(Account account) {
+        return false;
+    }
+
 
     public Account[] getAccountsByType(String type) { return EMPTY; }
 

@@ -348,7 +348,8 @@ public final class SceneStore {
                 }
             } else if (property.type
                     == SceneSemantics.PROPERTY_TYPE_RESOURCE_REF) {
-                if (index.resource(property.uint32Value()) == null) {
+                if (property.uint32Value() != 0
+                        && index.resource(property.uint32Value()) == null) {
                     return "scene resource reference missing";
                 }
             }
@@ -1193,7 +1194,8 @@ public final class SceneStore {
                     }
                 } else if (property.type
                         == SceneSemantics.PROPERTY_TYPE_RESOURCE_REF) {
-                    if (!candidate.resources.containsKey(property.uint32Value())) {
+                    if (property.uint32Value() != 0
+                            && !candidate.resources.containsKey(property.uint32Value())) {
                         return "scene resource reference missing";
                     }
                 }

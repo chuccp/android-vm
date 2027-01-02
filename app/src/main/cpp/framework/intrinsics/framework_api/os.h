@@ -32,6 +32,10 @@ Value VmHostFontsCreateFromResource(VMState& state, VObject* self, const Value* 
                                 bool* ok);
 Value VmHostFontsMeasureText(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmHostFontsFontMetrics(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
+Value VmHostFontsSystemFontTable(VMState& state, VObject* self, const Value* args, size_t n,
+                                 bool* ok);
+Value VmHostFontsShapeTextRun(VMState& state, VObject* self, const Value* args, size_t n,
+                              bool* ok);
 Value VmLooperPrepare(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmLooperMyLooper(VMState& state, VObject* self, const Value* args, size_t n, bool* ok);
 Value VmLooperGetMainLooper(VMState& state, VObject* self, const Value* args, size_t n,
