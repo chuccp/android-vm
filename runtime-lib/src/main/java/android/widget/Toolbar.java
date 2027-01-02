@@ -10,20 +10,45 @@ import android.util.AttributeSet;
  */
 public class Toolbar extends FrameLayout {
 
+    /** 场景导出读取的标题排版/字号/颜色字段（对齐平台 Toolbar 默认标题样式）。 */
+    private int mGravity;
+    private float mTextSize;
+    private int mTextColor;
+
     public Toolbar(Context context) {
         super(context);
+        initToolbar(context);
     }
 
     public Toolbar(Context context, AttributeSet attrs) {
         super(context, attrs);
+        initToolbar(context);
     }
 
     public Toolbar(Context context, AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        initToolbar(context);
     }
 
     public Toolbar(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        initToolbar(context);
+    }
+
+    private void initToolbar(Context context) {
+        float density = 1.0f;
+        if (context != null && context.getResources() != null
+                && context.getResources().getDisplayMetrics() != null) {
+            density = context.getResources().getDisplayMetrics().density;
+        }
+        int inset = (int) (16f * density + 0.5f);
+        if (getPaddingLeft() == 0 && getPaddingRight() == 0) {
+            setPadding(inset, getPaddingTop(), inset, getPaddingBottom());
+        }
+        mGravity = android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL;
+        mTextSize = 20f * density;
+        int color = android.content.VmContext.themeColorAttribute(context, 0x01010036);
+        mTextColor = color != 0 ? color : 0xFF212121;
     }
 
     /** AOSP 同形：菜单项点击回调（合成 lambda 会实现它）。 */

@@ -77,8 +77,26 @@ public class TabWidget extends android.widget.LinearLayout implements android.vi
     public void childDrawableStateChanged(android.view.View a0) {
     }
 
-    public void dispatchDraw(android.graphics.Canvas a0) {
-        super.dispatchDraw(a0);
+    @Override
+    protected void onDraw(android.graphics.Canvas canvas) {
+        super.onDraw(canvas);
+        if (canvas == null || mSelectedTab < 0 || mSelectedTab >= getTabCount()) return;
+        float density = 1f;
+        if (getContext() != null && getContext().getResources() != null) {
+            float d = getContext().getResources().getDisplayMetrics().density;
+            if (d > 0f) density = d;
+        }
+        int accent = android.content.VmContext.themeColorAttribute(
+                getContext(), 0x01010435);
+        if (accent == 0) accent = 0xFF008577;
+        android.graphics.Paint paint = new android.graphics.Paint();
+        paint.setColor(accent);
+        int bottomInset = Math.round(4f * density);
+        int lineHeight = Math.round(2f * density);
+        float bottom = getHeight() - bottomInset;
+        float left = getPaddingLeft();
+        float right = getWidth() - getPaddingRight();
+        canvas.drawRect(left, bottom - lineHeight, right, bottom, paint);
     }
 
     public void setCurrentTab(int index) {

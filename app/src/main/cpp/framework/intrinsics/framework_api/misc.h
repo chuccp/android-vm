@@ -32,12 +32,19 @@ bool ResolveGuestDimensionResource(
     VMState& state, VObject* context, int32_t resource_id, float* out);
 bool ResolveGuestThemeColorAttribute(
     VMState& state, VObject* context, uint32_t attr_id, int32_t* out);
+bool ResolveGuestThemeBoolAttribute(
+    VMState& state, VObject* context, uint32_t attr_id, bool* out);
+bool ResolveGuestDrawablePadding(
+    VMState& state, VObject* context, int32_t resource_id, int32_t out[4]);
 bool ResolveGuestThemeStyleBoolAttribute(
     VMState& state, VObject* context, uint32_t def_style_attr,
     uint32_t text_appearance_attr, uint32_t bool_attr, bool* out);
 bool ResolveGuestThemeStyleColorAttribute(
     VMState& state, VObject* context, uint32_t def_style_attr,
     uint32_t text_appearance_attr, uint32_t color_attr, int32_t* out);
+bool ResolveGuestThemeStyleResourceAttribute(
+    VMState& state, VObject* context, uint32_t def_style_attr,
+    uint32_t attr_id, int32_t* out);
 // Window.setContentView(int)（Dialog/无 owner 窗口）：返回 inflate 出的内容根。
 VObject* InflateWindowContentView(VMState& state, VObject* window, uint32_t res_id, bool* ok);
 // addContentView 覆盖层登记（首帧管线 traversal 后按窗口原点重排）

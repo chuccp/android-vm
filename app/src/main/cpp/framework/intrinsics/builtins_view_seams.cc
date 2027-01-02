@@ -382,8 +382,11 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
   // 首个参数是 Context 实例，其余参数原样转给目标方法；目标未绑定即显式失败。
   const bool direct_vm_context =
       name == "resolveString" || name == "resolveDimension" ||
-      name == "themeColorAttribute" || name == "themeStyleBoolAttribute" ||
-      name == "themeStyleColorAttribute" || name == "openXml";
+      name == "themeColorAttribute" || name == "themeBoolAttribute" ||
+      name == "themeStyleBoolAttribute" ||
+      name == "themeStyleColorAttribute" ||
+      name == "themeStyleResourceAttribute" || name == "openXml" ||
+      name == "drawablePadding";
   if (!method->param_types.empty() && !direct_vm_context) {
     VObject* bridge_context =
         (n >= 1 && args[0].ref != nullptr)
@@ -443,6 +446,20 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     *ok = value.ref != nullptr;
     return value;
   }
+  if (name == "drawablePadding") {
+    int32_t padding[4] = {0, 0, 0, 0};
+    if (n < 2 || !ResolveGuestDrawablePadding(state, context, args[1].i, padding)) {
+      return Value{};
+    }
+    VClass* int_arr = state.linker->FindClass("[I");
+    if (int_arr == nullptr) return Value{};
+    VArray* arr = state.linker->AllocArray(int_arr, 4);
+    if (arr == nullptr) return Value{};
+    for (int i = 0; i < 4; i++) arr->store_raw(i, padding[i]);
+    Value value{};
+    value.ref = arr;
+    return value;
+  }
   if (name == "openXml") {
     if (n < 2 || args[0].ref == nullptr) {
       state.ThrowNew("Ljava/lang/NullPointerException;",
@@ -471,6 +488,35 @@ Value VmContextDispatch(VMState& state, VMethod* method, VObject*,
     }
     Value value{};
     value.i = color;
+    return value;
+  }
+  if (name == "themeBoolAttribute") {
+    bool result = false;
+    bool fallback = n >= 3 ? args[2].i != 0 : false;
+    if (n >= 2 &&
+        ResolveGuestThemeBoolAttribute(
+            state, context, static_cast<uint32_t>(args[1].i), &result)) {
+      Value value{};
+      value.i = result ? 1 : 0;
+      return value;
+    }
+    Value value{};
+    value.i = fallback ? 1 : 0;
+    return value;
+  }
+  if (name == "themeStyleResourceAttribute") {
+    int32_t res_id = 0;
+    int32_t fallback = n >= 4 ? static_cast<int32_t>(args[3].i) : 0;
+    if (n >= 4 &&
+        ResolveGuestThemeStyleResourceAttribute(
+            state, context, static_cast<uint32_t>(args[1].i),
+            static_cast<uint32_t>(args[2].i), &res_id)) {
+      Value value{};
+      value.i = res_id;
+      return value;
+    }
+    Value value{};
+    value.i = fallback;
     return value;
   }
   if (name == "themeStyleColorAttribute") {

@@ -174,6 +174,16 @@ public class TextView extends View {
         return false;
     }
 
+    /** 子类附加内容宽度（AOSP TextView/CompoundButton 测量扩展点）。 */
+    protected int getExtraContentWidth() {
+        return 0;
+    }
+
+    /** 子类附加内容高度（与文字块取较大值，不叠加）。 */
+    protected int getExtraContentHeight() {
+        return 0;
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
@@ -299,9 +309,15 @@ public class TextView extends View {
                 + (cdLeft > 0 ? cdPad : 0) + (cdRight > 0 ? cdPad : 0);
         int cdExtraH = cdTop + cdBottom
                 + (cdTop > 0 ? cdPad : 0) + (cdBottom > 0 ? cdPad : 0);
-        final int desiredWidth = longestLine + cdExtraW
+        // 子类扩展内容（如 CompoundButton 的 button drawable）参与 wrap_content
+        // 测量：宽度相加，高度取文字块与按钮 drawable 的较大值（AOSP 口径）。
+        final int extraContentWidth = getExtraContentWidth();
+        final int extraContentHeight = getExtraContentHeight();
+        final int desiredWidth = longestLine + cdExtraW + extraContentWidth
                 + getPaddingLeft() + getPaddingRight();
-        final int desiredHeight = lines * lineHeight + cdExtraH
+        final int contentHeight = Math.max(lines * lineHeight + cdExtraH,
+                extraContentHeight);
+        final int desiredHeight = contentHeight
                 + getPaddingTop() + getPaddingBottom();
 
         int width;
@@ -327,7 +343,11 @@ public class TextView extends View {
         // 细灰条、文字溢出），与直装的 48dp 高按钮完全不同。
         width = Math.max(width, getSuggestedMinimumWidth());
         height = Math.max(height, getSuggestedMinimumHeight());
-        setMeasuredDimension(Math.max(width, 0), Math.max(height, 0));
+        // AOSP 末尾通过 resolveSize 收敛：EXACTLY 约束优先于 suggested minimum，
+        // 否则显式 layout_width/height 小于 minWidth/minHeight 的控件会被撑大。
+        setMeasuredDimension(
+                View.resolveSize(Math.max(width, 0), widthMeasureSpec),
+                View.resolveSize(Math.max(height, 0), heightMeasureSpec));
     }
 
     /** 二分查找 [start,end) 内能放进 available 的最长前缀，避免逐字符量测。 */

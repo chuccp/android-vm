@@ -348,6 +348,10 @@ bool ResolveThemeStyleBoolAttr(const std::string& apk, int32_t theme_res_id,
 bool ResolveThemeStyleColorAttr(const std::string& apk, int32_t theme_res_id,
                                 uint32_t def_style_attr, uint32_t text_appearance_attr,
                                 uint32_t color_attr, uint32_t* out_color);
+// 解析主题 defStyleAttr 样式链中的资源引用属性（background 等）。
+bool ResolveThemeStyleResourceAttr(const std::string& apk, int32_t theme_res_id,
+                                   uint32_t def_style_attr, uint32_t attr_id,
+                                   uint32_t* out_res_id);
 
 // PackageManager.resolveContentProvider 数据源（manifest ProviderEntry ->
 // ProviderInfo 实例，authority 键注册表；AOSP PMS 查询面 VM 等价）。实例经

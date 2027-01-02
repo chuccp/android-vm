@@ -30,6 +30,12 @@ public class TableRow extends LinearLayout {
         super(context, attrs, defStyleAttr, defStyleRes);
     }
 
+    void setColumnCollapsed(int columnIndex, boolean collapsed) {
+        if (columnIndex < 0 || columnIndex >= getChildCount()) return;
+        View child = getChildAt(columnIndex);
+        if (child != null) child.setVisibility(collapsed ? GONE : VISIBLE);
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         if (getOrientation() != HORIZONTAL) {

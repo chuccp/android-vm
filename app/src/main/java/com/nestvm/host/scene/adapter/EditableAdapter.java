@@ -45,6 +45,14 @@ public final class EditableAdapter implements HostWidgetAdapter {
     public void update(ViewBinding binding, SceneNode node) {
         if (binding.view instanceof SearchView) {
             HostViewSupport.applyWidgetState(binding.view, node);
+            SearchView search = (SearchView) binding.view;
+            boolean iconifiedByDefault = node.searchIconifiedByDefault();
+            if (search.isIconifiedByDefault() != iconifiedByDefault) {
+                search.setIconifiedByDefault(iconifiedByDefault);
+            }
+            if (search.isIconified() != iconifiedByDefault) {
+                search.setIconified(iconifiedByDefault);
+            }
         } else if (binding.view instanceof TextView) {
             TextView text = (TextView) binding.view;
             HostViewSupport.syncText(text, node);

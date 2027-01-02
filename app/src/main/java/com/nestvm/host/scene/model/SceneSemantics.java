@@ -151,6 +151,24 @@ public final class SceneSemantics {
     public static final int PROPERTY_KEY_FOREGROUND_SPEC = 13;
     /** kU32 — 平台控件构造器补建的默认背景标记（宿主保留平台默认外观）。 */
     public static final int PROPERTY_KEY_PLATFORM_BACKGROUND = 14;
+    /** kU32 — DatePicker 展示模式（1 spinner / 2 calendar）。 */
+    public static final int PROPERTY_KEY_DATE_PICKER_MODE = 15;
+    /** kU32 — TimePicker 展示模式（1 spinner / 2 clock）。 */
+    public static final int PROPERTY_KEY_TIME_PICKER_MODE = 16;
+    /** kU32 — Switch thumb drawable 资源 id。 */
+    public static final int PROPERTY_KEY_THUMB_DRAWABLE_RESOURCE = 17;
+    /** kU32 — Switch track drawable 资源 id。 */
+    public static final int PROPERTY_KEY_TRACK_DRAWABLE_RESOURCE = 18;
+    /** kU32 — SearchView iconifiedByDefault（0/1）。 */
+    public static final int PROPERTY_KEY_SEARCH_ICONIFIED_BY_DEFAULT = 19;
+    public static final int PROPERTY_KEY_CALENDAR_FIRST_DAY_OF_WEEK = 20;
+    public static final int PROPERTY_KEY_CALENDAR_SHOW_WEEK_NUMBER = 21;
+    public static final int PROPERTY_KEY_CALENDAR_SHOWN_WEEK_COUNT = 22;
+    public static final int PROPERTY_KEY_CALENDAR_SELECTED_WEEK_BG = 23;
+    public static final int PROPERTY_KEY_CALENDAR_FOCUSED_MONTH_COLOR = 24;
+    public static final int PROPERTY_KEY_CALENDAR_UNFOCUSED_MONTH_COLOR = 25;
+    public static final int PROPERTY_KEY_CALENDAR_SELECTED_DATE_BAR = 26;
+    public static final int PROPERTY_KEY_CALENDAR_WEEK_DAY_COLOR = 27;
 
     public static final int PLATFORM_WIDGET_NONE = 0;
     public static final int PLATFORM_WIDGET_TEXT_VIEW = 1;

@@ -381,7 +381,20 @@ final class SceneReader {
                     || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SETTINGS
                     || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_TEXT_ZOOM
                     || key == SceneSemantics.PROPERTY_KEY_WEBVIEW_SCRIPT_SEQ
-                    || key == SceneSemantics.PROPERTY_KEY_PLATFORM_BACKGROUND) {
+                    || key == SceneSemantics.PROPERTY_KEY_PLATFORM_BACKGROUND
+                    || key == SceneSemantics.PROPERTY_KEY_DATE_PICKER_MODE
+                    || key == SceneSemantics.PROPERTY_KEY_TIME_PICKER_MODE
+                    || key == SceneSemantics.PROPERTY_KEY_THUMB_DRAWABLE_RESOURCE
+                    || key == SceneSemantics.PROPERTY_KEY_TRACK_DRAWABLE_RESOURCE
+                    || key == SceneSemantics.PROPERTY_KEY_SEARCH_ICONIFIED_BY_DEFAULT
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_FIRST_DAY_OF_WEEK
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_SHOW_WEEK_NUMBER
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_SHOWN_WEEK_COUNT
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_SELECTED_WEEK_BG
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_FOCUSED_MONTH_COLOR
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_UNFOCUSED_MONTH_COLOR
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_SELECTED_DATE_BAR
+                    || key == SceneSemantics.PROPERTY_KEY_CALENDAR_WEEK_DAY_COLOR) {
                 if (type != SceneSemantics.PROPERTY_TYPE_U32) {
                     throw new IllegalArgumentException("scene property type mismatch");
                 }

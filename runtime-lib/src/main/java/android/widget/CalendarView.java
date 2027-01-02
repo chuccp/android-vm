@@ -31,12 +31,46 @@ public class CalendarView extends FrameLayout {
 
     private OnDateChangeListener mOnDateChangeListener;
     private long mDate;
+    private int mFirstDayOfWeek;
+    private int mShowWeekNumber;
+    private int mShownWeekCount;
+    private int mSelectedWeekBackgroundColor;
+    private int mFocusedMonthDateColor;
+    private int mUnfocusedMonthDateColor;
+    private int mSelectedDateVerticalBarColor;
+    private int mWeekDayTextColor;
+    private int mDateTextColor;
     /**
      * 日期的"天"表示（mDate / 86400000）。场景协议里的控件状态只有 int32 槽
      * （kPropProgress），毫秒量级的时间戳塞不进去；按天折算后宿主乘回即可还原
      * 到当天零点，足够对齐日历控件的高亮日期与月份。
      */
     private int mDateDays;
+
+    /**
+     * AOSP CalendarView 固定外观高度为 320dp（受 EXACTLY/AT_MOST 约束收敛）；
+     * 运行时没有内层 SimpleMonthView 子节点，不能落到 FrameLayout 的空 0 高。
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final float density = getResources() == null ? 1f
+                : getResources().getDisplayMetrics().density;
+        final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        final int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+        final int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        final int heightSize = MeasureSpec.getSize(heightMeasureSpec);
+        final int desiredWidth = (int) (350f * density);
+        final int desiredHeight = (int) (320f * density + 0.5f);
+        int width = widthMode == MeasureSpec.EXACTLY ? widthSize
+                : (widthMode == MeasureSpec.AT_MOST
+                        ? Math.min(desiredWidth, widthSize) : desiredWidth);
+        int height = heightMode == MeasureSpec.EXACTLY ? heightSize
+                : (heightMode == MeasureSpec.AT_MOST
+                        ? Math.min(desiredHeight, heightSize) : desiredHeight);
+        width = Math.max(width, getSuggestedMinimumWidth());
+        height = Math.max(height, getSuggestedMinimumHeight());
+        setMeasuredDimension(width, height);
+    }
 
     public void setOnDateChangeListener(OnDateChangeListener listener) {
         mOnDateChangeListener = listener;

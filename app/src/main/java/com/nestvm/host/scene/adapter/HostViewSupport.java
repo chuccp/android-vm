@@ -266,11 +266,9 @@ final class HostViewSupport {
     static void applyAccentColor(View view, int accent) {
         int track = blendOnWhite(accent, 0.45f);
         if (view instanceof Switch) {
-            Switch toggle = (Switch) view;
-            toggle.setThumbTintList(
-                    android.content.res.ColorStateList.valueOf(accent));
-            toggle.setTrackTintList(
-                    android.content.res.ColorStateList.valueOf(track));
+            // AOSP Switch 自带 stateful thumb/track tint：仅 checked 使用
+            // colorControlActivated，未选中保持 colorControlNormal；不能用
+            // 扁平 accent 覆盖整条状态，否则未选中态也被染成强调色。
             return;
         }
         if (view instanceof RatingBar) {

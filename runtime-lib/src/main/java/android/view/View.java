@@ -2092,7 +2092,6 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     }
 
     private void applyBackgroundPadding(Drawable background) {
-        if (mPaddingExplicit) return;
         int l = 0, t = 0, r = 0, b = 0;
         if (background != null) {
             android.graphics.Rect padding = new android.graphics.Rect();
@@ -2103,6 +2102,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
                 b = Math.max(0, padding.bottom);
             }
         }
+        applyBackgroundPaddingInts(l, t, r, b);
+    }
+
+    private void applyBackgroundPaddingInts(int l, int t, int r, int b) {
+        if (mPaddingExplicit) return;
+        l = Math.max(0, l);
+        t = Math.max(0, t);
+        r = Math.max(0, r);
+        b = Math.max(0, b);
         if (l == mBackgroundPaddingLeft && t == mBackgroundPaddingTop
                 && r == mBackgroundPaddingRight && b == mBackgroundPaddingBottom) {
             return;
@@ -2148,6 +2156,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
         Drawable drawable = resid == 0 || mContext == null ? null : mContext.getDrawable(resid);
         setBackground(drawable);
         nativeSetBackgroundResource(resid);
+        if (resid != 0 && mContext != null && !mPaddingExplicit
+                && mPaddingTop == 0 && mPaddingBottom == 0) {
+            int[] pad = android.content.VmContext.drawablePadding(mContext, resid);
+            if (pad != null && pad.length == 4) {
+                applyBackgroundPaddingInts(pad[0], pad[1], pad[2], pad[3]);
+            }
+        }
     }
 
     public void setBackgroundTintList(ColorStateList tint) {
@@ -2815,7 +2830,25 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void requestFitSystemWindows() {
         if (mParent != null) mParent.requestFitSystemWindows();
     }
-    public WindowInsets onApplyWindowInsets(WindowInsets insets) { return insets; }
+    private int mLastFitsInsetLeft;
+    private int mLastFitsInsetTop;
+    private int mLastFitsInsetRight;
+    private int mLastFitsInsetBottom;
+
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        if (!mFitsSystemWindows || insets == null) return insets;
+        int l = insets.getSystemWindowInsetLeft();
+        int t = insets.getSystemWindowInsetTop();
+        int r = insets.getSystemWindowInsetRight();
+        int b = insets.getSystemWindowInsetBottom();
+        // AOSP View.applyInsets：fitsSystemWindows 用系统窗口 inset 替换
+        // View 自身的 padding（不是叠加 XML padding）。
+        if (l != mPaddingLeft || t != mPaddingTop
+                || r != mPaddingRight || b != mPaddingBottom) {
+            setPadding(l, t, r, b);
+        }
+        return insets.consumeSystemWindowInsets();
+    }
     private OnApplyWindowInsetsListener mApplyWindowInsetsListener;
 
     public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {

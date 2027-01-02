@@ -50,7 +50,7 @@ public class EditText extends TextView {
             android.util.AttributeSet set = attrs;
             int count = set.getAttributeCount();
             for (int i = 0; i < count; i++) {
-                if (set.getAttributeNameResource(i) == android.R.attr.background) {
+                if (set.getAttributeNameResource(i) == 0x010100d4) {
                     return true;
                 }
             }
@@ -60,6 +60,18 @@ public class EditText extends TextView {
     }
 
     private void applyDefaultTextColor(AttributeSet attrs) {
+        // AOSP Widget.EditText 默认 textAppearance 走 textAppearanceMedium(Inverse)，
+        // DeviceDefault/Material 的 medium 为 18sp；普通 TextView 缺省是 14sp。
+        // XML 显式 android:textSize 会在 inflate 阶段随后覆盖此默认值。
+        android.util.DisplayMetrics metrics = getResources() == null
+                ? null : getResources().getDisplayMetrics();
+        if (metrics != null) {
+            float scaledDensity = metrics.scaledDensity > 0f
+                    ? metrics.scaledDensity : metrics.density;
+            if (scaledDensity > 0f) {
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 18f * scaledDensity);
+            }
+        }
         int textColor = 0;
         int controlColor = 0;
         android.content.Context context = getContext();

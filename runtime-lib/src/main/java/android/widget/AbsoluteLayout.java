@@ -27,6 +27,12 @@ public class AbsoluteLayout extends ViewGroup {
 
         public LayoutParams(Context context, AttributeSet attrs) {
             super(context, attrs);
+            if (context == null || attrs == null) return;
+            android.content.res.TypedArray a = context.obtainStyledAttributes(
+                    attrs, new int[]{0x0101017f, 0x01010180});
+            this.x = a.getDimensionPixelOffset(0, 0);
+            this.y = a.getDimensionPixelOffset(1, 0);
+            a.recycle();
         }
 
         public LayoutParams(ViewGroup.LayoutParams source) {

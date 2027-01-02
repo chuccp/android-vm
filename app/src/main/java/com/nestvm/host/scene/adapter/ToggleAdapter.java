@@ -64,9 +64,50 @@ public final class ToggleAdapter implements HostWidgetAdapter {
             HostViewSupport.syncText((TextView) binding.view, node);
         }
         HostViewSupport.applyBackground(binding.view, node, environment);
-        applyButtonDrawable(binding, node);
+        if (binding.view instanceof Switch) {
+            applySwitchDrawables(binding, node);
+        } else {
+            applyButtonDrawable(binding, node);
+        }
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;
+    }
+
+    private static final class SwitchDrawableState {
+        int thumbResource;
+        int trackResource;
+    }
+
+    /** Switch 自定义 thumb/track drawable（AOSP switchStyle 属性）。 */
+    private void applySwitchDrawables(ViewBinding binding, SceneNode node) {
+        Switch sw = (Switch) binding.view;
+        SwitchDrawableState state = binding.adapterState instanceof SwitchDrawableState
+                ? (SwitchDrawableState) binding.adapterState : new SwitchDrawableState();
+        int thumbRid = node.guestThumbResource();
+        int trackRid = node.guestTrackResource();
+        if (state.thumbResource != thumbRid) {
+            state.thumbResource = thumbRid;
+            sw.setThumbDrawable(thumbRid == 0 ? null
+                    : loadGuestDrawable(sw.getContext(), thumbRid));
+        }
+        if (state.trackResource != trackRid) {
+            state.trackResource = trackRid;
+            sw.setTrackDrawable(trackRid == 0 ? null
+                    : loadGuestDrawable(sw.getContext(), trackRid));
+        }
+        binding.adapterState = state;
+    }
+
+    private Drawable loadGuestDrawable(Context context, int rid) {
+        if (rid == 0 || environment == null) return null;
+        Drawable cached = environment.guestDrawable(context, rid);
+        if (cached == null) return null;
+        Drawable.ConstantState state = cached.getConstantState();
+        if (state != null) {
+            Drawable d = state.newDrawable(context.getResources());
+            if (d != null) return d.mutate();
+        }
+        return cached;
     }
 
     /** CompoundButton android:button 自定义 drawable（selector/webp 等）。 */

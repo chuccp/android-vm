@@ -110,4 +110,44 @@ public abstract class CompoundButton extends Button {
     public Drawable getButtonDrawable() {
         return mButtonDrawable;
     }
+
+    /** 主题默认 button drawable 的边长（CheckBox/RadioButton 为 32dp）。 */
+    protected int getDefaultButtonDrawableSize() {
+        return 0;
+    }
+
+    private int buttonDrawableWidth() {
+        if (mButtonDrawable != null) {
+            int intrinsic = mButtonDrawable.getIntrinsicWidth();
+            if (intrinsic > 0) return intrinsic;
+        }
+        return getDefaultButtonDrawableSize();
+    }
+
+    /** AOSP CompoundButton.onMeasure：button drawable 与文字内容横向并列。 */
+    @Override
+    protected int getExtraContentWidth() {
+        int width = buttonDrawableWidth();
+        if (width > 0) width += Math.max(0, getCompoundDrawablePadding());
+        return width;
+    }
+
+    /** AOSP CompoundButton.onMeasure：行高取文字与 button drawable 的较大值。 */
+    @Override
+    protected int getExtraContentHeight() {
+        if (mButtonDrawable != null) {
+            int intrinsic = mButtonDrawable.getIntrinsicHeight();
+            if (intrinsic > 0) return intrinsic;
+        }
+        return getDefaultButtonDrawableSize();
+    }
+
+    /** CompoundButton 体系不继承 Button 的 88/48dp 下限与 13dp 填充。 */
+    protected void resetCompoundButtonMetrics() {
+        setMinimumWidth(0);
+        setMinimumHeight(0);
+        setPadding(0, 0, 0, 0);
+        setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+        setTypeface(android.graphics.Typeface.DEFAULT);
+    }
 }

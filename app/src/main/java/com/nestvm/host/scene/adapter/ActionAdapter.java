@@ -15,6 +15,8 @@ public final class ActionAdapter implements HostWidgetAdapter {
     private static final class State {
         String imageKey;
         Bitmap bitmap;
+        android.graphics.drawable.GradientDrawable buttonFill;
+        int buttonFillColor;
     }
 
     private final SceneAdapterEnvironment environment;
@@ -63,7 +65,16 @@ public final class ActionAdapter implements HostWidgetAdapter {
             }
         }
         ViewBinding binding = new ViewBinding(view, node);
-        binding.adapterState = new State();
+        State created = new State();
+        if (view.getBackground() instanceof android.graphics.drawable.InsetDrawable) {
+            android.graphics.drawable.Drawable inner =
+                    ((android.graphics.drawable.InsetDrawable) view.getBackground()).getDrawable();
+            if (inner instanceof android.graphics.drawable.GradientDrawable) {
+                created.buttonFill = (android.graphics.drawable.GradientDrawable) inner;
+                created.buttonFillColor = 0xFFD6D7D7;
+            }
+        }
+        binding.adapterState = created;
         update(binding, node);
         return binding;
     }
@@ -103,6 +114,17 @@ public final class ActionAdapter implements HostWidgetAdapter {
                 && !hasGuestBackground;
         if (!preservePlatformButtonBackground) {
             HostViewSupport.applyBackground(binding.view, node, environment);
+        } else if (binding.adapterState instanceof State) {
+            State state = (State) binding.adapterState;
+            if (state.buttonFill != null) {
+                boolean focused = (node.flags & SceneSemantics.FLAG_FOCUSED) != 0;
+                int color = focused ? 0xFFBCBDBD : 0xFFD6D7D7;
+                if (state.buttonFillColor != color) {
+                    state.buttonFillColor = color;
+                    state.buttonFill.setColor(color);
+                    binding.view.invalidate();
+                }
+            }
         }
         HostViewSupport.describeAccessibility(binding.view, node);
         binding.node = node;

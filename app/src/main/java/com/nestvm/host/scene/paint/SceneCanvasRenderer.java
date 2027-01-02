@@ -8,6 +8,7 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.Layout;
@@ -647,7 +648,21 @@ public final class SceneCanvasRenderer {
         }
         // 背景色与 Drawable 可以同时存在：DecorView 主题窗口底色位于
         // content 自定义/透明 Drawable 之下时，先铺底色再画 Drawable。
-        if (Color.alpha(node.backgroundColor) != 0) {
+        boolean drawFlatColor = Color.alpha(node.backgroundColor) != 0;
+        if (drawFlatColor && background != null) {
+            // guest 的 mBackgroundColor 是从 mBackground 同步出来的实心色：
+            // 同一背景既有纯色又有 Drawable 时只画一次，半透明色才不会叠两次。
+            int solid = 0;
+            if (background instanceof ColorDrawable) {
+                solid = ((ColorDrawable) background).getColor();
+            } else if (background instanceof GradientDrawable) {
+                android.content.res.ColorStateList csl =
+                        ((GradientDrawable) background).getColor();
+                if (csl != null) solid = csl.getDefaultColor();
+            }
+            if (solid == node.backgroundColor) drawFlatColor = false;
+        }
+        if (drawFlatColor) {
             paint.setColor(node.backgroundColor);
             paint.setStyle(Paint.Style.FILL);
             canvas.drawRect(0, 0, width, height, paint);
@@ -851,12 +866,17 @@ public final class SceneCanvasRenderer {
                     : Math.max(12f, Math.min(height * 0.33f, 64f)));
             textPaint.setColor(node.textColor != 0 ? node.textColor : 0xFF000000);
             textPaint.setLetterSpacing(node.letterSpacing);
-            if (node.textStyle != 0) {
-                final int faceStyle = node.textStyle & 3;
-                if ((node.textStyle & 4) != 0) {
+            int effectiveStyle = node.textStyle;
+            if (effectiveStyle == 0
+                    && node.semanticRole == SceneSemantics.SCENE_ROLE_TOOLBAR) {
+                effectiveStyle = 4;
+            }
+            if (effectiveStyle != 0) {
+                final int faceStyle = effectiveStyle & 3;
+                if ((effectiveStyle & 4) != 0) {
                     textPaint.setTypeface(android.graphics.Typeface.create(
                             "sans-serif-medium", faceStyle));
-                } else if ((node.textStyle & 8) != 0) {
+                } else if ((effectiveStyle & 8) != 0) {
                     textPaint.setTypeface(android.graphics.Typeface.create(
                             "sans-serif-light", faceStyle));
                 } else {
@@ -952,9 +972,6 @@ public final class SceneCanvasRenderer {
     }
 
     private static Layout.Alignment textAlignment(SceneNode node) {
-        if (node.semanticRole == SceneSemantics.SCENE_ROLE_TOOLBAR) {
-            return Layout.Alignment.ALIGN_CENTER;
-        }
         int horizontal = node.textGravity & 0x7;
         return horizontal == 1
                 ? Layout.Alignment.ALIGN_CENTER

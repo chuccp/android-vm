@@ -165,6 +165,19 @@ enum class ScenePropertyKey : uint16_t {
   kForegroundDrawResource = 12, // kResourceRef — View.onDrawForeground 绘制流
   kForegroundSpecResource = 13, // kResourceRef — View.mForeground Drawable 规格
   kPlatformDefaultBackground = 14, // kU32 — 平台控件补建的默认背景标记
+  kDatePickerMode = 15,      // kU32 — DatePicker 展示模式（1 spinner / 2 calendar）
+  kTimePickerMode = 16,      // kU32 — TimePicker 展示模式（1 spinner / 2 clock）
+  kThumbDrawableResource = 17,  // kU32 — Switch thumb drawable 资源 id
+  kTrackDrawableResource = 18,  // kU32 — Switch track drawable 资源 id
+  kSearchIconifiedByDefault = 19,  // kU32 — SearchView.iconifiedByDefault (0/1)
+  kCalendarFirstDayOfWeek = 20,   // kU32 — CalendarView firstDayOfWeek
+  kCalendarShowWeekNumber = 21,   // kU32 — CalendarView showWeekNumber
+  kCalendarShownWeekCount = 22,   // kU32 — CalendarView shownWeekCount
+  kCalendarSelectedWeekBg = 23,   // kU32 — CalendarView selectedWeekBackgroundColor
+  kCalendarFocusedMonthColor = 24, // kU32 — CalendarView focusedMonthDateColor
+  kCalendarUnfocusedMonthColor = 25, // kU32 — CalendarView unfocusedMonthDateColor
+  kCalendarSelectedDateBar = 26,  // kU32 — CalendarView selectedDateVerticalBar color
+  kCalendarWeekDayColor = 27,     // kU32 — CalendarView weekDayTextAppearance color
 };
 
 struct SceneProperty {

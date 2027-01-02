@@ -17,6 +17,10 @@ public class TableLayout extends LinearLayout {
 
     /** 位图形式保存 android:stretchColumns 指定的列（列号 0..30）。 */
     public int mStretchColumnMask = 0;
+    /** 位图形式保存 android:shrinkColumns 指定的列（列号 0..30）。 */
+    public int mShrinkColumnMask = 0;
+    /** 位图形式保存 android:collapseColumns 指定的列（列号 0..30）。 */
+    public int mCollapsedColumnMask = 0;
 
     public TableLayout(Context context) {
         super(context);
@@ -38,13 +42,85 @@ public class TableLayout extends LinearLayout {
         setOrientation(VERTICAL);
     }
 
+    public boolean isStretchAllColumns() {
+        return mStretchColumnMask == 0x7fffffff;
+    }
+
     public void setStretchAllColumns(boolean stretchAll) {
         if (stretchAll) mStretchColumnMask = 0x7fffffff;
         else mStretchColumnMask = 0;
+        requestLayout();
+    }
+
+    public boolean isShrinkAllColumns() {
+        return mShrinkColumnMask == 0x7fffffff;
+    }
+
+    public void setShrinkAllColumns(boolean shrinkAll) {
+        if (shrinkAll) mShrinkColumnMask = 0x7fffffff;
+        else mShrinkColumnMask = 0;
+        requestLayout();
+    }
+
+    public void setColumnStretchable(int columnIndex, boolean isStretchable) {
+        if (columnIndex < 0 || columnIndex >= 31) return;
+        if (isStretchable) mStretchColumnMask |= (1 << columnIndex);
+        else mStretchColumnMask &= ~(1 << columnIndex);
+        requestLayout();
+    }
+
+    public boolean isColumnStretchable(int columnIndex) {
+        return columnIndex >= 0 && columnIndex < 31
+                && (mStretchColumnMask & (1 << columnIndex)) != 0;
+    }
+
+    public void setColumnShrinkable(int columnIndex, boolean isShrinkable) {
+        if (columnIndex < 0 || columnIndex >= 31) return;
+        if (isShrinkable) mShrinkColumnMask |= (1 << columnIndex);
+        else mShrinkColumnMask &= ~(1 << columnIndex);
+        requestLayout();
+    }
+
+    public boolean isColumnShrinkable(int columnIndex) {
+        return columnIndex >= 0 && columnIndex < 31
+                && (mShrinkColumnMask & (1 << columnIndex)) != 0;
+    }
+
+    public void setColumnCollapsed(int columnIndex, boolean isCollapsed) {
+        if (columnIndex < 0 || columnIndex >= 31) return;
+        if (isCollapsed) mCollapsedColumnMask |= (1 << columnIndex);
+        else mCollapsedColumnMask &= ~(1 << columnIndex);
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (child instanceof TableRow) {
+                ((TableRow) child).setColumnCollapsed(columnIndex, isCollapsed);
+            }
+        }
+        requestLayout();
+    }
+
+    public boolean isColumnCollapsed(int columnIndex) {
+        return columnIndex >= 0 && columnIndex < 31
+                && (mCollapsedColumnMask & (1 << columnIndex)) != 0;
+    }
+
+    private void applyCollapsedColumns() {
+        if (mCollapsedColumnMask == 0) return;
+        for (int i = 0; i < getChildCount(); i++) {
+            View child = getChildAt(i);
+            if (!(child instanceof TableRow)) continue;
+            TableRow row = (TableRow) child;
+            for (int col = 0; col < 31; col++) {
+                if ((mCollapsedColumnMask & (1 << col)) != 0) {
+                    row.setColumnCollapsed(col, true);
+                }
+            }
+        }
     }
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        applyCollapsedColumns();
         final int widthMode = MeasureSpec.getMode(widthMeasureSpec);
         final int widthSize = MeasureSpec.getSize(widthMeasureSpec);
         final int padH = getPaddingLeft() + getPaddingRight();

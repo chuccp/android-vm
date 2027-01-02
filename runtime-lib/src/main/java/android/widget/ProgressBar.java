@@ -27,15 +27,48 @@ public class ProgressBar extends View {
     }
 
     public ProgressBar(Context context, AttributeSet attrs) {
-        super(context, attrs);
+        this(context, attrs, 0x01010345);
     }
 
     public ProgressBar(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
+        this(context, attrs, defStyleAttr, 0);
     }
 
     public ProgressBar(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        if (attrs != null) {
+            android.content.res.TypedArray a = context.obtainStyledAttributes(attrs,
+                    new int[]{0x0101013f, 0x01010140, 0x0101011f, 0x01010120});
+            if (a != null) {
+                mMinimumWidth = a.getDimensionPixelSize(0, mMinimumWidth);
+                mMinimumHeight = a.getDimensionPixelSize(1, mMinimumHeight);
+                mMaximumWidth = a.getDimensionPixelSize(2, mMaximumWidth);
+                mMaximumHeight = a.getDimensionPixelSize(3, mMaximumHeight);
+                a.recycle();
+            }
+        }
+    }
+
+    private int mMaximumWidth = Integer.MAX_VALUE;
+    private int mMaximumHeight = Integer.MAX_VALUE;
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int dw = mMinimumWidth;
+        int dh = mMinimumHeight;
+        if (mMaximumWidth > 0) dw = Math.min(dw, mMaximumWidth);
+        if (mMaximumHeight > 0) dh = Math.min(dh, mMaximumHeight);
+        dw += getPaddingLeft() + getPaddingRight();
+        dh += getPaddingTop() + getPaddingBottom();
+        int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+        int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        int heightSize = MeasureSpec.getSize(heightMeasureSpec);
+        int width = widthMode == MeasureSpec.EXACTLY ? widthSize
+                : (widthMode == MeasureSpec.AT_MOST ? Math.min(dw, widthSize) : dw);
+        int height = heightMode == MeasureSpec.EXACTLY ? heightSize
+                : (heightMode == MeasureSpec.AT_MOST ? Math.min(dh, heightSize) : dh);
+        setMeasuredDimension(width, height);
     }
 
     public void setProgress(int progress) {

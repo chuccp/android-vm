@@ -97,6 +97,9 @@ public final class VmContext {
     /** 主题属性解析成 ARGB；失败返回 0。 */
     public static native int themeColorAttribute(Context context, int attr);
 
+    /** 主题布尔属性解析（如 windowLightStatusBar）；未解析时返回 fallback。 */
+    public static native boolean themeBoolAttribute(Context context, int attr, boolean fallback);
+
     /** 主题 defStyleAttr 样式链中 textAppearance 的 bool 属性（如 textAllCaps）。 */
     public static native boolean themeStyleBoolAttribute(
             Context context, int defStyleAttr, int textAppearanceAttr,
@@ -107,8 +110,15 @@ public final class VmContext {
             Context context, int defStyleAttr, int textAppearanceAttr,
             int colorAttr, int fallback);
 
+    /** 主题 defStyleAttr 样式链中的资源引用属性（如默认 background）。 */
+    public static native int themeStyleResourceAttribute(
+            Context context, int defStyleAttr, int attr, int fallback);
+
     /** Opens a compiled resource XML file for guest framework loaders. */
     public static native XmlResourceParser openXml(Resources resources, int resId);
+
+    /** Drawable 资源当前状态的内容内距 [left, top, right, bottom]；无内距返回 null。 */
+    public static native int[] drawablePadding(Context context, int resId);
 
     // ============ ② 宿主提供：native 绑定（宿主 display 密度） ============
 

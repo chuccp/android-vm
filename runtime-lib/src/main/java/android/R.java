@@ -40,6 +40,8 @@ public final class R {
         public static final int state_checked = 16842912;
         public static final int state_window_focused = 16842909;
         public static final int buttonStyle = 16842824;
+        public static final int buttonStyleToggle = 16842827;
+        public static final int background = 16842964;
         public static final int textAppearance = 16842804;
         public static final int textAppearanceButton = 16843271;
         public static final int textAllCaps = 16843660;

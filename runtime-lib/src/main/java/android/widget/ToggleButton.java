@@ -31,8 +31,23 @@ public class ToggleButton extends CompoundButton {
     }
 
     private void applyDefaultStateText() {
+        applyDefaultToggleBackground();
         setTextOn("ON");
         setTextOff("OFF");
+    }
+
+    /**
+     * AOSP ToggleButton 使用 defStyleAttr=buttonStyleToggle；其默认样式链的
+     * background 是 toggle 按钮底板，绘制由宿主按该背景资源完成。
+     */
+    private void applyDefaultToggleBackground() {
+        if (getBackground() != null) return;
+        int resId = android.content.VmContext.themeStyleResourceAttribute(
+                getContext(), android.R.attr.buttonStyleToggle,
+                android.R.attr.background, 0);
+        if (resId != 0) {
+            setBackgroundResource(resId);
+        }
     }
 
     /**

@@ -36,8 +36,19 @@ public class RadioButton extends CompoundButton {
     }
 
     private void clearButtonMetrics() {
-        setMinimumWidth(0);
-        setMinimumHeight(0);
+        resetCompoundButtonMetrics();
+    }
+
+    @Override
+    protected int getDefaultButtonDrawableSize() {
+        android.content.Context context = getContext();
+        float density = 1f;
+        if (context != null && context.getResources() != null) {
+            density = context.getResources().getDisplayMetrics().density;
+        }
+        if (density <= 0f) density = 1f;
+        // Widget.Material.CompoundButton 的 listChoiceIndicator 默认 32dp。
+        return Math.round(32f * density);
     }
 
     /** AOSP 语义：已选中的 RadioButton 再次点击不会取消选中。 */

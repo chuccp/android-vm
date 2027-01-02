@@ -179,9 +179,43 @@ public class Window {
         return themeActionBar || mRequestedActionBar;
     }
 
+    private boolean mThemeSystemBarsApplied;
+
+    /** 按当前 Activity 主题同步状态栏图标明暗（AOSP DecorView 初态）。 */
+    public void applyThemeSystemBars() {
+        if (mThemeSystemBarsApplied || mContext == null) return;
+        mThemeSystemBarsApplied = true;
+        boolean light = android.content.VmContext.themeBoolAttribute(
+                mContext, 0x010104e0, false);
+        VmHostWindowInsets.appearance(
+                light ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS : 0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+    }
+
+    /** 向内容根分发系统栏 insets，由 fitsSystemWindows 视图消费为内边距。 */
+    private void dispatchContentInsets(View content, int left, int top, int right, int bottom) {
+        if (content == null) return;
+        WindowInsets insets = new WindowInsets.Builder()
+                .setSystemWindowInsets(android.graphics.Insets.of(left, top, right, bottom))
+                .build();
+        content.dispatchApplyWindowInsets(insets);
+    }
+
     /** AOSP PhoneWindow.installDecor 默认按主题安装框架 ActionBar。 */
     public void ensureActionBarForContent() {
-        if (!shouldShowFrameworkActionBar()) return;
+        applyThemeSystemBars();
+        if (!shouldShowFrameworkActionBar()) {
+            if (mCallback instanceof android.app.Activity) {
+                android.app.Activity activity = (android.app.Activity) mCallback;
+                View content = activity.mContentView;
+                if (content != null) {
+                    int statusH = resolveStatusBarInsetPx();
+                    int navH = resolveNavigationBarInsetPx();
+                    dispatchContentInsets(content, 0, statusH, 0, navH);
+                }
+            }
+            return;
+        }
         if (mActionBar == null) {
             mActionBar = new android.app.ActionBar();
             mActionBar.attach(this);
@@ -371,15 +405,32 @@ public class Window {
         ViewGroup parent = content.getParent() instanceof ViewGroup
                 ? (ViewGroup) content.getParent() : null;
         if (parent != null) parent.removeView(content);
-        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        // AOSP：内容根以其 XML LayoutParams 挂到 decor 内容容器下；只有缺省时
+        // 才按 MATCH_PARENT 处理，不能把根视图的 wrap_content 改写成撑满。
+        ViewGroup.LayoutParams contentLp = content.getLayoutParams();
+        int contentW = contentLp != null ? contentLp.width : ViewGroup.LayoutParams.MATCH_PARENT;
+        int contentH = contentLp != null ? contentLp.height : ViewGroup.LayoutParams.MATCH_PARENT;
+        int contentMl = 0, contentMt = 0, contentMr = 0, contentMb = 0;
+        if (contentLp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) contentLp;
+            contentMl = mlp.leftMargin;
+            contentMt = mlp.topMargin;
+            contentMr = mlp.rightMargin;
+            contentMb = mlp.bottomMargin;
+        }
+        android.widget.FrameLayout.LayoutParams lp =
+                new android.widget.FrameLayout.LayoutParams(contentW, contentH);
+        lp.leftMargin = contentMl;
+        lp.topMargin = contentMt;
+        lp.rightMargin = contentMr;
+        lp.bottomMargin = contentMb;
         android.widget.FrameLayout.LayoutParams barLp;
         if (edgeToEdge) {
             // Android 15 起 targetSdk >= 35 默认强制 edge-to-edge：仅窗口装饰背景
             // 延伸到系统栏区域，框架 ActionBar 仍占据 content 上方空间（AOSP
             // screen_action_bar 纵向堆叠），内容根不能覆盖 ActionBar 区域。
             mActionBar.setStatusBarInset(statusH);
-            lp.topMargin = barH + statusH;
+            lp.topMargin = contentMt + barH + statusH;
             wrapper.addView(content, lp);
             barLp = new android.widget.FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, barH + statusH);
@@ -394,8 +445,8 @@ public class Window {
                     ViewGroup.LayoutParams.MATCH_PARENT, barH);
             barLp.topMargin = statusH;
             wrapper.addView(mActionBar.getBarView(), barLp);
-            lp.topMargin = statusH + barH;
-            lp.bottomMargin = navH;
+            lp.topMargin = contentMt + statusH + barH;
+            lp.bottomMargin = contentMb + navH;
             wrapper.addView(content, lp);
             if (statusH > 0) {
                 View statusBackdrop = new View(activity);
@@ -426,6 +477,20 @@ public class Window {
             parent.addView(wrapper, wlp);
         }
         activity.mContentView = wrapper;
+        final int decorConsumeTop = statusH;
+        final int decorConsumeBottom = edgeToEdge ? 0 : navH;
+        wrapper.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                if (insets == null) return null;
+                return insets.inset(0, decorConsumeTop, 0, decorConsumeBottom);
+            }
+        });
+        if (edgeToEdge) {
+            // AOSP edge-to-edge：ActionBar 占位已消费顶部 insets，内容根仍需
+            // 通过 fitsSystemWindows 消费底部/侧边系统栏 insets。
+            dispatchContentInsets(content, 0, 0, 0, navH);
+        }
     }
 
     /** ActionBar Home 点击：按 AOSP 走 onMenuItemSelected(OPTIONS_PANEL, home)。 */
@@ -637,6 +702,15 @@ public class Window {
     public View findViewById(int id) {
         View decor = peekDecorView();
         return decor != null ? decor.findViewById(id) : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public final <T extends View> T requireViewById(int id) {
+        T view = (T) findViewById(id);
+        if (view == null) {
+            throw new IllegalArgumentException("ID does not reference a View inside this Window");
+        }
+        return view;
     }
 
     private WindowManager.LayoutParams mAttributes;

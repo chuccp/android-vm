@@ -71,11 +71,15 @@ public final class RangeAdapter implements HostWidgetAdapter {
             ((DeferredPickerHost) binding.view).setObjectId(node.objectId);
         }
         if (binding.view instanceof DatePickerHost) {
+            ((DatePickerHost) binding.view).setDatePickerMode(node.datePickerMode());
             ((DatePickerHost) binding.view).setDateValue(node.progress);
         } else if (binding.view instanceof TimePickerHost) {
+            ((TimePickerHost) binding.view).setTimePickerMode(node.timePickerMode());
             ((TimePickerHost) binding.view).setTimeValue(node.progress);
         } else if (binding.view instanceof CalendarViewHost) {
-            ((CalendarViewHost) binding.view).setDateValue(node.progress);
+            CalendarViewHost host = (CalendarViewHost) binding.view;
+            host.setDateValue(node.progress);
+            host.setStyle(node);
         }
         HostViewSupport.applyWidgetState(binding.view, node);
         HostViewSupport.applyBackground(binding.view, node, environment);
@@ -138,6 +142,15 @@ public final class RangeAdapter implements HostWidgetAdapter {
                 removeAllViews();
                 return;
             }
+            schedulePicker();
+        }
+
+        protected final void rebuildPicker() {
+            removeAllViews();
+            schedulePicker();
+        }
+
+        private void schedulePicker() {
             if (pickerPending) return;
             pickerPending = true;
             post(new Runnable() {
@@ -159,9 +172,17 @@ public final class RangeAdapter implements HostWidgetAdapter {
         private int dateYear = -1;
         private int dateMonth;
         private int dateDay;
+        private int datePickerMode;
 
         DatePickerHost(Context context) {
             super(context);
+        }
+
+        void setDatePickerMode(int mode) {
+            if (mode != 1 && mode != 2) return;
+            if (datePickerMode == mode) return;
+            datePickerMode = mode;
+            if (getChildCount() > 0) rebuildPicker();
         }
 
         void setDateValue(int value) {
@@ -181,7 +202,11 @@ public final class RangeAdapter implements HostWidgetAdapter {
 
         @Override
         protected android.view.View createPicker() {
-            DatePicker picker = new DatePicker(getContext());
+            int layout = datePickerMode == 1
+                    ? com.nestvm.host.R.layout.host_date_picker_spinner
+                    : com.nestvm.host.R.layout.host_date_picker_calendar;
+            DatePicker picker = (DatePicker) android.view.LayoutInflater
+                    .from(getContext()).inflate(layout, this, false);
             picker.init(picker.getYear(), picker.getMonth(), picker.getDayOfMonth(),
                     new DatePicker.OnDateChangedListener() {
                         @Override
@@ -206,9 +231,17 @@ public final class RangeAdapter implements HostWidgetAdapter {
     private static final class TimePickerHost extends DeferredPickerHost {
         private int timeHour = -1;
         private int timeMinute;
+        private int timePickerMode;
 
         TimePickerHost(Context context) {
             super(context);
+        }
+
+        void setTimePickerMode(int mode) {
+            if (mode != 1 && mode != 2) return;
+            if (timePickerMode == mode) return;
+            timePickerMode = mode;
+            if (getChildCount() > 0) rebuildPicker();
         }
 
         void setTimeValue(int value) {
@@ -224,7 +257,11 @@ public final class RangeAdapter implements HostWidgetAdapter {
 
         @Override
         protected android.view.View createPicker() {
-            TimePicker picker = new TimePicker(getContext());
+            int layout = timePickerMode == 1
+                    ? com.nestvm.host.R.layout.host_time_picker_spinner
+                    : com.nestvm.host.R.layout.host_time_picker_clock;
+            TimePicker picker = (TimePicker) android.view.LayoutInflater
+                    .from(getContext()).inflate(layout, this, false);
             picker.setOnTimeChangedListener(new TimePicker.OnTimeChangedListener() {
                 @Override
                 public void onTimeChanged(TimePicker view, int hourOfDay, int minute) {
@@ -246,6 +283,15 @@ public final class RangeAdapter implements HostWidgetAdapter {
 
     private static final class CalendarViewHost extends DeferredPickerHost {
         private int dateDays;
+        private int firstDayOfWeek;
+        private int showWeekNumber;
+        private int shownWeekCount;
+        private int selectedWeekBg;
+        private int focusedMonthColor;
+        private int unfocusedMonthColor;
+        private int selectedDateBarColor;
+        private int weekDayColor;
+        private boolean stylePending;
 
         CalendarViewHost(Context context) {
             super(context);
@@ -254,6 +300,46 @@ public final class RangeAdapter implements HostWidgetAdapter {
         void setDateValue(int value) {
             if (value <= 0) return;
             dateDays = value;
+            applyStateToPicker();
+        }
+
+        void setStyle(SceneNode node) {
+            int first = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_FIRST_DAY_OF_WEEK);
+            int showWeeks = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_SHOW_WEEK_NUMBER);
+            int shown = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_SHOWN_WEEK_COUNT);
+            int weekBg = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_SELECTED_WEEK_BG);
+            int focused = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_FOCUSED_MONTH_COLOR);
+            int unfocused = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_UNFOCUSED_MONTH_COLOR);
+            int bar = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_SELECTED_DATE_BAR);
+            int weekday = node.calendarStyleInt(
+                    SceneSemantics.PROPERTY_KEY_CALENDAR_WEEK_DAY_COLOR);
+            android.util.Log.d("NestCal", "style first=" + first + " show=" + showWeeks
+                    + " shown=" + shown + " bg=" + Integer.toHexString(weekBg)
+                    + " focus=" + Integer.toHexString(focused)
+                    + " unf=" + Integer.toHexString(unfocused)
+                    + " bar=" + Integer.toHexString(bar)
+                    + " wd=" + Integer.toHexString(weekday));
+            boolean changed = first != firstDayOfWeek || showWeeks != showWeekNumber
+                    || shown != shownWeekCount || weekBg != selectedWeekBg
+                    || focused != focusedMonthColor
+                    || unfocused != unfocusedMonthColor
+                    || bar != selectedDateBarColor || weekday != weekDayColor;
+            if (!changed) return;
+            firstDayOfWeek = first;
+            showWeekNumber = showWeeks;
+            shownWeekCount = shown;
+            selectedWeekBg = weekBg;
+            focusedMonthColor = focused;
+            unfocusedMonthColor = unfocused;
+            selectedDateBarColor = bar;
+            weekDayColor = weekday;
             applyStateToPicker();
         }
 
@@ -274,9 +360,89 @@ public final class RangeAdapter implements HostWidgetAdapter {
 
         @Override
         protected void applyPickerState(android.view.View picker) {
+            if (!(picker instanceof CalendarView)) return;
+            CalendarView calendar = (CalendarView) picker;
             if (dateDays > 0) {
-                ((CalendarView) picker).setDate((long) dateDays * 86400000L);
+                calendar.setDate((long) dateDays * 86400000L);
             }
+            if (firstDayOfWeek >= 1 && firstDayOfWeek <= 7) {
+                calendar.setFirstDayOfWeek(firstDayOfWeek);
+            }
+            if (showWeekNumber != 0) {
+                calendar.setShowWeekNumber(true);
+            }
+            if (shownWeekCount > 0) {
+                calendar.setShownWeekCount(shownWeekCount);
+            }
+            if (selectedWeekBg != 0) {
+                calendar.setSelectedWeekBackgroundColor(selectedWeekBg);
+            }
+            if (focusedMonthColor != 0) {
+                calendar.setFocusedMonthDateColor(focusedMonthColor);
+            }
+            if (unfocusedMonthColor != 0) {
+                calendar.setUnfocusedMonthDateColor(unfocusedMonthColor);
+            }
+            if (selectedDateBarColor != 0) {
+                calendar.setSelectedDateVerticalBar(
+                        new android.graphics.drawable.ColorDrawable(selectedDateBarColor));
+            }
+            scheduleMonthColorApply(calendar);
+        }
+
+        private void scheduleMonthColorApply(final CalendarView calendar) {
+            if (stylePending) return;
+            stylePending = true;
+            calendar.post(new Runnable() {
+                @Override
+                public void run() {
+                    stylePending = false;
+                    applyMonthColors(calendar);
+                }
+            });
+        }
+
+        private void applyMonthColors(android.view.View view) {
+            if (view == null) return;
+            if (view.getClass().getName().contains("MonthView")) {
+                android.util.Log.d("NestCal", "monthview " + view.getClass().getName());
+            }
+            if (view.getClass().getName().endsWith("SimpleMonthView")) {
+                setIntField(view, "mWeekDayTextColor", weekDayColor);
+                setIntField(view, "mFocusedMonthDateColor", focusedMonthColor);
+                setIntField(view, "mUnfocusedMonthDateColor", unfocusedMonthColor);
+                setIntField(view, "mSelectedWeekBackgroundColor", selectedWeekBg);
+                view.invalidate();
+            }
+            if (view instanceof android.view.ViewGroup) {
+                android.view.ViewGroup group = (android.view.ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    applyMonthColors(group.getChildAt(i));
+                }
+            }
+        }
+
+        private static void setIntField(Object target, String name, int value) {
+            if (value == 0) return;
+            try {
+                java.lang.reflect.Field field = findField(target.getClass(), name);
+                if (field != null) {
+                    field.setAccessible(true);
+                    field.setInt(target, value);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private static java.lang.reflect.Field findField(Class<?> cls, String name) {
+            while (cls != null) {
+                try {
+                    return cls.getDeclaredField(name);
+                } catch (NoSuchFieldException e) {
+                    cls = cls.getSuperclass();
+                }
+            }
+            return null;
         }
     }
 }

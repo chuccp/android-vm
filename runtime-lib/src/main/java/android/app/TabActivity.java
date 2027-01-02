@@ -11,6 +11,13 @@ public class TabActivity extends ActivityGroup {
     }
 
     public TabHost getTabHost() {
+        if (mTabHost == null) {
+            android.view.View host = findViewById(0x01020012);
+            if (host instanceof TabHost) {
+                mTabHost = (TabHost) host;
+                mTabHost.setup();
+            }
+        }
         return mTabHost;
     }
 

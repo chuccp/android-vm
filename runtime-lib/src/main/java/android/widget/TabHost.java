@@ -72,6 +72,14 @@ public class TabHost extends android.widget.FrameLayout
                 TextView text = new TextView(getContext());
                 if (spec.mLabel != null) text.setText(spec.mLabel);
                 if (spec.mIcon != null) text.setBackgroundDrawable(spec.mIcon);
+                // AOSP Widget.Material.Tab / TextAppearance.Material.Widget.TabWidget：
+                // 文本全大写、居中对齐、使用 textColorPrimary。
+                text.setAllCaps(true);
+                text.setGravity(0x11);
+                int textColor = android.content.VmContext.themeColorAttribute(
+                        getContext(), 0x01010036);
+                text.setTextColor(textColor != 0 ? textColor : 0xDE000000);
+                text.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
                 indicator = text;
             }
             tabWidget.addView(indicator,
@@ -94,6 +102,7 @@ public class TabHost extends android.widget.FrameLayout
     private void updateIndicatorVisibility() {
         TabWidget tabWidget = getTabWidget();
         if (tabWidget == null) return;
+        if (mCurrentTab >= 0) tabWidget.setCurrentTab(mCurrentTab);
         for (int i = 0; i < mTabSpecs.size(); i++) {
             TabSpec spec = mTabSpecs.get(i);
             android.view.View indicator = tabWidget.getChildTabViewAt(i);

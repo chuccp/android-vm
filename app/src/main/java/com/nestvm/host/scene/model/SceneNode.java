@@ -163,6 +163,46 @@ public final class SceneNode {
     public boolean drawerOpen() { return drawerOpen; }
     public float drawerProgress() { return drawerProgress; }
 
+    /** DatePicker 展示模式（1 spinner / 2 calendar）；缺省 0。 */
+    public int datePickerMode() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_DATE_PICKER_MODE);
+        return property == null ? 0 : property.uint32Value();
+    }
+
+    /** TimePicker 展示模式（1 spinner / 2 clock）；缺省 0。 */
+    public int timePickerMode() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_TIME_PICKER_MODE);
+        return property == null ? 0 : property.uint32Value();
+    }
+
+    public int calendarStyleInt(int key) {
+        SceneTypedProperty property = typedProperties.get(key);
+        return property == null ? 0 : (int) property.uint32Value();
+    }
+
+    /** Switch 自定义 thumb drawable 资源 id。 */
+    public int guestThumbResource() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_THUMB_DRAWABLE_RESOURCE);
+        return property == null ? 0 : property.uint32Value();
+    }
+
+    /** Switch 自定义 track drawable 资源 id。 */
+    public int guestTrackResource() {
+        SceneTypedProperty property =
+                typedProperties.get(SceneSemantics.PROPERTY_KEY_TRACK_DRAWABLE_RESOURCE);
+        return property == null ? 0 : property.uint32Value();
+    }
+
+    /** SearchView 默认图标态（iconifiedByDefault）；缺省 true。 */
+    public boolean searchIconifiedByDefault() {
+        SceneTypedProperty property = typedProperties.get(
+                SceneSemantics.PROPERTY_KEY_SEARCH_ICONIFIED_BY_DEFAULT);
+        return property == null || property.uint32Value() != 0;
+    }
+
     public int platformWidget() {
         SceneTypedProperty property =
                 typedProperties.get(SceneSemantics.PROPERTY_KEY_PLATFORM_WIDGET);

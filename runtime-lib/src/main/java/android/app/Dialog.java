@@ -132,6 +132,15 @@ public class Dialog implements DialogInterface, Window.Callback {
         return mWindow.findViewById(id);
     }
 
+    @SuppressWarnings("unchecked")
+    public final <T extends View> T requireViewById(int id) {
+        T view = (T) findViewById(id);
+        if (view == null) {
+            throw new IllegalArgumentException("ID does not reference a View inside this Dialog");
+        }
+        return view;
+    }
+
     public boolean isShowing() {
         return mShowing;
     }

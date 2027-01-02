@@ -2525,6 +2525,62 @@ bool ResolveThemeStyleBoolAttr(const std::string& apk, int32_t theme_res_id,
   return false;
 }
 
+// 解析“主题 defStyleAttr 样式链 -> 资源属性”（如 Button/ToggleButton 的
+// background=@drawable/...）。style item 直接给出资源引用，或经 ?attr 间接引用。
+bool ResolveThemeStyleResourceAttr(const std::string& apk, int32_t theme_res_id,
+                                   uint32_t def_style_attr, uint32_t attr_id,
+                                   uint32_t* out_res_id) {
+  if (out_res_id == nullptr || def_style_attr == 0 || attr_id == 0) return false;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->lookup_style_cached == nullptr) return false;
+  std::vector<uint32_t> chain = ThemeChain(theme_res_id);
+  auto find_style_item = [&](uint32_t style_id, uint32_t attr, uint8_t* t, uint32_t* d) {
+    uint32_t cur = style_id;
+    for (int depth = 0; depth < 32 && cur != 0; ++depth) {
+      std::string err;
+      const apk::StyleLookup* style = seam->lookup_style_cached(apk, cur, &err);
+      if (style == nullptr) break;
+      for (const auto& it : style->items) {
+        if (it.name != attr) continue;
+        *t = it.type;
+        *d = it.data;
+        return true;
+      }
+      cur = style->parent;
+    }
+    return false;
+  };
+  auto resolve_theme_ref = [&](uint32_t attr, uint32_t* out_ref) {
+    uint8_t t = 0;
+    uint32_t d = 0;
+    uint32_t r = 0;
+    std::string s;
+    if (!ResolveThemeItem(apk, &chain, attr, &t, &d, &r, &s)) return false;
+    if ((t == 0x01 || t == 0x07) && d != 0) {
+      *out_ref = d;
+      return true;
+    }
+    if (r != 0) {
+      *out_ref = r;
+      return true;
+    }
+    return false;
+  };
+  uint32_t base_style = 0;
+  if (!resolve_theme_ref(def_style_attr, &base_style) || base_style == 0) return false;
+  uint8_t t = 0;
+  uint32_t d = 0;
+  if (!find_style_item(base_style, attr_id, &t, &d) || d == 0) return false;
+  if (t == 0x01 || t == 0x07) {
+    *out_res_id = d;
+    return true;
+  }
+  if (t == 0x02) {
+    return resolve_theme_ref(d, out_res_id);
+  }
+  return false;
+}
+
 // 包装 Context 主题面（AOSP ContextThemeWrapper）：mThemeResId 字段优先于
 // app 主题（wrapContext 的 defStyle 语义）；字段不存在回落 app 主题。
 int32_t ContextOwnThemeResId(VObject* self) {

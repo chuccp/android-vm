@@ -79,6 +79,47 @@ public class Spinner extends AdapterView<SpinnerAdapter> {
         return mAdapter;
     }
 
+    private float density() {
+        float d = 3f;
+        if (getContext() != null && getContext().getResources() != null) {
+            float v = getContext().getResources().getDisplayMetrics().density;
+            if (v > 0f) d = v;
+        }
+        return d;
+    }
+
+    /**
+     * Widget.Material.Spinner 背景 LayerDrawable 的固有尺寸为 48dp x 24dp
+     * （箭头层 24dp，右侧 paddingEnd 48dp）。未设置 adapter 时按该固有尺寸
+     * 测量；有选中项时按选中项尺寸与固有尺寸取大。
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        float d = density();
+        int desiredWidth = Math.round(48f * d);
+        int desiredHeight = Math.round(24f * d);
+        for (int i = 0; i < getChildCount(); i++) {
+            android.view.View child = getChildAt(i);
+            if (child == mArrow) continue;
+            measureChild(child, widthMeasureSpec, heightMeasureSpec);
+            int cw = child.getMeasuredWidth() + getPaddingLeft() + getPaddingRight();
+            int ch = child.getMeasuredHeight() + getPaddingTop() + getPaddingBottom();
+            if (cw > desiredWidth) desiredWidth = cw;
+            if (ch > desiredHeight) desiredHeight = ch;
+        }
+        int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+        int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+        int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        int heightSize = MeasureSpec.getSize(heightMeasureSpec);
+        int width = widthMode == MeasureSpec.EXACTLY ? widthSize
+                : (widthMode == MeasureSpec.AT_MOST
+                        ? Math.min(desiredWidth, widthSize) : desiredWidth);
+        int height = heightMode == MeasureSpec.EXACTLY ? heightSize
+                : (heightMode == MeasureSpec.AT_MOST
+                        ? Math.min(desiredHeight, heightSize) : desiredHeight);
+        setMeasuredDimension(width, height);
+    }
+
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);

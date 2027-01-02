@@ -10,19 +10,31 @@ import android.content.Context;
 public class SearchView extends LinearLayout {
 
     public SearchView(Context context) {
-        super(context);
+        this(context, null);
     }
 
     public SearchView(Context context, android.util.AttributeSet attrs) {
-        super(context, attrs);
+        this(context, attrs, 0x01010480);
     }
 
     public SearchView(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
+        this(context, attrs, defStyleAttr, 0);
     }
 
     public SearchView(Context context, android.util.AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        if (attrs != null) {
+            android.content.res.TypedArray a = context.obtainStyledAttributes(attrs,
+                    new int[]{0x0101011f, 0x01010358, 0x010102fa});
+            if (a != null) {
+                mMaxWidth = a.getDimensionPixelSize(0, mMaxWidth);
+                String hint = a.getString(1);
+                if (hint != null) mQueryHint = hint;
+                mIconifiedByDefault = a.getBoolean(2, mIconifiedByDefault);
+                mIconified = mIconifiedByDefault;
+                a.recycle();
+            }
+        }
     }
 
     public interface OnQueryTextListener {
@@ -81,6 +93,7 @@ public class SearchView extends LinearLayout {
 
     public void setIconifiedByDefault(boolean iconified) {
         mIconifiedByDefault = iconified;
+        mIconified = iconified;
     }
 
     public boolean isIconfiedByDefault() {
@@ -106,7 +119,35 @@ public class SearchView extends LinearLayout {
     public void setQueryHintTextColor(int color) {
     }
 
+    private int mMaxWidth;
+
     public void setMaxWidth(int maxWidth) {
+        mMaxWidth = maxWidth;
+        requestLayout();
+    }
+
+    private int dp(float value) {
+        float density = 1f;
+        if (getContext() != null && getContext().getResources() != null) {
+            density = getContext().getResources().getDisplayMetrics().density;
+        }
+        if (density <= 0f) density = 1f;
+        return Math.round(value * density);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int width = MeasureSpec.getSize(widthMeasureSpec);
+        if (mMaxWidth > 0 && width > mMaxWidth) {
+            width = mMaxWidth;
+        }
+        int desiredHeight = dp(48f) + getPaddingTop() + getPaddingBottom();
+        int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+        int heightSize = MeasureSpec.getSize(heightMeasureSpec);
+        int height = heightMode == MeasureSpec.EXACTLY ? heightSize
+                : (heightMode == MeasureSpec.AT_MOST
+                        ? Math.min(desiredHeight, heightSize) : desiredHeight);
+        setMeasuredDimension(width, height);
     }
 
     public void setImeOptions(int imeOptions) {

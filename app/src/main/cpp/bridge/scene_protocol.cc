@@ -1571,6 +1571,61 @@ render::SceneFrame BuildSceneFrame(const ViewSnapshot& snapshot,
     if (IntProp(view, kPropPlatformDefaultBackground, 0) != 0) {
       AddU32Property(&node, render::ScenePropertyKey::kPlatformDefaultBackground, 1u);
     }
+    if (int32_t date_picker_mode = IntProp(view, kPropDatePickerMode, 0);
+        date_picker_mode > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kDatePickerMode,
+                     static_cast<uint32_t>(date_picker_mode));
+    }
+    if (int32_t time_picker_mode = IntProp(view, kPropTimePickerMode, 0);
+        time_picker_mode > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kTimePickerMode,
+                     static_cast<uint32_t>(time_picker_mode));
+    }
+    if (IsSearchViewWidget(view)) {
+      AddU32Property(&node, render::ScenePropertyKey::kSearchIconifiedByDefault,
+                     IntProp(view, kPropSearchIconifiedByDefault, 1) != 0 ? 1u : 0u);
+    }
+    if (int32_t v = IntProp(view, kPropCalendarFirstDayOfWeek, 0); v > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarFirstDayOfWeek,
+                     static_cast<uint32_t>(v));
+    }
+    if (IntProp(view, kPropCalendarShowWeekNumber, 0) != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarShowWeekNumber, 1u);
+    }
+    if (int32_t v = IntProp(view, kPropCalendarShownWeekCount, 0); v > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarShownWeekCount,
+                     static_cast<uint32_t>(v));
+    }
+    if (int32_t v = IntProp(view, kPropCalendarSelectedWeekBg, 0); v != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarSelectedWeekBg,
+                     static_cast<uint32_t>(v));
+    }
+    if (int32_t v = IntProp(view, kPropCalendarFocusedMonthColor, 0); v != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarFocusedMonthColor,
+                     static_cast<uint32_t>(v));
+    }
+    if (int32_t v = IntProp(view, kPropCalendarUnfocusedMonthColor, 0); v != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarUnfocusedMonthColor,
+                     static_cast<uint32_t>(v));
+    }
+    if (int32_t v = IntProp(view, kPropCalendarSelectedDateBar, 0); v != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarSelectedDateBar,
+                     static_cast<uint32_t>(v));
+    }
+    if (int32_t v = IntProp(view, kPropCalendarWeekDayColor, 0); v != 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kCalendarWeekDayColor,
+                     static_cast<uint32_t>(v));
+    }
+    if (int32_t thumb_resource = IntProp(view, kPropThumbDrawableResource, 0);
+        thumb_resource > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kThumbDrawableResource,
+                     static_cast<uint32_t>(thumb_resource));
+    }
+    if (int32_t track_resource = IntProp(view, kPropTrackDrawableResource, 0);
+        track_resource > 0) {
+      AddU32Property(&node, render::ScenePropertyKey::kTrackDrawableResource,
+                     static_cast<uint32_t>(track_resource));
+    }
     if (int32_t wv_settings = IntProp(view, kPropWebViewSettings, -1);
         wv_settings >= 0) {
       AddU32Property(&node, render::ScenePropertyKey::kWebViewSettings,
@@ -2064,7 +2119,20 @@ bool IsKnownPropertyKey(uint16_t key) {
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kWebViewScript)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundDrawResource)
       || key == static_cast<uint16_t>(render::ScenePropertyKey::kForegroundSpecResource)
-      || key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformDefaultBackground);
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kPlatformDefaultBackground)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kDatePickerMode)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kTimePickerMode)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kThumbDrawableResource)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kTrackDrawableResource)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kSearchIconifiedByDefault)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarFirstDayOfWeek)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarShowWeekNumber)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarShownWeekCount)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarSelectedWeekBg)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarFocusedMonthColor)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarUnfocusedMonthColor)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarSelectedDateBar)
+      || key == static_cast<uint16_t>(render::ScenePropertyKey::kCalendarWeekDayColor);
 }
 
 bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
@@ -2076,7 +2144,20 @@ bool PropertyKeyTypeMatches(uint16_t key, render::ScenePropertyType type) {
       key == static_cast<uint16_t>(Key::kWebViewSettings) ||
       key == static_cast<uint16_t>(Key::kWebViewTextZoom) ||
       key == static_cast<uint16_t>(Key::kWebViewScriptSeq) ||
-      key == static_cast<uint16_t>(Key::kPlatformDefaultBackground)) {
+      key == static_cast<uint16_t>(Key::kPlatformDefaultBackground) ||
+      key == static_cast<uint16_t>(Key::kDatePickerMode) ||
+      key == static_cast<uint16_t>(Key::kTimePickerMode) ||
+      key == static_cast<uint16_t>(Key::kThumbDrawableResource) ||
+      key == static_cast<uint16_t>(Key::kTrackDrawableResource) ||
+      key == static_cast<uint16_t>(Key::kSearchIconifiedByDefault) ||
+      key == static_cast<uint16_t>(Key::kCalendarFirstDayOfWeek) ||
+      key == static_cast<uint16_t>(Key::kCalendarShowWeekNumber) ||
+      key == static_cast<uint16_t>(Key::kCalendarShownWeekCount) ||
+      key == static_cast<uint16_t>(Key::kCalendarSelectedWeekBg) ||
+      key == static_cast<uint16_t>(Key::kCalendarFocusedMonthColor) ||
+      key == static_cast<uint16_t>(Key::kCalendarUnfocusedMonthColor) ||
+      key == static_cast<uint16_t>(Key::kCalendarSelectedDateBar) ||
+      key == static_cast<uint16_t>(Key::kCalendarWeekDayColor)) {
     return type == Type::kU32;
   }
   if (key == static_cast<uint16_t>(Key::kHintText) ||

@@ -197,6 +197,15 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         return findById(mContentView, id);
     }
 
+    @SuppressWarnings("unchecked")
+    public final <T extends View> T requireViewById(int id) {
+        T view = (T) findViewById(id);
+        if (view == null) {
+            throw new IllegalArgumentException("ID does not reference a View inside this Activity");
+        }
+        return view;
+    }
+
     private static View findById(View root, int id) {
         if (root == null) return null;
         if (root.getId() == id) return root;
@@ -274,10 +283,24 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
         return VmFragment.managerFor(this);
     }
 
+    private android.widget.Toolbar mActionBarToolbar;
+
     public void setTitle(CharSequence title) {
         mTitle = title;
+        if (mActionBarToolbar != null) {
+            mActionBarToolbar.setTitle(title);
+            return;
+        }
         Window window = mWindow != null ? mWindow : getWindow();
         if (window != null) window.updateActionBarTitle(title);
+    }
+
+    /** AOSP Activity.setActionBar(Toolbar)：将布局内的 Toolbar 作为窗口 ActionBar。 */
+    public void setActionBar(android.widget.Toolbar toolbar) {
+        mActionBarToolbar = toolbar;
+        if (toolbar == null) return;
+        if (mTitle == null || mTitle.length() == 0) ensureDefaultTitle();
+        toolbar.setTitle(mTitle);
     }
 
     public void setTitle(int titleId) {
@@ -287,6 +310,18 @@ public class Activity extends ContextThemeWrapper implements Window.Callback {
     public ActionBar getActionBar() {
         Window window = getWindow();
         return window != null ? window.getActionBar() : null;
+    }
+
+    /** AOSP Activity.requestWindowFeature：在 setContentView/decor 安装前写入窗口特性。 */
+    public boolean requestWindowFeature(int featureId) {
+        Window window = getWindow();
+        return window != null && window.requestFeature(featureId);
+    }
+
+    public void setProgressBarIndeterminate(boolean indeterminate) {
+    }
+
+    public void setProgressBarIndeterminateVisibility(boolean visible) {
     }
 
     public final CharSequence getTitle() {

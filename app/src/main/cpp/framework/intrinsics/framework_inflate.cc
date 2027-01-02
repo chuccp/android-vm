@@ -74,12 +74,15 @@ const char* AttrNameById(uint32_t id) {
     case 0x010103b4: return "paddingRight";
     case 0x010100d9: return "paddingBottom";
     case 0x010100dc: return "visibility";
+    case 0x010100dd: return "fitsSystemWindows";
     case 0x0101031f: return "alpha";
     case 0x010100ea: return "clipChildren";
     case 0x010100eb: return "clipToPadding";
     case 0x010100af: return "gravity";
     case 0x010100c4: return "orientation";
     case 0x01010149: return "stretchColumns";
+    case 0x0101014a: return "shrinkColumns";
+    case 0x0101014b: return "collapseColumns";
     case 0x010100f2: return "layout";
     case 0x010100f3: return "inflatedId";
     case 0x010100f4: return "layout_width";
@@ -102,6 +105,17 @@ const char* AttrNameById(uint32_t id) {
     case 0x01010097: return "textStyle";
     case 0x01010034: return "textAppearance";
     case 0x010100ab: return "ellipsize";
+    case 0x0101033d: return "firstDayOfWeek";
+    case 0x0101033e: return "showWeekNumber";
+    case 0x01010341: return "shownWeekCount";
+    case 0x01010342: return "selectedWeekBackgroundColor";
+    case 0x01010343: return "focusedMonthDateColor";
+    case 0x01010344: return "unfocusedMonthDateColor";
+    case 0x01010347: return "selectedDateVerticalBar";
+    case 0x01010348: return "weekDayTextAppearance";
+    case 0x01010349: return "dateTextAppearance";
+    case 0x01010124: return "textOn";
+    case 0x01010125: return "textOff";
     case 0x01010153: return "maxLines";
     case 0x0101013f: return "minWidth";
     case 0x01010140: return "minHeight";
@@ -522,6 +536,100 @@ bool ResolveColorValue(InflateContext& ctx, const apk::XmlResAttr& attr, int32_t
     default:
       return false;
   }
+}
+
+bool ResolveStyleColorAttr(InflateContext& ctx, uint32_t style_res_id,
+                           uint32_t color_attr_id, int32_t* out) {
+  if (style_res_id == 0 || color_attr_id == 0 || out == nullptr) return false;
+  const ResourceSeam* seam = Seam();
+  if (seam == nullptr || seam->lookup_style_cached == nullptr) return false;
+  uint32_t cur = style_res_id;
+  for (int depth = 0; depth < 32 && cur != 0; ++depth) {
+    std::string err;
+    const apk::StyleLookup* style = LookupStyleInChain(ctx, cur, &err);
+    if (style == nullptr) break;
+    for (const auto& it : style->items) {
+      if (it.name != color_attr_id) continue;
+      uint8_t t = it.type;
+      uint32_t d = it.data;
+      if (t >= 0x1c && t <= 0x1f) {
+        *out = static_cast<int32_t>(d);
+        return true;
+      }
+      if ((t == 0x01 || t == 0x07 || t == 0x02) && d != 0) {
+        if (t == 0x02) {
+          uint8_t tt = 0;
+          uint32_t td = 0;
+          std::string ts;
+          if (ResolveThemeAttrValue(ctx.apk_path, ThemeIdForContext(ctx), d,
+                                    &tt, &td, &ts)) {
+            t = tt;
+            d = td;
+            if (t >= 0x1c && t <= 0x1f) {
+              *out = static_cast<int32_t>(d);
+              return true;
+            }
+          }
+          continue;
+        }
+        if (seam->lookup_value != nullptr) {
+          uint8_t vt = 0;
+          uint32_t vd = 0;
+          std::string vs;
+          std::string verr;
+          if (seam->lookup_value(ctx.apk_path, d, &vt, &vd, &vs, &verr) &&
+              vt >= 0x1c && vt <= 0x1f) {
+            *out = static_cast<int32_t>(vd);
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    cur = style->parent;
+  }
+  return false;
+}
+
+bool ResolveDrawableSolidColorAttr(InflateContext& ctx, uint32_t drawable_res_id,
+                                   int32_t* out) {
+  if (drawable_res_id == 0 || out == nullptr) return false;
+  const ResourceSeam* seam = Seam();
+  if (seam == nullptr || seam->open_resource_file == nullptr ||
+      seam->parse_xml_events == nullptr) {
+    return false;
+  }
+  std::string entry;
+  std::vector<uint8_t> bytes;
+  std::string err;
+  if (!seam->open_resource_file(ctx.apk_path, drawable_res_id, &entry, &bytes, &err)) {
+    return false;
+  }
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return false;
+  for (const auto& e : events) {
+    if (e.type != apk::XmlResEvent::kStartTag || e.name != "solid") continue;
+    for (const auto& a : e.attrs) {
+      if (a.res_id != 0x010101a5u && a.name != "color") continue;
+      if (a.value_type >= 0x1c && a.value_type <= 0x1f) {
+        *out = static_cast<int32_t>(a.value_data);
+        return true;
+      }
+      if ((a.value_type == 0x01 || a.value_type == 0x07) &&
+          seam->lookup_value != nullptr) {
+        uint8_t vt = 0;
+        uint32_t vd = 0;
+        std::string vs;
+        std::string verr;
+        if (seam->lookup_value(ctx.apk_path, a.value_data, &vt, &vd, &vs, &verr) &&
+            vt >= 0x1c && vt <= 0x1f) {
+          *out = static_cast<int32_t>(vd);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 bool ResolveFloatValue(InflateContext& ctx, const apk::XmlResAttr& attr, float* out) {
@@ -1219,11 +1327,29 @@ VObject* BuildVmAttributeSet(InflateContext& ctx,
       // 最终 typed value（getDimensionPixelSize 等 getter 消费）；@id 这类
       // 目标引用必须保留 TYPE_REFERENCE + 原始资源 id（getResourceId 消费），
       // 否则 ConstraintLayout 约束目标会被解析丢成 0。
-      if (ResolveAttrValue(ctx, a, &v) &&
-          (v.type == kValueDimension || v.type == kValueFraction ||
-           v.type == kValueString || v.type == kValueFloat ||
-           (v.type >= 0x1c && v.type <= 0x1f))) {
-        resolved = true;
+      if (ResolveAttrValue(ctx, a, &v)) {
+        bool value_ref_ok = v.type == kValueDimension ||
+                            v.type == kValueFraction ||
+                            v.type == kValueFloat ||
+                            (v.type >= 0x1c && v.type <= 0x1f);
+        if (v.type == kValueString) {
+          // 只有 @string 才解析成字符串；@drawable/@layout 等文件型资源必须
+          // 保留 TYPE_REFERENCE + 资源 id（getResourceId/getDrawable 消费）。
+          const ResourceSeam* seam = Seam();
+          std::vector<std::string> chain =
+              ResolveApkPaths(ctx.state.linker, ctx.activity);
+          if (chain.empty() && !ctx.apk_path.empty()) chain.push_back(ctx.apk_path);
+          for (const std::string& apk : chain) {
+            std::string pkg, type, entry, err;
+            if (seam != nullptr && seam->lookup_name != nullptr &&
+                seam->lookup_name(apk, a.value_data, &pkg, &type, &entry, &err) &&
+                type == "string") {
+              value_ref_ok = true;
+              break;
+            }
+          }
+        }
+        if (value_ref_ok) resolved = true;
       }
     } else {
       resolved = ResolveAttrValue(ctx, a, &v);
@@ -2100,6 +2226,70 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                   "V", &arg, 1, nullptr, policy);
             }
           }
+        } else if (name == "firstDayOfWeek" || name == "shownWeekCount" ||
+                   name == "showWeekNumber") {
+          int32_t v = ResolveIntValue(ctx, attr, -1);
+          if (v >= 0) {
+            const char* field = name == "firstDayOfWeek" ? "mFirstDayOfWeek"
+                                : name == "showWeekNumber" ? "mShowWeekNumber"
+                                                           : "mShownWeekCount";
+            if (FindFieldInChain(view->klass, field) != nullptr) {
+              SetIntFieldByName(view, field, v);
+            }
+          }
+        } else if (name == "selectedWeekBackgroundColor" ||
+                   name == "focusedMonthDateColor" ||
+                   name == "unfocusedMonthDateColor") {
+          int32_t color = 0;
+          if (ResolveColorValue(ctx, attr, &color)) {
+            const char* field = name == "selectedWeekBackgroundColor"
+                                    ? "mSelectedWeekBackgroundColor"
+                                : name == "focusedMonthDateColor"
+                                    ? "mFocusedMonthDateColor"
+                                    : "mUnfocusedMonthDateColor";
+            if (FindFieldInChain(view->klass, field) != nullptr) {
+              SetIntFieldByName(view, field, color);
+            }
+          }
+        } else if (name == "selectedDateVerticalBar") {
+          int32_t color = 0;
+          bool ok = false;
+          if (attr.value_type == kValueReference ||
+              attr.value_type == kValueDynamicReference) {
+            ok = ResolveDrawableSolidColorAttr(ctx, attr.value_data, &color);
+          }
+          if (!ok) ok = ResolveColorValue(ctx, attr, &color);
+          if (ok && FindFieldInChain(view->klass, "mSelectedDateVerticalBarColor") != nullptr) {
+            SetIntFieldByName(view, "mSelectedDateVerticalBarColor", color);
+          }
+        } else if (name == "weekDayTextAppearance" || name == "dateTextAppearance") {
+          uint32_t style_id = ResolveStyleAttrId(ctx, attr);
+          int32_t color = 0;
+          if (style_id != 0 &&
+              ResolveStyleColorAttr(ctx, style_id, 0x01010098u, &color)) {
+            const char* field = name == "weekDayTextAppearance" ? "mWeekDayTextColor"
+                                                                 : "mDateTextColor";
+            if (FindFieldInChain(view->klass, field) != nullptr) {
+              SetIntFieldByName(view, field, color);
+            }
+          }
+        } else if (name == "textOn" || name == "textOff") {
+          std::string s;
+          if (ResolveStringValue(ctx, attr, &s)) {
+            VString* text = ctx.state.linker->AllocString(Utf8ToUtf16(s));
+            if (text != nullptr) {
+              Value arg{};
+              arg.ref = reinterpret_cast<ObjHeader*>(text);
+              nestvm::runtime::VirtualCallPolicy policy;
+              policy.throw_on_null = false;
+              policy.missing_method =
+                  nestvm::runtime::VirtualCallFailure::kReturnFalse;
+              nestvm::runtime::InvokeVirtualByName(
+                  ctx.state, view,
+                  name == "textOn" ? "setTextOn" : "setTextOff",
+                  {"Ljava/lang/CharSequence;"}, "V", &arg, 1, nullptr, policy);
+            }
+          }
         } else if (name == "textSize") {
           float px = 0;
           if (ResolveDimensionPx(ctx, attr, &px)) {
@@ -2575,6 +2765,10 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
           if (vis == 1) vis = 4;
           else if (vis == 2) vis = 8;
           SetIntFieldByName(view, "mVisibility", vis);
+        } else if (name == "fitsSystemWindows") {
+          int32_t fv = ResolveIntValue(ctx, attr, -1);
+          if (fv < 0 && !attr.value.empty()) fv = (attr.value == "true") ? 1 : 0;
+          SetIntFieldByName(view, "mFitsSystemWindows", fv != 0 ? 1 : 0);
         } else if (name == "focusable" || name == "focusableInTouchMode") {
           int32_t fv = ResolveIntValue(ctx, attr, -1);
           if (fv < 0 && !attr.value.empty()) fv = (attr.value == "true") ? 1 : 0;
@@ -2582,25 +2776,27 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
                             name == "focusable" ? "mFocusable"
                                                 : "mFocusableInTouchMode",
                             fv != 0 ? 1 : 0);
-        } else if (name == "stretchColumns") {
-          // AOSP TableLayout 构造器读取 android:stretchColumns（如 "1" 或
-          // "1,2"）。TableRow 测量时据此把对应列拉到剩余宽度。
+        } else if (name == "stretchColumns" || name == "shrinkColumns" ||
+                   name == "collapseColumns") {
+          // AOSP TableLayout 构造器读取 android:stretchColumns / shrinkColumns /
+          // collapseColumns（如 "1"、"1,2" 或 "*"）。
           int mask = 0;
           std::string spec = attr.value;
           if (spec.empty() && attr.value_type == kValueReference) {
             ResolvedValue rv;
             if (ResolveAttrValue(ctx, attr, &rv) && rv.type == kValueString) {
-              // 资源字符串场景较少，保持原始 int 兜底。
+              spec = rv.string;
             }
           }
-          if (!spec.empty()) {
+          if (spec == "*") {
+            mask = 0x7fffffff;
+          } else if (!spec.empty()) {
             size_t pos = 0;
             while (pos <= spec.size()) {
               size_t comma = spec.find(',', pos);
               std::string part = spec.substr(pos, comma == std::string::npos
                                                      ? std::string::npos
                                                      : comma - pos);
-              // trim spaces
               size_t b = part.find_first_not_of(" \t");
               size_t e = part.find_last_not_of(" \t");
               if (b != std::string::npos) {
@@ -2614,8 +2810,11 @@ bool InflateEvents(InflateContext& ctx, const std::vector<apk::XmlResEvent>& eve
             int col = ResolveIntValue(ctx, attr, -1);
             if (col >= 0 && col < 31) mask |= (1 << col);
           }
-          if (FindFieldInChain(view->klass, "mStretchColumnMask") != nullptr) {
-            SetIntFieldByName(view, "mStretchColumnMask", mask);
+          const char* field = name == "stretchColumns" ? "mStretchColumnMask"
+                              : name == "shrinkColumns" ? "mShrinkColumnMask"
+                                                        : "mCollapsedColumnMask";
+          if (FindFieldInChain(view->klass, field) != nullptr) {
+            SetIntFieldByName(view, field, mask);
           }
         } else if (name == "alpha") {
           // AOSP View 构造器读取 android:alpha（float，默认 1.0），并 clamp 到
@@ -3133,6 +3332,112 @@ bool ResolveGuestStringResource(VMState& state, VObject* context,
 }
 
 // C14：Context/Resources 窄 facade 的尺寸与主题属性解析（同一 guest 资源表）。
+namespace {
+bool ParseNinePatchPaddingPng(const std::vector<uint8_t>& bytes, int32_t out[4]) {
+  if (bytes.size() < 16 || bytes[0] != 0x89 || bytes[1] != 'P' || bytes[2] != 'N' ||
+      bytes[3] != 'G') {
+    return false;
+  }
+  size_t pos = 8;
+  while (pos + 12 <= bytes.size()) {
+    const uint32_t chunk_len = (static_cast<uint32_t>(bytes[pos]) << 24) |
+                               (static_cast<uint32_t>(bytes[pos + 1]) << 16) |
+                               (static_cast<uint32_t>(bytes[pos + 2]) << 8) |
+                               static_cast<uint32_t>(bytes[pos + 3]);
+    const uint8_t* type = bytes.data() + pos + 4;
+    const size_t data_off = pos + 8;
+    if (data_off + chunk_len + 4 > bytes.size()) break;
+    if (type[0] == 'n' && type[1] == 'p' && type[2] == 'T' && type[3] == 'c' &&
+        chunk_len >= 28) {
+      auto rd_be = [&](size_t off) -> int32_t {
+        return (static_cast<int32_t>(bytes[data_off + off]) << 24) |
+               (static_cast<int32_t>(bytes[data_off + off + 1]) << 16) |
+               (static_cast<int32_t>(bytes[data_off + off + 2]) << 8) |
+               static_cast<int32_t>(bytes[data_off + off + 3]);
+      };
+      const int32_t l = rd_be(12), t = rd_be(16), r = rd_be(20), b = rd_be(24);
+      if (l >= 0 && t >= 0 && r >= 0 && b >= 0 &&
+          l < 4096 && t < 4096 && r < 4096 && b < 4096) {
+        out[0] = l; out[1] = t; out[2] = r; out[3] = b;
+        return true;
+      }
+      return false;
+    }
+    pos = data_off + chunk_len + 4;
+  }
+  return false;
+}
+
+bool LookupDrawablePaddingRes(const std::string& apk, uint32_t res_id,
+                              int32_t out[4], int depth) {
+  if (res_id == 0 || depth > 5) return false;
+  const ResourceSeam* seam = GetResourceSeam();
+  if (seam == nullptr || seam->lookup_value == nullptr) return false;
+  uint8_t type = 0;
+  uint32_t data = 0;
+  std::string str;
+  std::string err;
+  if (!seam->lookup_value(apk, res_id, &type, &data, &str, &err)) return false;
+  if (type != 0x03) return false;
+  std::vector<uint8_t> bytes;
+  std::string entry;
+  if (seam->open_resource_file == nullptr ||
+      !seam->open_resource_file(apk, res_id, &entry, &bytes, &err)) {
+    return false;
+  }
+  if (entry.size() >= 6 && entry.compare(entry.size() - 6, 6, ".9.png") == 0) {
+    return ParseNinePatchPaddingPng(bytes, out);
+  }
+  if (seam->parse_xml_events == nullptr) return false;
+  std::vector<apk::XmlResEvent> events;
+  if (!seam->parse_xml_events(bytes, &events, &err)) return false;
+  size_t root = events.size();
+  for (size_t i = 0; i < events.size(); i++) {
+    if (events[i].type == apk::XmlResEvent::kStartTag) { root = i; break; }
+  }
+  if (root >= events.size()) return false;
+  const bool selector = events[root].name == "selector";
+  const bool layer = events[root].name == "layer-list";
+  if (!selector && !layer) return false;
+  // selector：优先取无状态限定项的默认项；layer-list：取首个带 drawable 的子项。
+  uint32_t chosen = 0;
+  uint32_t fallback = 0;
+  int child_depth = 1;
+  for (size_t i = root + 1; i < events.size(); i++) {
+    if (events[i].type == apk::XmlResEvent::kEndTag) {
+      if (--child_depth == 0) break;
+      continue;
+    }
+    if (events[i].type != apk::XmlResEvent::kStartTag) continue;
+    ++child_depth;
+    if (child_depth != 2) continue;
+    bool has_state = false;
+    uint32_t ref = 0;
+    for (const auto& a : events[i].attrs) {
+      if (a.name.rfind("state_", 0) == 0) has_state = true;
+      if (a.res_id == 0x01010199 || a.name == "drawable" || a.name == "src") {
+        if (a.value_type == 0x01 || a.value_type == 0x07) {
+          ref = a.value_data;
+        }
+      }
+    }
+    if (ref == 0) continue;
+    if (selector && !has_state) { chosen = ref; break; }
+    if (fallback == 0) fallback = ref;
+  }
+  if (chosen == 0) chosen = fallback;
+  return chosen != 0 && LookupDrawablePaddingRes(apk, chosen, out, depth + 1);
+}
+}  // namespace
+
+bool ResolveGuestDrawablePadding(VMState& state, VObject* context,
+                                 int32_t resource_id, int32_t out[4]) {
+  if (out == nullptr || resource_id == 0 || context == nullptr) return false;
+  const std::string apk = ResolveApkPath(state.linker, context);
+  if (apk.empty()) return false;
+  return LookupDrawablePaddingRes(apk, static_cast<uint32_t>(resource_id), out, 0);
+}
+
 bool ResolveGuestDimensionResource(VMState& state, VObject* context,
                                    int32_t resource_id, float* out) {
   if (out == nullptr || resource_id == 0) return false;
@@ -3157,6 +3462,16 @@ bool ResolveGuestThemeColorAttribute(VMState& state, VObject* context,
   }
   *out = static_cast<int32_t>(color);
   return true;
+}
+
+bool ResolveGuestThemeBoolAttribute(VMState& state, VObject* context,
+                                   uint32_t attr_id, bool* out) {
+  if (out == nullptr || attr_id == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  int32_t theme_id = ContextOwnThemeResId(context);
+  if (theme_id == 0) theme_id = GetAppThemeResId();
+  return ResolveThemeBoolAttr(ctx.apk_path, theme_id, attr_id, out);
 }
 
 bool ResolveGuestThemeStyleBoolAttribute(VMState& state, VObject* context,
@@ -3187,6 +3502,23 @@ bool ResolveGuestThemeStyleColorAttribute(VMState& state, VObject* context,
     return false;
   }
   *out = static_cast<int32_t>(color);
+  return true;
+}
+
+bool ResolveGuestThemeStyleResourceAttribute(VMState& state, VObject* context,
+                                             uint32_t def_style_attr,
+                                             uint32_t attr_id, int32_t* out) {
+  if (out == nullptr || def_style_attr == 0 || attr_id == 0) return false;
+  InflateContext ctx{state, context, ResolveApkPath(state.linker, context), {}};
+  if (ctx.apk_path.empty()) return false;
+  int32_t theme_id = ContextOwnThemeResId(context);
+  if (theme_id == 0) theme_id = GetAppThemeResId();
+  uint32_t res_id = 0;
+  if (!ResolveThemeStyleResourceAttr(ctx.apk_path, theme_id, def_style_attr, attr_id,
+                                     &res_id)) {
+    return false;
+  }
+  *out = static_cast<int32_t>(res_id);
   return true;
 }
 

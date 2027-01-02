@@ -2383,6 +2383,14 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         add(kPropIsImageView, PropValue::Bool(IsImageViewInstance(view)));
         add(kPropIsWebView, PropValue::Bool(IsWebViewInstance(view)));
         add(kPropIsSearchView, PropValue::Bool(IsSearchViewInstance(view)));
+        if (IsSearchViewInstance(view)) {
+          bool iconified_by_default = true;
+          if (FindInstanceField(view->klass, "mIconifiedByDefault") != nullptr) {
+            iconified_by_default = ViewI(view, "mIconifiedByDefault") != 0;
+          }
+          add(kPropSearchIconifiedByDefault,
+              PropValue::Bool(iconified_by_default));
+        }
         add(kPropIsSeekBar, PropValue::Bool(IsSeekBarInstance(view)));
         add(kPropIsProgressBar, PropValue::Bool(IsProgressBarInstance(view)));
         add(kPropIsRatingBar, PropValue::Bool(IsRatingBarInstance(view)));
@@ -2892,6 +2900,35 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
           }
         } else if (FindField(view->klass, "mDateDays") != nullptr) {
           add(kPropProgress, PropValue::Int(ViewI(view, "mDateDays")));
+          if (FindField(view->klass, "mFirstDayOfWeek") != nullptr) {
+            add(kPropCalendarFirstDayOfWeek, PropValue::Int(ViewI(view, "mFirstDayOfWeek")));
+          }
+          if (FindField(view->klass, "mShowWeekNumber") != nullptr) {
+            add(kPropCalendarShowWeekNumber,
+                PropValue::Bool(ViewI(view, "mShowWeekNumber") != 0));
+          }
+          if (FindField(view->klass, "mShownWeekCount") != nullptr) {
+            add(kPropCalendarShownWeekCount, PropValue::Int(ViewI(view, "mShownWeekCount")));
+          }
+          if (FindField(view->klass, "mSelectedWeekBackgroundColor") != nullptr) {
+            add(kPropCalendarSelectedWeekBg,
+                PropValue::Int(ViewI(view, "mSelectedWeekBackgroundColor")));
+          }
+          if (FindField(view->klass, "mFocusedMonthDateColor") != nullptr) {
+            add(kPropCalendarFocusedMonthColor,
+                PropValue::Int(ViewI(view, "mFocusedMonthDateColor")));
+          }
+          if (FindField(view->klass, "mUnfocusedMonthDateColor") != nullptr) {
+            add(kPropCalendarUnfocusedMonthColor,
+                PropValue::Int(ViewI(view, "mUnfocusedMonthDateColor")));
+          }
+          if (FindField(view->klass, "mSelectedDateVerticalBarColor") != nullptr) {
+            add(kPropCalendarSelectedDateBar,
+                PropValue::Int(ViewI(view, "mSelectedDateVerticalBarColor")));
+          }
+          if (FindField(view->klass, "mWeekDayTextColor") != nullptr) {
+            add(kPropCalendarWeekDayColor, PropValue::Int(ViewI(view, "mWeekDayTextColor")));
+          }
         } else {
           add(kPropProgress, PropValue::Int(ViewI(view, "mProgress")));
           if (FindField(view->klass, "mMax") != nullptr) {
@@ -2950,6 +2987,12 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
         if (FindField(view->klass, "mButtonResource") != nullptr) {
           add(kPropButtonDrawableResource, PropValue::Int(ViewI(view, "mButtonResource")));
         }
+        if (FindField(view->klass, "mThumbResource") != nullptr) {
+          add(kPropThumbDrawableResource, PropValue::Int(ViewI(view, "mThumbResource")));
+        }
+        if (FindField(view->klass, "mTrackResource") != nullptr) {
+          add(kPropTrackDrawableResource, PropValue::Int(ViewI(view, "mTrackResource")));
+        }
         add(kPropViewInputType, PropValue::Int(ViewI(view, "mInputType")));
         add(kPropMaxLines, PropValue::Int(ViewI(view, "mMaxLines")));
         if (ObjHeader* ellipsize = ViewRef(view, "mEllipsize")) {
@@ -2997,6 +3040,12 @@ ViewSnapshot BuildSnapshotFromGuest(VMState& state, VObject* content_view) {
             FindField(view->klass, "mDay") != nullptr) {
           add(kPropDate, PropValue::Rect(ViewI(view, "mYear"), ViewI(view, "mMonth"),
                                          ViewI(view, "mDay"), 0));
+        }
+        if (FindField(view->klass, "mDatePickerMode") != nullptr) {
+          add(kPropDatePickerMode, PropValue::Int(ViewI(view, "mDatePickerMode")));
+        }
+        if (FindField(view->klass, "mTimePickerMode") != nullptr) {
+          add(kPropTimePickerMode, PropValue::Int(ViewI(view, "mTimePickerMode")));
         }
         if (FindField(view->klass, "mHour") != nullptr &&
             FindField(view->klass, "mMinute") != nullptr) {

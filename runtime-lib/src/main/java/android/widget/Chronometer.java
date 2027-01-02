@@ -17,19 +17,30 @@ public class Chronometer extends TextView {
 
     public Chronometer(Context context) {
         super(context);
+        initBase();
     }
 
     public Chronometer(Context context, android.util.AttributeSet attrs) {
         super(context, attrs);
+        initBase();
     }
 
     public Chronometer(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
         super(context, attrs, defStyleAttr);
+        initBase();
     }
 
     public Chronometer(Context context, android.util.AttributeSet attrs, int defStyleAttr,
                        int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        initBase();
+    }
+
+    /** AOSP 构造期：以当前 elapsedRealtime 为 base 并立即写出 00:00。 */
+    private void initBase() {
+        mBase = android.os.SystemClock.elapsedRealtime();
+        mLastSeconds = -1;
+        updateText();
     }
 
     public interface OnChronometerTickListener {
@@ -125,6 +136,14 @@ public class Chronometer extends TextView {
         final int marker = mFormat.indexOf("%s");
         if (marker < 0) return mFormat;
         return mFormat.substring(0, marker) + elapsed + mFormat.substring(marker + 2);
+    }
+
+    @Override
+    protected void onFinishInflate() {
+        super.onFinishInflate();
+        // inflate 的属性施加晚于构造器：在属性全部落地后再按 AOSP 构造尾
+        // 语义写出当前 elapsed 文本（覆盖布局里的静态 android:text）。
+        initBase();
     }
 
     @Override

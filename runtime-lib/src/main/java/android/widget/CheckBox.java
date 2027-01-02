@@ -36,7 +36,18 @@ public class CheckBox extends CompoundButton {
 
     /** 平台 CheckBox 的 Widget.Material.CompoundButton 没有 Button 的 88/48dp 下限。 */
     private void clearButtonMetrics() {
-        setMinimumWidth(0);
-        setMinimumHeight(0);
+        resetCompoundButtonMetrics();
+    }
+
+    @Override
+    protected int getDefaultButtonDrawableSize() {
+        android.content.Context context = getContext();
+        float density = 1f;
+        if (context != null && context.getResources() != null) {
+            density = context.getResources().getDisplayMetrics().density;
+        }
+        if (density <= 0f) density = 1f;
+        // Widget.Material.CompoundButton 的 listChoiceIndicator 默认 32dp。
+        return Math.round(32f * density);
     }
 }

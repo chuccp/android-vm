@@ -192,6 +192,19 @@ enum PropKey : uint16_t {
   kPropIsRatingBar = 119,        // kBool — guest 类继承自 android.widget.RatingBar
   kPropPlatformDefaultBackground = 120, // kBool — 平台控件构造器补建的默认背景
   kPropPivot = 121,             // kPoint — (pivot - center) fixed 4096
+  kPropDatePickerMode = 122,    // kInt   — DatePicker mMode (1 spinner / 2 calendar)
+  kPropTimePickerMode = 123,    // kInt   — TimePicker mMode (1 spinner / 2 clock)
+  kPropThumbDrawableResource = 124,  // kInt — Switch mThumbResource
+  kPropTrackDrawableResource = 125,  // kInt — Switch mTrackResource
+  kPropSearchIconifiedByDefault = 126, // kBool — SearchView mIconifiedByDefault
+  kPropCalendarFirstDayOfWeek = 127,    // kInt — CalendarView mFirstDayOfWeek
+  kPropCalendarShowWeekNumber = 128,    // kBool — CalendarView mShowWeekNumber
+  kPropCalendarShownWeekCount = 129,    // kInt — CalendarView mShownWeekCount
+  kPropCalendarSelectedWeekBg = 130,    // kInt — CalendarView mSelectedWeekBackgroundColor
+  kPropCalendarFocusedMonthColor = 131, // kInt — CalendarView mFocusedMonthDateColor
+  kPropCalendarUnfocusedMonthColor = 132, // kInt — CalendarView mUnfocusedMonthDateColor
+  kPropCalendarSelectedDateBar = 133,   // kInt — CalendarView mSelectedDateVerticalBarColor
+  kPropCalendarWeekDayColor = 134,      // kInt — CalendarView mWeekDayTextColor
 };
 
 struct PropValue {

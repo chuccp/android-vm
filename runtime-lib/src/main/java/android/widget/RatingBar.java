@@ -14,15 +14,25 @@ public class RatingBar extends ProgressBar {
     }
 
     public RatingBar(Context context, android.util.AttributeSet attrs) {
-        super(context, attrs);
+        this(context, attrs, 0x010100cc);
     }
 
     public RatingBar(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
+        this(context, attrs, defStyleAttr, 0);
     }
 
     public RatingBar(Context context, android.util.AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
+        if (attrs != null) {
+            android.content.res.TypedArray a = context.obtainStyledAttributes(
+                    attrs, new int[]{0x01010144, 0x01010145, 0x01010146, 0x01010147});
+            if (a != null) {
+                mNumStars = a.getInt(0, mNumStars);
+                mRating = a.getFloat(1, mRating);
+                mIsIndicator = a.getBoolean(3, mIsIndicator);
+                a.recycle();
+            }
+        }
     }
 
     public interface OnRatingBarChangeListener {
